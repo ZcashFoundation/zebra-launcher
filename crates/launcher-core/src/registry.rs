@@ -196,6 +196,23 @@ pub fn herd_phase<'a>(phases: impl IntoIterator<Item = &'a Phase>) -> Phase {
     }
 }
 
+/// Of the nodes' statistics, those whose end of support comes first, else
+/// the first a node reports, for [`RegistryHandle::eos_stats`]. A node whose
+/// monitor ended reports none.
+fn earliest_eos(sources: &[watch::Receiver<Option<NodeStats>>]) -> Option<NodeStats> {
+    sources
+        .iter()
+        .filter(|source| source.has_changed().is_ok())
+        .filter_map(|source| source.borrow().clone())
+        .min_by_key(|stats| {
+            // `None` sorts first: put a node without an end of support last.
+            stats
+                .eos
+                .as_ref()
+                .map_or((1, None), |eos| (0, Some(eos.estimated_time)))
+        })
+}
+
 /// One node's runtime: cheap to clone, every part a handle to the node's own
 /// actors or a channel.
 #[derive(Clone, Debug)]
@@ -737,10 +754,12 @@ impl RegistryHandle {
     }
 
     /// The statistics the updater reads the end of support from: those of
-    /// the first zebrad node on Mainnet, the only network with one, and `None`
-    /// while there is no such node or its runtime has ended. Kept up to date by a task,
-    /// which follows the node list too, until the receiver or the registry
-    /// is gone; the receiver hears of a change of the value only.
+    /// the zebrad node on Mainnet, the only network with one, whose end of
+    /// support comes first, among the nodes that report statistics (a node
+    /// reports none while it is not running); `None` while no such node
+    /// does. Kept up to date by a task, which follows the node list too,
+    /// until the receiver or the registry is gone; the receiver hears of a
+    /// change of the value only.
     pub fn eos_stats(&self) -> watch::Receiver<Option<NodeStats>> {
         let registry = self.clone();
         let (tx, rx) = watch::channel(None);
@@ -755,45 +774,55 @@ impl RegistryHandle {
             let mut summaries = registry.summaries.clone();
             loop {
                 summaries.borrow_and_update();
-                let source = registry
+                let sources: Vec<_> = registry
                     .nodes()
                     .iter()
-                    .find(|node| {
+                    .filter(|node| {
                         let spec = node.spec();
                         spec.kind == launcher_types::NodeKind::Zebrad
                             && spec.network == launcher_types::Network::Mainnet
                     })
-                    .cloned();
-                let Some(node) = source else {
-                    publish(None);
-                    tokio::select! {
-                        changed = summaries.changed() => if changed.is_err() {
-                            return;
-                        },
-                        () = tx.closed() => return,
-                    }
-                    continue;
-                };
-                let mut stats = node.stats.clone();
-                loop {
-                    // The node's monitor ended with its runtime (at quit,
-                    // the others may still be stopping): nothing more comes
-                    // from it, so wait for the list to change, as without a
-                    // node, rather than find the same node again at once.
-                    if stats.has_changed().is_err() {
-                        publish(None);
-                        tokio::select! {
-                            changed = summaries.changed() => if changed.is_err() {
+                    .map(|node| node.stats.clone())
+                    .collect();
+                // A task per node wakes the loop below when the node's
+                // statistics change or its monitor ends (with its runtime:
+                // at quit, the others may still be stopping). Dropping the
+                // set when the list changes ends them.
+                let (wake_tx, mut wake) = mpsc::channel::<()>(1);
+                let mut watchers = JoinSet::new();
+                for source in &sources {
+                    let mut source = source.clone();
+                    let wake_tx = wake_tx.clone();
+                    watchers.spawn(async move {
+                        loop {
+                            let ended = source.changed().await.is_err();
+                            // A full channel already holds a wake-up.
+                            if let Err(mpsc::error::TrySendError::Closed(())) = wake_tx.try_send(())
+                            {
                                 return;
-                            },
-                            () = tx.closed() => return,
+                            }
+                            if ended {
+                                return;
+                            }
                         }
-                        break;
-                    }
-                    publish(stats.borrow_and_update().clone());
+                    });
+                }
+                drop(wake_tx);
+                loop {
+                    publish(earliest_eos(&sources));
                     tokio::select! {
-                        // An end is handled above.
-                        _ = stats.changed() => {}
+                        woken = wake.recv() => if woken.is_none() {
+                            // Every node's monitor ended, or there is no
+                            // node: nothing more comes until the list changes.
+                            publish(earliest_eos(&sources));
+                            tokio::select! {
+                                changed = summaries.changed() => if changed.is_err() {
+                                    return;
+                                },
+                                () = tx.closed() => return,
+                            }
+                            break;
+                        },
                         changed = summaries.changed() => {
                             if changed.is_err() {
                                 return;
@@ -1620,5 +1649,45 @@ mod tests {
         assert_eq!(herd_phase([&backoff]), Phase::Running);
         assert_eq!(herd_phase([&Phase::Stopping]), Phase::Stopped);
         assert_eq!(herd_phase([&Phase::Running, &halted]), halted);
+    }
+
+    fn stats(version: &str, eos_in_days: Option<u64>) -> NodeStats {
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        NodeStats {
+            best: None,
+            height: 1,
+            estimated_height: 1,
+            verification_progress: 1.0,
+            peers: 8,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: version.into(),
+            last_error: None,
+            eos: eos_in_days.map(|days| launcher_types::EosInfo {
+                block_height: 9,
+                estimated_time: now + Duration::from_secs(days * 86_400),
+            }),
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn the_updater_reads_the_end_of_support_that_comes_first() {
+        // A stopped node first, a nightly node with a late end of support,
+        // a node with none reported yet, and a stable node whose comes first.
+        let (_stopped, stopped) = watch::channel(None);
+        let (nightly_tx, nightly) = watch::channel(Some(stats("nightly", Some(90))));
+        let (_unknown, unknown) = watch::channel(Some(stats("unknown", None)));
+        let (_stable, stable) = watch::channel(Some(stats("stable", Some(3))));
+        let earliest = earliest_eos(&[stopped.clone(), nightly.clone(), unknown.clone(), stable]);
+        assert_eq!(earliest, Some(stats("stable", Some(3))));
+        // Without an end of support anywhere, a node's statistics still come.
+        let earliest = earliest_eos(&[stopped.clone(), unknown.clone()]);
+        assert_eq!(earliest, Some(stats("unknown", None)));
+        assert_eq!(earliest_eos(&[stopped]), None);
+        // A node whose monitor ended reports none.
+        drop(nightly_tx);
+        assert_eq!(earliest_eos(&[nightly]), None);
+        assert_eq!(earliest_eos(&[]), None);
     }
 }

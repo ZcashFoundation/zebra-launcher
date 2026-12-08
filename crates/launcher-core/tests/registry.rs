@@ -1813,6 +1813,27 @@ async fn the_updater_follows_the_herd_and_the_mainnet_nodes_statistics() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_updater_reads_the_end_of_support_of_a_mainnet_node_that_is_not_the_first() {
+    let fx = fixture().await;
+    // The first Mainnet node stays stopped; a second Mainnet node runs.
+    let second = within(
+        fx.registry
+            .add(draft(Network::Mainnet, "Zebra · Mainnet 2")),
+    )
+    .await
+    .expect("add");
+    let second = fx.registry.node(&second.id).expect("lookup");
+    let mut eos = fx.registry.eos_stats();
+    within(second.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    within(eos.wait_for(|stats| stats.as_ref().is_some_and(|stats| stats.eos.is_some())))
+        .await
+        .expect("the running Mainnet node's end of support");
+    within(fx.registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resetting_the_config_of_a_node_that_kept_its_peer_cache_gives_it_its_own() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());

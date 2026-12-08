@@ -162,12 +162,12 @@ files are brought up to date and its actors started in
   log-file writer, RPC monitor, metrics poller and resource sampler), goes to that node's
   log; any other to every node's.
 - **The updater** sees the nodes as one: `herd_phase` folds their phases (halted at the
-  end of support when any node is, running while any is active), the end-of-support estimate
-  comes from the first Mainnet zebrad node, and a stop for an update stops every node
-  that runs and remembers which, to start those again. The nodes that run count as running
-  for the update also when another node halted, which the folded phase shows: a Testnet
-  node beside a halted Mainnet one is brought back after a failed install and checked
-  after the update.
+  end of support when any node is, running while any is active), the end-of-support
+  estimate is the earliest of the running Mainnet zebrad nodes', and a stop for an update
+  stops every node that runs and remembers which, to start those again. The nodes that run
+  count as running for the update also when another node halted, which the folded phase
+  shows: a Testnet node beside a halted Mainnet one is brought back after a failed install
+  and checked after the update.
 
 ## Channels and offline documentation
 
@@ -820,11 +820,11 @@ which preselects Notify.
   built. Only an explicit "Check for updates" (`check_for_update`) reaches the network.
 - **Notify** checks 30 s after launch, then every 6 h ± 10 % (seeded jitter), and shows
   what it found. Installing is always a user click.
-- **Auto** also downloads a found update in the background. It installs
-  only on a user click, or by itself when zebrad's end-of-support warning is on (the
-  estimated halt is within 14 days, read from the first Mainnet zebrad node, or a node's
-  zebrad already refused to run), and then only
-  after a visible 60 s countdown that `cancel_update` stops. Never silently mid-session.
+- **Auto** also downloads a found update in the background. It installs only on a user
+  click, or by itself when zebrad's end-of-support warning is on (the estimated halt is
+  within 14 days, the earliest of the running Mainnet zebrad nodes', or a node's zebrad
+  already refused to run), and then only after a visible 60 s countdown that
+  `cancel_update` stops. Never silently mid-session.
 - The `.deb` cannot update itself (root, package manager): it is Notify-only and the UI
   links to the releases page (`UpdateInfo.can_install = false`). Development builds
   cannot install either; on macOS only a release build running from inside a `.app`
