@@ -1,8 +1,6 @@
 //! fake-zebrad's chain: a tip, and a hash for each height up to it. Included by fake-zebrad
 //! with `#[path]`, and by tests that compare its answers.
 
-#![allow(dead_code)]
-
 /// fake-zebrad's height (`getblockchaininfo`'s `blocks`).
 pub const TIP: u64 = 2_500_000;
 
