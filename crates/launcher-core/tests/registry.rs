@@ -661,6 +661,126 @@ async fn a_new_node_can_keep_its_chain_in_a_folder_of_the_users_choosing() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A folder whose write probe blocks until [`HungFolder::release`], as a dead network
+/// mount does: the probe file Zeal writes there is a FIFO, whose opening for writing waits
+/// for a reader. Released on drop too, so a failed test does not leave a blocked thread.
+#[cfg(unix)]
+struct HungFolder {
+    dir: std::path::PathBuf,
+    probe: std::path::PathBuf,
+    released: bool,
+}
+
+#[cfg(unix)]
+impl HungFolder {
+    fn new(dir: std::path::PathBuf) -> Self {
+        fs::create_dir_all(&dir).expect("the folder");
+        let probe = dir.join(format!(".zeal-probe-{}", std::process::id()));
+        nix::unistd::mkfifo(&probe, nix::sys::stat::Mode::S_IRWXU).expect("a FIFO");
+        Self {
+            dir,
+            probe,
+            released: false,
+        }
+    }
+
+    /// Lets the probe write through: a reader takes what it writes.
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            let probe = self.probe.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                if let Ok(mut fifo) = fs::File::open(probe) {
+                    let _ = fifo.read_to_end(&mut Vec::new());
+                }
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HungFolder {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_that_hangs_holds_up_only_the_add_that_chose_it() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let soon = Duration::from_secs(3);
+    let mut hung = HungFolder::new(fx.dir.path().join("hung-mount"));
+    let registry = fx.registry.clone();
+    let chosen = hung.dir.display().to_string();
+    let add = tokio::spawn(async move {
+        registry
+            .add(NodeDraft {
+                data_dir: Some(chosen),
+                ..draft(Network::Testnet, "Hung")
+            })
+            .await
+    });
+    // The add is waiting on the folder.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!add.is_finished());
+
+    // Every other change goes on, and the node being added keeps its name.
+    let renamed = support::within_limit(
+        soon,
+        "a rename",
+        fx.registry.update(
+            &first.id,
+            NodeUpdate {
+                name: Some("Main".into()),
+                ..NodeUpdate::default()
+            },
+        ),
+    )
+    .await
+    .expect("a rename");
+    assert_eq!(renamed.name, "Main");
+    let err = support::within_limit(
+        soon,
+        "a second add",
+        fx.registry.add(draft(Network::Testnet, "hung")),
+    )
+    .await
+    .expect_err("the name is the one being added's");
+    assert_eq!(err, NodeError::NameTaken("hung".into()));
+
+    // Once the folder answers, the node is added.
+    hung.release();
+    let added = within(add).await.expect("the add task").expect("added");
+    assert_eq!(added.name, "Hung");
+    assert_eq!(added.data_dir, hung.dir.display().to_string());
+    assert_eq!(fx.registry.infos().len(), 2);
+    assert_eq!(fx.settings.nodes().len(), 2);
+
+    // At quit, an add waiting on its folder does not hold up the shutdown.
+    let mut hung = HungFolder::new(fx.dir.path().join("hung-again"));
+    let registry = fx.registry.clone();
+    let chosen = hung.dir.display().to_string();
+    let add = tokio::spawn(async move {
+        registry
+            .add(NodeDraft {
+                data_dir: Some(chosen),
+                ..draft(Network::Testnet, "Hung again")
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    support::within_limit(soon, "the shutdown", fx.registry.shutdown()).await;
+    hung.release();
+    assert_eq!(
+        within(add).await.expect("the add task"),
+        Err(NodeError::Closed)
+    );
+    assert_eq!(fx.settings.nodes().len(), 2, "nothing more was saved");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_data_folders_follow_the_nodes() {
     let fx = fixture().await;

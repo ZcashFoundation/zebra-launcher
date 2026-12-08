@@ -19,8 +19,9 @@
 //! the node's files go straight to the node's actors through its
 //! [`NodeHandle`], which callers look up by id in the published list without
 //! a round trip. Long work (a removal that stops the node and deletes its
-//! chain state, the shutdown at quit) runs in a task that reports back, so
-//! one of them never holds up the others. No locks.
+//! chain state, the check of a data folder the user chose for a new node,
+//! the shutdown at quit) runs in a task that reports back, so one of them
+//! never holds up the others. No locks.
 
 use std::{
     io,
@@ -355,6 +356,14 @@ enum Event {
         permits: RemovalPermits,
         reply: Reply<u64>,
     },
+    /// An add's check of the data folder the user chose ended: the free
+    /// space there and whether it is the node's own folder, or why Zeal
+    /// cannot use it.
+    Checked {
+        spec: NodeSpec,
+        result: io::Result<(Option<u64>, bool)>,
+        reply: Reply<NodeInfo>,
+    },
 }
 
 /// A node as the actor keeps it: the published handle and the senders behind it.
@@ -389,6 +398,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         config,
         settings,
         nodes: Vec::new(),
+        adding: Vec::new(),
         next_serial: 1,
         stopped_for_update: Vec::new(),
         closed: false,
@@ -527,7 +537,8 @@ impl RegistryHandle {
     /// [`nodes::plan_new_node`] and, for a data folder of the user's
     /// choosing, that Zeal can write there ([`firstrun::check_chosen_dir`]):
     /// its folder is created with a minimal `zebrad.toml`, and it is saved to
-    /// the node list.
+    /// the node list. The chosen folder is checked in a task, so one on a
+    /// mount that hangs holds up only this add.
     pub async fn add(&self, draft: NodeDraft) -> Result<NodeInfo, NodeError> {
         self.ask(|reply| Cmd::Add { draft, reply }).await
     }
@@ -812,6 +823,10 @@ struct Actor {
     config: RegistryConfig,
     settings: SettingsHandle,
     nodes: Vec<Runtime>,
+    /// Nodes planned by an add that waits for its check of the data folder
+    /// the user chose: no other node may take their names, ids, ports or
+    /// folders meanwhile.
+    adding: Vec<NodeSpec>,
     next_serial: u64,
     stopped_for_update: Vec<NodeId>,
     /// A shutdown was asked for: no more changes.
@@ -898,6 +913,14 @@ impl Actor {
             .collect()
     }
 
+    /// The nodes a new or changed node is checked against: those in the
+    /// list and those being added.
+    fn planned(&self) -> Vec<NodeSpec> {
+        let mut specs = self.specs();
+        specs.extend(self.adding.iter().cloned());
+        specs
+    }
+
     fn index_of(&self, id: &NodeId) -> Result<usize, NodeError> {
         self.nodes
             .iter()
@@ -949,10 +972,7 @@ impl Actor {
 
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Add { draft, reply } => {
-                let result = self.add(draft).await;
-                let _ = reply.send(result);
-            }
+            Cmd::Add { draft, reply } => self.begin_add(draft, reply).await,
             Cmd::Update { id, update, reply } => {
                 let result = self.update(&id, update).await;
                 let _ = reply.send(result);
@@ -999,32 +1019,84 @@ impl Actor {
                 self.finish_remove(serial, delete_data, result, permits, reply)
                     .await
             }
+            Event::Checked {
+                spec,
+                result,
+                reply,
+            } => {
+                self.adding.retain(|planned| planned.id != spec.id);
+                let result = match result {
+                    Err(err) => Err(NodeError::Failed(err.to_string())),
+                    // The node's own folder chosen by hand is the default.
+                    Ok((_, true)) => {
+                        self.add(NodeSpec {
+                            data_dir: None,
+                            ..spec
+                        })
+                        .await
+                    }
+                    Ok((_, false)) => self.add(spec).await,
+                };
+                let _ = reply.send(result);
+            }
         }
     }
 
-    async fn add(&mut self, draft: NodeDraft) -> Result<NodeInfo, NodeError> {
+    /// Plans the node `draft` describes. A data folder the user chose must be
+    /// one Zeal can write to, as for `choose_data_dir`, which a task checks:
+    /// the folder may be on a mount that hangs, and the actor goes on with
+    /// other work meanwhile, the planned node held in `adding`.
+    async fn begin_add(&mut self, draft: NodeDraft, reply: Reply<NodeInfo>) {
+        if self.closed {
+            let _ = reply.send(Err(NodeError::Closed));
+            return;
+        }
+        let in_use = self.config.port_in_use.clone();
+        let planned = nodes::plan_new_node(
+            &draft,
+            &self.planned(),
+            &self.config.paths,
+            &|role, port| in_use(role, port),
+        );
+        let spec = match planned {
+            Ok(spec) => spec,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+        let Some(dir) = spec.data_dir.clone() else {
+            let result = self.add(spec).await;
+            let _ = reply.send(result);
+            return;
+        };
+        self.adding.push(spec.clone());
+        let own = spec.paths(&self.config.paths).data_dir().to_path_buf();
+        let events = self.events_tx.clone();
+        tokio::spawn(
+            async move {
+                let result = blocking(move || {
+                    firstrun::check_chosen_dir(Path::new(&dir), &own).map_err(io::Error::other)
+                })
+                .await;
+                let _ = events
+                    .send(Event::Checked {
+                        spec,
+                        result,
+                        reply,
+                    })
+                    .await;
+            }
+            .in_current_span(),
+        );
+    }
+
+    /// Adds the planned node `spec`, whose data folder was checked.
+    async fn add(&mut self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
         if self.closed {
             return Err(NodeError::Closed);
         }
         let specs = self.specs();
-        let in_use = self.config.port_in_use.clone();
-        let mut spec = nodes::plan_new_node(&draft, &specs, &self.config.paths, &|role, port| {
-            in_use(role, port)
-        })?;
-        // A data folder the user chose must be one Zeal can write to, as for
-        // `choose_data_dir`; the node's own folder chosen by hand is the
-        // default.
-        if let Some(dir) = spec.data_dir.clone() {
-            let own = spec.paths(&self.config.paths).data_dir().to_path_buf();
-            let (_, is_own) = blocking(move || {
-                firstrun::check_chosen_dir(Path::new(&dir), &own).map_err(io::Error::other)
-            })
-            .await
-            .map_err(|err| NodeError::Failed(err.to_string()))?;
-            if is_own {
-                spec.data_dir = None;
-            }
-        }
         // The folder is new: a removed node's folder keeps its id from being
         // planned. Created before the list is saved, and removed again if the
         // save fails.
@@ -1065,7 +1137,7 @@ impl Actor {
         }
         let current = runtime.spec.borrow().clone();
         let others: Vec<NodeSpec> = self
-            .specs()
+            .planned()
             .into_iter()
             .filter(|spec| &spec.id != id)
             .collect();
@@ -1145,8 +1217,8 @@ impl Actor {
             data_dir: dir,
             ..current.clone()
         };
+        nodes::check_data_dir(&next, &self.planned(), &self.config.paths)?;
         let specs = self.specs();
-        nodes::check_data_dir(&next, &specs, &self.config.paths)?;
         let files = next.paths(&self.config.paths);
         let keys = next.managed_keys(&self.config.paths);
         blocking(move || config::ensure(&files, &keys).map_err(io::Error::other))

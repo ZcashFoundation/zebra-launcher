@@ -77,8 +77,10 @@ files are brought up to date and its actors started in
 - **Commands by id.** Callers look a node up by id in the published handles (no round
   trip to the actor) and act on its own actors: start, stop, configure, snapshots, logs.
   The actor only changes the list and saves it: `add`, `update`, `choose_data_dir`,
-  `remove`. Long work (a removal that stops the node and deletes its state, the shutdown
-  at quit) runs in a task that reports back, so it never holds up the others.
+  `remove`. Long work (a removal that stops the node and deletes its state, the check of
+  a data folder the user chose for a new node, the shutdown at quit) runs in a task that
+  reports back, so it never holds up the others; a node being added keeps its name, id,
+  ports and folder from other changes until its check ends.
 - **Summaries.** A small task per node forwards its phase changes, and the actor
   publishes each node's `NodeInfo` with its phase, which the tray and the `nodes` event
   follow.
