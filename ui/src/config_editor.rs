@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, Phase};
+use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, NodeId, Phase};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -361,6 +361,30 @@ fn after_apply(
     }
 }
 
+/// What a change of the selected node means for the editor's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeChange {
+    /// The same node, under the same id: its file is the one shown.
+    Same,
+    /// The same node under another id: the first node list hands the placeholder's state
+    /// (`zebrad-mainnet`) to the first node whatever its id, and a network change renames a
+    /// node. Its file is read again around a pending draft, as after a reset elsewhere.
+    Renamed,
+    /// Another node: its file replaces the draft.
+    Other,
+}
+
+/// How the selected node changed from `before` to `now`, each its state and its id.
+fn node_change<N: PartialEq>(before: &(N, NodeId), now: &(N, NodeId)) -> NodeChange {
+    if before.0 != now.0 {
+        NodeChange::Other
+    } else if before.1 != now.1 {
+        NodeChange::Renamed
+    } else {
+        NodeChange::Same
+    }
+}
+
 /// The draft of `zebrad.toml` and everything that reads or writes it. Every field is a signal
 /// or a memo, so the struct is `Copy` and is shared by the form pane, the file pane and the
 /// action bar.
@@ -411,9 +435,9 @@ pub struct ConfigEditor {
 
 impl ConfigEditor {
     /// Creates the editor for the selected node's file, reads it, and keeps it re-read: when
-    /// another node is picked (its file replaces the draft), when the file is replaced
-    /// elsewhere (a reset, which bumps `config_changed`) and when the Configure tab is opened
-    /// without pending changes.
+    /// another node is picked (its file replaces the draft), when the selected node gets another
+    /// id or the file is replaced elsewhere (a reset, which bumps `config_changed`), both around
+    /// a pending draft, and when the Configure tab is opened without pending changes.
     pub fn new() -> Self {
         let state = AppState::get();
         let document = RwSignal::new(None::<ConfigDocument>);
@@ -485,13 +509,17 @@ impl ConfigEditor {
 
         spawn_local(editor.reload(Reload::Replace));
 
-        // Another node's file: read it, replacing the draft, which was the other file's.
-        Effect::new(move |previous: Option<NodeState>| {
+        // Another node's file: read it, replacing the draft, which was the other file's. The
+        // same node under another id ([`NodeChange::Renamed`]) is read around a pending draft.
+        Effect::new(move |previous: Option<(NodeState, NodeId)>| {
             let node = state.node();
-            if previous.is_some_and(|previous| previous != node) {
-                spawn_local(editor.reload(Reload::Replace));
+            let shown = (node, node.info.with(|info| info.id.clone()));
+            match previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown)) {
+                NodeChange::Same => {}
+                NodeChange::Renamed => spawn_local(editor.reload_pending()),
+                NodeChange::Other => spawn_local(editor.reload(Reload::Replace)),
             }
-            node
+            shown
         });
         // The file was replaced elsewhere (a reset from the update recovery panel, or the one
         // below the panes): re-read it, keeping a pending draft.
@@ -600,9 +628,14 @@ impl ConfigEditor {
         // made meanwhile must not be replaced by the fresh file.
         let draft_before = self.draft.get_untracked();
         let node = self.state.node_untracked();
-        let fresh = match api::read_config(&node.id()).await {
-            // Another node was picked meanwhile: its own read follows.
-            Ok(_) if self.state.node_untracked() != node => return,
+        let asked = (node, node.id());
+        let result = api::read_config(&asked.1).await;
+        // Another node was picked meanwhile, or this one got another id: its own read follows.
+        let now = self.state.node_untracked();
+        if node_change(&asked, &(now, now.id())) != NodeChange::Same {
+            return;
+        }
+        let fresh = match result {
             Ok(fresh) => fresh,
             Err(error) => {
                 self.load
@@ -848,6 +881,30 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::{fixtures::*, *};
+
+    /// The Configure page reads the file at once, for the placeholder node (`zebrad-mainnet`);
+    /// the first node list then hands that state to a first node whose id may be another one.
+    #[test]
+    fn a_node_that_gets_another_id_has_its_file_read_again() {
+        let mainnet = NodeId::new("zebrad-mainnet").unwrap();
+        let testnet = NodeId::new("zebrad-testnet").unwrap();
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(0, testnet.clone())),
+            NodeChange::Renamed
+        );
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(0, mainnet.clone())),
+            NodeChange::Same
+        );
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(1, testnet)),
+            NodeChange::Other
+        );
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(1, mainnet)),
+            NodeChange::Other
+        );
+    }
 
     #[test]
     fn normalising_unsets_empty_texts() {
