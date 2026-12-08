@@ -3,7 +3,8 @@
 Start with **Settings → Copy diagnostics**: it copies the launcher and bundled zebrad
 versions, the OS, the settings, the last 200 lines of the launcher log and, for every node,
 its channel, resolved sidecar, status, managed `zebrad.toml` and the last 200 lines of its
-zebrad log to the clipboard, ready to paste into an issue.
+zebrad log to the clipboard, ready to paste into an issue. A log that was just rotated, or
+a launcher log that a new day just started, is continued from the file before it.
 It never includes the RPC cookie, and credentials in the Grafana URL are redacted. If the
 clipboard cannot be written, the text is shown below the button to copy by hand.
 
