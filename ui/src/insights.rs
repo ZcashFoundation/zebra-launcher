@@ -435,13 +435,13 @@ impl Insights {
                 None => last_at,
             };
             self.lines_total += 1;
-            self.count_line(line, at);
+            self.count_line(line, at, now);
             self.note_problem(line, at);
             self.read_facts(line, at);
         }
     }
 
-    fn count_line(&mut self, line: &LogLine, at: SystemTime) {
+    fn count_line(&mut self, line: &LogLine, at: SystemTime, now: SystemTime) {
         match (line.stream, line.level) {
             (LogStream::Stderr, _) => self.totals.stderr += 1,
             (_, Some(LogLevel::Trace)) => self.totals.trace += 1,
@@ -452,7 +452,7 @@ impl Insights {
             (_, None) => {}
         }
         let minute = epoch_minute(at);
-        let Some(bucket) = self.bucket_for(minute) else {
+        let Some(bucket) = self.bucket_for(minute, now) else {
             return;
         };
         match (line.stream, line.level) {
@@ -464,11 +464,15 @@ impl Insights {
     }
 
     /// The bucket for an epoch minute, extending the deque forward as minutes pass. A line
-    /// older than the oldest kept minute is not counted.
-    fn bucket_for(&mut self, minute: u64) -> Option<&mut MinuteBucket> {
-        match self.buckets.back() {
-            None => self.buckets.push_back(MinuteBucket::empty(minute)),
-            Some(newest) => {
+    /// older than the oldest kept minute is not counted, unless it falls in the hour
+    /// [`Insights::activity`] shows at `now`: then the clock stepped back over an hour, the
+    /// kept minutes are all after that hour, and the buckets start again at the line.
+    fn bucket_for(&mut self, minute: u64, now: SystemTime) -> Option<&mut MinuteBucket> {
+        // ACTIVITY_MINUTES is 60, so the cast is exact.
+        let shown_from = epoch_minute(now).saturating_sub(ACTIVITY_MINUTES as u64 - 1);
+        match (self.buckets.front(), self.buckets.back()) {
+            (Some(oldest), Some(newest)) => {
+                let oldest_minute = epoch_minute(oldest.minute_start);
                 let newest_minute = epoch_minute(newest.minute_start);
                 if minute > newest_minute {
                     if minute - newest_minute >= BUCKETS_KEPT as u64 {
@@ -479,8 +483,12 @@ impl Insights {
                             self.buckets.push_back(MinuteBucket::empty(m));
                         }
                     }
+                } else if minute < oldest_minute && minute >= shown_from {
+                    self.buckets.clear();
+                    self.buckets.push_back(MinuteBucket::empty(minute));
                 }
             }
+            _ => self.buckets.push_back(MinuteBucket::empty(minute)),
         }
         while self.buckets.len() > BUCKETS_KEPT {
             self.buckets.pop_front();
@@ -1257,6 +1265,36 @@ mod tests {
         );
         assert_eq!(insights.buckets, before.buckets);
         assert_eq!(insights.lines_total(), before.lines_total() + 1);
+    }
+
+    #[test]
+    fn activity_follows_the_clock_back_after_a_step_of_hours() {
+        let mut insights = Insights::default();
+        let batch: Vec<_> = (0..60u64)
+            .map(|i| {
+                let stamp = format!("2026-10-23T12:{i:02}:00Z");
+                stamped(i, &stamp, LogLevel::Info, "t", "a")
+            })
+            .collect();
+        insights.ingest(&batch, at("2026-10-23T12:59:10Z"));
+        // The clock steps back three and a half hours; zebrad stamps its lines with it.
+        let now = at("2026-10-23T09:31:10Z");
+        insights.ingest(
+            &[
+                stamped(60, "2026-10-23T09:30:00Z", LogLevel::Warn, "t", "w"),
+                stamped(61, "2026-10-23T09:31:00Z", LogLevel::Error, "t", "e"),
+            ],
+            now,
+        );
+        let activity = insights.activity(now);
+        let by_minute = |minute: &str| {
+            let start = at(minute);
+            *activity.iter().find(|b| b.minute_start == start).unwrap()
+        };
+        assert_eq!(by_minute("2026-10-23T09:30:00Z").warn, 1);
+        assert_eq!(by_minute("2026-10-23T09:31:00Z").error, 1);
+        assert_eq!(activity.iter().map(MinuteBucket::total).sum::<u32>(), 2);
+        assert!(insights.buckets.len() <= BUCKETS_KEPT);
     }
 
     #[test]
