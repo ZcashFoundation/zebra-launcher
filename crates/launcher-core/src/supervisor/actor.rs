@@ -78,6 +78,8 @@ struct StopState {
     deadline: Instant,
     escalated: bool,
     forced: bool,
+    /// The stop sent `SIGTERM` ([`StopMethod::Signal`]).
+    sigterm: bool,
     replies: Vec<oneshot::Sender<()>>,
 }
 
@@ -540,9 +542,13 @@ impl Actor {
             match &mut run.state {
                 RunState::Starting | RunState::Running => {
                     let mut forced = false;
+                    let mut sigterm = false;
                     let note = match run.handle.request_stop() {
                         Ok(StopMethod::StdinClosed) => "stop requested (stdin closed)".to_string(),
-                        Ok(StopMethod::Signal) => "stop requested (SIGTERM)".to_string(),
+                        Ok(StopMethod::Signal) => {
+                            sigterm = true;
+                            "stop requested (SIGTERM)".to_string()
+                        }
                         Ok(StopMethod::Terminated) => {
                             forced = true;
                             "stop requested (terminated: this zebrad cannot stop gracefully on this platform)".to_string()
@@ -558,6 +564,7 @@ impl Actor {
                         deadline: Instant::now() + self.config.stop_grace,
                         escalated: false,
                         forced,
+                        sigterm,
                         replies,
                     });
                     self.status.send_modify(|s| s.phase = Phase::Stopping);
@@ -720,17 +727,26 @@ impl Actor {
         let requested = stop.is_some();
         let forced = stop.as_ref().is_some_and(|stop| stop.forced);
         let stopped = requested || late_stop.is_some() || self.shutdown_replies.is_some();
+        // zebrad handles `SIGTERM` only once its runtime runs, just after
+        // `Starting zebrad`: before that, the stop's signal ends it with the
+        // signal's default action.
+        let sigterm_before_handler = stop.as_ref().is_some_and(|stop| stop.sigterm)
+            && exit.code.is_none()
+            && exit.signal.is_some_and(is_sigterm);
         let mut class = classify_exit(exit.code, run.deterministic_cause);
-        if forced && !class.is_deterministic() {
+        if (forced || sigterm_before_handler) && !class.is_deterministic() {
             // The launcher killed zebrad to finish the stop the user asked
-            // for; that is not a crash. (`classify_exit` already gives
-            // `Clean` for exit code 0.) A non-zero exit or a panic during a
-            // graceful stop stays a crash, with `requested` set.
+            // for, or its stop signal did; that is not a crash.
+            // (`classify_exit` already gives `Clean` for exit code 0.) A
+            // non-zero exit or a panic during a graceful stop stays a crash,
+            // with `requested` set.
             class = ExitClass::Clean;
         }
         let detail = run.detail.or_else(|| {
             if forced {
                 Some("killed by the launcher".to_string())
+            } else if sigterm_before_handler {
+                Some("stopped by SIGTERM before zebrad could shut down gracefully".to_string())
             } else {
                 exit.signal
                     .map(|signal| format!("killed by signal {signal}"))
@@ -972,6 +988,17 @@ fn unix_signal(status: &std::process::ExitStatus) -> Option<i32> {
 #[cfg(not(unix))]
 fn unix_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
+}
+
+/// Whether `signal`, as [`unix_signal`] gives it, is `SIGTERM`.
+#[cfg(unix)]
+fn is_sigterm(signal: i32) -> bool {
+    signal == nix::libc::SIGTERM
+}
+
+#[cfg(not(unix))]
+fn is_sigterm(_signal: i32) -> bool {
+    false
 }
 
 async fn wait_for_exit(mut child: Child, run: u64, tx: mpsc::Sender<ChildEvent>) {

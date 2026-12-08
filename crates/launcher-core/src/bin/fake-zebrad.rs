@@ -27,6 +27,10 @@
 //!
 //! `FAKE_ZEBRAD_STARTUP_DELAY_MS` delays the lines after `Starting zebrad`, and
 //! `FAKE_ZEBRAD_HEARTBEAT_MS` sets the heartbeat interval (default 500 ms).
+//! `FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS` makes the fake wait that long before it
+//! prints anything or handles shutdown requests: zebrad handles signals only
+//! once its runtime runs, just after `Starting zebrad`, so a `SIGTERM` before
+//! that ends it with the signal's default action.
 //! `FAKE_ZEBRAD_LINGER_MS` makes the fake leave a grandchild behind when it
 //! exits (except by a panic) that inherits stdout and stderr and lives that
 //! long, the way a zebrad subprocess could keep the pipes open: the
@@ -203,6 +207,8 @@ fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    // No handler is installed yet: a SIGTERM now takes its default action.
+    std::thread::sleep(env_millis("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS", 0));
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -245,8 +251,10 @@ async fn run(
     heartbeat: Duration,
     shutdown_on_stdin_close: bool,
 ) -> ExitCode {
-    // Like zebrad, handle shutdown requests from the very start, so a stop
-    // during start-up takes the graceful `zebrad::signal` path.
+    // Handle shutdown requests from the very start, so a stop during start-up
+    // takes the graceful `zebrad::signal` path. zebrad itself handles them
+    // only from just after `Starting zebrad`; `FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS`
+    // plays the time before.
     let mut shutdown = shutdown_requests(shutdown_on_stdin_close);
     log(
         "INFO",

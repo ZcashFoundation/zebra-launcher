@@ -1026,6 +1026,34 @@ async fn stop_during_startup_and_restart() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// zebrad handles `SIGTERM` only once its runtime runs, just after
+/// `Starting zebrad`: a Stop clicked while it is still starting kills it with
+/// the signal's default action. That is the stop the user asked for, not a
+/// crash.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_before_zebrad_handles_signals_is_not_a_crash() {
+    let mut fx = fixture("ok");
+    fx.config
+        .command
+        .env
+        .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "5000".into()));
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let answer = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    wait_phase(&handle, |p| *p == Phase::Starting).await;
+    within(handle.stop()).await.expect("stop");
+    let _ = within(answer).await;
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Stopped);
+    let exit = status.last_exit.expect("the run ended");
+    assert!(exit.requested, "{exit:?}");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    assert_ne!(exit.detail.as_deref(), Some("killed by signal 15"));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_notes_join_the_log_stream_with_their_fields() {
     let fx = fixture("ok");
