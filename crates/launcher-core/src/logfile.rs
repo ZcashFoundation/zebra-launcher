@@ -1,7 +1,8 @@
 //! A size-rotated copy of zebrad's output on disk, for support after a crash.
 //!
 //! Writes happen on a dedicated thread. The supervisor never blocks on disk:
-//! when the channel to the writer is full, lines are dropped and counted. A
+//! when the channel to the writer is full, lines are dropped and counted, and
+//! the next line that fits carries a `[launcher] N lines dropped` marker. A
 //! write that fails is reported to the log once per streak of failures
 //! ([`FailureStreak`]), not once per line.
 
@@ -51,11 +52,23 @@ pub struct LogFileWriter {
 impl LogFileWriter {
     /// Opens (or creates) the log file and starts the writer thread.
     pub fn spawn(config: RotatingLogConfig) -> io::Result<Self> {
+        Self::spawn_with(config, 4096, || {})
+    }
+
+    /// [`Self::spawn`] with a queue of `capacity` lines, running `before`
+    /// on the writer thread before it takes the first line (tests hold the
+    /// writer there).
+    fn spawn_with(
+        config: RotatingLogConfig,
+        capacity: usize,
+        before: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
         let mut file = RotatingFile::open(config)?;
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4096);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
         thread::Builder::new()
             .name("zebrad-log-writer".into())
             .spawn(move || {
+                before();
                 let mut failures = FailureStreak::default();
                 // The loop ends when every sender is dropped.
                 while let Ok(line) = rx.recv() {
@@ -70,25 +83,37 @@ impl LogFileWriter {
     }
 
     /// Queues one line. stderr lines are marked, launcher notes bracketed.
+    ///
+    /// After a gap, the line carries a `[launcher] N lines dropped` marker in
+    /// front of it, so the file shows where lines are missing.
     pub fn write_line(&self, stream: LogStream, line: &str) {
         let prefix = match stream {
             LogStream::Stdout => "",
             LogStream::Stderr => "[stderr] ",
             LogStream::Launcher => "[launcher] ",
         };
-        let mut bytes = Vec::with_capacity(prefix.len() + line.len() + 1);
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        let marker = if dropped > 0 {
+            format!("[launcher] {dropped} lines dropped\n")
+        } else {
+            String::new()
+        };
+        let mut bytes = Vec::with_capacity(marker.len() + prefix.len() + line.len() + 1);
+        bytes.extend_from_slice(marker.as_bytes());
         bytes.extend_from_slice(prefix.as_bytes());
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
         match self.tx.try_send(bytes) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                // This line joins the gap; the marker waits for the next one.
+                self.dropped
+                    .fetch_add(dropped.saturating_add(1), Ordering::Relaxed);
             }
         }
     }
 
-    /// How many lines were dropped because the writer could not keep up.
+    /// How many lines were dropped since the last marker was queued.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -552,6 +577,46 @@ mod tests {
             }
         });
         assert_eq!(warned.len(), 1, "{warned:?}");
+    }
+
+    /// Lines dropped because the writer could not keep up leave a marker in
+    /// the file, where the gap is, so the file does not look continuous.
+    #[test]
+    fn dropped_lines_are_marked_in_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
+        let (open_gate, gate) = mpsc::channel::<()>();
+        // Room for one line, and the writer waits for the gate: the first
+        // line is queued and the other nine are dropped.
+        let writer = LogFileWriter::spawn_with(config.clone(), 1, move || {
+            let _ = gate.recv();
+        })
+        .expect("spawn");
+        for i in 0..10 {
+            writer.write_line(LogStream::Stdout, &format!("line {i}"));
+        }
+        assert_eq!(writer.dropped(), 9);
+        open_gate.send(()).expect("open the gate");
+        // Once the queued line is on disk, the queue is empty again.
+        let read_until = |expected: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let content = fs::read_to_string(&config.path).unwrap_or_default();
+                if content == expected {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "log file content: {content:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        read_until("line 0\n");
+        writer.write_line(LogStream::Stdout, "after");
+        assert_eq!(writer.dropped(), 0, "the marker went out with the line");
+        drop(writer);
+        read_until("line 0\n[launcher] 9 lines dropped\nafter\n");
     }
 
     #[test]
