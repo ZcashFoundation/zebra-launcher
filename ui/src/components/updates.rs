@@ -3,7 +3,9 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{OpenTarget, RecoveryAction, UpdateInfo, UpdateState};
+use launcher_types::{
+    NodeId, OpenTarget, RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateState,
+};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -16,6 +18,7 @@ use crate::{
         transient::Transient,
     },
     format::{data_change_allowed, relative},
+    node_state::NodeState,
     update_text::{NOTES_EXCERPT_CHARS, download_progress, notes_excerpt, update_state_text},
 };
 
@@ -611,26 +614,34 @@ pub fn HealthFailureBanner() -> impl IntoView {
     }
 }
 
+/// The node a post-update recovery (a config reset, the config folder, Configure) acts on: the
+/// node that did not come back, else the selected node, when the update itself did not
+/// complete.
+pub fn recovery_node(failure: &UpdateHealthFailure, selected: &NodeId) -> NodeId {
+    failure.node.clone().unwrap_or_else(|| selected.clone())
+}
+
 /// What went wrong after an update, with a button for each recovery the backend suggests.
 #[component]
 fn HealthFailurePanel() -> impl IntoView {
     let state = AppState::get();
     let error = RwSignal::new(None::<String>);
-    let open = move |target: OpenTarget, what: &'static str| {
+    // The log folder and the releases page are the launcher's; the config folder is `node`'s.
+    let open = move |target: OpenTarget, node: Option<NodeId>, what: &'static str| {
         error.set(None);
         spawn_local(async move {
-            let node = state.node_untracked().id();
-            if let Err(failure) = api::open_path(target, Some(&node)).await {
+            if let Err(failure) = api::open_path(target, node.as_ref()).await {
                 error.set(Some(format!("Could not open {what}: {failure}")));
             }
         });
     };
 
-    let recovery = move |action: RecoveryAction| {
+    // `node`: the node the recovery acts on ([`recovery_node`]), `None` once it is removed.
+    let recovery = move |action: RecoveryAction, node: Option<NodeState>| {
         match action {
         RecoveryAction::OpenLogs => view! {
             <li>
-                <button type="button" on:click=move |_| open(OpenTarget::LogDir, "the log folder")>
+                <button type="button" on:click=move |_| open(OpenTarget::LogDir, None, "the log folder")>
                     "Open the log folder"
                 </button>
                 <span class="muted">"The launcher and zebrad logs show what went wrong."</span>
@@ -639,11 +650,18 @@ fn HealthFailurePanel() -> impl IntoView {
         .into_any(),
         // `reset_config` only runs while zebrad is stopped or failed; while it runs, the
         // manual way is explained instead.
-        RecoveryAction::ResetConfig => view! {
+        RecoveryAction::ResetConfig => node.map(|node| view! {
             <li>
-                <ResetConfigButton />
+                // With several nodes, which one's file it is.
                 {move || {
-                    let stopped = state.node().status.with(|status| data_change_allowed(&status.phase));
+                    state.herd().then(|| {
+                        let name = node.info.with(|info| info.name.clone());
+                        view! { <p>{format!("The configuration of {name}:")}</p> }
+                    })
+                }}
+                <ResetConfigButton node=node />
+                {move || {
+                    let stopped = node.status.with(|status| data_change_allowed(&status.phase));
                     (!stopped)
                         .then(|| {
                             view! {
@@ -655,13 +673,16 @@ fn HealthFailurePanel() -> impl IntoView {
                                 <div class="buttons">
                                     <button
                                         type="button"
-                                        on:click=move |_| state.tab.set(Tab::Configure)
+                                        on:click=move |_| {
+                                            state.selected.set(node);
+                                            state.tab.set(Tab::Configure);
+                                        }
                                     >
                                         "Open Configure"
                                     </button>
                                     <button
                                         type="button"
-                                        on:click=move |_| open(OpenTarget::ConfigDir, "the config folder")
+                                        on:click=move |_| open(OpenTarget::ConfigDir, Some(node.id()), "the config folder")
                                     >
                                         "Open the config folder"
                                     </button>
@@ -670,13 +691,13 @@ fn HealthFailurePanel() -> impl IntoView {
                         })
                 }}
             </li>
-        }
+        })
         .into_any(),
         RecoveryAction::OpenReleasesPage => view! {
             <li>
                 <button
                     type="button"
-                    on:click=move |_| open(OpenTarget::ReleasesPage, "the releases page")
+                    on:click=move |_| open(OpenTarget::ReleasesPage, None, "the releases page")
                 >
                     "Open the releases page"
                 </button>
@@ -691,6 +712,11 @@ fn HealthFailurePanel() -> impl IntoView {
 
     move || {
         let failure = state.health_failure()?;
+        let node = {
+            let id = recovery_node(&failure, &state.node().id());
+            state.nodes.track();
+            state.find(&id)
+        };
         Some(view! {
             <div class="banner banner-error health-panel" role="alert">
                 <p>
@@ -702,7 +728,11 @@ fn HealthFailurePanel() -> impl IntoView {
                     ("Running version", failure.running_version),
                 ]) />
                 <ul class="recovery">
-                    {failure.recovery.into_iter().map(recovery).collect_view()}
+                    {failure
+                        .recovery
+                        .into_iter()
+                        .map(|action| recovery(action, node))
+                        .collect_view()}
                 </ul>
                 <OutcomeNote outcome=Signal::derive(move || error.get().map(Err)) block=true />
             </div>
@@ -755,6 +785,27 @@ mod tests {
         }
         assert!(check_blocked(&downloading));
         assert!(!check_blocked(&available));
+    }
+
+    #[test]
+    fn a_recovery_acts_on_the_node_that_did_not_come_back() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let failure = |node: Option<NodeId>| UpdateHealthFailure {
+            expected_version: "0.2.0".into(),
+            running_version: "0.2.0".into(),
+            message: "Zebra · Testnet: zebrad stopped after the update (ConfigError).".into(),
+            recovery: vec![RecoveryAction::ResetConfig],
+            releases_url: String::new(),
+            node,
+        };
+        let (mainnet, testnet) = (id("zebrad-mainnet"), id("zebrad-testnet"));
+        // Mainnet is selected; the Testnet node failed the check.
+        assert_eq!(
+            recovery_node(&failure(Some(testnet.clone())), &mainnet),
+            testnet
+        );
+        // The update did not complete: the selected node.
+        assert_eq!(recovery_node(&failure(None), &mainnet), mainnet);
     }
 
     #[test]

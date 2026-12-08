@@ -313,15 +313,15 @@ behind its `[launcher] ` marker. A message of several lines (a TOML parse error,
 is one stamped line followed by continuation lines, each behind the marker on disk and
 without timestamp, level or target in the stream, as zebrad's own multi-line messages are.
 
-The updater UI: a header banner while an update is available, downloading, ready,
-counting down (not dismissible) or installing (not dismissible), or failed; Settings →
-Updates with the mode, "Check now" (every mode, Off included), the stale-check warning
-and the post-update recovery panel (open logs; reset `zebrad.toml` with `reset_config`
-while zebrad is stopped or failed, with the manual steps as a fallback while it runs; the
-releases page); and "Check for updates" on the
-dashboard's end-of-support banner once the halt is under 14 days away or zebrad halted.
-Where `UpdateInfo.can_install` is false (`.deb`, development builds) the UI offers
-"Open releases page" instead of Install.
+The updater UI: a header banner while an update is available, downloading, ready, counting
+down (not dismissible) or installing (not dismissible), or failed; Settings → Updates with
+the mode, "Check now" (every mode, Off included), the stale-check warning and the
+post-update recovery panel (open logs; reset `zebrad.toml` with `reset_config` while
+zebrad is stopped or failed, with the manual steps as a fallback while it runs, for the
+node that did not come back, `UpdateHealthFailure.node`, else the selected node; the
+releases page); and "Check for updates" on the dashboard's end-of-support banner once the
+halt is under 14 days away or zebrad halted. Where `UpdateInfo.can_install` is false
+(`.deb`, development builds) the UI offers "Open releases page" instead of Install.
 
 **Spawning** happens on one dedicated, long-lived OS thread (the spawner) with
 `std::process::Command`, then `tokio::process::Child::from_std`. It must not be a tokio

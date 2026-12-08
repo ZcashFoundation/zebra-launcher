@@ -7,6 +7,7 @@ use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api, app::AppState, components::node_commands::NodeCommands, format::data_change_allowed,
+    node_state::NodeState,
 };
 
 /// Whether the reset confirmation opened for `confirming` shows, and acts, while `selected` is
@@ -16,30 +17,35 @@ pub fn confirmation_open(confirming: Option<&NodeId>, selected: &NodeId) -> bool
     confirming == Some(selected)
 }
 
-/// The reset button, its confirmation and the outcome, for the selected node. The backend only
-/// resets while the node is stopped or failed, so the button is disabled otherwise. A reset
-/// bumps [`NodeState::config_changed`](crate::node_state::NodeState::config_changed) of the
-/// node; `disabled` blocks the button while the caller is busy (an edit or a save in progress).
+/// The reset button, its confirmation and the outcome, for `node`, or the selected node when
+/// it is not given. The backend only resets while the node is stopped or failed, so the button
+/// is disabled otherwise. A reset bumps [`NodeState::config_changed`] of the node; `disabled`
+/// blocks the button while the caller is busy (an edit or a save in progress).
 #[component]
-pub fn ResetConfigButton(#[prop(into, optional)] disabled: Signal<bool>) -> impl IntoView {
+pub fn ResetConfigButton(
+    #[prop(into, optional)] disabled: Signal<bool>,
+    #[prop(optional)] node: Option<NodeState>,
+) -> impl IntoView {
     let state = AppState::get();
+    // The node it resets, tracked, and untracked for the handlers.
+    let target = move || node.unwrap_or_else(|| state.node());
+    let target_untracked = move || node.unwrap_or_else(|| state.node_untracked());
     let allowed = move || {
-        state
-            .node()
+        target()
             .status
             .with(|status| data_change_allowed(&status.phase))
     };
     // The node the confirmation was opened for, and each node's reset and outcome.
     let confirming = RwSignal::new(None::<NodeId>);
     let commands = RwSignal::new(NodeCommands::<Result<String, String>>::default());
-    let busy = move || commands.with(|commands| commands.is_busy(&state.node().id()));
+    let busy = move || commands.with(|commands| commands.is_busy(&target().id()));
     let open = move || {
-        let selected = state.node().id();
+        let selected = target().id();
         confirming.with(|confirming| confirmation_open(confirming.as_ref(), &selected))
     };
 
     let reset = move |_| {
-        let node = state.node_untracked();
+        let node = target_untracked();
         let id = node.id();
         let open =
             confirming.with_untracked(|confirming| confirmation_open(confirming.as_ref(), &id));
@@ -74,7 +80,7 @@ pub fn ResetConfigButton(#[prop(into, optional)] disabled: Signal<bool>) -> impl
                     class="reset-config-start"
                     disabled=move || busy() || open() || disabled.get() || !allowed()
                     on:click=move |_| {
-                        let id = state.node_untracked().id();
+                        let id = target_untracked().id();
                         commands.update(|commands| commands.clear(&id));
                         confirming.set(Some(id));
                     }
@@ -119,7 +125,7 @@ pub fn ResetConfigButton(#[prop(into, optional)] disabled: Signal<bool>) -> impl
             </Show>
             {move || {
                 commands
-                    .with(|commands| commands.outcome(&state.node().id()).cloned())
+                    .with(|commands| commands.outcome(&target().id()).cloned())
                     .map(|result| match result {
                         Ok(text) => view! { <p class="ok reset-result">{text}</p> }.into_any(),
                         Err(text) => view! { <p class="error reset-result">{text}</p> }.into_any(),
