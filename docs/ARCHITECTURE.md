@@ -97,8 +97,9 @@ files are brought up to date and its actors started in
   ports in use, when the draft leaves them out; `assign_ports` never moves a port onto 8233
   or 18233, which stay for each network's primary listener, and never gives a P2P port one
   that zebra-network 7.0.0 refuses to dial: 8232, 18232, 18344, 8033, 18033, 16125 and
-  26125); and a data folder that is not another node's and whose state does not
-  overlap another node's, and that Zeal can write to when the user chose it
+  26125); and a data folder that is not another node's, whose state does not
+  overlap another node's, that is not in another node's own folder (removing that node
+  with its data deletes the folder whole), and that Zeal can write to when the user chose it
   (`check_chosen_dir`, as for `choose_data_dir`; the node's own folder chosen by hand
   counts as its default). The add-node dialog shows the free space where the chain would
   go, with the low-space warning for Mainnet, and its Change… picks another folder. The
