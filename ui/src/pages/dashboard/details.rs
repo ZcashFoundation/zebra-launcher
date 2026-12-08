@@ -17,8 +17,8 @@ use crate::{
         transient::Transient,
     },
     format::{
-        bytes, exit_class_text, local_date_short, local_datetime_short, pools_text, relative,
-        rough_duration, short_hash, thousands, zec_text,
+        bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, pools_text,
+        relative, rough_duration, short_hash, thousands, zec_text,
     },
     health::CHECKPOINT_NEAR_BLOCKS,
     stats_history::Sample,
@@ -67,13 +67,10 @@ pub fn eos_text(eos: &EosInfo, date: &str, now: SystemTime) -> String {
 
 /// The Last exit row: `zebrad crashed (code 101), 2 h ago`.
 pub fn exit_text(exit: &ExitInfo, now: SystemTime) -> String {
-    let code = exit.code.map_or_else(
-        || "killed by a signal".to_owned(),
-        |code| format!("code {code}"),
-    );
     format!(
-        "{} ({code}), {}",
+        "{} ({}), {}",
         exit_class_text(exit.class),
+        exit_code_text(exit),
         relative(exit.at, now)
     )
 }
@@ -622,6 +619,16 @@ mod tests {
         assert_eq!(
             exit_text(&killed, now),
             "zebrad crashed (killed by a signal), 2 h ago"
+        );
+        // A spawn that failed never ran: no signal killed it.
+        let not_spawned = ExitInfo {
+            code: None,
+            class: ExitClass::SpawnFailed,
+            ..killed.clone()
+        };
+        assert_eq!(
+            exit_text(&not_spawned, now),
+            "zebrad could not be started (no exit code), 2 h ago"
         );
         assert_eq!(restarts_text(0), None);
         assert_eq!(restarts_text(2), Some("2 this session".into()));
