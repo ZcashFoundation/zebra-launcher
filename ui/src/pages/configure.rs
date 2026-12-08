@@ -165,7 +165,7 @@ pub fn Configure() -> impl IntoView {
     // draft or rejected text typed into a field, which Discard clears first. A forbidden key
     // the draft drops is not such a draft.
     let reset_blocked = Signal::derive(move || {
-        editor.saving.get()
+        editor.saving()
             || editor.edited.get()
             || editor.has_invalid_edit()
             || editor.load.with(|load| *load == Load::Loading)
@@ -236,7 +236,7 @@ pub fn Configure() -> impl IntoView {
                         type="button"
                         class="cfg-text-toggle"
                         aria-pressed=move || editor.text_mode.get().to_string()
-                        disabled=move || editor.saving.get()
+                        disabled=move || editor.saving()
                         on:click=move |_| editor.set_text_mode(!editor.text_mode.get_untracked())
                     >
                         "Edit as text"
@@ -281,7 +281,7 @@ pub fn Configure() -> impl IntoView {
                         <button
                             type="button"
                             disabled=move || {
-                                editor.saving.get()
+                                editor.saving()
                                     || !(editor.edited.get() || editor.has_invalid_edit())
                             }
                             on:click=move |_| editor.discard()
@@ -295,7 +295,7 @@ pub fn Configure() -> impl IntoView {
                             on:click=move |_| editor.save()
                         >
                             {move || {
-                                if editor.saving.get() {
+                                if editor.saving() {
                                     "Saving…"
                                 } else {
                                     save_label(editor.restarts())
@@ -377,7 +377,7 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
                     aria-describedby=move || {
                         editor.parsed.with(Result::is_err).then_some("cfg-text-error")
                     }
-                    disabled=move || editor.saving.get()
+                    disabled=move || editor.saving()
                     prop:value=move || editor.draft.get()
                     on:input=move |event| editor.set_text(event_target_value(&event))
                 ></textarea>

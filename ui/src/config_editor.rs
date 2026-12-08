@@ -15,7 +15,7 @@
 //! counted against the saved file, so an edit made as text counts too. The outcomes of a save
 //! follow the backend's: a rollback or a conflict keeps the draft.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, NodeId, Phase};
 use leptos::{prelude::*, task::spawn_local};
@@ -361,6 +361,21 @@ fn after_apply(
     }
 }
 
+/// What a save's outcome does on the page, which now shows `now` (the selected node and its
+/// id) while the save was for `saved`: [`after_apply`] on the saved node's page; nothing on
+/// another node's, whose draft is not the one saved (the saved node's timeline has the
+/// outcome). The page stays mounted while the user picks another node during the restart.
+fn outcome_on_page<N: PartialEq>(
+    saved: &(N, NodeId),
+    now: &(N, NodeId),
+    result: Result<ApplyOutcome, ApplyError>,
+    restarted: bool,
+    keeps_draft: impl FnOnce() -> bool,
+) -> Option<(Option<Reload>, Notice)> {
+    (node_change(saved, now) == NodeChange::Same)
+        .then(|| after_apply(result, restarted, keeps_draft))
+}
+
 /// What a change of the selected node means for the editor's file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NodeChange {
@@ -422,7 +437,8 @@ pub struct ConfigEditor {
     pub edited: Memo<bool>,
     /// Why the last form edit could not be written into the draft, if it could not.
     pub render_error: RwSignal<Option<String>>,
-    pub saving: RwSignal<bool>,
+    /// The nodes whose save is under way; read it for the selected node with [`Self::saving`].
+    saving_nodes: RwSignal<HashSet<NodeId>>,
     /// The outcome of the last save or re-read: a "Saved" for a while, the rest until the next
     /// outcome or Discard.
     pub notice: Transient<Notice>,
@@ -501,7 +517,7 @@ impl ConfigEditor {
             dirty,
             edited,
             render_error: RwSignal::new(None),
-            saving: RwSignal::new(false),
+            saving_nodes: RwSignal::new(HashSet::new()),
             notice: Transient::new(),
             text_mode: RwSignal::new(false),
             last_edited: RwSignal::new(None),
@@ -517,7 +533,11 @@ impl ConfigEditor {
             match previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown)) {
                 NodeChange::Same => {}
                 NodeChange::Renamed => spawn_local(editor.reload_pending()),
-                NodeChange::Other => spawn_local(editor.reload(Reload::Replace)),
+                NodeChange::Other => {
+                    // The last outcome was the other node's.
+                    editor.notice.clear();
+                    spawn_local(editor.reload(Reload::Replace));
+                }
             }
             shown
         });
@@ -537,7 +557,7 @@ impl ConfigEditor {
             let tab = state.tab.get();
             if tab == Tab::Configure
                 && previous.is_some_and(|previous| previous != tab)
-                && !editor.saving.get_untracked()
+                && !untrack(|| editor.saving())
                 && !editor.edited.get_untracked()
                 && !untrack(|| editor.has_invalid_edit())
                 && editor.load.with_untracked(|load| *load == Load::Ready)
@@ -547,6 +567,18 @@ impl ConfigEditor {
             tab
         });
         editor
+    }
+
+    /// The selected node and its id, untracked: whose file the editor shows.
+    fn shown_untracked(self) -> (NodeState, NodeId) {
+        let node = self.state.node_untracked();
+        (node, node.id())
+    }
+
+    /// Whether the selected node's save is under way, tracked.
+    pub fn saving(self) -> bool {
+        let id = self.state.node().info.with(|info| info.id.clone());
+        self.saving_nodes.with(|saving| saving.contains(&id))
     }
 
     /// The saved file's text, tracked; empty until the first read.
@@ -627,12 +659,10 @@ impl ConfigEditor {
         // The panes stay enabled while the file is read (a reload is not a save), so an edit
         // made meanwhile must not be replaced by the fresh file.
         let draft_before = self.draft.get_untracked();
-        let node = self.state.node_untracked();
-        let asked = (node, node.id());
+        let asked = self.shown_untracked();
         let result = api::read_config(&asked.1).await;
         // Another node was picked meanwhile, or this one got another id: its own read follows.
-        let now = self.state.node_untracked();
-        if node_change(&asked, &(now, now.id())) != NodeChange::Same {
+        if node_change(&asked, &self.shown_untracked()) != NodeChange::Same {
             return;
         }
         let fresh = match result {
@@ -760,7 +790,7 @@ impl ConfigEditor {
 
     pub fn can_save(self) -> bool {
         self.load.with(|load| *load == Load::Ready)
-            && !self.saving.get()
+            && !self.saving()
             && self.dirty.get()
             && self.parsed.with(Result::is_ok)
             && self.errors.with(BTreeMap::is_empty)
@@ -778,20 +808,31 @@ impl ConfigEditor {
         };
         let text = self.draft.get_untracked();
         let restarted = untrack(|| self.restarts());
-        let node = self.state.node_untracked();
-        self.saving.set(true);
+        let saved = self.shown_untracked();
+        self.saving_nodes.update(|saving| {
+            saving.insert(saved.1.clone());
+        });
         self.notice.clear();
         spawn_local(async move {
-            let result = api::apply_config(&node.id(), text, token).await;
+            let result = api::apply_config(&saved.1, text, token).await;
             if let Ok(outcome) = &result {
-                self.state.record_config_outcome(node, outcome);
+                self.state.record_config_outcome(saved.0, outcome);
             }
-            let (reload, notice) = after_apply(result, restarted, || self.keeps_draft());
-            if let Some(reload) = reload {
-                self.reload(reload).await;
+            let page = outcome_on_page(&saved, &self.shown_untracked(), result, restarted, || {
+                self.keeps_draft()
+            });
+            if let Some((reload, notice)) = page {
+                if let Some(reload) = reload {
+                    self.reload(reload).await;
+                }
+                // Another node may have been picked during the re-read.
+                if node_change(&saved, &self.shown_untracked()) == NodeChange::Same {
+                    self.show_notice(notice);
+                }
             }
-            self.saving.set(false);
-            self.show_notice(notice);
+            self.saving_nodes.update(|saving| {
+                saving.remove(&saved.1);
+            });
         });
     }
 
@@ -1299,6 +1340,39 @@ mod tests {
             assert_eq!(
                 after_apply(Err(apply_error(kind)), true, || unreachable!("{kind:?}")),
                 (None, Notice::Failed(format!("{kind:?}")))
+            );
+        }
+    }
+
+    /// The user saves node A, then picks node B while A's zebrad restarts: A's outcome is not
+    /// B's, and B's draft is not the one A's save kept or replaced.
+    #[test]
+    fn a_saves_outcome_stays_off_another_nodes_page() {
+        let a = (0, NodeId::new("zebrad-mainnet").unwrap());
+        let b = (1, NodeId::new("zebrad-testnet").unwrap());
+        let outcomes = || {
+            [
+                Ok(ApplyOutcome::Applied),
+                Ok(ApplyOutcome::RolledBack {
+                    error: "bad port".to_owned(),
+                }),
+                Err(apply_error(ApplyErrorKind::Conflict)),
+                Err(apply_error(ApplyErrorKind::Io)),
+            ]
+        };
+        for result in outcomes() {
+            assert_eq!(
+                outcome_on_page(&a, &b, result, true, || unreachable!(
+                    "B's draft is not A's"
+                )),
+                None
+            );
+        }
+        // Back on the saved node, the outcome is treated as usual.
+        for result in outcomes() {
+            assert_eq!(
+                outcome_on_page(&a, &a, result.clone(), true, || true),
+                Some(after_apply(result, true, || true))
             );
         }
     }

@@ -182,7 +182,7 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
                 }
             })
     };
-    let disabled = move || editor.saving.get() || editor.parsed.with(Result::is_err);
+    let disabled = move || editor.saving() || editor.parsed.with(Result::is_err);
     let sections = SECTIONS
         .iter()
         .map(|section| section_view(section, editor, shown, closed))
