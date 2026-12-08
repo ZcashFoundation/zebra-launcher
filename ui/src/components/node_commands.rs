@@ -40,6 +40,16 @@ impl<T> NodeCommands<T> {
         };
     }
 
+    /// Shows `outcome` for `node` until its next command, without a command under way.
+    pub fn hold(&mut self, node: &NodeId, outcome: T) {
+        self.outcomes.insert(node.clone(), outcome);
+    }
+
+    /// Forgets `node`'s last outcome.
+    pub fn clear(&mut self, node: &NodeId) {
+        self.outcomes.remove(node);
+    }
+
     /// Whether a command for `node` is under way.
     pub fn is_busy(&self, node: &NodeId) -> bool {
         self.busy.contains(node)
@@ -93,5 +103,13 @@ mod tests {
             commands.outcome(&b).map(String::as_str),
             Some("Could not stop zebrad: no")
         );
+        // A held outcome and a cleared one stay with their node too.
+        commands.hold(&a, "Could not copy the summary".to_owned());
+        commands.clear(&b);
+        assert_eq!(
+            commands.outcome(&a).map(String::as_str),
+            Some("Could not copy the summary")
+        );
+        assert_eq!(commands.outcome(&b), None);
     }
 }

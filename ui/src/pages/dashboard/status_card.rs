@@ -13,7 +13,10 @@ use crate::{
     app::Tab,
     charts::{hhmm, phase_note, sync_summary, tz_offset_min_at, widgets::Meter},
     clipboard::copy_to_clipboard,
-    components::{reset_config::ResetConfigButton, transient::Transient, updates::CheckForUpdate},
+    components::{
+        node_commands::NodeCommands, reset_config::ResetConfigButton, transient::Transient,
+        updates::CheckForUpdate,
+    },
     format::thousands,
     health::{Action, CHECKPOINT_NEAR_BLOCKS, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
@@ -150,9 +153,9 @@ pub fn verification_note(
     }
 }
 
-/// Runs an action: the tab switches at once, the backend calls through `busy`, failing into
-/// `failure`.
-fn run_action(dash: Dash, action: Action, busy: RwSignal<bool>, failure: Transient<String>) {
+/// Runs an action: the tab switches at once, the backend calls as a command of the selected
+/// node in `commands`, a failure as its outcome.
+fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String>>) {
     let state = dash.state;
     match &action {
         Action::ShowInLogs(filter) => {
@@ -166,43 +169,34 @@ fn run_action(dash: Dash, action: Action, busy: RwSignal<bool>, failure: Transie
         }
         _ => {}
     }
-    busy.set(true);
-    failure.clear();
+    let node = state.node_untracked();
+    let id = node.id();
+    commands.update(|commands| commands.begin(&id));
     spawn_local(async move {
         let result = match &action {
-            Action::Start | Action::StartNow => state.node_untracked().start().await,
-            Action::StartKillingStale => {
-                api::start_node_killing_stale(&state.node_untracked().id()).await
-            }
-            Action::Restart => state.node_untracked().restart().await,
+            Action::Start | Action::StartNow => node.start().await,
+            Action::StartKillingStale => api::start_node_killing_stale(&id).await,
+            Action::Restart => node.restart().await,
             Action::Install => api::install_update().await,
             Action::CancelUpdate => api::cancel_update().await,
             Action::OpenLogsFolder => api::open_path(OpenTarget::LogDir, None).await,
             Action::OpenReleases => api::open_path(OpenTarget::ReleasesPage, None).await,
-            Action::OpenDataFolder => {
-                let node = state.node_untracked().id();
-                api::open_path(OpenTarget::DataDir, Some(&node)).await
-            }
+            Action::OpenDataFolder => api::open_path(OpenTarget::DataDir, Some(&id)).await,
             Action::ShowInLogs(_)
             | Action::OpenConfigure
             | Action::ResetConfig
             | Action::CheckForUpdates => Ok(()),
         };
-        if let Err(error) = result {
-            failure.hold(format!("Could not {}: {error}", action_verb(&action)));
-        }
-        busy.set(false);
+        let failure = result
+            .err()
+            .map(|error| format!("Could not {}: {error}", action_verb(&action)));
+        commands.update(|commands| commands.end(&id, failure));
     });
 }
 
 /// One action as a control: the reset and the update check bring their own components (a
 /// confirmation, a blocked state); the rest are plain buttons.
-fn action_view(
-    dash: Dash,
-    action: Action,
-    busy: RwSignal<bool>,
-    failure: Transient<String>,
-) -> AnyView {
+fn action_view(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String>>) -> AnyView {
     match action {
         Action::ResetConfig => view! { <ResetConfigButton /> }.into_any(),
         Action::CheckForUpdates => view! { <CheckForUpdate show_result=false /> }.into_any(),
@@ -211,8 +205,10 @@ fn action_view(
             view! {
                 <button
                     type="button"
-                    disabled=move || busy.get()
-                    on:click=move |_| run_action(dash, action.clone(), busy, failure)
+                    disabled=move || {
+                        commands.with(|commands| commands.is_busy(&dash.state.node().id()))
+                    }
+                    on:click=move |_| run_action(dash, action.clone(), commands)
                 >
                     {label}
                 </button>
@@ -236,13 +232,15 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
     let level = Memo::new(move |_| verdict.with(|verdict| verdict.level));
     let headline = Memo::new(move |_| verdict.with(|verdict| verdict.headline.clone()));
     let actions = Memo::new(move |_| verdict.with(|verdict| verdict.actions.clone()));
-    let busy = RwSignal::new(false);
-    let failure = Transient::<String>::new();
+    // Per node: the card stays mounted while the user picks another node.
+    let commands = RwSignal::new(NodeCommands::<String>::default());
 
     let copied = Transient::<()>::new();
     let copy = move |_| {
         let now = state.now.get_untracked();
-        let phase_since = state.node_untracked().phase_since.get_untracked();
+        let node = state.node_untracked();
+        let id = node.id();
+        let phase_since = node.phase_since.get_untracked();
         let text = verdict.with_untracked(|verdict| {
             with_health_input(state, now, phase_since, |input| {
                 summary_text(input, verdict)
@@ -252,7 +250,9 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
             match copy_to_clipboard(&text).await {
                 Ok(()) => copied.show_for((), COPIED_FOR),
                 // A failure is a sentence: it goes under the actions, not into the head line.
-                Err(error) => failure.hold(format!("Could not copy the summary: {error}")),
+                Err(error) => commands.update(|commands| {
+                    commands.hold(&id, format!("Could not copy the summary: {error}"));
+                }),
             }
         });
     };
@@ -346,13 +346,13 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
                         actions
                             .get()
                             .into_iter()
-                            .map(|action| action_view(dash, action, busy, failure))
+                            .map(|action| action_view(dash, action, commands))
                             .collect_view()
                     }}
                 </div>
                 {move || {
-                    failure
-                        .get()
+                    commands
+                        .with(|commands| commands.outcome(&state.node().id()).cloned())
                         .map(|text| view! { <p class="error dash-verdict-failure" role="alert">{text}</p> })
                 }}
             </div>
