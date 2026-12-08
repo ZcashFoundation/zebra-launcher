@@ -459,12 +459,13 @@ Applying an edit:
    listeners), metrics or health addresses and cookie auth off. It writes atomically (temp file + rename, `.bak` kept) and sets a pending-apply
    marker.
 3. If zebrad is not running (stopped, or failed and waiting for the user), the new file
-   is committed and read on the next start. Otherwise zebrad restarts gracefully and is
-   watched for 20 s. On `ConfigError` the `.bak` is restored, zebrad is restarted, and
-   the UI shows zebrad's stderr plus "rolled back". A launcher exit during the restart
-   restores the `.bak` too, since zebrad never loaded the new file. A crash mid-apply
-   rolls back on the next launch via the marker, keeping the interrupted file as
-   `zebrad.toml.abandoned`.
+   is committed and read on the next start. While zebrad is stopping the save is refused
+   (`busy`), since a restart, or a start asked for meanwhile, would run the new file with
+   no rollback. Otherwise zebrad restarts gracefully and is watched for 20 s. On
+   `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows zebrad's
+   stderr plus "rolled back". A launcher exit during the restart restores the `.bak` too,
+   since zebrad never loaded the new file. A crash mid-apply rolls back on the next
+   launch via the marker, keeping the interrupted file as `zebrad.toml.abandoned`.
 
 `reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one

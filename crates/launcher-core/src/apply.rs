@@ -3,8 +3,9 @@
 //!
 //! [`config::begin_apply_with_managed`] writes the file with a rollback
 //! marker; this module decides what happens next. When zebrad is not active
-//! the file is committed and waits for the next start. Otherwise zebrad is
-//! stopped and started with the new file: a start that fails as a
+//! the file is committed and waits for the next start; while it is stopping
+//! the save is refused, since a restart may start it right after. Otherwise
+//! zebrad is stopped and started with the new file: a start that fails as a
 //! configuration error restores the previous file and starts zebrad again
 //! with it; a supervisor that shut down (the launcher is exiting) restores
 //! the previous file too, since zebrad never loaded the new one; any other
@@ -82,6 +83,17 @@ fn closed_error() -> ApplyError {
     )
 }
 
+/// zebrad is stopping. A restart starts it again right after the stop, and
+/// so does a start asked for meanwhile, with whatever file is then saved and
+/// without a rollback if zebrad refuses it; a stop the user asked for leaves
+/// it stopped. The save cannot tell which, so it waits for the stop.
+fn stopping_error() -> ApplyError {
+    apply_error(
+        ApplyErrorKind::Busy,
+        "zebrad is stopping; save again once it has stopped",
+    )
+}
+
 /// The supervisor refused to stop zebrad.
 fn stop_error(err: SupervisorError) -> ApplyError {
     match err {
@@ -115,7 +127,9 @@ async fn blocking<T: Send + 'static>(
 /// are set to the launcher's values before the file is checked and written.
 /// When zebrad is not running (stopped, or failed and waiting for the user)
 /// the file is saved and the outcome is [`ApplyOutcome::Applied`]; zebrad
-/// reads it on its next start. Otherwise zebrad is restarted, waiting up to
+/// reads it on its next start. While zebrad is stopping, which may be the
+/// first half of a restart, the save is refused with
+/// [`ApplyErrorKind::Busy`]. Otherwise zebrad is restarted, waiting up to
 /// `start_timeout` for it to accept the file: if it refuses the file as a
 /// configuration error, the previous file is restored, zebrad is started
 /// with it, and the outcome is [`ApplyOutcome::RolledBack`] with zebrad's
@@ -134,6 +148,9 @@ pub async fn apply_and_restart<N: ApplyNode>(
     keys: &ManagedKeys,
     start_timeout: Duration,
 ) -> Result<ApplyOutcome, ApplyError> {
+    if node.phase() == Phase::Stopping {
+        return Err(stopping_error());
+    }
     let pending = {
         let (paths, keys) = (paths.clone(), keys.clone());
         blocking(move || config::begin_apply_with_managed(&paths, &text, &token, &keys))
@@ -141,8 +158,15 @@ pub async fn apply_and_restart<N: ApplyNode>(
             .map_err(edit_error)?
     };
 
-    // A stopping zebrad is left stopped: the file waits for the next start.
-    if !node.phase().is_active() {
+    let phase = node.phase();
+    // zebrad began stopping while the file was written.
+    if phase == Phase::Stopping {
+        blocking(move || pending.rollback())
+            .await?
+            .map_err(io_error)?;
+        return Err(stopping_error());
+    }
+    if !phase.is_active() {
         blocking(move || pending.commit())
             .await?
             .map_err(io_error)?;
@@ -240,6 +264,10 @@ mod tests {
     /// scripted start outcomes are read by an atomic index. No locks.
     struct ScriptedNode {
         phase: watch::Sender<Phase>,
+        /// Phases `phase` reports first, one per read, before the watched
+        /// one: a phase that changes between two reads.
+        reads: Vec<Phase>,
+        read: AtomicUsize,
         starts: Vec<StartOutcome>,
         started: AtomicUsize,
         stopped: AtomicUsize,
@@ -253,6 +281,8 @@ mod tests {
         fn new(phase: Phase, starts: Vec<StartOutcome>) -> Self {
             Self {
                 phase: watch::Sender::new(phase),
+                reads: Vec::new(),
+                read: AtomicUsize::new(0),
                 starts,
                 started: AtomicUsize::new(0),
                 stopped: AtomicUsize::new(0),
@@ -282,7 +312,11 @@ mod tests {
 
     impl ApplyNode for ScriptedNode {
         fn phase(&self) -> Phase {
-            self.phase.borrow().clone()
+            let read = self.read.fetch_add(1, Ordering::SeqCst);
+            self.reads
+                .get(read)
+                .cloned()
+                .unwrap_or_else(|| self.phase.borrow().clone())
         }
 
         async fn stop(&self) -> Result<(), SupervisorError> {
@@ -393,7 +427,6 @@ mod tests {
             Phase::Failed {
                 class: ExitClass::Crash,
             },
-            Phase::Stopping,
         ] {
             let (_dir, paths, keys, original) = setup();
             let node = ScriptedNode::new(phase.clone(), vec![]);
@@ -412,6 +445,39 @@ mod tests {
             .await
             .expect_err("stale token");
         assert_eq!(err.kind, ApplyErrorKind::Conflict);
+    }
+
+    /// A stopping zebrad may start again right after: a restart stops it
+    /// and starts it, and a start asked for meanwhile waits for the stop. A
+    /// save then is refused, file untouched, rather than kept untried: zebrad
+    /// would start with it, and nothing would roll back a file it refuses.
+    #[tokio::test]
+    async fn a_save_while_zebrad_is_stopping_is_refused() {
+        let (_dir, paths, keys, original) = setup();
+        let node = ScriptedNode::new(Phase::Stopping, vec![StartOutcome::ConfigError]);
+        let err = apply(&paths, &node, &keys, &original)
+            .await
+            .expect_err("refused while stopping");
+        assert_eq!(err.kind, ApplyErrorKind::Busy, "{err}");
+        assert_eq!((node.stops(), node.starts()), (0, 0));
+        assert_eq!(file(&paths), original.text);
+        assert!(!paths.pending_apply_marker().exists());
+        assert!(!paths.zebrad_config_backup().exists());
+    }
+
+    /// zebrad starts stopping while the new file is being written: the
+    /// file is put back and the save refused, as above.
+    #[tokio::test]
+    async fn a_save_that_zebrad_starts_stopping_during_is_undone() {
+        let (_dir, paths, keys, original) = setup();
+        let mut node = ScriptedNode::new(Phase::Stopping, vec![StartOutcome::ConfigError]);
+        node.reads = vec![Phase::Running];
+        let err = apply(&paths, &node, &keys, &original)
+            .await
+            .expect_err("refused while stopping");
+        assert_eq!(err.kind, ApplyErrorKind::Busy, "{err}");
+        assert_eq!((node.stops(), node.starts()), (0, 0));
+        assert_restored(&paths, &original);
     }
 
     #[tokio::test]

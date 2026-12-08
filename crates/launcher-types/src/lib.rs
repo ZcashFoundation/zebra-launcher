@@ -944,7 +944,8 @@ pub enum ApplyErrorKind {
     /// Reading or writing the file failed.
     Io,
     /// The node data is being changed (the data directory, an import or a
-    /// deletion of the state); try again when that has finished.
+    /// deletion of the state), or zebrad is stopping; try again when that has
+    /// finished.
     Busy,
     /// The launcher is shutting down, so zebrad could not be restarted.
     Closed,

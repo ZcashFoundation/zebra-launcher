@@ -242,10 +242,11 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 ///
 /// `token` is the one `read_config` returned. When the node is not running
 /// (stopped, or failed and waiting for the user) the file is saved and the
-/// outcome is `applied`; zebrad reads it on its next start. Otherwise zebrad
-/// is restarted: if it refuses the file as a configuration error, the
-/// previous file is restored, zebrad is started with it, and the outcome is
-/// `rolled_back` with zebrad's message. A launcher exit during the restart
+/// outcome is `applied`; zebrad reads it on its next start. While zebrad is
+/// stopping the save is refused (`busy`). Otherwise zebrad is restarted: if
+/// it refuses the file as a configuration error, the previous file is
+/// restored, zebrad is started with it, and the outcome is `rolled_back` with
+/// zebrad's message. A launcher exit during the restart
 /// restores the previous file too (error `closed`). Any other start failure
 /// keeps the new file (zebrad got past loading it) and shows up in the
 /// status. Rejections leave the file unchanged.
