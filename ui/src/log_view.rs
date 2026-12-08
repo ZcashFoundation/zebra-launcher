@@ -76,11 +76,9 @@ impl LogBuffer {
     /// The lines that pass `filter`, with a [`LogEntry::Gap`] wherever `seq` jumps between two
     /// buffered lines or the backend sent a gap marker ([`LogLine::is_gap_marker`]).
     pub fn entries(&self, filter: &LogFilter) -> Vec<LogEntry> {
-        let needle = filter.text.trim().to_lowercase();
+        let mut shown = Shown::new(filter);
         let mut entries = Vec::new();
         let mut previous_seq: Option<u64> = None;
-        // Continuation lines (no level) follow the visibility of the line they continue.
-        let mut parent_visible = true;
         for line in &self.lines {
             if line.is_gap_marker() {
                 // The marker takes the seq of the last dropped line, so it and any jump in
@@ -106,26 +104,49 @@ impl LogBuffer {
             }
             previous_seq = Some(line.seq);
 
-            let shown = match (line.stream, line.level) {
-                // stderr and launcher lines are always worth seeing, whatever their level or
-                // target.
-                (LogStream::Stderr | LogStream::Launcher, _) => true,
-                (LogStream::Stdout, Some(level)) => {
-                    let level_ok = filter.min_level.is_none_or(|min| level >= min);
-                    let target_ok = filter
-                        .target
-                        .as_deref()
-                        .is_none_or(|wanted| line.target.as_deref() == Some(wanted));
-                    parent_visible = level_ok && target_ok;
-                    parent_visible
-                }
-                (LogStream::Stdout, None) => parent_visible,
-            };
-            if shown && (needle.is_empty() || matches_text(line, &needle)) {
+            if shown.line(line) {
                 entries.push(LogEntry::Line(line.clone()));
             }
         }
         entries
+    }
+}
+
+/// Which lines pass a filter, asked line by line in `seq` order.
+struct Shown<'a> {
+    filter: &'a LogFilter,
+    needle: String,
+    // Continuation lines (no level) follow the visibility of the line they continue.
+    parent_visible: bool,
+}
+
+impl<'a> Shown<'a> {
+    fn new(filter: &'a LogFilter) -> Self {
+        Self {
+            filter,
+            needle: filter.text.trim().to_lowercase(),
+            parent_visible: true,
+        }
+    }
+
+    fn line(&mut self, line: &LogLine) -> bool {
+        let filter = self.filter;
+        let shown = match (line.stream, line.level) {
+            // stderr and launcher lines are always worth seeing, whatever their level or
+            // target.
+            (LogStream::Stderr | LogStream::Launcher, _) => true,
+            (LogStream::Stdout, Some(level)) => {
+                let level_ok = filter.min_level.is_none_or(|min| level >= min);
+                let target_ok = filter
+                    .target
+                    .as_deref()
+                    .is_none_or(|wanted| line.target.as_deref() == Some(wanted));
+                self.parent_visible = level_ok && target_ok;
+                self.parent_visible
+            }
+            (LogStream::Stdout, None) => self.parent_visible,
+        };
+        shown && (self.needle.is_empty() || matches_text(line, &self.needle))
     }
 }
 
