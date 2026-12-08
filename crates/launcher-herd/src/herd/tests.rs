@@ -286,6 +286,56 @@ fn past_probation_a_falling_progress_changes_no_state() {
 }
 
 #[test]
+fn a_node_far_behind_whose_tip_moves_between_rounds_is_catching_up() {
+    // The actor runs a round on every tip change and every 5 s: a syncing node's tip changes
+    // at its own 5 s poll, so it is unchanged in every other round.
+    let grow_far = |herd: &mut Harness, elapsed: u64| {
+        if (elapsed / 5).is_multiple_of(2) {
+            let height = herd.height(2);
+            herd.chain.put(&id(2), 0, height + 20);
+        }
+    };
+
+    // Stuck far below the others, then syncing again.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(30);
+    herd.chain.put(&id(0), 0, H + 1_500);
+    herd.chain.put(&id(1), 0, H + 1_500);
+    let view = herd.run(150);
+    assert!(
+        matches!(relation(&view, 2), Relation::Stalled { .. }),
+        "{:?}",
+        relation(&view, 2)
+    );
+    let view = herd.run_with(120, grow_far);
+    assert!(
+        matches!(
+            relation(&view, 2),
+            Relation::CatchingUp {
+                same_chain: Some(true),
+                ..
+            }
+        ),
+        "{:?}",
+        relation(&view, 2)
+    );
+    assert_eq!(view.node(&id(2)).unwrap().level, Level::Neutral);
+    assert_ne!(view.level, Level::Problem);
+
+    // Falling 1,500 blocks behind at once while it syncs.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(30);
+    herd.chain.put(&id(0), 0, H + 1_500);
+    herd.chain.put(&id(1), 0, H + 1_500);
+    let view = herd.run_with(120, grow_far);
+    assert!(
+        matches!(relation(&view, 2), Relation::CatchingUp { .. }),
+        "{:?}",
+        relation(&view, 2)
+    );
+}
+
+#[test]
 fn a_fork_is_found_and_named_with_its_height() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
     herd.run(10);

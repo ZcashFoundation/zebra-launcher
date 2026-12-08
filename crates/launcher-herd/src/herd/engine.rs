@@ -68,6 +68,8 @@ struct Memory {
     /// When its tip last changed, and the main branch's top height then.
     tip_since: Duration,
     main_at_tip: u32,
+    /// When its tip last moved from one it had before: not set when it is first seen.
+    moved_at: Option<Duration>,
     /// Since when it has been more than the tolerance behind.
     behind_since: Option<Duration>,
     /// Probation: when this run was first seen, whether it was already within tolerance
@@ -201,6 +203,9 @@ impl Engine {
                         memory.ran = true;
                         memory.in_run = true;
                         if new_tip {
+                            if memory.tip.is_some() {
+                                memory.moved_at = Some(now.mono);
+                            }
                             memory.tip_since = now.mono;
                             memory.main_at_tip =
                                 top_height.unwrap_or_else(|| tip.as_ref().map_or(0, |t| t.height));
@@ -229,16 +234,22 @@ impl Engine {
                 }
             })
             .collect();
-        // Far below the others while its tip moves: catching up, unless it is stuck.
+        // Far below the others while its tip moves: catching up, unless it is stuck. Its tip
+        // changes at its own poll, not in every round, so it moves while its tip changed
+        // within the stall time; past it, it may be stalled.
         let highest = members
             .iter()
             .filter_map(|member| member.tip.as_ref().map(|tip| tip.height))
             .max()
             .unwrap_or(0);
+        let spacing = target_spacing(self.network, top_height.unwrap_or(highest));
+        let stall = Thresholds::new(self.network, self.meter.effective(spacing)).stall;
         for member in &mut members {
             if let Lane::Near(tip, progress) = &member.lane {
                 let memory = &self.memory[&member.id];
-                let moving = memory.tip_since == now.mono;
+                let moving = memory
+                    .moved_at
+                    .is_some_and(|at| now.mono.saturating_sub(at) < stall);
                 let stuck = matches!(memory.shown, Some(Relation::Stalled { .. }));
                 if highest - tip.height > MAX_REORG && moving && !stuck {
                     member.lane = Lane::Catching(tip.clone(), *progress);

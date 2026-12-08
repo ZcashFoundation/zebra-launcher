@@ -558,7 +558,7 @@ current numbers. Excluded applies at once.
 | State | When | Shown as | Level |
 | --- | --- | --- | --- |
 | Excluded | stopped, starting, restarting or stats stale (both still counted in n), halted at its end of support, on another network, a service or a seeder, or not counted | "not checking (stopped)" | none |
-| CatchingUp | not through probation yet: progress below 0.9999, or not yet within 2 blocks of the top for 2 min straight; or more than 1,000 blocks behind while its tip moves. A Stalled node stays Stalled however far behind it falls. A restart resets probation; a node already within 2 blocks when Zeal first sees it needs only 10 s | "catching up 34 % · same chain" | none; a problem if its placement read shows another chain ("another network or a damaged database") |
+| CatchingUp | not through probation yet: progress below 0.9999, or not yet within 2 blocks of the top for 2 min straight; or more than 1,000 blocks behind while its tip moves (it changed within the last 5 S). A Stalled node stays Stalled however far behind it falls. A restart resets probation; a node already within 2 blocks when Zeal first sees it needs only 10 s | "catching up 34 % · same chain" | none; a problem if its placement read shows another chain ("another network or a damaged database") |
 | InAgreement | on the main branch, within 2 blocks of its top | "agrees", "1 block behind" | ok |
 | Racing | off the main branch, where the longer side is 1 block past the fork point at any age, or 2 blocks for less than 3 S | "agrees"; the event log says "competing block at H (normal)" | ok |
 | Lagging | past probation, on the main branch, more than 2 blocks behind for 4 S, and still advancing | "15 blocks behind" | attention; a problem at more than 12 behind for 12 S |
