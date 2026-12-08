@@ -8,8 +8,7 @@
 //! the computer's resources, without an id ([`events::MACHINE_RESOURCES`]).
 //! Logs can arrive by the thousand per second, so they go through a
 //! `tauri::ipc::Channel` in batches, one subscription per node.
-//! The explorer's live state is an event too ([`events::EXPLORER_LIVE`]), at most four a
-//! second, and so is each network's herd ([`events::HERD`]), at most once a second per
+//! Each network's herd is an event too ([`events::HERD`]), at most once a second per
 //! network.
 
 use std::{
@@ -25,9 +24,7 @@ use launcher_core::{
     registry::{NodeHandle, NodeSummary, RegistryHandle},
     supervisor::LogSubscription,
 };
-use launcher_types::{
-    LogLine, MachineResources, NodeEvent, NodeId, NodeInfo, events, explorer::ExplorerLiveEvent,
-};
+use launcher_types::{LogLine, MachineResources, NodeEvent, NodeId, NodeInfo, events};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime, async_runtime::JoinHandle, ipc::Channel};
 use tokio::{
@@ -199,23 +196,6 @@ async fn forward_watch<R: Runtime, T: Clone + Serialize>(
     }
 }
 
-/// The shortest time between two [`events::EXPLORER_LIVE`] events: a reorganisation or a node
-/// that stops can change several things in a row.
-pub const EXPLORER_LIVE_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Emits [`events::EXPLORER_LIVE`] (the node and its explorer's live state) now and on every
-/// change, at most once per [`EXPLORER_LIVE_INTERVAL`], until the explorer ends.
-pub fn forward_explorer_live<R: Runtime>(
-    app: AppHandle<R>,
-    rx: watch::Receiver<ExplorerLiveEvent>,
-) {
-    tauri::async_runtime::spawn(throttle(rx, EXPLORER_LIVE_INTERVAL, move |event| {
-        if let Err(err) = app.emit(events::EXPLORER_LIVE, event) {
-            tracing::warn!(%err, "could not emit explorer_live to the UI");
-        }
-    }));
-}
-
 /// Sends the watch's value now and after every change, waiting `interval` after each send: the
 /// latest value always arrives, and the ones in between may not.
 pub async fn throttle<T: Clone>(
@@ -374,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explorer_events_are_throttled_and_end_on_the_latest() {
+    async fn throttled_events_end_on_the_latest() {
         let (tx, rx) = watch::channel(0u32);
         let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(throttle(rx, Duration::from_millis(100), move |value| {

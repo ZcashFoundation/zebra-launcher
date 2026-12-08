@@ -96,7 +96,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>, state: &AppState, held: bool) -> Pu
         Arc::new(Host { app: app.clone() }),
     );
     // The actor, its forwarders and the first node's follower are Tokio tasks, and the setup
-    // hook runs outside the runtime: spawn them inside it, as the explorer does.
+    // hook runs outside the runtime: spawn them inside it.
     let services = tauri::async_runtime::block_on(async move {
         // The registry always holds a node, and PS1 serves from the first.
         let first = registry

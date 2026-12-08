@@ -16,13 +16,11 @@ use crate::{
 };
 
 /// The tabs a node offers: Configure and Docs belong to a zebrad node's own release, so other
-/// kinds have neither; the Explorer is for the kinds that keep the chain and answer zebrad's RPC
-/// ([`NodeKind::has_explorer`]).
+/// kinds have neither.
 fn node_tabs(kind: NodeKind) -> Vec<Tab> {
     Tab::NODE
         .into_iter()
         .filter(|tab| kind == NodeKind::Zebrad || !matches!(*tab, Tab::Configure | Tab::Docs))
-        .filter(|tab| kind.has_explorer() || *tab != Tab::Explorer)
         .collect()
 }
 
@@ -30,7 +28,7 @@ fn node_tabs(kind: NodeKind) -> Vec<Tab> {
 pub fn HerdHeader() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
-    // A node without a Configure, Docs or Explorer tab shows its dashboard when picked from it.
+    // A node without a Configure or Docs tab shows its dashboard when picked from it.
     Effect::new(move |_| {
         let kind = state.node().info.with(|info| info.kind);
         if !node_tabs(kind).contains(&state.tab.get()) && state.tab.get().is_node_tab() {
@@ -146,7 +144,6 @@ mod tests {
             [
                 Tab::Dashboard,
                 Tab::Logs,
-                Tab::Explorer,
                 Tab::Configure,
                 Tab::Docs,
                 Tab::NodeSettings
@@ -154,7 +151,7 @@ mod tests {
         );
         assert_eq!(
             node_tabs(NodeKind::Zakura),
-            [Tab::Dashboard, Tab::Logs, Tab::Explorer, Tab::NodeSettings]
+            [Tab::Dashboard, Tab::Logs, Tab::NodeSettings]
         );
         assert_eq!(
             node_tabs(NodeKind::Zaino),

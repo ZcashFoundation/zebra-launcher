@@ -815,14 +815,3 @@ pub fn open_signup<R: Runtime>(app: AppHandle<R>, provider: DnsProvider) -> Resu
         DnsProvider::Manual => Err("a name kept by hand has no sign-up page".into()),
     }
 }
-
-/// One request to the block explorer of `node` (docs/EXPLORER.md). Rejects with an
-/// [`ExplorerError`](launcher_types::explorer::ExplorerError).
-#[tauri::command]
-pub async fn explorer(
-    explorer: State<'_, launcher_core::explorer::ExplorerHandle>,
-    node: launcher_types::NodeId,
-    call: launcher_types::explorer::ExplorerCall,
-) -> Result<launcher_types::explorer::ExplorerReply, launcher_types::explorer::ExplorerError> {
-    explorer.call(&node, call).await
-}

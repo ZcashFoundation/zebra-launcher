@@ -64,7 +64,6 @@ const COMMANDS: &[&str] = &[
     "rebuild_public_index",
     "delete_public_index",
     "open_signup",
-    "explorer",
 ];
 
 const LIB_RS: &str = "src/lib.rs";

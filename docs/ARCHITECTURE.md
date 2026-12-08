@@ -16,7 +16,7 @@ kept as the historical design record; where the two differ, this file describes 
 +-------------------------------- Zeal (one process) --------------------------------+
 |                                                                                    |
 |  ui/  Leptos CSR (wasm) --- invoke / Channel<Vec<LogLine>> ---> src-tauri/         |
-|   |   Dashboard, Logs, Docs, Explorer, Grafana, Configure, Settings  commands,     |
+|   |   Dashboard, Logs, Docs, Grafana, Configure, Settings            commands,     |
 |   |                                                              tray, updater,    |
 |   +-- <iframe> Grafana or local Docs assets (sandboxed, no IPC)      exit          |
 |                                                                      v             |
@@ -24,7 +24,7 @@ kept as the historical design record; where the two differ, this file describes 
 |    node registry: the node list, settings actor, one runtime per node:             |
 |      supervisor actor  <-- mpsc<Command>     watch<Status> -->                     |
 |        | log ring + broadcast<LogLine>       config, RPC monitor, metrics poller   |
-|        |                                     explorer actor (reads on request)     |
+|        |                                                                           |
 |        v                                                                           |
 |      spawner thread (std::process::Command, PDEATHSIG / Job Object)                |
 +--------|---------------------------------------------------------------------------+
@@ -33,7 +33,6 @@ kept as the historical design record; where the two differ, this file describes 
    zebrad (sidecar "zeal-zebrad[-beta|-nightly]"), one process per node;
    the first node's ports:
        RPC      127.0.0.1:8232  <-- cookie-auth JSON-RPC poll every 5 s (status strip)
-                                <-- the explorer's reads, while its pages ask
        metrics  127.0.0.1:9999  <-- Prometheus <-- Grafana 127.0.0.1:3000 (optional)
        P2P      [::]:8233
 ```
@@ -43,11 +42,10 @@ kept as the historical design record; where the two differ, this file describes 
 | Path | Role |
 | --- | --- |
 | `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, the zingod pins, errors). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/explorer-model` | The block explorer's pure model: zebrad's response shapes, the block ledger and shielded budget, network upgrade heights, the search classifier, the pages' views and a synthetic chain for the mock and tests. serde only; builds natively and to wasm. |
 | `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, resource samplers, paths, end-of-support, install kind, and zingod's adapter (`zingod`: the configuration writer, the command line, the reader). |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
 | `crates/launcher-core/src/bin/fake-zingod.rs` | Scripted stand-in for zingod: `-c FILE start` with zingod's lines, `/status`, h2c `GetLightdInfo` and `GetLatestBlock`, and its scenarios (`FAKE_ZINGOD_MODE`). Used by the zingod tests and installed as the development `zeal-zingod` on Linux. `fake/chain.rs` holds the block hashes it shares with fake-zebrad. |
-| `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the public services' (the setup's plan, pauses, the front door's mode, evidence ages, the wallet check, zingod's start, stall, disk and cross-check rules) and the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words). Native and wasm, no I/O; the UI's mock runs it too. |
+| `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the public services' (the setup's plan, pauses, the front door's mode, evidence ages, the wallet check, zingod's start, stall, disk and cross-check rules) and the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
 | `crates/launcher-gateway` | The front door: the TLS server a public service faces the internet through. tokio, rustls with ring, socket2 and h2 only. |
 | `crates/launcher-public` | The public services without Tauri: the service actor, ACME, dynamic DNS, the network checks, the keychain, the self-tests, and the `ZingodRunner`. |
 | `src-tauri` | Thin Tauri 2.12 app: commands, the `Channel` bridge, per-channel sidecar and offline documentation resources, tray, updater, exit flow, capabilities. |
@@ -292,19 +290,6 @@ the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
 `get_node_details`, `get_metrics`, `get_node_resources`) and subscribes to its log, which streams the retained
 history before live lines, so logs need no snapshot request. An event for a node the list
 has not brought yet is dropped; that node's snapshots cover it.
-
-**Explorer IPC.** The block explorer has one command and one event. `explorer {node,
-call}` takes an `ExplorerCall` (an `ExplorerRequest`: `Status`, `Interest`, `Chain
-{with_fees}`, `Block`, `BlockTxs`, `Tx`, `Resolve`, `Card` or `Prefetch`, and `trace`) and
-answers an `ExplorerReply` (the `ChainView` it was read against, the `ExplorerResponse`, and
-with `trace` the reads it took, for Show RPC), or rejects with an `ExplorerError {kind,
-message}`. The Chain page first answers without the fees of rows whose coinbases are not read
-yet (`fees_pending`), then the UI asks `with_fees`; a big block's rows (`BlockTxs`) do the
-same with the outputs they spend. `Prefetch` answers at once and reads behind the answer. `explorer_live`
-carries an `ExplorerLiveEvent {node, live}` when the explorer's state (not running, syncing,
-at the tip, zebrad still on the other network), tip, tip time or last reorganisation changes, at most
-every 250 ms, and always the latest value. Its snapshot is the `Status` request, which the
-UI sends for a node it has no news of yet.
 An event that arrives while a snapshot request is in flight is newer than the snapshot,
 so the UI drops a node's snapshot once an event of the same kind has arrived for that
 node, the list snapshot once a `nodes` event has, and the resource snapshots once an event
@@ -774,8 +759,7 @@ volume: "Disk almost full"; `=low`, 12 GB: "Disk space low"), `?lowmem` (4 % of 
 available, with `?backfill`: "Memory nearly exhausted"; with `?crashloop` zebrad is killed by
 signal 9; `=low`, 8 %: "Memory low"; `=commit`, Windows' commit charge at 96 %; `=restart`,
 an 8 GiB computer, so Restart is offered) and `?nofit` (40 GB free beside the state while
-syncing Mainnet: "The chain may not fit"). The Explorer's
-chains come from `?attip`, `?tip=<h>`, `?explorer=slow|empty|nobi|big` and `?reorg`. The herd's
+syncing Mainnet: "The chain may not fit"). `?attip` and `?tip=<h>` put zebrad at the tip. The herd's
 agreement comes from `?herd&agree` and `&agree=behind|stall|fork|race|split|impl|channels|
 restart|deepfork|silent|herdstall|replaced|pair|otherchain` (see [The herd](#the-herd)).
 
@@ -819,8 +803,9 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   10 s debounce across two rounds. The herd is off (fewer than two witnesses), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
-  NU7, 25 s from it, from explorer-model's activation heights), measured as S_eff between S and
-  3 S once 30 blocks arrived; Testnet races up to 6 blocks and stalls only at attention.
+  NU7, 25 s from it, from zebrad 7.0.0's activation heights in `herd/upgrades.rs`),
+  measured as S_eff between S and 3 S once 30 blocks arrived; Testnet races up to 6 blocks
+  and stalls only at attention.
   zebrad on every channel and Zakura are witnesses; a split that lines up with families
   (zebrad's channels count as families) reads as implementations that disagree. A round asks
   at most 64 probes; answers more than 1,000 blocks below a tip outlive it.
@@ -990,73 +975,6 @@ listed in PUBLIC-SERVICES.md ("PS1 as built", "Z3 as built").
   `<first node data>/zingod/<network>/` (`indexes/`, `state/`, `home/`), and in an AppImage
   the binary's copy in `<app data>/sidecar/zingod/<Zeal version>/`
   (`sidecar::resolve(paths, Sidecar::Zingod)`).
-
-## Block explorer
-
-The Explorer tab is a block explorer over the node's own RPC: nothing it shows comes from
-anywhere else, and nothing searched leaves the computer. [EXPLORER.md](EXPLORER.md) is its
-design; phases P0, P1 and P2 are built, and its "Built so far" section lists where the code
-differs.
-
-- **Backend.** `launcher-core/src/explorer.rs` spawns one actor (`ExplorerHandle`, Tauri
-  state of its own, started in `src-tauri/src/explorer.rs`) for the node that is first in the
-  registry when Zeal starts, and answers that node's own id only. If that node is removed, no
-  node has an Explorer until the next launch. Other nodes get explorers in EXPLORER.md's P6,
-  and until then their ids are answered "the Explorer reads only the node that was first when
-  Zeal started". When the node's
-  network changes while zebrad runs, zebrad keeps the old one until its next start: the
-  actor then publishes `LiveState::OtherNetwork` and reads nothing. Whenever the chain the
-  actor holds is not the node's network, running or stopped, it publishes no tip, tip time
-  or reorganisation, so no page shows the other network's chain under the node. When that
-  chain changes, a read still under way fails, and its answer is dropped when it comes.
-  The actor owns, without locks, the source (`RpcSource` over an `OwnedSession`, rebuilt
-  when `rpc_addr` or `started_at` changes), the `ChainIndex`, a byte-weighted LRU (64 MiB;
-  8 MiB after 10 minutes hidden), the reads in flight and the scheduler. Reads run as
-  tasks that hold semaphore permits (six, four while the node syncs; a heavy read, `getblock`
-  at verbosity 3, takes three; the reads of pages and of the tip follower first, the newest
-  first, and prefetches, hover cards and the Chain page's coinbases in what is left), their
-  results come back over a channel, and reads of one key merge. `assemble.rs` builds each
-  page from explorer-model's views, and `source.rs` names every RPC method in a closed
-  `ReadCall`, so nothing from IPC picks a method.
-- **Transaction detail.** The outputs a transaction's inputs spend come from its block at
-  verbosity 3, cached whole by hash, or from the earlier transactions (16 at once, the rest
-  on request, also when a read failed). A block of up to 256 transactions and 512 KB is read
-  whole for its table, which brings every fee; a bigger one, or one whose size zebrad does
-  not report, row by row, its rows' fees in a second ask whose reads wait on the prefetch
-  lane. A request with `trace` has a channel of its own on which each read it takes reports
-  its method, parameters as sent, time, size, whether the cache answered and how it ended
-  (answered, not found, an error, no answer); the cookie is never part of it.
-- **Reads only when asked.** Nothing is read until a page asks, and the pages ask only
-  once the tab has been opened. The UI sends `Interest` when the tab or the document is
-  shown or hidden; while shown and at the tip, the actor polls `getbestblockheightandhash`
-  every 2 s and follows the tip, finds a reorganisation's fork with at most ten
-  `getblockhash`, and bumps the epoch. Hashes and headers above the final 1,000 blocks are
-  trusted for 10 s after a tip check.
-- **Privacy.** The actor logs a read's method, duration and outcome, never a hash, txid,
-  height or query; a test captures the logs to check. Keys and recovery phrases pasted
-  into the search are refused by the classifier, in the UI before anything is sent and
-  again in the backend.
-- **UI.** `ui/src/explorer.rs` is the shell (back and forward, the search box, the source
-  line with Show RPC, one banner and the hover card) and `ui/src/explorer/` holds the pages
-  (Chain, Block, Transaction, Search), their parts, text and per-node state: the Block page's
-  transactions on a virtual list (`virtual_list.rs`, slots reused as it scrolls, rows read
-  as they come into view, one Tab stop with an active row), a transaction's flow (V6) drawn as SVG from explorer-model's
-  `flow` layout (`flow_diagram.rs`), and hover cards (`cards.rs`); `ui/styles/explorer.css`
-  uses the `--pool-*` colour tokens. The tab is offered for nodes that keep the chain
-  (`NodeKind::has_explorer`), and amounts are in ZEC, or TAZ on Testnet, or in zatoshis, with
-  times local, UTC or Unix: the source line's toggles, kept in `localStorage`
-  (`ui/src/explorer/prefs.rs`) as the Grafana page keeps its pickers.
-- **Mock.** `ui/src/mock/explorer.rs` answers the same requests from explorer-model's
-  synthetic chain, reading it as the backend reads zebrad and naming each read as its RPC
-  call (`mock/explorer/reads.rs`), for the first node only as the backend does (`?herd`'s
-  other nodes get its answer), and the dashboard's details read the same chain. Every
-  transparent input of the synthetic chain spends an output it has, so fees worked out from
-  spent outputs are the ones paid, and every transaction pays ZIP 317's fee for its logical
-  actions but one in every hundredth block; `?explorer=big` adds 4,600 transactions to every
-  tenth block, and `?rowsfail` fails the first read of some pages of its rows. The mock's
-  zebrad reports
-  its node's network as it was at its start, so a network change shows `OtherNetwork` until
-  a restart, which gives a new chain on the new network.
 
 ## Updater (opt-in)
 

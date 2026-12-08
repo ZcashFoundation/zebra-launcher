@@ -1,6 +1,6 @@
 //! Block spacing and the time rules that follow from it (docs/HERD.md, Block spacing and
 //! thresholds). S is the target spacing at the herd's top: 75 s before NU7, 25 s from it
-//! (explorer-model's activation heights, zebrad 7.0.0's). Every time rule uses S_eff, the
+//! (zebrad 7.0.0's activation heights, [`super::upgrades`]). Every time rule uses S_eff, the
 //! measured spacing held between S and 3 S, so a slow stretch after NU7 or a drop in hash
 //! power does not read as a stall.
 

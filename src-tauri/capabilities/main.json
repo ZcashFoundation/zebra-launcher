@@ -56,7 +56,6 @@
     "allow-forget-public-service",
     "allow-rebuild-public-index",
     "allow-delete-public-index",
-    "allow-open-signup",
-    "allow-explorer"
+    "allow-open-signup"
   ]
 }

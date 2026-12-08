@@ -159,7 +159,7 @@ fn scenario() -> Option<Agree> {
 fn top_zero() -> u32 {
     mock()
         .flags
-        .at_tip()
+        .tip
         .and_then(|height| u32::try_from(height).ok())
         .unwrap_or(0)
 }

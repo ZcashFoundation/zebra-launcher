@@ -15,7 +15,6 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub mod explorer;
 mod health;
 pub mod herd;
 mod nodes;
@@ -72,9 +71,6 @@ pub mod events {
     /// A public service's state changed: one
     /// [`PublicStatus`](crate::public::PublicStatus), counters coalesced.
     pub const PUBLIC_STATUS: &str = "public_status";
-    /// A node's explorer changed what it publishes on its own: an
-    /// [`ExplorerLiveEvent`](crate::explorer::ExplorerLiveEvent), at most four a second.
-    pub const EXPLORER_LIVE: &str = "explorer_live";
     /// Every `Option<NodeResources>` change of a node
     /// ([`NodeResources`](crate::NodeResources)): what its processes use, read
     /// every 5 s from the spawn until the run ends.
@@ -718,8 +714,7 @@ pub struct NodeDetails {
     /// `getblockchaininfo.upgrades` with the highest activation height.
     #[serde(default)]
     pub active_upgrade: Option<String>,
-    /// Every network upgrade zebrad knows for its network, by activation height: the
-    /// explorer keys its rules to these heights.
+    /// Every network upgrade zebrad knows for its network, by activation height.
     #[serde(default)]
     pub upgrades: Vec<NetworkUpgrade>,
     /// The consensus branches of the tip and of the next block, which differ when the next

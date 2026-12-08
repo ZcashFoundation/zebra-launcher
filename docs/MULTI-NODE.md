@@ -342,7 +342,7 @@ A sidebar replaces the top tab bar once there is more than one node:
 
 - Mainnet and Testnet tabs at the top of the sidebar, each with its node count, scope the
   whole window to one network: the sidebar, the overview, the node pages, and later the
-  explorer, the herd's health and the wallet. Testnet is marked everywhere in the warning
+  herd's health and the wallet. Testnet is marked everywhere in the warning
   tone (a band over the page, the tab, the network chips), so Testnet coins are never
   mistaken for real ones; a single Testnet node, which keeps the tab bar, gets the band too.
   The window shows the backend node's network and moves with it when that changes; the

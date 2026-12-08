@@ -13,7 +13,6 @@ pub mod bridge;
 pub mod commands;
 pub mod docs;
 pub mod exit;
-pub mod explorer;
 pub mod logging;
 pub mod paths;
 pub mod public;
@@ -119,7 +118,6 @@ pub fn run() {
             commands::rebuild_public_index,
             commands::delete_public_index,
             commands::open_signup,
-            commands::explorer,
         ])
         .setup(|app| {
             setup(app.handle());
@@ -166,9 +164,6 @@ fn setup(app: &AppHandle) {
             bridge::forward_nodes(app.clone(), state.registry.clone());
             bridge::forward_machine_resources(app.clone(), state.machine.clone());
             bridge::forward_herd(app.clone(), &state.herd);
-            let explorer = explorer::start(&state);
-            bridge::forward_explorer_live(app.clone(), explorer.live());
-            app.manage(explorer);
             tray::install(app, &state);
             for id in &plan.start_now {
                 if let Ok(node) = state.node(id) {
