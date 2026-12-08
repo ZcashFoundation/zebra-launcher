@@ -297,8 +297,9 @@ Re-capture them when the pinned zebrad changes its log wording, normally as part
 `crates/launcher-core/tests/real_zebrad.rs` runs a real zebrad through the supervisor
 on Regtest, with every listener on loopback and all state in a temporary directory. It
 checks the startup events in order, the reported RPC and metrics addresses, the RPC
-cookie file, a clean `SIGTERM` stop with zebrad's shutdown lines, and that a second
-zebrad on the same state fails as `DbLocked` and is not retried.
+cookie file, a clean `SIGTERM` stop with zebrad's shutdown lines, that a second zebrad
+on the same state fails as `DbLocked` and is not retried, and that a light wallet endpoint
+(`rpc.lightwalletd_listen_addr`, set by hand) on a taken port fails as `PortInUse`.
 
 The tests are skipped (they pass after printing a note) unless `ZEBRAD_BIN` names a
 zebrad binary, so `cargo test` needs no zebrad and no network. Run them locally against
