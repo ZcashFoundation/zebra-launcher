@@ -387,7 +387,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
         let restarts = state
             .node()
             .insights
-            .with(|insights| insights.runs().len().saturating_sub(1));
+            .with(|insights| insights.earlier_runs());
         if let Some(text) = restarts_text(restarts) {
             rows.push(("Restarts", text_cell(text)));
         }

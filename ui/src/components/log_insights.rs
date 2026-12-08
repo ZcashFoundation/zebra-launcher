@@ -621,7 +621,7 @@ pub fn StartupTimeline() -> impl IntoView {
         state
             .node()
             .insights
-            .with(|insights| insights.runs().len().saturating_sub(1))
+            .with(|insights| insights.earlier_runs())
     });
 
     let body = move |run: Run| {

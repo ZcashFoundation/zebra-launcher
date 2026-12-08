@@ -420,7 +420,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
             let restarts = state
                 .node()
                 .insights
-                .with(|insights| insights.runs().len().saturating_sub(1));
+                .with(|insights| insights.earlier_runs());
             uptime_detail(&since, restarts)
         }
         None => {

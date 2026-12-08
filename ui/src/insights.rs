@@ -76,6 +76,9 @@ pub struct Insights {
     mempool: Mempool,
     /// Oldest first, at most [`RUNS_KEPT`].
     runs: Vec<Run>,
+    /// How many runs began since the stream began, the ones no longer kept included: what
+    /// counts the restarts and numbers the earlier runs.
+    runs_started: usize,
     /// The launcher's own notes as timeline rows, oldest first, at most
     /// [`LAUNCHER_EVENTS_KEPT`].
     launcher_events: VecDeque<RunEvent>,
@@ -679,6 +682,7 @@ impl Insights {
             shutdown_reason: None,
             stopped_at: None,
         });
+        self.runs_started = self.runs_started.saturating_add(1);
         if self.runs.len() > RUNS_KEPT {
             self.runs.remove(0);
         }
@@ -802,14 +806,15 @@ impl Insights {
         self.mempool
     }
 
-    /// The runs seen, oldest first, at most five.
-    pub fn runs(&self) -> &[Run] {
-        &self.runs
-    }
-
     /// The most recent run.
     pub fn current_run(&self) -> Option<&Run> {
         self.runs.last()
+    }
+
+    /// How many runs the log holds before the current one, the ones no longer kept included:
+    /// the restarts of the session.
+    pub fn earlier_runs(&self) -> usize {
+        self.runs_started.saturating_sub(1)
     }
 
     /// Keeps a status transition the UI observed ([`events::status_events`] and the like), so
@@ -848,10 +853,15 @@ impl Insights {
         if let Some(run) = current {
             log.extend(events::collapse_milestones(self.milestone_events(run)));
         }
+        // The runs no longer kept still count: the oldest kept may be run 4.
+        let first_number = self
+            .runs_started
+            .saturating_sub(self.runs.len())
+            .saturating_add(1);
         for (index, window) in self.runs.windows(2).enumerate() {
             let (run, next) = (&window[0], &window[1]);
             log.push(events::earlier_run_event(
-                index + 1,
+                first_number.saturating_add(index),
                 run.shutdown_reason.as_deref(),
                 run.stopped_at.unwrap_or(next.started_at),
             ));
@@ -1574,7 +1584,7 @@ mod tests {
         insights.ingest(&lines, at(T0));
 
         let run = insights.current_run().expect("a run");
-        assert_eq!(insights.runs().len(), 1);
+        assert_eq!(insights.runs.len(), 1);
         assert_eq!(run.started_at, at("2026-10-23T18:35:01.000Z"));
         assert_eq!(
             run.version.as_deref(),
@@ -1678,8 +1688,8 @@ mod tests {
         ));
         insights.ingest(&lines, at("2026-10-23T18:42:00Z"));
 
-        assert_eq!(insights.runs().len(), 2);
-        let first = &insights.runs()[0];
+        assert_eq!(insights.runs.len(), 2);
+        let first = &insights.runs[0];
         assert_eq!(first.shutdown_reason.as_deref(), Some("SIGTERM"));
         assert_eq!(
             first.stopped_at,
@@ -1703,10 +1713,23 @@ mod tests {
             seq += batch.len() as u64;
             insights.ingest(&batch, at("2026-10-23T20:00:00Z"));
         }
-        assert_eq!(insights.runs().len(), RUNS_KEPT);
+        assert_eq!(insights.runs.len(), RUNS_KEPT);
         assert_eq!(
             insights.current_run().unwrap().started_at,
             at("2026-10-23T19:05:00Z")
+        );
+        // The counts and the numbers still cover every run: eight runs, seven of them
+        // earlier, and the earlier runs kept are runs 4 to 7.
+        assert_eq!(insights.earlier_runs(), 7);
+        let earlier: Vec<String> = insights
+            .events(50)
+            .into_iter()
+            .filter(|event| event.kind == EventKind::EarlierRun)
+            .map(|event| event.text)
+            .collect();
+        assert_eq!(
+            earlier,
+            ["Run 7 ended", "Run 6 ended", "Run 5 ended", "Run 4 ended"]
         );
     }
 
@@ -1970,7 +1993,7 @@ mod tests {
         // The first run's stderr problem is not this run's.
         assert!(events.iter().all(|e| e.kind != EventKind::Problem));
         assert_eq!(
-            insights.runs()[0].shutdown_reason.as_deref(),
+            insights.runs[0].shutdown_reason.as_deref(),
             Some("zebrad exited (exit code 101, Crash)")
         );
     }
