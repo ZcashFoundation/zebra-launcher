@@ -651,10 +651,27 @@ pub fn matches_filter(field: &Field, needle: &str) -> bool {
         || field.path().to_lowercase().contains(&needle)
 }
 
+/// A field's default in a file whose values are `values`: the schema's (`zebrad generate`
+/// writes Mainnet's), except the listen address on Testnet, where zebrad adds port 18233 to the
+/// default address. Zeal leaves the key out of a node on its network's default port.
+pub fn default_in(field: &Field, values: &FormState) -> Option<&'static str> {
+    if field.id() == ("network", "listen_addr")
+        && values.get(("network", "network")) == Some("Testnet")
+    {
+        return Some("[::]:18233");
+    }
+    field.default
+}
+
 /// The default as shown next to a field: the value (list entries separated by commas), or
 /// "not set".
 pub fn display_default(field: &Field) -> String {
-    match (field.default, field.kind) {
+    display_default_value(field.kind, field.default)
+}
+
+/// [`display_default`] for a field of `kind` whose default is `default`.
+pub fn display_default_value(kind: Kind, default: Option<&str>) -> String {
+    match (default, kind) {
         (None, _) => "not set".to_owned(),
         (Some(default), Kind::StringList) => default.lines().collect::<Vec<_>>().join(", "),
         (Some(default), _) => default.to_owned(),
@@ -1658,6 +1675,25 @@ enabled = false
         assert!(matches_filter(field, "LOOPBACK"));
         assert!(matches_filter(field, "  "));
         assert!(!matches_filter(field, "mempool"));
+    }
+
+    /// zebrad adds the network's port to a listen address without one, and Zeal leaves the
+    /// key out of a node on its network's default port: a Testnet node listens on 18233.
+    #[test]
+    fn the_listen_addresss_default_has_the_networks_port() {
+        let listen = get(("network", "listen_addr"));
+        let testnet = parse_config("[network]\nnetwork = \"Testnet\"\n")
+            .expect("parses")
+            .form;
+        assert_eq!(default_in(listen, &testnet), Some("[::]:18233"));
+        let mainnet = parse_config("[network]\nnetwork = \"Mainnet\"\n")
+            .expect("parses")
+            .form;
+        assert_eq!(default_in(listen, &mainnet), Some("[::]:8233"));
+        assert_eq!(default_in(listen, &FormState::default()), Some("[::]:8233"));
+        // Other fields keep the schema's default.
+        let threads = get(("sync", "parallel_cpu_threads"));
+        assert_eq!(default_in(threads, &testnet), threads.default);
     }
 
     #[test]
