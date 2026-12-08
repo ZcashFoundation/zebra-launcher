@@ -667,10 +667,7 @@ impl Engine {
         let running: Vec<&NodeInHerd> = witnesses
             .iter()
             .copied()
-            .filter(|node| match node.relation {
-                Relation::Excluded { why } => why == ExcludedWhy::Restarting,
-                _ => true,
-            })
+            .filter(|node| counts_in_n(node))
             .collect();
         let quiet_for = self
             .top
@@ -794,6 +791,18 @@ pub(super) fn agrees(node: &NodeInHerd) -> bool {
         node.relation,
         Relation::InAgreement { .. } | Relation::Racing { .. }
     )
+}
+
+/// Whether a witness counts in the herd's "of n": every one but those stopped, stopping,
+/// starting for the first time or halted. A node restarting or whose RPC stopped answering
+/// is still one the user runs, so the others can't read as all of them agreeing.
+pub(super) fn counts_in_n(node: &NodeInHerd) -> bool {
+    match node.relation {
+        Relation::Excluded { why } => {
+            matches!(why, ExcludedWhy::Restarting | ExcludedWhy::NoStats)
+        }
+        _ => true,
+    }
 }
 
 fn pair(a: &NodeId, b: &NodeId) -> (NodeId, NodeId) {

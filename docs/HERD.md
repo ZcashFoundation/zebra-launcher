@@ -556,7 +556,7 @@ current numbers. Excluded applies at once.
 
 | State | When | Shown as | Level |
 | --- | --- | --- | --- |
-| Excluded | stopped, starting, restarting (still counted in n), stats stale, halted at its end of support, on another network, a service or a seeder, or not counted | "not checking (stopped)" | none |
+| Excluded | stopped, starting, restarting or stats stale (both still counted in n), halted at its end of support, on another network, a service or a seeder, or not counted | "not checking (stopped)" | none |
 | CatchingUp | not through probation yet: progress below 0.9999, or not yet within 2 blocks of the top for 2 min straight; or more than 1,000 blocks behind while its tip moves. A Stalled node stays Stalled however far behind it falls. A restart resets probation; a node already within 2 blocks when Zeal first sees it needs only 10 s | "catching up 34 % · same chain" | none; a problem if its placement read shows another chain ("another network or a damaged database") |
 | InAgreement | on the main branch, within 2 blocks of its top | "agrees", "1 block behind" | ok |
 | Racing | off the main branch, where the longer side is 1 block past the fork point at any age, or 2 blocks for less than 3 S | "agrees"; the event log says "competing block at H (normal)" | ok |
@@ -646,7 +646,9 @@ Timing rules against false alarms:
   this node may not know NU7". An end-of-support halt (`Failed{EosHalt}`) excludes the node,
   which has its own banner.
 - A node the user stopped never alerts. After "Stop all" the panel reads "Not checking: your
-  nodes are stopped".
+  nodes are stopped". A running node whose RPC stopped answering (stats stale) still counts in
+  n, so the others read Degraded, never Agreed; when no node answers, the panel reads "Not
+  checking: your nodes are not answering their RPC".
 - The thresholds are starting values. From the first live phase the backend logs locally how
   often each attention and problem condition fired, and only that evidence moves them.
 

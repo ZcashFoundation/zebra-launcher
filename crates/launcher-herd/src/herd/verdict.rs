@@ -9,7 +9,7 @@ use launcher_types::{
     herd::{BlockRef, Branch, ExcludedWhy, Family, HerdState, NodeInHerd, Relation, Side, Vote},
 };
 
-use super::engine::agrees;
+use super::engine::{agrees, counts_in_n};
 
 /// `3551204` as `3,551,204`.
 pub fn thousands(value: u32) -> String {
@@ -192,10 +192,6 @@ pub fn headline(herd: &Herd<'_>) -> String {
         .iter()
         .filter(|node| node.vote == Vote::Witness)
         .collect();
-    let running = |node: &&&NodeInHerd| match node.relation {
-        Relation::Excluded { why } => why == ExcludedWhy::Restarting,
-        _ => true,
-    };
     let at_tip = |node: &&&NodeInHerd| {
         !matches!(
             node.relation,
@@ -231,8 +227,29 @@ pub fn headline(herd: &Herd<'_>) -> String {
                     }
                 )
             });
+            let silent = |node: &&NodeInHerd| {
+                matches!(
+                    node.relation,
+                    Relation::Excluded {
+                        why: ExcludedWhy::NoStats
+                    }
+                )
+            };
+            let out = witnesses.iter().all(|node| {
+                silent(node)
+                    || matches!(
+                        node.relation,
+                        Relation::Excluded {
+                            why: ExcludedWhy::Stopped | ExcludedWhy::EndOfSupport
+                        }
+                    )
+            });
             if stopped {
                 format!("Not checking: your {net} nodes are stopped")
+            } else if out && witnesses.iter().all(silent) {
+                format!("Not checking: your {net} nodes are not answering their RPC")
+            } else if out {
+                format!("Not checking: your {net} nodes are stopped or not answering their RPC")
             } else if syncing {
                 format!("Your {net} nodes are catching up")
             } else {
@@ -254,7 +271,8 @@ pub fn headline(herd: &Herd<'_>) -> String {
             )
         }
         HerdState::Degraded => {
-            let running: Vec<&&NodeInHerd> = witnesses.iter().filter(running).collect();
+            let running: Vec<&&NodeInHerd> =
+                witnesses.iter().filter(|node| counts_in_n(node)).collect();
             let agreeing = running.iter().filter(|node| agrees(node)).count();
             with_others(
                 format!(

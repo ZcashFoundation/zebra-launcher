@@ -96,7 +96,7 @@ pub enum ExcludedWhy {
     Stopping,
     /// Halted at its release's end of support.
     EndOfSupport,
-    /// Running, but its RPC has not answered recently.
+    /// Running, but its RPC has not answered recently: it still counts in "of n".
     NoStats,
     /// Not a witness ([`Vote`]).
     NotCounted,

@@ -20,6 +20,8 @@ struct Node {
     program: NodeProgram,
     phase: Phase,
     progress: f64,
+    /// When its statistics stopped being updated: its RPC hangs.
+    stats_at: Option<SystemTime>,
 }
 
 struct Harness {
@@ -59,6 +61,7 @@ impl Harness {
                     program: NodeProgram::Bundled,
                     phase: Phase::Running,
                     progress: 1.0,
+                    stats_at: None,
                 }
             })
             .collect();
@@ -89,7 +92,7 @@ impl Harness {
                         zebrad_version: "7.0.0".into(),
                         last_error: None,
                         eos: None,
-                        updated_at: self.wall,
+                        updated_at: node.stats_at.unwrap_or(self.wall),
                     });
                 MemberFacts {
                     id: node.id.clone(),
@@ -894,6 +897,46 @@ fn probes_that_fail_twice_make_a_node_unknown() {
     herd.chain.fail(&id(0), false);
     let view = herd.run(45);
     assert_eq!(view.state, HerdState::Agreed);
+}
+
+#[test]
+fn a_node_whose_rpc_hangs_is_not_answering_and_the_herd_does_not_agree() {
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    let view = herd.run(30);
+    assert_eq!(view.state, HerdState::Agreed);
+    // The third node's RPC hangs: its statistics stop where they were, and it stays Running.
+    herd.nodes[2].stats_at = Some(herd.wall);
+    herd.chain.fail(&id(2), true);
+    let view = herd.run(45);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::Excluded {
+            why: ExcludedWhy::NoStats
+        }
+    );
+    assert_eq!(view.state, HerdState::Degraded);
+    assert_ne!(view.level, Level::Healthy);
+    assert_eq!(
+        view.headline,
+        "2 of your 3 Mainnet nodes agree on block 3,551,204; Zebra · Mainnet 3 is not answering its RPC"
+    );
+    // Every node's RPC hangs: nothing is checked, and the sentence says why.
+    for node in &mut herd.nodes {
+        node.stats_at.get_or_insert(herd.wall);
+    }
+    let view = herd.run(120);
+    assert_eq!(view.state, HerdState::Checking);
+    assert_eq!(
+        view.headline,
+        "Not checking: your Mainnet nodes are not answering their RPC"
+    );
+    // One of them is stopped instead.
+    herd.nodes[0].phase = Phase::Stopped;
+    let view = herd.round();
+    assert_eq!(
+        view.headline,
+        "Not checking: your Mainnet nodes are stopped or not answering their RPC"
+    );
 }
 
 #[test]
