@@ -1110,6 +1110,45 @@ async fn a_stop_after_send_start_stops_what_it_launched() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// A start sent while a stop is under way waits for zebrad to exit. A stop sent after it, such
+/// as a tray Stop all or the updater's stop, cancels it: zebrad stays stopped once that stop
+/// has returned, instead of being launched again right after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_cancels_a_start_waiting_for_an_earlier_stop() {
+    // zebrad ignores the stop until the grace period ends, so the stop stays under way.
+    let fx = fixture("hang-on-signal");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start()).await.expect("start");
+    let first_stop = {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.stop().await })
+    };
+    wait_phase(&handle, |p| *p == Phase::Stopping).await;
+    let answer = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    within(handle.stop()).await.expect("the later stop");
+    within(first_stop)
+        .await
+        .expect("task")
+        .expect("the first stop");
+    let started = within(answer).await;
+    assert!(
+        matches!(started, Err(SupervisorError::Cancelled)),
+        "the start was not cancelled: {started:?}"
+    );
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Stopped);
+    assert_eq!(status.pid, None);
+    let history = within(handle.history_since(0)).await.expect("history");
+    let launches = history
+        .iter()
+        .filter(|l| l.stream == LogStream::Launcher && l.message.starts_with("zebrad started"))
+        .count();
+    assert_eq!(launches, 1, "{:#?}", messages(&history));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_stops_zebrad_and_closes_the_actor() {
     let fx = fixture("ok");

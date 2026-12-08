@@ -202,7 +202,8 @@ pub(super) struct Actor {
     pending_stale: Option<PendingStale>,
     /// The task that reports when the stale zebrad the status shows exits, with its pid.
     stale_watch: Option<(u32, JoinHandle<()>)>,
-    /// Starts requested while a stop is in progress; served once zebrad has exited.
+    /// Starts requested while a stop is in progress; served once zebrad has exited, unless a
+    /// later stop cancels them.
     pending_start: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     /// `Some` once a shutdown was requested; the actor exits when zebrad is gone.
     shutdown_replies: Option<Vec<oneshot::Sender<()>>>,
@@ -631,6 +632,14 @@ impl Actor {
     }
 
     fn on_stop(&mut self, replies: Vec<oneshot::Sender<()>>) {
+        // The last command wins: a start waiting for an earlier stop would launch zebrad right
+        // after this stop is answered.
+        if !self.pending_start.is_empty() {
+            for reply in self.pending_start.drain(..) {
+                let _ = reply.send(Err(SupervisorError::Cancelled));
+            }
+            self.note("a start waiting for the stop was cancelled by a later stop".to_string());
+        }
         if let Some(run) = self.run.as_mut() {
             match &mut run.state {
                 RunState::Starting | RunState::Running => {

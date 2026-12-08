@@ -159,6 +159,10 @@ pub enum SupervisorError {
     /// started; the message names it.
     #[error("{0}")]
     PortInUse(String),
+    /// The start was waiting for an earlier stop to finish, and a stop sent after it cancelled
+    /// it, so zebrad was not started again.
+    #[error("a stop sent after the start cancelled it")]
+    Cancelled,
     /// The supervisor is shutting down or has shut down.
     #[error("the supervisor has shut down")]
     Closed,
@@ -332,8 +336,9 @@ impl SupervisorHandle {
     }
 
     /// Stops zebrad (gracefully, then by force after the grace period) and
-    /// waits until it has exited. Cancels a pending restart. Does nothing if
-    /// zebrad is not running.
+    /// waits until it has exited. Cancels a pending restart, and a start sent
+    /// while an earlier stop was under way ([`SupervisorError::Cancelled`]).
+    /// Does nothing if zebrad is not running.
     pub async fn stop(&self) -> Result<(), SupervisorError> {
         let (reply, response) = oneshot::channel();
         self.send(Cmd::Stop { reply }).await?;
