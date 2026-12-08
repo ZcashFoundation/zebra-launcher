@@ -603,6 +603,7 @@ fn one_node_is_no_herd_and_one_at_the_tip_checks_alone() {
         view.headline,
         "One Mainnet node checks the chain, at block 3,551,204; Zebra · Mainnet 2 is catching up (56.0 %)"
     );
+    assert_eq!(view.level, Level::Neutral);
     // Both catching up: nothing is through probation.
     syncing.nodes[0].progress = 0.5;
     let mut fresh = Harness::new(Network::Mainnet, 2, 2_000_000);
@@ -611,6 +612,37 @@ fn one_node_is_no_herd_and_one_at_the_tip_checks_alone() {
     let view = fresh.run(15);
     assert_eq!(view.state, HerdState::Checking);
     assert_eq!(view.headline, "Your Mainnet nodes are catching up");
+}
+
+#[test]
+fn one_node_at_the_tip_takes_the_level_of_the_other() {
+    // The second node syncs again on another chain: a damaged database, or another network.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    let branch = herd.chain.branch(H - 2_000);
+    herd.chain.put(&id(1), branch, H - 1_000);
+    herd.nodes[1].progress = 0.7;
+    let view = herd.run(15);
+    assert_eq!(view.state, HerdState::Single);
+    assert_eq!(
+        relation(&view, 1),
+        Relation::CatchingUp {
+            progress: 0.7,
+            same_chain: Some(false)
+        }
+    );
+    assert_eq!(view.node(&id(1)).unwrap().level, Level::Problem);
+    assert_eq!(view.level, Level::Problem);
+
+    // The second node, at the top, stops answering its probes.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.run(10);
+    herd.grow(&[1]);
+    herd.chain.fail(&id(1), true);
+    let view = herd.run(45);
+    assert_eq!(view.state, HerdState::Single);
+    assert_eq!(relation(&view, 1), Relation::Unknown);
+    assert_eq!(view.node(&id(1)).unwrap().level, Level::Attention);
+    assert_eq!(view.level, Level::Attention);
 }
 
 #[test]

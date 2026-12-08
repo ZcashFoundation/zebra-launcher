@@ -699,6 +699,15 @@ impl Engine {
         let past_grace = self
             .grace_from
             .is_some_and(|from| now.mono.saturating_sub(from) >= rules.grace);
+        // The worst level among the running witnesses that do not agree: one on another chain
+        // or not answering is a problem or wants a look, however many others are at the tip.
+        let worst = running
+            .iter()
+            .filter(|node| !agrees(node))
+            .map(|node| node.level)
+            .max()
+            .unwrap_or(Level::Neutral)
+            .max(Level::Neutral);
         let (state, level) = if witnesses.len() < 2 {
             (HerdState::Off, Level::Neutral)
         } else if at_tip_nodes.is_empty() {
@@ -721,15 +730,9 @@ impl Engine {
                 },
             )
         } else if at_tip_nodes.len() == 1 {
-            (HerdState::Single, Level::Neutral)
+            (HerdState::Single, worst)
         } else if running.iter().filter(|node| agrees(node)).count() < running.len() {
-            let worst = running
-                .iter()
-                .filter(|node| !agrees(node))
-                .map(|node| node.level)
-                .max()
-                .unwrap_or(Level::Neutral);
-            (HerdState::Degraded, worst.max(Level::Neutral))
+            (HerdState::Degraded, worst)
         } else {
             (HerdState::Agreed, Level::Healthy)
         };

@@ -586,7 +586,9 @@ One per network:
 | Stalled | no witness at the tip saw a new block for 12 S (attention) or 24 S (a problem); never in the first 12 S after launch or a wake | "No new block for 6 min" |
 
 When several rows hold, the first of Off, Checking, Split, Stalled, Single, Degraded and Agreed
-applies.
+applies. Single and Degraded take the worst level of the running witnesses that do not agree,
+so a second node on another chain or not answering is a problem or wants a look in a herd of
+two as in a herd of three.
 
 A validator line rides along with every state: "zcashd accepts their blocks", "zcashd
 rejects block H+1", or nothing.
