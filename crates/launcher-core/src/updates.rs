@@ -483,8 +483,12 @@ async fn health_gate_inner(
     let mut deadline = Instant::now() + timeout;
     let mut stale: Option<StaleProcessInfo> = None;
     let mut stats_open = zebrad.is_some();
-    // A stop recorded after this is one the user asked for during the check.
-    let stop_before = status.borrow().last_stop.clone();
+    // A stop recorded after this is one the user asked for during the check; an exit recorded
+    // after it, without such a stop, is zebrad stopping by itself.
+    let (stop_before, exit_before) = {
+        let status = status.borrow();
+        (status.last_stop.clone(), status.last_exit.clone())
+    };
     loop {
         let running_with_rpc;
         {
@@ -496,6 +500,14 @@ async fn health_gate_inner(
                 Phase::Stopped if status.last_stop != stop_before => {
                     tracing::info!("zebrad was stopped during the post-update check");
                     return Ok(());
+                }
+                // zebrad exited 0 by itself, which the supervisor does not restart: it will not
+                // come up.
+                Phase::Stopped if status.last_exit != exit_before => {
+                    return Err(fail(match &status.last_exit {
+                        Some(exit) => failed_message(exit.class, Some(exit)),
+                        None => "zebrad stopped after the update.".to_string(),
+                    }));
                 }
                 // Not a configuration problem: only a newer release helps.
                 Phase::Failed {
@@ -1149,6 +1161,49 @@ mod tests {
         .expect("in time");
         let failure = result.expect_err("times out");
         assert!(failure.message.contains("5 minutes"), "{}", failure.message);
+    }
+
+    /// zebrad exits 0 by itself (at its configured stop height, or on a `SIGTERM` from outside
+    /// Zeal), so the supervisor leaves it stopped and it will not come up: the check fails at
+    /// once with how zebrad ended, not after the time limit.
+    #[tokio::test(start_paused = true)]
+    async fn zebrad_stopping_by_itself_fails_the_check_at_once() {
+        let (tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tx.send_replace(Status {
+            last_exit: Some(launcher_types::ExitInfo {
+                code: Some(0),
+                class: ExitClass::Clean,
+                detail: None,
+                at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+                requested: false,
+            }),
+            ..Status::default()
+        });
+        let failure = tokio::time::timeout(T, gate)
+            .await
+            .expect("decided without waiting for the time limit")
+            .expect("join")
+            .expect_err("zebrad is not running");
+        assert!(
+            failure.message.contains("stopped after the update (Clean)"),
+            "{}",
+            failure.message
+        );
+        drop(tx);
     }
 
     fn stale_info() -> StaleProcessInfo {
