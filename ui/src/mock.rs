@@ -960,7 +960,7 @@ impl Mock {
 
 /// The target seconds between blocks on `network` at `height`.
 fn target_spacing(network: Network, height: u64) -> u64 {
-    let heights = explorer_model::upgrades::UpgradeHeights::defaults(network);
+    let heights = launcher_herd::herd::upgrades::UpgradeHeights::defaults(network);
     u64::from(heights.target_spacing(u32::try_from(height).unwrap_or(u32::MAX)))
 }
 

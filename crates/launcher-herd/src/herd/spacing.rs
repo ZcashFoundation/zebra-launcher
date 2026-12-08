@@ -6,8 +6,9 @@
 
 use std::{collections::VecDeque, time::Duration};
 
-use explorer_model::upgrades::UpgradeHeights;
 use launcher_types::Network;
+
+use super::upgrades::UpgradeHeights;
 
 /// How many top blocks S_eff is measured over.
 const WINDOW_BLOCKS: u32 = 100;

@@ -1336,6 +1336,7 @@ dependencies = [
 name = "explorer-model"
 version = "0.1.0"
 dependencies = [
+ "launcher-herd",
  "launcher-types",
  "serde",
  "serde_json",
@@ -2638,7 +2639,6 @@ dependencies = [
 name = "launcher-herd"
 version = "0.1.0"
 dependencies = [
- "explorer-model",
  "launcher-types",
  "serde_json",
 ]

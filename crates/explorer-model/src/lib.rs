@@ -21,7 +21,7 @@ pub mod flow;
 pub mod ledger;
 pub mod shapes;
 pub mod synth;
-pub mod upgrades;
+pub use launcher_herd::herd::upgrades;
 pub mod views;
 pub mod zip317;
 

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 launcher-types = { workspace = true }
+launcher-herd = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
