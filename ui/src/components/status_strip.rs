@@ -7,6 +7,7 @@ use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     app::AppState,
+    components::node_commands::NodeCommands,
     format::{
         self, controls, exit_class_text, is_synced, percent, phase_class, phase_label,
         sync_percent, thousands,
@@ -65,23 +66,25 @@ impl Command {
 #[component]
 pub fn StatusStrip() -> impl IntoView {
     let state = AppState::get();
-    let busy = RwSignal::new(false);
-    let command_error = RwSignal::new(None::<String>);
+    // Per node: the strip stays mounted while the user picks another node.
+    let commands = RwSignal::new(NodeCommands::<String>::default());
+    let busy = move || commands.with(|commands| commands.is_busy(&state.node().id()));
 
     let run = move |command: Command| {
-        busy.set(true);
-        command_error.set(None);
+        let node = state.node_untracked();
+        let id = node.id();
+        commands.update(|commands| commands.begin(&id));
         spawn_local(async move {
             let result = match command {
-                Command::Start => state.node_untracked().start().await,
-                Command::Stop => state.node_untracked().stop().await,
-                Command::Restart => state.node_untracked().restart().await,
+                Command::Start => node.start().await,
+                Command::Stop => node.stop().await,
+                Command::Restart => node.restart().await,
             };
-            if let Err(error) = result {
+            let failure = result.err().map(|error| {
                 let verb = command.verb();
-                command_error.set(Some(format!("Could not {verb} zebrad: {error}")));
-            }
-            busy.set(false);
+                format!("Could not {verb} zebrad: {error}")
+            });
+            commands.update(|commands| commands.end(&id, failure));
         });
     };
     let can = move || state.node().status.with(|status| controls(&status.phase));
@@ -181,19 +184,19 @@ pub fn StatusStrip() -> impl IntoView {
             </dl>
             <div class="controls">
                 <button
-                    disabled=move || busy.get() || !can().start
+                    disabled=move || busy() || !can().start
                     on:click=move |_| run(Command::Start)
                 >
                     "Start"
                 </button>
                 <button
-                    disabled=move || busy.get() || !can().stop
+                    disabled=move || busy() || !can().stop
                     on:click=move |_| run(Command::Stop)
                 >
                     "Stop"
                 </button>
                 <button
-                    disabled=move || busy.get() || !can().restart
+                    disabled=move || busy() || !can().restart
                     on:click=move |_| run(Command::Restart)
                 >
                     "Restart"
@@ -226,8 +229,8 @@ pub fn StatusStrip() -> impl IntoView {
             }}
         </div>
         {move || {
-            command_error
-                .get()
+            commands
+                .with(|commands| commands.outcome(&state.node().id()).cloned())
                 .or_else(|| last_error(&state))
                 .map(|error| {
                     let title = error.clone();

@@ -3,23 +3,25 @@
 
 use leptos::{prelude::*, task::spawn_local};
 
-use crate::{api, app::AppState};
+use crate::{api, app::AppState, components::node_commands::NodeCommands};
 
 #[component]
 pub fn StaleBanner() -> impl IntoView {
     let state = AppState::get();
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
+    // Per node: several nodes come back stale after a launcher crash.
+    let commands = RwSignal::new(NodeCommands::<String>::default());
+    let busy = move || commands.with(|commands| commands.is_busy(&state.node().id()));
+    let error = move || commands.with(|commands| commands.outcome(&state.node().id()).cloned());
 
     let kill_and_start = move |_| {
-        busy.set(true);
-        error.set(None);
+        let node = state.node_untracked().id();
+        commands.update(|commands| commands.begin(&node));
         spawn_local(async move {
-            let node = state.node_untracked().id();
-            if let Err(failure) = api::start_node_killing_stale(&node).await {
-                error.set(Some(format!("Could not stop it and start: {failure}")));
-            }
-            busy.set(false);
+            let failure = api::start_node_killing_stale(&node)
+                .await
+                .err()
+                .map(|failure| format!("Could not stop it and start: {failure}"));
+            commands.update(|commands| commands.end(&node, failure));
         });
     };
 
@@ -34,10 +36,10 @@ pub fn StaleBanner() -> impl IntoView {
                         stale.binary,
                     )}
                 </span>
-                <button class="primary" disabled=move || busy.get() on:click=kill_and_start>
-                    {move || if busy.get() { "Stopping it…" } else { "Stop it and start" }}
+                <button class="primary" disabled=busy on:click=kill_and_start>
+                    {move || if busy() { "Stopping it…" } else { "Stop it and start" }}
                 </button>
-                {move || error.get().map(|error| view! { <span class="error">{error}</span> })}
+                {move || error().map(|error| view! { <span class="error">{error}</span> })}
             </div>
         })
     }

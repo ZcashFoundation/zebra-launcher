@@ -41,6 +41,7 @@ mod components {
     pub mod icons;
     pub mod log_insights;
     pub mod nav;
+    pub mod node_commands;
     pub mod outcome_note;
     pub mod radio_choice;
     pub mod reset_config;
