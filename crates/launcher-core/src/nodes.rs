@@ -976,6 +976,17 @@ mod tests {
         assert_eq!(moved.name, "Archive");
         assert_eq!(moved.id.as_str(), "zebrad-testnet-2");
 
+        // The default name follows the name rule, which ignores case: another node's
+        // "zebra · testnet" takes "Zebra · Testnet".
+        let lower = NodeSpec {
+            name: "zebra · testnet".into(),
+            ..other.clone()
+        };
+        let moved =
+            plan_update(&first, &to_testnet, std::slice::from_ref(&lower), false).expect("update");
+        assert_eq!(moved.name, "Zebra · Testnet 2");
+        assert_eq!(check_name(&moved.name, [&lower]), Ok(moved.name.clone()));
+
         // Names and stop grace periods keep their rules; autostart is a switch.
         assert_eq!(
             plan_update(
