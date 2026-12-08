@@ -1205,6 +1205,44 @@ fn the_herd_stalls_after_twelve_spacings_without_a_block_but_not_after_a_wake() 
 }
 
 #[test]
+fn a_wake_where_the_monotonic_clock_counts_the_sleep_is_a_wake_too() {
+    // On Windows the monotonic clock keeps counting through a sleep: two hours on both clocks
+    // between two rounds. The first round after it sees the nodes' tips from before.
+    let sleep = |herd: &mut Harness| {
+        herd.mono += Duration::from_secs(7_200);
+        herd.wall += Duration::from_secs(7_200);
+    };
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    assert_eq!(herd.run(290).state, HerdState::Agreed);
+    sleep(&mut herd);
+    let view = herd.round();
+    assert_eq!(view.state, HerdState::Agreed, "{}", view.headline);
+    assert_eq!(view.level, Level::Healthy);
+
+    // The first round reads the statistics from before the sleep; then both nodes answer on
+    // the blocks they had while they reconnect, and the first gets its missed blocks first.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    assert_eq!(herd.run(290).state, HerdState::Agreed);
+    let before = herd.wall;
+    sleep(&mut herd);
+    for node in &mut herd.nodes {
+        node.stats_at = Some(before);
+    }
+    herd.run(0);
+    for node in &mut herd.nodes {
+        node.stats_at = None;
+    }
+    herd.run(15);
+    for _ in 0..5 {
+        herd.grow(&[0]);
+    }
+    let view = herd.run(15);
+    assert_eq!(relation(&view, 1), Relation::InAgreement { behind: 5 });
+    assert_ne!(view.node(&id(1)).unwrap().level, Level::Problem);
+    assert_ne!(view.level, Level::Problem, "{}", view.headline);
+}
+
+#[test]
 fn the_time_every_node_was_stopped_is_not_a_herd_stall() {
     let mut herd = Harness::new(Network::Mainnet, 2, H);
     let view = herd.run_with(400, |herd, elapsed| {

@@ -33,6 +33,10 @@ pub const MAX_PROBES: usize = 64;
 /// A round this much later by the wall clock than by the monotonic one followed a sleep.
 const WAKE_SLACK: Duration = Duration::from_secs(30);
 
+/// Rounds come every 5 s: one this long after the last by the monotonic clock followed a
+/// time nobody looked, such as a sleep where that clock counts it (Windows).
+const WAKE_GAP: Duration = Duration::from_secs(60);
+
 /// A node not answering this long wants a look.
 const UNKNOWN_ATTENTION: Duration = Duration::from_secs(30);
 
@@ -787,15 +791,16 @@ impl Engine {
         self.round.members.iter().find(|member| &member.id == id)
     }
 
-    /// A round much later by the wall clock than by the monotonic one followed a sleep: the
-    /// timers start again, and the herd gets its grace.
+    /// A round much later by the wall clock than by the monotonic one followed a sleep, and
+    /// so did one long after the last by the monotonic clock, which counts a sleep on Windows:
+    /// the timers start again, and the herd gets its grace.
     fn wake_check(&mut self, now: Now) {
         let Some(last) = self.last else {
             return;
         };
         let wall = now.wall.duration_since(last.wall).unwrap_or_default();
         let mono = now.mono.saturating_sub(last.mono);
-        if wall > mono + WAKE_SLACK {
+        if wall > mono + WAKE_SLACK || mono > WAKE_GAP {
             self.grace_from = Some(now.mono);
             if let Some((_, since, _)) = &mut self.top {
                 *since = now.mono;

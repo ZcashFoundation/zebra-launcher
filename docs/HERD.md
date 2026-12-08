@@ -649,9 +649,10 @@ Timing rules against false alarms:
   fresh again: it is in no branch's support but still counts in n, so the herd shows Degraded
   ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split. Its new run starts its
   stall timer and its count of failed probes afresh, even back on the block it had.
-- A wake is a round that arrives more than 30 s late by the wall clock. Durations use the
-  monotonic clock, which stops during suspend on Linux and macOS (unconfirmed on Windows).
-  After a wake the nodes read "catching up after sleep" for the grace.
+- A wake is a round that arrives more than 30 s late by the wall clock, or more than 60 s
+  after the last one by the monotonic clock. Durations use the monotonic clock, which stops
+  during suspend on Linux and macOS and keeps counting on Windows, where only the second rule
+  sees the sleep. After a wake the nodes read "catching up after sleep" for the grace.
 - A fork point within one block of an activation height gets the note "at NU7's activation:
   this node may not know NU7". An end-of-support halt (`Failed{EosHalt}`) excludes the node,
   which has its own banner.
