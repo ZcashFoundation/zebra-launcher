@@ -396,6 +396,7 @@ fn health_failure(
         message,
         recovery,
         releases_url: releases_url.to_string(),
+        node: None,
     }
 }
 
@@ -608,6 +609,8 @@ fn failed_message(class: ExitClass, exit: Option<&launcher_types::ExitInfo>) -> 
 pub struct GateNode<N> {
     /// The node.
     pub node: N,
+    /// Its id, which a failure of this node carries.
+    pub id: NodeId,
     /// The program whose version the running node must report.
     pub program: NodeProgram,
     /// Start it first when it was running before the update: the launcher
@@ -624,8 +627,9 @@ pub struct GateNode<N> {
 /// started first when zebrad was running, also when the update did not
 /// complete, since the update stopped it. The nodes are checked side by side,
 /// including each program channel's expected zebrad version when RPC stats are
-/// available. The first failure is the result, its message led by the node's
-/// name when there is one. Without a node to check, only the version is.
+/// available. The first failure is the result, with the node's id and its
+/// message led by the node's name when there is one, unless the update itself
+/// did not complete. Without a node to check, only the version is.
 /// Returns `None` when there was no marker.
 pub async fn run_health_gate<N: NodeControl>(
     marker: &Path,
@@ -658,9 +662,12 @@ pub async fn run_health_gate<N: NodeControl>(
         let status = watch::channel(Status::default()).1;
         health_gate(&idle, current_version, status, timeout, releases_url).await
     } else {
+        // A launcher still on the old version concerns every node.
+        let completed = versions_match(&pending.to_version, current_version);
         let mut gates = tokio::task::JoinSet::new();
         for GateNode {
             node,
+            id,
             program,
             start,
             name,
@@ -692,8 +699,11 @@ pub async fn run_health_gate<N: NodeControl>(
                 )
                 .await
                 .map_err(|mut failure| {
-                    if let Some(name) = name {
-                        failure.message = format!("{name}: {}", failure.message);
+                    if completed {
+                        if let Some(name) = name {
+                            failure.message = format!("{name}: {}", failure.message);
+                        }
+                        failure.node = Some(id);
                     }
                     failure
                 })
@@ -1252,6 +1262,7 @@ mod tests {
         move |_| {
             vec![GateNode {
                 node,
+                id: NodeId::new("zebrad-mainnet").unwrap(),
                 program: NodeProgram::Bundled,
                 start: true,
                 name: None,
@@ -1299,7 +1310,11 @@ mod tests {
         )
         .await
         .expect("in time");
-        assert!(matches!(result, Some(Err(_))), "{result:?}");
+        // That is the launcher's failure, not the node's.
+        assert!(
+            matches!(&result, Some(Err(failure)) if failure.node.is_none()),
+            "{result:?}"
+        );
         tokio::time::timeout(T, async {
             while node.starts.load(std::sync::atomic::Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
@@ -1318,6 +1333,56 @@ mod tests {
         .expect("in time");
         assert_eq!(result, None);
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_the_only_node_checked_carries_its_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(PENDING_UPDATE_MARKER);
+        write_marker(&marker, &pending("0.2.0", true)).expect("write");
+        // Not the first node, and unnamed: the gate checks one node only.
+        let failed = InstantNode {
+            status: Arc::new(
+                watch::channel(Status {
+                    phase: Phase::Failed {
+                        class: ExitClass::ConfigError,
+                    },
+                    ..Status::default()
+                })
+                .0,
+            ),
+            stats: Arc::new(watch::channel(None).0),
+            starts: Arc::default(),
+        };
+        let testnet = NodeId::new("zebrad-testnet").unwrap();
+        let nodes = {
+            let testnet = testnet.clone();
+            move |_: &PendingUpdate| {
+                vec![GateNode {
+                    node: failed,
+                    id: testnet,
+                    program: NodeProgram::Bundled,
+                    start: false,
+                    name: None,
+                }]
+            }
+        };
+        let failure = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.2.0", nodes, HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time")
+        .expect("a marker")
+        .expect_err("the node failed");
+        assert!(
+            failure
+                .message
+                .starts_with("zebrad stopped after the update"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(failure.node, Some(testnet));
     }
 
     #[test]
@@ -1365,9 +1430,10 @@ mod tests {
             let node = node.clone();
             move |pending: &PendingUpdate| {
                 let ids = pending.nodes_to_check(Some(&main));
-                assert_eq!(ids, vec![testnet], "only the node that ran");
+                assert_eq!(ids, vec![testnet.clone()], "only the node that ran");
                 vec![GateNode {
                     node,
+                    id: testnet,
                     program: NodeProgram::Bundled,
                     start: true,
                     name: None,
@@ -1405,12 +1471,14 @@ mod tests {
             vec![
                 GateNode {
                     node: waiting,
+                    id: NodeId::new("zebrad-nightly").unwrap(),
                     program: NodeProgram::BundledNightly,
                     start: false,
                     name: Some("Nightly node".into()),
                 },
                 GateNode {
                     node: wrong,
+                    id: NodeId::new("zebrad-beta").unwrap(),
                     program: NodeProgram::BundledBeta,
                     start: false,
                     name: Some("Beta node".into()),
@@ -1426,6 +1494,7 @@ mod tests {
         .expect("a marker")
         .expect_err("wrong beta version");
         assert!(failure.message.starts_with("Beta node: "));
+        assert_eq!(failure.node, Some(NodeId::new("zebrad-beta").unwrap()));
         assert!(
             failure.message.contains(ZebradChannel::Beta.version()),
             "{}",
@@ -1459,6 +1528,7 @@ mod tests {
                 vec![
                     GateNode {
                         node: main,
+                        id: NodeId::new("zebrad-mainnet").unwrap(),
                         program: NodeProgram::Bundled,
                         start: true,
                         name: Some("Zebra · Mainnet".into()),
@@ -1466,6 +1536,7 @@ mod tests {
                     // It starts at launch by itself: the gate does not start it.
                     GateNode {
                         node: test,
+                        id: NodeId::new("zebrad-testnet").unwrap(),
                         program: NodeProgram::Bundled,
                         start: false,
                         name: Some("Zebra · Testnet".into()),
@@ -1501,6 +1572,11 @@ mod tests {
                 .starts_with("Zebra · Testnet: zebrad stopped after the update"),
             "{}",
             failure.message
+        );
+        assert_eq!(
+            failure.node,
+            Some(NodeId::new("zebrad-testnet").unwrap()),
+            "the failure is the Testnet node's, for its verdict and its recovery"
         );
         assert_eq!(main.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(test.starts.load(std::sync::atomic::Ordering::SeqCst), 0);

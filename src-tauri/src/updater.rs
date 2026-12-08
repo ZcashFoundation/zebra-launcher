@@ -300,6 +300,7 @@ fn gate_nodes<R: Runtime>(
             let program = node.spec().program;
             GateNode {
                 start: plan.gate_may_start(&node.id),
+                id: node.id.clone(),
                 name: several.then(|| node.info().name),
                 program,
                 node: GatedNode {

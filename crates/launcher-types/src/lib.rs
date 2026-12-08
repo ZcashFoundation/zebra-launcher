@@ -1107,6 +1107,10 @@ pub struct UpdateHealthFailure {
     pub recovery: Vec<RecoveryAction>,
     /// The releases page, where previous installers can be downloaded.
     pub releases_url: String,
+    /// The node that did not come back healthy, whose recovery the UI offers; `None` when
+    /// the update itself did not complete, which concerns every node.
+    #[serde(default)]
+    pub node: Option<NodeId>,
 }
 
 /// Everything the UI shows about launcher updates: the `update_info` event

@@ -3,7 +3,9 @@
 
 use std::{sync::atomic::Ordering, time::Duration};
 
-use launcher_types::{RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState};
+use launcher_types::{
+    NodeId, RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState,
+};
 use leptos::prelude::*;
 
 use crate::clock;
@@ -118,6 +120,8 @@ pub(super) fn health_failure() -> UpdateHealthFailure {
             RecoveryAction::OpenReleasesPage,
         ],
         releases_url: MOCK_RELEASES_URL.into(),
+        // The mock's first node.
+        node: Some(NodeId::new("zebrad-mainnet").expect("a valid id")),
     }
 }
 
