@@ -299,9 +299,6 @@ fn detect_stdout(target: &str, level: LogLevel, message: &str) -> Option<LogEven
         "zebra_rpc::server" => LogEvent::RpcOpened {
             addr: addr_after(message, "Opened RPC endpoint at ")?,
         },
-        LIGHTWALLETD_TARGET => LogEvent::LightwalletdOpened {
-            addr: addr_after(message, "Opened lightwalletd gRPC endpoint at ")?,
-        },
         "zebrad::commands::start" if message == "Starting zebrad" => LogEvent::StartingZebrad,
         "zebrad::commands::start" if message == "stopping zebrad" => LogEvent::Stopped,
         "zebrad::signal" => LogEvent::ShutdownRequested {

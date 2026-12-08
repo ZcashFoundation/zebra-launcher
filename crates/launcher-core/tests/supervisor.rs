@@ -416,7 +416,7 @@ async fn config_error_fails_without_restarting() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-/// fake-zebrad in `ok` mode with its light wallet endpoint at `addr`.
+/// fake-zebrad in `ok` mode with its light wallet endpoint, a key the user may set, at `addr`.
 fn light_fixture(addr: std::net::SocketAddr) -> Fixture {
     let fx = fixture("ok");
     let config_path = fx._dir.path().join("zebrad.toml");
@@ -426,21 +426,6 @@ fn light_fixture(addr: std::net::SocketAddr) -> Fixture {
     )
     .expect("write config");
     fx
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_light_wallet_endpoint_address_is_reported_and_cleared() {
-    let fx = light_fixture("127.0.0.1:0".parse().unwrap());
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    within(handle.start()).await.expect("start");
-    let status = within(handle.wait_until(|s| s.lightwalletd_addr.is_some()))
-        .await
-        .expect("endpoint opened");
-    let addr = status.lightwalletd_addr.expect("address");
-    assert!(addr.ip().is_loopback() && addr.port() != 0, "{addr}");
-    within(handle.stop()).await.expect("stop");
-    assert_eq!(handle.status().lightwalletd_addr, None);
-    within(handle.shutdown()).await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -30,13 +30,11 @@ release's `SHA256SUMS` by hand, without the cosign signature) on Linux,
 2026-11-03, on Regtest with every listener on loopback and
 `ZEBRA_TRACING__USE_COLOR=false`:
 
-- `zebrad-7.0.0-lightwalletd-start-shutdown.stdout.log`: with
-  `rpc.lightwalletd_listen_addr = "127.0.0.1:39067"`, stopped with `SIGTERM`
-  after 10 s. Exit code 0, empty stderr.
-- `zebrad-7.0.0-lightwalletd-port-in-use.stdout.log`: the same, with
-  `127.0.0.1:39067` already bound by another process. zebrad logs `shutting
-  down Zebra due to an error error=Address already in use (os error 98)` at
-  ERROR on stdout and exits 1; no panic, empty stderr.
+- `zebrad-7.0.0-lightwalletd-port-in-use.stdout.log`: with
+  `rpc.lightwalletd_listen_addr = "127.0.0.1:39067"` and that address already
+  bound by another process. zebrad logs `shutting down Zebra due to an error
+  error=Address already in use (os error 98)` at ERROR on stdout and exits 1;
+  no panic, empty stderr.
 
 Re-capture when the pinned zebrad changes log wording; the parser tests pin
 the exact lines the supervisor relies on.
