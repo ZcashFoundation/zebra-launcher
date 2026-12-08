@@ -14,10 +14,10 @@ use crate::{
     charts::{hhmm, phase_note, sync_summary, tz_offset_min_at, widgets::Meter},
     clipboard::copy_to_clipboard,
     components::{reset_config::ResetConfigButton, transient::Transient, updates::CheckForUpdate},
-    format::{relative, rough_duration, thousands},
-    health::{Action, CHECKPOINT_NEAR_BLOCKS, Level, humantime_secs, summary_text},
-    insights::SyncStage,
-    stats_history::HERO_RATE_WINDOW,
+    format::thousands,
+    health::{Action, CHECKPOINT_NEAR_BLOCKS, Level, last_block_text, summary_text},
+    insights::{SyncSnapshot, SyncStage},
+    stats_history::{HERO_RATE_WINDOW, StatsHistory},
 };
 
 use super::{Dash, Icon, with_health_input};
@@ -71,21 +71,28 @@ pub fn action_verb(action: &Action) -> &'static str {
     }
 }
 
-/// `last block 5 s ago`: from the sample history, or, while the history saw no rise, from
-/// zebrad's own words in its progress log (`5s`, `1m 2s`, stamped when it said so) aged to
-/// now and written in the page's units.
-pub fn last_block_text(
-    change_at: Option<SystemTime>,
-    zebrad: Option<(&str, SystemTime)>,
+/// The hero's pace on the fixed [`HERO_RATE_WINDOW`]: blocks per minute and the time left to
+/// the tip, for the run that began at `started_at`.
+pub fn hero_pace(
+    history: &StatsHistory,
+    started_at: Option<SystemTime>,
+    now: SystemTime,
+) -> (Option<f64>, Option<Duration>) {
+    (
+        history.block_rate_from(Some(HERO_RATE_WINDOW), started_at, now),
+        history.eta_to_tip_from(Some(HERO_RATE_WINDOW), started_at, now),
+    )
+}
+
+/// The hero's last block age, for the run that began at `started_at`: the verdict's
+/// [`last_block_text`], so the two never disagree.
+pub fn hero_last_block(
+    history: &StatsHistory,
+    sync: Option<&SyncSnapshot>,
+    started_at: Option<SystemTime>,
     now: SystemTime,
 ) -> Option<String> {
-    if let Some(at) = change_at {
-        return Some(format!("last block {}", relative(at, now)));
-    }
-    let (words, said_at) = zebrad?;
-    let said = Duration::from_secs(humantime_secs(words)?);
-    let since = said + now.duration_since(said_at).unwrap_or(Duration::ZERO);
-    Some(format!("last block {} ago", rough_duration(since)))
+    last_block_text(history, sync, started_at, now)
 }
 
 /// The stage words zebrad's progress log adds to the hero line, when the report belongs to
@@ -250,44 +257,30 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
         });
     };
 
-    // The sync hero: the fixed `HERO_RATE_WINDOW` for the pace (the verdict's rule 17 reads
-    // the same figures), the last block's age from the sample history (zebrad's own words as
-    // the fallback), stage words from this run's progress log and the checkpoint or
-    // full-validation note from the metrics and the log.
-    let rate = Memo::new(move |_| {
+    // The sync hero: this run's pace on the fixed `HERO_RATE_WINDOW` and this run's last
+    // block (the verdict reads the same figures), stage words from this run's progress log
+    // and the checkpoint or full-validation note from the metrics and the log.
+    let pace = Memo::new(move |_| {
         let now = state.now.get();
+        let started = state.node().status.with(|status| status.started_at);
         state
             .node()
             .history
-            .with(|history| history.block_rate(Some(HERO_RATE_WINDOW), now))
-    });
-    let eta = Memo::new(move |_| {
-        let now = state.now.get();
-        state
-            .node()
-            .history
-            .with(|history| history.eta_to_tip(Some(HERO_RATE_WINDOW), now))
+            .with(|history| hero_pace(history, started, now))
     });
     let hero = Memo::new(move |_| {
         let note = state.node().status.with(|status| phase_note(&status.phase));
-        sync_summary(dash.latest.get().as_ref(), rate.get(), eta.get(), note)
+        let (rate, eta) = pace.get();
+        sync_summary(dash.latest.get().as_ref(), rate, eta, note)
     });
     let last_block = Memo::new(move |_| {
         let now = state.now.get();
-        let change_at = state
-            .node()
-            .history
-            .with(|history| history.last_height_change_at());
-        let words = state.node().insights.with(|insights| {
-            insights
-                .sync()
-                .and_then(|sync| Some((sync.since_last_block.clone()?, sync.at)))
-        });
-        last_block_text(
-            change_at,
-            words.as_ref().map(|(words, at)| (words.as_str(), *at)),
-            now,
-        )
+        let started = state.node().status.with(|status| status.started_at);
+        let node = state.node();
+        node.history.with(|history| {
+            node.insights
+                .with(|insights| hero_last_block(history, insights.sync(), started, now))
+        })
     });
     let stage = Memo::new(move |_| {
         let started = state.node().status.with(|status| status.started_at);
@@ -392,6 +385,8 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
 mod tests {
     use std::time::UNIX_EPOCH;
 
+    use launcher_types::NodeStats;
+
     use super::*;
 
     fn at(secs: u64) -> SystemTime {
@@ -437,23 +432,56 @@ mod tests {
     }
 
     #[test]
-    fn last_block_words() {
-        let now = at(100);
+    fn the_hero_reads_this_runs_pace_like_the_verdict() {
+        let stats = |secs: u64, height: u64| NodeStats {
+            best: None,
+            height,
+            estimated_height: 3_120_000,
+            verification_progress: height as f64 / 3_120_000.0,
+            peers: 12,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "7.0.0".into(),
+            last_error: None,
+            eos: None,
+            updated_at: at(secs),
+        };
+        // A run at 96 blocks/min until 60 s, five minutes down, then a run since 355 s at
+        // 3,000 blocks/min: the scene of the verdict's rule 17 test.
+        let mut history = StatsHistory::default();
+        for secs in (5..=60).step_by(5) {
+            history.push(&stats(secs, 2_950_000 + (secs - 5) / 5 * 8));
+        }
+        for secs in (360..=420).step_by(5) {
+            history.push(&stats(secs, 2_950_088 + (secs - 360) / 5 * 250));
+        }
+        let (started, now) = (Some(at(355)), at(420));
+        let (rate, eta) = hero_pace(&history, started, now);
+        assert_eq!(rate, Some(3000.0));
         assert_eq!(
-            last_block_text(Some(at(95)), Some(("1m", at(90))), now),
-            Some("last block 5 s ago".into())
+            eta,
+            history.eta_to_tip_from(Some(HERO_RATE_WINDOW), started, now)
         );
-        // zebrad said "1m 20s" ten seconds ago: a minute and a half, in the page's units.
+        let latest = history.latest().copied();
+        let line = sync_summary(latest.as_ref(), rate, eta, None).line;
+        assert!(
+            line.contains("3,000 blocks/min · about 55 min left"),
+            "{line}"
+        );
+        // Too little of the run for a rate: estimating, not the earlier run's pace.
+        assert_eq!(hero_pace(&history, Some(at(400)), now), (None, None));
+        // The only height rise of this run is at 365 s; one before the restart is not this
+        // run's last block.
+        let mut history = StatsHistory::default();
+        history.push(&stats(5, 2_950_000));
+        history.push(&stats(10, 2_950_008));
+        history.push(&stats(360, 2_950_008));
+        history.push(&stats(365, 2_950_008));
+        assert_eq!(hero_last_block(&history, None, started, at(370)), None);
         assert_eq!(
-            last_block_text(None, Some(("1m 20s", at(90))), now),
-            Some("last block 1 min ago".into())
+            hero_last_block(&history, None, started, at(370)),
+            last_block_text(&history, None, started, at(370))
         );
-        assert_eq!(
-            last_block_text(None, Some(("5s", at(100))), now),
-            Some("last block 5 s ago".into())
-        );
-        assert_eq!(last_block_text(None, Some(("soon", at(100))), now), None);
-        assert_eq!(last_block_text(None, None, now), None);
     }
 
     #[test]
