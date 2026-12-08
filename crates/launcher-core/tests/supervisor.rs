@@ -949,13 +949,17 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn orphan");
-    // Its signal handlers are installed before its first line.
+    // Its signal handlers are installed before its first line. The rest of its output is
+    // read too: a write to a closed pipe would end it before the start finds it.
     let mut stdout = BufReader::new(orphan.stdout.take().expect("piped stdout"));
-    let mut first_line = String::new();
-    tokio::task::spawn_blocking(move || stdout.read_line(&mut first_line))
-        .await
-        .expect("task")
-        .expect("the orphan started");
+    let mut stdout = tokio::task::spawn_blocking(move || {
+        let mut first_line = String::new();
+        stdout.read_line(&mut first_line).map(|_| stdout)
+    })
+    .await
+    .expect("task")
+    .expect("the orphan started");
+    std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
     let orphan_pid = orphan.id();
     pidfile::write(
         fx.config.pidfile.as_ref().unwrap(),
