@@ -1023,6 +1023,62 @@ fn the_time_every_node_was_stopped_is_not_a_herd_stall() {
 }
 
 #[test]
+fn a_top_node_back_on_the_block_it_had_brings_no_new_block() {
+    // A real herd stall: the second node is one block behind, and no block comes.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.chain.put(&id(1), 0, H - 1);
+    let view = herd.run(320);
+    assert_eq!(view.state, HerdState::Stalled);
+    // The user restarts the top node: the second keeps watching.
+    herd.nodes[0].phase = Phase::Starting;
+    let view = herd.run(10);
+    assert_eq!(view.state, HerdState::Stalled);
+    // It comes back on the block it had: still no new block.
+    herd.nodes[0].phase = Phase::Running;
+    let view = herd.run(20);
+    assert_eq!(view.state, HerdState::Stalled, "{}", view.headline);
+    assert_eq!(
+        view.headline,
+        "No new block on your Mainnet nodes for 6 min"
+    );
+
+    // Nor does it bring the blocks between it and a node stuck far below: S_eff keeps what
+    // it measured.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    let view = herd.run_with(1_750, |herd, elapsed| {
+        if elapsed % 50 == 0 {
+            herd.grow(&[0, 1]);
+        }
+    });
+    assert_eq!(view.effective_spacing_secs, 50);
+    let low = herd.height(1) - 150;
+    herd.chain.put(&id(1), 0, low);
+    herd.run(10);
+    herd.nodes[0].phase = Phase::Starting;
+    herd.run(10);
+    herd.nodes[0].phase = Phase::Running;
+    let view = herd.run(10);
+    assert_eq!(view.effective_spacing_secs, 50);
+}
+
+#[test]
+fn a_top_node_that_leaves_does_not_stall_a_herd_still_taking_blocks() {
+    // The other two nodes are 20 blocks behind and gain one every 2 spacings; the user stops
+    // the top node. They still take blocks, so the herd has not stalled.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    herd.chain.put(&id(1), 0, H - 20);
+    herd.chain.put(&id(2), 0, H - 20);
+    herd.nodes[0].phase = Phase::Stopped;
+    let view = herd.run_with(600, |herd, elapsed| {
+        if elapsed % 50 == 0 {
+            herd.grow(&[1, 2]);
+        }
+    });
+    assert_ne!(view.state, HerdState::Stalled, "{}", view.headline);
+}
+
+#[test]
 fn the_nodes_order_does_not_matter() {
     let build = |reverse: bool| {
         let mut herd = Harness::new(Network::Mainnet, 4, H);

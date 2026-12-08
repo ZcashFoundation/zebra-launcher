@@ -636,6 +636,9 @@ Timing rules against false alarms:
 
 - A syncing node never raises herd lag or stall alarms; its own health rules cover it. Its
   one placement read still answers "same chain or not".
+- The top drops while the node holding it restarts or stops answering. When it comes back on
+  the block it had, that block is not new: the herd's quiet time and S_eff count only blocks
+  above the highest top seen, or a block a node at the top takes.
 - A node Zeal or the user is restarting is `Excluded { why: Restarting }` until its stats are
   fresh again: it is in no branch's support but still counts in n, so the herd shows Degraded
   ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split.

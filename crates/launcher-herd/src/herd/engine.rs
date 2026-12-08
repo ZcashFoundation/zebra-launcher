@@ -111,6 +111,8 @@ struct Member {
     family: Family,
     lane: Lane,
     tip: Option<BlockRef>,
+    /// Its tip differs from the one it had when last seen: a block new to it.
+    new_tip: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -144,8 +146,9 @@ pub struct Engine {
     /// When each competing branch, by its fork height, was first seen.
     branch_since: BTreeMap<u32, Duration>,
     meter: SpacingMeter,
-    /// The main branch's top and when its height last grew.
-    top: Option<(BlockRef, Duration)>,
+    /// The main branch's top, when a witness at the top last took a block, and the highest
+    /// top it reached: a node back on a block the herd already had brings no new one.
+    top: Option<(BlockRef, Duration, u32)>,
     /// No herd stall before the grace has passed since this time: the first round or a wake.
     grace_from: Option<Duration>,
     last: Option<Now>,
@@ -175,7 +178,7 @@ impl Engine {
     pub fn begin(&mut self, facts: Vec<MemberFacts>, now: Now) -> Vec<Probe> {
         self.wake_check(now);
         self.grace_from.get_or_insert(now.mono);
-        let top_height = self.top.as_ref().map(|(top, _)| top.height);
+        let top_height = self.top.as_ref().map(|(top, ..)| top.height);
         let mut members: Vec<Member> = facts
             .into_iter()
             .filter(|fact| vote(fact.kind) != Vote::None)
@@ -192,11 +195,12 @@ impl Engine {
                     Lane::Catching(tip, _) | Lane::Near(tip, _) => Some(tip.clone()),
                     Lane::Out(_) | Lane::Genesis | Lane::Aside => None,
                 };
+                let new_tip = tip.is_some() && memory.tip.as_ref() != tip.as_ref();
                 match &lane {
                     Lane::Catching(..) | Lane::Near(..) => {
                         memory.ran = true;
                         memory.in_run = true;
-                        if memory.tip.as_ref() != tip.as_ref() {
+                        if new_tip {
                             memory.tip_since = now.mono;
                             memory.main_at_tip =
                                 top_height.unwrap_or_else(|| tip.as_ref().map_or(0, |t| t.height));
@@ -221,6 +225,7 @@ impl Engine {
                     family: family(fact.kind, fact.program),
                     lane,
                     tip,
+                    new_tip,
                 }
             })
             .collect();
@@ -377,24 +382,32 @@ impl Engine {
 
         // The main top, and the spacing the time rules use. With no node placed (every one
         // stopped, starting or not answering) nobody watches the top: its quiet time starts
-        // again when a node is back, so the time away never reads as a herd stall.
+        // again when a node is back, so the time away never reads as a herd stall. The top
+        // drops while its node is away; only blocks above the highest top are new to the
+        // herd, and a node back on the block it had takes none.
         if let Some(main) = main {
+            let took_block = main.members.iter().any(|(id, height)| {
+                *height == main.top.height && self.member(id).is_some_and(|member| member.new_tip)
+            });
             match &mut self.top {
-                Some((top, since)) if main.top.height > top.height => {
-                    self.meter.record(
-                        now.mono.saturating_sub(*since),
-                        main.top.height - top.height,
-                    );
+                Some((top, since, high)) if main.top.height > top.height => {
+                    if main.top.height > *high {
+                        self.meter
+                            .record(now.mono.saturating_sub(*since), main.top.height - *high);
+                        *high = main.top.height;
+                        *since = now.mono;
+                    } else if took_block {
+                        *since = now.mono;
+                    }
                     *top = main.top.clone();
-                    *since = now.mono;
                 }
-                Some((top, _)) => *top = main.top.clone(),
-                None => self.top = Some((main.top.clone(), now.mono)),
+                Some((top, ..)) => *top = main.top.clone(),
+                None => self.top = Some((main.top.clone(), now.mono, main.top.height)),
             }
         } else {
             self.top = None;
         }
-        let reference = self.top.as_ref().map(|(top, _)| top.height).or_else(|| {
+        let reference = self.top.as_ref().map(|(top, ..)| top.height).or_else(|| {
             self.round
                 .members
                 .iter()
@@ -669,10 +682,9 @@ impl Engine {
             .copied()
             .filter(|node| counts_in_n(node))
             .collect();
-        let quiet_for = self
-            .top
-            .as_ref()
-            .map_or(Duration::ZERO, |(_, since)| now.mono.saturating_sub(*since));
+        let quiet_for = self.top.as_ref().map_or(Duration::ZERO, |(_, since, _)| {
+            now.mono.saturating_sub(*since)
+        });
         let past_grace = self
             .grace_from
             .is_some_and(|from| now.mono.saturating_sub(from) >= rules.grace);
@@ -762,7 +774,7 @@ impl Engine {
         let mono = now.mono.saturating_sub(last.mono);
         if wall > mono + WAKE_SLACK {
             self.grace_from = Some(now.mono);
-            if let Some((_, since)) = &mut self.top {
+            if let Some((_, since, _)) = &mut self.top {
                 *since = now.mono;
             }
             for memory in self.memory.values_mut() {
