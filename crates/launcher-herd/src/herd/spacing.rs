@@ -14,6 +14,10 @@ use super::upgrades::UpgradeHeights;
 const WINDOW_BLOCKS: u32 = 100;
 /// How many top blocks Zeal must have seen arrive before it trusts its measurement.
 const MIN_BLOCKS: u32 = 30;
+/// The most blocks the top gains at once that the network just made. More are blocks the herd
+/// syncs after a launch, a wake or Start all, which would hold S_eff at S for the next 100
+/// blocks. At S = 25 s, 3 new blocks within one 5 s round come about once in 900 rounds.
+const MAX_NEW_BLOCKS: u32 = 2;
 
 /// The target spacing of the block at `height` on `network`.
 pub fn target_spacing(network: Network, height: u32) -> Duration {
@@ -33,8 +37,9 @@ pub struct SpacingMeter {
 impl SpacingMeter {
     /// Records that the top gained `blocks` blocks `elapsed` after it last moved. Only
     /// finished gaps are recorded, so a stall in progress never raises its own threshold.
+    /// More than [`MAX_NEW_BLOCKS`] at once is the herd catching up, so no gap.
     pub fn record(&mut self, elapsed: Duration, blocks: u32) {
-        if blocks == 0 {
+        if blocks == 0 || blocks > MAX_NEW_BLOCKS {
             return;
         }
         self.gaps.push_back((elapsed, blocks));
@@ -171,6 +176,19 @@ mod tests {
         // A move without new blocks is no gap.
         meter.record(Duration::from_secs(9_000), 0);
         assert_eq!(meter.effective(target), target);
+    }
+
+    #[test]
+    fn blocks_the_herd_catches_up_on_are_no_gap() {
+        let target = Duration::from_secs(25);
+        let mut meter = SpacingMeter::default();
+        for _ in 0..30 {
+            meter.record(Duration::from_secs(60), 1);
+        }
+        for _ in 0..3 {
+            meter.record(Duration::from_secs(5), 40);
+        }
+        assert_eq!(meter.effective(target), Duration::from_secs(60));
     }
 
     #[test]

@@ -1204,6 +1204,45 @@ fn a_top_node_back_on_the_block_it_had_brings_no_new_block() {
 }
 
 #[test]
+fn blocks_the_herd_catches_up_on_are_not_new_blocks() {
+    // Ten rounds in which both nodes sync 29 old blocks each, as after a launch, a wake or
+    // Start all.
+    fn catch_up(herd: &mut Harness) {
+        for _ in 0..10 {
+            for _ in 0..29 {
+                herd.grow(&[0, 1]);
+            }
+            herd.round();
+            herd.mono += Duration::from_secs(5);
+            herd.wall += Duration::from_secs(5);
+        }
+    }
+    // Then new blocks every minute, the first a minute after the catch-up.
+    fn blocks_every_minute(herd: &mut Harness, blocks: u64) -> HerdView {
+        herd.run_with(55 + (blocks - 1) * 60, |herd, elapsed| {
+            if elapsed % 60 == 55 {
+                herd.grow(&[0, 1]);
+            }
+        })
+    }
+
+    // A launch while the nodes are behind: S_eff is measured from the new blocks only.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    catch_up(&mut herd);
+    let view = blocks_every_minute(&mut herd, 40);
+    assert_eq!(view.effective_spacing_secs, 60);
+
+    // A wake: S_eff keeps what it measured before the sleep...
+    herd.wall += Duration::from_secs(7_200);
+    catch_up(&mut herd);
+    let view = blocks_every_minute(&mut herd, 10);
+    assert_eq!(view.effective_spacing_secs, 60);
+    // ...so 6 min without a block, not rare at S_eff = 60 s, is no herd stall yet.
+    let view = herd.run(360);
+    assert_ne!(view.state, HerdState::Stalled, "{}", view.headline);
+}
+
+#[test]
 fn a_top_node_that_leaves_does_not_stall_a_herd_still_taking_blocks() {
     // The other two nodes are 20 blocks behind and gain one every 2 spacings; the user stops
     // the top node. They still take blocks, so the herd has not stalled.

@@ -611,7 +611,9 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
   measured with its own clock over the last 100 of them; until then it reads the header times
   of the top block and of the block 100 below it (two `getblockheader` calls). It recomputes
   at every new top block, from finished gaps only, so a stall in progress never raises its
-  own threshold.
+  own threshold. A top that gains more than 2 blocks in one round is the herd catching up
+  (after a launch, a wake or Start all), not blocks the network just made: that gap is not
+  measured.
 - Why: ZIP 218 describes no rescaling of the difficulty at NU7. The spacing adjusts to the
   new target "at the normal rate", and the first adjustments are limited by
   `PoWMaxAdjustDown`, so blocks should come more slowly than every 25 s for a while after
