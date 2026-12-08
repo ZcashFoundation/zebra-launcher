@@ -351,9 +351,11 @@ pub trait NodeControl: Clone + Send + Sync + 'static {
     /// Starts zebrad and waits until it accepted its configuration.
     fn start(&self) -> impl Future<Output = Result<(), String>> + Send;
     /// The nodes that run now, for [`PendingUpdate::running_nodes`]. None
-    /// for a single node, which `zebrad_was_running` covers.
-    fn running_nodes(&self) -> Vec<NodeId> {
-        Vec::new()
+    /// for a single node, which `zebrad_was_running` covers. A herd answers
+    /// from each node's own status, which is what counts: its folded
+    /// [`Self::watch_status`] can lag behind a node that just stopped.
+    fn running_nodes(&self) -> Option<Vec<NodeId>> {
+        None
     }
 }
 

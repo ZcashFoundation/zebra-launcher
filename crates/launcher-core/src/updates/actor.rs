@@ -714,16 +714,21 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
         let (release, bytes) = (found.release.clone(), bytes.clone());
         let version = found.version.clone();
         self.countdown_until = None;
-        // A node that halted at its end of support makes the folded status
-        // `Failed`, while other nodes may still run: the nodes that run count
-        // too, so a failed install brings them back and the next launch
-        // starts and checks them.
+        // A herd's nodes decide alone: its folded status can lag behind a
+        // node that just stopped, and is `Failed` when a node halted at its
+        // end of support while others still run. A failed install brings
+        // back the nodes that ran, and the next launch starts and checks
+        // them.
         let running_nodes = self.node.running_nodes();
+        let zebrad_was_running = match &running_nodes {
+            Some(nodes) => !nodes.is_empty(),
+            None => self.status.borrow().phase.is_active(),
+        };
         let pending = PendingUpdate {
             from_version: self.config.current_version.clone(),
             to_version: version.clone(),
-            zebrad_was_running: self.status.borrow().phase.is_active() || !running_nodes.is_empty(),
-            running_nodes,
+            zebrad_was_running,
+            running_nodes: running_nodes.unwrap_or_default(),
             written_at: SystemTime::now(),
         };
         // The supervisor's grace is fixed at launch; the settings may have
@@ -1132,8 +1137,9 @@ mod tests {
         stopping: Arc<AtomicBool>,
         /// A start arrived while a stop was under way.
         started_while_stopping: Arc<AtomicBool>,
-        /// What `running_nodes` answers: none, as for a single node.
-        running: Arc<watch::Sender<Vec<NodeId>>>,
+        /// What `running_nodes` answers: None for a single node, else the
+        /// herd's running nodes.
+        running: Arc<watch::Sender<Option<Vec<NodeId>>>>,
         /// `start` never returns: zebrad never logs that it runs.
         start_hangs: Arc<AtomicBool>,
     }
@@ -1156,7 +1162,7 @@ mod tests {
                 stop_delay_secs: Arc::default(),
                 stopping: Arc::default(),
                 started_while_stopping: Arc::default(),
-                running: Arc::new(watch::channel(Vec::new()).0),
+                running: Arc::new(watch::channel(None).0),
                 start_hangs: Arc::default(),
             }
         }
@@ -1190,7 +1196,7 @@ mod tests {
             self.status.send_replace(running());
             Ok(())
         }
-        fn running_nodes(&self) -> Vec<NodeId> {
+        fn running_nodes(&self) -> Option<Vec<NodeId>> {
             self.running.borrow().clone()
         }
     }
@@ -1493,7 +1499,7 @@ mod tests {
             ..Status::default()
         });
         let testnet = NodeId::new("zebrad-testnet").expect("an id");
-        h.node.running.send_replace(vec![testnet.clone()]);
+        h.node.running.send_replace(Some(vec![testnet.clone()]));
         testnet
     }
 
@@ -1509,6 +1515,23 @@ mod tests {
         let pending = read_marker(&h.marker).expect("read").expect("marker");
         assert!(pending.zebrad_was_running);
         assert_eq!(pending.running_nodes, vec![testnet]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_herd_whose_folded_status_lags_marks_no_node_as_running() {
+        let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
+        // The user just stopped the only running node: its supervisor says
+        // so, while the herd's folded status still shows it running.
+        h.node.running.send_replace(Some(Vec::new()));
+        assert!(h.node.status.borrow().phase.is_active());
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 1);
+        // The next launch starts and checks no node, not the first one.
+        let pending = read_marker(&h.marker).expect("read").expect("marker");
+        let first = NodeId::new("zebrad-mainnet").expect("an id");
+        assert!(!pending.zebrad_was_running);
+        assert_eq!(pending.nodes_to_check(Some(&first)), Vec::<NodeId>::new());
     }
 
     #[tokio::test(start_paused = true)]

@@ -274,8 +274,8 @@ impl<R: Runtime> NodeControl for Herd<R> {
         result
     }
 
-    fn running_nodes(&self) -> Vec<NodeId> {
-        self.state.registry.running_nodes()
+    fn running_nodes(&self) -> Option<Vec<NodeId>> {
+        Some(self.state.registry.running_nodes())
     }
 }
 
