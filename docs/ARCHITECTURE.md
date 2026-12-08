@@ -545,7 +545,7 @@ Quit / ExitRequested -> prevent_exit -> wait for an update install that is repla
   every node side by side, each within its own stop grace, capped at the longest
   max(grace + 10 s, 70 s) -> exit
 Show / second launch (single-instance) / macOS dock -> show + focus the window
-second launch / macOS dock while quitting -> request_restart: Zeal starts again after the exit
+second launch / macOS dock while quitting -> exit::restart: Zeal starts again after the exit
 ```
 
 - The tray is built in `setup` (`src-tauri/src/tray.rs`) and follows the registry's
@@ -556,9 +556,12 @@ second launch / macOS dock while quitting -> request_restart: Zeal starts again 
   missing (it panics; `launcher_core::panics::catch_expected` catches it, and the panic
   hook leaves it out of the log, where it would read as a launcher crash) the tray is
   skipped with a warning, `AppState::tray_ready` stays false and closing the window quits.
-- The exit flow (`src-tauri/src/exit.rs`) runs once, guarded by atomics: a second exit
-  request passes through once the shutdown finished; `RunEvent::Exit` blocks on the
-  shutdown as a last resort.
+- The exit flow (`src-tauri/src/exit.rs`) runs once, guarded by atomics
+  (`launcher_core::exit::ExitGuard`): a second exit request passes through once the
+  shutdown finished; `RunEvent::Exit` blocks on the shutdown as a last resort. Tauri does
+  not let its restart request be prevented, so a restart (the updater's after an install,
+  or a second launch while quitting) goes through `exit::restart` instead: the same flow,
+  which asks Tauri for the restart once the nodes stopped.
 - One Zeal runs per user. The single-instance plugin hands a second launch to the
   running Zeal, which shows its window. On Linux the plugin needs a session D-Bus and
   lets the second launch run without one, so startup also takes an exclusive lock on
@@ -890,7 +893,8 @@ Update::verify (minisign, signed version; spawn_blocking)  -- fails: Error, zebr
   -> stop every node (graceful, kill after its grace period), capped at the longest
      supervisor::shutdown_cap = max(grace + 10 s, 70 s), the exit flow's cap
   -> write <config>/pending_update_check {from, to, zebrad_was_running, running_nodes}
-  -> Update::install -> app.request_restart()  (Windows: the installer exits the app)
+  -> Update::install -> exit::restart: the exit flow, then Tauri's restart
+     (Windows: the installer exits the app)
 stop fails -> start the nodes again that ran, Error
 stop exceeds the cap -> keep waiting for it (up to the cap again), then start the nodes
                         again that ran (never on top of a stop in flight), Error

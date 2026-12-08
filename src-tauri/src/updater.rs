@@ -167,7 +167,7 @@ impl<R: Runtime> UpdateBackend for PluginBackend<R> {
 
     fn restart(&self) {
         // Goes through the exit flow (zebrad is already stopped), then relaunches.
-        self.app.request_restart();
+        crate::exit::restart(&self.app);
     }
 }
 
