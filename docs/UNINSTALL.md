@@ -54,12 +54,13 @@ Kept data stays where it is; delete it by hand if you no longer want it.
 
 ## Linux
 
-- **AppImage:** delete the `.AppImage` file, and the copy of zebrad the launcher keeps
-  outside the AppImage mount:
-  `~/.local/share/org.zfnd.zeal/sidecar/<launcher version>/zeal-zebrad`
-  (the launcher deletes other versions' copies, never the current one).
-- **deb:** `sudo apt remove zeal-app` (the package installs `/usr/bin/zeal-app` and
-  `/usr/bin/zeal-zebrad`).
+- **AppImage:** delete the `.AppImage` file, and the copies of zebrad the launcher keeps
+  outside the AppImage mount, one for each channel a node ran:
+  `~/.local/share/org.zfnd.zeal/sidecar/<stable|beta|nightly>/<launcher version>/zeal-zebrad[-beta|-nightly]`
+  (in each channel's folder the launcher deletes other versions' copies, never the current
+  one). Deleting `~/.local/share/org.zfnd.zeal/sidecar/` removes them all.
+- **deb:** `sudo apt remove zeal-app` (the package installs `/usr/bin/zeal-app`,
+  `/usr/bin/zeal-zebrad`, `/usr/bin/zeal-zebrad-beta` and `/usr/bin/zeal-zebrad-nightly`).
 
 Then remove the directories above to delete state, config and logs.
 
