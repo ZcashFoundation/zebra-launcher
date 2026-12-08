@@ -711,6 +711,21 @@ pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
     Ok(Some(Recovered { abandoned }))
 }
 
+/// [`recover`], for a caller that holds the node's config permit, so that no
+/// change is in flight: a pending marker is then one an earlier change left
+/// when its rollback or its commit failed, or one the recovery at launch
+/// could not clear. Undoing that change now, as the next launch would, keeps
+/// every later save and reset from being refused until then.
+pub fn recover_leftover(paths: &NodePaths) -> Result<(), ConfigError> {
+    if let Some(recovered) = recover(paths)? {
+        tracing::warn!(
+            abandoned = ?recovered.abandoned,
+            "restored the zebrad.toml from before a configuration change that could not finish"
+        );
+    }
+    Ok(())
+}
+
 fn restore_backup(paths: &NodePaths) -> Result<(), ConfigError> {
     fsutil::copy_atomic(&paths.zebrad_config_backup(), &paths.zebrad_config())?;
     fsutil::remove_if_exists(&paths.pending_apply_marker())?;

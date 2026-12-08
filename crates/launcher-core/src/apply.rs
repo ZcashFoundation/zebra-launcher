@@ -136,10 +136,13 @@ async fn blocking<T: Send + 'static>(
 /// message. When the launcher exits during the restart, the previous file is
 /// restored and the error is [`ApplyErrorKind::Closed`]. Any other start
 /// failure keeps the new file (zebrad got past loading it) and shows up in
-/// the status. Rejections leave the file unchanged.
+/// the status. Rejections leave the file unchanged. A change an earlier
+/// apply could not finish (its rollback failed) is undone first
+/// ([`config::recover_leftover`]).
 ///
-/// The caller keeps zebrad's data from changing underneath the restart
-/// (the Tauri app holds its start permit across the call).
+/// The caller holds the node's config permit across the call, so no other
+/// change is in flight, and keeps zebrad's data from changing underneath the
+/// restart (the Tauri app holds its start permit too).
 pub async fn apply_and_restart<N: ApplyNode>(
     paths: &NodePaths,
     node: &N,
@@ -150,6 +153,16 @@ pub async fn apply_and_restart<N: ApplyNode>(
 ) -> Result<ApplyOutcome, ApplyError> {
     if node.phase() == Phase::Stopping {
         return Err(stopping_error());
+    }
+    {
+        let paths = paths.clone();
+        blocking(move || config::recover_leftover(&paths))
+            .await?
+            .map_err(|err| {
+                io_error(format!(
+                    "an earlier configuration change could not be undone: {err}"
+                ))
+            })?;
     }
     let pending = {
         let (paths, keys) = (paths.clone(), keys.clone());
@@ -570,6 +583,43 @@ mod tests {
         assert_eq!(file(&paths), new_text(&original));
         assert!(paths.pending_apply_marker().exists());
         assert_eq!(node.starts(), 1);
+    }
+
+    /// A rollback failed (a full disk, say) and left the refused file and
+    /// the marker. The next save, with the token of the file the editor
+    /// read, puts the previous file back first and goes through, rather than
+    /// being refused as "still being applied" until Zeal is relaunched.
+    #[tokio::test]
+    async fn a_save_after_a_rollback_that_could_not_restore_puts_the_previous_file_back_first() {
+        let (_dir, paths, keys, original) = setup();
+        let mut node = ScriptedNode::new(Phase::Running, vec![StartOutcome::ConfigError]);
+        let backup = paths.zebrad_config_backup();
+        let aside = paths.config_dir().join("aside");
+        let hook_aside = aside.clone();
+        node.before_start = Some(Box::new(move || {
+            fs::rename(&backup, &hook_aside).expect("move the backup aside");
+        }));
+        let err = apply(&paths, &node, &keys, &original)
+            .await
+            .expect_err("the rollback fails");
+        assert_eq!(err.kind, ApplyErrorKind::Io);
+        // The disk recovers.
+        fs::rename(&aside, paths.zebrad_config_backup()).expect("put the backup back");
+
+        let node = ScriptedNode::new(
+            Phase::Failed {
+                class: ExitClass::ConfigError,
+            },
+            vec![],
+        );
+        let outcome = apply(&paths, &node, &keys, &original).await;
+        assert_eq!(outcome, Ok(ApplyOutcome::Applied));
+        assert_new_file_kept(&paths, &original);
+        // The refused file, put aside by the recovery, is kept.
+        assert_eq!(
+            fs::read_to_string(paths.zebrad_config_abandoned()).expect("abandoned"),
+            new_text(&original)
+        );
     }
 
     #[tokio::test]

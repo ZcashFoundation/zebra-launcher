@@ -472,8 +472,10 @@ panel; `RegistryHandle::reset_config`) replaces the file with the minimal one
 `config::ensure` creates, keeping the old file as the same `zebrad.toml.bak`, and returns
 the new `ConfigDocument`. It runs only while zebrad is `Stopped` or `Failed`, holding the
 data-change gate (see below) so zebrad cannot start meanwhile, and refuses while an apply
-is in flight or its marker is pending. The new file has the node's own peer cache, and a
-node that kept its own value is saved as `peer_cache: own`.
+is in flight. A marker an apply left behind (its rollback or commit failed) is recovered
+first, as at launch, by the next reset or apply, so neither is refused until a relaunch.
+The new file has the node's own peer cache, and a node that kept its own value is saved as
+`peer_cache: own`.
 
 A bundled zebrad version change is not special-cased: the next start runs the existing
 file against the new zebrad, and a key the new version rejects fails that start as

@@ -630,7 +630,8 @@ impl RegistryHandle {
     /// Replaces the node's `zebrad.toml` with a fresh minimal file holding only the managed
     /// keys ([`config::reset`]), keeping the old file as `zebrad.toml.bak`, and returns the
     /// new document. Only while the node is stopped or failed: it holds the node's data and
-    /// config permits, so zebrad cannot start in the middle and no apply runs. The new file
+    /// config permits, so zebrad cannot start in the middle and no apply runs. A change an
+    /// apply could not finish is undone first ([`config::recover_leftover`]). The new file
     /// has no `network.cache_dir` of the user's, so a node that kept its own
     /// ([`PeerCache::Kept`]) gets its own folder from now on, as a new node does, and its
     /// spec is saved with [`PeerCache::Own`].
@@ -645,9 +646,13 @@ impl RegistryHandle {
         }
         .managed_keys(&node.launcher);
         let files = node.paths.clone();
-        let document = blocking(move || config::reset(&files, &keys).map_err(io::Error::other))
-            .await
-            .map_err(|err| NodeError::Failed(err.to_string()))?;
+        let document = blocking(move || {
+            config::recover_leftover(&files)
+                .and_then(|()| config::reset(&files, &keys))
+                .map_err(io::Error::other)
+        })
+        .await
+        .map_err(|err| NodeError::Failed(err.to_string()))?;
         if spec.peer_cache != PeerCache::Own {
             let id = id.clone();
             if let Err(err) = self.ask(|reply| Cmd::OwnPeerCache { id, reply }).await {

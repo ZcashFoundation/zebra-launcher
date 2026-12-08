@@ -1873,6 +1873,48 @@ async fn the_updater_reads_the_end_of_support_of_a_mainnet_node_that_is_not_the_
     within(fx.registry.shutdown()).await;
 }
 
+/// An apply whose rollback failed (a full disk, say) left the refused file
+/// and its marker. Reset to managed defaults, the fix the dashboard offers
+/// for the failed start, undoes that change first instead of being refused
+/// as "still being applied" until Zeal is relaunched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resetting_the_config_after_a_failed_rollback_undoes_that_change_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    within(settings.save_nodes(vec![NodeSpec {
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    }]))
+    .await
+    .expect("the first node");
+    let registry =
+        registry::spawn(config(&paths, nothing_in_use), settings.clone()).expect("registry");
+    let first = registry.first().expect("first");
+    let files = paths.launcher_node();
+    let good = fs::read_to_string(files.zebrad_config()).expect("zebrad.toml");
+    let refused = format!("{good}\n[mempool]\nbogus = 1\n");
+    fs::write(files.zebrad_config_backup(), &good).expect("backup");
+    fs::write(files.pending_apply_marker(), "").expect("marker");
+    fs::write(files.zebrad_config(), &refused).expect("the refused file");
+
+    let document = within(registry.reset_config(&first.id))
+        .await
+        .expect("reset");
+    assert_eq!(document, config::read(&files).expect("read"));
+    assert!(!files.pending_apply_marker().exists());
+    assert_eq!(
+        fs::read_to_string(files.zebrad_config_backup()).expect("backup"),
+        good
+    );
+    assert_eq!(
+        fs::read_to_string(files.zebrad_config_abandoned()).expect("abandoned"),
+        refused
+    );
+    within(registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resetting_the_config_of_a_node_that_kept_its_peer_cache_gives_it_its_own() {
     let dir = tempfile::tempdir().expect("tempdir");
