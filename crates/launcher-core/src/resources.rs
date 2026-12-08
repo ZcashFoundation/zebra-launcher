@@ -74,6 +74,9 @@ pub const VOLUME_INTERVAL: Duration = Duration::from_secs(30);
 pub struct DataDir {
     pub node: NodeId,
     pub path: PathBuf,
+    /// The node's data folder, which holds `path` and exists from the node's add: before the
+    /// chain exists its volume is read, but never a folder above it.
+    pub data_dir: PathBuf,
 }
 
 /// A process as the OS has it: its pid and its start time in the OS's unit (clock ticks since
@@ -192,10 +195,11 @@ pub trait MachineReader: Send + Sync + 'static {
     /// [`io::ErrorKind::Unsupported`] means this platform has no reader.
     fn machine(&self) -> io::Result<MachineReading>;
 
-    /// The volume that holds `dir` ([`firstrun::volume`]). It can hang on a dead network
-    /// mount, so the sampler reads each folder's volume on a task of its own.
-    fn volume(&self, dir: &Path) -> io::Result<Volume> {
-        firstrun::volume(dir)
+    /// The volume that holds `dir`, or the nearest folder that exists above it but in
+    /// `within` ([`firstrun::volume_within`]). It can hang on a dead network mount, so the
+    /// sampler reads each folder's volume on a task of its own.
+    fn volume(&self, dir: &Path, within: &Path) -> io::Result<Volume> {
+        firstrun::volume_within(dir, within)
     }
 }
 
@@ -560,9 +564,9 @@ impl VolumeReads {
                 continue;
             }
             let reader = Arc::clone(&self.reader);
-            let path = dir.path.clone();
+            let (path, within) = (dir.path.clone(), dir.data_dir.clone());
             let job = self.jobs.spawn_blocking(move || {
-                let volume = reader.volume(&path);
+                let volume = reader.volume(&path, &within);
                 (path, volume, SystemTime::now())
             });
             self.reading.insert(job.id(), dir.path.clone());
@@ -1054,6 +1058,47 @@ mod tests {
         assert_eq!(second.pressure, Some(MemoryPressure::Warning));
     }
 
+    /// A node whose data folder was on a disk that is gone, unplugged or unmounted (udisks
+    /// removes the mount point too): the platform readers' volume read gives no volume for it,
+    /// not the volume of the folder that is left above it. A node whose chain does not exist
+    /// yet is still measured at its data folder.
+    #[test]
+    fn a_data_folder_whose_disk_is_gone_has_no_volume() {
+        let tmp = tempfile::tempdir().expect("a temp folder");
+        let chain = |data: &Path| data.join("state").join("state");
+        let reader = Machine {
+            calls: AtomicU32::new(0),
+        };
+
+        let fresh = tmp.path().join("fresh");
+        std::fs::create_dir_all(&fresh).expect("the data folder");
+        let read = reader
+            .volume(&chain(&fresh), &fresh)
+            .expect("the data folder's volume");
+        let data = firstrun::volume(&fresh).expect("the data folder's volume");
+        assert_eq!((read.key, read.label), (data.key, data.label));
+
+        let mount = tmp.path().join("EXT");
+        let unplugged = mount.join("zebra");
+        std::fs::create_dir_all(&unplugged).expect("the data folder");
+        std::fs::remove_dir_all(&mount).expect("the disk is unplugged");
+        let read = reader.volume(&chain(&unplugged), &unplugged);
+        assert!(read.is_err(), "the volume above the mount point: {read:?}");
+
+        // The chain on another disk through a link at `state`, and that disk unplugged.
+        #[cfg(unix)]
+        {
+            let linked = tmp.path().join("linked");
+            let other = tmp.path().join("other-disk");
+            std::fs::create_dir_all(&linked).expect("the data folder");
+            std::fs::create_dir_all(&other).expect("the other disk");
+            std::os::unix::fs::symlink(&other, linked.join("state")).expect("the link");
+            std::fs::remove_dir_all(&other).expect("the other disk is unplugged");
+            let read = reader.volume(&chain(&linked), &linked);
+            assert!(read.is_err(), "the data folder's volume: {read:?}");
+        }
+    }
+
     /// A computer whose folders' volumes are their paths' first parts (`/a/x` is on `a`, with
     /// `free` of 1,000 bytes free, 100 at first), whose reads of `/missing` fail, whose volume
     /// reads wait while `hold` is set, and whose reads of `/hung` wait while `hung` is set, as
@@ -1087,7 +1132,7 @@ mod tests {
             self.machine.machine()
         }
 
-        fn volume(&self, dir: &Path) -> io::Result<Volume> {
+        fn volume(&self, dir: &Path, _within: &Path) -> io::Result<Volume> {
             self.reads.fetch_add(1, Ordering::SeqCst);
             while self.hold.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -1119,6 +1164,7 @@ mod tests {
         DataDir {
             node: NodeId::new(node).expect("an id"),
             path: PathBuf::from(path),
+            data_dir: PathBuf::from(path),
         }
     }
 

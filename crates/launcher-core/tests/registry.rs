@@ -995,7 +995,7 @@ async fn the_data_folders_follow_the_nodes() {
     within(fx.registry.shutdown()).await;
 }
 
-/// The folder whose volume `firstrun::volume` measures for `path`: the nearest of `path`
+/// The folder whose volume `firstrun::volume_within` measures for `path`: the nearest of `path`
 /// and its ancestors that is a folder, with links resolved.
 #[cfg(unix)]
 fn measured(path: &std::path::Path) -> std::path::PathBuf {
@@ -1048,9 +1048,9 @@ async fn the_volume_read_for_a_node_is_the_one_its_chain_state_is_on() {
         measured(&imported_disk),
         "{read:?}"
     );
-    // A node that has no chain state yet is measured at its data folder, or the nearest
-    // folder that exists above it.
+    // A node that has no chain state yet is measured at its data folder, and never above it.
     assert_eq!(measured(&read[3].path), measured(&fresh), "{read:?}");
+    assert_eq!(read[3].data_dir, fresh, "{read:?}");
     within(fx.registry.shutdown()).await;
 }
 

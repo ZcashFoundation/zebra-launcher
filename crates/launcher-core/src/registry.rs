@@ -518,18 +518,20 @@ impl RegistryHandle {
     /// node's [`NodeHandle::state_dir`], and a legacy import moves the old
     /// one there too. Measuring that folder follows a link or a mount that
     /// puts the chain on another disk at either level; before the chain
-    /// exists, [`crate::firstrun::volume`] measures the nearest folder that
-    /// does, the data folder.
+    /// exists, [`crate::firstrun::volume_within`] measures the nearest folder
+    /// that does, up to the data folder.
     pub fn watch_data_dirs(&self) -> watch::Receiver<Vec<resources::DataDir>> {
         let mut summaries = self.watch_summaries();
         let dirs = |summaries: &[NodeSummary]| -> Vec<resources::DataDir> {
             summaries
                 .iter()
-                .map(|summary| resources::DataDir {
-                    node: summary.info.id.clone(),
-                    path: PathBuf::from(&summary.info.data_dir)
-                        .join("state")
-                        .join("state"),
+                .map(|summary| {
+                    let data_dir = PathBuf::from(&summary.info.data_dir);
+                    resources::DataDir {
+                        node: summary.info.id.clone(),
+                        path: data_dir.join("state").join("state"),
+                        data_dir,
+                    }
                 })
                 .collect()
         };

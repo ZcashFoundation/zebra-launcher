@@ -84,6 +84,41 @@ pub fn volume(path: &Path) -> io::Result<Volume> {
     platform_volume(&existing)
 }
 
+/// The volume holding `path`, a folder in `within` that may not exist yet:
+/// like [`volume`], but the nearest existing folder is looked for no higher
+/// than `within`, which must exist. A part that is there but cannot be read
+/// is an error too, not a folder that does not exist yet: `within` or a link
+/// in it on a disk that was unplugged, or a network mount that dropped.
+/// Measuring the folder above it would give another disk's space.
+pub fn volume_within(path: &Path, within: &Path) -> io::Result<Volume> {
+    for ancestor in path.ancestors().take_while(|dir| dir.starts_with(within)) {
+        match fs::metadata(ancestor) {
+            Ok(meta) if meta.is_dir() => return platform_volume(ancestor),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a folder", ancestor.display()),
+                ));
+            }
+            // Not created yet, unless it is a link whose target is gone.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && ancestor != within
+                    && fs::symlink_metadata(ancestor).is_err() => {}
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("cannot read {}: {err}", ancestor.display()),
+                ));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is not in {}", path.display(), within.display()),
+    ))
+}
+
 /// The bytes available to this user on the volume holding `path`, as
 /// [`volume`] reads it.
 pub fn free_space(path: &Path) -> io::Result<u64> {

@@ -158,7 +158,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | macOS | The same as Linux. The label of the data volume can read `/Users`. |
 | Windows | `GetDiskFreeSpaceExW` with its total out-parameter, which `firstrun.rs` passes as null today. Volumes are grouped and labelled by `GetVolumePathNameW` (for example `D:\`). |
 | Cost | One call per volume every 30 s, on its own blocking task, because `statvfs` on a dead network mount can hang. |
-| Caveats | As today, the nearest existing ancestor is measured, so a data folder that does not exist yet still works. |
+| Caveats | Before the chain exists, the nearest existing folder above it is measured, but never a folder above the data folder: a data folder that cannot be read (its disk unplugged, its mount point gone, a network mount that dropped), or a link in it to such a disk, gives no reading rather than the space of the disk the folder above it is on. The first run still measures the nearest existing ancestor of a folder that does not exist yet. |
 
 ### Chain data size
 
@@ -1715,12 +1715,15 @@ Each phase is one pull request that ships on its own, with screenshots from the 
    - `firstrun::Volume` is as designed. On Unix the label is the topmost of the folder and
      its ancestors on the folder's device, so a bind mount or a btrfs subvolume is a volume
      of its own; on Windows the key is the volume path in lower case.
-   - `MachineReader::volume` has a default, `firstrun::volume`, which the platform readers
-     keep; tests script it. A `DataDir`'s path is the folder of the node's chain database,
-     `<data folder>/state/state` (`state` in zebrad's `state.cache_dir`, where a legacy
-     import also puts the old one), so a link or a mount that puts the chain on another
-     disk at either level is the volume measured. Before the chain exists,
-     `firstrun::volume` measures the nearest folder that does, the data folder.
+   - `MachineReader::volume` has a default, `firstrun::volume_within`, which the platform
+     readers keep; tests script it. A `DataDir`'s path is the folder of the node's chain
+     database, `<data folder>/state/state` (`state` in zebrad's `state.cache_dir`, where a
+     legacy import also puts the old one), so a link or a mount that puts the chain on
+     another disk at either level is the volume measured. Before the chain exists,
+     `firstrun::volume_within` measures the nearest folder that does, up to the data folder
+     (`DataDir::data_dir`), which exists from the node's add. A data folder that cannot be
+     read, or a dangling link in it, is a failed read and no volume, not the volume of the
+     folder above it.
    - The data folders come from `RegistryHandle::watch_data_dirs` in launcher-core, which
      follows the registry's summaries (a node added, removed or given another folder), not
      from a `data_dirs` mapping of the settings in src-tauri, as several nodes have their own
