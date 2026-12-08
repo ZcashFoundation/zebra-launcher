@@ -91,7 +91,8 @@ left. With Zeal stopped, delete by hand:
 - zingod's logs, `zingod-<network>.log` in `<app_log_dir>`, and, from an AppImage, its copy
   in `<app_local_data_dir>/sidecar/zingod/`.
 - The DuckDNS token in the OS keychain: service `org.zfnd.zeal`, account
-  `dns:duckdns:duckdns.org`.
+  `dns:duckdns:duckdns.org`, or, from earlier development builds,
+  `dns:duckdns:<your name>.duckdns.org`. Check for both.
 - A router port forward or firewall rule you added for the light client server.
 
 A `zebrad.toml` the light client server changed may keep `rpc.lightwalletd_listen_addr`:
