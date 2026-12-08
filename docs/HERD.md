@@ -71,8 +71,9 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   (`headline`) and the branches; no checks, diversity, census, validator line, alerts or
   events yet.
 - The engine is the module `launcher_herd::herd` (`roles`, `spacing`, `search`, `engine`,
-  `verdict`, and `sim`, a simulated chain behind the feature of that name for other crates'
-  tests), not the `agreement/` folder the layout above shows. Its
+  `verdict`, `upgrades`, zebrad's network upgrade activation heights for the target spacing,
+  and `sim`, a simulated chain behind the feature of that name for other crates' tests), not
+  the `agreement/` folder the layout above shows. Its
   API is `begin`, `answer` and `finish` as designed, plus `round` for the mock and the tests;
   there is no `RoundId`: answers to probes the current round did not ask are ignored. Probes
   are `getblockhash` only (`Probe { node, height }`).
