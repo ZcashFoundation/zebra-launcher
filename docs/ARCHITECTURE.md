@@ -212,10 +212,6 @@ states.
 ## Supervisor
 
 Each node has one actor task that owns its zebrad child. Nothing else touches it.
-`SupervisorConfig.command` is a `Launch` (`Zebrad(ZebradCommand)`, in `process.rs`), which
-picks the `logs::Reader` of the program's output: zebrad's parser, detector and classifier.
-With `kill_stale`, a stale zebrad still there 5 s after the termination request fails the
-start, for the user to decide.
 
 | Channel | Direction | Carries |
 | --- | --- | --- |

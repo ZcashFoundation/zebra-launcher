@@ -15,7 +15,7 @@ use std::{
 use launcher_core::{
     policy::RestartPolicy,
     process::ZebradCommand,
-    supervisor::{Launch, SupervisorConfig, SupervisorHandle},
+    supervisor::{SupervisorConfig, SupervisorHandle},
 };
 use launcher_types::{LogLine, Status};
 use tokio::time::timeout;
@@ -55,7 +55,7 @@ pub fn fake_zebrad_command(mode: &str, config: &Path) -> ZebradCommand {
 /// A supervisor configuration for fast tests: a 3 s stop grace, a 500 ms
 /// exit drain, and restarts that back off 50 to 200 ms and give up after
 /// three crashes within a minute. No pid file and no log file.
-pub fn fast_supervisor_config(command: impl Into<Launch>) -> SupervisorConfig {
+pub fn fast_supervisor_config(command: ZebradCommand) -> SupervisorConfig {
     let mut config = SupervisorConfig::new(command);
     config.stop_grace = Duration::from_secs(3);
     config.exit_drain = Duration::from_millis(500);

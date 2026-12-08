@@ -37,8 +37,7 @@ use tracing::Instrument;
 
 use crate::{
     app_state::{AppState, legacy_cache_dir},
-    bridge, docs,
-    sidecar::{self, Sidecar},
+    bridge, docs, sidecar,
 };
 
 /// How long `apply_config` waits for zebrad to accept a configuration.
@@ -602,17 +601,14 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
         .collect();
     let machine = state.machine.borrow().clone();
     blocking(move || {
-        let sidecar = sidecar::resolve(&paths, Sidecar::Zebrad(ZebradChannel::Stable));
+        let sidecar = sidecar::resolve(&paths, ZebradChannel::Stable);
         let reports: Vec<diagnostics::NodeReport<'_>> = nodes
             .iter()
             .map(
                 |(info, files, status, stats, resources, stop_grace)| diagnostics::NodeReport {
                     info,
                     paths: files,
-                    sidecar: Some(sidecar::resolve(
-                        &paths,
-                        Sidecar::Zebrad(info.program.channel()),
-                    )),
+                    sidecar: Some(sidecar::resolve(&paths, info.program.channel())),
                     status,
                     stats: stats.as_ref(),
                     resources: resources.as_ref(),

@@ -3,9 +3,9 @@
 //! The bundler installs the sidecars next to the launcher executable as
 //! `zeal-zebrad`, `zeal-zebrad-beta` and `zeal-zebrad-nightly` (`.exe` on
 //! Windows); `cargo tauri dev` copies them there too. Inside an AppImage the
-//! executable lives on a FUSE mount that disappears when the launcher exits or
-//! is replaced by an update, so the selected sidecar is copied into the data
-//! directory first and runs from the copy: `<data>/sidecar/<channel>/<version>/`.
+//! executable lives on a FUSE mount that disappears when the launcher exits
+//! or is replaced by an update, so the selected sidecar is copied into the
+//! data directory first and zebrad runs from the copy.
 
 use std::{
     fs::{self, File},
@@ -19,81 +19,55 @@ use launcher_types::ZebradChannel;
 /// The stable sidecar's file name without the platform suffix, as installed.
 pub const SIDECAR_NAME: &str = "zeal-zebrad";
 
-/// A bundled program: zebrad for a channel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Sidecar {
-    Zebrad(ZebradChannel),
-}
-
-impl Sidecar {
-    /// The program's name for logs.
-    fn program(self) -> &'static str {
-        match self {
-            Sidecar::Zebrad(_) => "zebrad",
-        }
-    }
-
-    /// The folder of its AppImage copies, below the sidecar folder: the channel's.
-    fn folder(self) -> &'static str {
-        match self {
-            Sidecar::Zebrad(channel) => channel.as_str(),
-        }
-    }
-}
-
-/// The binary to run for `sidecar`. Never fails: when something is wrong the
-/// supervisor reports the spawn failure to the user.
-pub fn resolve(paths: &Paths, sidecar: Sidecar) -> PathBuf {
-    let bundled = match bundled_path(sidecar) {
+/// The zebrad binary to run for `channel`. Never fails: when something is
+/// wrong the supervisor reports the spawn failure to the user.
+pub fn resolve(paths: &Paths, channel: ZebradChannel) -> PathBuf {
+    let bundled = match bundled_path(&channel) {
         Ok(path) => path,
         Err(err) => {
-            tracing::error!(%err, sidecar = sidecar.folder(), "could not locate the launcher executable");
-            PathBuf::from(sidecar_file_name(sidecar))
+            tracing::error!(%err, channel = channel.as_str(), "could not locate the launcher executable");
+            PathBuf::from(sidecar_file_name(&channel))
         }
     };
     if !bundled.is_file() {
-        tracing::error!(path = %bundled.display(), sidecar = sidecar.folder(), "the bundled {} is missing", sidecar.program());
+        tracing::error!(path = %bundled.display(), channel = channel.as_str(), "the bundled zebrad is missing");
         return bundled;
     }
     if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some() {
-        let dir = appimage_dir(paths, sidecar);
+        let dir = appimage_dir(paths, &channel);
         match copy_out(&bundled, &dir) {
             Ok(copy) => {
-                remove_other_versions(&paths.sidecar_dir().join(sidecar.folder()), &dir);
+                remove_other_versions(&paths.sidecar_dir().join(channel.as_str()), &dir);
                 return copy;
             }
             Err(err) => tracing::error!(
                 %err,
-                sidecar = sidecar.folder(),
+                channel = channel.as_str(),
                 dir = %dir.display(),
-                "could not copy {} out of the AppImage; running it from the mount",
-                sidecar.program()
+                "could not copy zebrad out of the AppImage; running it from the mount"
             ),
         }
     }
     bundled
 }
 
-fn sidecar_file_name(sidecar: Sidecar) -> String {
-    let name = match sidecar {
-        Sidecar::Zebrad(channel) => channel.sidecar_name(),
-    };
-    format!("{name}{}", std::env::consts::EXE_SUFFIX)
+fn sidecar_file_name(channel: &ZebradChannel) -> String {
+    format!("{}{}", channel.sidecar_name(), std::env::consts::EXE_SUFFIX)
 }
 
-/// The sidecar's file next to the running executable.
-fn bundled_path(sidecar: Sidecar) -> io::Result<PathBuf> {
+/// The selected channel's `zeal-zebrad*[.exe]` next to the running executable.
+fn bundled_path(channel: &ZebradChannel) -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let dir = exe
         .parent()
         .ok_or_else(|| io::Error::other("the launcher executable has no parent directory"))?;
-    Ok(dir.join(sidecar_file_name(sidecar)))
+    Ok(dir.join(sidecar_file_name(channel)))
 }
 
-fn appimage_dir(paths: &Paths, sidecar: Sidecar) -> PathBuf {
+fn appimage_dir(paths: &Paths, channel: &ZebradChannel) -> PathBuf {
     paths
         .sidecar_dir()
-        .join(sidecar.folder())
+        .join(channel.as_str())
         .join(env!("CARGO_PKG_VERSION"))
 }
 
@@ -117,7 +91,7 @@ pub fn copy_out(source: &Path, dir: &Path) -> io::Result<PathBuf> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
     }
     fs::rename(&tmp, &target)?;
-    tracing::info!(from = %source.display(), to = %target.display(), "copied a sidecar out of the AppImage");
+    tracing::info!(from = %source.display(), to = %target.display(), "copied the zebrad sidecar");
     Ok(target)
 }
 
@@ -209,12 +183,12 @@ mod tests {
     fn file_names_come_from_the_channel() {
         for channel in ZebradChannel::ALL {
             assert_eq!(
-                sidecar_file_name(Sidecar::Zebrad(channel)),
+                sidecar_file_name(&channel),
                 format!("{}{}", channel.sidecar_name(), std::env::consts::EXE_SUFFIX)
             );
         }
         assert_eq!(
-            sidecar_file_name(Sidecar::Zebrad(ZebradChannel::Stable)),
+            sidecar_file_name(&ZebradChannel::Stable),
             format!("{SIDECAR_NAME}{}", std::env::consts::EXE_SUFFIX)
         );
     }
@@ -223,8 +197,8 @@ mod tests {
     fn appimage_cleanup_preserves_other_channels() {
         let root = tempfile::tempdir().expect("tempdir");
         let paths = Paths::under(root.path());
-        let stable = appimage_dir(&paths, Sidecar::Zebrad(ZebradChannel::Stable));
-        let beta = appimage_dir(&paths, Sidecar::Zebrad(ZebradChannel::Beta));
+        let stable = appimage_dir(&paths, &ZebradChannel::Stable);
+        let beta = appimage_dir(&paths, &ZebradChannel::Beta);
         let old_stable = stable.parent().expect("version parent").join("0.0.9");
         fs::create_dir_all(&stable).expect("stable copy");
         fs::create_dir_all(&beta).expect("beta copy");

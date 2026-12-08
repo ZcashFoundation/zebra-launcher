@@ -270,12 +270,10 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");
     let sidecar_paths = paths.clone();
     let mut config = RegistryConfig::with_resolver(paths.clone(), move |channel| {
-        sidecar::resolve(&sidecar_paths, sidecar::Sidecar::Zebrad(channel))
+        sidecar::resolve(&sidecar_paths, channel)
     });
     config.customize = Some(Arc::new(move |_node, supervisor| {
-        if let Some(zebrad) = supervisor.command.zebrad_mut() {
-            zebrad.shutdown_on_stdin_close = stdin_close;
-        }
+        supervisor.command.shutdown_on_stdin_close = stdin_close;
     }));
     config.sizes = sizes.clone();
     let registry = registry::spawn(config, settings.clone())?;

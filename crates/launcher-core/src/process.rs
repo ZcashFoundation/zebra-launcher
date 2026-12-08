@@ -1,6 +1,5 @@
-//! Spawning zebrad ([`Launch`]) and stopping it, and the OS process
-//! primitives behind the pid file ([`is_alive`], [`terminate_pid`],
-//! [`executable_of`]).
+//! Spawning zebrad and stopping it, and the OS process primitives behind the
+//! pid file ([`is_alive`], [`terminate_pid`], [`executable_of`]).
 //!
 //! Spawning happens on one long-lived thread, the [`Spawner`]: on Linux the
 //! child's parent-death signal is tied to the thread that forked it, and on
@@ -17,7 +16,7 @@ use std::sync::{Arc, Weak};
 use std::{
     ffi::OsString,
     io,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Stdio,
     time::{Instant, SystemTime},
 };
@@ -56,19 +55,6 @@ pub(crate) fn terminate_pid(pid: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
         unix::terminate(pid)
-    }
-    #[cfg(windows)]
-    {
-        windows::terminate_pid(pid)
-    }
-}
-
-/// Kills a process the launcher did not start and, on Unix, its process group, which a
-/// process Zeal spawned leads (`SIGKILL`); `TerminateProcess` on Windows.
-pub(crate) fn kill_pid(pid: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        unix::kill_group(pid)
     }
     #[cfg(windows)]
     {
@@ -151,62 +137,6 @@ impl ZebradCommand {
     /// tells the UI.
     pub fn stop_is_graceful(&self) -> bool {
         self.shutdown_on_stdin_close || cfg!(unix)
-    }
-}
-
-/// What a supervisor runs: zebrad.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Launch {
-    Zebrad(ZebradCommand),
-}
-
-impl From<ZebradCommand> for Launch {
-    fn from(command: ZebradCommand) -> Self {
-        Launch::Zebrad(command)
-    }
-}
-
-impl Launch {
-    /// The program's name, for the launcher's notes: `zebrad`.
-    pub fn program(&self) -> &'static str {
-        match self {
-            Launch::Zebrad(_) => "zebrad",
-        }
-    }
-
-    /// The binary, which the pid file records.
-    pub fn binary(&self) -> &Path {
-        match self {
-            Launch::Zebrad(command) => &command.binary,
-        }
-    }
-
-    /// Whether a requested stop lets the program shut down.
-    pub fn stop_is_graceful(&self) -> bool {
-        match self {
-            Launch::Zebrad(command) => command.stop_is_graceful(),
-        }
-    }
-
-    /// Whether a process an earlier launcher left that outlives the termination request is
-    /// killed once the stop grace has passed: a stale zebrad fails the start, for the user to
-    /// decide.
-    pub fn kills_stale(&self) -> bool {
-        false
-    }
-
-    /// zebrad's command, if this runs zebrad.
-    pub fn zebrad(&self) -> Option<&ZebradCommand> {
-        match self {
-            Launch::Zebrad(command) => Some(command),
-        }
-    }
-
-    /// zebrad's command to change, if this runs zebrad.
-    pub fn zebrad_mut(&mut self) -> Option<&mut ZebradCommand> {
-        match self {
-            Launch::Zebrad(command) => Some(command),
-        }
     }
 }
 
@@ -328,7 +258,7 @@ impl ChildHandle {
 }
 
 struct SpawnRequest {
-    command: Launch,
+    command: ZebradCommand,
     reply: oneshot::Sender<io::Result<SpawnedChild>>,
 }
 
@@ -365,7 +295,7 @@ impl Spawner {
     }
 
     /// Spawns `command` and returns its parts.
-    pub async fn spawn(&self, command: Launch) -> io::Result<SpawnedChild> {
+    pub async fn spawn(&self, command: ZebradCommand) -> io::Result<SpawnedChild> {
         let (reply, response) = oneshot::channel();
         self.tx
             .send(SpawnRequest { command, reply })
@@ -386,47 +316,39 @@ fn is_zebra_env_var(key: &std::ffi::OsStr) -> bool {
 }
 
 /// Spawns on the calling thread. See the module docs for why that matters.
-fn spawn_here(command: &Launch) -> io::Result<SpawnedChild> {
-    let (mut cmd, nice) = match command {
-        Launch::Zebrad(command) => {
-            debug_assert!(
-                command.stops_when_launcher_dies(),
-                "kill_on_launcher_exit must stay on until shutdown_on_stdin_close is on"
-            );
-            let mut cmd = Command::new(&command.binary);
-            cmd.arg("-c").arg(&command.config).arg("start");
-            if command.shutdown_on_stdin_close {
-                cmd.arg(SHUTDOWN_ON_STDIN_CLOSE_ARG);
-                cmd.stdin(Stdio::piped());
-            } else {
-                cmd.stdin(Stdio::null());
-            }
-            cmd.args(&command.extra_args);
-            for (key, _) in std::env::vars_os() {
-                if is_zebra_env_var(&key) {
-                    cmd.env_remove(key);
-                }
-            }
-            cmd.env("ZEBRA_TRACING__USE_COLOR", "false");
-            cmd.env("ZEBRA_TRACING__FORCE_USE_COLOR", "false");
-            cmd.envs(
-                command
-                    .env
-                    .iter()
-                    .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
-            );
-            (cmd, 0)
+fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
+    debug_assert!(
+        command.stops_when_launcher_dies(),
+        "kill_on_launcher_exit must stay on until shutdown_on_stdin_close is on"
+    );
+    let mut cmd = Command::new(&command.binary);
+    cmd.arg("-c").arg(&command.config).arg("start");
+    if command.shutdown_on_stdin_close {
+        cmd.arg(SHUTDOWN_ON_STDIN_CLOSE_ARG);
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.args(&command.extra_args);
+    for (key, _) in std::env::vars_os() {
+        if is_zebra_env_var(&key) {
+            cmd.env_remove(key);
         }
-    };
+    }
+    cmd.env("ZEBRA_TRACING__USE_COLOR", "false");
+    cmd.env("ZEBRA_TRACING__FORCE_USE_COLOR", "false");
+    cmd.envs(
+        command
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
+    );
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.kill_on_drop(true);
     #[cfg(unix)]
-    unix::prepare(&mut cmd, nice);
+    unix::prepare(&mut cmd);
     #[cfg(windows)]
-    {
-        let _ = nice;
-        windows::prepare(&mut cmd);
-    }
+    windows::prepare(&mut cmd);
 
     let mut child = cmd.spawn()?;
     let pid = child
@@ -434,9 +356,7 @@ fn spawn_here(command: &Launch) -> io::Result<SpawnedChild> {
         .ok_or_else(|| io::Error::other("the spawned zebrad has no pid"))?;
 
     #[cfg(windows)]
-    let kill_on_launcher_exit = command.zebrad().is_none_or(|z| z.kill_on_launcher_exit);
-    #[cfg(windows)]
-    let job = match windows::attach_job(&child, kill_on_launcher_exit) {
+    let job = match windows::attach_job(&child, command.kill_on_launcher_exit) {
         Ok(job) => job,
         Err(err) => {
             // The child is still suspended; kill_on_drop finishes it off.
@@ -493,19 +413,6 @@ mod tests {
         assert_eq!(command.stop_is_graceful(), cfg!(unix));
         command.shutdown_on_stdin_close = true;
         assert!(command.stop_is_graceful());
-    }
-
-    #[test]
-    fn a_launch_names_its_program_and_binary() {
-        use super::Launch;
-
-        let mut zebrad = Launch::from(ZebradCommand::new("/bin/zebrad", "zebrad.toml"));
-        assert_eq!(zebrad.program(), "zebrad");
-        assert_eq!(zebrad.binary(), std::path::Path::new("/bin/zebrad"));
-        assert!(!zebrad.kills_stale());
-        zebrad.zebrad_mut().expect("zebrad").shutdown_on_stdin_close = true;
-        assert!(zebrad.stop_is_graceful());
-        assert!(zebrad.zebrad().is_some_and(|z| z.shutdown_on_stdin_close));
     }
 
     #[test]
