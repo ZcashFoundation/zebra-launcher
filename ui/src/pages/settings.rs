@@ -81,10 +81,9 @@ impl NodeChoices {
 /// when the form's node fields read `edited` and were filled from `base` (a node's id and
 /// choices then), and are `shown` (one node): the fields the user changed since the form was
 /// filled that still change something. Nothing while the fields are hidden (several nodes keep
-/// them on each node's own page) or were filled from another node: the page stays mounted
-/// while the user picks another node, and a change made elsewhere does not refill the form
-/// over a pending edit, so a field the user did not touch may hold another node's value, or an
-/// older one.
+/// them on each node's own page) or were filled from another node, as they are until
+/// [`refill`] fills them from the node picked since. A change made elsewhere does not refill
+/// the form over a pending edit, so a field the user did not touch may hold an older value.
 fn node_update_to_send(
     shown: bool,
     base: Option<&(NodeId, NodeChoices)>,
@@ -105,6 +104,38 @@ fn node_update_to_send(
         name: None,
     };
     (update != NodeUpdate::default()).then_some(update)
+}
+
+/// The node the form's node fields are for (the selected one) and whether they are shown (one
+/// node).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NodeFieldsFor {
+    id: NodeId,
+    shown: bool,
+}
+
+/// What the form fills again from what is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refill {
+    Nothing,
+    /// The node fields only, keeping the user's edits to the launcher's.
+    Node,
+    All,
+}
+
+/// What the form fills again when what it shows changes elsewhere (the first-run flow, another
+/// window, the node picked in the sidebar): all of it while the user has not edited it
+/// (`untouched`). Otherwise the node fields, when they are now for another node than `before`
+/// or were shown or hidden since: they belong to the node, not to a pending launcher edit, and
+/// left as they were they would show another node's values, which Save does not send.
+fn refill(untouched: bool, before: Option<&NodeFieldsFor>, now: &NodeFieldsFor) -> Refill {
+    if untouched {
+        Refill::All
+    } else if before != Some(now) {
+        Refill::Node
+    } else {
+        Refill::Nothing
+    }
 }
 
 /// Checks the stop grace field against the range the backend accepts, [`STOP_GRACE_SECS`].
@@ -218,7 +249,25 @@ pub fn SettingsPage() -> impl IntoView {
             .get()
             .then(|| state.node().info.with(NodeChoices::of))
     });
+    // Which node the node fields are for, by id (the first run can change it), and whether
+    // they are shown.
+    let node_fields_for = Memo::new(move |_| NodeFieldsFor {
+        id: state.node().info.with(|info| info.id.clone()),
+        shown: !state.herd(),
+    });
 
+    // Fills the node fields from the selected node.
+    let reset_node = move || {
+        let node = stored_node.get_untracked();
+        let grace = node
+            .as_ref()
+            .map(|node| node.stop_grace_secs.to_string())
+            .unwrap_or_default();
+        fields.update(|fields| fields.stop_grace_secs = grace);
+        let id = state.node_untracked().id();
+        node_base.set(node.clone().map(|node| (id, node)));
+        node_draft.set(node);
+    };
     let reset = move || {
         let loaded = state.settings.get_untracked();
         let node = stored_node.get_untracked();
@@ -227,19 +276,19 @@ pub fn SettingsPage() -> impl IntoView {
             _ => TextFields::default(),
         });
         draft.set(loaded);
-        let id = state.node_untracked().id();
-        node_base.set(node.clone().map(|node| (id, node)));
-        node_draft.set(node);
+        reset_node();
     };
     // Fill the form when the settings and the node arrive, and again when they change
-    // elsewhere (the first-run flow, another window) while the form is not edited. The data
-    // folder is not a form field, so it does not count as an edit.
+    // elsewhere (the first-run flow, another window) while the form is not edited; fill the
+    // node fields again when another node is picked or they are shown or hidden ([`refill`]).
+    // The data folder is not a form field, so it does not count as an edit.
     Effect::new(
-        move |previous: Option<(Option<Settings>, Option<NodeChoices>)>| {
+        move |previous: Option<(Option<Settings>, Option<NodeChoices>, NodeFieldsFor)>| {
             let loaded = state.settings.get();
             let node = stored_node.get();
+            let node_for = node_fields_for.get();
             let untouched = match &previous {
-                Some((Some(previous), Some(previous_node))) => draft.with_untracked(|draft| {
+                Some((Some(previous), Some(previous_node), _)) => draft.with_untracked(|draft| {
                     node_draft.with_untracked(|node_draft| match (draft, node_draft) {
                         (Some(draft), Some(node_draft)) => !fields.with_untracked(|fields| {
                             draft_differs(previous, previous_node, draft, node_draft, fields)
@@ -249,10 +298,18 @@ pub fn SettingsPage() -> impl IntoView {
                 }),
                 _ => true,
             };
-            if loaded.is_some() && node.is_some() && untouched {
-                reset();
+            if loaded.is_some() && node.is_some() {
+                match refill(
+                    untouched,
+                    previous.as_ref().map(|(_, _, before)| before),
+                    &node_for,
+                ) {
+                    Refill::All => reset(),
+                    Refill::Node => reset_node(),
+                    Refill::Nothing => {}
+                }
             }
-            (loaded, node)
+            (loaded, node, node_for)
         },
     );
 
@@ -1014,6 +1071,64 @@ mod tests {
         assert_eq!(
             node_update_to_send(true, None, &a_without_autostart, &a, &on_a),
             None
+        );
+    }
+
+    #[test]
+    fn the_node_fields_follow_their_node_over_a_pending_launcher_edit() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let (a, b) = (id("zebrad-mainnet"), id("zebrad-testnet"));
+        let fields_for = |id: &NodeId, shown| NodeFieldsFor {
+            id: id.clone(),
+            shown,
+        };
+        // An untouched form is filled again whole; an edited one is kept while its node
+        // fields stay with their node.
+        assert_eq!(
+            refill(true, Some(&fields_for(&a, true)), &fields_for(&a, true)),
+            Refill::All
+        );
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, true)), &fields_for(&a, true)),
+            Refill::Nothing
+        );
+        // Two nodes, A picked, Dark chosen and not saved, then B picked: the hidden node
+        // fields take B's values.
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, false)), &fields_for(&b, false)),
+            Refill::Node
+        );
+        // A removed on B's Node settings page: B is the only node and its fields show here.
+        assert_eq!(
+            refill(false, Some(&fields_for(&b, false)), &fields_for(&b, true)),
+            Refill::Node
+        );
+        // The first run changed the one node's id.
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, true)), &fields_for(&b, true)),
+            Refill::Node
+        );
+        // A second node added: the fields leave the page, with an edit they held.
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, true)), &fields_for(&a, false)),
+            Refill::Node
+        );
+        // The fields filled from B, a stop grace typed there is sent to B.
+        let on_b = NodeChoices {
+            autostart: false,
+            network: Network::Testnet,
+            stop_grace_secs: 30,
+        };
+        let edited = NodeChoices {
+            stop_grace_secs: 120,
+            ..on_b.clone()
+        };
+        assert_eq!(
+            node_update_to_send(true, Some(&(b.clone(), on_b.clone())), &edited, &b, &on_b),
+            Some(NodeUpdate {
+                stop_grace_secs: Some(120),
+                ..NodeUpdate::default()
+            })
         );
     }
 
