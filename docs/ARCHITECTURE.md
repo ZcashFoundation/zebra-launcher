@@ -599,7 +599,7 @@ run by the user, embedded in its own tab; see [GRAFANA.md](GRAFANA.md).
 
 **RPC client.** `rpc.rs` decodes each response in one typed pass (`Envelope<T>`; a null
 result decodes into an `Option`). Every request carries its own timeout: `REQUEST_TIMEOUT`
-(10 s), or a longer one through `call_timeout` (`HEAVY_REQUEST_TIMEOUT` is 60 s). When
+(10 s), or another one through `call_timeout`. When
 zebrad answers with an HTTP status or an empty body (`RpcError::EmptyResponse`), or the
 request fails other than by timing out, the client reads the cookie file again and repeats
 the call once if the cookie changed. `RpcClient::owned_session` reads the cookie once for

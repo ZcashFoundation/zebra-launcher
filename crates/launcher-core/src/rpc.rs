@@ -28,9 +28,6 @@ use tokio::sync::watch;
 
 /// How long one call may take, unless it names its own limit with `call_timeout`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a heavy call may take, such as a block with every transaction and the outputs
-/// they spend (`getblock` at verbosity 3).
-pub const HEAVY_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A call to zebrad failed.
 #[derive(Debug, thiserror::Error)]
@@ -463,7 +460,7 @@ impl RpcSession<'_> {
             timeout,
         )
         .await;
-        result.map(|(value, _)| value)
+        result
     }
 }
 
@@ -504,18 +501,6 @@ impl OwnedSession {
         params: Value,
         timeout: Duration,
     ) -> Result<T, RpcError> {
-        self.call_sized(method, params, timeout)
-            .await
-            .map(|(value, _)| value)
-    }
-
-    /// Like [`OwnedSession::call_timeout`], with the size of zebrad's answer in bytes.
-    pub async fn call_sized<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<(T, usize), RpcError> {
         let authorization = self.authorization.borrow().clone();
         let (result, fresh) = exchange_or_reread(
             &self.http,
@@ -566,7 +551,7 @@ async fn exchange_or_reread<T: DeserializeOwned>(
     method: &str,
     params: Value,
     timeout: Duration,
-) -> (Result<(T, usize), RpcError>, Option<String>) {
+) -> (Result<T, RpcError>, Option<String>) {
     let first = exchange(http, url, authorization, method, params.clone(), timeout).await;
     match first {
         Err(err) if may_be_stale_cookie(&err) => match read_authorization(cookie_file).await {
@@ -580,8 +565,8 @@ async fn exchange_or_reread<T: DeserializeOwned>(
     }
 }
 
-/// One request, its decoded result and the size of the answer's body. `timeout` replaces the
-/// client's own for this request.
+/// One request and its decoded result. `timeout` replaces the client's own for this
+/// request.
 async fn exchange<T: DeserializeOwned>(
     http: &reqwest::Client,
     url: &str,
@@ -589,7 +574,7 @@ async fn exchange<T: DeserializeOwned>(
     method: &str,
     params: Value,
     timeout: Duration,
-) -> Result<(T, usize), RpcError> {
+) -> Result<T, RpcError> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let response = http
         .post(url)
@@ -606,7 +591,7 @@ async fn exchange<T: DeserializeOwned>(
     if bytes.is_empty() {
         return Err(RpcError::EmptyResponse);
     }
-    decode(&bytes).map(|value| (value, bytes.len()))
+    decode(&bytes)
 }
 
 /// Decodes a JSON-RPC response body.
