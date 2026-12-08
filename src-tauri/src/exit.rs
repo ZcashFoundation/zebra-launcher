@@ -12,7 +12,9 @@
 //! Closing the main window hides it instead when `close_to_tray` is on and
 //! the tray icon exists, so the nodes keep running; without a tray (Linux
 //! without libappindicator) closing the window quits as above. The tray's
-//! Show item, a second launch and the macOS dock icon show it again.
+//! Show item, a second launch and the macOS dock icon show it again. A
+//! second launch or a dock click while Zeal is quitting asks for a restart
+//! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +28,47 @@ use crate::app_state::AppState;
 pub struct ExitGuard {
     started: AtomicBool,
     finished: AtomicBool,
+}
+
+/// What launching Zeal again does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relaunch {
+    /// Zeal runs: show its window.
+    ShowWindow,
+    /// Zeal is quitting, so its window is about to go: restart once the
+    /// nodes stopped.
+    RestartAfterExit,
+}
+
+impl ExitGuard {
+    /// What launching Zeal again does at this point of the exit flow.
+    pub fn relaunch(&self) -> Relaunch {
+        if self.started.load(Ordering::SeqCst) {
+            Relaunch::RestartAfterExit
+        } else {
+            Relaunch::ShowWindow
+        }
+    }
+}
+
+/// A second launch (the single-instance plugin's callback) or a click on
+/// the macOS dock icon. While Zeal is quitting, showing the window would be
+/// lost when the process exits, so this asks for a restart: Tauri records it
+/// and restarts on [`RunEvent::Exit`], after the shutdown that runs ends with
+/// its own exit, which this request does not cut short.
+pub fn on_relaunch<R: Runtime>(app: &AppHandle<R>) {
+    let relaunch = app
+        .try_state::<AppState>()
+        .map_or(Relaunch::ShowWindow, |state| state.exit.relaunch());
+    match relaunch {
+        Relaunch::ShowWindow => crate::show_main_window(app),
+        Relaunch::RestartAfterExit => {
+            tracing::info!(
+                "Zeal was launched again while quitting; it starts again once the nodes stopped"
+            );
+            app.request_restart();
+        }
+    }
 }
 
 /// The `App::run` callback.
@@ -75,7 +118,7 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             }
         }
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => crate::show_main_window(app),
+        RunEvent::Reopen { .. } => on_relaunch(app),
         RunEvent::Exit => {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
@@ -106,5 +149,22 @@ async fn shutdown(state: &AppState) {
             cap_secs = cap.as_secs(),
             "the nodes did not stop in time; exiting anyway"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launching_again_while_quitting_restarts_after_the_exit() {
+        let guard = ExitGuard::default();
+        assert_eq!(guard.relaunch(), Relaunch::ShowWindow);
+        // Quit from the tray: the exit request is prevented and the nodes stop.
+        guard.started.store(true, Ordering::SeqCst);
+        assert_eq!(guard.relaunch(), Relaunch::RestartAfterExit);
+        // The nodes stopped and the process is exiting.
+        guard.finished.store(true, Ordering::SeqCst);
+        assert_eq!(guard.relaunch(), Relaunch::RestartAfterExit);
     }
 }

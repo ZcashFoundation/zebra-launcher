@@ -536,6 +536,7 @@ window close --(close_to_tray && tray exists)--> hide; the nodes keep running
 Quit / ExitRequested -> prevent_exit -> registry.shutdown(): every node side by side, each
   within its own stop grace, capped at the longest max(grace + 10 s, 70 s) -> exit
 Show / second launch (single-instance) / macOS dock -> show + focus the window
+second launch / macOS dock while quitting -> request_restart: Zeal starts again after the exit
 ```
 
 - The tray is built in `setup` (`src-tauri/src/tray.rs`) and follows the registry's

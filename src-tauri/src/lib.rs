@@ -64,7 +64,7 @@ pub fn run() {
         // Without a session D-Bus on Linux it lets the second launch run, and the
         // instance lock taken in `start` refuses it instead.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+            exit::on_relaunch(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
