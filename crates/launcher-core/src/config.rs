@@ -758,6 +758,7 @@ listen_addr = \"[::]:8233\"
 [rpc]
 # RPC for my wallet
 listen_addr = \"127.0.0.1:1234\"
+lightwalletd_listen_addr = \"127.0.0.1:9067\"
 
 [mempool]
 # keep it small
@@ -771,6 +772,8 @@ tx_cost_limit = 1000
             "network = \"Mainnet\" # was testing",
             "listen_addr = \"[::]:8233\"",
             "# RPC for my wallet\nlisten_addr = \"127.0.0.1:8232\"",
+            // A development build's light client server wrote it; Zeal leaves it (UNINSTALL.md).
+            "lightwalletd_listen_addr = \"127.0.0.1:9067\"",
             "# keep it small\ntx_cost_limit = 1000",
             "enable_cookie_auth = true",
             "[metrics]\nendpoint_addr = \"127.0.0.1:9999\"",
