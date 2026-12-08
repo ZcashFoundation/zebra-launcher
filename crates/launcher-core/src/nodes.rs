@@ -295,6 +295,13 @@ pub enum NodeError {
     /// The data folder, or its chain state, is another node's or overlaps it.
     #[error("{dir} is {holder}'s data folder, or overlaps it")]
     DataDirTaken { dir: String, holder: String },
+    /// The data folder, or its chain state, is a removed node's whose files
+    /// are still being deleted.
+    #[error(
+        "{dir} overlaps the data of {holder}, which was removed and is still being deleted: \
+         try again once that has finished"
+    )]
+    DataDirDeleting { dir: String, holder: String },
     /// The stop grace period is out of bounds.
     #[error("the stop grace period of {0} s must be between {min} and {max} s", min = STOP_GRACE_SECS.start(), max = STOP_GRACE_SECS.end())]
     StopGrace(u64),
@@ -517,6 +524,26 @@ pub fn check_data_dir_with(
     paths: &Paths,
     resolve: &dyn Fn(&Path) -> PathBuf,
 ) -> Result<(), NodeError> {
+    let others = others.iter().filter(|other| other.id != node.id);
+    match data_dir_clash(node, others, paths, resolve) {
+        Some(holder) => Err(NodeError::DataDirTaken {
+            dir: node.data_dir(paths).display().to_string(),
+            holder: holder.name.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The first of `others` whose files `node`'s data folder reaches by the
+/// rules of [`check_data_dir`], with every folder mapped by `resolve`. Unlike
+/// the checks, it compares a node with the same id too: a removed node's id
+/// can be a new node's.
+pub fn data_dir_clash<'a>(
+    node: &NodeSpec,
+    others: impl IntoIterator<Item = &'a NodeSpec>,
+    paths: &Paths,
+    resolve: &dyn Fn(&Path) -> PathBuf,
+) -> Option<&'a NodeSpec> {
     let data = resolve(&node.data_dir(paths));
     let state = resolve(&node.state_dir(paths));
     // What removing a node with its data deletes besides its chain state.
@@ -524,22 +551,15 @@ pub fn check_data_dir_with(
         (spec.layout == NodeLayout::Folder).then(|| resolve(spec.paths(paths).data_dir()))
     };
     let own = own_folder(node);
-    for other in others.iter().filter(|other| other.id != node.id) {
+    others.into_iter().find(|other| {
         let other_data = resolve(&other.data_dir(paths));
-        if other_data == data
+        other_data == data
             || overlaps(&resolve(&other.state_dir(paths)), &state)
             || own_folder(other).is_some_and(|folder| data.starts_with(folder))
             || own
                 .as_ref()
                 .is_some_and(|folder| other_data.starts_with(folder))
-        {
-            return Err(NodeError::DataDirTaken {
-                dir: node.data_dir(paths).display().to_string(),
-                holder: other.name.clone(),
-            });
-        }
-    }
-    Ok(())
+    })
 }
 
 /// `node` with `update` applied, checked against the `others`: a free name,

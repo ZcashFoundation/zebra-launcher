@@ -356,6 +356,12 @@ enum Event {
         permits: RemovalPermits,
         reply: Reply<u64>,
     },
+    /// A removal deleted its node's files, or could not.
+    Deleted {
+        serial: u64,
+        result: Result<u64, NodeError>,
+        reply: Reply<u64>,
+    },
     /// An add's check of the data folder the user chose ended: the node to
     /// add, or why Zeal cannot use the folder.
     Checked {
@@ -398,6 +404,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         settings,
         nodes: Vec::new(),
         adding: Vec::new(),
+        deleting: Vec::new(),
         next_serial: 1,
         stopped_for_update: Vec::new(),
         closed: false,
@@ -839,6 +846,9 @@ struct Actor {
     /// the user chose: no other node may take their names, ids, ports or
     /// folders meanwhile.
     adding: Vec<NodeSpec>,
+    /// Removed nodes whose files a removal is deleting, by serial: no node
+    /// may take their folders until it has ended.
+    deleting: Vec<(u64, NodeSpec)>,
     next_serial: u64,
     stopped_for_update: Vec<NodeId>,
     /// A shutdown was asked for: no more changes.
@@ -1031,6 +1041,14 @@ impl Actor {
                 self.finish_remove(serial, delete_data, result, permits, reply)
                     .await
             }
+            Event::Deleted {
+                serial,
+                result,
+                reply,
+            } => {
+                self.deleting.retain(|(deleting, _)| *deleting != serial);
+                let _ = reply.send(result);
+            }
             Event::Checked { id, result, reply } => {
                 self.adding.retain(|planned| planned.id != id);
                 let result = match result {
@@ -1058,7 +1076,7 @@ impl Actor {
         let planned = nodes::plan_new_node(&draft, &others, &self.config.paths, &|role, port| {
             in_use(role, port)
         });
-        let spec = match planned {
+        let spec = match planned.and_then(|spec| self.check_not_deleting(&spec).map(|()| spec)) {
             Ok(spec) => spec,
             Err(err) => {
                 let _ = reply.send(Err(err));
@@ -1225,6 +1243,7 @@ impl Actor {
             ..current.clone()
         };
         nodes::check_data_dir(&next, &self.planned(), &self.config.paths)?;
+        self.check_not_deleting(&next)?;
         let specs = self.specs();
         let files = next.paths(&self.config.paths);
         let keys = next.managed_keys(&self.config.paths);
@@ -1246,6 +1265,19 @@ impl Actor {
         tracing::info!(node = %info.id, data_dir = %info.data_dir, "data folder chosen");
         self.publish();
         Ok(info)
+    }
+
+    /// Refuses a data folder that reaches the files a removal is deleting
+    /// ([`nodes::data_dir_clash`]).
+    fn check_not_deleting(&self, node: &NodeSpec) -> Result<(), NodeError> {
+        let deleting = self.deleting.iter().map(|(_, spec)| spec);
+        match nodes::data_dir_clash(node, deleting, &self.config.paths, &Path::to_path_buf) {
+            Some(removed) => Err(NodeError::DataDirDeleting {
+                dir: node.data_dir(&self.config.paths).display().to_string(),
+                holder: removed.name.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Writes the managed keys of `spec`, the node as the list keeps it, back
@@ -1358,8 +1390,10 @@ impl Actor {
     /// saved, and its runtime goes; only then are its files deleted, in a
     /// task. A quit during a long deletion so never leaves the node listed
     /// with part of its state gone (a folder left behind keeps its id from a
-    /// new node, as kept data does). The permits go with that task, so no
-    /// start can begin before the node's supervisor has ended.
+    /// new node, as kept data does). Until the task reports back, the node's
+    /// folders are in `deleting`, out of reach of a new or moved node. The
+    /// permits go with that task, so no start can begin before the node's
+    /// supervisor has ended.
     async fn finish_remove(
         &mut self,
         serial: u64,
@@ -1387,9 +1421,13 @@ impl Actor {
         }
         let runtime = self.nodes.remove(index);
         tracing::info!(node = %spec.id, delete_data, "removed a node");
+        if delete_data {
+            self.deleting.push((serial, spec.clone()));
+        }
         self.publish();
         let sizes = self.config.sizes.clone();
         let nodes_dir = self.config.paths.nodes_dir();
+        let events = self.events_tx.clone();
         let span = tracing::info_span!("node", node = %spec.id);
         tokio::spawn(
             async move {
@@ -1397,13 +1435,21 @@ impl Actor {
                 // then can the rest of its own folder go (Windows keeps open
                 // files).
                 let _ = runtime.handle.supervisor.shutdown().await;
-                let result = if delete_data {
-                    delete_files(&runtime.handle, &spec, &nodes_dir, &sizes).await
+                if delete_data {
+                    let result = delete_files(&runtime.handle, &spec, &nodes_dir, &sizes).await;
+                    drop(permits);
+                    // The actor frees the folders, then answers.
+                    let _ = events
+                        .send(Event::Deleted {
+                            serial,
+                            result,
+                            reply,
+                        })
+                        .await;
                 } else {
-                    Ok(0)
-                };
-                drop(permits);
-                let _ = reply.send(result);
+                    drop(permits);
+                    let _ = reply.send(Ok(0));
+                }
             }
             .instrument(span),
         );

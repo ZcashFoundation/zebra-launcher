@@ -1083,6 +1083,84 @@ async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
     within(fx.registry.shutdown()).await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_stays_out_of_reach_while_a_removal_deletes_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let big = fx.dir.path().join("big-disk");
+    let added = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "Old")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let chain = big.join("state").join("v29").join("testnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+    // The deletion takes a while: the node's own folder holds a folder whose files
+    // cannot be removed, which the removal retries for a moment before it reports it.
+    let locked = node.paths.data_dir().join("locked");
+    fs::create_dir_all(&locked).expect("a folder");
+    fs::write(locked.join("file"), b"").expect("a file");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("lock it");
+    if fs::write(locked.join("probe"), b"").is_ok() {
+        // Permissions do not bind this user (root): nothing to test.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+        within(fx.registry.shutdown()).await;
+        return;
+    }
+
+    let mut nodes = fx.registry.watch_nodes();
+    let registry = fx.registry.clone();
+    let id = added.id.clone();
+    let removal = tokio::spawn(async move { registry.remove(&id, true).await });
+    within(nodes.wait_for(|nodes| nodes.len() == 1))
+        .await
+        .expect("the node left the list");
+    // Its files are being deleted: its data folder is no other node's yet.
+    let err = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "New")
+    }))
+    .await
+    .expect_err("the old node's data is being deleted there");
+    assert!(!removal.is_finished(), "the deletion still runs");
+    assert!(
+        matches!(&err, NodeError::DataDirDeleting { holder, .. } if holder == "Old"),
+        "{err}"
+    );
+    let err = within(
+        fx.registry
+            .choose_data_dir(&first.id, &big.display().to_string()),
+    )
+    .await
+    .expect_err("the old node's data is being deleted there");
+    assert!(
+        matches!(&err, NodeError::DataDirDeleting { holder, .. } if holder == "Old"),
+        "{err}"
+    );
+
+    // Once the removal has ended, the folder is free.
+    let removed = within(removal).await.expect("the removal task");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+    assert!(
+        matches!(&removed, Err(NodeError::LeftBehind { .. })),
+        "{removed:?}"
+    );
+    assert!(!big.join("state").exists(), "the old chain is gone");
+    within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "New")
+    }))
+    .await
+    .expect("the folder is free again");
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_from_being_removed() {
     let fx = fixture().await;

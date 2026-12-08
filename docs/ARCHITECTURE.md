@@ -124,7 +124,9 @@ files are brought up to date and its actors started in
   (the user stops it, or starts the node and lets Zeal stop it). Then the node leaves the
   list, which is saved, and only then, in a task, its supervisor ends and its chain state
   is deleted with `delete_node_data`'s rules when asked, then the rest of a folder node's
-  own folder (once the supervisor has closed the log file). A quit during a long deletion
+  own folder (once the supervisor has closed the log file). Until that deletion ends, a new
+  node or a new data folder that reaches the removed node's folders is refused
+  (`NodeError::DataDirDeleting`). A quit during a long deletion
   so never leaves the node listed with part of its state gone; what cannot be deleted
   stays, named in the error (`NodeError::LeftBehind`), which the UI shows in the error
   banner since the node has gone. Kept data stays where it is. A removed node's id is held
