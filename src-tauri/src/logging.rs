@@ -17,7 +17,7 @@
 
 use std::{path::Path, time::SystemTime};
 
-use launcher_core::{registry::RegistryHandle, supervisor::Note};
+use launcher_core::{diagnostics::NewestWrite, registry::RegistryHandle, supervisor::Note};
 use launcher_types::{LogLevel, NodeId};
 use tokio::sync::mpsc;
 use tracing::{
@@ -25,9 +25,12 @@ use tracing::{
     field::{Field, Visit},
     span,
 };
-use tracing_appender::rolling::{Builder as RollingBuilder, Rotation};
+use tracing_appender::rolling::{
+    Builder as RollingBuilder, RollingFileAppender, RollingWriter, Rotation,
+};
 use tracing_subscriber::{
-    EnvFilter, Layer, filter, fmt,
+    EnvFilter, Layer, filter,
+    fmt::{self, MakeWriter},
     layer::{Context, SubscriberExt},
     registry::LookupSpan,
     util::SubscriberInitExt,
@@ -44,6 +47,41 @@ pub const NOTE_QUEUE: usize = 256;
 /// log per line or batch forwarded to the UI, so a note from them would log
 /// again, without end.
 pub const EXCLUDED_TARGETS: &[&str] = &["zeal::bridge"];
+
+/// When the launcher log last wrote a line, which dates the daily file it is
+/// writing: see [`launcher_log_written`].
+static NEWEST_WRITE: NewestWrite = NewestWrite::new();
+
+/// When the launcher log last wrote a line, for the diagnostics bundle to
+/// read the daily file being written, not one an earlier run left dated
+/// later while the clock was ahead. `None` before [`init`].
+pub fn launcher_log_written() -> Option<SystemTime> {
+    NEWEST_WRITE.get()
+}
+
+/// The launcher log's daily appender, recording the time of each write in
+/// [`NEWEST_WRITE`].
+struct RecordWrites(RollingFileAppender);
+
+impl RecordWrites {
+    fn new(file: RollingFileAppender) -> Self {
+        // The appender opened the file for the date it read while being built.
+        NEWEST_WRITE.record(SystemTime::now());
+        Self(file)
+    }
+}
+
+impl<'a> MakeWriter<'a> for RecordWrites {
+    type Writer = RollingWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let writer = self.0.make_writer();
+        // Read after the appender picked its file, so a line written at
+        // midnight records the date it may have rolled to, not the one before.
+        NEWEST_WRITE.record(SystemTime::now());
+        writer
+    }
+}
 
 /// `RUST_LOG`, or `info` when it is unset or invalid.
 fn filter() -> EnvFilter {
@@ -86,7 +124,7 @@ pub fn init(log_file: &Path) -> Result<mpsc::Receiver<RoutedNote>, LoggingError>
 
     let file_layer = fmt::layer()
         .with_ansi(false)
-        .with_writer(file)
+        .with_writer(RecordWrites::new(file))
         .with_filter(filter());
     let stderr_layer = cfg!(debug_assertions).then(|| {
         fmt::layer()

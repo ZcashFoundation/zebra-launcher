@@ -37,7 +37,7 @@ use tracing::Instrument;
 
 use crate::{
     app_state::{AppState, legacy_cache_dir},
-    bridge, docs, sidecar,
+    bridge, docs, logging, sidecar,
 };
 
 /// How long `apply_config` waits for zebrad to accept a configuration.
@@ -619,7 +619,13 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                 },
             )
             .collect();
-        let mut text = diagnostics::bundle(&paths, &settings, &reports, Some(&sidecar));
+        let mut text = diagnostics::bundle(
+            &paths,
+            &settings,
+            &reports,
+            Some(&sidecar),
+            logging::launcher_log_written(),
+        );
         text.push_str(&diagnostics::machine_section(machine.as_ref()));
         text
     })

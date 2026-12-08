@@ -12,7 +12,8 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_types::{
@@ -115,10 +116,44 @@ pub fn tail_files(files: &[PathBuf], n: usize) -> io::Result<String> {
     Ok(join_lines(lines))
 }
 
+/// When a daily log, such as the launcher's, last wrote a line. Its appender
+/// rolls only forward, to the date of the newest write, so that date names
+/// the file it is writing even after the clock was set back. Each write
+/// records into it without a lock.
+#[derive(Debug, Default)]
+pub struct NewestWrite(AtomicU64);
+
+impl NewestWrite {
+    /// Nothing written yet.
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Records a write at `at`. A time before one already recorded, or before
+    /// the Unix epoch, changes nothing.
+    pub fn record(&self, at: SystemTime) {
+        if let Ok(since) = at.duration_since(UNIX_EPOCH) {
+            self.0.fetch_max(since.as_secs(), Ordering::Relaxed);
+        }
+    }
+
+    /// The newest write, to the second, or `None` before the first.
+    pub fn get(&self) -> Option<SystemTime> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            secs => UNIX_EPOCH.checked_add(Duration::from_secs(secs)),
+        }
+    }
+}
+
 /// The daily launcher logs that `tracing-appender` writes for `log_file`
 /// (`launcher.log` becomes `launcher.<date>.log`), newest first, or
 /// `log_file` itself if it exists and there are no dated files.
-pub fn launcher_logs(log_file: &Path) -> Vec<PathBuf> {
+///
+/// `newest_write` is when this run's launcher log last wrote a line (see
+/// [`NewestWrite`]). A file dated after it was left by an earlier run whose
+/// clock was ahead, and is left out: this run writes to an older date.
+pub fn launcher_logs(log_file: &Path, newest_write: Option<SystemTime>) -> Vec<PathBuf> {
     let (Some(dir), Some(stem), Some(ext)) = (
         log_file.parent(),
         log_file.file_stem().and_then(|stem| stem.to_str()),
@@ -128,13 +163,23 @@ pub fn launcher_logs(log_file: &Path) -> Vec<PathBuf> {
     };
     let prefix = format!("{stem}.");
     let suffix = format!(".{ext}");
+    // `YYYY-MM-DD`, as the appender names its daily files (in UTC).
+    let newest_date = newest_write.map(|at| {
+        let mut stamp = clock::rfc3339(at);
+        stamp.truncate(stamp.find('T').unwrap_or(stamp.len()));
+        stamp
+    });
     let mut dated: Vec<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with(&prefix) && name.ends_with(&suffix))
         .filter(|name| name.len() > prefix.len() + suffix.len())
+        .filter(|name| {
+            name.strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .is_some_and(|date| newest_date.as_deref().is_none_or(|newest| date <= newest))
+        })
         .collect();
     if dated.is_empty() {
         return if log_file.is_file() {
@@ -215,11 +260,14 @@ pub struct NodeReport<'a> {
 ///
 /// `sidecar` is the stable zebrad binary the launcher resolved, if known. Each
 /// node report also carries the binary resolved for its own channel.
+/// `launcher_log_written` is when the launcher log last wrote a line, which
+/// dates the file it is writing (see [`launcher_logs`]).
 pub fn bundle(
     paths: &Paths,
     settings: &Settings,
     nodes: &[NodeReport<'_>],
     sidecar: Option<&Path>,
+    launcher_log_written: Option<SystemTime>,
 ) -> String {
     let mut out = String::new();
     let section = |out: &mut String, title: &str| {
@@ -285,7 +333,10 @@ pub fn bundle(
     }
 
     section(&mut out, &format!("launcher log, last {TAIL_LINES} lines"));
-    push_block(&mut out, &log_tail(&launcher_logs(&paths.launcher_log())));
+    push_block(
+        &mut out,
+        &log_tail(&launcher_logs(&paths.launcher_log(), launcher_log_written)),
+    );
 
     for node in nodes {
         let name = format!("{} ({})", node.info.name, node.info.id);
@@ -517,8 +568,6 @@ fn push_block(out: &mut String, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
     use launcher_types::{
         EosInfo, Network, NodeId, NodeProgram, Platform, ProcessUsage, StaleProcessInfo,
     };
@@ -588,9 +637,9 @@ mod tests {
     fn lists_the_dated_launcher_logs_newest_first() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("launcher.log");
-        assert_eq!(launcher_logs(&log), Vec::<PathBuf>::new());
+        assert_eq!(launcher_logs(&log, None), Vec::<PathBuf>::new());
         fs::write(&log, "plain").expect("write");
-        assert_eq!(launcher_logs(&log), vec![log.clone()]);
+        assert_eq!(launcher_logs(&log, None), vec![log.clone()]);
         for name in [
             "launcher.2026-10-21.log",
             "launcher.2026-10-23.log",
@@ -600,10 +649,55 @@ mod tests {
             fs::write(dir.path().join(name), "x").expect("write");
         }
         assert_eq!(
-            launcher_logs(&log),
+            launcher_logs(&log, None),
             ["2026-10-23", "2026-10-22", "2026-10-21"]
                 .map(|date| dir.path().join(format!("launcher.{date}.log")))
         );
+    }
+
+    /// `2026-12-08T<hh>:00:00Z`.
+    fn on_dec_8(hour: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_688_000 + hour * 3600)
+    }
+
+    #[test]
+    fn leaves_out_a_launcher_log_dated_after_the_newest_write() {
+        // An earlier run wrote to the 9th while the clock was ahead. After the
+        // clock was set right, Zeal started again and writes to the 8th.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("launcher.log");
+        for (date, text) in [
+            ("2026-12-09", "stale skewed session\n"),
+            ("2026-12-08", "current session\n"),
+            ("2026-12-07", "yesterday\n"),
+        ] {
+            fs::write(dir.path().join(format!("launcher.{date}.log")), text).expect("write");
+        }
+        let files = launcher_logs(&log, Some(on_dec_8(21)));
+        assert_eq!(
+            files,
+            ["2026-12-08", "2026-12-07"]
+                .map(|date| dir.path().join(format!("launcher.{date}.log")))
+        );
+        assert_eq!(log_tail(&files), "yesterday\ncurrent session\n");
+
+        // This run's clock went ahead to the 9th and back: the appender only
+        // rolls forward, so it still writes to the 9th, which stays newest.
+        assert_eq!(
+            launcher_logs(&log, Some(on_dec_8(24)))[0],
+            dir.path().join("launcher.2026-12-09.log")
+        );
+    }
+
+    #[test]
+    fn the_newest_write_only_moves_forward() {
+        let newest = NewestWrite::new();
+        assert_eq!(newest.get(), None);
+        newest.record(on_dec_8(25));
+        newest.record(on_dec_8(21));
+        assert_eq!(newest.get(), Some(on_dec_8(25)));
+        newest.record(on_dec_8(26));
+        assert_eq!(newest.get(), Some(on_dec_8(26)));
     }
 
     #[test]
@@ -801,6 +895,7 @@ mod tests {
                 },
             ],
             Some(&sidecar),
+            None,
         );
         for needle in [
             &format!(
@@ -955,6 +1050,12 @@ mod tests {
             numbered("today", 3),
         )
         .expect("newer launcher log");
+        // Left by an earlier run whose clock was ahead; this one writes to the 8th.
+        fs::write(
+            paths.log_dir().join("launcher.2026-12-09.log"),
+            numbered("stale", 3),
+        )
+        .expect("stale launcher log");
         let status = Status::default();
         let text = bundle(
             &paths,
@@ -969,6 +1070,7 @@ mod tests {
                 stop_grace: Duration::from_secs(60),
             }],
             None,
+            Some(on_dec_8(12)),
         );
 
         let zebrad = section_lines(
@@ -1012,6 +1114,7 @@ mod tests {
             &Settings::default(),
             &[report(Some(missing_sidecar.clone()))],
             Some(&missing_sidecar),
+            None,
         );
         for needle in [
             &format!("\nzebrad binary: {} (missing)", missing_sidecar.display()),
@@ -1048,7 +1151,7 @@ mod tests {
         );
         assert!(text.contains("(could not read it: "), "{text}");
 
-        let text = bundle(&paths, &Settings::default(), &[report(None)], None);
+        let text = bundle(&paths, &Settings::default(), &[report(None)], None, None);
         assert!(text.contains("\nzebrad binary: (unknown)"), "{text}");
         assert!(text.contains("Resolved zebrad binary: (unknown)"), "{text}");
     }
