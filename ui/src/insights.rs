@@ -150,7 +150,7 @@ impl MinuteBucket {
 }
 
 /// The severity of a [`Problem`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProblemLevel {
     Warn,
     Error,
