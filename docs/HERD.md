@@ -443,8 +443,9 @@ loopback RPC to the user's own nodes, and asks no outside service:
   `zebra-rpc/src/methods.rs` at v7.0.0; Zakura 1.8.0's handler reads the same). The monitor
   publishes the two together as `NodeStats.best: Option<BlockRef>`, so the herd adds no tip
   polling and never pairs a new height with an old hash. When that read fails, zebrad answers
-  height 0 and the genesis hash; a node that was at the tip and suddenly reports genesis is
-  `Unknown` for the round, not a reorg.
+  height 0 and the genesis hash; a node that was at the tip and suddenly reports genesis in
+  the same run is `Unknown` for the round, not a reorg. A node started again from an empty
+  state reports genesis too, and is catching up.
 - **Static facts** from the spec: kind, family, vote, role, network, P2P port.
 - **From the runtime's watches**: the phase, whether the stats are fresh (younger than
   `STALE_AFTER`, 30 s), `verification_progress`, the peer count in `NodeStats.peers` every

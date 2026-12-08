@@ -950,6 +950,32 @@ fn a_sudden_genesis_tip_is_unknown_for_the_round() {
 }
 
 #[test]
+fn a_node_started_again_from_an_empty_state_is_catching_up() {
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    // The user stops the third node and deletes its data: it starts again from genesis.
+    herd.nodes[2].phase = Phase::Stopped;
+    herd.run(10);
+    herd.chain.put(&id(2), 0, 0);
+    herd.nodes[2].progress = 0.0;
+    herd.nodes[2].phase = Phase::Starting;
+    herd.round();
+    herd.nodes[2].phase = Phase::Running;
+    let view = herd.run(40);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::CatchingUp {
+            progress: 0.0,
+            same_chain: Some(true)
+        }
+    );
+    let node = view.node(&id(2)).unwrap();
+    assert_ne!(node.word, "not answering");
+    assert_eq!(node.level, Level::Neutral);
+    assert_ne!(view.level, Level::Attention);
+}
+
+#[test]
 fn testnet_races_up_to_six_blocks() {
     let mut herd = Harness::new(Network::Testnet, 3, 4_471_230);
     herd.run(10);

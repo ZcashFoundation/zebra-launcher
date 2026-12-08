@@ -866,7 +866,10 @@ fn lane_of(fact: &MemberFacts, memory: &Memory, now: Now) -> Lane {
             start
         });
     };
-    if tip.height == 0 && memory.tip.as_ref().is_some_and(|known| known.height > 0) {
+    // Only within one run: a node started again from an empty state reports genesis while it
+    // syncs from scratch.
+    if tip.height == 0 && memory.in_run && memory.tip.as_ref().is_some_and(|known| known.height > 0)
+    {
         return Lane::Genesis;
     }
     // Progress keeps a node in probation catching up. Past it block counts decide: zebrad's
