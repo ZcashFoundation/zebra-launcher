@@ -126,8 +126,8 @@ async fn blocking<T: Send + 'static>(
 /// `token` is the one `config::read` returned. The launcher-managed `keys`
 /// are set to the launcher's values before the file is checked and written.
 /// When zebrad is not running (stopped, or failed and waiting for the user)
-/// the file is saved and the outcome is [`ApplyOutcome::Applied`]; zebrad
-/// reads it on its next start. While zebrad is stopping, which may be the
+/// the file is saved and the outcome is [`ApplyOutcome::Applied`], not
+/// restarted; zebrad reads it on its next start. While zebrad is stopping, which may be the
 /// first half of a restart, the save is refused with
 /// [`ApplyErrorKind::Busy`]. Otherwise zebrad is restarted, waiting up to
 /// `start_timeout` for it to accept the file: if it refuses the file as a
@@ -135,8 +135,9 @@ async fn blocking<T: Send + 'static>(
 /// with it, and the outcome is [`ApplyOutcome::RolledBack`] with zebrad's
 /// message. When the launcher exits during the restart, the previous file is
 /// restored and the error is [`ApplyErrorKind::Closed`]. Any other start
-/// failure keeps the new file (zebrad got past loading it) and shows up in
-/// the status. Rejections leave the file unchanged. A change an earlier
+/// failure, or a start still under way when the wait runs out, keeps the new
+/// file (zebrad got past loading it): the outcome is
+/// [`ApplyOutcome::NotStarted`], and the status shows the rest. Rejections leave the file unchanged. A change an earlier
 /// apply could not finish (its rollback failed) is undone first
 /// ([`config::recover_leftover`]).
 ///
@@ -184,7 +185,7 @@ pub async fn apply_and_restart<N: ApplyNode>(
             .await?
             .map_err(io_error)?;
         tracing::info!("saved the new configuration; zebrad uses it on its next start");
-        return Ok(ApplyOutcome::Applied);
+        return Ok(ApplyOutcome::Applied { restarted: false });
     }
 
     if let Err(err) = node.stop().await {
@@ -229,17 +230,28 @@ pub async fn apply_and_restart<N: ApplyNode>(
             Err(closed_error())
         }
         started => {
-            match started {
-                Ok(Ok(())) => tracing::info!("zebrad started with the new configuration"),
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "zebrad accepted the new configuration but did not start")
+            let outcome = match started {
+                Ok(Ok(())) => {
+                    tracing::info!("zebrad started with the new configuration");
+                    ApplyOutcome::Applied { restarted: true }
                 }
-                Err(_) => tracing::info!("zebrad is still starting with the new configuration"),
-            }
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "zebrad accepted the new configuration but did not start");
+                    ApplyOutcome::NotStarted {
+                        error: err.to_string(),
+                    }
+                }
+                Err(_) => {
+                    tracing::info!("zebrad is still starting with the new configuration");
+                    ApplyOutcome::NotStarted {
+                        error: "zebrad is still starting".to_string(),
+                    }
+                }
+            };
             blocking(move || pending.commit())
                 .await?
                 .map_err(io_error)?;
-            Ok(ApplyOutcome::Applied)
+            Ok(outcome)
         }
     }
 }
@@ -444,7 +456,11 @@ mod tests {
             let (_dir, paths, keys, original) = setup();
             let node = ScriptedNode::new(phase.clone(), vec![]);
             let outcome = apply(&paths, &node, &keys, &original).await;
-            assert_eq!(outcome, Ok(ApplyOutcome::Applied), "{phase:?}");
+            assert_eq!(
+                outcome,
+                Ok(ApplyOutcome::Applied { restarted: false }),
+                "{phase:?}"
+            );
             assert_eq!((node.stops(), node.starts()), (0, 0), "{phase:?}");
             assert_eq!(node.phase(), phase);
             assert_new_file_kept(&paths, &original);
@@ -506,7 +522,11 @@ mod tests {
             let (_dir, paths, keys, original) = setup();
             let node = ScriptedNode::new(phase.clone(), vec![StartOutcome::Running]);
             let outcome = apply(&paths, &node, &keys, &original).await;
-            assert_eq!(outcome, Ok(ApplyOutcome::Applied), "{phase:?}");
+            assert_eq!(
+                outcome,
+                Ok(ApplyOutcome::Applied { restarted: true }),
+                "{phase:?}"
+            );
             assert_eq!((node.stops(), node.starts()), (1, 1), "{phase:?}");
             assert_eq!(node.phase(), Phase::Running);
             assert_new_file_kept(&paths, &original);
@@ -613,7 +633,7 @@ mod tests {
             vec![],
         );
         let outcome = apply(&paths, &node, &keys, &original).await;
-        assert_eq!(outcome, Ok(ApplyOutcome::Applied));
+        assert_eq!(outcome, Ok(ApplyOutcome::Applied { restarted: false }));
         assert_new_file_kept(&paths, &original);
         // The refused file, put aside by the recovery, is kept.
         assert_eq!(
@@ -622,12 +642,19 @@ mod tests {
         );
     }
 
+    /// zebrad got past loading the file, then stopped: the file is kept,
+    /// and the outcome says zebrad did not start with it, not that it did.
     #[tokio::test]
     async fn other_start_failures_keep_the_new_file() {
         let (_dir, paths, keys, original) = setup();
         let node = ScriptedNode::new(Phase::Running, vec![StartOutcome::Crash]);
         let outcome = apply(&paths, &node, &keys, &original).await;
-        assert_eq!(outcome, Ok(ApplyOutcome::Applied));
+        assert_eq!(
+            outcome,
+            Ok(ApplyOutcome::NotStarted {
+                error: "zebrad exited while starting (Crash)".into()
+            })
+        );
         assert_eq!(node.starts(), 1);
         assert_new_file_kept(&paths, &original);
     }
@@ -645,7 +672,12 @@ mod tests {
             Duration::from_millis(50),
         )
         .await;
-        assert_eq!(outcome, Ok(ApplyOutcome::Applied));
+        assert_eq!(
+            outcome,
+            Ok(ApplyOutcome::NotStarted {
+                error: "zebrad is still starting".into()
+            })
+        );
         assert_eq!(node.phase(), Phase::Starting);
         assert_new_file_kept(&paths, &original);
     }

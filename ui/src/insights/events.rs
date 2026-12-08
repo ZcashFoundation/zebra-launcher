@@ -445,7 +445,8 @@ pub fn config_replaced_event(now: SystemTime) -> RunEvent {
 /// The outcome of a save on the Configure page.
 pub fn config_outcome_event(outcome: &ApplyOutcome, now: SystemTime) -> RunEvent {
     match outcome {
-        ApplyOutcome::Applied => event(
+        // The file is kept either way; a zebrad that did not start has its own events.
+        ApplyOutcome::Applied { .. } | ApplyOutcome::NotStarted { .. } => event(
             now,
             EventKind::ConfigApplied,
             "Configuration applied",
@@ -1048,9 +1049,16 @@ mod tests {
         let replaced = config_replaced_event(now);
         assert_eq!(replaced.kind, EventKind::ConfigApplied);
         assert_eq!(replaced.text, "Configuration replaced");
-        let applied = config_outcome_event(&ApplyOutcome::Applied, now);
-        assert_eq!(applied.kind, EventKind::ConfigApplied);
-        assert_eq!(applied.text, "Configuration applied");
+        for outcome in [
+            ApplyOutcome::Applied { restarted: true },
+            ApplyOutcome::NotStarted {
+                error: "zebrad is still starting".into(),
+            },
+        ] {
+            let applied = config_outcome_event(&outcome, now);
+            assert_eq!(applied.kind, EventKind::ConfigApplied);
+            assert_eq!(applied.text, "Configuration applied");
+        }
         let rolled_back = config_outcome_event(
             &ApplyOutcome::RolledBack {
                 error: "bad key".into(),

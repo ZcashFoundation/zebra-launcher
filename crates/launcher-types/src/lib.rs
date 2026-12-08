@@ -918,8 +918,20 @@ pub struct ConfigDocument {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApplyOutcome {
-    /// zebrad started with the new file, which is now kept.
-    Applied,
+    /// The new file is kept. `restarted`: zebrad was restarted and started
+    /// with it; otherwise zebrad was not running and reads it on its next
+    /// start.
+    Applied {
+        /// Whether zebrad was restarted with the new file.
+        restarted: bool,
+    },
+    /// The new file is kept, and zebrad was restarted with it, but has not
+    /// started: it stopped after loading the file, or it was still starting
+    /// when the wait ran out. The node's status shows what it does next.
+    NotStarted {
+        /// What happened to the start.
+        error: String,
+    },
     /// zebrad refused the new file: the previous file was restored and
     /// zebrad restarted with it.
     RolledBack {
@@ -1163,8 +1175,15 @@ mod tests {
     #[test]
     fn apply_payload_shapes() {
         assert_eq!(
-            serde_json::to_value(ApplyOutcome::Applied).unwrap(),
-            serde_json::json!({"kind": "applied"})
+            serde_json::to_value(ApplyOutcome::Applied { restarted: true }).unwrap(),
+            serde_json::json!({"kind": "applied", "restarted": true})
+        );
+        assert_eq!(
+            serde_json::to_value(ApplyOutcome::NotStarted {
+                error: "zebrad is still starting".into()
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "not_started", "error": "zebrad is still starting"})
         );
         assert_eq!(
             serde_json::to_value(ApplyOutcome::RolledBack {

@@ -120,7 +120,7 @@ pub async fn apply_config(text: String, token: String) -> Result<ApplyOutcome, A
         config.text = text;
         config.token = format!("mock-{}", js_sys::Date::now());
     });
-    Ok(ApplyOutcome::Applied)
+    Ok(ApplyOutcome::Applied { restarted: true })
 }
 
 pub async fn reset_config() -> Result<ConfigDocument, String> {

@@ -20,8 +20,8 @@ use crate::{
     app::AppState,
     components::{config_form_view::ZebradConfigForm, reset_config::ResetConfigButton},
     config_editor::{
-        ConfigEditor, Load, Notice, changed_list, changes_text, fix_text, save_label,
-        saved_message, text_only_note,
+        ConfigEditor, Load, Notice, changed_list, changes_text, fix_text, not_started_message,
+        save_label, saved_message, text_only_note,
     },
     config_view::{
         LineChange, change_summary, highlight_toml, key_line, line_changes, scroll_to_reveal,
@@ -95,6 +95,14 @@ pub fn Configure() -> impl IntoView {
     let notice_view = move || {
         editor.notice.get().and_then(|notice| match notice {
             Notice::Saved { .. } => None,
+            Notice::NotStarted(error) => Some(
+                view! {
+                    <div class="banner banner-warn" role="alert">
+                        {not_started_message(&error)}
+                    </div>
+                }
+                .into_any(),
+            ),
             Notice::RolledBack(error) => Some(
                 view! {
                     <div class="banner banner-error error-panel" role="alert">

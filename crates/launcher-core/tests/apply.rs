@@ -90,7 +90,10 @@ async fn restarts_a_running_zebrad_with_the_new_file() {
         .await
         .expect("running");
 
-    assert_eq!(apply(&fx).await, Ok(ApplyOutcome::Applied));
+    assert_eq!(
+        apply(&fx).await,
+        Ok(ApplyOutcome::Applied { restarted: true })
+    );
     assert_new_file_kept(&fx);
 
     // A new zebrad process runs on the new file.
@@ -108,7 +111,10 @@ async fn restarts_a_running_zebrad_with_the_new_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saves_only_while_zebrad_is_stopped() {
     let fx = fixture("ok");
-    assert_eq!(apply(&fx).await, Ok(ApplyOutcome::Applied));
+    assert_eq!(
+        apply(&fx).await,
+        Ok(ApplyOutcome::Applied { restarted: false })
+    );
     assert_new_file_kept(&fx);
     let status = fx.handle.status();
     assert_eq!(status.phase, Phase::Stopped);
@@ -136,7 +142,10 @@ async fn a_failed_zebrad_gets_the_file_for_its_next_start() {
     assert_eq!(fx.handle.status().phase, failed);
 
     // Failed is settled: the file is saved and zebrad is left alone.
-    assert_eq!(apply(&fx).await, Ok(ApplyOutcome::Applied));
+    assert_eq!(
+        apply(&fx).await,
+        Ok(ApplyOutcome::Applied { restarted: false })
+    );
     assert_new_file_kept(&fx);
     assert_eq!(fx.handle.status().phase, failed);
     within(fx.handle.shutdown()).await.expect("shutdown");

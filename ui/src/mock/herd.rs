@@ -696,11 +696,12 @@ pub async fn apply_config(
         token: format!("mock-{node}-{}", js_sys::Date::now()),
         path: current.path,
     }));
-    if matches!(found.phase(), Phase::Starting | Phase::Running) {
+    let restarted = matches!(found.phase(), Phase::Starting | Phase::Running);
+    if restarted {
         found.clone().stop().await;
         found.start().await;
     }
-    Ok(ApplyOutcome::Applied)
+    Ok(ApplyOutcome::Applied { restarted })
 }
 
 /// Replaces a zebrad node's `zebrad.toml` with the minimal file, while it is stopped.

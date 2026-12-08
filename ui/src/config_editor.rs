@@ -46,6 +46,9 @@ pub enum Notice {
     Saved {
         restarted: bool,
     },
+    /// The file was saved and zebrad restarted with it, but zebrad has not started: what
+    /// happened, for [`not_started_message`].
+    NotStarted(String),
     RolledBack(String),
     /// The file was re-read because it changed on disk; `kept` says whether the draft was kept
     /// as it was (it is edited as text, or holds more than form values) or its field edits were
@@ -258,6 +261,11 @@ pub fn saved_message(restarted: bool) -> &'static str {
     }
 }
 
+/// The message for [`Notice::NotStarted`].
+pub fn not_started_message(error: &str) -> String {
+    format!("Saved, but zebrad has not started with the new configuration: {error}.")
+}
+
 /// The values of a config text, [`normalised`]; empty when the text is not TOML.
 fn values_of(text: &str) -> FormState {
     parse_config(text)
@@ -338,18 +346,22 @@ fn reload_override(
     }
 }
 
-/// What a save's outcome means for the draft and the user. Applied: the fresh file replaces the
-/// draft. Rolled back: the draft stays, against the restored file. Conflict: the file is re-read
-/// around the draft as an edited draft's re-read is (`keeps_draft`, asked only then). Any other
-/// failure leaves the file and the draft as they are. `restarted` is whether the save was to
-/// restart zebrad.
+/// What a save's outcome means for the draft and the user. Applied, or kept with a zebrad that
+/// has not started with it: the fresh file replaces the draft. Rolled back: the draft stays,
+/// against the restored file. Conflict: the file is re-read around the draft as an edited
+/// draft's re-read is (`keeps_draft`, asked only then). Any other failure leaves the file and
+/// the draft as they are.
 fn after_apply(
     result: Result<ApplyOutcome, ApplyError>,
-    restarted: bool,
     keeps_draft: impl FnOnce() -> bool,
 ) -> (Option<Reload>, Notice) {
     match result {
-        Ok(ApplyOutcome::Applied) => (Some(Reload::Replace), Notice::Saved { restarted }),
+        Ok(ApplyOutcome::Applied { restarted }) => {
+            (Some(Reload::Replace), Notice::Saved { restarted })
+        }
+        Ok(ApplyOutcome::NotStarted { error }) => {
+            (Some(Reload::Replace), Notice::NotStarted(error))
+        }
         Ok(ApplyOutcome::RolledBack { error }) => {
             (Some(Reload::KeepDraft), Notice::RolledBack(error))
         }
@@ -369,11 +381,9 @@ fn outcome_on_page<N: PartialEq>(
     saved: &(N, NodeId),
     now: &(N, NodeId),
     result: Result<ApplyOutcome, ApplyError>,
-    restarted: bool,
     keeps_draft: impl FnOnce() -> bool,
 ) -> Option<(Option<Reload>, Notice)> {
-    (node_change(saved, now) == NodeChange::Same)
-        .then(|| after_apply(result, restarted, keeps_draft))
+    (node_change(saved, now) == NodeChange::Same).then(|| after_apply(result, keeps_draft))
 }
 
 /// What a change of the selected node means for the editor's file.
@@ -830,7 +840,6 @@ impl ConfigEditor {
             return;
         };
         let text = self.draft.get_untracked();
-        let restarted = untrack(|| self.restarts());
         let saved = self.shown_untracked();
         self.saving_nodes.update(|saving| {
             saving.insert(saved.1.clone());
@@ -841,7 +850,7 @@ impl ConfigEditor {
             if let Ok(outcome) = &result {
                 self.state.record_config_outcome(saved.0, outcome);
             }
-            let page = outcome_on_page(&saved, &self.shown_untracked(), result, restarted, || {
+            let page = outcome_on_page(&saved, &self.shown_untracked(), result, || {
                 self.keeps_draft()
             });
             if let Some((reload, notice)) = page {
@@ -1333,16 +1342,32 @@ mod tests {
     fn a_saves_outcome_decides_the_reload_and_the_notice() {
         for restarted in [false, true] {
             assert_eq!(
-                after_apply(Ok(ApplyOutcome::Applied), restarted, || unreachable!()),
+                after_apply(Ok(ApplyOutcome::Applied { restarted }), || unreachable!()),
                 (Some(Reload::Replace), Notice::Saved { restarted })
             );
         }
+        // zebrad was restarted with the kept file but did not start: said so, not "restarted
+        // with the new configuration".
+        let error = "zebrad exited while starting (Crash)";
+        assert_eq!(
+            after_apply(
+                Ok(ApplyOutcome::NotStarted {
+                    error: error.to_owned()
+                }),
+                || unreachable!()
+            ),
+            (Some(Reload::Replace), Notice::NotStarted(error.to_owned()))
+        );
+        assert_eq!(
+            not_started_message(error),
+            "Saved, but zebrad has not started with the new configuration: \
+             zebrad exited while starting (Crash)."
+        );
         assert_eq!(
             after_apply(
                 Ok(ApplyOutcome::RolledBack {
                     error: "bad port".to_owned()
                 }),
-                true,
                 || unreachable!()
             ),
             (
@@ -1352,11 +1377,11 @@ mod tests {
         );
         // A conflict re-reads the file around the draft as an edited draft's re-read does.
         assert_eq!(
-            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), true, || true),
+            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), || true),
             (Some(Reload::KeepDraft), Notice::Conflict { kept: true })
         );
         assert_eq!(
-            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), true, || false),
+            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), || false),
             (
                 Some(Reload::ReapplyPending),
                 Notice::Conflict { kept: false }
@@ -1373,7 +1398,7 @@ mod tests {
             ApplyErrorKind::Internal,
         ] {
             assert_eq!(
-                after_apply(Err(apply_error(kind)), true, || unreachable!("{kind:?}")),
+                after_apply(Err(apply_error(kind)), || unreachable!("{kind:?}")),
                 (None, Notice::Failed(format!("{kind:?}")))
             );
         }
@@ -1387,7 +1412,10 @@ mod tests {
         let b = (1, NodeId::new("zebrad-testnet").unwrap());
         let outcomes = || {
             [
-                Ok(ApplyOutcome::Applied),
+                Ok(ApplyOutcome::Applied { restarted: true }),
+                Ok(ApplyOutcome::NotStarted {
+                    error: "zebrad is still starting".to_owned(),
+                }),
                 Ok(ApplyOutcome::RolledBack {
                     error: "bad port".to_owned(),
                 }),
@@ -1397,17 +1425,15 @@ mod tests {
         };
         for result in outcomes() {
             assert_eq!(
-                outcome_on_page(&a, &b, result, true, || unreachable!(
-                    "B's draft is not A's"
-                )),
+                outcome_on_page(&a, &b, result, || unreachable!("B's draft is not A's")),
                 None
             );
         }
         // Back on the saved node, the outcome is treated as usual.
         for result in outcomes() {
             assert_eq!(
-                outcome_on_page(&a, &a, result.clone(), true, || true),
-                Some(after_apply(result, true, || true))
+                outcome_on_page(&a, &a, result.clone(), || true),
+                Some(after_apply(result, || true))
             );
         }
     }
