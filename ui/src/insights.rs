@@ -61,8 +61,6 @@ pub struct Insights {
     /// The time of the last timestamped line. Continuation lines and stderr lines carry no
     /// timestamp and take it, since they follow the line they belong to.
     last_at: Option<SystemTime>,
-    totals: LevelTotals,
-    lines_total: u64,
     dropped_lines: u64,
     unseen_problems: u32,
     /// Oldest first, consecutive minutes, at most [`BUCKETS_KEPT`].
@@ -90,35 +88,6 @@ pub struct Insights {
     /// The last leveled line was `Diagnostic metadata:`, so continuation lines carry the
     /// version and network of the current run.
     in_metadata: bool,
-}
-
-/// How many lines of each level arrived since the stream began.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LevelTotals {
-    pub trace: u64,
-    pub debug: u64,
-    pub info: u64,
-    pub warn: u64,
-    pub error: u64,
-    /// Lines from zebrad's stderr (panics, fatal errors).
-    pub stderr: u64,
-}
-
-impl LevelTotals {
-    /// Leveled lines at `level` or above.
-    pub fn at_or_above(&self, level: LogLevel) -> u64 {
-        [
-            (LogLevel::Trace, self.trace),
-            (LogLevel::Debug, self.debug),
-            (LogLevel::Info, self.info),
-            (LogLevel::Warn, self.warn),
-            (LogLevel::Error, self.error),
-        ]
-        .into_iter()
-        .filter(|(l, _)| *l >= level)
-        .map(|(_, count)| count)
-        .sum()
-    }
 }
 
 /// Lines per minute by kind.
@@ -168,7 +137,7 @@ impl ProblemLevel {
     }
 
     /// The level of a problem line: stderr, or a leveled WARN or ERROR line from zebrad or the
-    /// launcher alike, so the problems agree with the level totals.
+    /// launcher alike, so the problems agree with the minute buckets.
     fn of(line: &LogLine) -> Option<Self> {
         match (line.stream, line.level) {
             (LogStream::Stderr, _) => Some(ProblemLevel::Stderr),
@@ -434,7 +403,6 @@ impl Insights {
                 }
                 None => last_at,
             };
-            self.lines_total += 1;
             self.count_line(line, at, now);
             self.note_problem(line, at);
             self.read_facts(line, at);
@@ -442,15 +410,6 @@ impl Insights {
     }
 
     fn count_line(&mut self, line: &LogLine, at: SystemTime, now: SystemTime) {
-        match (line.stream, line.level) {
-            (LogStream::Stderr, _) => self.totals.stderr += 1,
-            (_, Some(LogLevel::Trace)) => self.totals.trace += 1,
-            (_, Some(LogLevel::Debug)) => self.totals.debug += 1,
-            (_, Some(LogLevel::Info)) => self.totals.info += 1,
-            (_, Some(LogLevel::Warn)) => self.totals.warn += 1,
-            (_, Some(LogLevel::Error)) => self.totals.error += 1,
-            (_, None) => {}
-        }
         let minute = epoch_minute(at);
         let Some(bucket) = self.bucket_for(minute, now) else {
             return;
@@ -730,16 +689,6 @@ impl Insights {
             }
         }
         self.reach(Milestone::FirstProgress, at);
-    }
-
-    /// Lines of each level since the stream began.
-    pub fn totals(&self) -> LevelTotals {
-        self.totals
-    }
-
-    /// Lines folded in, gap markers excluded.
-    pub fn lines_total(&self) -> u64 {
-        self.lines_total
     }
 
     /// Lines the backend reported as dropped.
@@ -1150,7 +1099,7 @@ mod tests {
     }
 
     #[test]
-    fn dedup_by_seq_and_totals() {
+    fn dedup_by_seq() {
         let mut insights = Insights::default();
         let now = at(T0);
         let batch = vec![
@@ -1169,20 +1118,27 @@ mod tests {
         let mut again = batch.clone();
         again.push(line(4, LogLevel::Error, "zebrad::components::sync", "bad"));
         insights.ingest(&again, now);
-        assert_eq!(insights.lines_total(), 5);
-        let totals = insights.totals();
-        assert_eq!(
-            (totals.info, totals.warn, totals.error, totals.stderr),
-            (1, 1, 1, 1)
-        );
-        assert_eq!(totals.at_or_above(LogLevel::Warn), 2);
-        assert_eq!(totals.at_or_above(LogLevel::Trace), 3);
+        // The continuation counts with the other lines, the stderr line with the errors.
+        let counted = |insights: &Insights| {
+            insights
+                .buckets
+                .iter()
+                .fold((0, 0, 0, 0), |(info, warn, error, other), b| {
+                    (
+                        info + b.info,
+                        warn + b.warn,
+                        error + b.error,
+                        other + b.other,
+                    )
+                })
+        };
+        assert_eq!(counted(&insights), (1, 1, 2, 1));
         assert_eq!(insights.unseen_problems(), 3);
         insights.mark_seen();
         assert_eq!(insights.unseen_problems(), 0);
         // Older lines arriving late are duplicates too.
         insights.ingest(&[line(2, LogLevel::Info, "x", "late")], now);
-        assert_eq!(insights.lines_total(), 5);
+        assert_eq!(counted(&insights), (1, 1, 2, 1));
     }
 
     #[test]
@@ -1190,13 +1146,20 @@ mod tests {
         let mut insights = Insights::default();
         insights.ingest(&[LogLine::gap_marker(7, 9)], at(T0));
         assert_eq!(insights.dropped_lines(), 7);
-        assert_eq!(insights.lines_total(), 0);
+        assert!(insights.buckets.is_empty());
         assert!(insights.problems(10).is_empty());
         assert_eq!(insights.unseen_problems(), 0);
         // A launcher note that reads like a marker is an ordinary line.
         insights.ingest(&[launcher(10, "7 lines dropped")], at(T0));
         assert_eq!(insights.dropped_lines(), 7);
-        assert_eq!(insights.lines_total(), 1);
+        assert_eq!(
+            insights
+                .buckets
+                .iter()
+                .map(MinuteBucket::total)
+                .sum::<u32>(),
+            1
+        );
     }
 
     #[test]
@@ -1264,7 +1227,7 @@ mod tests {
             later,
         );
         assert_eq!(insights.buckets, before.buckets);
-        assert_eq!(insights.lines_total(), before.lines_total() + 1);
+        assert_eq!(insights.last_seq, Some(500), "taken in, not a duplicate");
     }
 
     #[test]
@@ -1299,8 +1262,8 @@ mod tests {
 
     #[test]
     fn leveled_launcher_lines_count_like_zebrad_lines() {
-        // The launcher's own WARN (a pid file it could not write) counts in the totals, the
-        // minute bucket and the problems alike; its INFO note in the totals and the bucket.
+        // The launcher's own WARN (a pid file it could not write) counts in the minute bucket
+        // and the problems alike; its INFO note in the bucket.
         let mut insights = Insights::default();
         let now = at("2026-10-23T18:36:00Z");
         let warn = LogLine {
@@ -1318,8 +1281,6 @@ mod tests {
             ],
             now,
         );
-        let totals = insights.totals();
-        assert_eq!((totals.info, totals.warn, totals.error), (1, 1, 0));
         let minute = insights
             .activity(now)
             .into_iter()
@@ -1818,7 +1779,6 @@ mod tests {
             ],
             now,
         );
-        assert_eq!(insights.lines_total(), 6);
         let activity = insights.activity(now);
         let by_minute = |minute: &str| {
             let start = at(minute);

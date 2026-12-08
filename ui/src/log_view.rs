@@ -73,6 +73,16 @@ impl LogBuffer {
         counts
     }
 
+    /// How many lines [`LogBuffer::entries`] shows for `filter`, gaps not counted.
+    pub fn count(&self, filter: &LogFilter) -> usize {
+        let mut shown = Shown::new(filter);
+        self.lines
+            .iter()
+            .filter(|line| !line.is_gap_marker())
+            .filter(|line| shown.line(line))
+            .count()
+    }
+
     /// The lines that pass `filter`, with a [`LogEntry::Gap`] wherever `seq` jumps between two
     /// buffered lines or the backend sent a gap marker ([`LogLine::is_gap_marker`]).
     pub fn entries(&self, filter: &LogFilter) -> Vec<LogEntry> {
