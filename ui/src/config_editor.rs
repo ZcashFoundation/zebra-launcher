@@ -389,6 +389,14 @@ enum NodeChange {
     Other,
 }
 
+/// Whether the page keeps the file and draft it shows through a change of the selected node:
+/// the same node's are kept (under another id they are read again around a pending draft);
+/// another node's are dropped before its own file is read, so a failed read cannot leave them
+/// on its page, nor a Retry put the other node's draft on top of its file.
+fn keeps_shown_file(change: NodeChange) -> bool {
+    change != NodeChange::Other
+}
+
 /// How the selected node changed from `before` to `now`, each its state and its id.
 fn node_change<N: PartialEq>(before: &(N, NodeId), now: &(N, NodeId)) -> NodeChange {
     if before.0 != now.0 {
@@ -530,7 +538,12 @@ impl ConfigEditor {
         Effect::new(move |previous: Option<(NodeState, NodeId)>| {
             let node = state.node();
             let shown = (node, node.info.with(|info| info.id.clone()));
-            match previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown)) {
+            let change =
+                previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown));
+            if !keeps_shown_file(change) {
+                editor.forget_file();
+            }
+            match change {
                 NodeChange::Same => {}
                 NodeChange::Renamed => spawn_local(editor.reload_pending()),
                 NodeChange::Other => {
@@ -696,6 +709,16 @@ impl ConfigEditor {
             }
         }
         self.load.set(Load::Ready);
+    }
+
+    /// Drops the file and the draft, which were another node's, until the selected node's file
+    /// is read: the page shows it loading, and a failed read leaves nothing of the other file.
+    fn forget_file(self) {
+        self.document.set(None);
+        self.load.set(Load::Loading);
+        self.edits.set(FormState::default());
+        self.draft.set(String::new());
+        self.render_error.set(None);
     }
 
     /// Makes the draft the saved file again, the form reading its values from it.
@@ -945,6 +968,15 @@ mod tests {
             node_change(&(0, mainnet.clone()), &(1, mainnet)),
             NodeChange::Other
         );
+    }
+
+    /// Picking a node whose file cannot be read must not leave the previous node's file, path
+    /// and draft on its page, nor let a Retry put that draft on top of its file.
+    #[test]
+    fn another_nodes_file_is_dropped_before_the_new_one_is_read() {
+        assert!(!keeps_shown_file(NodeChange::Other));
+        assert!(keeps_shown_file(NodeChange::Renamed));
+        assert!(keeps_shown_file(NodeChange::Same));
     }
 
     #[test]
