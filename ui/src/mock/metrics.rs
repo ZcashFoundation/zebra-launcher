@@ -12,6 +12,9 @@ use super::{Scenario, mock};
 /// The final checkpoint of zebrad 7.0.0 on Mainnet: full validation runs above it.
 const FINAL_CHECKPOINT: f64 = 2_900_000.0;
 
+/// The protocol version of an old zcashd (NU5), below zebrad 7.0.0's minimum on Mainnet.
+const REFUSED_PEER_VERSION: f64 = 170_100.0;
+
 /// What the snapshot is built from.
 pub(super) struct MetricsInput<'a> {
     pub stats: &'a NodeStats,
@@ -70,17 +73,17 @@ pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
         Scenario::Stalled => 2.0,
         Scenario::NoPeers => 0.0,
     };
+    // Peers refused for an obsolete protocol version this run.
     let obsolete = if input.scenario == Scenario::NoPeers {
         0.0
     } else {
         1.0
     };
-    MetricsSnapshot {
+    let mut snapshot = MetricsSnapshot {
         at: input.at,
         families: vec![
             net_gauge("zcash_net_peers", peers),
             net_gauge("zcash_net_peers_version_connected", peers),
-            net_gauge("zcash_net_peers_version_obsolete", obsolete),
             gauge("pool_num_ready", (peers - 1.0).max(0.0)),
             gauge("pool_num_unready", peers.min(1.0)),
             gauge("sync_downloads_in_flight", in_flight),
@@ -150,7 +153,15 @@ pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
             counter("rpc_requests_total", tick * 4.0 + 4.0),
             counter("rpc_errors_total", 0.0),
         ],
+    };
+    // zebrad keeps the newest refused peer's protocol version, from its first refusal on.
+    if obsolete > 0.0 {
+        snapshot.families.push(gauge(
+            "zcash_net_peers_version_obsolete",
+            REFUSED_PEER_VERSION,
+        ));
     }
+    snapshot
 }
 
 pub async fn get_metrics() -> Option<MetricsSnapshot> {
@@ -208,7 +219,6 @@ mod tests {
             "zebra_state_rocksdb_total_memory_size_bytes",
             "zebra_state_rocksdb_block_cache_usage_bytes",
             "zcash_mempool_size_bytes",
-            "zcash_net_peers_version_obsolete",
         ] {
             assert!(first.gauge(name).is_some(), "{name}");
         }
@@ -234,6 +244,11 @@ mod tests {
             Some(5.0)
         );
         assert_eq!(first.gauge("zcash_net_peers"), Some(10.0));
+        assert_eq!(
+            first.gauge("zcash_net_peers_version_obsolete"),
+            Some(170_100.0),
+            "a protocol version, not a count"
+        );
         assert_eq!(first.gauge("pool_num_ready"), Some(9.0));
         assert_eq!(first.gauge("pool_num_unready"), Some(1.0));
         assert_eq!(
@@ -272,7 +287,11 @@ mod tests {
         assert_eq!(none.gauge("pool_num_ready"), Some(0.0));
         assert_eq!(none.gauge("pool_num_unready"), Some(0.0));
         assert_eq!(none.gauge("sync_downloads_in_flight"), Some(0.0));
-        assert_eq!(none.gauge("zcash_net_peers_version_obsolete"), Some(0.0));
+        assert_eq!(
+            none.gauge("zcash_net_peers_version_obsolete"),
+            None,
+            "nothing refused yet"
+        );
         let stalled = snapshot(&input(&stats(2_950_400, 10), 2, Scenario::Stalled));
         assert_eq!(stalled.gauge("sync_downloads_in_flight"), Some(2.0));
         let tip = snapshot(&input(&stats(3_120_000, 10), 2, Scenario::Normal));

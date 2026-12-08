@@ -30,7 +30,6 @@ pub mod names {
     pub const NET_IN_BYTES: &str = "zcash_net_in_bytes_total";
     pub const NET_OUT_BYTES: &str = "zcash_net_out_bytes_total";
     pub const HANDSHAKE_FAILURES: &str = "zcash_net_peer_handshake_failures_total";
-    pub const OBSOLETE_PEERS: &str = "zcash_net_peers_version_obsolete";
     pub const OBSOLETE_REFUSED: &str = "zcash_net_peers_obsolete";
 }
 
@@ -49,7 +48,6 @@ pub const KEPT_FAMILIES: &[&str] = &[
     names::NET_IN_BYTES,
     names::NET_OUT_BYTES,
     names::HANDSHAKE_FAILURES,
-    names::OBSOLETE_PEERS,
     names::OBSOLETE_REFUSED,
 ];
 
@@ -260,11 +258,6 @@ impl MetricsHistory {
         self.newest_count(names::HANDSHAKE_FAILURES)
     }
 
-    /// Connected peers on an obsolete protocol version.
-    pub fn obsolete_peers(&self) -> Option<u64> {
-        self.newest_count(names::OBSOLETE_PEERS)
-    }
-
     /// Peers refused for an obsolete protocol version since zebrad started.
     pub fn obsolete_refused(&self) -> Option<u64> {
         self.newest_count(names::OBSOLETE_REFUSED)
@@ -314,7 +307,6 @@ mod tests {
                 family(names::BLOCK_CACHE_BYTES, MetricKind::Gauge, 200_000_000.0),
                 family(names::MEMPOOL_BYTES, MetricKind::Gauge, 44_400.0),
                 family(names::HANDSHAKE_FAILURES, MetricKind::Counter, 3.0),
-                family(names::OBSOLETE_PEERS, MetricKind::Gauge, 1.0),
                 family(names::OBSOLETE_REFUSED, MetricKind::Counter, 2.0),
                 // Not kept in the history, but on the newest snapshot.
                 family("rpc_active_requests", MetricKind::Gauge, 2.0),
@@ -513,7 +505,6 @@ mod tests {
         assert_eq!(history.memory_bytes(), Some(1_200_000_000));
         assert_eq!(history.mempool_bytes(), Some(44_400));
         assert_eq!(history.handshake_failures(), Some(3));
-        assert_eq!(history.obsolete_peers(), Some(1));
         assert_eq!(history.obsolete_refused(), Some(2));
         // A gauge with a non-finite value, or missing, is unknown; a negative one is zero.
         let mut odd = MetricsHistory::default();

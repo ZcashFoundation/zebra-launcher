@@ -81,7 +81,6 @@ pub(crate) struct MetricsFacts {
     pub mempool_bytes: Option<u64>,
     pub ready_peers: Option<u64>,
     pub unready_peers: Option<u64>,
-    pub obsolete_peers: Option<u64>,
     pub obsolete_refused: Option<u64>,
     pub handshake_failures: Option<u64>,
     pub checkpoint_height: Option<u64>,
@@ -98,7 +97,6 @@ impl MetricsFacts {
             mempool_bytes: history.mempool_bytes(),
             ready_peers: history.ready_peers(),
             unready_peers: history.unready_peers(),
-            obsolete_peers: history.obsolete_peers(),
             obsolete_refused: history.obsolete_refused(),
             handshake_failures: history.handshake_failures(),
             checkpoint_height: history.checkpoint_height(),
@@ -544,7 +542,6 @@ mod tests {
                 family(names::MEMPOOL_BYTES, MetricKind::Gauge, 44_400.4),
                 family(names::READY_PEERS, MetricKind::Gauge, 11.0),
                 family(names::UNREADY_PEERS, MetricKind::Gauge, 1.0),
-                family(names::OBSOLETE_PEERS, MetricKind::Gauge, 1.0),
                 family(names::HANDSHAKE_FAILURES, MetricKind::Counter, 3.0),
                 family(names::CHECKPOINT_HEIGHT, MetricKind::Gauge, 2_500_000.0),
                 family(names::CHAIN_COUNT, MetricKind::Gauge, f64::NAN),
@@ -559,7 +556,6 @@ mod tests {
         assert_eq!(facts.mempool_bytes, Some(44_400));
         assert_eq!(facts.ready_peers, Some(11));
         assert_eq!(facts.unready_peers, Some(1));
-        assert_eq!(facts.obsolete_peers, Some(1));
         assert_eq!(facts.obsolete_refused, None, "no counter in the page");
         assert_eq!(facts.handshake_failures, Some(3));
         assert_eq!(facts.checkpoint_height, Some(2_500_000));

@@ -529,7 +529,6 @@ mod tests {
             mempool_bytes: None,
             ready_peers: None,
             unready_peers: None,
-            obsolete_peers: None,
             obsolete_refused: None,
             handshake_failures: None,
             checkpoint_height: checkpoint,

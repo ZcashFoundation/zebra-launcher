@@ -79,7 +79,6 @@ pub struct PeersFacts {
     /// `(inbound, outbound)` from the peer list of the same poll.
     pub split: Option<(u32, u32)>,
     pub ready: Option<u64>,
-    pub obsolete: Option<u64>,
     /// How long the samples have shown no peer ([`no_peers_for`]).
     pub no_peers_for: Option<Duration>,
     /// At the tip with no inbound peer in any list of the last [`NO_INBOUND_OVER`].
@@ -87,9 +86,9 @@ pub struct PeersFacts {
     pub running: bool,
 }
 
-/// The Peers card's caption: `12 peers · 8 outbound · 4 inbound · 11 ready · 1 on an obsolete
-/// version`, `No peers for 3 min`, `No inbound connections (…)` as information, or the last
-/// count once zebrad stopped.
+/// The Peers card's caption: `12 peers · 8 outbound · 4 inbound · 11 ready`, `No peers for
+/// 3 min`, `No inbound connections (…)` as information, or the last count once zebrad
+/// stopped.
 pub fn peers_caption(facts: &PeersFacts) -> (Icon, String) {
     let Some(peers) = facts.peers else {
         return (Icon::Clock, "Waiting for zebrad's RPC…".to_owned());
@@ -124,11 +123,6 @@ pub fn peers_caption(facts: &PeersFacts) -> (Icon, String) {
     // than the RPC's peer list; one larger than the list would contradict the sentence.
     if let Some(ready) = facts.ready.filter(|ready| *ready <= u64::from(peers)) {
         parts.push(format!("{ready} ready"));
-    }
-    match facts.obsolete {
-        Some(1) => parts.push("1 on an obsolete version".to_owned()),
-        Some(n) if n > 1 => parts.push(format!("{n} on obsolete versions")),
-        _ => {}
     }
     (Icon::Check, parts.join(" · "))
 }
@@ -279,7 +273,6 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
             peers: latest.map(|sample| sample.peers),
             split: latest.and_then(|sample| sample.peer_split()),
             ready: metrics.and_then(|facts| facts.ready_peers),
-            obsolete: metrics.and_then(|facts| facts.obsolete_peers),
             no_peers_for,
             no_inbound,
             running: dash.running(),
@@ -496,27 +489,17 @@ mod tests {
                 peers: Some(12),
                 split: Some((4, 8)),
                 ready: Some(11),
-                obsolete: Some(1),
                 ..running
             }),
             (
                 Icon::Check,
-                "12 peers · 8 outbound · 4 inbound · 11 ready · 1 on an obsolete version".into()
+                "12 peers · 8 outbound · 4 inbound · 11 ready".into()
             )
-        );
-        assert_eq!(
-            peers_caption(&PeersFacts {
-                peers: Some(12),
-                obsolete: Some(2),
-                ..running
-            }),
-            (Icon::Check, "12 peers · 2 on obsolete versions".into())
         );
         assert_eq!(
             peers_caption(&PeersFacts {
                 peers: Some(1),
                 ready: Some(1),
-                obsolete: Some(0),
                 ..running
             }),
             (Icon::Check, "1 peer · 1 ready".into())
@@ -579,6 +562,52 @@ mod tests {
             Some("obsolete peers refused: 0".into())
         );
         assert_eq!(peers_footer(None, None), None);
+    }
+
+    /// zebrad sets `zcash_net_peers_version_obsolete` to the protocol version of the last peer
+    /// it refused as obsolete, and disconnects such peers, so no connected peer is obsolete.
+    #[test]
+    fn caption_has_no_obsolete_peer_count_from_the_refused_version() {
+        use launcher_types::{MetricFamily, MetricKind, MetricSample, MetricsSnapshot};
+
+        use crate::{metrics_history::MetricsHistory, pages::dashboard::MetricsFacts};
+
+        let family = |name: &str, value: f64| MetricFamily {
+            name: name.to_owned(),
+            kind: MetricKind::Gauge,
+            help: None,
+            samples: vec![MetricSample {
+                name: name.to_owned(),
+                labels: Vec::new(),
+                value,
+            }],
+        };
+        let facts_of = |families| {
+            let mut history = MetricsHistory::default();
+            history.push(&MetricsSnapshot {
+                at: at(100),
+                families,
+            });
+            MetricsFacts::from_history(&history)
+        };
+        let metrics = facts_of(vec![
+            family("pool_num_ready", 11.0),
+            family("zcash_net_peers_version_obsolete", 170_100.0),
+        ]);
+        assert_eq!(
+            metrics,
+            facts_of(vec![family("pool_num_ready", 11.0)]),
+            "the refused version is no fact about the connected peers"
+        );
+        let (icon, text) = peers_caption(&PeersFacts {
+            peers: Some(12),
+            split: Some((4, 8)),
+            ready: metrics.and_then(|facts| facts.ready_peers),
+            running: true,
+            ..PeersFacts::default()
+        });
+        assert_eq!(icon, Icon::Check);
+        assert_eq!(text, "12 peers · 8 outbound · 4 inbound · 11 ready");
     }
 
     #[test]
