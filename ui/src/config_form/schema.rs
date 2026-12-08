@@ -14,7 +14,8 @@
 //!   ignores it.
 //! - Deserialization aliases (`sync.max_concurrent_block_requests`, `sync.lookahead_limit`,
 //!   `network.new_peer_interval`): old spellings of keys that are listed under their current
-//!   name. A file using the old spelling shows it as an unknown key, kept as written.
+//!   name. [`ALIASES`] maps them, so a file using the old spelling shows its value in the form
+//!   and a change is written under that spelling.
 //!
 //! Defaults match `crates/launcher-core/tests/fixtures/zebrad-7.0.0-generate.toml` (checked by a
 //! test). `rpc.cookie_dir` and `state.cache_dir` default to a per-user path there, so they are
@@ -55,6 +56,22 @@ const PUBLIC_ADDR: Kind = Kind::SocketAddr {
 /// Sections left out of the schema on purpose (see the module docs): `parse_config` keeps their
 /// keys as written without reporting them as unknown.
 pub const SKIPPED_SECTIONS: &[&str] = &["zcashd_compat"];
+
+/// zebrad's deserialization aliases, `(section, old key, current key)`: zebrad reads the old
+/// spelling as the field, and refuses a file that sets both spellings as a duplicate field.
+pub const ALIASES: &[(&str, &str, &str)] = &[
+    (
+        "sync",
+        "max_concurrent_block_requests",
+        "download_concurrency_limit",
+    ),
+    (
+        "sync",
+        "lookahead_limit",
+        "checkpoint_verify_concurrency_limit",
+    ),
+    ("network", "new_peer_interval", "crawl_new_peer_interval"),
+];
 
 const COLOUR_NOTE: &str = "The launcher turns colour off so the Logs page can parse the output.";
 const OUTPUT_NOTE: &str = "The launcher refuses a file that sets it: zebrad's output stays on the \
