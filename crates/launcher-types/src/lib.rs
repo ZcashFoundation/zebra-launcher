@@ -30,7 +30,7 @@ pub use resources::{
     MAX_MEMBERS, MachineResources, MemoryPressure, NodeResources, Platform, ProcessUsage,
     VolumeUsage,
 };
-pub use zebrad::{NodeDocs, ZebradChannel};
+pub use zebrad::{NodeDocs, ZebradChannel, semver_newer};
 
 /// The names of the events the backend emits and the UI listens to. Logs do
 /// not go through an event: they take a `tauri::ipc::Channel` of

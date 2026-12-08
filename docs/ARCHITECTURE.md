@@ -886,12 +886,12 @@ verifies inside `download` and `install`. The marker is written only after zebra
 stopped, so a crash or failed stop before the install leaves no marker behind.
 
 At the next launch, if `pending_update_check` exists, the health gate retains its launcher
-version check: the newly installed launcher version must be running. Every node the marker
-lists as running (`PendingUpdate::nodes_to_check`: a marker from a single-node launcher
-means the first node, and a node removed since is left out) must also reach `Running` with
-an RPC address within 5 minutes, each checked side by side and started first unless it
-starts at launch by itself. A node that had halted at its end of support is not in the
-list.
+version check: the newly installed launcher version, or a newer one the user installed
+since, must be running. Every node the marker lists as running
+(`PendingUpdate::nodes_to_check`: a marker from a single-node launcher means the first
+node, and a node removed since is left out) must also reach `Running` with an RPC address
+within 5 minutes, each checked side by side and started first unless it starts at launch
+by itself. A node that had halted at its end of support is not in the list.
 
 Once a node's RPC stats answer, the gate checks the reported zebrad version with that
 node's own `ZebradChannel::version_matches`. The base version must equal the channel pin.

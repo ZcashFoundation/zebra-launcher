@@ -411,8 +411,9 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 }
 
 /// Checks that the launcher came back healthy after the update in `pending`:
-/// it runs the new version and, if zebrad was running before, zebrad reaches
-/// `Running` with an RPC address within `timeout`.
+/// it runs the new version (or a newer one the user installed since) and, if
+/// zebrad was running before, zebrad reaches `Running` with an RPC address
+/// within `timeout`.
 ///
 /// A zebrad left by an earlier launcher run (`Status::stale`) is not a
 /// failure of the update: the gate waits for the user to resolve it, and the
@@ -464,7 +465,7 @@ async fn health_gate_inner(
             unhealthy_recovery(),
         )
     };
-    if !versions_match(&pending.to_version, current_version) {
+    if !update_reached(&pending.to_version, current_version) {
         return Err(health_failure(
             pending,
             current_version,
@@ -608,6 +609,12 @@ fn versions_match(a: &str, b: &str) -> bool {
     a.trim_start_matches('v') == b.trim_start_matches('v')
 }
 
+/// Whether the launcher at `current` is past the update to `to`: it runs that version, or a
+/// newer one the user installed since.
+fn update_reached(to: &str, current: &str) -> bool {
+    versions_match(to, current) || launcher_types::semver_newer(current, to).unwrap_or(false)
+}
+
 fn failed_message(class: ExitClass, exit: Option<&launcher_types::ExitInfo>) -> String {
     let detail = exit
         .and_then(|exit| exit.detail.as_deref())
@@ -674,7 +681,7 @@ pub async fn run_health_gate<N: NodeControl>(
         health_gate(&idle, current_version, status, timeout, releases_url).await
     } else {
         // A launcher still on the old version concerns every node.
-        let completed = versions_match(&pending.to_version, current_version);
+        let completed = update_reached(&pending.to_version, current_version);
         let mut gates = tokio::task::JoinSet::new();
         for GateNode {
             node,
@@ -1428,6 +1435,54 @@ mod tests {
         .expect("in time");
         assert_eq!(result, None);
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_newer_launcher_than_the_update_counts_as_updated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(PENDING_UPDATE_MARKER);
+        let no_nodes = |_: &PendingUpdate| Vec::<GateNode<InstantNode>>::new();
+        // The install of 0.2.0 was cut short; the user installed 0.3.0 by hand.
+        write_marker(&marker, &pending("0.2.0", false)).expect("write");
+        let result = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.3.0", no_nodes, HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time");
+        assert_eq!(result, Some(Ok(())));
+        assert!(!marker.exists());
+
+        // The nodes that ran are still checked, on the newer launcher's pins.
+        write_marker(&marker, &pending("v0.2.0", true)).expect("write");
+        let node = InstantNode {
+            status: Arc::new(watch::channel(Status::default()).0),
+            stats: Arc::new(watch::channel(None).0),
+            starts: Arc::default(),
+        };
+        let result = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.2.1", one(&node), HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time");
+        assert_eq!(result, Some(Ok(())));
+        assert_eq!(node.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Still the old launcher, or an older one than the update: it did not complete.
+        for current in ["0.1.0", "0.2.0-beta.1"] {
+            write_marker(&marker, &pending("0.2.0", false)).expect("write");
+            let failure = tokio::time::timeout(
+                T,
+                run_health_gate(&marker, current, no_nodes, HEALTH_GATE_TIMEOUT, "u"),
+            )
+            .await
+            .expect("in time")
+            .expect("a marker")
+            .expect_err("not updated");
+            assert!(failure.message.contains("did not complete"), "{current}");
+            assert_eq!(failure.node, None);
+        }
     }
 
     #[tokio::test]
