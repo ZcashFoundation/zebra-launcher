@@ -533,11 +533,11 @@ impl RegistryHandle {
     }
 
     /// Changes a node ([`nodes::plan_update`]). A new network moves its ports
-    /// and rewrites the managed keys of its `zebrad.toml` right away (refused
-    /// while a configuration change is being applied); like a new stop grace
-    /// period it takes effect on the node's next start, the stop grace on the
-    /// next launch. While the first run is not done, a node in the launcher's
-    /// directories also takes its new network's id.
+    /// and rewrites the managed keys of its `zebrad.toml` right away, only
+    /// while the node is stopped or failed and no configuration change is
+    /// being applied; it takes effect on the node's next start, a new stop
+    /// grace period on the next launch. While the first run is not done, a
+    /// node in the launcher's directories also takes its new network's id.
     pub async fn update(&self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
         let id = id.clone();
         self.ask(|reply| Cmd::Update { id, update, reply }).await
@@ -1074,6 +1074,19 @@ impl Actor {
         if next == current {
             return Ok(runtime.handle.info());
         }
+        // A running zebrad keeps the network it started on, so the node moves
+        // only while it is stopped or failed, as for a new data folder, and
+        // no start begins until the move is saved.
+        let _data = if next.network != current.network {
+            let permit = runtime
+                .handle
+                .gates
+                .data_change_permit()
+                .map_err(NodeError::Failed)?;
+            Some(permit)
+        } else {
+            None
+        };
         // A new network changes the managed keys: written now, under the
         // node's config permit, so no apply interleaves.
         let _config =

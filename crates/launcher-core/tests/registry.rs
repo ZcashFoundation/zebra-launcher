@@ -1059,6 +1059,54 @@ async fn the_first_run_gives_the_first_node_its_networks_id_and_ports() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_node_keeps_its_network_until_it_is_stopped() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let mut eos = fx.registry.eos_stats();
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    within(eos.wait_for(Option::is_some))
+        .await
+        .expect("the Mainnet node's statistics");
+    let to_testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    let err = within(fx.registry.update(&first.id, to_testnet.clone()))
+        .await
+        .expect_err("zebrad runs Mainnet");
+    assert!(err.to_string().contains("stop zebrad first"), "{err}");
+    // Nothing changed: the node, its zebrad.toml, its herd and the end of support it reports.
+    let info = first.info();
+    assert_eq!(info.network, Network::Mainnet);
+    assert_eq!(info.name, "Zebra · Mainnet");
+    assert_eq!(fx.settings.nodes()[0].network, Network::Mainnet);
+    let toml = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(toml.contains("network = \"Mainnet\""), "{toml}");
+    assert!(eos.borrow().is_some(), "the end of support stays known");
+    // Other changes do not wait for a stop.
+    let renamed = within(fx.registry.update(
+        &first.id,
+        NodeUpdate {
+            name: Some("Main".into()),
+            ..NodeUpdate::default()
+        },
+    ))
+    .await
+    .expect("a new name");
+    assert_eq!(renamed.name, "Main");
+
+    // Stopped, it moves.
+    within(first.supervisor.stop()).await.expect("stop");
+    let moved = within(fx.registry.update(&first.id, to_testnet))
+        .await
+        .expect("a stopped node moves");
+    assert_eq!(moved.network, Network::Testnet);
+    within(fx.registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_node_list_and_its_changes_survive_a_restart() {
     let fx = fixture().await;
     let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))

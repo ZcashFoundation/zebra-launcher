@@ -107,8 +107,8 @@ files are brought up to date and its actors started in
 - **Changing** (`plan_update`): a name, start at launch, stop grace (next launch), or
   network. A new network moves the ports to that network's defaults around the other
   nodes', renames a default name ("Zebra · Testnet"), and rewrites the managed keys at
-  once (refused while a configuration change is being applied); it takes effect at the
-  node's next start. Ids are stable, except while the first run is not done: then the
+  once; it is refused while zebrad runs (a running zebrad keeps the network it started
+  on) or a configuration change is being applied. Ids are stable, except while the first run is not done: then the
   first node takes its network's id (`zebrad-testnet`), as nothing ran or depends on it
   yet, and the registry publishes it as a new handle.
 - **Removing**: refused for the last node, and for the last one not already being
