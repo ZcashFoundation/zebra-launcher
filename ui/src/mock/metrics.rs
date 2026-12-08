@@ -57,6 +57,17 @@ fn net_gauge(name: &str, value: f64) -> MetricFamily {
     family(name, MetricKind::Gauge, &[("network", "main")], value)
 }
 
+/// A counter with one sample per label set, as zebrad counts handshake failures by reason.
+fn labelled_counter(name: &str, samples: &[(&[(&str, &str)], f64)]) -> MetricFamily {
+    MetricFamily {
+        samples: samples
+            .iter()
+            .flat_map(|(labels, value)| family(name, MetricKind::Counter, labels, *value).samples)
+            .collect(),
+        ..family(name, MetricKind::Counter, &[], 0.0)
+    }
+}
+
 /// A snapshot derived from the mock's node statistics.
 pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
     let stats = input.stats;
@@ -145,17 +156,27 @@ pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
             ),
             counter("zcash_net_in_messages", tick * 2_400.0),
             counter("zcash_net_out_messages", tick * 1_900.0),
-            counter(
+            labelled_counter(
                 "zcash_net_peer_handshake_failures_total",
-                3.0 + (tick / 50.0).floor(),
+                &[
+                    (&[("reason", "timeout")], 2.0 + (tick / 50.0).floor()),
+                    (&[("reason", "connection_closed")], 1.0),
+                ],
             ),
-            counter("zcash_net_peers_obsolete", obsolete),
             counter("rpc_requests_total", tick * 4.0 + 4.0),
             counter("rpc_errors_total", 0.0),
         ],
     };
-    // zebrad keeps the newest refused peer's protocol version, from its first refusal on.
+    // zebrad counts the refusals by version and keeps the newest refused peer's protocol
+    // version, from its first refusal on.
     if obsolete > 0.0 {
+        snapshot.families.push(labelled_counter(
+            "zcash_net_peers_obsolete",
+            &[(
+                &[("remote_version", "170100"), ("min_version", "170120")],
+                obsolete,
+            )],
+        ));
         snapshot.families.push(gauge(
             "zcash_net_peers_version_obsolete",
             REFUSED_PEER_VERSION,
@@ -233,16 +254,22 @@ mod tests {
                 "{name} grows"
             );
         }
-        // A handshake fails now and then, not every ten seconds.
+        // A handshake fails now and then, not every ten seconds, for more than one reason.
         assert_eq!(
-            first.counter("zcash_net_peer_handshake_failures_total"),
+            first.total("zcash_net_peer_handshake_failures_total"),
             Some(3.0)
         );
         assert_eq!(
+            first.counter("zcash_net_peer_handshake_failures_total"),
+            None,
+            "labelled by reason, as zebrad's"
+        );
+        assert_eq!(
             snapshot(&input(&early, 100, Scenario::Normal))
-                .counter("zcash_net_peer_handshake_failures_total"),
+                .total("zcash_net_peer_handshake_failures_total"),
             Some(5.0)
         );
+        assert_eq!(first.total("zcash_net_peers_obsolete"), Some(1.0));
         assert_eq!(first.gauge("zcash_net_peers"), Some(10.0));
         assert_eq!(
             first.gauge("zcash_net_peers_version_obsolete"),
@@ -292,6 +319,7 @@ mod tests {
             None,
             "nothing refused yet"
         );
+        assert_eq!(none.total("zcash_net_peers_obsolete"), None);
         let stalled = snapshot(&input(&stats(2_950_400, 10), 2, Scenario::Stalled));
         assert_eq!(stalled.gauge("sync_downloads_in_flight"), Some(2.0));
         let tip = snapshot(&input(&stats(3_120_000, 10), 2, Scenario::Normal));

@@ -216,6 +216,16 @@ impl MetricsHistory {
         self.newest_value(name).map(count_of)
     }
 
+    /// The newest sum of the counter `name` over its label sets
+    /// ([`launcher_types::MetricFamily::total`]), as a count; `None` when not finite.
+    fn newest_total(&self, name: &str) -> Option<u64> {
+        self.newest
+            .as_ref()?
+            .total(name)
+            .filter(|value| value.is_finite())
+            .map(count_of)
+    }
+
     /// Peers the peer set reports as ready, from the newest snapshot.
     pub fn ready_peers(&self) -> Option<u64> {
         self.newest_count(names::READY_PEERS)
@@ -253,14 +263,15 @@ impl MetricsHistory {
         self.newest_count(names::MEMPOOL_BYTES)
     }
 
-    /// Peer handshakes that failed since zebrad started.
+    /// Peer handshakes that failed since zebrad started, over every `reason`.
     pub fn handshake_failures(&self) -> Option<u64> {
-        self.newest_count(names::HANDSHAKE_FAILURES)
+        self.newest_total(names::HANDSHAKE_FAILURES)
     }
 
-    /// Peers refused for an obsolete protocol version since zebrad started.
+    /// Peers refused for an obsolete protocol version since zebrad started, over every
+    /// `remote_version` and `min_version`.
     pub fn obsolete_refused(&self) -> Option<u64> {
-        self.newest_count(names::OBSOLETE_REFUSED)
+        self.newest_total(names::OBSOLETE_REFUSED)
     }
 }
 
@@ -524,5 +535,77 @@ mod tests {
             Some(5),
             "no block cache gauge: tables alone"
         );
+    }
+
+    /// zebrad counts failed handshakes by `reason` and obsolete peers it refused by
+    /// `remote_version` and `min_version`: one sample per label set, none unlabelled.
+    #[test]
+    fn labelled_counters_are_summed() {
+        fn labelled(name: &str, samples: &[(&[(&str, &str)], f64)]) -> MetricFamily {
+            MetricFamily {
+                name: name.into(),
+                kind: MetricKind::Counter,
+                help: None,
+                samples: samples
+                    .iter()
+                    .map(|(labels, value)| MetricSample {
+                        name: name.into(),
+                        labels: labels
+                            .iter()
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                            .collect(),
+                        value: *value,
+                    })
+                    .collect(),
+            }
+        }
+        let history_of = |families| {
+            let mut history = MetricsHistory::default();
+            history.push(&MetricsSnapshot {
+                at: at(0),
+                families,
+            });
+            history
+        };
+        let two_each = history_of(vec![
+            labelled(
+                names::HANDSHAKE_FAILURES,
+                &[
+                    (&[("reason", "timeout")], 5.0),
+                    (&[("reason", "obsolete_version")], 3.0),
+                ],
+            ),
+            labelled(
+                names::OBSOLETE_REFUSED,
+                &[
+                    (
+                        &[("remote_version", "170100"), ("min_version", "170140")],
+                        2.0,
+                    ),
+                    (
+                        &[("remote_version", "170120"), ("min_version", "170140")],
+                        1.0,
+                    ),
+                ],
+            ),
+        ]);
+        assert_eq!(two_each.handshake_failures(), Some(8));
+        assert_eq!(two_each.obsolete_refused(), Some(3));
+        // One reason so far reads as its own count.
+        let one_each = history_of(vec![
+            labelled(
+                names::HANDSHAKE_FAILURES,
+                &[(&[("reason", "timeout")], 5.0)],
+            ),
+            labelled(
+                names::OBSOLETE_REFUSED,
+                &[(
+                    &[("remote_version", "170100"), ("min_version", "170140")],
+                    2.0,
+                )],
+            ),
+        ]);
+        assert_eq!(one_each.handshake_failures(), Some(5));
+        assert_eq!(one_each.obsolete_refused(), Some(2));
     }
 }
