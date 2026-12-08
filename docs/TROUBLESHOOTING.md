@@ -70,7 +70,8 @@ If it is the launcher's own zebrad from an earlier run (the launcher crashed or 
 killed), the launcher finds it through its pid file at the next start and shows a banner
 instead of starting a second one: "A zebrad from an earlier launcher run is still running
 (pid …), so the launcher cannot start its own." Its **Stop it and start** button
-terminates that zebrad and starts a fresh one; or wait for it to exit by itself.
+terminates that zebrad and starts a fresh one; or wait for it to exit by itself, or end
+it yourself: the banner goes away within a second of it exiting.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
 again once the node is stopped, so the removal never leaves it running unseen.
 

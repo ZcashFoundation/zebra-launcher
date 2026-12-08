@@ -35,6 +35,8 @@ use crate::{
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// How long to wait for a stale zebrad to exit after terminating it.
 const STALE_KILL_WAIT: Duration = Duration::from_secs(5);
+/// How often to check whether the stale zebrad the status shows is still alive.
+const STALE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// The `target` of the actor's own notes.
 const LAUNCHER_TARGET: &str = "launcher_core::supervisor";
 
@@ -57,6 +59,10 @@ enum ChildEvent {
     StaleTerminated {
         pid: u32,
         alive: bool,
+    },
+    /// The stale zebrad `pid` the status shows has exited.
+    StaleGone {
+        pid: u32,
     },
 }
 
@@ -194,6 +200,8 @@ pub(super) struct Actor {
     backoff_until: Option<Instant>,
     /// A start waiting for a stale zebrad to exit; never set while `run` is.
     pending_stale: Option<PendingStale>,
+    /// The task that reports when the stale zebrad the status shows exits, with its pid.
+    stale_watch: Option<(u32, JoinHandle<()>)>,
     /// Starts requested while a stop is in progress; served once zebrad has exited.
     pending_start: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     /// `Some` once a shutdown was requested; the actor exits when zebrad is gone.
@@ -246,6 +254,7 @@ impl Actor {
             next_run_id: 1,
             backoff_until: None,
             pending_stale: None,
+            stale_watch: None,
             pending_start: Vec::new(),
             shutdown_replies: None,
         };
@@ -388,7 +397,8 @@ impl Actor {
         self.launch(start_replies).await;
     }
 
-    /// Fails `start_replies` with the stale zebrad and shows it in the status.
+    /// Fails `start_replies` with the stale zebrad and shows it in the status
+    /// until it exits ([`Self::watch_stale`]) or a start goes ahead.
     fn report_stale(
         &mut self,
         stale: &StaleProcess,
@@ -396,8 +406,66 @@ impl Actor {
     ) {
         let info = StaleProcessInfo::from(stale);
         self.status.send_modify(|s| s.stale = Some(info));
+        self.watch_stale(stale.pid);
         for reply in start_replies {
             let _ = reply.send(Err(SupervisorError::StaleProcess(stale.clone())));
+        }
+    }
+
+    /// Checks off the actor loop, every [`STALE_WATCH_INTERVAL`], whether the
+    /// stale zebrad `pid` is still alive; once it is gone,
+    /// [`ChildEvent::StaleGone`] takes it off the status. It can exit by
+    /// itself, be ended outside the launcher, or outlive [`STALE_KILL_WAIT`].
+    fn watch_stale(&mut self, pid: u32) {
+        if let Some((watched, task)) = &self.stale_watch {
+            if *watched == pid && !task.is_finished() {
+                return;
+            }
+            task.abort();
+        }
+        let tx = self.child_tx.clone();
+        let task = tokio::spawn(async move {
+            while pidfile::is_alive(pid) {
+                // The actor is gone.
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(STALE_WATCH_INTERVAL).await;
+            }
+            let _ = tx.send(ChildEvent::StaleGone { pid }).await;
+        });
+        self.stale_watch = Some((pid, task));
+    }
+
+    /// The stale zebrad `pid` has exited: the status no longer shows it. A
+    /// start waiting for it to exit after terminating it
+    /// ([`Self::on_stale_terminated`]) goes ahead by itself.
+    fn on_stale_gone(&mut self, pid: u32) {
+        if self
+            .stale_watch
+            .as_ref()
+            .is_some_and(|(watched, _)| *watched == pid)
+        {
+            self.stale_watch = None;
+        }
+        if self
+            .pending_stale
+            .as_ref()
+            .is_some_and(|pending| pending.stale.pid == pid)
+        {
+            return;
+        }
+        let cleared = self.status.send_if_modified(|s| {
+            let shown = s.stale.as_ref().is_some_and(|stale| stale.pid == pid);
+            if shown {
+                s.stale = None;
+            }
+            shown
+        });
+        if cleared {
+            self.note(format!(
+                "the zebrad left behind by an earlier run (pid {pid}) has exited"
+            ));
         }
     }
 
@@ -449,6 +517,9 @@ impl Actor {
     /// another program holds fails the start first.
     async fn launch(&mut self, start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>) {
         self.status.send_modify(|s| s.stale = None);
+        if let Some((_, task)) = self.stale_watch.take() {
+            task.abort();
+        }
 
         let taken = first_taken(&self.config.listeners.borrow());
         if let Some(taken) = taken {
@@ -709,6 +780,7 @@ impl Actor {
             ChildEvent::StaleTerminated { pid, alive } => {
                 self.on_stale_terminated(pid, alive).await
             }
+            ChildEvent::StaleGone { pid } => self.on_stale_gone(pid),
             // Events from a previous run that are still draining.
             _ => {}
         }

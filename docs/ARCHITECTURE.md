@@ -385,7 +385,9 @@ zebrad; see
   stdin-close it can be dropped, so a launcher crash lets zebrad shut down through stdin
   EOF while the job stays for escalation. `CREATE_NO_WINDOW` is kept.
 - **Stale process:** an orphan cannot be adopted, because its pipes are gone. On startup
-  the user chooses "wait for it to exit" or "kill".
+  the user chooses "wait for it to exit" or "kill". While `Status.stale` shows it, the
+  supervisor checks every second whether it is still alive and clears the field once it
+  exits, also when it outlived the 5 s wait after "kill".
 - **AppImage:** a node's selected channel sidecar is copied out of the FUSE mount into a
   channel- and launcher-version-specific app data directory and run from there, so zebrad
   survives the mount going away. An identical existing copy is reused after a content

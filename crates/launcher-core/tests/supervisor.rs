@@ -854,6 +854,67 @@ async fn stale_pidfile_blocks_start_unless_killed() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// How long a stale zebrad that exited may still be shown.
+const STALE_GONE_LIMIT: Duration = Duration::from_secs(10);
+
+/// A zebrad left behind that the user ends outside Zeal, after a start
+/// reported it, is no longer shown as running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_zebrad_that_exits_is_no_longer_reported() {
+    let fx = fixture("ok");
+    let mut orphan = Command::new(fake_zebrad())
+        .args([
+            "-c",
+            &fx.config.command.config.display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn orphan");
+    let orphan_pid = orphan.id();
+    pidfile::write(
+        fx.config.pidfile.as_ref().unwrap(),
+        orphan_pid,
+        &fake_zebrad(),
+    )
+    .expect("write pidfile");
+
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let err = within(handle.start())
+        .await
+        .expect_err("stale process blocks start");
+    assert!(
+        matches!(err, SupervisorError::StaleProcess(ref s) if s.pid == orphan_pid),
+        "{err}"
+    );
+    assert_eq!(
+        handle.status().stale.as_ref().map(|s| s.pid),
+        Some(orphan_pid)
+    );
+
+    // Ended outside the launcher, which gets no command.
+    orphan.kill().expect("kill orphan");
+    orphan.wait().expect("reap orphan");
+    let status = wait_status(
+        &handle,
+        STALE_GONE_LIMIT,
+        "the exited stale zebrad to be forgotten",
+        |s| s.stale.is_none(),
+    )
+    .await;
+    assert_eq!(status.phase, Phase::Stopped, "nothing was started");
+    assert_eq!(status.pid, None);
+    let history = within(handle.history_since(0)).await.expect("history");
+    assert!(
+        contains(&history, &format!("(pid {orphan_pid}) has exited")),
+        "{:#?}",
+        messages(&history)
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 /// After a reboot the pid in a pid file left behind can belong to init or a
 /// system daemon, which this user can neither inspect nor stop: the node
 /// still starts.
@@ -1014,8 +1075,16 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     } else {
         result.expect("the stale zebrad was terminated");
     }
+    // It exits after the wait gave up on it: no longer shown as running.
     orphan.kill().expect("kill orphan");
     orphan.wait().expect("reap orphan");
+    wait_status(
+        &handle,
+        STALE_GONE_LIMIT,
+        "the exited stale zebrad to be forgotten",
+        |s| s.stale.is_none(),
+    )
+    .await;
     within(handle.shutdown()).await.expect("shutdown");
 }
 
