@@ -202,7 +202,7 @@ pub fn ensure(paths: &NodePaths, keys: &ManagedKeys) -> Result<bool, ConfigError
         Some(text) => {
             let mut doc: DocumentMut = text.parse()?;
             let changed = set_managed(&mut doc, keys)?;
-            (doc.to_string(), changed)
+            (with_line_endings_of(text, &doc), changed)
         }
         None => (render_minimal(keys)?, true),
     };
@@ -211,6 +211,19 @@ pub fn ensure(paths: &NodePaths, keys: &ManagedKeys) -> Result<bool, ConfigError
         fsutil::write_atomic(&path, text.as_bytes())?;
     }
     Ok(changed)
+}
+
+/// `doc` as text, with the line endings of `original`, the text it was parsed from: toml_edit
+/// ends the lines it writes (keys and headers) with LF but keeps the CRLF of the comments and
+/// blank lines it read, so a CRLF file would come back with mixed endings. A text with any
+/// CRLF gets CRLF throughout, as the Configure page writes it (`restore_line_endings`).
+fn with_line_endings_of(original: &str, doc: &DocumentMut) -> String {
+    let text = doc.to_string();
+    if original.contains("\r\n") {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    }
 }
 
 /// The minimal file for `keys`: a short header and the managed keys only.
@@ -608,7 +621,7 @@ pub fn begin_apply_with_managed(
         ConfigError::ApplyInProgress => ConfigEditError::ApplyInProgress,
         ConfigError::Io(err) => ConfigEditError::Io(err),
     })?;
-    begin_apply(paths, &doc.to_string(), expected_token)
+    begin_apply(paths, &with_line_endings_of(new_text, &doc), expected_token)
 }
 
 /// Replaces `zebrad.toml` with a fresh minimal managed file (the one [`ensure`]
@@ -1149,6 +1162,46 @@ tx_cost_limit = 1000
             Err(ConfigEditError::InvalidToml(_))
         ));
         assert_eq!(read(&paths).expect("read"), current);
+    }
+
+    /// A file saved from a Windows editor ends its lines with CRLF. Rewritten by toml_edit, it
+    /// came back with LF after keys and headers and CRLF in comments and blank lines, and the
+    /// Configure page, which writes every line of such a file with CRLF, never matched it.
+    #[test]
+    fn a_crlf_file_keeps_crlf_line_endings() {
+        let (_dir, paths, keys) = setup();
+        ensure(&paths, &keys).expect("ensure");
+        let crlf = |text: &str| text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let all_crlf = |text: &str| !text.replace("\r\n", "").contains('\n');
+        let managed = fs::read_to_string(paths.zebrad_config()).expect("read");
+
+        // A managed key ensure sets again.
+        let user = crlf(&format!(
+            "{}\n# mine\n[mempool]\ntx_cost_limit = 1000\n",
+            managed.replace("127.0.0.1:9999", "127.0.0.1:1")
+        ));
+        fs::write(paths.zebrad_config(), &user).expect("write");
+        assert!(ensure(&paths, &keys).expect("ensure"));
+        let ensured = read(&paths).expect("read");
+        assert!(all_crlf(&ensured.text), "{:?}", ensured.text);
+        assert_eq!(ensured.text, user.replace("127.0.0.1:1", "127.0.0.1:9999"));
+
+        // A save of the draft the Configure page makes of it.
+        let edited = ensured.text.replace("1000", "2000");
+        begin_apply_with_managed(&paths, &edited, &ensured.token, &keys)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        assert_eq!(read(&paths).expect("read").text, edited);
+
+        // An LF file stays LF.
+        let lf = edited.replace("\r\n", "\n");
+        let current = read(&paths).expect("read");
+        begin_apply_with_managed(&paths, &lf, &current.token, &keys)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        assert_eq!(read(&paths).expect("read").text, lf);
     }
 
     #[test]
