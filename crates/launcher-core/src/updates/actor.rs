@@ -897,7 +897,8 @@ struct InstallJob<B: UpdateBackend, N> {
 
 /// verify → stop zebrad → marker → install → restart. On failure the marker
 /// is removed, zebrad is started again if it was running (once any stop has
-/// finished), and the actor is told.
+/// finished), and the actor is told once zebrad runs again, or after
+/// `stop_cap` of waiting for it, while the start carries on.
 async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
     let InstallJob {
         id,
@@ -914,11 +915,22 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
     let fail = |message: String| {
         let _ = events.send(Event::InstallFailed { job: id, message });
     };
+    // A start waits until zebrad runs, which a node may never do: the
+    // failure is not held back for longer than a stop may take.
     let start_again = async || {
         if was_running {
             tracing::info!("starting zebrad again after the failed update");
-            if let Err(err) = node.start().await {
-                tracing::warn!(%err, "zebrad did not start after the failed update");
+            let node = node.clone();
+            let start = tokio::spawn(async move {
+                if let Err(err) = node.start().await {
+                    tracing::warn!(%err, "zebrad did not start after the failed update");
+                }
+            });
+            if tokio::time::timeout(stop_cap, start).await.is_err() {
+                tracing::warn!(
+                    secs = stop_cap.as_secs(),
+                    "zebrad is still starting after the failed update; reporting the failure"
+                );
             }
         }
     };
@@ -1122,6 +1134,8 @@ mod tests {
         started_while_stopping: Arc<AtomicBool>,
         /// What `running_nodes` answers: none, as for a single node.
         running: Arc<watch::Sender<Vec<NodeId>>>,
+        /// `start` never returns: zebrad never logs that it runs.
+        start_hangs: Arc<AtomicBool>,
     }
 
     fn running() -> Status {
@@ -1143,6 +1157,7 @@ mod tests {
                 stopping: Arc::default(),
                 started_while_stopping: Arc::default(),
                 running: Arc::new(watch::channel(Vec::new()).0),
+                start_hangs: Arc::default(),
             }
         }
     }
@@ -1169,6 +1184,9 @@ mod tests {
                 self.started_while_stopping.store(true, Ordering::SeqCst);
             }
             self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.start_hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             self.status.send_replace(running());
             Ok(())
         }
@@ -1534,6 +1552,43 @@ mod tests {
         assert_eq!(h.node.starts.load(Ordering::SeqCst), 1);
         assert_eq!(h.backend.count(|i| &i.restarts), 0);
         assert_eq!(read_marker(&h.marker).expect("read"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_install_is_reported_while_zebrad_is_still_starting_again() {
+        let backend = FakeBackend::with_latest(Some("0.2.0"));
+        backend.inner.install_fails.store(true, Ordering::SeqCst);
+        let h = harness(UpdateMode::Notify, backend);
+        // zebrad never comes back up, say it never logs that it runs.
+        h.node.start_hangs.store(true, Ordering::SeqCst);
+        let limit = h.node.shutdown_cap() + T;
+        check_and_install(&h).await;
+        let mut rx = h.handle.watch();
+        let failed = |i: &UpdateInfo| matches!(i.state, UpdateState::Error { .. });
+        let info = tokio::time::timeout(limit, rx.wait_for(failed))
+            .await
+            .unwrap_or_else(|_| panic!("still {:?}", h.handle.info().state))
+            .expect("updater alive")
+            .clone();
+        let UpdateState::Error { message, .. } = info.state else {
+            unreachable!()
+        };
+        assert!(message.contains("disk full"), "{message}");
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(h.node.starts.load(Ordering::SeqCst), 1, "started again");
+        assert_eq!(read_marker(&h.marker).expect("read"), None);
+        // The install can be tried again.
+        tokio::time::timeout(T, h.handle.install())
+            .await
+            .expect("in time")
+            .expect("accepted");
+        tokio::time::timeout(limit, async {
+            while h.node.stops.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the retry stops zebrad");
     }
 
     #[tokio::test(start_paused = true)]

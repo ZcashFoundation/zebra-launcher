@@ -878,6 +878,7 @@ stop fails -> start the nodes again that ran, Error
 stop exceeds the cap -> keep waiting for it (up to the cap again), then start the nodes
                         again that ran (never on top of a stop in flight), Error
 install fails -> remove the marker, start the nodes again that ran, Error
+(Error once the nodes run again, or after the cap while they are still starting)
 ```
 
 The launcher verifies the package once, right before stopping zebrad; the plugin also
