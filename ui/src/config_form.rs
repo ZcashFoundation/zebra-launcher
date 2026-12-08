@@ -586,13 +586,15 @@ fn remove_section(root: &mut Table, section: &str) {
     }
 }
 
-/// True when a comment is attached to a table's header.
+/// True when a comment is attached to a table's header: on the lines above it (the decor's
+/// prefix) or after it on the header line (its suffix).
 fn has_comment(item: &Item) -> bool {
     item.as_table().is_some_and(|table| {
-        table
-            .decor()
-            .prefix()
-            .is_some_and(|prefix| prefix.as_str().is_none_or(|prefix| prefix.contains('#')))
+        let decor = table.decor();
+        [decor.prefix(), decor.suffix()]
+            .into_iter()
+            .flatten()
+            .any(|raw| raw.as_str().is_none_or(|text| text.contains('#')))
     })
 }
 
@@ -1352,6 +1354,23 @@ enabled = false
         assert_eq!(
             render_config(original, &form).expect("renders"),
             "# tuned for a slow link\n[sync]\n"
+        );
+    }
+
+    #[test]
+    fn an_emptied_section_with_a_comment_on_its_header_line_is_kept() {
+        let original = "[sync] # tuned for my slow link\ndownload_concurrency_limit = 10\n";
+        assert_eq!(
+            render_config(original, &FormState::default()).expect("renders"),
+            "[sync] # tuned for my slow link\n"
+        );
+
+        let original = "[sync] # note\nparallel_cpu_threads = 4\n\n[mempool]\ntx_cost_limit = 1\n";
+        let mut form = parse_config(original).expect("parses").form;
+        form.set(("sync", "parallel_cpu_threads"), None);
+        assert_eq!(
+            render_config(original, &form).expect("renders"),
+            "[sync] # note\n\n[mempool]\ntx_cost_limit = 1\n"
         );
     }
 
