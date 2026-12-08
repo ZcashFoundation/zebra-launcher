@@ -107,8 +107,8 @@ files are brought up to date and its actors started in
   (`check_data_dir_with`), so a path through a symbolic link, junction or substituted
   drive cannot hand another node's chain to a second node. The add-node dialog shows the free space where the chain would
   go, with the low-space warning for Mainnet, and its Change… picks another folder. The
-  node's folder and minimal `zebrad.toml` are written before the list is saved, and
-  removed again if the save fails.
+  node's folder and minimal `zebrad.toml` are written, and its runtime created, before the
+  list is saved; both go again if the runtime cannot be created or the save fails.
 - **Changing** (`plan_update`): a name, start at launch, stop grace (next launch), or
   network. A new network moves the ports to that network's defaults around the other
   nodes', renames a default name ("Zebra · Testnet"), and rewrites the managed keys at

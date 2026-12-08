@@ -617,6 +617,55 @@ async fn adding_refuses_a_draft_that_breaks_a_rule_and_leaves_nothing_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_whose_node_cannot_run_leaves_the_list_as_it_was() {
+    // This registry knows only a stable zebrad, so a nightly node's runtime cannot be
+    // created.
+    let fx = fixture().await;
+    let before = fs::read(fx.paths.settings_file()).expect("launcher.json");
+    let err = within(fx.registry.add(NodeDraft {
+        program: NodeProgram::from_channel(ZebradChannel::Nightly),
+        ..draft(Network::Testnet, "Nightly")
+    }))
+    .await
+    .expect_err("no nightly zebrad");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(fx.registry.infos().len(), 1);
+    assert_eq!(fx.settings.nodes().len(), 1, "launcher.json agrees");
+    assert_eq!(
+        fs::read(fx.paths.settings_file()).expect("launcher.json"),
+        before
+    );
+    assert!(
+        !fx.paths
+            .node_folder(&id("zebrad-testnet"))
+            .data_dir()
+            .exists(),
+        "its folder is gone again, so its id is free"
+    );
+    // Nor does one whose list cannot be saved.
+    let settings_file = fx.paths.settings_file();
+    fs::remove_file(&settings_file).expect("remove launcher.json");
+    fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
+    let err = within(fx.registry.add(draft(Network::Testnet, "Unsaved")))
+        .await
+        .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(fx.registry.infos().len(), 1);
+    assert!(
+        !fx.paths
+            .node_folder(&id("zebrad-testnet"))
+            .data_dir()
+            .exists()
+    );
+    fs::remove_dir_all(&settings_file).expect("out of the way");
+    let added = within(fx.registry.add(draft(Network::Testnet, "Stable")))
+        .await
+        .expect("add");
+    assert_eq!(added.id.as_str(), "zebrad-testnet");
+    within(fx.registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_node_can_keep_its_chain_in_a_folder_of_the_users_choosing() {
     let fx = fixture().await;
     let big = fx.dir.path().join("big-disk");

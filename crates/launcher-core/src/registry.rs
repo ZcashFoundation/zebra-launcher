@@ -1123,8 +1123,9 @@ impl Actor {
         }
         let specs = self.specs();
         // The folder is new: a removed node's folder keeps its id from being
-        // planned. Created before the list is saved, and removed again if the
-        // save fails.
+        // planned. Created, and the node's runtime with it, before the list
+        // is saved; both go again if either of the next steps fails, so the
+        // list on disk never has a node the registry does not run.
         let files = spec.paths(&self.config.paths);
         let keys = spec.managed_keys(&self.config.paths);
         let created = files.clone();
@@ -1134,16 +1135,29 @@ impl Actor {
         })
         .await
         .map_err(|err| NodeError::Failed(format!("could not create the node's files: {err}")))?;
-        let mut next = specs;
-        next.push(spec.clone());
-        if let Err(err) = self.save(next).await {
-            let folder = files.data_dir().to_path_buf();
+        let folder = files.data_dir().to_path_buf();
+        let remove_folder = || async {
+            let folder = folder.clone();
             let _ = blocking(move || std::fs::remove_dir_all(folder)).await;
+        };
+        let runtime = match self.new_runtime(spec.clone()) {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                remove_folder().await;
+                return Err(NodeError::Failed(format!(
+                    "could not start the node's supervisor: {err}"
+                )));
+            }
+        };
+        let mut next = specs;
+        next.push(spec);
+        if let Err(err) = self.save(next).await {
+            // The supervisor closes the node's log file when it ends; only then
+            // can the folder go (Windows keeps open files).
+            let _ = runtime.handle.supervisor.shutdown().await;
+            remove_folder().await;
             return Err(err);
         }
-        let runtime = self.new_runtime(spec).map_err(|err| {
-            NodeError::Failed(format!("could not start the node's supervisor: {err}"))
-        })?;
         let info = runtime.handle.info();
         tracing::info!(node = %info.id, name = %info.name, "added a node");
         self.nodes.push(runtime);
