@@ -540,8 +540,10 @@ tray menu: Show | Start zebrad | Stop zebrad | Quit      tooltip: "Zeal: zebrad 
   (several nodes: Show | Start all | Stop all | Quit     tooltip: "Zeal: 2 running, 1 stopped")
 window close --(close_to_tray && tray exists)--> hide; the nodes keep running
             '--(otherwise)--> last window closed -> ExitRequested
-Quit / ExitRequested -> prevent_exit -> registry.shutdown(): every node side by side, each
-  within its own stop grace, capped at the longest max(grace + 10 s, 70 s) -> exit
+Quit / ExitRequested -> prevent_exit -> wait for an update install that is replacing the
+  launcher's files, capped at 120 s (no install begins any more) -> registry.shutdown():
+  every node side by side, each within its own stop grace, capped at the longest
+  max(grace + 10 s, 70 s) -> exit
 Show / second launch (single-instance) / macOS dock -> show + focus the window
 second launch / macOS dock while quitting -> request_restart: Zeal starts again after the exit
 ```
@@ -894,6 +896,9 @@ stop exceeds the cap -> keep waiting for it (up to the cap again), then start th
                         again that ran (never on top of a stop in flight), Error
 install fails -> remove the marker, start the nodes again that ran, Error
 (Error once the nodes run again, or after the cap while they are still starting)
+Zeal quits before the install began -> no install and no marker; the quit stops the nodes
+Zeal quits during the install -> the quit waits for it (up to 120 s), then exits instead of
+                                 restarting; the next launch runs the new version
 ```
 
 The launcher verifies the package once, right before stopping zebrad; the plugin also

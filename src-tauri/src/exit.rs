@@ -1,9 +1,10 @@
 //! Quitting stops every node first.
 //!
-//! On [`RunEvent::ExitRequested`] the exit is prevented, every node's
-//! supervisor is shut down side by side (graceful stop, then kill after that
-//! node's grace period) with an overall cap, and the app exits again with
-//! the requested code. The second request
+//! On [`RunEvent::ExitRequested`] the exit is prevented, an update install
+//! that is replacing the launcher's files is waited for (and none begins any
+//! more), every node's supervisor is shut down side by side (graceful stop,
+//! then kill after that node's grace period) with an overall cap, and the app
+//! exits again with the requested code. The second request
 //! passes through because the guard records that the shutdown finished.
 //! [`RunEvent::Exit`] is the last resort when the event loop ends without a
 //! request we could prevent: it blocks until the shutdown finishes or the cap
@@ -16,8 +17,12 @@
 //! second launch or a dock click while Zeal is quitting asks for a restart
 //! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
+use launcher_core::updates::UpdaterHandle;
 use tauri::{AppHandle, Manager, RunEvent, Runtime, WindowEvent};
 
 use crate::app_state::AppState;
@@ -87,9 +92,10 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
                 return;
             }
             let state = state.inner().clone();
+            let updater = updater(app);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                shutdown(&state).await;
+                shutdown(&state, updater.as_ref()).await;
                 state.exit.finished.store(true, Ordering::SeqCst);
                 if code == Some(tauri::RESTART_EXIT_CODE) {
                     app.request_restart();
@@ -129,18 +135,41 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             state.exit.started.store(true, Ordering::SeqCst);
             tracing::warn!("exiting without a prior exit request; stopping the nodes");
             // If a shutdown is already running, this waits for the actor to end.
-            tauri::async_runtime::block_on(shutdown(state.inner()));
+            tauri::async_runtime::block_on(shutdown(state.inner(), updater(app).as_ref()));
             state.exit.finished.store(true, Ordering::SeqCst);
         }
         _ => {}
     }
 }
 
-/// Stops every node and its supervisor, giving up after the cap.
+/// How long a quit waits for an update install that is replacing the
+/// launcher's files: writing a few hundred MB, even to a slow disk.
+const UPDATE_INSTALL_CAP: Duration = Duration::from_secs(120);
+
+/// The updater, once startup started it.
+fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
+    app.try_state::<UpdaterHandle>()
+        .map(|updater| updater.inner().clone())
+}
+
+/// Waits for an update install under way and keeps any other from
+/// beginning, then stops every node and its supervisor, giving up after the
+/// caps.
 ///
-/// The cap is the longest of the supervisors' (they stop side by side):
-/// each grace is fixed at launch, while the settings may have changed since.
-async fn shutdown(state: &AppState) {
+/// The nodes' cap is the longest of the supervisors' (they stop side by
+/// side): each grace is fixed at launch, while the settings may have changed
+/// since.
+async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>) {
+    if let Some(updater) = updater
+        && tokio::time::timeout(UPDATE_INSTALL_CAP, updater.close_for_exit())
+            .await
+            .is_err()
+    {
+        tracing::error!(
+            cap_secs = UPDATE_INSTALL_CAP.as_secs(),
+            "the update install did not finish in time; exiting anyway"
+        );
+    }
     let cap = state.registry.shutdown_cap();
     tracing::info!(cap_secs = cap.as_secs(), "stopping the nodes before exit");
     match tokio::time::timeout(cap, state.registry.shutdown()).await {

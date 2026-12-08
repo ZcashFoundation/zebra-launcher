@@ -77,11 +77,23 @@ enum Cmd {
     HealthFailed(UpdateHealthFailure),
 }
 
+/// Shared by the install job and the exit flow, so a quit never cuts short
+/// an install that is replacing the launcher's files, and no install begins
+/// once Zeal is quitting.
+#[derive(Clone, Copy, Debug, Default)]
+struct InstallGate {
+    /// The backend is replacing the launcher's files.
+    installing: bool,
+    /// Zeal is quitting: no install may begin.
+    closed: bool,
+}
+
 /// A cloneable handle to the updater actor.
 #[derive(Clone, Debug)]
 pub struct UpdaterHandle {
     cmd: mpsc::Sender<Cmd>,
     info: watch::Receiver<UpdateInfo>,
+    gate: Arc<watch::Sender<InstallGate>>,
 }
 
 impl UpdaterHandle {
@@ -135,6 +147,20 @@ impl UpdaterHandle {
         self.send(Cmd::HealthFailed(failure)).await
     }
 
+    /// Called by the exit flow before it stops the nodes. From now on no
+    /// install begins: one whose nodes are still stopping is called off and
+    /// leaves no pending-update marker, and the quit stops the nodes. An
+    /// install that is replacing the launcher's files is waited for, since
+    /// killing it halfway would leave no working launcher; it then does not
+    /// restart the launcher, the quit goes on, and the next launch runs the
+    /// new version. The caller caps the wait.
+    pub async fn close_for_exit(&self) {
+        self.gate.send_modify(|gate| gate.closed = true);
+        let mut gate = self.gate.subscribe();
+        // The sender lives in `self`, so the wait cannot fail.
+        let _ = gate.wait_for(|gate| !gate.installing).await;
+    }
+
     async fn send(&self, cmd: Cmd) -> Result<(), UpdaterError> {
         self.cmd.send(cmd).await.map_err(|_| UpdaterError::Closed)
     }
@@ -158,9 +184,11 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
     let can_install = backend.can_install();
     let mode = settings.borrow().update_mode;
     let status = node.watch_status();
+    let gate = Arc::new(watch::channel(InstallGate::default()).0);
     let mut actor = Actor {
         backend: Arc::new(backend),
         node,
+        gate: gate.clone(),
         can_install,
         cmd_rx,
         cmd_closed: false,
@@ -211,7 +239,11 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
     actor.publish();
     let info = actor.info.subscribe();
     tokio::spawn(actor.run());
-    UpdaterHandle { cmd: cmd_tx, info }
+    UpdaterHandle {
+        cmd: cmd_tx,
+        info,
+        gate,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +297,7 @@ impl<R> Event<R> {
 struct Actor<B: UpdateBackend, N: NodeControl> {
     backend: Arc<B>,
     node: N,
+    gate: Arc<watch::Sender<InstallGate>>,
     config: UpdaterConfig,
     can_install: bool,
 
@@ -742,6 +775,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             id,
             backend: self.backend.clone(),
             node: self.node.clone(),
+            gate: self.gate.clone(),
             release,
             bytes,
             marker: self.config.marker_file.clone(),
@@ -895,6 +929,7 @@ struct InstallJob<B: UpdateBackend, N> {
     id: u64,
     backend: Arc<B>,
     node: N,
+    gate: Arc<watch::Sender<InstallGate>>,
     release: B::Release,
     bytes: Arc<Vec<u8>>,
     marker: Option<PathBuf>,
@@ -907,11 +942,16 @@ struct InstallJob<B: UpdateBackend, N> {
 /// is removed, zebrad is started again if it was running (once any stop has
 /// finished), and the actor is told once zebrad runs again, or after
 /// `stop_cap` of waiting for it, while the start carries on.
+///
+/// Once Zeal is quitting ([`UpdaterHandle::close_for_exit`]) the install
+/// does not begin, and one that ends neither restarts the launcher nor
+/// starts zebrad again: the quit stops the nodes and exits.
 async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
     let InstallJob {
         id,
         backend,
         node,
+        gate,
         release,
         bytes,
         marker,
@@ -986,6 +1026,19 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         return;
     }
 
+    let began = gate.send_if_modified(|gate| {
+        if gate.closed {
+            return false;
+        }
+        gate.installing = true;
+        true
+    });
+    if !began {
+        tracing::info!("Zeal is quitting; the update is not installed");
+        fail("Zeal quit before the update was installed".to_string());
+        return;
+    }
+
     // Written only now, right before the install, so a crash or failure
     // before this point never makes the next launch run the health gate.
     if let Some(marker) = &marker
@@ -994,11 +1047,24 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         // The update can still go ahead; only the post-update check is lost.
         tracing::warn!(%err, "could not write the pending-update marker");
     }
-    match backend.install(&release, bytes).await {
+    let installed = backend.install(&release, bytes).await;
+    let mut quitting = false;
+    gate.send_modify(|gate| {
+        gate.installing = false;
+        quitting = gate.closed;
+    });
+    match installed {
         Ok(()) => {
             let _ = events.send(Event::Installed { job: id });
-            tracing::info!(version = %pending.to_version, "update installed; restarting");
-            backend.restart();
+            if quitting {
+                tracing::info!(
+                    version = %pending.to_version,
+                    "update installed; Zeal is quitting, and the next launch runs it"
+                );
+            } else {
+                tracing::info!(version = %pending.to_version, "update installed; restarting");
+                backend.restart();
+            }
         }
         Err(err) => {
             if let Some(marker) = &marker
@@ -1006,7 +1072,9 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
             {
                 tracing::warn!(%err, "could not remove the pending-update marker");
             }
-            start_again().await;
+            if !quitting {
+                start_again().await;
+            }
             fail(format!("the update could not be installed: {err}"));
         }
     }
@@ -1051,6 +1119,9 @@ mod tests {
         verifies: AtomicUsize,
         installs: AtomicUsize,
         restarts: AtomicUsize,
+        /// While true, `install` has begun but does not return: the plugin
+        /// is still writing the new launcher.
+        install_held: watch::Sender<bool>,
     }
 
     impl FakeBackend {
@@ -1123,6 +1194,12 @@ mod tests {
 
         async fn install(&self, _release: &String, _bytes: Arc<Vec<u8>>) -> Result<(), String> {
             self.inner.installs.fetch_add(1, Ordering::SeqCst);
+            let _ = self
+                .inner
+                .install_held
+                .subscribe()
+                .wait_for(|held| !*held)
+                .await;
             if self.inner.install_fails.load(Ordering::SeqCst) {
                 Err("disk full".into())
             } else {
@@ -1787,6 +1864,66 @@ mod tests {
             .await
             .expect("in time")
             .expect("install starts");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_waits_for_an_install_that_replaces_the_launcher() {
+        let backend = FakeBackend::with_latest(Some("0.2.0"));
+        backend.inner.install_held.send_replace(true);
+        let h = harness(UpdateMode::Notify, backend);
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(
+            h.backend.count(|i| &i.installs),
+            1,
+            "the install is under way"
+        );
+
+        // The user quits while the new launcher is being written.
+        let quit = tokio::spawn({
+            let handle = h.handle.clone();
+            async move { handle.close_for_exit().await }
+        });
+        idle(Duration::from_secs(600)).await;
+        assert!(
+            !quit.is_finished(),
+            "the quit must not cut the install short"
+        );
+
+        h.backend.inner.install_held.send_replace(false);
+        tokio::time::timeout(T, quit)
+            .await
+            .expect("the quit goes on once the install ended")
+            .expect("joined");
+        // Zeal is quitting: the next launch runs the new version and checks it.
+        assert_eq!(h.backend.count(|i| &i.restarts), 0);
+        assert!(read_marker(&h.marker).expect("read").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_while_the_nodes_stop_for_an_update_calls_the_install_off() {
+        let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
+        h.node.stop_delay_secs.store(10, Ordering::SeqCst);
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(
+            h.node.stops.load(Ordering::SeqCst),
+            1,
+            "the nodes are stopping"
+        );
+
+        // The user quits before the install began: nothing to wait for.
+        tokio::time::timeout(T, h.handle.close_for_exit())
+            .await
+            .expect("no install is under way");
+        idle(Duration::from_secs(60)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 0, "never begun");
+        assert_eq!(h.backend.count(|i| &i.restarts), 0);
+        // The next launch reports no failed update, and the quit, not the
+        // updater, ends the nodes.
+        assert_eq!(read_marker(&h.marker).expect("read"), None);
+        assert_eq!(h.node.starts.load(Ordering::SeqCst), 0);
+        assert!(matches!(h.handle.state(), UpdateState::Error { .. }));
     }
 
     #[tokio::test(start_paused = true)]
