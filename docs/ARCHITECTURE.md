@@ -459,8 +459,9 @@ Applying an edit:
 3. If zebrad is not running (stopped, or failed and waiting for the user), the new file
    is committed and read on the next start. Otherwise zebrad restarts gracefully and is
    watched for 20 s. On `ConfigError` the `.bak` is restored, zebrad is restarted, and
-   the UI shows zebrad's stderr plus "rolled back". A crash mid-apply rolls back on the
-   next launch via the marker.
+   the UI shows zebrad's stderr plus "rolled back". A launcher exit during the restart
+   restores the `.bak` too, since zebrad never loaded the new file. A crash mid-apply
+   rolls back on the next launch via the marker.
 
 `reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one

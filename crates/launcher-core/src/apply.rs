@@ -6,8 +6,10 @@
 //! the file is committed and waits for the next start. Otherwise zebrad is
 //! stopped and started with the new file: a start that fails as a
 //! configuration error restores the previous file and starts zebrad again
-//! with it; any other outcome keeps the new file, since zebrad got past
-//! loading it (or is still starting when the wait runs out).
+//! with it; a supervisor that shut down (the launcher is exiting) restores
+//! the previous file too, since zebrad never loaded the new one; any other
+//! outcome keeps the new file, since zebrad got past loading it (or is still
+//! starting when the wait runs out).
 //!
 //! The supervisor is reached through [`ApplyNode`], so the flow is tested
 //! here against a scripted node (every branch, the rollback ones included)
@@ -71,14 +73,19 @@ fn join_error(err: JoinError) -> ApplyError {
     )
 }
 
-/// The supervisor refused to stop zebrad: it is gone because the launcher
-/// is exiting.
+/// The supervisor is gone because the launcher is exiting, so zebrad was
+/// not started with the new file.
+fn closed_error() -> ApplyError {
+    apply_error(
+        ApplyErrorKind::Closed,
+        "the launcher is shutting down; the configuration change was undone",
+    )
+}
+
+/// The supervisor refused to stop zebrad.
 fn stop_error(err: SupervisorError) -> ApplyError {
     match err {
-        SupervisorError::Closed => apply_error(
-            ApplyErrorKind::Closed,
-            "the launcher is shutting down; the configuration change was undone",
-        ),
+        SupervisorError::Closed => closed_error(),
         other => apply_error(ApplyErrorKind::Internal, other),
     }
 }
@@ -112,9 +119,10 @@ async fn blocking<T: Send + 'static>(
 /// `start_timeout` for it to accept the file: if it refuses the file as a
 /// configuration error, the previous file is restored, zebrad is started
 /// with it, and the outcome is [`ApplyOutcome::RolledBack`] with zebrad's
-/// message. Any other start failure keeps the new file (zebrad got past
-/// loading it) and shows up in the status. Rejections leave the file
-/// unchanged.
+/// message. When the launcher exits during the restart, the previous file is
+/// restored and the error is [`ApplyErrorKind::Closed`]. Any other start
+/// failure keeps the new file (zebrad got past loading it) and shows up in
+/// the status. Rejections leave the file unchanged.
 ///
 /// The caller keeps zebrad's data from changing underneath the restart
 /// (the Tauri app holds its start permit across the call).
@@ -175,6 +183,14 @@ pub async fn apply_and_restart<N: ApplyNode>(
             }
             Ok(ApplyOutcome::RolledBack { error })
         }
+        // The launcher is exiting: its shutdown answered the stop, then
+        // refused the start, so zebrad never loaded the new file. Restore the
+        // file now; if that fails, the pending marker makes the next launch
+        // do it.
+        Ok(Err(SupervisorError::Closed)) => {
+            let _ = blocking(move || pending.rollback()).await;
+            Err(closed_error())
+        }
         started => {
             match started {
                 Ok(Ok(())) => tracing::info!("zebrad started with the new configuration"),
@@ -215,6 +231,9 @@ mod tests {
         ConfigError,
         Crash,
         Hang,
+        /// The supervisor shut down before it served the start: the
+        /// launcher is exiting.
+        Closed,
     }
 
     /// A supervisor stand-in: the phase lives in a `watch` channel, the
@@ -310,6 +329,7 @@ mod tests {
                     self.phase.send_replace(Phase::Starting);
                     std::future::pending().await
                 }
+                StartOutcome::Closed => Err(SupervisorError::Closed),
             }
         }
     }
@@ -524,6 +544,21 @@ mod tests {
             .expect_err("closed");
         assert_eq!(err.kind, ApplyErrorKind::Closed);
         assert_eq!(node.starts(), 0);
+        assert_restored(&paths, &original);
+    }
+
+    /// The user quits while the apply's stop is under way: the shutdown
+    /// answers the stop, then refuses the start. zebrad never loaded the new
+    /// file, so it must not be kept.
+    #[tokio::test]
+    async fn a_supervisor_closed_before_the_start_undoes_the_change_and_says_so() {
+        let (_dir, paths, keys, original) = setup();
+        let node = ScriptedNode::new(Phase::Running, vec![StartOutcome::Closed]);
+        let err = apply(&paths, &node, &keys, &original)
+            .await
+            .expect_err("closed");
+        assert_eq!(err.kind, ApplyErrorKind::Closed);
+        assert_eq!((node.stops(), node.starts()), (1, 1));
         assert_restored(&paths, &original);
     }
 

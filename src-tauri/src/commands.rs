@@ -245,9 +245,10 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 /// outcome is `applied`; zebrad reads it on its next start. Otherwise zebrad
 /// is restarted: if it refuses the file as a configuration error, the
 /// previous file is restored, zebrad is started with it, and the outcome is
-/// `rolled_back` with zebrad's message. Any other start failure keeps the
-/// new file (zebrad got past loading it) and shows up in the status.
-/// Rejections leave the file unchanged.
+/// `rolled_back` with zebrad's message. A launcher exit during the restart
+/// restores the previous file too (error `closed`). Any other start failure
+/// keeps the new file (zebrad got past loading it) and shows up in the
+/// status. Rejections leave the file unchanged.
 #[tauri::command]
 pub async fn apply_config(
     state: State<'_, AppState>,
