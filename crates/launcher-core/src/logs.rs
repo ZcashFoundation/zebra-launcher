@@ -96,10 +96,11 @@ fn is_timestamp(s: &str) -> bool {
 ///
 /// Separators are `: ` outside braces and quotes, so span fields such as
 /// `init{config=Config { checkpoint_sync: true }}` stay intact. A segment ending
-/// in `}` is a span. A bare identifier followed by another segment that looks
-/// like a target is a span without fields. The first remaining path-like
-/// segment is the target; everything after it is the message. If no target is
-/// found the whole input is the message.
+/// in `}` is a span. A chain of spans whose last one has no fields
+/// (`sync:try_to_sync` or `crawl_and_dial{new_peer_interval=61s}:crawl`) is a
+/// span when another segment that looks like a target follows it. The first
+/// remaining path-like segment is the target; everything after it is the
+/// message. If no target is found the whole input is the message.
 fn split_prefix(rest: &str) -> (Option<String>, Option<String>, &str) {
     let mut spans: Vec<&str> = Vec::new();
     let mut segment_start = 0;
@@ -107,9 +108,10 @@ fn split_prefix(rest: &str) -> (Option<String>, Option<String>, &str) {
 
     while let Some((end, next)) = next_separator(rest, cursor) {
         let segment = &rest[segment_start..end];
-        // Spans without fields print as bare names, nested ones joined by single
-        // colons (`sync:try_to_sync`). Treat such a segment as a span when a target
-        // with a module path follows it.
+        // Spans without fields print as bare names, and nested spans are joined by
+        // single colons (`sync:try_to_sync`, `crawl_and_dial{..}:crawl`). Treat a
+        // chain that ends in a bare name as spans when a target with a module path
+        // follows it.
         let followed_by_target = next_separator(rest, next)
             .is_some_and(|(e, _)| rest[next..e].contains("::") && is_path_like(&rest[next..e]));
         if segment.ends_with('}') || (is_span_chain(segment) && followed_by_target) {
@@ -131,38 +133,67 @@ fn split_prefix(rest: &str) -> (Option<String>, Option<String>, &str) {
 /// Returns the separator's index and the index just after it.
 fn next_separator(s: &str, from: usize) -> Option<(usize, usize)> {
     let b = s.as_bytes();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut i = from;
-    while i < b.len() {
-        let c = b[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == b'\\' {
-                escaped = true;
-            } else if c == b'"' {
-                in_string = false;
-            }
-        } else {
-            match c {
-                b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => depth = depth.saturating_sub(1),
-                b':' if depth == 0 && b.get(i + 1) == Some(&b' ') => return Some((i, i + 2)),
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
+    let mut nesting = Nesting::default();
+    (from..b.len())
+        .find(|&i| nesting.is_top_level(b[i]) && b[i] == b':' && b.get(i + 1) == Some(&b' '))
+        .map(|i| (i, i + 2))
 }
 
-/// Returns true for span names without fields, nested ones joined by single
-/// colons: `checkpoint` or `sync:try_to_sync`.
+/// Tracks brace depth and double-quoted strings while scanning span fields.
+#[derive(Default)]
+struct Nesting {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl Nesting {
+    /// Feeds the next byte and returns true if it is outside braces and quotes.
+    fn is_top_level(&mut self, c: u8) -> bool {
+        if self.in_string {
+            if self.escaped {
+                self.escaped = false;
+            } else if c == b'\\' {
+                self.escaped = true;
+            } else if c == b'"' {
+                self.in_string = false;
+            }
+            return false;
+        }
+        match c {
+            b'"' => self.in_string = true,
+            b'{' => self.depth += 1,
+            b'}' => self.depth = self.depth.saturating_sub(1),
+            _ => return self.depth == 0,
+        }
+        false
+    }
+}
+
+/// Returns true for spans joined by single colons outside braces and quotes,
+/// each a bare name, a name with fields or the anonymous `{fields}`:
+/// `checkpoint`, `sync:try_to_sync` or `crawl_and_dial{new_peer_interval=61s}:crawl`.
 fn is_span_chain(s: &str) -> bool {
-    !s.contains("::") && !s.is_empty() && s.split(':').all(is_identifier)
+    let b = s.as_bytes();
+    let mut nesting = Nesting::default();
+    let mut start = 0;
+    for (i, &c) in b.iter().enumerate() {
+        if nesting.is_top_level(c) && c == b':' {
+            if !is_span(&s[start..i]) {
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    is_span(&s[start..])
+}
+
+/// Returns true for one span: `name`, `name{fields}` or `{fields}`.
+fn is_span(s: &str) -> bool {
+    match s.split_once('{') {
+        None => is_identifier(s),
+        Some((name, _)) => (name.is_empty() || is_identifier(name)) && s.ends_with('}'),
+    }
 }
 
 fn is_identifier(s: &str) -> bool {
@@ -455,6 +486,59 @@ mod tests {
             line.message,
             "starting sync, obtaining new tips state_tip=Some(Height(0))"
         );
+    }
+
+    #[test]
+    fn a_span_with_fields_then_one_without_is_a_span_chain() {
+        // Real zebrad 7.2 Mainnet output: `crawl` skips all its arguments, so it
+        // prints without fields under `crawl_and_dial{...}`.
+        let line = stdout(
+            "2026-12-07T16:49:29.200662Z  INFO crawl_and_dial{new_peer_interval=61s}:crawl: zebra_network::peer_set::candidate_set::crawl: timeout waiting for peer service readiness or peer responses",
+        );
+        assert_eq!(
+            line.spans.as_deref(),
+            Some("crawl_and_dial{new_peer_interval=61s}:crawl")
+        );
+        assert_eq!(
+            line.target.as_deref(),
+            Some("zebra_network::peer_set::candidate_set::crawl")
+        );
+        assert_eq!(
+            line.message,
+            "timeout waiting for peer service readiness or peer responses"
+        );
+    }
+
+    #[test]
+    fn any_mix_of_spans_with_and_without_fields_is_a_span_chain() {
+        for (raw, spans) in [
+            (
+                "2026-01-01T00:00:00Z  INFO {zebrad=\"ad6528b\" net=\"Regtest\"}:sync:try_to_sync: zebrad::components::sync: x: y",
+                "{zebrad=\"ad6528b\" net=\"Regtest\"}:sync:try_to_sync",
+            ),
+            (
+                "2026-01-01T00:00:00Z  INFO {peer=Out(\"v4redacted:8233\")}:msg_as_req{msg=\"inv\"}:inbound: zebrad::components::inbound: x: y",
+                "{peer=Out(\"v4redacted:8233\")}:msg_as_req{msg=\"inv\"}:inbound",
+            ),
+            (
+                "2026-01-01T00:00:00Z  WARN a{x=1}:b:c{y=\"p: q\"}:d: some::target: x: y",
+                "a{x=1}:b:c{y=\"p: q\"}:d",
+            ),
+        ] {
+            let line = stdout(raw);
+            assert_eq!(line.spans.as_deref(), Some(spans), "{raw:?}");
+            assert!(line.target.is_some_and(|t| t.contains("::")), "{raw:?}");
+            assert_eq!(line.message, "x: y", "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_span_chain_needs_a_module_path_after_it() {
+        let raw = "2026-01-01T00:00:00Z  INFO crawl_and_dial{x=1}:crawl: just words";
+        let line = stdout(raw);
+        assert_eq!(line.spans, None);
+        assert_eq!(line.target, None);
+        assert_eq!(line.message, "crawl_and_dial{x=1}:crawl: just words");
     }
 
     #[test]
