@@ -543,8 +543,9 @@ Show / second launch (single-instance) / macOS dock -> show + focus the window
   every node that runs; with one node the items and the tooltip read as they always did.
   Submenus per node come later. On Linux it is
   libayatana-appindicator: menu only, no click events, no tooltip. If the library is
-  missing (it panics; the panic is caught) the tray is skipped, `AppState::tray_ready`
-  stays false and closing the window quits.
+  missing (it panics; `launcher_core::panics::catch_expected` catches it, and the panic
+  hook leaves it out of the log, where it would read as a launcher crash) the tray is
+  skipped with a warning, `AppState::tray_ready` stays false and closing the window quits.
 - The exit flow (`src-tauri/src/exit.rs`) runs once, guarded by atomics: a second exit
   request passes through once the shutdown finished; `RunEvent::Exit` blocks on the
   shutdown as a last resort.

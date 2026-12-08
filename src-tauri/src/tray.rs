@@ -11,12 +11,9 @@
 //! [`AppState::tray_ready`] records so closing the window quits instead of
 //! hiding it.
 
-use std::{
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::atomic::Ordering,
-};
+use std::{panic::AssertUnwindSafe, sync::atomic::Ordering};
 
-use launcher_core::{firstrun::start_allowed, registry::NodeSummary};
+use launcher_core::{firstrun::start_allowed, panics::catch_expected, registry::NodeSummary};
 use launcher_types::Phase;
 use tauri::{
     AppHandle, Wry,
@@ -36,7 +33,7 @@ const QUIT: &str = "quit";
 /// supervisor. Failure is logged, not fatal.
 pub fn install(app: &AppHandle, state: &AppState) {
     // libappindicator panics instead of failing when its library is missing.
-    match catch_unwind(AssertUnwindSafe(|| build(app))) {
+    match catch_expected(AssertUnwindSafe(|| build(app))) {
         Ok(Ok((tray, items))) => {
             state.tray_ready.store(true, Ordering::SeqCst);
             tauri::async_runtime::spawn(follow_nodes(
@@ -49,7 +46,8 @@ pub fn install(app: &AppHandle, state: &AppState) {
         Ok(Err(err)) => {
             tracing::warn!(%err, "could not create the tray icon; closing the window quits")
         }
-        Err(_) => tracing::warn!(
+        Err(panic) => tracing::warn!(
+            %panic,
             "could not create the tray icon (is libayatana-appindicator3 installed?); closing the window quits"
         ),
     }
