@@ -299,7 +299,9 @@ pub trait UpdateBackend: Send + Sync + 'static {
     type Release: Clone + Send + Sync + 'static;
 
     /// Whether this installation can replace itself. False for the `.deb`
-    /// package, whose updates need root and go through the package manager.
+    /// package, whose updates need root and go through the package manager,
+    /// and where the launcher's folder cannot be written
+    /// ([`install_folder_writable`]).
     fn can_install(&self) -> bool;
 
     /// Asks the endpoint for a release newer than the running one.
@@ -330,6 +332,46 @@ pub trait UpdateBackend: Send + Sync + 'static {
 
     /// Relaunches the app after a successful install.
     fn restart(&self);
+}
+
+/// Whether an update can replace the launcher in `folder`, the folder that
+/// holds the AppImage or the macOS `.app` bundle: the installer moves the
+/// launcher out of that folder and writes the new one in its place. A folder
+/// on a read-only volume never can be written: a mounted disk image, or the
+/// read-only copy macOS runs a quarantined app from (App Translocation). A
+/// folder this user may not write, such as `/opt`, can be with
+/// `admin_prompt`, where the installer asks for an administrator's password
+/// (macOS), and cannot without (the AppImage).
+///
+/// Asked before Install is offered: an install that cannot succeed would
+/// stop every node for nothing. Always true where neither installer runs.
+pub fn install_folder_writable(folder: &Path, admin_prompt: bool) -> bool {
+    #[cfg(unix)]
+    let access =
+        nix::unistd::access(folder, nix::unistd::AccessFlags::W_OK).map_err(io::Error::from);
+    #[cfg(not(unix))]
+    let access: io::Result<()> = Ok(());
+    let writable = folder_writable(&access, admin_prompt);
+    if let Err(err) = &access
+        && !writable
+    {
+        tracing::info!(
+            folder = %folder.display(),
+            %err,
+            "the launcher cannot update itself in its folder"
+        );
+    }
+    writable
+}
+
+/// [`install_folder_writable`] from the answer to whether the folder can be
+/// written.
+fn folder_writable(access: &io::Result<()>, admin_prompt: bool) -> bool {
+    match access {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => admin_prompt,
+        Err(_) => false,
+    }
 }
 
 /// What the updater needs from the zebrad supervisor.
@@ -782,6 +824,51 @@ mod tests {
             block_height: 3_000_000,
             estimated_time: now + DAY * days as u32,
         }
+    }
+
+    /// An AppImage in a folder like `/opt`, which only root may write: the
+    /// install would fail after every node was stopped for it.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_cannot_replace_a_launcher_in_a_folder_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("opt");
+        fs::create_dir(&folder).expect("create the folder");
+        fs::write(folder.join("Zeal.AppImage"), b"").expect("write the AppImage");
+        assert!(install_folder_writable(&folder, false));
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).expect("chmod");
+        // Root writes any folder whose volume is not read-only.
+        let root = fs::write(folder.join("probe"), b"").is_ok();
+        if !root {
+            assert!(
+                !install_folder_writable(&folder, false),
+                "the AppImage cannot be moved out of its folder"
+            );
+            assert!(
+                install_folder_writable(&folder, true),
+                "macOS asks for an administrator's password instead"
+            );
+        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("chmod back");
+
+        // A folder that is gone cannot be written, with any password.
+        assert!(!install_folder_writable(&dir.path().join("gone"), true));
+    }
+
+    /// A mounted disk image, or the read-only copy macOS runs a quarantined
+    /// app from: no password makes it writable.
+    #[test]
+    fn a_read_only_volume_never_takes_an_update() {
+        let read_only = || Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        assert!(!folder_writable(&read_only(), true));
+        assert!(!folder_writable(&read_only(), false));
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(folder_writable(&denied(), true));
+        assert!(!folder_writable(&denied(), false));
+        assert!(folder_writable(&Ok(()), false));
     }
 
     #[test]

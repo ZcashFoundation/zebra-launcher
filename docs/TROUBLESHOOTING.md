@@ -157,7 +157,9 @@ banner at the top offers **Install** when a new launcher is available; in Auto m
 update is downloaded in the background and, once the halt is under 14 days away or zebrad
 has halted, installed after a 60 s countdown that **Cancel** stops. The halt card itself
 has **Check for updates**. The `.deb` cannot update itself and shows **Open releases
-page** instead.
+page** instead, and so does a launcher in a folder it cannot write: an app run straight
+from its disk image (copy it to Applications first) or an AppImage in a folder such as
+`/opt`.
 
 ## Config change rolled back
 

@@ -98,12 +98,29 @@ fn dev_endpoints() -> Result<Option<Vec<tauri::Url>>, String> {
 /// On macOS `bundle_type()` reports `App` for any build, bundled or not, so
 /// the running executable must also be inside a `.app` bundle, and a debug
 /// build never counts.
+///
+/// The AppImage and the `.app` are replaced in the folder that holds them,
+/// so that folder must be writable ([`updates::install_folder_writable`]):
+/// an app run from its disk image, or an AppImage in `/opt`, cannot update
+/// itself. The plugin replaces the AppImage that `APPIMAGE` names.
 fn can_self_update() -> bool {
     match bundle_type() {
-        Some(BundleType::AppImage | BundleType::Nsis) => true,
+        Some(BundleType::Nsis) => true,
+        Some(BundleType::AppImage) => std::env::var_os("APPIMAGE").is_some_and(|appimage| {
+            std::path::Path::new(&appimage)
+                .parent()
+                .is_some_and(|folder| updates::install_folder_writable(folder, false))
+        }),
         Some(BundleType::App) => {
             !cfg!(debug_assertions)
-                && std::env::current_exe().is_ok_and(|exe| is_in_app_bundle(&exe))
+                && std::env::current_exe().is_ok_and(|exe| {
+                    // `<folder>/<name>.app/Contents/MacOS/<exe>`
+                    is_in_app_bundle(&exe)
+                        && exe
+                            .ancestors()
+                            .nth(4)
+                            .is_some_and(|folder| updates::install_folder_writable(folder, true))
+                })
         }
         _ => false,
     }

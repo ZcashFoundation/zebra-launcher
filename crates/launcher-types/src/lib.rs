@@ -1156,9 +1156,9 @@ pub struct UpdateInfo {
     /// The end of support is near and no check succeeded in the last 14 days:
     /// the UI suggests checking for an update.
     pub stale_check_warning: bool,
-    /// False where this install cannot update itself (the `.deb` package, or
-    /// a development build): the UI links to [`UpdateInfo::releases_url`]
-    /// instead of offering to install.
+    /// False where this install cannot update itself (the `.deb` package, a
+    /// development build, or a launcher in a folder it cannot write): the UI
+    /// links to [`UpdateInfo::releases_url`] instead of offering to install.
     pub can_install: bool,
     /// The releases page.
     pub releases_url: String,

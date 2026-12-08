@@ -852,7 +852,12 @@ which preselects Notify.
 - The `.deb` cannot update itself (root, package manager): it is Notify-only and the UI
   links to the releases page (`UpdateInfo.can_install = false`). Development builds
   cannot install either; on macOS only a release build running from inside a `.app`
-  bundle can (`bundle_type()` reports `App` for every macOS build).
+  bundle can (`bundle_type()` reports `App` for every macOS build). Neither can an
+  AppImage or a `.app` whose folder cannot be written (`updates::install_folder_writable`,
+  asked once at launch): an app run from its disk image or from the read-only copy macOS
+  makes of a quarantined app, or an AppImage in a folder such as `/opt`. A folder only an
+  administrator may write still does on macOS, where the installer asks for the password.
+  Offering Install there would stop every node for an install that fails.
 - A check times out after 30 s; a download after 1 h (the plugin copies the check's
   timeout into the `Update`, so the backend replaces it before downloading). A download
   can be cancelled sooner.

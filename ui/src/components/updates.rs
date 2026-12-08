@@ -261,7 +261,7 @@ pub fn UpdateBanner() -> impl IntoView {
             (!info.can_install && matches!(info.state, UpdateState::Available { .. })).then(|| {
                 view! {
                     <p class="muted">
-                        "This installation (the .deb package, or a development build) cannot update itself: download the new version from the releases page."
+                        "This installation (the .deb package, a development build, or a launcher in a folder it cannot write, such as its disk image) cannot update itself: download the new version from the releases page."
                     </p>
                 }
             })
@@ -549,7 +549,7 @@ pub fn UpdateStatus() -> impl IntoView {
                     .then(|| {
                         view! {
                             <p class="muted">
-                                "This installation (the .deb package, or a development build) cannot update itself. When an update is available, download it from the releases page."
+                                "This installation (the .deb package, a development build, or a launcher in a folder it cannot write, such as its disk image) cannot update itself. When an update is available, download it from the releases page."
                             </p>
                         }
                     })}

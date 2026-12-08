@@ -54,7 +54,8 @@ pub enum UpdaterError {
     /// There is no update to install.
     #[error("no update is available; check for updates first")]
     NoUpdate,
-    /// This installation cannot replace itself (the `.deb` package).
+    /// This installation cannot replace itself (the `.deb` package, or a
+    /// launcher in a folder it cannot write).
     #[error(
         "this installation cannot update itself; download the new version from the releases page"
     )]
