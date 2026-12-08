@@ -55,6 +55,8 @@ tempfile = { workspace = true }
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
 tokio = { workspace = true, features = ["test-util"] }
+# Span lookups, to check that a node's actors log in the node's span.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [[bin]]
 name = "fake-zebrad"

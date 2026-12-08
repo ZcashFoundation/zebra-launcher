@@ -150,8 +150,9 @@ files are brought up to date and its actors started in
   which the UI merges by).
 - **Launcher lines** go to the node they are about: an event with a `node` field, or
   inside a tracing span that has one (each node command that changes something runs in
-  one, blocking work and a removal's task included), goes to that node's log; any other
-  to every node's.
+  one, blocking work and a removal's task included, and so do the node's supervisor, its
+  log-file writer, RPC monitor, metrics poller and resource sampler), goes to that node's
+  log; any other to every node's.
 - **The updater** sees the nodes as one: `herd_phase` folds their phases (halted at the
   end of support when any node is, running while any is active), the end-of-support estimate
   comes from the first Mainnet zebrad node, and a stop for an update stops every node

@@ -50,7 +50,8 @@ pub struct LogFileWriter {
 }
 
 impl LogFileWriter {
-    /// Opens (or creates) the log file and starts the writer thread.
+    /// Opens (or creates) the log file and starts the writer thread, which
+    /// logs to the current subscriber inside the span that is current here.
     pub fn spawn(config: RotatingLogConfig) -> io::Result<Self> {
         Self::spawn_with(config, 4096, || {})
     }
@@ -65,9 +66,13 @@ impl LogFileWriter {
     ) -> io::Result<Self> {
         let mut file = RotatingFile::open(config)?;
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
+        let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
+        let span = tracing::Span::current();
         thread::Builder::new()
             .name("zebrad-log-writer".into())
             .spawn(move || {
+                let _dispatch = tracing::dispatcher::set_default(&dispatch);
+                let _span = span.entered();
                 before();
                 let mut failures = FailureStreak::default();
                 // The loop ends when every sender is dropped.

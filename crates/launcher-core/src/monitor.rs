@@ -17,6 +17,7 @@ use launcher_types::{
     EosInfo, NodeDetails, NodeStats, PeerInfo, Phase, Status, ValuePool, herd::BlockRef,
 };
 use tokio::sync::watch;
+use tracing::Instrument;
 
 use crate::rpc::{RpcClient, RpcError, active_upgrade, zat_to_zec};
 
@@ -96,7 +97,8 @@ impl Monitor {
         Self::spawn_with(status, MonitorConfig::new(cookie_file, interval))
     }
 
-    /// Like [`Monitor::spawn`], with every parameter configurable.
+    /// Like [`Monitor::spawn`], with every parameter configurable. The task
+    /// logs inside the span that is current here.
     pub fn spawn_with(status: watch::Receiver<Status>, config: MonitorConfig) -> MonitorOutput {
         let (stats_tx, stats) = watch::channel(None);
         let (details_tx, details) = watch::channel(None);
@@ -104,7 +106,7 @@ impl Monitor {
             stats: stats_tx,
             details: details_tx,
         };
-        tokio::spawn(run(status, config, outputs, RpcClient::new));
+        tokio::spawn(run(status, config, outputs, RpcClient::new).in_current_span());
         MonitorOutput { stats, details }
     }
 }

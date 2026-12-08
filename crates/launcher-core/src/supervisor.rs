@@ -34,6 +34,7 @@ use std::{
 
 use launcher_types::{ExitInfo, LogLevel, LogLine, PortRole, Status};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tracing::Instrument;
 
 use crate::{
     logfile::RotatingLogConfig,
@@ -235,6 +236,8 @@ pub struct SupervisorHandle {
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
+/// The actor and its log-file writer log inside the span that is current
+/// here, so a node's supervisor started in the node's span logs to that node.
 ///
 /// zebrad is not started until [`SupervisorHandle::start`] is called.
 pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
@@ -246,7 +249,7 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
     let (probe_tx, probe_rx) = watch::channel(None);
     let stop_grace = config.stop_grace;
     let actor = actor::Actor::new(config, cmd_rx, status_tx, probe_tx)?;
-    tokio::spawn(actor.run());
+    tokio::spawn(actor.run().in_current_span());
     Ok(SupervisorHandle {
         cmd: cmd_tx,
         status: status_rx,
