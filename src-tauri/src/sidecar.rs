@@ -210,6 +210,13 @@ mod tests {
         assert!(beta.is_dir());
         assert!(!old_stable.exists());
         assert_eq!(
+            stable,
+            paths
+                .sidecar_dir()
+                .join("stable")
+                .join(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
             beta.parent().expect("channel parent"),
             paths.sidecar_dir().join("beta")
         );
