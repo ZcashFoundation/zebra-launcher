@@ -99,23 +99,24 @@ files are brought up to date and its actors started in
   ports in use, when the draft leaves them out; `assign_ports` never moves a port onto 8233
   or 18233, which stay for each network's primary listener, and never gives a P2P port one
   that zebra-network 7.0.0 refuses to dial: 8232, 18232, 18344, 8033, 18033, 16125 and
-  26125); and a data folder that is not another node's, whose state does not
-  overlap another node's, that is not in another node's own folder (removing that node
-  with its data deletes the folder whole), and that Zeal can write to when the user chose it
+  26125); and a data folder that is not another node's, whose state does not overlap
+  another node's, that is not in another node's own folder (removing that node with its
+  data deletes the folder whole), and that Zeal can write to when the user chose it
   (`check_chosen_dir`, as for `choose_data_dir`; the node's own folder chosen by hand
   counts as its default). A folder the user chose is compared with links resolved too
   (`check_data_dir_with`), so a path through a symbolic link, junction or substituted
-  drive cannot hand another node's chain to a second node. The add-node dialog shows the free space where the chain would
-  go, with the low-space warning for Mainnet, and its Change… picks another folder. The
+  drive cannot hand another node's chain to a second node. The add-node dialog shows the
+  free space where the chain would go, with the low-space warning for Mainnet, and its
+  Change… picks another folder. The
   node's folder and minimal `zebrad.toml` are written, and its runtime created, before the
   list is saved; both go again if the runtime cannot be created or the save fails.
 - **Changing** (`plan_update`): a name, start at launch, stop grace (next launch), or
   network. A new network moves the ports to that network's defaults around the other
   nodes', renames a default name ("Zebra · Testnet"), and rewrites the managed keys at
   once; it is refused while zebrad runs (a running zebrad keeps the network it started
-  on) or a configuration change is being applied. Ids are stable, except while the first run is not done: then the
-  first node takes its network's id (`zebrad-testnet`), as nothing ran or depends on it
-  yet, and the registry publishes it as a new handle.
+  on) or a configuration change is being applied. Ids are stable, except while the first
+  run is not done: then the first node takes its network's id (`zebrad-testnet`), as
+  nothing ran or depends on it yet, and the registry publishes it as a new handle.
 - **Removing**: refused for the last node, and for the last one not already being
   removed, so two removals at once cannot empty the list. The removal takes all of the
   node's start permits and its config permit (no start or apply can begin), stops it,
