@@ -1,4 +1,4 @@
-//! Spawning zebrad or zingod ([`Launch`]) and stopping it, and the OS process
+//! Spawning zebrad ([`Launch`]) and stopping it, and the OS process
 //! primitives behind the pid file ([`is_alive`], [`terminate_pid`],
 //! [`executable_of`]).
 //!
@@ -27,8 +27,6 @@ use tokio::{
     runtime::Handle,
     sync::oneshot,
 };
-
-use crate::zingod::{ZingodCommand, command::NICE as ZINGOD_NICE};
 
 #[cfg(unix)]
 mod unix;
@@ -156,11 +154,10 @@ impl ZebradCommand {
     }
 }
 
-/// What a supervisor runs: zebrad, or the zingod the light client server runs.
+/// What a supervisor runs: zebrad.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Launch {
     Zebrad(ZebradCommand),
-    Zingod(ZingodCommand),
 }
 
 impl From<ZebradCommand> for Launch {
@@ -169,18 +166,11 @@ impl From<ZebradCommand> for Launch {
     }
 }
 
-impl From<ZingodCommand> for Launch {
-    fn from(command: ZingodCommand) -> Self {
-        Launch::Zingod(command)
-    }
-}
-
 impl Launch {
-    /// The program's name, for the launcher's notes: `zebrad` or `zingod`.
+    /// The program's name, for the launcher's notes: `zebrad`.
     pub fn program(&self) -> &'static str {
         match self {
             Launch::Zebrad(_) => "zebrad",
-            Launch::Zingod(_) => "zingod",
         }
     }
 
@@ -188,31 +178,27 @@ impl Launch {
     pub fn binary(&self) -> &Path {
         match self {
             Launch::Zebrad(command) => &command.binary,
-            Launch::Zingod(command) => &command.binary,
         }
     }
 
-    /// Whether a requested stop lets the program shut down: zingod gets `SIGTERM` on Unix, the
-    /// only platform it runs on.
+    /// Whether a requested stop lets the program shut down.
     pub fn stop_is_graceful(&self) -> bool {
         match self {
             Launch::Zebrad(command) => command.stop_is_graceful(),
-            Launch::Zingod(_) => cfg!(unix),
         }
     }
 
     /// Whether a process an earlier launcher left that outlives the termination request is
-    /// killed once the stop grace has passed: zingod's is, since nothing else ends it; a stale
-    /// zebrad fails the start, for the user to decide.
+    /// killed once the stop grace has passed: a stale zebrad fails the start, for the user to
+    /// decide.
     pub fn kills_stale(&self) -> bool {
-        matches!(self, Launch::Zingod(_))
+        false
     }
 
     /// zebrad's command, if this runs zebrad.
     pub fn zebrad(&self) -> Option<&ZebradCommand> {
         match self {
             Launch::Zebrad(command) => Some(command),
-            Launch::Zingod(_) => None,
         }
     }
 
@@ -220,7 +206,6 @@ impl Launch {
     pub fn zebrad_mut(&mut self) -> Option<&mut ZebradCommand> {
         match self {
             Launch::Zebrad(command) => Some(command),
-            Launch::Zingod(_) => None,
         }
     }
 }
@@ -347,7 +332,7 @@ struct SpawnRequest {
     reply: oneshot::Sender<io::Result<SpawnedChild>>,
 }
 
-/// Spawns zebrad and zingod processes from one dedicated thread.
+/// Spawns zebrad processes from one dedicated thread.
 #[derive(Clone, Debug)]
 pub struct Spawner {
     tx: std::sync::mpsc::Sender<SpawnRequest>,
@@ -400,17 +385,6 @@ fn is_zebra_env_var(key: &std::ffi::OsStr) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ZEBRA_"))
 }
 
-/// zingod's command line: `-c <config> start`, stdin null, and a cleared
-/// environment with only its five variables ([`ZingodCommand::env`]).
-fn zingod_command(command: &ZingodCommand) -> Command {
-    let mut cmd = Command::new(&command.binary);
-    cmd.args(command.args());
-    cmd.stdin(Stdio::null());
-    cmd.env_clear();
-    cmd.envs(command.env());
-    cmd
-}
-
 /// Spawns on the calling thread. See the module docs for why that matters.
 fn spawn_here(command: &Launch) -> io::Result<SpawnedChild> {
     let (mut cmd, nice) = match command {
@@ -443,7 +417,6 @@ fn spawn_here(command: &Launch) -> io::Result<SpawnedChild> {
             );
             (cmd, 0)
         }
-        Launch::Zingod(command) => (zingod_command(command), ZINGOD_NICE),
     };
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.kill_on_drop(true);
@@ -525,7 +498,6 @@ mod tests {
     #[test]
     fn a_launch_names_its_program_and_binary() {
         use super::Launch;
-        use crate::zingod::ZingodCommand;
 
         let mut zebrad = Launch::from(ZebradCommand::new("/bin/zebrad", "zebrad.toml"));
         assert_eq!(zebrad.program(), "zebrad");
@@ -534,14 +506,6 @@ mod tests {
         zebrad.zebrad_mut().expect("zebrad").shutdown_on_stdin_close = true;
         assert!(zebrad.stop_is_graceful());
         assert!(zebrad.zebrad().is_some_and(|z| z.shutdown_on_stdin_close));
-
-        let mut zingod = Launch::from(ZingodCommand::new("/bin/zeal-zingod", "z.toml", "/h"));
-        assert_eq!(zingod.program(), "zingod");
-        assert_eq!(zingod.binary(), std::path::Path::new("/bin/zeal-zingod"));
-        assert_eq!(zingod.stop_is_graceful(), cfg!(unix));
-        assert!(zingod.kills_stale());
-        assert!(zingod.zebrad_mut().is_none());
-        assert!(zingod.zebrad().is_none());
     }
 
     #[test]

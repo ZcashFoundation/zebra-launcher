@@ -1,4 +1,4 @@
-//! The supervisor: one actor task owns the child process, zebrad or zingod
+//! The supervisor: one actor task owns the child process, zebrad
 //! ([`Launch`]), and publishes its state. The program's [`Reader`] parses,
 //! redacts and classifies its output.
 //!
@@ -58,7 +58,7 @@ pub fn shutdown_cap(grace: Duration) -> Duration {
     (grace + SHUTDOWN_MARGIN).max(MIN_SHUTDOWN_CAP)
 }
 
-/// How the supervisor runs zebrad or zingod.
+/// How the supervisor runs zebrad.
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
     /// The program and its command line.

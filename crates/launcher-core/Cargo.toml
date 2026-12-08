@@ -29,15 +29,11 @@ tokio = { workspace = true, features = [
     "fs",
 ] }
 tracing = { workspace = true }
-# fake-zingod's h2c answers only; the same versions launcher-public uses.
-bytes = "1"
-h2 = "0.4"
-http = "1"
 
 [target.'cfg(unix)'.dependencies]
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
 nix = { workspace = true, features = ["signal", "process", "fs", "feature"] }
-# Already in the tree through tokio: `setpriority` for zingod's nice value, and on macOS
+# Already in the tree through tokio: `setpriority` for a child's nice value, and on macOS
 # `proc_pidpath`.
 libc = { workspace = true }
 
@@ -62,10 +58,6 @@ tokio = { workspace = true, features = ["test-util"] }
 [[bin]]
 name = "fake-zebrad"
 path = "src/bin/fake-zebrad.rs"
-
-[[bin]]
-name = "fake-zingod"
-path = "src/bin/fake-zingod.rs"
 
 [lints]
 workspace = true

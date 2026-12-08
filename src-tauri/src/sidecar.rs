@@ -1,13 +1,11 @@
-//! Finds the bundled zebrad for a channel, and the bundled zingod.
+//! Finds the bundled zebrad for a channel.
 //!
 //! The bundler installs the sidecars next to the launcher executable as
 //! `zeal-zebrad`, `zeal-zebrad-beta` and `zeal-zebrad-nightly` (`.exe` on
-//! Windows), and on Linux `zeal-zingod`; `cargo tauri dev` copies them there
-//! too. Inside an AppImage the executable lives on a FUSE mount that
-//! disappears when the launcher exits or is replaced by an update, so the
-//! selected sidecar is copied into the data directory first and runs from the
-//! copy: `<data>/sidecar/<channel>/<version>/` for zebrad and
-//! `<data>/sidecar/zingod/<version>/` for zingod.
+//! Windows); `cargo tauri dev` copies them there too. Inside an AppImage the
+//! executable lives on a FUSE mount that disappears when the launcher exits or
+//! is replaced by an update, so the selected sidecar is copied into the data
+//! directory first and runs from the copy: `<data>/sidecar/<channel>/<version>/`.
 
 use std::{
     fs::{self, File},
@@ -21,14 +19,10 @@ use launcher_types::ZebradChannel;
 /// The stable sidecar's file name without the platform suffix, as installed.
 pub const SIDECAR_NAME: &str = "zeal-zebrad";
 
-/// zingod's sidecar file name, as installed on Linux.
-pub const ZINGOD_NAME: &str = "zeal-zingod";
-
-/// A bundled program: zebrad for a channel, or zingod.
+/// A bundled program: zebrad for a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sidecar {
     Zebrad(ZebradChannel),
-    Zingod,
 }
 
 impl Sidecar {
@@ -36,16 +30,13 @@ impl Sidecar {
     fn program(self) -> &'static str {
         match self {
             Sidecar::Zebrad(_) => "zebrad",
-            Sidecar::Zingod => "zingod",
         }
     }
 
-    /// The folder of its AppImage copies, below the sidecar folder: the channel's, or
-    /// `zingod`.
+    /// The folder of its AppImage copies, below the sidecar folder: the channel's.
     fn folder(self) -> &'static str {
         match self {
             Sidecar::Zebrad(channel) => channel.as_str(),
-            Sidecar::Zingod => "zingod",
         }
     }
 }
@@ -61,12 +52,7 @@ pub fn resolve(paths: &Paths, sidecar: Sidecar) -> PathBuf {
         }
     };
     if !bundled.is_file() {
-        // zingod is bundled on Linux only: elsewhere its absence is expected.
-        if sidecar == Sidecar::Zingod && !cfg!(target_os = "linux") {
-            tracing::debug!(path = %bundled.display(), "no bundled zingod on this system");
-        } else {
-            tracing::error!(path = %bundled.display(), sidecar = sidecar.folder(), "the bundled {} is missing", sidecar.program());
-        }
+        tracing::error!(path = %bundled.display(), sidecar = sidecar.folder(), "the bundled {} is missing", sidecar.program());
         return bundled;
     }
     if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some() {
@@ -88,19 +74,9 @@ pub fn resolve(paths: &Paths, sidecar: Sidecar) -> PathBuf {
     bundled
 }
 
-/// The bundled zingod, where one is: Linux only. `None` disables the light client server's
-/// zingod choice.
-pub fn zingod(paths: &Paths) -> Option<PathBuf> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    Some(resolve(paths, Sidecar::Zingod)).filter(|path| path.is_file())
-}
-
 fn sidecar_file_name(sidecar: Sidecar) -> String {
     let name = match sidecar {
         Sidecar::Zebrad(channel) => channel.sidecar_name(),
-        Sidecar::Zingod => ZINGOD_NAME,
     };
     format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
@@ -241,41 +217,6 @@ mod tests {
             sidecar_file_name(Sidecar::Zebrad(ZebradChannel::Stable)),
             format!("{SIDECAR_NAME}{}", std::env::consts::EXE_SUFFIX)
         );
-        assert_eq!(
-            sidecar_file_name(Sidecar::Zingod),
-            format!("zeal-zingod{}", std::env::consts::EXE_SUFFIX)
-        );
-    }
-
-    #[test]
-    fn zingods_appimage_copy_has_a_folder_of_its_own() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let paths = Paths::under(root.path());
-        let zingod = appimage_dir(&paths, Sidecar::Zingod);
-        assert_eq!(
-            zingod,
-            paths
-                .sidecar_dir()
-                .join("zingod")
-                .join(env!("CARGO_PKG_VERSION"))
-        );
-        // zebrad's folders are unchanged.
-        assert_eq!(
-            appimage_dir(&paths, Sidecar::Zebrad(ZebradChannel::Stable)),
-            paths
-                .sidecar_dir()
-                .join("stable")
-                .join(env!("CARGO_PKG_VERSION"))
-        );
-        // Each program's cleanup keeps the other's copies.
-        let stable = appimage_dir(&paths, Sidecar::Zebrad(ZebradChannel::Stable));
-        let old_zingod = zingod.parent().expect("version parent").join("0.0.9");
-        for dir in [&zingod, &stable, &old_zingod] {
-            fs::create_dir_all(dir).expect("copy");
-        }
-        remove_other_versions(&paths.sidecar_dir().join("zingod"), &zingod);
-        assert!(zingod.is_dir() && stable.is_dir());
-        assert!(!old_zingod.exists());
     }
 
     #[test]

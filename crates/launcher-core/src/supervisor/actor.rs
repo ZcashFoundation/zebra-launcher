@@ -946,15 +946,9 @@ impl Actor {
         let Some(run) = self.run.as_mut() else {
             return;
         };
-        // zingod's gRPC listener is the light client endpoint it serves.
-        if let LogEvent::IndexerListening { addr } = &event {
-            self.status
-                .send_modify(|s| s.lightwalletd_addr = Some(*addr));
-        }
         match event {
-            // `Running` starts at zebrad's `Starting zebrad` or zingod's gRPC listener: each
-            // reader emits only its own program's event.
-            LogEvent::StartingZebrad | LogEvent::IndexerListening { .. } => match run.state {
+            // `Running` starts at zebrad's `Starting zebrad`.
+            LogEvent::StartingZebrad => match run.state {
                 RunState::Starting => {
                     run.state = RunState::Running;
                     self.status.send_modify(|s| s.phase = Phase::Running);
@@ -985,8 +979,7 @@ impl Actor {
             | LogEvent::Panic { message }
             | LogEvent::DbLocked { message }
             | LogEvent::PortInUse { message }
-            | LogEvent::EosHalt { message }
-            | LogEvent::Failure { message, .. } => {
+            | LogEvent::EosHalt { message } => {
                 run.detail.get_or_insert(message);
             }
             _ => {}

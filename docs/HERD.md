@@ -70,9 +70,9 @@ and the Zallet wallet have designs of their own; this one says what they take fr
   `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`. `HerdView` carries the sentence
   (`headline`) and the branches; no checks, diversity, census, validator line, alerts or
   events yet.
-- The engine is the module `launcher_herd::herd` beside the public services' rules (`roles`,
-  `spacing`, `search`, `engine`, `verdict`, and `sim`, a simulated chain behind the feature of
-  that name for other crates' tests), not the `agreement/` folder the layout above shows. Its
+- The engine is the module `launcher_herd::herd` (`roles`, `spacing`, `search`, `engine`,
+  `verdict`, and `sim`, a simulated chain behind the feature of that name for other crates'
+  tests), not the `agreement/` folder the layout above shows. Its
   API is `begin`, `answer` and `finish` as designed, plus `round` for the mock and the tests;
   there is no `RoundId`: answers to probes the current round did not ask are ignored. Probes
   are `getblockhash` only (`Probe { node, height }`).
@@ -1030,66 +1030,6 @@ Filed with the census phase:
   `getblocks`);
 - macOS and Windows builds.
 
-## Wallet
-
-### What the wallet takes
-
-The herd never changes Zallet's balances and never blocks anything by itself. It gives the
-wallet module facts and a recommendation, computed in the backend.
-
-- **The view.** `HerdView`, and a pure projection onto the wallet design's vocabulary,
-  `wallet_view(&HerdView, wallet_node) -> WalletHerd`:
-
-| Herd | `WalletHerd` |
-| --- | --- |
-| Checking | `Starting` |
-| Single, or Off with one full node | `Alone`: "Cross-check off: one node" |
-| Agreed | `Agree { tip }` |
-| Degraded | `Lagging { node, blocks }` when the wallet's node is behind; `Isolated { node }` when it may be cut off; otherwise `Agree` |
-| Split | `Split { fork_height, branches, side }`, where `side` is majority, minority, no majority or implementations |
-| Stalled | `Stalled { since }`, a value the wallet design doesn't have yet |
-
-- **`corroborate(network, height, hash) -> Corroboration`.** One `getblockhash(height)` per
-  witness, sorted into `same` (with its depth), `behind`, `different` and `unreachable`. It
-  works on pruned witnesses, because pruning keeps the height-to-hash index; that a live
-  pruned node answers below its `pruneheight` is unconfirmed until the Zakura contract test
-  runs. Answers are cached per node and height until that node's tip changes, and for good
-  more than 1,000 below the top.
-- **Confirmation states.** Pending: in k nodes' mempools. Confirming: below Zallet's policy
-  depth (3 for trusted outputs, 10 for untrusted, `zallet-core/src/config.rs`). Confirmed:
-  the wallet's node is at the depth, a majority of witnesses hold the same block, and none
-  holds a different one beyond the race tolerance. Disputed: "Not confirmed by your other
-  nodes", kept out of Spendable. Reorged out. The copy reads "12 confirmations · on 3 of 3
-  nodes".
-- **`mempool_seen(network, txid) -> (seen, of)`**, from `getrawmempool` on the witnesses:
-  every 5 s for 2 min after a broadcast, then on demand. The wallet broadcasts once, through
-  its own node. "Reached 2 of 3 nodes" means something only because herd nodes aren't peered
-  with each other, so Zeal withholds it while any node is PeeredWithHerd. Broadcasting from
-  every node would make the transaction easier to trace to this address (Biryukov and
-  Tikhomirov, 2019).
-- **Reorgs.** A reorg that touches a block holding a wallet transaction raises a wallet
-  event; one at least as deep as the policy depth raises the herd's reorg alert.
-- **The send check**, `send_check(wallet) -> SendCheck { level, reason, facts }`. The wallet
-  module owns the decision and enforces it in launcher-core; the herd recommends:
-
-| Situation (W is the wallet's node) | Recommended |
-| --- | --- |
-| Agreed, and W agrees | clear |
-| Alone | a note, and "Add a pruned node" |
-| Degraded, and W agrees | an inline note |
-| W more than 2 blocks behind, stuck, or Isolated (possibly cut off); or the herd stalled | a warning: "may not confirm until your nodes catch up", with Reset peers and restart when W is Isolated |
-| Split, with W on the majority side | a warning and an explicit confirm |
-| Split, with W in the minority or no majority; implementations disagree; the validator rejects a block in W's chain | the strongest response: a typed override (`TypedConfirm`) that shows the fork height, the branch lengths, which nodes are on each side and the branch-work hint; automatic retries off |
-| W syncing, or Zallet catching up | the wallet's own block; Zallet refuses anyway |
-
-The wallet design asks for a hard block when the wallet's node is in the minority. This
-design recommends the typed override instead. A local majority can be manufactured, or can
-simply reflect the herd's make-up (two Zakura nodes outvote one zebrad in an implementation
-split), and a hard block would let anyone who can upset the user's cheaper nodes freeze the
-user's funds. The maintainer decides ([Open questions](#open-questions-for-the-maintainer)).
-
-- **Privacy.** Loopback RPC with cookies only; no outside lookups.
-
 ## Backend
 
 ### Crates and modules
@@ -1108,7 +1048,6 @@ crates/launcher-herd/        new · no tokio · native and wasm32 · depends on 
                   for 24 h, which the agreement actor keeps in memory
   alerts.rs       the alert list, derived from views and events
   plan.rs         recommend(goal, machine, existing); budgets; bring-up order
-  wallet.rs       wallet_view, corroboration states, send_check
   report.rs       the plain-text herd report, never an IP address
   script.rs       feature "script": scripted chains and peers for the tests and the mock
 crates/launcher-core/src/herd/
@@ -1161,9 +1100,8 @@ registry ──── watch<Vec<NodeSummary>> ──────────┐
 node monitor ─ watch<Option<NodeStats>> (best) ─┼─▶ herd::Agreement[network] ─ watch<HerdView> ─▶ Tauri `herd`
 node monitor ─ watch<Option<NodeDetails>> ──────┘     │ probes through TipSource              ├─▶ registry: heavy-gate release,
 herd::Census[zeeder node] ─ watch<Option<Census>> ────┤ (a Semaphore(2) per node)             │   summaries, tray line
-                                                      │                                       └─▶ wallet module
                                                       └─ broadcast<ChainEvent>(256) ─▶ Tauri `herd_event`
-HerdHandle ── mpsc<HerdCmd> ──▶ Corroborate, MempoolSeen, SendCheck, Events{since}, Report   (each with a oneshot reply)
+HerdHandle ── mpsc<HerdCmd> ──▶ Events{since}, Report   (each with a oneshot reply)
                                 and one variant per long operation, each run as a task in herd/ops.rs
 HeavyGate: an Arc<Semaphore> in the registry; each NodeRuntime holds its OwnedSemaphorePermit
 ```
@@ -1271,9 +1209,6 @@ allowed in `src-tauri/capabilities/main.json`.
 | `get_herd()` | `Vec<HerdView>` | the snapshot |
 | `herd_events(network, since)` | `Vec<ChainEvent>` | the in-memory 24-hour ring (at most 2,000 events) after `since` |
 | `herd_report(network, include_peer_networks)` | `String` | plain text, counts only by default; `copy_diagnostics` appends it |
-| `corroborate(network, refs)` | `Vec<Corroboration>` | for the wallet |
-| `mempool_seen(network, txid)` | `(u32, u32)` | for the wallet |
-| `send_check(wallet)` | `SendCheck` | the recommendation and its facts |
 | `reset_peers(node, use_census)` | `()` | stop, move the peer file aside or write a slice, start |
 | `restart_one_by_one(network)` | `()` | the rolling restart |
 | `run_census(node)` | `Census` | one census run |
@@ -1457,7 +1392,6 @@ heavy jobs at once and the census schedule.
   Windows never get Zakura; a laptop gets an archive and one pruned node, a desktop two; a
   disk that falls short drops the optional members and keeps the headroom; a CPU without BMI2
   or ADX gets the portable-build note; an existing archive is reused.
-- **Wallet**: the projection, the corroboration states, the send-check table.
 
 **The `launcher-core::herd` actors**, under `tokio::test(start_paused = true)` (tokio's
 `test-util` is already a dev-dependency of launcher-core) with `FakeChain`: at most two probes
@@ -1527,7 +1461,7 @@ screenshots, and ARCHITECTURE.md updated for what landed.
 | **H3 Pruned nodes and recommended herds (Linux)** | storage, origin and roles in the spec, with `validate_spec`; Zakura archive and pruned, with their managed keys and their peer targets (16, or 25 for a primary archive), written when each is added; the snapshot flow with its trust wording and recorded origin, and the download (below the table); the runtime role check (the monitor decodes `pruned` and `pruneheight`); `getchaintips` corroboration; the heavy-job gate and `start_now`; disk estimates per role; `MachineProfile` and the setup flow with a zakurad the user picks, with `machine_profile`, `recommend_herd` and `apply_herd_plan` | phase 3 (Zakura) | `?herd=laptop`, `?setup&machine=laptop`, `&agree=queued` |
 | **H4 Peer diversity** | the flags and "may be cut off"; spreading the seeders; the 24-hour inbound record; the Reach section and its events | H2 | `&agree=eclipse`, `&agree=thin` |
 | **H5 The census** | the zeeder kind in census mode; fixed port claims and the 8233 dialog; census runs and the census card, with `run_census`; peer slices for Reset peers (`use_census`) and new nodes; the upstream asks filed | phase 4 (the adapter machinery) and H4 | `?seeder=census`, `?seeder=portclash` |
-| **H6 Validator and wallet hooks** | the compatibility build's Rejected; `corroborate`, `mempool_seen`, `send_check`, `wallet_view`; reorg events for wallet transactions | phase 5 (zcashd, Zallet) and the wallet design's phases | `?herd=desktop&agree=reject`, the wallet mock with `&agree=split` |
+| **H6 Validator hooks** | the compatibility build's Rejected | phase 5 (zcashd) | `?herd=desktop&agree=reject` |
 | **H7 Later** | verified downloads of zakurad and zeeder; zeeder's public mode on the server preset; bootstrap from my archive; a backend alerts actor (acknowledge, snooze, the tray icon, opt-in OS notifications); an opt-in automatic restart of a stuck pruned node | phase 6 | `?seeder=public` |
 
 H6 can run beside H3 to H5 once H2 has landed; H5 needs H4 but neither H6 nor H7.
@@ -1547,33 +1481,31 @@ this lands, the user downloads the archive and Zeal checks and unpacks it.
    mock. Agreed?
 2. **Pruned retention**: 10,000 blocks (Zakura's floor and its snapshot's, about 3 days after
    NU7), as proposed, or about 30,000 (about 9 days)?
-3. **The send check** when the wallet's node is in the minority or implementations disagree:
-   a hard block, as the wallet design asks, or a typed override, as this design recommends?
-4. **zeeder's binary**: a file the user provides (H5), a verified download, or bundled on
+3. **zeeder's binary**: a file the user provides (H5), a verified download, or bundled on
    Linux as a second pinned sidecar (about 4 MB, the same cosign check as zebrad, one more pin
    to bump before every network upgrade)? Which did "pull in" mean?
-5. **zeeder's crawler port**: ship the census with the 8233 dialog and file the upstream ask
+4. **zeeder's crawler port**: ship the census with the 8233 dialog and file the upstream ask
    (proposed), or wait for a configurable crawler listener before offering zeeder next to an
    archive?
-6. **Public seeding at home**: offer it at all, or only on the server preset, suggesting a
+5. **Public seeding at home**: offer it at all, or only on the server preset, suggesting a
    VPS?
-7. **Automatic restarts**: should Zeal ever restart a stuck pruned node by itself (opt-in, at
+6. **Automatic restarts**: should Zeal ever restart a stuck pruned node by itself (opt-in, at
    most once every 6 h, never during a herd stall), or always only propose it? zebrad
    resolves its DNS seeds again at every start, so a restart mostly helps; the design leaves it
    off until the alert counts say it is needed.
-8. **An `indexer` archive for Zallet**: should Zeal bundle that build (MULTI-NODE
+7. **An `indexer` archive for Zallet**: should Zeal bundle that build (MULTI-NODE
    question 2)?
-9. **A wallet backend from a snapshot**: allowed behind a typed confirmation, or never?
-10. **macOS**: accept a zakurad the user built, as a pruned node, with a caveat?
-11. **Once zebrad ships pruning**, should it replace Zakura as the default pruned kind? It
+8. **A wallet backend from a snapshot**: allowed behind a typed confirmation, or never?
+9. **macOS**: accept a zakurad the user built, as a pruned node, with a caveat?
+10. **Once zebrad ships pruning**, should it replace Zakura as the default pruned kind? It
     runs everywhere, but its database moves to format 30, which matters for Zallet and for
     the Zcash Foundation's snapshots.
-12. **Words**: "pruned node", or a friendlier name such as "Lookout", for the role in the UI;
+11. **Words**: "pruned node", or a friendlier name such as "Lookout", for the role in the UI;
     "Herd" as the page's name with "your nodes" in sentences; names for the recommended herds
     (for example "Pair" and "Trio").
-13. **Spreading the seeders**: 3 of the 5 public seeders for each node after the first
+12. **Spreading the seeders**: 3 of the 5 public seeders for each node after the first
     (proposed), or all five everywhere?
-14. **Peer targets**: until a census measures the reachable Mainnet after zcashd's end of
+13. **Peer targets**: until a census measures the reachable Mainnet after zcashd's end of
     support, are 25 for the primary archive, 12 for other zebrads and 16 for Zakura nodes the
     right budget, and should the primary archive come down in a big herd?
 

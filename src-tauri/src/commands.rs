@@ -23,17 +23,11 @@ use launcher_core::{
     firstrun::{self, LegacyLocations},
     supervisor::StartOptions,
 };
-use launcher_public::PublicServices;
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    MachineResources, MetricsSnapshot, Network, NodeDataDirChoice, NodeDetails, NodeDocs,
-    NodeDraft, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, Settings,
-    Status, ZebradChannel,
+    MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft, NodeId,
+    NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, Settings, Status, ZebradChannel,
     herd::HerdView,
-    public::{
-        ConnectionReport, DnsProvider, OpenError, PublicService, PublicStatus, StepAnswer, StepId,
-        StillPublic,
-    },
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -301,11 +295,10 @@ pub async fn apply_config(
     .await
 }
 
-/// The launcher settings, without the public services, which
-/// `get_public_status` reports.
+/// The launcher settings.
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Settings {
-    launcher_core::settings::for_ui(state.settings.current())
+    state.settings.current()
 }
 
 /// Validates and saves `settings`, returning what was saved. They are the
@@ -437,24 +430,6 @@ pub fn open_path<R: Runtime>(
             Some(addr) => opener.open_url(format!("http://{addr}/metrics"), None::<&str>),
             None => return Err("zebrad is not running, so its metrics page is closed".into()),
         },
-        // The light client server's network names the file; the UI sends no path.
-        OpenTarget::ZingodLog => {
-            let network = state
-                .settings
-                .current()
-                .public
-                .light_server()
-                .map(|spec| spec.network)
-                .ok_or("no light client server is set up")?;
-            let log = state.paths.log_dir().join(format!(
-                "zingod-{}.log",
-                network.as_str().to_ascii_lowercase()
-            ));
-            if !log.is_file() {
-                return Err("zingod hasn't run here yet, so it has no log".into());
-            }
-            opener.open_path(path_arg(&log), None::<&str>)
-        }
     };
     result.map_err(message)
 }
@@ -604,16 +579,10 @@ pub async fn delete_node_data(state: State<'_, AppState>, node: NodeId) -> Resul
 /// OS, the stable zebrad binary, the settings, the updater's records and the
 /// launcher log, then for each node its spec, resolved channel binary, stop grace, status,
 /// statistics, newest process tree sample, `zebrad.toml` and the last lines
-/// of its log, the computer's newest sample ([`diagnostics::machine_section`]),
-/// and last zingod's status, the paths of its files and its last 200 redacted
-/// lines, while the light client server has zingod set up. The UI copies it to
-/// the clipboard.
+/// of its log, and the computer's newest sample ([`diagnostics::machine_section`]).
+/// The UI copies it to the clipboard.
 #[tauri::command]
-pub async fn copy_diagnostics(
-    state: State<'_, AppState>,
-    public: State<'_, PublicServices>,
-) -> Result<String, String> {
-    let zingod = public.indexer_diagnostics().await;
+pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
     let paths = state.paths.clone();
     let settings = state.settings.current();
     let nodes: Vec<_> = state
@@ -653,10 +622,6 @@ pub async fn copy_diagnostics(
             .collect();
         let mut text = diagnostics::bundle(&paths, &settings, &reports, Some(&sidecar));
         text.push_str(&diagnostics::machine_section(machine.as_ref()));
-        if let Some(zingod) = zingod {
-            text.push_str("\n== zingod ==\n");
-            text.push_str(&zingod);
-        }
         text
     })
     .await
@@ -717,101 +682,4 @@ pub async fn cancel_update(
     updater: State<'_, launcher_core::updates::UpdaterHandle>,
 ) -> Result<(), String> {
     updater.cancel().await.map_err(message)
-}
-
-/// Every public service's status (docs/PUBLIC-SERVICES.md); empty while nothing is set up.
-/// Every change is also sent as the `public_status` event.
-#[tauri::command]
-pub fn get_public_status(public: State<'_, PublicServices>) -> Vec<PublicStatus> {
-    public.statuses()
-}
-
-/// "Check my connection": the read-only network checks and what they mean for a light
-/// client server, without setting anything up.
-#[tauri::command]
-pub async fn check_connection(
-    public: State<'_, PublicServices>,
-) -> Result<ConnectionReport, String> {
-    public.check_connection().await
-}
-
-/// Sets up `service` for zebrad on `network`, switched on and waiting for consent, and returns
-/// the serving node. Nothing is exposed before the guided steps pass.
-#[tauri::command]
-pub async fn begin_public_setup(
-    public: State<'_, PublicServices>,
-    service: PublicService,
-    network: Network,
-) -> Result<NodeId, String> {
-    match service {
-        PublicService::LightServer => public.begin_setup(network).await,
-    }
-}
-
-/// The service's switch: off closes the front door at once; on resumes.
-#[tauri::command]
-pub async fn set_public_switch(public: State<'_, PublicServices>, on: bool) -> Result<(), String> {
-    public.set_switch(on).await
-}
-
-/// The user's input for a setup step. A token goes to the keychain at once.
-#[tauri::command]
-pub async fn answer_public_step(
-    public: State<'_, PublicServices>,
-    answer: StepAnswer,
-) -> Result<(), String> {
-    public.answer(answer).await
-}
-
-/// Runs one step's checks again.
-#[tauri::command]
-pub async fn run_public_checks(
-    public: State<'_, PublicServices>,
-    step: StepId,
-) -> Result<(), String> {
-    public.run_checks(step).await
-}
-
-/// "Open to the internet": the only command that opens the service, refused with the failing
-/// check unless every gate passes now.
-#[tauri::command]
-pub async fn open_public_service(public: State<'_, PublicServices>) -> Result<(), OpenError> {
-    public.open().await
-}
-
-/// Turns the service off and forgets it, and returns what stays public. With `remove_index`,
-/// zingod's index and state go from the folder the service recorded, once zingod has stopped.
-#[tauri::command]
-pub async fn forget_public_service(
-    public: State<'_, PublicServices>,
-    remove_token: bool,
-    remove_index: bool,
-) -> Result<StillPublic, String> {
-    public.forget(remove_token, remove_index).await
-}
-
-/// Rebuilds zingod's index: the front door says "try again", zingod stops, its index and state
-/// go from the recorded folder, and it builds again, for hours.
-#[tauri::command]
-pub async fn rebuild_public_index(public: State<'_, PublicServices>) -> Result<(), String> {
-    public.rebuild_index().await
-}
-
-/// Deletes zingod's index and state from the recorded folder, after switching back to Zebra's
-/// built-in server; refused while zingod serves.
-#[tauri::command]
-pub async fn delete_public_index(public: State<'_, PublicServices>) -> Result<(), String> {
-    public.delete_index().await
-}
-
-/// Opens a provider's sign-up page, compiled into Zeal: the UI never sends a URL.
-#[tauri::command]
-pub fn open_signup<R: Runtime>(app: AppHandle<R>, provider: DnsProvider) -> Result<(), String> {
-    match provider {
-        DnsProvider::DuckDns => app
-            .opener()
-            .open_url(launcher_herd::public::names::DUCKDNS_SIGNUP, None::<&str>)
-            .map_err(message),
-        DnsProvider::Manual => Err("a name kept by hand has no sign-up page".into()),
-    }
 }

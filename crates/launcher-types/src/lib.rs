@@ -18,10 +18,8 @@ use serde::{Deserialize, Serialize};
 mod health;
 pub mod herd;
 mod nodes;
-pub mod public;
 mod resources;
 mod zebrad;
-pub mod zingod;
 
 pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
 pub use nodes::{
@@ -68,9 +66,6 @@ pub mod events {
     /// ([`MetricsSnapshot`](crate::MetricsSnapshot)): zebrad's Prometheus
     /// metrics, read every 10 s while it runs.
     pub const METRICS: &str = "metrics";
-    /// A public service's state changed: one
-    /// [`PublicStatus`](crate::public::PublicStatus), counters coalesced.
-    pub const PUBLIC_STATUS: &str = "public_status";
     /// Every `Option<NodeResources>` change of a node
     /// ([`NodeResources`](crate::NodeResources)): what its processes use, read
     /// every 5 s from the spawn until the run ends.
@@ -107,9 +102,6 @@ pub enum OpenTarget {
     /// zebrad's Prometheus metrics page, `http://<metrics_addr>/metrics`, in
     /// the browser. Fails while zebrad is not running.
     MetricsEndpoint,
-    /// zingod's log, `zingod-<network>.log` in the log directory, for the light client
-    /// server's network. Fails while zingod hasn't run.
-    ZingodLog,
 }
 
 /// Where a log line came from.
@@ -233,7 +225,7 @@ impl LogLine {
     }
 }
 
-/// A notable event detected in a supervised program's output: zebrad's, or zingod's.
+/// A notable event detected in zebrad's output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LogEvent {
@@ -271,12 +263,6 @@ pub enum LogEvent {
     PortInUse { message: String },
     /// Any other panic.
     Panic { message: String },
-    /// zingod's gRPC listener is bound (`Listening` with `component=Grpc`): its configuration
-    /// loaded, and it answers at `addr`.
-    IndexerListening { addr: SocketAddr },
-    /// zingod's last words, an `Error:` line or a panic, with the class its reader gave them.
-    /// A deterministic class decides the run's exit class.
-    Failure { class: ExitClass, message: String },
 }
 
 /// Why a zebrad run ended, derived from its exit status and the detected events.
@@ -296,11 +282,6 @@ pub enum ExitClass {
     PortInUse,
     /// The process could not be started at all, for example because the binary is missing.
     SpawnFailed,
-    /// zingod: an index's disk or quota is full. Waits for space, or for the user.
-    DiskFull,
-    /// zingod: an index is damaged, of another chain or of a format this build can't read.
-    /// Only a rebuild of the index helps.
-    IndexBroken,
     /// An unexpected exit: a non-zero code, a signal, or a panic with no known cause.
     Crash,
 }
@@ -315,8 +296,6 @@ impl ExitClass {
                 | ExitClass::DbLocked
                 | ExitClass::PortInUse
                 | ExitClass::SpawnFailed
-                | ExitClass::DiskFull
-                | ExitClass::IndexBroken
         )
     }
 }
@@ -567,11 +546,6 @@ pub struct Settings {
     /// The light or dark look, or following the operating system. Files
     /// without it follow the system.
     pub theme: Theme,
-    /// The public services (docs/PUBLIC-SERVICES.md). Only the public-services
-    /// commands change it: `set_settings` keeps the stored section and
-    /// `get_settings` leaves it out.
-    #[serde(skip_serializing_if = "public::PublicConfig::is_empty")]
-    pub public: public::PublicConfig,
 }
 
 impl Settings {
@@ -600,7 +574,6 @@ impl Default for Settings {
             grafana_url: None,
             first_run_done: false,
             theme: Theme::System,
-            public: public::PublicConfig::default(),
         }
     }
 }
@@ -1213,17 +1186,6 @@ pub struct UpdateInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zingods_exit_classes_are_deterministic() {
-        for (class, wire) in [
-            (ExitClass::DiskFull, "disk_full"),
-            (ExitClass::IndexBroken, "index_broken"),
-        ] {
-            assert!(class.is_deterministic(), "{class:?}");
-            assert_eq!(serde_json::to_value(class).unwrap(), wire);
-        }
-    }
 
     #[test]
     fn eos_window_bounds() {

@@ -516,8 +516,8 @@ async fn a_zebrad_without_getdeprecationinfo_is_asked_once_per_interval() {
 #[path = "../src/bin/fake/chain.rs"]
 mod chain;
 
-/// `getblockhash` answers up to the tip with the hash fake-zingod also uses, and zebrad's
-/// error above it.
+/// `getblockhash` answers up to the tip with the hash of `fake/chain.rs`, and zebrad's error
+/// above it.
 #[tokio::test]
 async fn getblockhash_answers_up_to_the_tip() {
     let fake = spawn_fake().await;

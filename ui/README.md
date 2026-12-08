@@ -193,52 +193,6 @@ every node command and event carries a node's id, and the mock's zebrad below is
   The mock's zebrad runs on its node's network as it was when it started, as zebrad does, until
   the node restarts.
 
-- the light client server (docs/PUBLIC-SERVICES.md), in Settings → Public services, with a card
-  on the dashboard and a banner on the node's pages. The mock runs launcher-herd's real rules
-  over fake facts, and moves the setup along after short delays as the backend would. Without a
-  flag nothing is set up: the switch starts the setup at the consent screen, and "Check my
-  connection" shows a public router address. `?public=…` starts in a state:
-  - `setup`: set up to the router forward, with Zebra still syncing (a warning on the endpoint
-    step); "I've done it: check" leads through the firewall, the certificate and the test on
-    this computer to Open;
-  - `serving`: open and reachable from outside (a connection 4 minutes ago), with the panel's
-    connections, certificate and this month's upload;
-  - `unconfirmed`: open, with no evidence from outside yet;
-  - `cgnat`: stopped at the network step, behind carrier-grade NAT;
-  - `expiring`: open, with a certificate that expires in 10 days and a failed renewal: the
-    header banner on the node's pages;
-  - `keychain`: open, with a keychain that will not delete the token: "Turn off and forget"
-    says the token may still be there;
-  - `consent`: open, with a consent an earlier Zeal asked for: paused, with the consent screen
-    to agree again.
-
-  With zingod as the backend, on a Testnet first node built from the `/status` answers
-  captured from zingod 1.1.0. The window shows Testnet, in the warning tone:
-  - `zingod-choose`: the consent screen with both servers; choosing zingod and agreeing
-    starts its index build at the Service step, whose checks list each line, and the setup
-    goes on while it builds;
-  - `zingod`: open and serving from zingod, with the Server card (version, state, heights,
-    index, memory and CPU, Open the log, Rebuild…), "Server software…" beside "Turn off and
-    forget…", whose box deletes zingod's index, and "zingod reads this node" in the zebrad
-    strip;
-  - one state for each row of docs/PUBLIC-SERVICES.md's failure table, with the panel's first
-    line and its buttons: `zingod-building` (block 1,204,331 of 4,612,019 with an ETA),
-    `zingod-building-early` (no target yet), `zingod-catchup` (syncing at the tip while
-    zebrad's mempool is off), `zingod-restarting`, `zingod-waiting` (for zebrad's tip),
-    `zingod-booting`, `zingod-nozebra` (paused), `zingod-unreachable`, `zingod-down`,
-    `zingod-behind`, `zingod-wallet` (a wrong answer to the wallet check), `zingod-stuck`
-    (Open the log), `zingod-backoff`, `zingod-crashloop` (Open the log, Try again),
-    `zingod-config` (Copy diagnostics), `zingod-cookie`,
-    `zingod-port`, `zingod-locked` and `zingod-folder` (Try again), `zingod-disk`,
-    `zingod-room` (switched to zingod without the room for its first build), `zingod-broken`
-    and `zingod-mismatch` (Rebuild…), `zingod-tooold` (paused), `zingod-untested`;
-  - `zingod-mainnet`: the consent screen on Mainnet, with zingod disabled: "being tested on
-    Testnet first";
-  - `zingod-absent`: the consent screen with no `zeal-zingod` bundled: "Linux only for now".
-
-  Try again brings a failed zingod back, Rebuild… builds the index again, and choosing Zebra's
-  built-in server under "Server software…" keeps the index with Delete beside it.
-
 The flags are read from the query string once, when the page loads; the table at the top of
 [`src/mock.rs`](src/mock.rs) lists every one.
 
@@ -323,10 +277,6 @@ to the CSP when it serves the bundled assets.
 | `src/clock.rs` | The current time from JavaScript's `Date` (`SystemTime::now()` panics on wasm) |
 | `src/clipboard.rs` | Copying text to the system clipboard |
 | `src/format.rs` | Display helpers: numbers, durations, relative times, exit classes. Pure, tested natively |
-| `src/public_text.rs` | Every sentence of the light client server's screens, from the typed facts of its status. Pure, tested natively |
-| `src/public_state.rs` | The public services' status as a context: the `public_status` event and its snapshot |
-| `src/api/public.rs`, `src/mock/public.rs` | The public services' commands, to Tauri or to the mock, which runs launcher-herd's rules over fake facts |
-| `src/components/public_services.rs` | Settings → Public services (the switch, the setup with its consent screen, the status panel), the dashboard card and the header banner |
 | `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers, level and text filters. Pure, tested natively |
 | `src/insights.rs`, `src/insights/fields.rs` | Log analysis: sync stage, problems, startup milestones and activity counts folded from the log stream; tolerant readers for the fields of a zebrad line. Pure, tested natively |
 | `src/stats_history.rs` | The `NodeStats` samples since the launcher opened, for the dashboard's charts and rates. Pure, tested natively |

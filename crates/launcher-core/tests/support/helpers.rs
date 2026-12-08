@@ -41,11 +41,6 @@ pub fn fake_zebrad() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fake-zebrad"))
 }
 
-/// The `fake-zingod` binary Cargo built for these tests.
-pub fn fake_zingod() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_fake-zingod"))
-}
-
 /// `fake-zebrad -c config start` in `mode` (`FAKE_ZEBRAD_MODE`), with a
 /// 50 ms heartbeat.
 pub fn fake_zebrad_command(mode: &str, config: &Path) -> ZebradCommand {

@@ -14,9 +14,6 @@ The app identifier is `org.zfnd.zeal`.
 | `zebrad.toml`, `launcher.json` | `<app_config_dir>` |
 | Logs (`launcher.<date>.log`, `zebrad.log`) | `<app_log_dir>` |
 | Each node added later: its `zebrad.toml`, cookie, `zebrad.log` and default chain state | `<app_local_data_dir>/nodes/<id>` |
-| zingod's index, for a light client server on zingod (Linux; tens of GB) | `<first node's data dir>/zingod/<network>`, the folder the light client server recorded when zingod was first chosen |
-| zingod's `zingod-<network>.toml` and `.pid` | `<app_local_data_dir>/public` |
-| zingod's log (`zingod-<network>.log`) | `<app_log_dir>` |
 
 | OS | `app_local_data_dir` / `app_config_dir` |
 | --- | --- |
@@ -61,14 +58,8 @@ Kept data stays where it is; delete it by hand if you no longer want it.
   outside the AppImage mount:
   `~/.local/share/org.zfnd.zeal/sidecar/<launcher version>/zeal-zebrad`
   (the launcher deletes other versions' copies, never the current one).
-- **deb:** `sudo apt remove zeal-app` (the package installs `/usr/bin/zeal-app`,
-  `/usr/bin/zeal-zebrad` and `/usr/bin/zeal-zingod`).
-- **zingod:** Settings → Public services → "Turn off and forget…" with "Delete zingod's
-  index" ticked removes the index and zingod's state from the recorded folder, and nothing
-  else, and lists what it couldn't remove; after switching back to Zebra's built-in server,
-  "Delete…" beside the kept index does the same. Otherwise remove `<first node's data dir>/zingod` by hand, with Zeal stopped. In
-  an AppImage, the launcher also keeps a copy of zingod in
-  `~/.local/share/org.zfnd.zeal/sidecar/zingod/<launcher version>/zeal-zingod`.
+- **deb:** `sudo apt remove zeal-app` (the package installs `/usr/bin/zeal-app` and
+  `/usr/bin/zeal-zebrad`).
 
 Then remove the directories above to delete state, config and logs.
 
@@ -85,6 +76,27 @@ Settings → Apps → Installed apps → Zeal → Uninstall. The NSIS uninstalle
 offers to delete app data, which covers the default data dir. A data dir you chose
 yourself stays. The uninstaller's exact wording has not been checked on an installed
 bundle.
+
+## Leftovers from development builds
+
+Development builds of Zeal had public services: a light client server behind a TLS front
+door, with zingod as an optional backend. Zeal no longer has them and removes nothing they
+left. With Zeal stopped, delete by hand:
+
+- `<app_local_data_dir>/public`: the ACME account keys, the certificates and their private
+  keys (`certs/<name>/key.pem`), `state.json`, zingod's `zingod-<network>.toml` and `.pid`,
+  and tokens kept in files instead of the keychain (`secrets/`).
+- zingod's index, tens of GB: `<first node's data dir>/zingod/<network>`, or the folder the
+  light client server recorded when zingod was first chosen.
+- zingod's logs, `zingod-<network>.log` in `<app_log_dir>`, and, from an AppImage, its copy
+  in `<app_local_data_dir>/sidecar/zingod/`.
+- The DuckDNS token in the OS keychain: service `org.zfnd.zeal`, account
+  `dns:duckdns:duckdns.org`.
+- A router port forward or firewall rule you added for the light client server.
+
+A `zebrad.toml` the light client server changed may keep `rpc.lightwalletd_listen_addr`:
+zebrad then goes on serving its light wallet endpoint on loopback. Zeal leaves the key to
+you; remove it in Configure if you don't want the endpoint.
 
 ## Leftovers from v0.0.0-alpha.4
 

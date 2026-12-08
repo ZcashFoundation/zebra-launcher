@@ -17,8 +17,6 @@ use crate::{
     tauri::{self, is_tauri},
 };
 
-pub mod public;
-
 #[wasm_bindgen]
 extern "C" {
     /// `window.__TAURI__.core.convertFileSrc(path)`: an absolute resource path as a webview URL.

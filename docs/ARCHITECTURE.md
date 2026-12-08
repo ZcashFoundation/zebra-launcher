@@ -41,20 +41,16 @@ kept as the historical design record; where the two differ, this file describes 
 
 | Path | Role |
 | --- | --- |
-| `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, the zingod pins, errors). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, resource samplers, paths, end-of-support, install kind, and zingod's adapter (`zingod`: the configuration writer, the command line, the reader). |
+| `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors). Builds natively and to wasm; no tokio, no Tauri. |
+| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, resource samplers, paths, end-of-support and install kind. |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
-| `crates/launcher-core/src/bin/fake-zingod.rs` | Scripted stand-in for zingod: `-c FILE start` with zingod's lines, `/status`, h2c `GetLightdInfo` and `GetLatestBlock`, and its scenarios (`FAKE_ZINGOD_MODE`). Used by the zingod tests and installed as the development `zeal-zingod` on Linux. `fake/chain.rs` holds the block hashes it shares with fake-zebrad. |
-| `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the public services' (the setup's plan, pauses, the front door's mode, evidence ages, the wallet check, zingod's start, stall, disk and cross-check rules) and the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
-| `crates/launcher-gateway` | The front door: the TLS server a public service faces the internet through. tokio, rustls with ring, socket2 and h2 only. |
-| `crates/launcher-public` | The public services without Tauri: the service actor, ACME, dynamic DNS, the network checks, the keychain, the self-tests, and the `ZingodRunner`. |
+| `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
 | `src-tauri` | Thin Tauri 2.12 app: commands, the `Channel` bridge, per-channel sidecar and offline documentation resources, tray, updater, exit flow, capabilities. |
 | `ui` | Leptos CSR crate built by trunk into `ui/dist`. Talks to Tauri through about 100 lines of hand-written `wasm_bindgen` externs to `window.__TAURI__`. |
 
 Single sources of truth: `[workspace.package] version` in [`Cargo.toml`](../Cargo.toml)
 for the launcher version; `ZEBRAD_VERSION`/`ZEBRAD_COMMIT`/`ZEBRAD_DATE` for Stable and
-the `ZEBRAD_BETA_*` and `ZEBRAD_NIGHTLY_*` root pins for the other channels;
-`ZINGOD_VERSION`/`ZINGOD_COMMIT`/`ZINGOD_DATE` for the zingod bundled on Linux; and
+the `ZEBRAD_BETA_*` and `ZEBRAD_NIGHTLY_*` root pins for the other channels; and
 [`rust-toolchain.toml`](../rust-toolchain.toml) for the toolchain.
 
 ## Nodes
@@ -116,9 +112,7 @@ files are brought up to date and its actors started in
   first node takes its network's id (`zebrad-testnet`), as nothing ran or depends on it
   yet, and the registry publishes it as a new handle.
 - **Removing**: refused for the last node, and for the last one not already being
-  removed, so two removals at once cannot empty the list; refused for the first node while a
-  light client server, which serves from it, is set up, including one set up while the node
-  stops for the removal (the settings actor refuses the list without it). The removal takes all of the
+  removed, so two removals at once cannot empty the list. The removal takes all of the
   node's start permits and its config permit (no start or apply can begin), stops it,
   and checks the pid file: the supervisor removes it when its own run ends, so a live
   zebrad there is one an earlier launcher run left, and the removal fails naming its pid
@@ -217,19 +211,11 @@ states.
 
 ## Supervisor
 
-Each node has one actor task that owns its zebrad child. Nothing else touches it. The same
-supervisor runs zingod for the light client server: `SupervisorConfig.command` is a
-`Launch` (`Zebrad(ZebradCommand)` or `Zingod(ZingodCommand)`, in `process.rs`), which picks
-the spawner's branch and the `logs::Reader` of the program's output: zebrad's parser,
-detector and classifier, or zingod's (`zingod::logs`: logfmt, `Running` at its gRPC
-`Listening` line, which also sets `Status.lightwalletd_addr`). `push_line` runs the reader's
-`redact` before anything else, so the log file and the ring get the same text: the identity
-for zebrad, every `txid=` value replaced by `[txid]` for zingod. The pid file records the
-`Launch`'s binary, and the launcher's notes name the program. With `kill_stale`, a stale
-zebrad still there 5 s after the termination request fails the start, for the user to
-decide; a stale zingod still there once the stop grace has passed since the request is killed
-with its process group (`Launch::kills_stale`; `pidfile::kill` checks its executable again
-first), and the start goes ahead once it is gone.
+Each node has one actor task that owns its zebrad child. Nothing else touches it.
+`SupervisorConfig.command` is a `Launch` (`Zebrad(ZebradCommand)`, in `process.rs`), which
+picks the `logs::Reader` of the program's output: zebrad's parser, detector and classifier.
+With `kill_stale`, a stale zebrad still there 5 s after the termination request fails the
+start, for the user to decide.
 
 | Channel | Direction | Carries |
 | --- | --- | --- |
@@ -259,8 +245,6 @@ commands `get_status`, `get_node_stats`, `get_node_details` and `get_metrics`,
 `subscribe_logs`, `log_history`, `choose_data_dir`, `delete_node_data`, and `open_path`
 for a node's folders and metrics page. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list.
-The public services add the `public_status` event (a changed `PublicStatus` of a public
-service) and its snapshot `get_public_status`.
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd).
@@ -350,29 +334,19 @@ little). `ExitClass` has these variants:
 | `DbLocked` | panic `Database likely already open` | `Failed`, not retried |
 | `PortInUse` | panic `... already in use` while opening a listener, or the check before the spawn found one of the node's ports held | `Failed`, not retried |
 | `SpawnFailed` | the process could not be started, for example because the sidecar is missing | `Failed`, not retried |
-| `DiskFull` | zingod only: its commit text `index commit failed: disk … full`, or `No space left on device` or `Disk quota exceeded` after an index I/O prefix | `Failed`, not retried; zingod's runner restarts it only when bytes ran out and came back |
-| `IndexBroken` | zingod only: the texts of a manifest or page that can't be read as it is, the page checksum panic, or `(resync required)`; a held lock and any other index I/O error never are | `Failed`, not retried; a rebuild of the index |
 | `Crash` | any other exit the launcher did not ask for: non-zero code, signal or panic | `Backoff`: 1 s doubling to 60 s; `Failed{Crash}` after 5 crashes in 10 min |
 | `Clean` | exit code 0, or a kill by the launcher after the grace period (`detail: "killed by the launcher"`); a non-zero exit or panic during a requested stop keeps its own class and is still not restarted | `Stopped` |
 
 The end-of-support warning (`Your Zebra release is too old`) is a log event
 (`LogEvent::EosWarn`), not an exit class: zebrad keeps running and the UI shows a banner.
-zebrad has no disk-full class; a full disk ends its run as whatever zebrad does then,
-normally `Crash`. zingod's reader classifies its last words, an `Error:` line or a panic,
-as `LogEvent::Failure` with a class, matching whole texts in order: the configuration,
-a taken port, a held lock, a full disk, a damaged index, and `Crash` for anything else. The log lines these depend on are pinned by fixtures captured from real
-zebrad and zingod; see
+There is no disk-full class; a full disk ends the run as whatever zebrad does then,
+normally `Crash`. The log lines these depend on are pinned by fixtures captured from real
+zebrad; see
 [`crates/launcher-core/tests/fixtures/README.md`](../crates/launcher-core/tests/fixtures/README.md).
 
 **Spawn environment.** `zebrad -c <the node's zebrad.toml> start`. Every inherited
 `ZEBRA_*` variable is removed with `env_remove` (never `env_clear`, which would drop
-`PATH`, `HOME`, `SystemRoot` and `LOCALAPPDATA`). zingod is the exception:
-`zeal-zingod -c <config> start` runs with stdin null, at nice 10 above Zeal's, capped at 19
-(added with `getpriority` and `setpriority` in the same `pre_exec` as the parent-death signal,
-so it needs no privilege), and a cleared environment holding only
-`HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME` under `<index dir>/home` and
-`RUST_LOG=zingod=info` (`ZingodCommand::env`), so no `ZINGOD_CONFIG_*`, malformed `RUST_LOG`
-or `NOTIFY_SOCKET` reaches it. It runs on Linux only and starts no program. `ZEBRA_TRACING__USE_COLOR=false` and
+`PATH`, `HOME`, `SystemRoot` and `LOCALAPPDATA`). `ZEBRA_TRACING__USE_COLOR=false` and
 `ZEBRA_TRACING__FORCE_USE_COLOR=false` are forced; `ZEBRA_TRACING__PROGRESS_BAR` and
 `ZEBRA_TRACING__LOG_FILE` are unset.
 
@@ -446,7 +420,6 @@ never share a port, a folder, a cookie or a peer cache (`NodeSpec::managed_keys`
 | `metrics.endpoint_addr` | `127.0.0.1:<the node's metrics port>`: `9999` for a single node |
 | `state.cache_dir` | `<the node's data folder>/state` |
 | `zcashd_compat` | forced off (unsupported) |
-| `rpc.lightwalletd_listen_addr` | once a light client server is set up: `127.0.0.1:<port>` (9067 on Mainnet, 19067 on Testnet, or the next free one) while it is on, removed while it is off; without one, the user's, as before |
 
 **Configuration form.** The Configure page shows every key of the bundled zebrad's
 `zebrad.toml` as a form beside the file itself (`ui/src/config_form.rs`, schema in
@@ -503,10 +476,8 @@ that is the file's only writer: the launcher's own settings (updates, close to t
 Grafana, appearance, the first-run marker) at the top level and the nodes in a `nodes`
 list, which the registry saves through it (`SettingsHandle::save_nodes`; a list that
 breaks the rules of `nodes::check_list`, such as a repeated id, is refused, and a file
-with one counts as corrupt). The actor also keeps the light client server on the first
-node: it refuses settings that set the service up for another node, and a node list whose
-first node is no longer the service's, so a setup and a removal of that node that race each
-other cannot both be saved. `set_settings` saves everything the UI sends except
+with one counts as corrupt). Unknown top-level keys are ignored, so the `public` section
+of a development build's file still loads and is dropped by the next save. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the
 first-run flow: `SettingsStore::open` sets `first_run_done`, so upgrading users keep
@@ -831,151 +802,6 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   The mock runs the same engine every 5 s over its nodes, with the scenarios of
   `ui/src/mock/agreement.rs`.
 
-## Public services
-
-The light client server of [PUBLIC-SERVICES.md](PUBLIC-SERVICES.md): reachable from the
-internet only through Zeal's TLS front door, with one of two backends (`LightBackend`, the
-consent screen's choice): zebrad's own light wallet endpoint (PS1, the default,
-`DEFAULT_BACKEND`), or zingod, bundled on Linux and offered on Testnet (Z3). Linux only,
-experimental, off until the user sets it up.
-
-```text
-phone wallet ──TLS h2──▶ router :443 ──▶ [::]:8443  front door (launcher-gateway, own runtime and thread)
-                                            │ name (SNI) and ALPN checked, limits, Let's Encrypt certificate
-                                            ▼ the same HTTP/2 frames, on loopback, to the backend
-                     zebrad 127.0.0.1:9067 (rpc.lightwalletd_listen_addr, only while on)
-                  or zingod 127.0.0.1:18137 (ZingodSpec.port) ──JSON-RPC, zebrad's cookie──▶ zebrad
-```
-
-- **The spec** is `launcher.json`'s `public.services` (no secrets). `set_settings` keeps the
-  stored section and `get_settings` leaves it out, so only the public-services commands change
-  it, through the settings actor. Tokens are in the OS keychain (`keyring`, service
-  `org.zfnd.zeal`, account `dns:<provider>:<zone>`: one DuckDNS token is kept as
-  `dns:duckdns:duckdns.org` for every name); the spec holds the account name only. A per-name
-  entry an older Zeal kept moves to the zone's when the name changes, and the name waits until
-  it moved. "Turn off and forget" also deletes that entry, and says when the keychain refused
-  to delete the token.
-- **`PublicServices`** (`launcher-public/src/service.rs`) is one actor. At every change of
-  zebrad's status or statistics, of the settings or of a child, and every 10 s, it gathers the
-  facts, runs launcher-herd's `plan`, `pause`, `state` and `gateway_mode`, drives its children
-  and publishes a `PublicStatus` on a `watch` (the `public_status` event, `get_public_status`).
-  Its children: the `LightMonitor` (`GetLightdInfo` over h2c on loopback at each endpoint
-  change and every 10 minutes, with Zodl's check), the network checks (the routes from
-  `/proc/net/route`, a VPN on the route to the internet from the main table and from the
-  address the kernel picks towards the internet, the router's address from NAT-PMP's
-  external-address request) every 5 minutes, the `DdnsActor` (DuckDNS updates, the system
-  resolver), the `AcmeActor` and the front door.
-- **zebrad's endpoint.** While the service is switched on with current consent on zebrad's
-  network, the actor puts a loopback port in the spec's `backend_port` and asks the app's
-  `EndpointHost` (`src-tauri/src/public.rs`) to apply it to the serving node by its id: the
-  config permit, the start permit while zebrad runs, `config::ensure` with `managed_keys` and
-  the endpoint the actor gives (the spec's port while it wants one, none otherwise, so an off
-  that `launcher.json` could not save still removes it, and none while the node runs another
-  network than the service's, as it may since the actor decided), and a restart only if
-  zebrad was running. The serving
-  node is the first one: the actor reads its spec, status and statistics through
-  `RegistryHandle::follow_first`, which follows whichever node is first, and applies to the
-  node those come from. A busy permit fails fast and the actor clears the
-  port again. Off clears it and applies again; a network change applies it without a restart,
-  for zebrad's next start, and holds the service until the user resumes. At launch
-  `prepare_launch` drops the endpoint before the first ensure when the service does not
-  resume. The front door connects to the address zebrad logged (`Status.lightwalletd_addr`).
-  `EndpointHost::apply` restarts zebrad only when `config::ensure` says it changed the file.
-- **zingod as the backend** (Z3). Choosing it (`StepAnswer::Backend`, refused unless
-  launcher-herd's `choice` offers it: bundled, offered on the network, a tested pair) records
-  a `ZingodSpec` in the spec through the settings actor: port 18137 (8137 on Mainnet) or the
-  next free one, and `<first node data>/zingod/<network>`, kept after switching back. A
-  consent covers one backend (`Consent.backend`), so the other one asks again, and a spec or
-  consent without `backend` reads as zebrad's endpoint. While zingod is the backend
-  `LightwalletdKey::for_public` gives `Absent` and `wants_endpoint` is false, so choosing it
-  removes zebrad's endpoint with one zebrad restart. The actor keeps a `ZingodRunner` while
-  the spec records zingod's folder and gives it a plan while `plan_run` allows: switched on
-  with consent, a tested pair, bundled, no pause that waits for the user, zebrad on the
-  service's network with this run's RPC line and cookie and at the tip once in this run, no
-  chain mismatch, every active upgrade known, and room for a first build until zingod has
-  served from the index once (50 GB on Testnet, counting what is built). It bumps the plan's attempt for Try again
-  (`run_public_checks(Service)`), the stall rule's one restart and no validator for 30 s
-  (once per zebrad run), records a port the runner moved to, reads the index folder's disk
-  itself every minute, and runs the tip cross-check (zingod's `GetLatestBlock`, hash
-  reversed, against zebrad's `getblockhash` through `RpcClient`) at most once a minute while
-  zingod serves; three mismatches over 3 minutes stop zingod until a rebuild or a delete,
-  kept in the spec (`ZingodSpec.mismatch`) through a restart of Zeal and a change of backend.
-  The front door's upstream is zingod's port, the light monitor's endpoint zingod's only once
-  it serves, and the front door goes `Unavailable` before the actor stops zingod itself.
-  Every zingod problem is `Degraded` (the front door stays up in `Unavailable`) except zebrad
-  stopping (`BackingStopped`) and an active upgrade zingod doesn't know (`BuildTooOld`), which
-  pause. Rebuild and Delete stop zingod and remove `indexes/` and `state/` in the recorded
-  folder; "Turn off and forget" does with `remove_index`. Diagnostics end with zingod's status,
-  its files' paths and its last 200 redacted lines.
-- **The front door** (`launcher-gateway`) reads the certificate, a pending TLS-ALPN-01
-  challenge and its mode from `watch`es at every handshake. `ChallengeOnly` answers only ALPN
-  `acme-tls/1` for the name; `LocalOnly` adds service connections from loopback; `Open` serves
-  everyone within the limits; `Unavailable` answers every call itself with a trailers-only
-  `UNAVAILABLE`. A wrong or missing name gets no certificate. v1 forwards the decrypted bytes
-  (one task owns both streams), with a semaphore for all connections, an actor for the
-  per-address caps and token bucket (IPv4 address or IPv6 /64, keyed by SipHash under a
-  random key; it counts open connections as they change and keeps a bounded number of idle
-  addresses, so an admission's work does not grow with them), a 10 s handshake, a 10 minute idle timer, a 2 hour connection age and an
-  upload bucket. A mode change closes the connections opened before it, Stop closes the port
-  and every connection at once, and nothing logs a client address.
-- **Certificates** (`launcher-public/src/acme.rs`): instant-acme with ring, TLS-ALPN-01 through
-  the front door, staging first for a new name (its validation is the first evidence from
-  outside), then production with a fresh P-256 key, verified with the platform verifier before
-  the front door gets it. Renewal at two thirds of the lifetime, only while the front door is
-  up. `attempts.json` keeps the order budget. Files under `<app data>/public/`: `acme/`,
-  `certs/<name>/`, `state.json` (per name the evidence and the last staging validation, so a
-  new name starts with staging and nothing proven; the month's upload). A name change drops
-  the old name's entry, and "Turn off and forget" drops them all.
-- **Gates.** "Open to the internet" (`open_public_service`) re-runs every gate in the actor;
-  before it the front door serves Let's Encrypt and this computer only; with zingod, Open and
-  the test on this computer wait for its index. Quitting closes the front door within 5 s,
-  then stops zingod (`stop_indexer`) beside the nodes under the larger of the two caps.
-
-The commands are `get_public_status`, `check_connection`, `begin_public_setup`,
-`set_public_switch`, `answer_public_step`, `run_public_checks`, `open_public_service`,
-`forget_public_service` (with `remove_index`), `rebuild_public_index`, `delete_public_index`
-and `open_signup`; `open_path`'s `ZingodLog` opens `<log dir>/zingod-<network>.log`. The UI's
-screens are in Settings → Public services, with a card on the dashboard and a header banner
-on the node's pages: the consent screen's choice of server (`RadioChoice`), zingod's Service
-step with each check, the Server card, "Server software…" and Forget's box for the index;
-the zebrad strip says "zingod reads this node". Every sentence comes from
-`ui/src/public_text.rs`, and the mock's `?public=setup`, `serving`, `unconfirmed`, `cgnat`,
-`expiring`, `keychain`, `consent` and the 29 `zingod…` flags run launcher-herd's rules over
-fake facts, zingod's from its captured `/status` answers. What PS1 and Z3 left for later is
-listed in PUBLIC-SERVICES.md ("PS1 as built", "Z3 as built").
-
-- **zingod's runner** (Z2 of PUBLIC-SERVICES.md; the service actor drives it since Z3). `ZingodRunner`
-  (`launcher-public/src/zingod.rs`) owns zingod's supervisor (a 30 s stop grace,
-  `<app data>/public/zingod-<network>.pid` with `kill_stale`,
-  `<log dir>/zingod-<network>.log`, the check of `127.0.0.1:<port>` before each spawn) and
-  follows a `watch<Option<ZingodPlan>>`: the configuration, its port, the zebrad run it reads
-  and an attempt. It writes `<app data>/public/zingod-<network>.toml` before every start
-  (`zingod::config`, always with the node's cookie), restarts a running zingod for a new zebrad
-  run or attempt, starts a failed one again only for a new attempt, moves once per attempt to
-  the next free port after `PortInUse`, starts zingod only once the index's disk has been
-  read, stops it below 10 GB free and starts it again above 20 GB, and after `DiskFull`
-  restarts it only on evidence that covers the failure. A start that a stale zingod failed
-  (one the supervisor couldn't end) isn't tried again until zebrad's run or the attempt
-  changes, and `ZingodFacts.stale` names it; so is one that failed before the spawn, on a
-  folder Zeal couldn't create or write zingod's files in, which `ZingodFacts.start_error` names
-  with its error. The facts name the attempt each start was for (`started_attempt`), from which
-  the actor tells a restart it asked for is still under way. It reads `/status` every 5 s (hyper,
-  HTTP/1.1, a new connection, 2 s),
-  the disk every minute, the index's size every 10 minutes (50,000 entries at most, in
-  `spawn_blocking`) and the process tree, and publishes them as a `watch<ZingodFacts>`.
-  Rebuild and Delete come on an mpsc with oneshot replies and empty `indexes/` and `state/`
-  inside the recorded `…/zingod/<network>` folder only (`remove_index`), once a start under
-  way has ended and whatever it launched has stopped. The runner sends each start from the
-  actor with `SupervisorHandle::send_start`, so a stop it sends next is handled after it. The rules it and the actor
-  read (`want()` and `plan_run()`, the restart with each zebrad run, the stall rule, the
-  hysteresis, the cross-check, what `/status` means, `TESTED_ZINGOD`, the Service step's
-  checks, `problem()`) are in launcher-herd's `public::zingod`.
-- **zingod's files**: `<app data>/public/zingod-<network>.toml` (rewritten before every
-  start) and `.pid`, `<log dir>/zingod-<network>.log`, the index in
-  `<first node data>/zingod/<network>/` (`indexes/`, `state/`, `home/`), and in an AppImage
-  the binary's copy in `<app data>/sidecar/zingod/<Zeal version>/`
-  (`sidecar::resolve(paths, Sidecar::Zingod)`).
-
 ## Updater (opt-in)
 
 Modes `Off`, `Notify`, `Auto` (`settings.update_mode`); Off until the first-run choice,
@@ -1105,15 +931,9 @@ Stable ZEBRAD_VERSION/ZEBRAD_COMMIT     Beta ZEBRAD_BETA_*     Nightly ZEBRAD_NI
        every Linux sidecar: glibc-floor check
 all three -> zebrad-docs.yml -> zebra-docs artifact (Book, Config, Changes at exact pins)
 
-ZINGOD_VERSION/ZINGOD_COMMIT (Linux only; the light client server's zingod backend)
-  '- zingod-sidecars.yml -> sidecars-zingod: build-zingod.sh from the pinned commit
-       in Ubuntu 22.04 on both Linux targets: tag/commit, version, generate-config,
-       glibc-floor, ldd and strings checks; the licence files; provenance attestation;
-       x86_64: the vendored source archive zingod-src-<ver>.tar.zst
-
 tag v* -> release.yml
-  1. create one draft release, with zingod's source archive; pass its id to the matrix
-  2. unprivileged jobs, no secrets: four sidecar matrices, docs, cargo tauri build --no-bundle
+  1. create one draft release; pass its id to the matrix
+  2. unprivileged jobs, no secrets: three sidecar matrices, docs, cargo tauri build --no-bundle
   3. environment "release" (required reviewer, no caches): cargo tauri bundle,
      codesign + notarization (macOS), Azure Artifact Signing (Windows app and sidecars),
      updater .sig files
@@ -1132,12 +952,9 @@ CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs, on Linux,
 clippy for `wasm32-unknown-unknown` and `trunk build --release`, `cargo deny`, and
 shellcheck and actionlint over the scripts and workflows; clippy and tests on
 `windows-2025` and `macos-15`; on pushes to `main` and on pull requests that change
-the stable zebrad pin, the real-zebrad contract tests against the verified release binary;
-and, on pull requests that change what `zeal-zingod` is built from, `zingod-sidecars.yml`
-without attestation.
+the stable zebrad pin, the real-zebrad contract tests against the verified release binary.
 `bundle.yml` builds unsigned bundles with all three real zebrad sidecars and their offline
-documentation for all five targets, and on Linux `zeal-zingod` and its licences
-([SIDECARS.md](SIDECARS.md#the-bundled-zingod-linux)).
+documentation for all five targets.
 
 ## Decisions
 

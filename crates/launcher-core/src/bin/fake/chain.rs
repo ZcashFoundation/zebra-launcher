@@ -1,5 +1,5 @@
-//! The chain fake-zebrad and fake-zingod agree on: a tip, and a hash for each height up to
-//! it. Included by both with `#[path]`, and by tests that compare their answers.
+//! fake-zebrad's chain: a tip, and a hash for each height up to it. Included by fake-zebrad
+//! with `#[path]`, and by tests that compare its answers.
 
 #![allow(dead_code)]
 
