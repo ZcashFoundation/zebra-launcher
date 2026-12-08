@@ -232,41 +232,65 @@ impl RotatingFile {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
+        self.rotate_with(|from, to| fs::rename(from, to))
+    }
+
+    /// [`Self::rotate`], moving files with `rename` (tests make one fail).
+    ///
+    /// Every step is a rename, and nothing is deleted before all of them have
+    /// succeeded: the current file moves to `zebrad.log.rotating`, the oldest
+    /// rotated file to `zebrad.log.<keep>.rotating`, every other rotated file
+    /// up one number, and the current file on to `.1`. A step fails when, on
+    /// Windows, another program holds that file open without delete sharing
+    /// (a virus scanner, or `Get-Content -Wait` on `zebrad.log.1`). The steps
+    /// already taken are then undone, newest first, so a failed rotation
+    /// loses no history and the caller empties the current file in place.
+    fn rotate_with(&mut self, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
         self.file.flush()?;
-        let path = &self.config.path;
-        let rotated = |n: usize| -> PathBuf {
-            let mut name = path.as_os_str().to_owned();
-            name.push(format!(".{n}"));
-            PathBuf::from(name)
-        };
-        if self.config.keep == 0 {
+        let keep = self.config.keep;
+        if keep == 0 {
             // Removing and reopening the open file fails on Windows without
             // POSIX delete semantics, so empty it in place instead.
             return self.truncate();
         }
-        // Move the current file aside before touching the rotated ones: this
-        // is the step that fails (on Windows another program holds the file
-        // without delete sharing), and failing here loses no history.
-        let mut staging = path.as_os_str().to_owned();
-        staging.push(".rotating");
-        let staging = PathBuf::from(staging);
-        fs::rename(path, &staging)?;
-        let shifted = (|| {
-            let _ = fs::remove_file(rotated(self.config.keep));
-            for n in (1..self.config.keep).rev() {
-                let from = rotated(n);
-                if from.exists() {
-                    fs::rename(&from, rotated(n + 1))?;
-                }
-            }
-            fs::rename(&staging, rotated(1))
-        })();
-        if let Err(err) = shifted {
-            // Put the current file back, so the caller's truncate empties it
-            // and no staging file is left behind.
-            let _ = fs::rename(&staging, path);
-            return Err(err);
+        let path = &self.config.path;
+        let suffixed = |suffix: &str| -> PathBuf {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let rotated = |n: usize| suffixed(&format!(".{n}"));
+        let current = suffixed(".rotating");
+        let oldest = suffixed(&format!(".{keep}.rotating"));
+
+        let mut steps = vec![(path.clone(), current.clone())];
+        // The oldest is deleted at the end, so only a file is: anything else
+        // in its place stays, and the rotation fails on it.
+        if rotated(keep).is_file() {
+            steps.push((rotated(keep), oldest.clone()));
         }
+        for n in (1..keep).rev() {
+            if rotated(n).exists() {
+                steps.push((rotated(n), rotated(n + 1)));
+            }
+        }
+        steps.push((current, rotated(1)));
+        for (taken, (from, to)) in steps.iter().enumerate() {
+            if let Err(err) = rename(from, to) {
+                // Each undo frees the name the undo after it moves a file
+                // back to. Stop at the first undo that fails: the next one
+                // would replace the file still waiting there.
+                for (from, to) in steps[..taken].iter().rev() {
+                    if rename(to, from).is_err() {
+                        break;
+                    }
+                }
+                return Err(err);
+            }
+        }
+        // Only now is the oldest file no longer needed. One left behind by a
+        // Zeal killed halfway through a rotation goes too.
+        let _ = fs::remove_file(&oldest);
         self.file = OpenOptions::new().create(true).append(true).open(path)?;
         self.size = 0;
         Ok(())
@@ -311,7 +335,7 @@ pub fn existing_files(config: &RotatingLogConfig) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt;
+    use std::{cell::Cell, fmt};
 
     use super::*;
 
@@ -434,6 +458,158 @@ mod tests {
             .map(|entry| entry.expect("entry").file_name())
             .collect();
         assert_eq!(leftovers.len(), 4, "{leftovers:?}");
+    }
+
+    /// The names of the files in `dir`, sorted.
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A rotation that fails at any step (on Windows another program holds
+    /// one of the files open without delete sharing) undoes the steps
+    /// already taken: the rotated history is untouched, the current file is
+    /// back for the caller to truncate, and no staging file is left behind.
+    #[test]
+    fn a_rotation_that_fails_at_any_step_keeps_every_file() {
+        let line = format!("line 00 {}\n", "x".repeat(21));
+        let history = [(1, "one"), (2, "two"), (3, "three")];
+        let all = ["zebrad.log", "zebrad.log.1", "zebrad.log.2", "zebrad.log.3"];
+        for failing in [
+            "zebrad.log",
+            "zebrad.log.3",
+            "zebrad.log.2",
+            "zebrad.log.1",
+            "zebrad.log.rotating",
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = RotatingLogConfig {
+                path: dir.path().join("zebrad.log"),
+                max_bytes: 100,
+                keep: 3,
+            };
+            let rotated = |n: usize| dir.path().join(format!("zebrad.log.{n}"));
+            for (n, text) in history {
+                fs::write(rotated(n), text).expect("seed a rotated file");
+            }
+            let mut file = RotatingFile::open(config.clone()).expect("open");
+            file.write_line(line.as_bytes()).expect("write");
+            let failing_path = dir.path().join(failing);
+
+            // The first move of `failing` fails. Moving it back, as the undo
+            // does for `zebrad.log.rotating`, works.
+            let failed = Cell::new(false);
+            let rotation = file.rotate_with(|from, to| {
+                if from == failing_path.as_path() && !failed.replace(true) {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "held open by another program",
+                    ))
+                } else {
+                    fs::rename(from, to)
+                }
+            });
+            assert!(rotation.is_err(), "moving {failing} fails the rotation");
+            assert_eq!(
+                fs::read_to_string(&config.path).expect("read"),
+                line,
+                "{failing} failed: zebrad.log"
+            );
+            for (n, text) in history {
+                assert_eq!(
+                    fs::read_to_string(rotated(n)).ok().as_deref(),
+                    Some(text),
+                    "{failing} failed: zebrad.log.{n}"
+                );
+            }
+            assert_eq!(file_names(dir.path()), all, "{failing} failed");
+
+            // Once nothing holds the file, rotating drops only the oldest one.
+            file.rotate().expect("rotate");
+            assert_eq!(fs::read_to_string(&config.path).expect("read"), "");
+            for (n, text) in [(1, line.as_str()), (2, "one"), (3, "two")] {
+                assert_eq!(
+                    fs::read_to_string(rotated(n)).ok().as_deref(),
+                    Some(text),
+                    "{failing} failed, then rotated: zebrad.log.{n}"
+                );
+            }
+            assert_eq!(
+                file_names(dir.path()),
+                all,
+                "{failing} failed, then rotated"
+            );
+        }
+    }
+
+    /// The scenario of the test above on Windows, with the file really held:
+    /// another program opens `zebrad.log.1` without delete sharing, so every
+    /// rotation fails to move it, and the rotated history stays as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_rotated_file_held_open_keeps_the_rotated_history() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig {
+            path: dir.path().join("zebrad.log"),
+            max_bytes: 100,
+            keep: 3,
+        };
+        let rotated = |n: usize| dir.path().join(format!("zebrad.log.{n}"));
+        let history = [(1, "one"), (2, "two"), (3, "three")];
+        for (n, text) in history {
+            fs::write(rotated(n), text).expect("seed a rotated file");
+        }
+        let _held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(rotated(1))
+            .expect("hold zebrad.log.1 open");
+        let mut file = RotatingFile::open(config.clone()).expect("open");
+        let line = |i: usize| format!("line {i:02} {}\n", "x".repeat(21));
+        for round in 0..3 {
+            // 90 of the 100 bytes, so the next 30-byte line crosses the
+            // limit; after a round the file already holds that line.
+            let fits = if round == 0 { 3 } else { 2 };
+            for i in 0..fits {
+                assert!(matches!(
+                    file.write_line(line(i).as_bytes()).expect("write"),
+                    Written::Plain
+                ));
+            }
+            let written = file.write_line(line(9).as_bytes()).expect("write");
+            assert!(matches!(written, Written::Truncated(_)), "{written:?}");
+            for (n, text) in history {
+                assert_eq!(
+                    fs::read_to_string(rotated(n)).ok().as_deref(),
+                    Some(text),
+                    "round {round}: zebrad.log.{n}"
+                );
+            }
+            file.flush().expect("flush");
+            assert_eq!(
+                fs::read_to_string(&config.path).expect("read"),
+                line(9),
+                "round {round}"
+            );
+        }
+        assert_eq!(
+            file_names(dir.path()),
+            ["zebrad.log", "zebrad.log.1", "zebrad.log.2", "zebrad.log.3"]
+        );
     }
 
     #[test]
