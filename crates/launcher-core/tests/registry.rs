@@ -665,6 +665,46 @@ async fn an_add_whose_node_cannot_run_leaves_the_list_as_it_was() {
     within(fx.registry.shutdown()).await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_whose_zebrad_toml_cannot_be_written_leaves_no_folder_behind() {
+    use std::os::unix::ffi::OsStrExt;
+
+    // zebrad.toml holds its paths as text, so under a launcher folder whose
+    // name is not UTF-8 it cannot be written, after the node's folder is made.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path().join(std::ffi::OsStr::from_bytes(b"zeal-\xff")));
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    within(settings.save_nodes(vec![NodeSpec {
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    }]))
+    .await
+    .expect("the first node");
+    let registry =
+        registry::spawn(config(&paths, nothing_in_use), settings.clone()).expect("registry");
+    let testnet = draft(Network::Testnet, "Testnet");
+    let err = within(registry.add(testnet.clone()))
+        .await
+        .expect_err("zebrad.toml cannot be written");
+    assert!(
+        err.to_string()
+            .contains("could not create the node's files"),
+        "{err}"
+    );
+    assert_eq!(settings.nodes().len(), 1);
+    assert!(
+        !paths.node_folder(&id("zebrad-testnet")).data_dir().exists(),
+        "its folder is gone again"
+    );
+    let planned =
+        launcher_core::nodes::plan_new_node(&testnet, &settings.nodes(), &paths, &nothing_in_use)
+            .expect("plan");
+    assert_eq!(planned.id.as_str(), "zebrad-testnet", "so its id is free");
+    within(registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_node_can_keep_its_chain_in_a_folder_of_the_users_choosing() {
     let fx = fixture().await;

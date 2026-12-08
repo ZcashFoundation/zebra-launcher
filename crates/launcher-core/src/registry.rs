@@ -1164,13 +1164,19 @@ impl Actor {
         // The folder is new: a removed node's folder keeps its id from being
         // planned. Created, and the node's runtime with it, before the list
         // is saved; both go again if either of the next steps fails, so the
-        // list on disk never has a node the registry does not run.
+        // list on disk never has a node the registry does not run. A folder
+        // left half made would keep the id from being planned again.
         let files = spec.paths(&self.config.paths);
         let keys = spec.managed_keys(&self.config.paths);
         let created = files.clone();
         blocking(move || {
-            created.ensure_dirs()?;
-            config::ensure(&created, &keys).map_err(io::Error::other)
+            let made = created
+                .ensure_dirs()
+                .and_then(|()| config::ensure(&created, &keys).map_err(io::Error::other));
+            if made.is_err() {
+                let _ = std::fs::remove_dir_all(created.data_dir());
+            }
+            made
         })
         .await
         .map_err(|err| NodeError::Failed(format!("could not create the node's files: {err}")))?;
