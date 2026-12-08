@@ -18,8 +18,8 @@
 #
 # Every bundle type expected for the target must be present exactly once.
 #
-# With --raw, also copies the compiled launcher and all three zebrad sidecars
-# into DIR/raw under their runtime names for development bundles.
+# With --raw, also copies the compiled launcher and all three sidecars into
+# DIR/raw under their runtime names for development bundles.
 #
 # Usage: scripts/collect-bundles.sh --target TRIPLE --out DIR [--version X.Y.Z]
 #                                   [--require-updater-sigs] [--raw]

@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Install smoke test for a Linux bundle, run by bundle.yml in the ubuntu:22.04
-# container: checks all three channel sidecars and the offline documentation,
-# then starts the launcher under Xvfb with a fresh home directory whose first
-# run is complete. After letting it run, checks that it was still running when
-# stopped, that its log says the bundled zebrad started, and that no zebrad is
-# left over.
+# container: checks all three channel sidecars and offline documentation, then
+# starts the launcher under Xvfb with a fresh home directory whose first run is
+# complete. After letting it run, checks that it was still running when stopped,
+# that its log says the bundled zebrad started, and that no zebrad is left over.
 #
 #   --deb      checks the installed package, then runs /usr/bin/zeal-app
 #   --appimage PATH extracts a scratch copy to check its contents, then runs it
@@ -140,13 +139,12 @@ else
     failed=true
 fi
 
-# The launcher stops zebrad when it exits (PDEATHSIG /
-# graceful stop). A sidecar that exited but was orphaned stays a zombie in a
-# container whose PID 1 does not reap children; it no longer runs, so only live
-# processes count.
-live_sidecars() {
+# The launcher stops zebrad when it exits (PDEATHSIG / graceful stop). A
+# zebrad that exited but was orphaned stays a zombie in a container whose PID 1
+# does not reap children; it no longer runs, so only live processes count.
+live_zebrad() {
     local pid state
-    for pid in $(pgrep -f 'zeal-zebrad' || true); do
+    for pid in $(pgrep -f zeal-zebrad || true); do
         state="$(ps -o stat= -p "${pid}" 2>/dev/null || true)"
         case "${state}" in
             "" | Z*) ;;
@@ -155,14 +153,14 @@ live_sidecars() {
     done
 }
 for _ in $(seq 1 15); do
-    [ -z "$(live_sidecars)" ] && break
+    [ -z "$(live_zebrad)" ] && break
     sleep 1
 done
-mapfile -t leftover < <(live_sidecars)
+mapfile -t leftover < <(live_zebrad)
 if [ "${#leftover[@]}" -gt 0 ]; then
     echo "::error::a zeal-zebrad process outlived the launcher by 15 s"
     for pid in "${leftover[@]}"; do ps -o pid=,stat=,args= -p "${pid}" || true; done
-    pkill -KILL -f 'zeal-zebrad' || true
+    pkill -KILL -f zeal-zebrad || true
     failed=true
 fi
 
