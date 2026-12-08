@@ -862,10 +862,11 @@ impl<'a> Facts<'a> {
         ))
     }
 
-    // Rule 15.
+    // Rule 15. Only a crash: the supervisor never retries the other classes, so a run after
+    // one of them was started by the user (or by Configure's rollback), not restarted.
     fn restarted_after_crash(&self) -> Option<Verdict> {
         let exit = self.status().last_exit.as_ref()?;
-        if exit.requested || exit.class == ExitClass::Clean || self.started_at()? <= exit.at {
+        if exit.requested || exit.class != ExitClass::Crash || self.started_at()? <= exit.at {
             return None;
         }
         if self.now().duration_since(exit.at).ok()? > RECENT_CRASH {
@@ -2480,6 +2481,29 @@ mod tests {
             ..exit(ExitClass::Crash, Some(101), 0, false)
         });
         assert_eq!(scene.verdict().rule, 17);
+    }
+
+    #[test]
+    fn rule_15_not_after_an_exit_that_is_never_retried() {
+        // Configure's rollback after zebrad rejected a new file, or Start pressed after a
+        // port, lock or spawn failure: the supervisor gave up on that exit and the user
+        // started zebrad again. Nothing crashed and nothing restarted on its own.
+        for (class, code) in [
+            (ExitClass::ConfigError, Some(1)),
+            (ExitClass::EosHalt, None),
+            (ExitClass::DbLocked, Some(1)),
+            (ExitClass::PortInUse, None),
+            (ExitClass::SpawnFailed, None),
+        ] {
+            let mut scene = Scene::syncing(600);
+            scene.status.started_at = Some(t(0));
+            scene.status.last_exit = Some(ExitInfo {
+                at: t(0) - Duration::from_secs(5),
+                ..exit(class, code, 0, false)
+            });
+            let verdict = scene.verdict();
+            assert_eq!(verdict.rule, 17, "{class:?}: {}", verdict.headline);
+        }
     }
 
     #[test]
