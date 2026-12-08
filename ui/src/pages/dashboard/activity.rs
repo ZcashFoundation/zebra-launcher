@@ -15,7 +15,7 @@ use crate::{
     app::Tab,
     components::log_insights::{RecentProblems, ThisRun},
     format::{relative, rough_duration},
-    stats_history::{Sample, is_connected},
+    stats_history::{Sample, StatsHistory, is_connected},
 };
 
 use super::{Dash, Icon};
@@ -52,6 +52,16 @@ pub fn no_peers_for(samples: &[Sample], now: SystemTime) -> Option<Duration> {
         .find(|sample| sample.peers > 0)
         .map_or(samples[0].at, |sample| sample.at);
     Some(now.duration_since(since).unwrap_or(Duration::ZERO))
+}
+
+/// [`no_peers_for`] over the samples of the run that began at `started_at`, as rule 8 counts
+/// it: an earlier run's last peer would add the downtime between the runs.
+pub fn run_no_peers_for(
+    history: &StatsHistory,
+    started_at: Option<SystemTime>,
+    now: SystemTime,
+) -> Option<Duration> {
+    no_peers_for(history.window_from(None, started_at, now), now)
 }
 
 fn peer_count(peers: u32) -> String {
@@ -257,9 +267,10 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
         let now = state.now.get();
         let latest = dash.latest.get();
         let metrics = dash.metrics.get();
+        let started_at = state.node().status.with(|status| status.started_at);
         let (no_peers_for, no_inbound) = state.node().history.with(|history| {
             (
-                no_peers_for(history.window(None, now), now),
+                run_no_peers_for(history, started_at, now),
                 latest.is_some_and(|sample| sample.at_tip())
                     && history.no_inbound_over(Some(NO_INBOUND_OVER), now),
             )
@@ -385,7 +396,7 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use launcher_types::PeerInfo;
+    use launcher_types::{NodeStats, PeerInfo};
 
     use super::*;
 
@@ -421,6 +432,53 @@ mod tests {
             "never had a peer: since the first sample"
         );
         assert_eq!(no_peers_for(&[sample(0, 0), sample(100, 2)], now), None);
+    }
+
+    #[test]
+    fn time_without_peers_counts_this_run_only() {
+        let stats = |secs: u64, peers: u32| NodeStats {
+            best: None,
+            height: 100,
+            estimated_height: 200,
+            verification_progress: 0.5,
+            peers,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "7.0.0".into(),
+            last_error: None,
+            eos: None,
+            updated_at: at(secs),
+        };
+        // The last run had 8 peers until it stopped at 600 s; the node started again 2 h
+        // later and has no peer yet.
+        let mut history = StatsHistory::default();
+        for secs in (0..=600).step_by(5) {
+            history.push(&stats(secs, 8));
+        }
+        history.push(&stats(7800, 0));
+        history.push(&stats(7805, 0));
+        let started = Some(at(7795));
+        let now = at(7805);
+        let since = run_no_peers_for(&history, started, now);
+        assert_eq!(since, Some(Duration::from_secs(5)));
+        let caption = peers_caption(&PeersFacts {
+            peers: Some(0),
+            no_peers_for: since,
+            running: true,
+            ..PeersFacts::default()
+        });
+        assert_eq!(caption, (Icon::Warning, "No peers connected".to_owned()));
+        // Still none 90 s into the run: counted from the run's first sample.
+        history.push(&stats(7890, 0));
+        assert_eq!(
+            run_no_peers_for(&history, started, at(7890)),
+            Some(Duration::from_secs(90))
+        );
+        // Without a run start, the whole history counts.
+        assert_eq!(
+            run_no_peers_for(&history, None, at(7890)),
+            Some(Duration::from_secs(7290))
+        );
     }
 
     #[test]
