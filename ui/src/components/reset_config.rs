@@ -56,8 +56,10 @@ pub fn ResetConfigButton(
         spawn_local(async move {
             let result = match api::reset_config(&id).await {
                 Ok(document) => {
-                    let message =
-                        format!("Reset. The previous file is kept as {}.bak.", document.path);
+                    let message = format!(
+                        "Reset. The previous file is kept as {}.before-reset.",
+                        document.path
+                    );
                     node.config_changed.update(|n| *n += 1);
                     Ok(message)
                 }
@@ -101,8 +103,8 @@ pub fn ResetConfigButton(
                 <div class="reset-confirm banner banner-warn" role="alert">
                     <p>
                         "This removes every key you added to zebrad.toml and keeps only the ones the launcher manages. The current file is kept as "
-                        <code>"zebrad.toml.bak"</code>
-                        ", replacing an earlier backup."
+                        <code>"zebrad.toml.before-reset"</code>
+                        ", replacing the one an earlier reset kept. Saves leave it alone, so you can take settings back from it."
                     </p>
                     <div class="buttons">
                         <button

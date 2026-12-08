@@ -152,6 +152,12 @@ impl NodePaths {
         self.config_dir.join("zebrad.toml.bak")
     }
 
+    /// The `zebrad.toml` a reset to the managed defaults replaced, kept so
+    /// the user can take settings back from it; saves leave it alone.
+    pub fn zebrad_config_before_reset(&self) -> PathBuf {
+        self.config_dir.join("zebrad.toml.before-reset")
+    }
+
     /// The `zebrad.toml` a config change was writing when the launcher
     /// stopped, kept when the next launch restores the previous one so the
     /// edit is not lost.
@@ -218,6 +224,7 @@ mod tests {
         let all = [
             node.zebrad_config(),
             node.zebrad_config_backup(),
+            node.zebrad_config_before_reset(),
             node.zebrad_config_abandoned(),
             node.pending_apply_marker(),
             paths.settings_file(),
@@ -250,6 +257,7 @@ mod tests {
         for path in [
             node.zebrad_config(),
             node.zebrad_config_backup(),
+            node.zebrad_config_before_reset(),
             node.zebrad_config_abandoned(),
             node.pending_apply_marker(),
             node.pidfile(),

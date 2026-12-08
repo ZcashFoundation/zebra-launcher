@@ -469,8 +469,9 @@ Applying an edit:
 
 `reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one
-`config::ensure` creates, keeping the old file as the same `zebrad.toml.bak`, and returns
-the new `ConfigDocument`. It runs only while zebrad is `Stopped` or `Failed`, holding the
+`config::ensure` creates, keeping the old file as `zebrad.toml.before-reset` (only the next
+reset replaces it, so the saves that put settings back keep it), and returns the new
+`ConfigDocument`. It runs only while zebrad is `Stopped` or `Failed`, holding the
 data-change gate (see below) so zebrad cannot start meanwhile, and refuses while an apply
 is in flight. A marker an apply left behind (its rollback or commit failed) is recovered
 first, as at launch, by the next reset or apply, so neither is refused until a relaunch.

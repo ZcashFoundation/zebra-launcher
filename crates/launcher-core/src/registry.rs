@@ -628,8 +628,8 @@ impl RegistryHandle {
     }
 
     /// Replaces the node's `zebrad.toml` with a fresh minimal file holding only the managed
-    /// keys ([`config::reset`]), keeping the old file as `zebrad.toml.bak`, and returns the
-    /// new document. Only while the node is stopped or failed: it holds the node's data and
+    /// keys ([`config::reset`]), keeping the old file as `zebrad.toml.before-reset`, and returns
+    /// the new document. Only while the node is stopped or failed: it holds the node's data and
     /// config permits, so zebrad cannot start in the middle and no apply runs. A change an
     /// apply could not finish is undone first ([`config::recover_leftover`]). The new file
     /// has no `network.cache_dir` of the user's, so a node that kept its own

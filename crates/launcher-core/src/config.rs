@@ -627,13 +627,15 @@ pub fn begin_apply_with_managed(
 /// Replaces `zebrad.toml` with a fresh minimal managed file (the one [`ensure`]
 /// creates when there is none) and returns it with its token.
 ///
-/// The current file, if any, is kept as `zebrad.toml.bak`, the backup
-/// [`begin_apply`] keeps too, so a reset can be undone by hand. The bytes are
-/// copied unchanged, so an unparsable or non-UTF-8 file is backed up as well.
-/// Refused with [`ConfigError::ApplyInProgress`] while an apply is pending
-/// (its marker exists), because the backup is the file a [`recover`] would
-/// restore. The caller makes sure no zebrad is running and no apply runs at
-/// the same time.
+/// The current file, if any, is kept as `zebrad.toml.before-reset`
+/// ([`NodePaths::zebrad_config_before_reset`]), so a reset can be undone by
+/// hand; only the next reset replaces it, not the saves that put settings
+/// back one at a time (they keep `zebrad.toml.bak`). The bytes are copied
+/// unchanged, so an unparsable or non-UTF-8 file is kept as well. Refused
+/// with [`ConfigError::ApplyInProgress`] while an apply is pending (its
+/// marker exists), because a [`recover`] would put that apply's previous
+/// file back over the reset one. The caller makes sure no zebrad is running
+/// and no apply runs at the same time.
 pub fn reset(paths: &NodePaths, keys: &ManagedKeys) -> Result<ConfigDocument, ConfigError> {
     if paths.pending_apply_marker().exists() {
         return Err(ConfigError::ApplyInProgress);
@@ -642,12 +644,12 @@ pub fn reset(paths: &NodePaths, keys: &ManagedKeys) -> Result<ConfigDocument, Co
     let config = paths.zebrad_config();
     fs::create_dir_all(paths.config_dir())?;
     match fs::read(&config) {
-        Ok(current) => fsutil::write_atomic(&paths.zebrad_config_backup(), &current)?,
+        Ok(current) => fsutil::write_atomic(&paths.zebrad_config_before_reset(), &current)?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
     fsutil::write_atomic(&config, text.as_bytes())?;
-    tracing::info!(backup = %paths.zebrad_config_backup().display(), "reset zebrad.toml to the managed defaults");
+    tracing::info!(kept = %paths.zebrad_config_before_reset().display(), "reset zebrad.toml to the managed defaults");
     // What `read` would return, from the text just written.
     Ok(ConfigDocument {
         token: token(text.as_bytes()),
@@ -1284,16 +1286,51 @@ tx_cost_limit = 1000
         assert_eq!(doc, read(&paths).expect("read"));
         assert_eq!(doc.path, paths.zebrad_config().display().to_string());
         assert_eq!(
-            fs::read_to_string(paths.zebrad_config_backup()).expect("backup"),
+            fs::read_to_string(paths.zebrad_config_before_reset()).expect("kept"),
             user
         );
         assert_eq!(
             files(paths.config_dir()),
-            ["zebrad.toml", "zebrad.toml.bak"]
+            ["zebrad.toml", "zebrad.toml.before-reset"]
         );
         // The result is what ensure keeps.
         ensure(&paths, &keys).expect("ensure");
         assert_eq!(read(&paths).expect("read").token, doc.token);
+    }
+
+    /// After a reset, the user puts settings back one at a time from the file the reset
+    /// replaced, saving after each: a save must not replace the reset's copy of that file.
+    #[test]
+    fn a_save_after_a_reset_keeps_the_file_from_before_the_reset() {
+        let (_dir, paths, keys) = setup();
+        ensure(&paths, &keys).expect("ensure");
+        let custom = format!(
+            "{}\n# my settings\n[mempool]\ntx_cost_limit = 1\n",
+            read(&paths).expect("read").text
+        );
+        fs::write(paths.zebrad_config(), &custom).expect("customize");
+        let minimal = reset(&paths, &keys).expect("reset");
+
+        let one_back = format!("{}\n[mempool]\ntx_cost_limit = 1\n", minimal.text);
+        begin_apply(&paths, &one_back, &minimal.token)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        let kept: Vec<String> = files(paths.config_dir())
+            .into_iter()
+            .filter(|name| {
+                fs::read_to_string(paths.config_dir().join(name))
+                    .ok()
+                    .as_ref()
+                    == Some(&custom)
+            })
+            .collect();
+        assert_eq!(kept, ["zebrad.toml.before-reset"]);
+        // The rollback slot holds the file the save replaced.
+        assert_eq!(
+            fs::read_to_string(paths.zebrad_config_backup()).expect("backup"),
+            minimal.text
+        );
     }
 
     #[test]
@@ -1309,7 +1346,7 @@ tx_cost_limit = 1000
         fs::write(paths.zebrad_config(), &broken).expect("write");
         reset(&paths, &keys).expect("reset broken");
         assert_eq!(
-            fs::read(paths.zebrad_config_backup()).expect("backup"),
+            fs::read(paths.zebrad_config_before_reset()).expect("kept"),
             broken
         );
         validate(&read(&paths).expect("read").text).expect("valid");

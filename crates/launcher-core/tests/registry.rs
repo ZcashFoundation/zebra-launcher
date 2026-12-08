@@ -1905,7 +1905,7 @@ async fn resetting_the_config_after_a_failed_rollback_undoes_that_change_first()
     assert_eq!(document, config::read(&files).expect("read"));
     assert!(!files.pending_apply_marker().exists());
     assert_eq!(
-        fs::read_to_string(files.zebrad_config_backup()).expect("backup"),
+        fs::read_to_string(files.zebrad_config_before_reset()).expect("kept"),
         good
     );
     assert_eq!(
@@ -1955,8 +1955,8 @@ async fn resetting_the_config_of_a_node_that_kept_its_peer_cache_gives_it_its_ow
     );
     assert!(document.text.contains("cache_dir"), "{}", document.text);
     assert!(
-        fs::read_to_string(files.zebrad_config_backup())
-            .expect("backup")
+        fs::read_to_string(files.zebrad_config_before_reset())
+            .expect("kept")
             .contains("/srv/peers")
     );
     assert_eq!(settings.nodes()[0].peer_cache, PeerCache::Own);

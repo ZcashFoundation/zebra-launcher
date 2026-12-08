@@ -9,7 +9,7 @@
 //! keep the draft.
 //!
 //! "Reset to managed defaults" (only while zebrad is stopped or failed) replaces the file with
-//! the launcher's minimal one, keeping the old file as `zebrad.toml.bak`.
+//! the launcher's minimal one, keeping the old file as `zebrad.toml.before-reset`.
 
 use std::time::Duration;
 

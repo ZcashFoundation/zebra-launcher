@@ -213,8 +213,8 @@ pub async fn read_config(
 }
 
 /// Replaces the node's `zebrad.toml` with a fresh minimal file holding only
-/// the managed keys, keeping the old file as `zebrad.toml.bak`, and returns
-/// the new document ([`launcher_core::registry::RegistryHandle::reset_config`]).
+/// the managed keys, keeping the old file as `zebrad.toml.before-reset`, and
+/// returns the new document ([`launcher_core::registry::RegistryHandle::reset_config`]).
 /// Only while the node is stopped or failed: it holds the same gate as the
 /// data changes, so zebrad cannot start in the middle, and refuses while a
 /// configuration change is being applied.
