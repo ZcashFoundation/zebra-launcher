@@ -273,11 +273,13 @@ impl Detector {
 const LIGHTWALLETD_TARGET: &str = "zebra_rpc::lightwalletd::server";
 
 /// Whether an error message is the OS's "address in use": `os error 98` on
-/// Linux, 48 on macOS and 10048 on Windows.
+/// Linux, 48 on macOS and 10048 on Windows. An io::Error's `Debug` text names
+/// the kind, `kind: AddrInUse`, which is the only part that is not localized on
+/// Windows.
 fn is_address_in_use(message: &str) -> bool {
-    message.contains("Address already in use")
-        || message.contains("address already in use")
+    message.contains("already in use")
         || message.contains("(os error 10048)")
+        || message.contains("kind: AddrInUse")
 }
 
 fn detect_stdout(target: &str, level: LogLevel, message: &str) -> Option<LogEvent> {
@@ -334,7 +336,7 @@ fn classify_panic(message: &str) -> LogEvent {
     let message = message.to_string();
     if message.contains("Database likely already open") {
         LogEvent::DbLocked { message }
-    } else if message.contains("already in use") {
+    } else if is_address_in_use(&message) {
         LogEvent::PortInUse { message }
     } else if message.contains("Zebra refuses to run") {
         LogEvent::EosHalt { message }
@@ -559,6 +561,39 @@ mod tests {
         // The detector is back to normal afterwards.
         let other = parse_line(3, LogStream::Stderr, "stack backtrace:");
         assert_eq!(detector.detect(&other), None);
+    }
+
+    /// zebrad panics with the io::Error's `Debug` (P2P, health) or `Display`
+    /// (metrics) text. On Windows neither says "already in use", and the
+    /// `Debug` message is in the system's language.
+    #[test]
+    fn a_windows_address_in_use_panic_is_port_in_use() {
+        let messages = [
+            "Opening Zcash network protocol listener [::]:8233 failed: Os { code: 10048, kind: AddrInUse, message: \"Only one usage of each socket address (protocol/network address/port) is normally permitted.\" }. Hint: Check if another zebrad or zcashd process is running. Try changing the network listen_addr in the Zebra config.",
+            "Opening health endpoint listener 127.0.0.1:8080 failed: Os { code: 10048, kind: AddrInUse, message: \"Only one usage of each socket address (protocol/network address/port) is normally permitted.\" }. Hint: Check if another zebrad is running, or change the health listen_addr in the config.",
+            "Opening metrics endpoint listener 127.0.0.1:19999 failed: FailedToCreateHTTPListener(\"Only one usage of each socket address (protocol/network address/port) is normally permitted. (os error 10048)\"). Hint: Check if another zebrad is running, or change the metrics endpoint_addr in the config.",
+            "Opening health endpoint listener 127.0.0.1:8080 failed: Os { code: 10048, kind: AddrInUse, message: \"Normalerweise darf jede Socketadresse (Protokoll, Netzwerkadresse oder Anschluss) nur jeweils einmal verwendet werden.\" }. Hint: Check if another zebrad is running, or change the health listen_addr in the config.",
+        ];
+        for text in messages {
+            let mut detector = Detector::new();
+            let header = parse_line(
+                1,
+                LogStream::Stderr,
+                "thread 'tokio-rt-worker' (4242) panicked at zebrad\\src\\components\\health.rs:132:14:",
+            );
+            assert_eq!(detector.detect(&header), None);
+            let event = detector.detect(&parse_line(2, LogStream::Stderr, text));
+            assert!(
+                matches!(event, Some(LogEvent::PortInUse { .. })),
+                "{text}: {event:?}"
+            );
+            let cause = event.as_ref().and_then(classify_event);
+            // 0xC0000409, the abort exit code of a Windows process.
+            assert_eq!(
+                classify_exit(Some(-1_073_740_791), cause),
+                ExitClass::PortInUse
+            );
+        }
     }
 
     #[test]
