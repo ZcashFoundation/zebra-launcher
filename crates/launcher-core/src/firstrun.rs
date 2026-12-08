@@ -578,7 +578,15 @@ fn delete_state_dir(
         return Err(refuse());
     }
     let trash = trash_dir(state_dir);
-    empty_trash(&trash, allowed_roots)?;
+    empty_trash(&trash, allowed_roots).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "could not delete {}, which an earlier deletion left: {err}",
+                trash.display()
+            ),
+        )
+    })?;
     let is_link = match fs::symlink_metadata(state_dir) {
         Ok(meta) => meta.file_type().is_symlink(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -1132,18 +1140,26 @@ mod tests {
         }
 
         let deleted = delete_node_data(&state, &[root.as_path()], &SizeCache::default());
+        let gone = fs::symlink_metadata(&state).map_err(|err| err.kind()).err();
+        // zebrad makes a new state.
+        write_file(&state.join("v27/mainnet/a.sst"), 1);
+        let again = delete_node_data(&state, &[root.as_path()], &SizeCache::default());
         unlock();
         deleted.expect_err("the locked files stay");
-        // zebrad finds no state, so the next start syncs from scratch
-        // instead of failing on a chain with files missing.
+        // zebrad found no state, so its start synced from scratch instead of
+        // failing on a chain with files missing.
         assert_eq!(
-            fs::symlink_metadata(&state).map_err(|err| err.kind()).err(),
+            gone,
             Some(io::ErrorKind::NotFound),
             "no partly deleted state is left where zebrad looks"
         );
+        // While the rest cannot be deleted, neither is the new state, and
+        // the error says where the rest is.
+        let err = again.expect_err("the locked files are still there");
+        assert!(err.to_string().contains("state.deleting"), "{err}");
+        assert!(state.join("v27/mainnet/a.sst").exists());
 
-        // The next deletion takes what was left, with the new state.
-        write_file(&state.join("v27/mainnet/a.sst"), 1);
+        // Once it can be, the next deletion takes it with the new state.
         delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
         assert!(!state.exists());
         assert!(!root.join("state.deleting").exists());
