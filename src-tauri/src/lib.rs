@@ -1,7 +1,8 @@
 //! Zeal: a thin Tauri 2 layer over `launcher-core`.
 //!
 //! Startup (in [`run`]'s setup hook): resolve the per-user directories,
-//! start the launcher log, roll back an interrupted config change of the
+//! start the launcher log, make sure no other Zeal runs on them
+//! ([`launcher_core::instance`]), roll back an interrupted config change of the
 //! first node, load the settings and the node list, start the node registry
 //! (each node's supervisor, RPC monitor, metrics poller and resource sampler,
 //! with its managed `zebrad.toml` keys brought up to date) and the computer's
@@ -25,6 +26,7 @@ use launcher_core::{
     config,
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
+    instance::{self, ClaimError},
     pidfile::StaleProcess,
     registry::{self, NodeHandle, RegistryConfig, StartError},
     resources::MachineSampler,
@@ -47,6 +49,8 @@ const STDIN_CLOSE_ENV: &str = "LAUNCHER_STDIN_CLOSE";
 enum StartupError {
     #[error(transparent)]
     Paths(#[from] paths::PathsError),
+    #[error(transparent)]
+    AlreadyRunning(ClaimError),
     #[error("could not load the launcher settings: {0}")]
     Settings(#[from] launcher_core::settings::SettingsError),
     #[error("could not start the nodes' supervisors: {0}")]
@@ -57,6 +61,8 @@ enum StartupError {
 pub fn run() {
     let app = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.
+        // Without a session D-Bus on Linux it lets the second launch run, and the
+        // instance lock taken in `start` refuses it instead.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
@@ -246,6 +252,18 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         "Zeal starting"
     );
 
+    // Before anything is read: a second Zeal would run the same nodes.
+    let instance = match instance::claim(&paths, instance::HANDOFF).await {
+        Ok(lock) => Some(lock),
+        Err(err @ ClaimError::AlreadyRunning { .. }) => {
+            return Err(StartupError::AlreadyRunning(err));
+        }
+        Err(err) => {
+            tracing::warn!(%err, "could not make sure no other Zeal is running");
+            None
+        }
+    };
+
     // Before the settings are read: migrating a single-node launcher's
     // settings reads the P2P port from the first node's zebrad.toml. The
     // registry checks every node again.
@@ -285,7 +303,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
     Ok(AppState::new(
-        paths, registry, settings, sizes, machine, herd,
+        paths, registry, settings, sizes, machine, herd, instance,
     ))
 }
 

@@ -88,6 +88,12 @@ impl Paths {
         self.config_dir.join("launcher.json")
     }
 
+    /// The lock a running Zeal holds, so a second one on the same
+    /// directories refuses to start; see [`crate::instance`].
+    pub fn instance_lock(&self) -> PathBuf {
+        self.config_dir.join("zeal.lock")
+    }
+
     /// Where the zebrad sidecar is copied when the launcher runs from a read-only
     /// or transient location such as an AppImage mount.
     pub fn sidecar_dir(&self) -> PathBuf {

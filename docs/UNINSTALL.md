@@ -11,7 +11,7 @@ The app identifier is `org.zfnd.zeal`.
 | --- | --- |
 | Chain state (default) | `<app_local_data_dir>/state`, or the data dir you chose at first run |
 | RPC cookie | `<app_local_data_dir>/rpc` |
-| `zebrad.toml`, `launcher.json` | `<app_config_dir>` |
+| `zebrad.toml`, `launcher.json`, `zeal.lock` (held while Zeal runs) | `<app_config_dir>` |
 | Logs (`launcher.<date>.log`, `zebrad.log`) | `<app_log_dir>` |
 | Each node added later: its `zebrad.toml`, cookie, `zebrad.log` and default chain state | `<app_local_data_dir>/nodes/<id>` |
 

@@ -548,9 +548,15 @@ Show / second launch (single-instance) / macOS dock -> show + focus the window
 - The exit flow (`src-tauri/src/exit.rs`) runs once, guarded by atomics: a second exit
   request passes through once the shutdown finished; `RunEvent::Exit` blocks on the
   shutdown as a last resort.
-- If startup fails (paths, settings, supervisor), the window is hidden and a native error
-  dialog names the error and the log directory; dismissing it exits with code 1, and so
-  does a dialog that could not be shown or got no answer within 60 s. A
+- One Zeal runs per user. The single-instance plugin hands a second launch to the
+  running Zeal, which shows its window. On Linux the plugin needs a session D-Bus and
+  lets the second launch run without one, so startup also takes an exclusive lock on
+  `<config>/zeal.lock` (`launcher_core::instance`) before it reads anything, and refuses
+  to start while another Zeal holds it. A restart waits up to 5 s for the old Zeal to let go.
+- If startup fails (paths, another Zeal running, settings, supervisor), the window is
+  hidden and a native error dialog names the error and the log directory; dismissing it
+  exits with code 1, and so does a dialog that could not be shown or got no answer within
+  60 s. A
   `zebrad.toml` that cannot be updated is not fatal: zebrad reports it and the editor can
   fix it. Nor is a node's `zebrad.log` that cannot be opened: that node's output stays in
   memory only, and its log's first line says why.
