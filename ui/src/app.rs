@@ -283,10 +283,12 @@ impl AppState {
         self.selected.get()
     }
 
-    /// The node with `id`, untracked.
+    /// The node with `id`, untracked ([`event_target`]).
     pub fn find(&self, id: &NodeId) -> Option<NodeState> {
-        self.nodes
-            .with_untracked(|nodes| nodes.iter().copied().find(|node| node.id() == *id))
+        let loaded = self.nodes_loaded.get_untracked();
+        self.nodes.with_untracked(|nodes| {
+            event_target(loaded, nodes.iter().map(NodeState::id), id).map(|index| nodes[index])
+        })
     }
 
     /// Whether the backend runs several nodes, tracked: the sidebar then replaces the tab bar.
@@ -479,6 +481,18 @@ impl AppState {
                 .with(|info| info.as_ref().and_then(|info| info.health_failure.clone()))
         })
     }
+}
+
+/// Which of the nodes with `ids` is the one with `id`: none before the backend's list arrived
+/// (`loaded`). Until then the only node is the placeholder, whose id is a guess
+/// (`zebrad-mainnet`) that another node may carry; the first list hands the placeholder to
+/// the first node whatever its id, so an event kept in it would show under another node. A
+/// node's snapshots are read after the list, so what is dropped here is covered.
+fn event_target(loaded: bool, mut ids: impl Iterator<Item = NodeId>, id: &NodeId) -> Option<usize> {
+    if !loaded {
+        return None;
+    }
+    ids.position(|known| known == *id)
 }
 
 /// For each node of the backend's list (`new`, its ids in order), the index in `current` of
@@ -1180,6 +1194,22 @@ mod tests {
             ),
             [Some(0)]
         );
+    }
+
+    #[test]
+    fn an_event_before_the_node_list_goes_nowhere() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let (main, test) = (id("zebrad-mainnet"), id("zebrad-testnet"));
+        // The placeholder carries the id `zebrad-mainnet`, but the first node may be
+        // `zebrad-testnet` and the Mainnet node another: its events must not fill the
+        // placeholder, which the first list hands to the first node.
+        assert_eq!(event_target(false, [main.clone()].into_iter(), &main), None);
+        // Once the list arrived, an event goes to the node with its id.
+        assert_eq!(
+            event_target(true, [test.clone(), main.clone()].into_iter(), &main),
+            Some(1)
+        );
+        assert_eq!(event_target(true, [test].into_iter(), &main), None);
     }
 
     #[test]
