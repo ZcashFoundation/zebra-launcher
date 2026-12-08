@@ -101,11 +101,7 @@ pub fn init(log_file: &Path) -> Result<mpsc::Receiver<RoutedNote>, LoggingError>
         .with(notes_layer)
         .try_init()?;
 
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        tracing::error!(%info, "the launcher panicked");
-        previous(info);
-    }));
+    launcher_core::panics::install_hook();
     Ok(notes_rx)
 }
 
@@ -341,17 +337,13 @@ mod tests {
             tracing::warn!(target: "zeal::bridge", "could not emit an event");
             tracing::warn!(target: "zeal::bridge::logs", "log channel closed");
             tracing::warn!(target: "zeal::bridges", "a different module");
-            // The panic hook's event: no target, so this module's.
-            tracing::error!("the launcher panicked");
+            // The panic hook's event.
+            tracing::error!(target: "launcher_core::panics", "the launcher panicked");
         });
         assert_eq!(notes.len(), 2, "{notes:?}");
         assert_eq!(notes[0].target, "zeal::bridges");
         assert_eq!(notes[1].level, LogLevel::Error);
-        assert!(
-            notes[1].target.starts_with("zeal::logging"),
-            "{}",
-            notes[1].target
-        );
+        assert_eq!(notes[1].target, "launcher_core::panics");
         assert_eq!(notes[1].message, "the launcher panicked");
     }
 
