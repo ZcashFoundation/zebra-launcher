@@ -505,13 +505,16 @@ fn set_value(doc: &mut DocumentMut, field: &Field, text: &str) -> Result<(), Str
     // hand-edited file can carry one the form rejects, and that must not block the other
     // fields. Only a new value is checked.
     validate(field, text).map_err(|message| format!("{}: {message}", field.path()))?;
-    // Keep the spacing and any comment after the old value.
-    let decor = existing
-        .and_then(Item::as_value)
-        .map(|old| old.decor().clone());
     let mut item = typed_item(field.kind, text)?;
-    if let (Some(decor), Some(new)) = (decor, item.as_value_mut()) {
-        *new.decor_mut() = decor;
+    // An old value is replaced in place, keeping the spacing and any comment after it: an
+    // `insert` would also reset the key's own formatting, which holds the comment lines,
+    // blank lines and indentation above it.
+    if let Some(old) = table.get_mut(field.key).and_then(Item::as_value_mut)
+        && let Some(new) = item.as_value_mut()
+    {
+        *new.decor_mut() = old.decor().clone();
+        std::mem::swap(old, new);
+        return Ok(());
     }
     table.insert(field.key, item);
     Ok(())
@@ -1384,6 +1387,28 @@ peerset_initial_target_size = 40
 [zcashd_compat]
 enabled = false
 "
+        );
+    }
+
+    #[test]
+    fn a_changed_key_keeps_the_comments_and_spacing_above_it() {
+        let original =
+            "[mempool]\n# raised for my exchange node\n\n  tx_cost_limit = 100000000 # note\n";
+        let mut form = parse_config(original).expect("parses").form;
+        form.set(("mempool", "tx_cost_limit"), Some("120000000".to_owned()));
+        assert_eq!(
+            render_config(original, &form).expect("renders"),
+            "[mempool]\n# raised for my exchange node\n\n  tx_cost_limit = 120000000 # note\n"
+        );
+
+        let original = "[sync]\nparallel_cpu_threads = 4\n\n# fewer for my slow link\n\
+                        download_concurrency_limit = 10\n";
+        let mut form = parse_config(original).expect("parses").form;
+        form.set(("sync", "download_concurrency_limit"), Some("8".to_owned()));
+        assert_eq!(
+            render_config(original, &form).expect("renders"),
+            "[sync]\nparallel_cpu_threads = 4\n\n# fewer for my slow link\n\
+             download_concurrency_limit = 8\n"
         );
     }
 
