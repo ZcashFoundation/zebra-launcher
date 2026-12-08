@@ -51,8 +51,8 @@ pub enum Notice {
     NotStarted(String),
     RolledBack(String),
     /// The file was re-read because it changed on disk; `kept` says whether the draft was kept
-    /// as it was (it is edited as text, or holds more than form values) or its field edits were
-    /// put back on top of the fresh file.
+    /// as it was (it is edited as text, holds more than form values, or the fresh file is not
+    /// TOML) or its field edits were put back on top of the fresh file.
     Conflict {
         kept: bool,
     },
@@ -65,8 +65,9 @@ enum Reload {
     /// The fresh file replaces the draft.
     Replace,
     /// The draft stays as it is; only the saved file (and its token) is refreshed: after a
-    /// rollback, or when the draft holds anything a field edit cannot put back (it is edited as
-    /// text, or carries a comment, an unknown key or other text edit).
+    /// rollback, when the draft holds anything a field edit cannot put back (it is edited as
+    /// text, or carries a comment, an unknown key or other text edit), or when the fresh file is
+    /// not TOML ([`reload_on`]).
     KeepDraft,
     /// The changed fields are set again on top of the fresh file: after a conflict, or when the
     /// file is re-read while the draft is the saved file with the form's edits and nothing more.
@@ -345,6 +346,27 @@ fn reload_override(
     }
 }
 
+/// The reload `mode` asks for, done on a fresh file whose text is `fresh_text`. Field edits are
+/// put back on the fresh file's values, so on a file that is not TOML (saved broken from another
+/// editor) there is nothing to put them back on: the draft is kept as it is instead, and the
+/// next save replaces that file.
+fn reload_on(mode: Reload, fresh_text: &str) -> Reload {
+    if mode == Reload::ReapplyPending && parse_config(fresh_text).is_err() {
+        Reload::KeepDraft
+    } else {
+        mode
+    }
+}
+
+/// The notice planned before the file was read, once the reload has been done (`done`, `None`
+/// when the file was not read): a conflict whose draft was kept as it is says so.
+fn notice_after(notice: Notice, done: Option<Reload>) -> Notice {
+    match (notice, done) {
+        (Notice::Conflict { .. }, Some(Reload::KeepDraft)) => Notice::Conflict { kept: true },
+        (notice, _) => notice,
+    }
+}
+
 /// What a save's outcome means for the draft and the user. Applied, or kept with a zebrad that
 /// has not started with it: the fresh file replaces the draft. Rolled back: the draft stays,
 /// against the restored file. Conflict: the file is re-read around the draft as an edited
@@ -540,7 +562,9 @@ impl ConfigEditor {
             last_edited: RwSignal::new(None),
         };
 
-        spawn_local(editor.reload(Reload::Replace));
+        spawn_local(async move {
+            editor.reload(Reload::Replace).await;
+        });
 
         // Another node's file: read it, replacing the draft, which was the other file's. The
         // same node under another id ([`NodeChange::Renamed`]) is read around a pending draft.
@@ -558,7 +582,9 @@ impl ConfigEditor {
                 NodeChange::Other => {
                     // The last outcome was the other node's.
                     editor.notice.clear();
-                    spawn_local(editor.reload(Reload::Replace));
+                    spawn_local(async move {
+                        editor.reload(Reload::Replace).await;
+                    });
                 }
             }
             shown
@@ -584,7 +610,9 @@ impl ConfigEditor {
                 && !untrack(|| editor.has_invalid_edit())
                 && editor.load.with_untracked(|load| *load == Load::Ready)
             {
-                spawn_local(editor.reload(Reload::Replace));
+                spawn_local(async move {
+                    editor.reload(Reload::Replace).await;
+                });
             }
             tab
         });
@@ -666,18 +694,19 @@ impl ConfigEditor {
     async fn reload_pending(self) {
         let (mode, notice) = self.pending_reload();
         let before = self.saved_text_untracked();
-        self.reload(mode).await;
+        let done = self.reload(mode).await;
         if let Some(notice) = notice
             && self.saved_text_untracked() != before
             && self.load.with_untracked(|load| *load == Load::Ready)
         {
-            self.show_notice(notice);
+            self.show_notice(notice_after(notice, done));
         }
     }
 
-    /// Reads the file again and updates the draft as `mode` says. A failure leaves the draft
-    /// as it is and shows the error.
-    async fn reload(self, mode: Reload) {
+    /// Reads the file again and updates the draft as `mode` says ([`reload_on`] the fresh file),
+    /// and returns the reload done. A failure leaves the draft as it is, shows the error and
+    /// returns `None`.
+    async fn reload(self, mode: Reload) -> Option<Reload> {
         // The panes stay enabled while the file is read (a reload is not a save), so an edit
         // made meanwhile must not be replaced by the fresh file.
         let draft_before = self.draft.get_untracked();
@@ -685,18 +714,19 @@ impl ConfigEditor {
         let result = api::read_config(&asked.1).await;
         // Another node was picked meanwhile, or this one got another id: its own read follows.
         if node_change(&asked, &self.shown_untracked()) != NodeChange::Same {
-            return;
+            return None;
         }
         let fresh = match result {
             Ok(fresh) => fresh,
             Err(error) => {
                 self.load
                     .set(Load::Failed(format!("Could not read zebrad.toml: {error}")));
-                return;
+                return None;
             }
         };
         let edited_meanwhile = self.draft.with_untracked(|draft| *draft != draft_before);
         let mode = reload_override(mode, edited_meanwhile, || self.pending_reload().0);
+        let mode = reload_on(mode, &fresh.text);
         match mode {
             Reload::Replace => {
                 self.document.set(Some(fresh));
@@ -718,6 +748,7 @@ impl ConfigEditor {
             }
         }
         self.load.set(Load::Ready);
+        Some(mode)
     }
 
     /// Drops the file and the draft, which were another node's, until the selected node's file
@@ -853,9 +884,10 @@ impl ConfigEditor {
                 self.keeps_draft()
             });
             if let Some((reload, notice)) = page {
-                if let Some(reload) = reload {
-                    self.reload(reload).await;
-                }
+                let notice = match reload {
+                    Some(reload) => notice_after(notice, self.reload(reload).await),
+                    None => notice,
+                };
                 // Another node may have been picked during the re-read.
                 if node_change(&saved, &self.shown_untracked()) == NodeChange::Same {
                     self.show_notice(notice);
@@ -1401,6 +1433,63 @@ mod tests {
                 (None, Notice::Failed(format!("{kind:?}")))
             );
         }
+    }
+
+    /// A conflict on a draft that is the file with the form's edits puts those edits back on
+    /// top of the fresh file. When another editor saved that file with a TOML error, they cannot
+    /// be put back on it: the draft is kept as it is, and the notice says so rather than "Your
+    /// edits were put back on top of it".
+    #[test]
+    fn a_draft_is_kept_when_the_fresh_file_is_not_toml() {
+        // The real schema: `rpc.parallel_cpu_threads` is a user field.
+        let saved = "[rpc]\nparallel_cpu_threads = 4\n";
+        let values = with(&[(PORT.id(), "8")]);
+        let draft = render_config(saved, &values).expect("renders");
+        assert!(
+            !draft_must_be_kept(
+                false,
+                Some(&values_of(&draft)),
+                saved,
+                &draft,
+                &values,
+                &BTreeMap::new()
+            ),
+            "the test needs a draft whose edits are put back"
+        );
+        let (planned, notice) = after_apply(Err(apply_error(ApplyErrorKind::Conflict)), || false);
+        assert_eq!(planned, Some(Reload::ReapplyPending));
+
+        let broken = "[rpc]\nparallel_cpu_threads = [\n";
+        let done = reload_on(Reload::ReapplyPending, broken);
+        assert_eq!(done, Reload::KeepDraft);
+        assert_eq!(
+            notice_after(notice.clone(), Some(done)),
+            Notice::Conflict { kept: true }
+        );
+
+        // A fresh file that is TOML takes the edits on top.
+        let fresh = "# x\n[rpc]\nparallel_cpu_threads = 2\n";
+        assert_eq!(
+            reload_on(Reload::ReapplyPending, fresh),
+            Reload::ReapplyPending
+        );
+        assert_eq!(
+            notice_after(notice, Some(Reload::ReapplyPending)),
+            Notice::Conflict { kept: false }
+        );
+        // The other reloads, and the other notices, are as planned.
+        assert_eq!(reload_on(Reload::Replace, broken), Reload::Replace);
+        assert_eq!(reload_on(Reload::KeepDraft, broken), Reload::KeepDraft);
+        let rolled_back = Notice::RolledBack("bad port".to_owned());
+        assert_eq!(
+            notice_after(rolled_back.clone(), Some(Reload::KeepDraft)),
+            rolled_back
+        );
+        let saved_notice = Notice::Saved { restarted: true };
+        assert_eq!(
+            notice_after(saved_notice.clone(), Some(Reload::Replace)),
+            saved_notice
+        );
     }
 
     /// The user saves node A, then picks node B while A's zebrad restarts: A's outcome is not
