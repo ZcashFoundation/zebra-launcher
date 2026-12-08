@@ -1187,6 +1187,68 @@ fn a_top_node_that_leaves_does_not_stall_a_herd_still_taking_blocks() {
 }
 
 #[test]
+fn a_node_back_from_a_restart_on_the_block_it_had_is_not_stuck() {
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.run_with(400, |herd, elapsed| {
+        if elapsed % 25 == 0 {
+            herd.grow(&[0, 1]);
+        }
+    });
+    // Stop all for 20 min, then Start all: the nodes come back on the tips they had.
+    for node in &mut herd.nodes {
+        node.phase = Phase::Stopped;
+    }
+    herd.run(1_200);
+    for node in &mut herd.nodes {
+        node.phase = Phase::Running;
+    }
+    herd.run(20);
+    // The first node syncs 3 blocks before the second: the second is just behind.
+    for _ in 0..3 {
+        herd.grow(&[0]);
+    }
+    let view = herd.run(15);
+    assert_eq!(relation(&view, 1), Relation::InAgreement { behind: 3 });
+    assert_ne!(view.node(&id(1)).unwrap().level, Level::Problem);
+}
+
+#[test]
+fn a_node_back_from_a_restart_starts_with_no_failed_probes() {
+    let step = |herd: &mut Harness| {
+        let view = herd.round();
+        herd.mono += Duration::from_secs(5);
+        herd.wall += Duration::from_secs(5);
+        view
+    };
+    // One failed round before the restart, one after: not two in a row.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    herd.grow(&[2]);
+    herd.chain.fail(&id(2), true);
+    step(&mut herd);
+    herd.nodes[2].phase = Phase::Starting;
+    step(&mut herd);
+    herd.nodes[2].phase = Phase::Running;
+    let view = step(&mut herd);
+    assert_ne!(relation(&view, 2), Relation::Unknown);
+
+    // Set aside just before the restart, and answering after it.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    herd.grow(&[2]);
+    herd.chain.fail(&id(2), true);
+    step(&mut herd);
+    let view = step(&mut herd);
+    assert_eq!(relation(&view, 2), Relation::Unknown);
+    herd.nodes[2].phase = Phase::Starting;
+    step(&mut herd);
+    herd.chain.fail(&id(2), false);
+    herd.nodes[2].phase = Phase::Running;
+    let view = step(&mut herd);
+    assert_ne!(relation(&view, 2), Relation::Unknown);
+}
+
+#[test]
 fn the_nodes_order_does_not_matter() {
     let build = |reverse: bool| {
         let mut herd = Harness::new(Network::Mainnet, 4, H);

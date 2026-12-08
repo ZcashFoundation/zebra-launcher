@@ -200,21 +200,27 @@ impl Engine {
                 let new_tip = tip.is_some() && memory.tip.as_ref() != tip.as_ref();
                 match &lane {
                     Lane::Catching(..) | Lane::Near(..) => {
+                        let new_run = !memory.in_run;
                         memory.ran = true;
                         memory.in_run = true;
-                        if new_tip {
-                            if memory.tip.is_some() {
-                                memory.moved_at = Some(now.mono);
-                            }
+                        if new_tip && memory.tip.is_some() {
+                            memory.moved_at = Some(now.mono);
+                        }
+                        // A new run's stall timer starts afresh, even on the block it had: the
+                        // time it was away never reads as stuck.
+                        if new_tip || new_run {
                             memory.tip_since = now.mono;
                             memory.main_at_tip =
                                 top_height.unwrap_or_else(|| tip.as_ref().map_or(0, |t| t.height));
                         }
                     }
                     Lane::Out(why) => {
-                        // A run that ended starts its probation again.
+                        // A run that ended starts its probation, and its count of failed
+                        // probes, again.
                         if !matches!(why, ExcludedWhy::NoStats | ExcludedWhy::NotCounted) {
                             memory.in_run = false;
+                            memory.failed_rounds = 0;
+                            memory.aside_until = None;
                         }
                         memory.seen_at = None;
                         memory.near_since = None;

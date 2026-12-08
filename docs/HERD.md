@@ -644,7 +644,8 @@ Timing rules against false alarms:
   above the highest top seen, or a block a node at the top takes.
 - A node Zeal or the user is restarting is `Excluded { why: Restarting }` until its stats are
   fresh again: it is in no branch's support but still counts in n, so the herd shows Degraded
-  ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split.
+  ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split. Its new run starts its
+  stall timer and its count of failed probes afresh, even back on the block it had.
 - A wake is a round that arrives more than 30 s late by the wall clock. Durations use the
   monotonic clock, which stops during suspend on Linux and macOS (unconfirmed on Windows).
   After a wake the nodes read "catching up after sleep" for the grace.
