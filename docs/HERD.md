@@ -60,10 +60,10 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
 - The types are in `launcher_types::herd`. `NodeStats.best` is a `BlockRef` from
   `getblockchaininfo`, as planned; no extra call. Heights are `u32`; a fork's or a race's
   height (`Relation::Forked.at`, `Branch.fork_at`) is the first block that differs, the one
-  the sentences name ("since block H"). For a deep fork it can be only a bound, since the
-  search stops 1,000 blocks below the lower top, so every sentence and word for one reads
+  the sentences name ("since block H"). A fork the search finds only 1,000 blocks below the
+  lower top can be only a bound (`Forked.bound`), so every sentence and word for one reads
   "since block H or earlier". The herd's sentence names the lowest fork, and reads "or
-  earlier" when any fork in the split is deep, since a deep one may start below it. A deep
+  earlier" when any fork in the split is a bound, since that one may start below it. A deep
   fork's bound stays while the pair still differs there and one block below, so it does not
   rise with every block; an engine started again finds a new one. `Family` has a variant per
   zebrad channel, so a split between channels reads as implementations that disagree.
@@ -632,7 +632,7 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 | Probation | 2 min within tolerance; 10 s for a node already within tolerance when first seen | | | ends the flapping at the end of a sync, without 2 min of "checking" after every launch |
 | Startup and wake grace | 12 S | 5 min | 15 min | when the last block came before Zeal looked is unknown |
 | Reorg events | depth 1 or 2 info, 3 to 9 attention, 10 or more a problem | | | 10 is Zallet's default confirmations for untrusted outputs |
-| Deep fork | the forked node's own branch longer than 1,000 blocks (its height minus the fork point), past its rollback window; always the case when the two nodes differ at `hi − 1000`. `Forked.deep` is `own > 1000` | | | `MAX_BLOCK_REORG_HEIGHT` |
+| Deep fork | the forked node's own branch longer than 1,000 blocks (its height minus the fork point), past its rollback window; always the case when the two nodes differ at `hi − 1000`. `Forked.deep` is `own > 1000`, and its sentence says it can't rejoin by itself; `Forked.bound` only when the nodes differ at `hi − 1000` | | | `MAX_BLOCK_REORG_HEIGHT` |
 | Testnet | races up to 6 blocks; stalls at attention only; no alerts by default | | | minimum-difficulty blocks make sibling forks common |
 
 Timing rules against false alarms:

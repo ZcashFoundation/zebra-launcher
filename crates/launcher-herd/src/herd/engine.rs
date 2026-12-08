@@ -600,7 +600,8 @@ impl Engine {
                                 own: split.main_len,
                                 main: split.side_len,
                                 side: split.side,
-                                deep: split.fork.deep,
+                                deep: split.fork.deep || split.main_len > MAX_REORG,
+                                bound: split.fork.deep,
                             }),
                             None => behind(memory, tip.height, main_top, false, &rules, now),
                         }
@@ -624,7 +625,8 @@ impl Engine {
                                     own,
                                     main: split.main_len,
                                     side: split.side,
-                                    deep: split.fork.deep,
+                                    deep: split.fork.deep || own > MAX_REORG,
+                                    bound: split.fork.deep,
                                 })
                             } else {
                                 // One block the others replaced: judged like a node at the

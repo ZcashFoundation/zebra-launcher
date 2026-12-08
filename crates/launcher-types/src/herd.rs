@@ -138,14 +138,17 @@ pub enum Relation {
     /// a block at `at` the other nodes replaced.
     Stalled { at: u32, replaced_block: bool },
     /// On a branch of its own since `at`: `own` blocks long, against `main` on the main
-    /// branch. `deep`: the branches differ for more than 1,000 blocks, past zebrad's rollback
-    /// window, so the fork is at `at` or below it and the node can't rejoin by itself.
+    /// branch. `deep`: its own branch is longer than 1,000 blocks, past zebrad's rollback
+    /// window, so the node can't rejoin by itself. `bound`: the fork search found no common
+    /// block within 1,000 blocks of the lower top, so the fork is at `at` or below it; such a
+    /// fork is always deep.
     Forked {
         at: u32,
         own: u32,
         main: u32,
         side: Side,
         deep: bool,
+        bound: bool,
     },
     /// Its probes failed for two rounds, or it suddenly reports the genesis block.
     Unknown,
@@ -266,6 +269,7 @@ mod tests {
                     main: 3,
                     side: Side::Minority,
                     deep: false,
+                    bound: false,
                 },
                 level: Level::Problem,
                 word: "on a different chain since block 3,551,201".into(),

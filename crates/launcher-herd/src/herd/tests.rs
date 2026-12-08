@@ -787,6 +787,40 @@ fn a_fork_past_the_rollback_window_is_deep() {
 }
 
 #[test]
+fn a_node_whose_own_branch_is_past_the_rollback_window_cannot_rejoin() {
+    // The third node's chain split 5 blocks below the others' top, which stopped there, and
+    // it went on 1,200 blocks: found exactly, yet past its rollback window.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    let branch = herd.chain.branch(H - 5);
+    herd.chain.put(&id(2), branch, H + 1_200);
+    let view = herd.run(20);
+    assert_eq!(view.branches[1].fork_at, Some(H - 5));
+    assert!(!view.branches[1].deep, "found exactly");
+    let Relation::Forked {
+        at,
+        own,
+        side,
+        deep,
+        ..
+    } = relation(&view, 2)
+    else {
+        panic!("{:?}", relation(&view, 2));
+    };
+    assert_eq!((at, own, side, deep), (H - 5, 1_206, Side::Minority, true));
+    let node = view.node(&id(2)).unwrap();
+    assert_eq!(node.word, "on a different chain since block 3,551,199");
+    assert_eq!(
+        node.sentence,
+        "Zebra · Mainnet 3 is on a different chain since block 3,551,199, and can't rejoin it by itself"
+    );
+    assert_eq!(
+        view.headline,
+        "Zebra · Mainnet 3 is on a different chain since block 3,551,199, and can't rejoin it by itself; your other 2 Mainnet nodes agree on block 3,551,204"
+    );
+}
+
+#[test]
 fn a_deep_fork_keeps_its_height_as_the_chains_grow() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
     herd.run(10);
