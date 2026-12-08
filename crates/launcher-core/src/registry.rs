@@ -491,10 +491,18 @@ impl RegistryHandle {
         self.summaries.clone()
     }
 
-    /// Each node's data folder, in the list's order, following a node added,
-    /// removed or given another folder: whose volumes the machine sampler
-    /// reads. A task keeps it up to date until the registry or every receiver
-    /// is gone. Must be called inside a Tokio runtime.
+    /// The folder each node's chain database is in, in the list's order,
+    /// following a node added, removed or given another folder: whose volumes
+    /// the machine sampler reads. A task keeps it up to date until the
+    /// registry or every receiver is gone. Must be called inside a Tokio
+    /// runtime.
+    ///
+    /// zebrad keeps its database in `state` in its `state.cache_dir`, the
+    /// node's [`NodeHandle::state_dir`], and a legacy import moves the old
+    /// one there too. Measuring that folder follows a link or a mount that
+    /// puts the chain on another disk at either level; before the chain
+    /// exists, [`crate::firstrun::volume`] measures the nearest folder that
+    /// does, the data folder.
     pub fn watch_data_dirs(&self) -> watch::Receiver<Vec<resources::DataDir>> {
         let mut summaries = self.watch_summaries();
         let dirs = |summaries: &[NodeSummary]| -> Vec<resources::DataDir> {
@@ -502,7 +510,9 @@ impl RegistryHandle {
                 .iter()
                 .map(|summary| resources::DataDir {
                     node: summary.info.id.clone(),
-                    path: PathBuf::from(&summary.info.data_dir),
+                    path: PathBuf::from(&summary.info.data_dir)
+                        .join("state")
+                        .join("state"),
                 })
                 .collect()
         };

@@ -68,7 +68,8 @@ pub const INTERVAL: Duration = Duration::from_secs(5);
 /// How often the machine sampler reads the volumes that hold the nodes' data folders.
 pub const VOLUME_INTERVAL: Duration = Duration::from_secs(30);
 
-/// A node's data folder, whose volume the machine sampler reads.
+/// The folder of a node's chain database, in its data folder, whose volume the machine
+/// sampler reads ([`crate::registry::RegistryHandle::watch_data_dirs`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataDir {
     pub node: NodeId,

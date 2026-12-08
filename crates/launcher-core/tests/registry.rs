@@ -911,9 +911,14 @@ async fn the_data_folders_follow_the_nodes() {
             .map(|dir| (dir.node.to_string(), dir.path.display().to_string()))
             .collect()
     };
+    // The folder a node's chain database is in: `state` in its state folder.
+    let chain = |data_dir: &std::path::Path| data_dir.join("state").join("state");
     assert_eq!(
         listed(&dirs.borrow_and_update()),
-        vec![(first.id.to_string(), first.data_dir.clone())]
+        vec![(
+            first.id.to_string(),
+            chain(first.data_dir.as_ref()).display().to_string()
+        )]
     );
     // A node added on a disk of its own comes next.
     let big = fx.dir.path().join("big-disk");
@@ -928,7 +933,7 @@ async fn the_data_folders_follow_the_nodes() {
         .expect("the registry runs");
     assert_eq!(
         listed(&dirs.borrow_and_update())[1],
-        (added.id.to_string(), big.display().to_string())
+        (added.id.to_string(), chain(&big).display().to_string())
     );
     // Another folder for it, then its removal.
     let other = fx.dir.path().join("other-disk");
@@ -938,7 +943,7 @@ async fn the_data_folders_follow_the_nodes() {
     )
     .await
     .expect("another folder");
-    within(dirs.wait_for(|dirs| dirs.get(1).is_some_and(|dir| dir.path == other)))
+    within(dirs.wait_for(|dirs| dirs.get(1).is_some_and(|dir| dir.path == chain(&other))))
         .await
         .expect("the registry runs");
     within(fx.registry.remove(&added.id, false))
@@ -947,6 +952,65 @@ async fn the_data_folders_follow_the_nodes() {
     within(dirs.wait_for(|dirs| dirs.len() == 1))
         .await
         .expect("the registry runs");
+    within(fx.registry.shutdown()).await;
+}
+
+/// The folder whose volume `firstrun::volume` measures for `path`: the nearest of `path`
+/// and its ancestors that is a folder, with links resolved.
+#[cfg(unix)]
+fn measured(path: &std::path::Path) -> std::path::PathBuf {
+    path.ancestors()
+        .find(|dir| dir.is_dir())
+        .expect("the test's temp folder exists")
+        .canonicalize()
+        .expect("a folder that exists resolves")
+}
+
+/// A user who keeps the chain on another disk through a link at `<data folder>/state`, or
+/// whose legacy import moved a linked `state` to `<data folder>/state/state`: the machine
+/// sampler reads the volume the chain is on, not the data folder's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_volume_read_for_a_node_is_the_one_its_chain_state_is_on() {
+    use std::os::unix::fs::symlink;
+
+    let fx = fixture().await;
+    let mut dirs = fx.registry.watch_data_dirs();
+    let root = fx.dir.path();
+    let (linked, linked_disk) = (root.join("linked"), root.join("big-disk"));
+    fs::create_dir_all(&linked).expect("data folder");
+    fs::create_dir_all(&linked_disk).expect("other disk");
+    symlink(&linked_disk, linked.join("state")).expect("link the state folder");
+    let (imported, imported_disk) = (root.join("imported"), root.join("old-disk"));
+    fs::create_dir_all(imported.join("state")).expect("state folder");
+    fs::create_dir_all(&imported_disk).expect("other disk");
+    symlink(&imported_disk, imported.join("state/state")).expect("link the imported state");
+    let fresh = root.join("fresh");
+    for (name, dir) in [
+        ("Linked", &linked),
+        ("Imported", &imported),
+        ("Fresh", &fresh),
+    ] {
+        within(fx.registry.add(NodeDraft {
+            data_dir: Some(dir.display().to_string()),
+            ..draft(Network::Testnet, name)
+        }))
+        .await
+        .expect("add");
+    }
+    within(dirs.wait_for(|dirs| dirs.len() == 4))
+        .await
+        .expect("the registry runs");
+    let read = dirs.borrow_and_update().clone();
+    assert_eq!(measured(&read[1].path), measured(&linked_disk), "{read:?}");
+    assert_eq!(
+        measured(&read[2].path),
+        measured(&imported_disk),
+        "{read:?}"
+    );
+    // A node that has no chain state yet is measured at its data folder, or the nearest
+    // folder that exists above it.
+    assert_eq!(measured(&read[3].path), measured(&fresh), "{read:?}");
     within(fx.registry.shutdown()).await;
 }
 

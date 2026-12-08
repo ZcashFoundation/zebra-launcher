@@ -152,7 +152,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 
 | | |
 | --- | --- |
-| Meaning | Space available to this user on each volume that holds a node's data folder, the volume's size, and which nodes are on it. |
+| Meaning | Space available to this user on each volume that holds a node's chain state (its data folder, unless a link or a mount puts the state on another disk), the volume's size, and which nodes are on it. |
 | Unit | Bytes, shown with `format::bytes` (decimal) as in the first run. |
 | Linux | `statvfs` through nix, as `firstrun::free_space` does today: `f_bavail × f_frsize` and `f_blocks × f_frsize`. Volumes are grouped by `MetadataExt::dev()`. A volume's label is the folder's topmost ancestor on the same device. |
 | macOS | The same as Linux. The label of the data volume can read `/Users`. |
@@ -1716,9 +1716,11 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      its ancestors on the folder's device, so a bind mount or a btrfs subvolume is a volume
      of its own; on Windows the key is the volume path in lower case.
    - `MachineReader::volume` has a default, `firstrun::volume`, which the platform readers
-     keep; tests script it. A `DataDir`'s path is the node's data folder, the folder Zeal
-     creates; the chain state inside it is on the same volume unless something is mounted
-     there.
+     keep; tests script it. A `DataDir`'s path is the folder of the node's chain database,
+     `<data folder>/state/state` (`state` in zebrad's `state.cache_dir`, where a legacy
+     import also puts the old one), so a link or a mount that puts the chain on another
+     disk at either level is the volume measured. Before the chain exists,
+     `firstrun::volume` measures the nearest folder that does, the data folder.
    - The data folders come from `RegistryHandle::watch_data_dirs` in launcher-core, which
      follows the registry's summaries (a node added, removed or given another folder), not
      from a `data_dirs` mapping of the settings in src-tauri, as several nodes have their own
