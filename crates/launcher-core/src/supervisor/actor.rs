@@ -208,14 +208,27 @@ impl Actor {
         probe: watch::Sender<Option<TreeProbe>>,
     ) -> io::Result<Self> {
         let spawner = Spawner::new(Handle::current())?;
-        let log_file = config
-            .log_file
-            .clone()
-            .map(LogFileWriter::spawn)
-            .transpose()?;
+        // A log file that cannot be opened (owned by another user, on a
+        // read-only folder) costs zebrad its copy on disk, not its runs: the
+        // lines stay in memory, and the first one says why.
+        let (log_file, unopened) = match &config.log_file {
+            None => (None, None),
+            Some(log) => match LogFileWriter::spawn(log.clone()) {
+                Ok(writer) => (Some(writer), None),
+                Err(err) => {
+                    tracing::warn!(%err, path = %log.path.display(), "could not open the zebrad log file");
+                    let message = format!(
+                        "could not open {}: {err}; zebrad's output is not written to disk until \
+                         Zeal opens again",
+                        log.path.display()
+                    );
+                    (None, Some(message))
+                }
+            },
+        };
         let (logs, _) = broadcast::channel(config.broadcast_capacity.max(1));
         let (child_tx, child_rx) = mpsc::channel(1024);
-        Ok(Self {
+        let mut actor = Self {
             restarts: RestartTracker::new(config.restart.clone()),
             history: VecDeque::with_capacity(config.history_capacity.min(10_000)),
             config,
@@ -235,7 +248,16 @@ impl Actor {
             pending_stale: None,
             pending_start: Vec::new(),
             shutdown_replies: None,
-        })
+        };
+        if let Some(message) = unopened {
+            actor.push_note(Note {
+                at: SystemTime::now(),
+                level: LogLevel::Warn,
+                target: LAUNCHER_TARGET.to_string(),
+                message,
+            });
+        }
+        Ok(actor)
     }
 
     pub(super) async fn run(mut self) {

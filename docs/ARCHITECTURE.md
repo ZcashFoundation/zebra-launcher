@@ -549,7 +549,8 @@ Show / second launch (single-instance) / macOS dock -> show + focus the window
   dialog names the error and the log directory; dismissing it exits with code 1, and so
   does a dialog that could not be shown or got no answer within 60 s. A
   `zebrad.toml` that cannot be updated is not fatal: zebrad reports it and the editor can
-  fix it.
+  fix it. Nor is a node's `zebrad.log` that cannot be opened: that node's output stays in
+  memory only, and its log's first line says why.
 
 ## Status and metrics
 

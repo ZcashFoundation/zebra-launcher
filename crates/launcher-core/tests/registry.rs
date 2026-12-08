@@ -1425,6 +1425,56 @@ async fn a_running_node_keeps_its_network_until_it_is_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_log_file_cannot_be_opened_does_not_keep_zeal_from_opening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let first = NodeSpec {
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    let second = NodeSpec {
+        id: id("zebrad-testnet"),
+        layout: NodeLayout::Folder,
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Testnet)
+    };
+    within(settings.save_nodes(vec![first.clone(), second.clone()]))
+        .await
+        .expect("two nodes");
+    within(settings.update(|s| s.first_run_done = true))
+        .await
+        .expect("first run");
+    // The second node's zebrad.log cannot be opened for appending (as when a run as
+    // root left it root's): here a folder is in its place.
+    let log = paths.node_folder(&second.id).zebrad_log();
+    fs::create_dir_all(&log).expect("a folder in its place");
+
+    let registry =
+        registry::spawn(config(&paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    assert_eq!(registry.infos().len(), 2);
+    // The node says why its output is not on disk, and runs.
+    let node = registry.node(&second.id).expect("the second node");
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("the supervisor runs");
+    assert!(
+        contains(&history, &log.display().to_string()),
+        "{:#?}",
+        messages(&history)
+    );
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("it starts");
+    let first = registry.node(&first.id).expect("the first node");
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("so does the first");
+    within(registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_node_list_and_its_changes_survive_a_restart() {
     let fx = fixture().await;
     let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
