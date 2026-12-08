@@ -482,8 +482,9 @@ fn is_cross_device(err: &io::Error) -> bool {
 ///
 /// Refuses unless `state_dir` is named `state` and lies strictly inside one
 /// of `allowed_roots` (the launcher's data directory and the data directory
-/// chosen in the settings), after resolving symbolic links. A missing
-/// directory frees 0 bytes. The caller makes sure zebrad is stopped.
+/// chosen in the settings), after resolving symbolic links. A `state` that is
+/// a link goes with the folder it leads to. A missing directory frees 0
+/// bytes. The caller makes sure zebrad is stopped.
 pub fn delete_node_data(
     state_dir: &Path,
     allowed_roots: &[&Path],
@@ -539,18 +540,20 @@ pub fn delete_legacy_state(
 }
 
 /// Deletes `state_dir` if it is a `state` directory strictly inside one of
-/// `allowed_roots` (described as `roots_text` in the refusal).
+/// `allowed_roots` (described as `roots_text` in the refusal). A `state` that
+/// is a link goes with the folder it leads to: a link to nothing would keep
+/// zebrad from making its state again.
 fn delete_state_dir(
     state_dir: &Path,
     allowed_roots: &[&Path],
     sizes: &SizeCache,
     roots_text: &str,
 ) -> io::Result<u64> {
-    match fs::symlink_metadata(state_dir) {
-        Ok(_) => {}
+    let is_link = match fs::symlink_metadata(state_dir) {
+        Ok(meta) => meta.file_type().is_symlink(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(err) => return Err(err),
-    }
+    };
     let refuse = || {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -576,8 +579,22 @@ fn delete_state_dir(
         .or_else(|| sizes.cached(&resolved))
         .map_or(0, |(bytes, _)| bytes);
     fs::remove_dir_all(&resolved)?;
+    if is_link {
+        remove_link(state_dir)?;
+    }
     tracing::info!(dir = %resolved.display(), bytes, "deleted a chain state directory");
     Ok(bytes)
+}
+
+/// Removes the link `path` itself, never what it leads to: a link to a folder
+/// is a file on Unix, and a folder (a directory symbolic link or a junction)
+/// on Windows.
+fn remove_link(path: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
 #[cfg(test)]
@@ -1004,6 +1021,27 @@ mod tests {
             delete_legacy_state(&cache, &[&link.join("state")], &sizes).expect_err("ours via link");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(cache.join("state/b").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_a_state_link_with_what_it_leads_to() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        let chain = root.join("chains/testnet");
+        write_file(&chain.join("v27/testnet/a.sst"), 1);
+        let state = root.join("state");
+        std::os::unix::fs::symlink(&chain, &state).expect("symlink");
+
+        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        assert!(!chain.exists(), "the chain is freed");
+        assert_eq!(
+            fs::symlink_metadata(&state).map_err(|err| err.kind()).err(),
+            Some(io::ErrorKind::NotFound),
+            "no link to nothing is left"
+        );
+        // So zebrad can make its state again where the node keeps it.
+        fs::create_dir_all(state.join("v27/testnet")).expect("zebrad makes its state again");
     }
 
     #[test]
