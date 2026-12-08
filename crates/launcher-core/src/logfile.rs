@@ -213,7 +213,15 @@ impl RotatingFile {
             // Removing and reopening the open file fails on Windows without
             // POSIX delete semantics, so empty it in place instead.
             return self.truncate();
-        } else {
+        }
+        // Move the current file aside before touching the rotated ones: this
+        // is the step that fails (on Windows another program holds the file
+        // without delete sharing), and failing here loses no history.
+        let mut staging = path.as_os_str().to_owned();
+        staging.push(".rotating");
+        let staging = PathBuf::from(staging);
+        fs::rename(path, &staging)?;
+        let shifted = (|| {
             let _ = fs::remove_file(rotated(self.config.keep));
             for n in (1..self.config.keep).rev() {
                 let from = rotated(n);
@@ -221,7 +229,13 @@ impl RotatingFile {
                     fs::rename(&from, rotated(n + 1))?;
                 }
             }
-            fs::rename(path, rotated(1))?;
+            fs::rename(&staging, rotated(1))
+        })();
+        if let Err(err) = shifted {
+            // Put the current file back, so the caller's truncate empties it
+            // and no staging file is left behind.
+            let _ = fs::rename(&staging, path);
+            return Err(err);
         }
         self.file = OpenOptions::new().create(true).append(true).open(path)?;
         self.size = 0;
@@ -337,6 +351,59 @@ mod tests {
         assert!(blocker.is_file(), "rotation resumed");
         let current = fs::read_to_string(&config.path).expect("read");
         assert!(current.contains("line 19"), "{current}");
+    }
+
+    /// A rotation that cannot move the current file (on Windows another
+    /// program holds it open without delete sharing; here it was deleted)
+    /// loses only the current file's content, not the rotated history.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_rotation_keeps_the_rotated_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig {
+            path: dir.path().join("zebrad.log"),
+            max_bytes: 100,
+            keep: 3,
+        };
+        let rotated = |n: usize| dir.path().join(format!("zebrad.log.{n}"));
+        for (n, text) in [(1, "one"), (2, "two"), (3, "three")] {
+            fs::write(rotated(n), text).expect("seed a rotated file");
+        }
+        let mut file = RotatingFile::open(config.clone()).expect("open");
+        let line = |i: usize| format!("line {i:02} {}\n", "x".repeat(21));
+        for round in 0..3 {
+            // 90 of the 100 bytes, so the next 30-byte line crosses the
+            // limit; after a round the file already holds that line.
+            let fits = if round == 0 { 3 } else { 2 };
+            for i in 0..fits {
+                assert!(matches!(
+                    file.write_line(line(i).as_bytes()).expect("write"),
+                    Written::Plain
+                ));
+            }
+            fs::remove_file(&config.path).expect("delete the current file");
+            let written = file.write_line(line(9).as_bytes()).expect("write");
+            assert!(matches!(written, Written::Truncated(_)), "{written:?}");
+            for (n, text) in [(1, "one"), (2, "two"), (3, "three")] {
+                assert_eq!(
+                    fs::read_to_string(rotated(n)).ok().as_deref(),
+                    Some(text),
+                    "round {round}: zebrad.log.{n}"
+                );
+            }
+            file.flush().expect("flush");
+            assert_eq!(
+                fs::read_to_string(&config.path).expect("read"),
+                line(9),
+                "round {round}"
+            );
+        }
+        assert_eq!(existing_files(&config).len(), 4);
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 4, "{leftovers:?}");
     }
 
     #[test]
