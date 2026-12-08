@@ -711,6 +711,55 @@ async fn the_data_folders_follow_the_nodes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_the_node_list_could_not_keep_leaves_zebrad_toml_as_it_was() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let before = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    let old_state = first.state_dir();
+    assert!(before.contains(&*old_state.to_string_lossy()), "{before}");
+    // launcher.json cannot be replaced: a folder that is not empty is in its place.
+    let settings_file = fx.paths.settings_file();
+    fs::remove_file(&settings_file).expect("remove launcher.json");
+    fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
+
+    let other = fx.dir.path().join("other-disk");
+    let err = within(
+        fx.registry
+            .choose_data_dir(&first.id, &other.display().to_string()),
+    )
+    .await
+    .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(first.state_dir(), old_state);
+    let after = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(after.contains(&*old_state.to_string_lossy()), "{after}");
+    assert!(
+        !after.contains(&*other.to_string_lossy()),
+        "zebrad would sync into the folder Zeal did not save: {after}"
+    );
+
+    let err = within(fx.registry.update(
+        &first.id,
+        NodeUpdate {
+            network: Some(Network::Testnet),
+            ..NodeUpdate::default()
+        },
+    ))
+    .await
+    .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(first.info().network, Network::Mainnet);
+    let after = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(after.contains("network = \"Mainnet\""), "{after}");
+    let rpc = first.spec().port(PortRole::Rpc).expect("an RPC port");
+    assert!(
+        after.contains(&format!("listen_addr = \"127.0.0.1:{rpc}\"")),
+        "{after}"
+    );
+    within(fx.registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
     let fx = fixture().await;
     let first = fx.registry.first().expect("first");

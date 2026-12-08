@@ -1089,7 +1089,7 @@ impl Actor {
         };
         // A new network changes the managed keys: written now, under the
         // node's config permit, so no apply interleaves.
-        let _config =
+        let config_permit =
             if next.managed_keys(&self.config.paths) != current.managed_keys(&self.config.paths) {
                 let permit = runtime
                     .handle
@@ -1109,7 +1109,12 @@ impl Actor {
             };
         let mut specs = self.specs();
         specs[index] = next.clone();
-        self.save(specs).await?;
+        if let Err(err) = self.save(specs).await {
+            if config_permit.is_some() {
+                self.restore_keys(&current).await;
+            }
+            return Err(err);
+        }
         let runtime = &mut self.nodes[index];
         runtime.listeners.send_replace(listeners(&next));
         runtime.spec.send_replace(next.clone());
@@ -1138,7 +1143,7 @@ impl Actor {
         let current = self.nodes[index].spec.borrow().clone();
         let next = NodeSpec {
             data_dir: dir,
-            ..current
+            ..current.clone()
         };
         let specs = self.specs();
         nodes::check_data_dir(&next, &specs, &self.config.paths)?;
@@ -1153,12 +1158,33 @@ impl Actor {
             })?;
         let mut specs = specs;
         specs[index] = next.clone();
-        self.save(specs).await?;
+        if let Err(err) = self.save(specs).await {
+            self.restore_keys(&current).await;
+            return Err(err);
+        }
         self.nodes[index].spec.send_replace(next);
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, data_dir = %info.data_dir, "data folder chosen");
         self.publish();
         Ok(info)
+    }
+
+    /// Writes the managed keys of `spec`, the node as the list keeps it, back
+    /// into its `zebrad.toml` after a change written there could not be
+    /// saved to the list: zebrad then starts as Zeal reports it. A failure is
+    /// logged; the next launch writes them again.
+    async fn restore_keys(&self, spec: &NodeSpec) {
+        let files = spec.paths(&self.config.paths);
+        let keys = spec.managed_keys(&self.config.paths);
+        if let Err(err) =
+            blocking(move || config::ensure(&files, &keys).map_err(io::Error::other)).await
+        {
+            tracing::warn!(
+                node = %spec.id,
+                %err,
+                "zebrad.toml keeps a change the node list could not save, until Zeal opens again"
+            );
+        }
     }
 
     /// Saves that Zeal sets the node's `network.cache_dir` from now on.
