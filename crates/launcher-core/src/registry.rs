@@ -356,12 +356,11 @@ enum Event {
         permits: RemovalPermits,
         reply: Reply<u64>,
     },
-    /// An add's check of the data folder the user chose ended: the free
-    /// space there and whether it is the node's own folder, or why Zeal
-    /// cannot use it.
+    /// An add's check of the data folder the user chose ended: the node to
+    /// add, or why Zeal cannot use the folder.
     Checked {
-        spec: NodeSpec,
-        result: io::Result<(Option<u64>, bool)>,
+        id: NodeId,
+        result: Result<NodeSpec, NodeError>,
         reply: Reply<NodeInfo>,
     },
 }
@@ -556,7 +555,8 @@ impl RegistryHandle {
 
     /// Makes `path` the node's data folder: its chain state then lives in
     /// `<path>/state`. The folder is created if needed and must be writable,
-    /// and may not be another node's; choosing the node's default folder
+    /// and may not be another node's, also with links resolved
+    /// ([`nodes::check_data_dir_with`]); choosing the node's default folder
     /// restores the default. Only while the node is stopped or failed: it
     /// holds the node's data and config permits, and rewrites the managed
     /// `state.cache_dir`. Returns the node and the free space at `path`.
@@ -570,8 +570,20 @@ impl RegistryHandle {
         let _config = node.gates.try_config_permit().map_err(NodeError::Failed)?;
         let dir = PathBuf::from(path.trim());
         let default = node.paths.data_dir().to_path_buf();
+        // With links resolved, the folder may be no other node's either.
+        let next = NodeSpec {
+            data_dir: Some(path.trim().to_string()),
+            ..node.spec()
+        };
+        let others: Vec<NodeSpec> = self.nodes().iter().map(NodeHandle::spec).collect();
+        let launcher = node.launcher.clone();
         let (free, is_default) = tokio::task::spawn_blocking(move || {
-            firstrun::check_chosen_dir(&dir, &default).map_err(NodeError::Failed)
+            let (free, is_default) =
+                firstrun::check_chosen_dir(&dir, &default).map_err(NodeError::Failed)?;
+            if !is_default {
+                nodes::check_data_dir_with(&next, &others, &launcher, &firstrun::resolve)?;
+            }
+            Ok((free, is_default))
         })
         .await
         .map_err(|err| NodeError::Failed(err.to_string()))??;
@@ -1019,23 +1031,11 @@ impl Actor {
                 self.finish_remove(serial, delete_data, result, permits, reply)
                     .await
             }
-            Event::Checked {
-                spec,
-                result,
-                reply,
-            } => {
-                self.adding.retain(|planned| planned.id != spec.id);
+            Event::Checked { id, result, reply } => {
+                self.adding.retain(|planned| planned.id != id);
                 let result = match result {
-                    Err(err) => Err(NodeError::Failed(err.to_string())),
-                    // The node's own folder chosen by hand is the default.
-                    Ok((_, true)) => {
-                        self.add(NodeSpec {
-                            data_dir: None,
-                            ..spec
-                        })
-                        .await
-                    }
-                    Ok((_, false)) => self.add(spec).await,
+                    Ok(spec) => self.add(spec).await,
+                    Err(err) => Err(err),
                 };
                 let _ = reply.send(result);
             }
@@ -1043,21 +1043,21 @@ impl Actor {
     }
 
     /// Plans the node `draft` describes. A data folder the user chose must be
-    /// one Zeal can write to, as for `choose_data_dir`, which a task checks:
-    /// the folder may be on a mount that hangs, and the actor goes on with
-    /// other work meanwhile, the planned node held in `adding`.
+    /// one Zeal can write to and, with links resolved, no other node's, as
+    /// for `choose_data_dir`, which a task checks: the folder may be on a
+    /// mount that hangs, and the actor goes on with other work meanwhile, the
+    /// planned node held in `adding`. The node's own folder chosen by hand is
+    /// its default.
     async fn begin_add(&mut self, draft: NodeDraft, reply: Reply<NodeInfo>) {
         if self.closed {
             let _ = reply.send(Err(NodeError::Closed));
             return;
         }
         let in_use = self.config.port_in_use.clone();
-        let planned = nodes::plan_new_node(
-            &draft,
-            &self.planned(),
-            &self.config.paths,
-            &|role, port| in_use(role, port),
-        );
+        let others = self.planned();
+        let planned = nodes::plan_new_node(&draft, &others, &self.config.paths, &|role, port| {
+            in_use(role, port)
+        });
         let spec = match planned {
             Ok(spec) => spec,
             Err(err) => {
@@ -1071,21 +1071,28 @@ impl Actor {
             return;
         };
         self.adding.push(spec.clone());
-        let own = spec.paths(&self.config.paths).data_dir().to_path_buf();
+        let id = spec.id.clone();
+        let paths = self.config.paths.clone();
         let events = self.events_tx.clone();
         tokio::spawn(
             async move {
                 let result = blocking(move || {
-                    firstrun::check_chosen_dir(Path::new(&dir), &own).map_err(io::Error::other)
-                })
-                .await;
-                let _ = events
-                    .send(Event::Checked {
-                        spec,
-                        result,
-                        reply,
+                    let own = spec.paths(&paths).data_dir().to_path_buf();
+                    Ok(match firstrun::check_chosen_dir(Path::new(&dir), &own) {
+                        Err(err) => Err(NodeError::Failed(err)),
+                        Ok((_, true)) => Ok(NodeSpec {
+                            data_dir: None,
+                            ..spec
+                        }),
+                        Ok((_, false)) => {
+                            nodes::check_data_dir_with(&spec, &others, &paths, &firstrun::resolve)
+                                .map(|()| spec)
+                        }
                     })
-                    .await;
+                })
+                .await
+                .unwrap_or_else(|err| Err(NodeError::Failed(err.to_string())));
+                let _ = events.send(Event::Checked { id, result, reply }).await;
             }
             .in_current_span(),
         );

@@ -781,6 +781,77 @@ async fn a_data_folder_that_hangs_holds_up_only_the_add_that_chose_it() {
     assert_eq!(fx.settings.nodes().len(), 2, "nothing more was saved");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_reached_through_a_link_is_the_folder_it_leads_to() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    // `zcash` leads to `big`, as a folder picker hands back the path the user went
+    // through.
+    let big = fx.dir.path().join("big");
+    let zcash = fx.dir.path().join("zcash");
+    fs::create_dir_all(&big).expect("big");
+    std::os::unix::fs::symlink(&big, &zcash).expect("a link");
+    let b = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.join("zebra-b").display().to_string()),
+        ..draft(Network::Testnet, "B")
+    }))
+    .await
+    .expect("B on the big disk");
+    let refused = |dir: std::path::PathBuf, name: &'static str| {
+        let registry = fx.registry.clone();
+        async move {
+            within(registry.add(NodeDraft {
+                data_dir: Some(dir.display().to_string()),
+                ..draft(Network::Mainnet, name)
+            }))
+            .await
+            .expect_err("the folder is another node's")
+        }
+    };
+    // B's folder through the link, and a folder in B's chain state.
+    let err = refused(zcash.join("zebra-b"), "A").await;
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
+        "{err}"
+    );
+    let err = refused(zcash.join("zebra-b").join("state").join("x"), "A").await;
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
+        "{err}"
+    );
+    // The first node's folder, the launcher's data folder, through a link.
+    let launcher = fx.dir.path().join("launcher-link");
+    std::os::unix::fs::symlink(fx.dir.path(), &launcher).expect("a link");
+    let err = refused(launcher.join("data"), "A").await;
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == &first.info().name),
+        "{err}"
+    );
+    // Moving the first node there is refused as well.
+    let err = within(
+        fx.registry
+            .choose_data_dir(&first.id, &zcash.join("zebra-b").display().to_string()),
+    )
+    .await
+    .expect_err("B's folder");
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
+        "{err}"
+    );
+    assert_eq!(first.data_dir(), fx.paths.data_dir());
+    assert_eq!(fx.registry.infos().len(), 2);
+    // A folder of its own through the link is fine.
+    let a = within(fx.registry.add(NodeDraft {
+        data_dir: Some(zcash.join("zebra-a").display().to_string()),
+        ..draft(Network::Mainnet, "A")
+    }))
+    .await
+    .expect("A beside B");
+    assert_ne!(a.data_dir, b.data_dir);
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_data_folders_follow_the_nodes() {
     let fx = fixture().await;

@@ -316,7 +316,7 @@ impl LegacyLocations {
 /// `path` with symbolic links resolved, as far as it exists: the nearest
 /// existing ancestor is canonicalized and the rest appended unchanged. Falls
 /// back to `path` itself when nothing can be resolved.
-fn resolve(path: &Path) -> PathBuf {
+pub fn resolve(path: &Path) -> PathBuf {
     for ancestor in path.ancestors() {
         if let Ok(resolved) = fs::canonicalize(ancestor) {
             return match path.strip_prefix(ancestor) {

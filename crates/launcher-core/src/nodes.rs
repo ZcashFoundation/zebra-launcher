@@ -4,7 +4,7 @@
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use launcher_types::{
@@ -378,9 +378,8 @@ pub fn assign_free_ports(
     node_ports(kind, network, &taken)
 }
 
-/// Whether two chain state folders are the same or one holds the other,
-/// compared as written.
-fn overlaps(a: &std::path::Path, b: &std::path::Path) -> bool {
+/// Whether two chain state folders are the same or one holds the other.
+fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
@@ -473,7 +472,7 @@ pub fn plan_new_node(
         }
     };
     if let Some(dir) = &draft.data_dir
-        && !std::path::Path::new(dir).is_absolute()
+        && !Path::new(dir).is_absolute()
     {
         return Err(NodeError::RelativeDataDir(dir.clone()));
     }
@@ -498,30 +497,44 @@ pub fn plan_new_node(
 /// Refuses a data folder that is another node's, whose chain state is
 /// another node's or holds it or lies inside it, or that lies in another
 /// node's own folder, which that node's removal deletes whole (and the other
-/// way round).
+/// way round). The folders are compared as written; [`check_data_dir_with`]
+/// compares them with links resolved.
 pub fn check_data_dir(
     node: &NodeSpec,
     others: &[NodeSpec],
     paths: &Paths,
 ) -> Result<(), NodeError> {
-    let data = node.data_dir(paths);
-    let state = node.state_dir(paths);
+    check_data_dir_with(node, others, paths, &Path::to_path_buf)
+}
+
+/// [`check_data_dir`], with every folder mapped by `resolve` before it is
+/// compared: [`crate::firstrun::resolve`] tells two spellings of one folder
+/// (through a symbolic link, a junction or a substituted drive) apart from
+/// two folders, but reads the disk, which can hang on a dead network mount.
+pub fn check_data_dir_with(
+    node: &NodeSpec,
+    others: &[NodeSpec],
+    paths: &Paths,
+    resolve: &dyn Fn(&Path) -> PathBuf,
+) -> Result<(), NodeError> {
+    let data = resolve(&node.data_dir(paths));
+    let state = resolve(&node.state_dir(paths));
     // What removing a node with its data deletes besides its chain state.
     let own_folder = |spec: &NodeSpec| {
-        (spec.layout == NodeLayout::Folder).then(|| spec.paths(paths).data_dir().to_path_buf())
+        (spec.layout == NodeLayout::Folder).then(|| resolve(spec.paths(paths).data_dir()))
     };
     let own = own_folder(node);
     for other in others.iter().filter(|other| other.id != node.id) {
-        let other_data = other.data_dir(paths);
+        let other_data = resolve(&other.data_dir(paths));
         if other_data == data
-            || overlaps(&other.state_dir(paths), &state)
+            || overlaps(&resolve(&other.state_dir(paths)), &state)
             || own_folder(other).is_some_and(|folder| data.starts_with(folder))
             || own
                 .as_ref()
                 .is_some_and(|folder| other_data.starts_with(folder))
         {
             return Err(NodeError::DataDirTaken {
-                dir: data.display().to_string(),
+                dir: node.data_dir(paths).display().to_string(),
                 holder: other.name.clone(),
             });
         }
@@ -964,7 +977,7 @@ mod tests {
         )
         .expect("a node in its own folder");
         let own = paths.node_folder(&testnet.id).data_dir().to_path_buf();
-        let with_dir = |dir: &std::path::Path| NodeDraft {
+        let with_dir = |dir: &Path| NodeDraft {
             data_dir: Some(dir.display().to_string()),
             ..draft(Network::Testnet, "Another")
         };
