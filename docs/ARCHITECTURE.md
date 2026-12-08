@@ -912,10 +912,11 @@ when the update did not complete), and recovery hints:
 | a stale zebrad (`Status.stale`) still blocks the start at the limit; names its pid and binary | open logs |
 
 A stale zebrad from an earlier launcher run is not an update failure: the gate's start
-(and the restart after a failed install) emits `stale_process` like the start at
-launch, the gate waits for the user to resolve it, and the 5 minutes start again once
-it is gone. When the update did not complete, the nodes that ran are still started again
-unless they start at launch.
+(and the restart after a failed install) emits `stale_process` like the start at launch,
+the gate waits for the user to resolve it, and the 5 minutes start again once it is gone.
+Nor is a node the user stops during the check, or stops and removes: its check ends there.
+When the update did not complete, the nodes that ran are still started again unless they
+start at launch.
 
 `UpdateInfo.stale_check_warning` is set when the end of support is within 28 days (or
 zebrad halted) and no check succeeded in the last 14 days; the last successful check

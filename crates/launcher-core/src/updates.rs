@@ -417,7 +417,10 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 /// A zebrad left by an earlier launcher run (`Status::stale`) is not a
 /// failure of the update: the gate waits for the user to resolve it, and the
 /// time limit restarts once it is gone. If it is still there at the limit,
-/// the failure names it and offers only the logs.
+/// the failure names it and offers only the logs. Neither is a stop the user
+/// asks for during the check (`Status::last_stop` changes and zebrad is
+/// `Stopped`), which may also precede the node's removal: the check ends
+/// there, with nothing left to check.
 ///
 /// A launcher still on the old version means the install did not complete
 /// (the marker is written right before it): that is reported with the logs
@@ -479,12 +482,20 @@ async fn health_gate_inner(
     let mut deadline = Instant::now() + timeout;
     let mut stale: Option<StaleProcessInfo> = None;
     let mut stats_open = zebrad.is_some();
+    // A stop recorded after this is one the user asked for during the check.
+    let stop_before = status.borrow().last_stop.clone();
     loop {
         let running_with_rpc;
         {
             let status = status.borrow_and_update();
             match &status.phase {
                 Phase::Running if status.rpc_addr.is_some() => running_with_rpc = true,
+                // Stopped (or then removed) by the user during the check: not
+                // the update's doing, and nothing left to check.
+                Phase::Stopped if status.last_stop != stop_before => {
+                    tracing::info!("zebrad was stopped during the post-update check");
+                    return Ok(());
+                }
                 // Not a configuration problem: only a newer release helps.
                 Phase::Failed {
                     class: ExitClass::EosHalt,
@@ -1046,6 +1057,90 @@ mod tests {
                 RecoveryAction::OpenReleasesPage
             ]
         );
+        assert!(failure.message.contains("5 minutes"), "{}", failure.message);
+    }
+
+    /// The status a stop the user asked for leaves: `Stopped`, with the stop recorded.
+    fn stopped_by_the_user() -> Status {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        Status {
+            last_exit: Some(launcher_types::ExitInfo {
+                code: Some(0),
+                class: ExitClass::Clean,
+                detail: None,
+                at,
+                requested: true,
+            }),
+            last_stop: Some(launcher_types::StopReport {
+                requested_at: at,
+                exited_at: at,
+                forced: false,
+            }),
+            ..Status::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_the_user_stops_or_removes_during_the_check_is_not_a_failure() {
+        for removed in [false, true] {
+            let (tx, rx) = watch::channel(Status {
+                phase: Phase::Starting,
+                ..Status::default()
+            });
+            let gate = tokio::spawn(async move {
+                health_gate(
+                    &pending("0.2.0", true),
+                    "0.2.0",
+                    rx,
+                    HEALTH_GATE_TIMEOUT,
+                    "https://r",
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            tx.send_replace(Status {
+                phase: Phase::Stopping,
+                ..Status::default()
+            });
+            tokio::task::yield_now().await;
+            tx.send_replace(stopped_by_the_user());
+            if removed {
+                // A removal ends the node's supervisor, which closes its status.
+                drop(tx);
+                let result = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+                    .await
+                    .expect("in time")
+                    .expect("join");
+                assert_eq!(result, Ok(()), "removed");
+            } else {
+                let result = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+                    .await
+                    .expect("in time")
+                    .expect("join");
+                assert_eq!(result, Ok(()), "stopped");
+                drop(tx);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_from_before_the_check_does_not_end_it() {
+        // Stopped when the check begins, with a stop recorded earlier: it still
+        // waits for the node to run.
+        let (_tx, rx) = watch::channel(stopped_by_the_user());
+        let result = tokio::time::timeout(
+            HEALTH_GATE_TIMEOUT + T,
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            ),
+        )
+        .await
+        .expect("in time");
+        let failure = result.expect_err("times out");
         assert!(failure.message.contains("5 minutes"), "{}", failure.message);
     }
 
