@@ -10,6 +10,7 @@ use std::{
 };
 
 use launcher_core::{
+    exit::ExitGuard,
     firstrun::{LegacyLocations, SizeCache},
     herd::HerdHandle,
     instance::InstanceLock,
@@ -19,8 +20,6 @@ use launcher_core::{
 };
 use launcher_types::{MachineResources, NodeId};
 use tokio::sync::watch;
-
-use crate::exit::ExitGuard;
 
 /// Managed with `app.manage` once startup succeeds.
 #[derive(Clone, Debug)]

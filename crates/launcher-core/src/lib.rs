@@ -8,6 +8,7 @@ pub mod apply;
 pub mod clock;
 pub mod config;
 pub mod diagnostics;
+pub mod exit;
 pub mod firstrun;
 mod fsutil;
 pub mod gates;
