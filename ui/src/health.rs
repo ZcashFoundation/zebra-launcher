@@ -179,7 +179,7 @@ pub struct HealthInput<'a> {
     /// What the node's processes and the computer use.
     pub resources: ResourceInput<'a>,
     pub now: SystemTime,
-    /// When the current phase (or the current rule) began, for "for N min".
+    /// When the current phase began, for "for N min" and "stop requested N s ago".
     pub phase_since: SystemTime,
 }
 

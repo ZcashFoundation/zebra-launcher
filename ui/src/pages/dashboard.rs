@@ -20,13 +20,12 @@ use leptos::prelude::*;
 use crate::{
     app::{AppState, Tab},
     charts::{ChartData, Range, Series, line_chart::LineChart},
-    clock,
     components::{
         icons::{check_icon, clock_icon, cross_icon, info_icon, warning_icon},
         updates::CheckForUpdate,
     },
     format::{local_date_short, relative, thousands},
-    health::{HealthInput, Level, ResourceInput, Verdict, health_verdict},
+    health::{HealthInput, ResourceInput, Verdict, health_verdict},
     metrics_history::{MetricsHistory, names},
     node_state::NodeState,
     stats_history::{Field, Sample},
@@ -412,16 +411,6 @@ pub fn Dashboard() -> impl IntoView {
         let now = state.now.get();
         let phase_since = state.node().phase_since.get();
         with_health_input(state, now, phase_since, health_verdict)
-    });
-    // "for N min" counts from the moment the verdict's rule or level last changed: the one
-    // writer of `phase_since` after the first status seeded it (see `NodeState::phase_since`).
-    // The step from connecting to the first real verdict keeps the seed.
-    Effect::new(move |previous: Option<(u8, Level)>| {
-        let key = verdict.with(|verdict| (verdict.rule, verdict.level));
-        if previous.is_some_and(|previous| previous != key && previous.0 != 0) {
-            state.node_untracked().phase_since.set(clock::now());
-        }
-        key
     });
     let dash = Dash {
         state,
