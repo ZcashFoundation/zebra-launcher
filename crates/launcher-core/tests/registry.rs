@@ -891,6 +891,72 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_from_being_remo
     within(fx.registry.shutdown()).await;
 }
 
+/// Pids are reused: the pid an earlier launcher run recorded for one node
+/// can belong to the zebrad this launcher now runs for another node, from
+/// the same binary (nodes on one channel share it). That zebrad is no
+/// leftover: the node starts and can be removed, and the other node's
+/// zebrad is never terminated for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_nodes_zebrad_on_a_recorded_pid_is_not_a_leftover() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("the first node");
+    let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let second = fx.registry.node(&added.id).expect("lookup");
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("start the first node");
+    let pid = first
+        .supervisor
+        .status()
+        .pid
+        .expect("the first node's zebrad");
+    // The second node's pid file, left by an earlier run an hour ago, names
+    // the first node's zebrad now.
+    let recorded = || {
+        let path = second.paths.pidfile();
+        pidfile::write(&path, pid, &fake_zebrad()).expect("pid file");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(3600)))
+            .expect("backdate the pid file");
+    };
+    let first_still_runs = |when: &str| {
+        let status = first.supervisor.status();
+        assert_eq!(status.phase, Phase::Running, "{when}");
+        assert_eq!(status.pid, Some(pid), "{when}");
+        assert!(pidfile::is_alive(pid), "{when}");
+    };
+
+    recorded();
+    within(second.start(&done(), StartOptions::default()))
+        .await
+        .expect("the second node starts");
+    assert_eq!(second.supervisor.status().stale, None);
+    first_still_runs("after a plain start");
+    within(second.supervisor.stop())
+        .await
+        .expect("stop the second node");
+
+    recorded();
+    within(second.start(&done(), StartOptions { kill_stale: true }))
+        .await
+        .expect("the second node starts");
+    first_still_runs("after a start that terminates a leftover");
+    within(second.supervisor.stop())
+        .await
+        .expect("stop the second node");
+
+    recorded();
+    within(fx.registry.remove(&added.id, true))
+        .await
+        .expect("the second node is removed");
+    first_still_runs("after the removal");
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_being_removed_does_not_count_as_the_one_that_stays() {
     // The node called "Slow" ignores the stop request: its removal waits out

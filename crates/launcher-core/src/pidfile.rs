@@ -57,7 +57,8 @@ pub fn remove(path: &Path) -> io::Result<()> {
 ///
 /// Returns `None` when there is no file, the file is malformed, the process
 /// has exited, or the pid now belongs to a process running a different
-/// executable than the recorded binary. Such an entry is removed.
+/// executable than the recorded binary or to a zebrad this launcher runs for
+/// a node ([`process::launched_here`]). Such an entry is removed.
 pub fn check(path: &Path) -> io::Result<Option<StaleProcess>> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
@@ -73,9 +74,11 @@ pub fn check(path: &Path) -> io::Result<Option<StaleProcess>> {
             binary: PathBuf::from(lines.next().unwrap_or_default().trim()),
         });
     match parsed {
-        // pid 0 and our own pid never name a zebrad left behind.
+        // pid 0, our own pid and the zebrads we run never name a zebrad left
+        // behind.
         Some(stale)
             if !is_own_or_group(stale.pid)
+                && !process::launched_here(stale.pid)
                 && is_alive(stale.pid)
                 && runs_binary(stale.pid, &stale.binary) =>
         {
