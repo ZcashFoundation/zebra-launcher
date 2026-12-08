@@ -1087,6 +1087,9 @@ mod tests {
         assert_eq!(pristine_text(&with_forbidden), plain);
         // Not TOML: the text itself, so a broken file does not count as edited.
         assert_eq!(pristine_text("not = [toml"), "not = [toml");
+        // A byte order mark some Windows editors write: kept, so the file is not unsaved.
+        let bom = format!("\u{feff}{plain}");
+        assert_eq!(pristine_text(&bom), bom);
     }
 
     #[test]

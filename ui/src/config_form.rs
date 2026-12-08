@@ -470,7 +470,8 @@ pub fn render_config(original: &str, form: &FormState) -> Result<String, String>
             None => remove_value(&mut doc, field),
         }
     }
-    Ok(restore_line_endings(original, doc.to_string()))
+    let rendered = restore_line_endings(original, doc.to_string());
+    Ok(restore_byte_order_mark(original, rendered))
 }
 
 /// Keeps the file's line endings: `toml_edit` writes `\n`, so a file that uses `\r\n` (common
@@ -478,6 +479,17 @@ pub fn render_config(original: &str, form: &FormState) -> Result<String, String>
 fn restore_line_endings(original: &str, rendered: String) -> String {
     if original.contains("\r\n") {
         rendered.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        rendered
+    }
+}
+
+/// Keeps a byte order mark some Windows editors write: the TOML parser skips it and `toml_edit`
+/// does not write it back, so without it a file nobody changed would always look unsaved.
+fn restore_byte_order_mark(original: &str, rendered: String) -> String {
+    const BOM: char = '\u{feff}';
+    if original.starts_with(BOM) && !rendered.starts_with(BOM) {
+        format!("{BOM}{rendered}")
     } else {
         rendered
     }
@@ -1276,6 +1288,19 @@ enabled = false
             rendered.matches('\n').count(),
             rendered.matches("\r\n").count()
         );
+    }
+
+    #[test]
+    fn a_file_with_a_byte_order_mark_keeps_it() {
+        let bom = format!("\u{feff}{FIXTURE}");
+        let parsed = parse_config(&bom).expect("parses");
+        assert_eq!(render_config(&bom, &parsed.form).expect("renders"), bom);
+        let mut form = parsed.form;
+        form.set(("sync", "download_concurrency_limit"), Some("60".into()));
+        let rendered = render_config(&bom, &form).expect("renders");
+        assert!(rendered.starts_with('\u{feff}'));
+        assert!(rendered.contains("download_concurrency_limit = 60\n"));
+        assert_eq!(rendered.matches('\u{feff}').count(), 1);
     }
 
     #[test]
