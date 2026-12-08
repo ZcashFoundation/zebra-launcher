@@ -238,9 +238,8 @@ pub fn text_only_note(count: usize, text_differs: bool) -> Option<&'static str> 
 }
 
 /// True while saving restarts zebrad: it is starting, running, or about to be restarted after a
-/// crash ([`Phase::is_active`]). Otherwise (stopped, stopping, failed) the backend only writes
-/// the file, and a stopping zebrad is left stopped; this mirrors `was_running` in the
-/// `apply_config` command.
+/// crash ([`Phase::is_active`]). Otherwise (stopped, failed) the backend only writes the file,
+/// and it refuses a save while zebrad is stopping; this mirrors the `apply_config` command.
 fn restarts_zebrad(phase: &Phase) -> bool {
     phase.is_active()
 }
@@ -1446,7 +1445,7 @@ mod tests {
             until: std::time::UNIX_EPOCH,
             crashes: 1,
         }));
-        // The backend leaves a stopping zebrad stopped and only writes the file.
+        // The backend refuses a save while zebrad is stopping.
         assert!(!restarts_zebrad(&Phase::Stopping));
         assert!(!restarts_zebrad(&Phase::Stopped));
         assert!(!restarts_zebrad(&Phase::Failed {
