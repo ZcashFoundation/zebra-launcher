@@ -795,6 +795,83 @@ async fn stale_pidfile_blocks_start_unless_killed() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// After a reboot the pid in a pid file left behind can belong to init or a
+/// system daemon, which this user can neither inspect nor stop: the node
+/// still starts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pid_file_naming_another_users_process_does_not_block_start() {
+    use std::os::unix::fs::MetadataExt;
+    let uid = |path: &str| std::fs::metadata(path).map(|meta| meta.uid());
+    let ours = uid("/proc/self").expect("/proc/self exists on Linux");
+    if ours == 0 || uid("/proc/1").is_ok_and(|owner| owner == ours) {
+        eprintln!("skipped: init is not another user's process here");
+        return;
+    }
+    let fx = fixture("ok");
+    pidfile::write(fx.config.pidfile.as_ref().unwrap(), 1, &fake_zebrad()).expect("write pidfile");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start())
+        .await
+        .expect("the node starts despite the pid file");
+    assert_eq!(handle.status().stale, None);
+    assert_ne!(handle.status().pid, Some(1));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A process of the same user whose executable cannot be read (it made
+/// itself undumpable, like `systemd --user`) is not a zebrad the launcher
+/// started either: those are always readable. Reporting it would offer to
+/// terminate it.
+///
+/// Here rather than in the library's unit tests: the resource reader's test
+/// there reads its own process tree, and this unreadable child would be in it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreadable_process_of_the_same_user_is_not_stale() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let ours = std::fs::metadata("/proc/self")
+        .expect("/proc/self exists on Linux")
+        .uid();
+    if ours == 0 {
+        eprintln!("skipped: root can read every process's executable");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("zebrad.pid");
+    // A binary the user may run but not read makes its process undumpable,
+    // so its /proc/<pid>/exe cannot be read.
+    let sleep = dir.path().join("sleep");
+    std::fs::copy("/bin/sleep", &sleep).expect("copy sleep");
+    std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o111)).expect("chmod");
+    let mut live = Command::new(&sleep)
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("an execute-only sleep spawns");
+    let pid = live.id();
+    // Until the exec, the child still shows the test binary.
+    let readable = || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while readable() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let found = (!readable()).then(|| {
+        pidfile::write(&path, pid, std::path::Path::new("/opt/zebrad")).expect("write");
+        pidfile::check(&path)
+    });
+    let still_alive = pidfile::is_alive(pid);
+    live.kill().expect("kill");
+    live.wait().expect("reap");
+    let Some(found) = found else {
+        eprintln!("skipped: this file system lets the user read the execute-only binary");
+        return;
+    };
+    assert!(still_alive, "the process itself is alive");
+    assert_eq!(found.expect("read"), None);
+    assert!(!path.exists(), "the entry is removed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     let fx = fixture("ok");

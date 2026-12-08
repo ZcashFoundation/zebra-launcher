@@ -62,6 +62,13 @@ pub(crate) fn terminate_pid(pid: u32) -> io::Result<()> {
     }
 }
 
+/// Whether [`executable_of`] can read the executable of every zebrad the
+/// launcher starts, so a live process whose executable it cannot read is not
+/// one of them. True on Linux: `/proc/<pid>/exe` of a process of the same
+/// user can be read unless the process made itself undumpable, and zebrad
+/// does not; another user's process and a kernel thread cannot be read.
+pub(crate) const READS_EVERY_ZEBRAD_EXECUTABLE: bool = cfg!(target_os = "linux");
+
 /// The executable of the running process `pid`, if the platform tells us: it
 /// reads `/proc/<pid>/exe` on Linux, calls `proc_pidpath` on macOS and
 /// `QueryFullProcessImageNameW` on Windows. `None` on other platforms, or
