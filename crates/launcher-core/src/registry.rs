@@ -1591,7 +1591,16 @@ async fn delete_files(
         firstrun::delete_node_data(&target, &roots, &sizes)
     })
     .await
-    .map_err(|err| left_behind(&state, err))?;
+    .map_err(|err| {
+        // Once the state was moved aside, the rest is in the trash.
+        let trash = firstrun::trash_dir(&state);
+        let left = if std::fs::symlink_metadata(&trash).is_ok() {
+            trash
+        } else {
+            state.clone()
+        };
+        left_behind(&left, err)
+    })?;
     let folder = node.paths.data_dir();
     if spec.layout == NodeLayout::Folder && folder.starts_with(nodes_dir) {
         remove_folder(folder.to_path_buf())

@@ -16,7 +16,7 @@ use std::{
 };
 
 use launcher_core::{
-    config,
+    config, firstrun,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
     pidfile,
@@ -1210,15 +1210,22 @@ async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
     let err = within(fx.registry.remove(&added.id, true))
         .await
         .expect_err("the locked folder stays");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+    // The chain state was moved aside before it was deleted.
+    let trash = firstrun::trash_dir(&node.state_dir());
+    fs::set_permissions(
+        trash.join("v29").join("testnet"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("unlock");
     assert!(
         matches!(
             &err,
             NodeError::LeftBehind { name, path, .. }
-                if name == "Zebra · Testnet" && *path == node.state_dir().display().to_string()
+                if name == "Zebra · Testnet" && *path == trash.display().to_string()
         ),
         "{err}"
     );
+    assert!(!node.state_dir().exists());
     assert!(
         fx.registry.node(&added.id).is_err(),
         "the node left the list"
