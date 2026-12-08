@@ -568,7 +568,9 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
   `<config>/zeal.lock` (`launcher_core::instance`) before it reads anything, and refuses
   to start while another Zeal holds it. A restart waits up to 5 s for the old Zeal to let go.
 - If startup fails (paths, another Zeal running, settings, supervisor), the window is
-  hidden and a native error dialog names the error and the log directory; dismissing it
+  hidden and a native error dialog names the error (for a directory that cannot be
+  created, that directory) and the log directory, except for a paths error, which comes
+  before the log is opened; dismissing it
   exits with code 1, and so does a dialog that could not be shown or got no answer within
   60 s. A
   `zebrad.toml` that cannot be updated is not fatal: zebrad reports it and the editor can

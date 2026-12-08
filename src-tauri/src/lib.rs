@@ -57,6 +57,14 @@ enum StartupError {
     Supervisor(#[from] std::io::Error),
 }
 
+impl StartupError {
+    /// Whether the launcher log was opened before the error: the
+    /// directories come first, so a path error is in no log.
+    fn after_the_log_opened(&self) -> bool {
+        !matches!(self, Self::Paths(_))
+    }
+}
+
 /// Builds and runs the app. Returns when the app exits.
 pub fn run() {
     let app = tauri::Builder::default()
@@ -181,8 +189,8 @@ fn setup(app: &AppHandle) {
 /// process behind.
 const STARTUP_ERROR_DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Tells the user why startup failed and where the log is, then exits with
-/// code 1 once the dialog is dismissed. The dialog is not modal to the event
+/// Tells the user why startup failed and, once the log was opened, where it
+/// is, then exits with code 1 once the dialog is dismissed. The dialog is not modal to the event
 /// loop: `setup` runs on the main thread, where a blocking dialog must not.
 ///
 /// The process also exits with code 1 if the dialog plugin drops the
@@ -193,8 +201,10 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
         let _ = window.hide();
     }
     let log_hint = match app.path().app_log_dir() {
-        Ok(dir) => format!("\n\nThe launcher log is in {}.", dir.display()),
-        Err(_) => String::new(),
+        Ok(dir) if err.after_the_log_opened() => {
+            format!("\n\nThe launcher log is in {}.", dir.display())
+        }
+        _ => String::new(),
     };
     let (answered, answer) = std::sync::mpsc::channel::<()>();
     let handle = app.clone();
@@ -400,7 +410,18 @@ mod tests {
     use launcher_core::{nodes::NodeSpec, paths::Paths};
     use launcher_types::{Network, Settings};
 
-    use super::launch_plan;
+    use super::{StartupError, launch_plan, paths::PathsError};
+
+    #[test]
+    fn a_startup_error_points_at_the_log_only_once_it_was_opened() {
+        let paths = StartupError::Paths(PathsError::Create {
+            dir: "/home/me/.config/org.zfnd.zeal".into(),
+            source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        });
+        assert!(!paths.after_the_log_opened());
+        let supervisor = StartupError::Supervisor(std::io::Error::other("no"));
+        assert!(supervisor.after_the_log_opened());
+    }
 
     #[test]
     fn launch_plan_starts_each_node_once_at_most() {

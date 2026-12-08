@@ -18,9 +18,9 @@ pub enum PathsError {
         source: tauri::Error,
     },
     /// A directory could not be created.
-    #[error("could not create the launcher directories under {dir}: {source}")]
+    #[error("could not create the launcher directory {dir}: {source}")]
     Create {
-        /// One of the base directories, for the message.
+        /// The directory that could not be created.
         dir: PathBuf,
         /// The filesystem error.
         #[source]
@@ -45,9 +45,9 @@ pub fn resolve<R: Runtime>(app: &AppHandle<R>) -> Result<Paths, PathsError> {
         resolve("local data", resolver.app_local_data_dir())?,
         resolve("log", resolver.app_log_dir())?,
     );
-    paths.ensure_dirs().map_err(|source| PathsError::Create {
-        dir: paths.data_dir().to_path_buf(),
-        source,
+    paths.ensure_dirs().map_err(|err| PathsError::Create {
+        dir: err.dir,
+        source: err.source,
     })?;
     Ok(paths)
 }

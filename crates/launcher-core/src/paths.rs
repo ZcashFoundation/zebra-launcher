@@ -11,6 +11,17 @@ use std::{
 
 use launcher_types::NodeId;
 
+/// A directory of the launcher's layout could not be created.
+#[derive(Debug, thiserror::Error)]
+#[error("could not create {}: {source}", dir.display())]
+pub struct CreateDirError {
+    /// The directory.
+    pub dir: PathBuf,
+    /// The filesystem error, which does not name it.
+    #[source]
+    pub source: io::Error,
+}
+
 /// The launcher's file layout under its per-user directories.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -141,8 +152,10 @@ impl Paths {
         self.log_dir.join("launcher.log")
     }
 
-    /// Creates every directory the layout needs.
-    pub fn ensure_dirs(&self) -> io::Result<()> {
+    /// Creates every directory the layout needs. The error names the
+    /// directory that could not be created: the config, data and log
+    /// directories need not share a parent.
+    pub fn ensure_dirs(&self) -> Result<(), CreateDirError> {
         for dir in [
             self.config_dir.as_path(),
             self.data_dir.as_path(),
@@ -150,7 +163,10 @@ impl Paths {
             &self.launcher_node().rpc_cookie_dir(),
             &self.sidecar_dir(),
         ] {
-            std::fs::create_dir_all(dir)?;
+            std::fs::create_dir_all(dir).map_err(|source| CreateDirError {
+                dir: dir.to_path_buf(),
+                source,
+            })?;
         }
         Ok(())
     }
@@ -348,6 +364,35 @@ mod tests {
         paths.remove_old_sidecar_copies(&stable);
         let empty = Paths::under(root.path().join("none"));
         empty.remove_old_sidecar_copies(&empty.sidecar_dir().join("stable").join(current));
+    }
+
+    #[test]
+    fn ensure_dirs_names_the_directory_it_could_not_create() {
+        let root = tempfile::tempdir().expect("tempdir is writable");
+        let blocker = root.path().join("blocker");
+        std::fs::write(&blocker, b"").expect("a file in the way");
+
+        // A roaming config folder that cannot be made, beside a fine data
+        // folder.
+        let paths = Paths::new(
+            blocker.join("config"),
+            root.path().join("data"),
+            root.path().join("logs"),
+        );
+        let err = paths.ensure_dirs().expect_err("the file is in the way");
+        assert_eq!(err.dir, blocker.join("config"));
+        assert!(err.to_string().contains("blocker"), "{err}");
+
+        // A log folder elsewhere (macOS: ~/Library/Logs).
+        let paths = Paths::new(
+            root.path().join("config"),
+            root.path().join("data"),
+            blocker.join("logs"),
+        );
+        let err = paths.ensure_dirs().expect_err("the file is in the way");
+        assert_eq!(err.dir, blocker.join("logs"));
+        assert!(paths.config_dir().is_dir());
+        assert!(paths.data_dir().is_dir());
     }
 
     #[test]
