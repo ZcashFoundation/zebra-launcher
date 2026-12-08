@@ -4,7 +4,7 @@
 use std::{sync::atomic::Ordering, time::Duration};
 
 use launcher_types::{
-    NodeId, RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState,
+    NodeId, RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState, UpdateStep,
 };
 use leptos::prelude::*;
 
@@ -101,6 +101,7 @@ fn available() -> UpdateState {
 
 fn check_error() -> UpdateState {
     UpdateState::Error {
+        step: UpdateStep::Check,
         message: "(mock) could not fetch latest.json: error sending request for url \
                   (https://github.com/ZcashFoundation/zebra-launcher/releases/latest/download/latest.json)"
             .into(),

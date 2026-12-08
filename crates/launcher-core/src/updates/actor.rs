@@ -12,7 +12,7 @@ use std::{
 
 use launcher_types::{
     EosInfo, ExitClass, NodeStats, Phase, Settings, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateMode, UpdateState,
+    UpdateMode, UpdateState, UpdateStep,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -551,6 +551,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 self.dismissed = self.found.as_ref().map(|found| found.version.clone());
                 self.bytes = None;
                 self.state = UpdateState::Error {
+                    step: UpdateStep::Install,
                     message,
                     at: SystemTime::now(),
                 };
@@ -600,6 +601,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             Err(message) => {
                 tracing::warn!(%message, "the update check failed");
                 self.state = self.resting_state().unwrap_or_else(|| UpdateState::Error {
+                    step: UpdateStep::Check,
                     message,
                     at: SystemTime::now(),
                 });
@@ -625,6 +627,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 tracing::warn!(%message, "the update download failed");
                 self.install_after_download = false;
                 self.state = UpdateState::Error {
+                    step: UpdateStep::Download,
                     message,
                     at: SystemTime::now(),
                 };
@@ -1039,6 +1042,8 @@ mod tests {
         not_installable: AtomicBool,
         bad_signature: AtomicBool,
         install_fails: AtomicBool,
+        check_fails: AtomicBool,
+        download_fails: AtomicBool,
         download_delay_secs: AtomicUsize,
         check_delay_secs: AtomicUsize,
         checks: AtomicUsize,
@@ -1076,6 +1081,9 @@ mod tests {
             self.inner.checks.fetch_add(1, Ordering::SeqCst);
             let delay = self.inner.check_delay_secs.load(Ordering::SeqCst) as u64;
             tokio::time::sleep(Duration::from_secs(delay)).await;
+            if self.inner.check_fails.load(Ordering::SeqCst) {
+                return Err("error sending request".into());
+            }
             Ok(self
                 .inner
                 .latest
@@ -1097,6 +1105,9 @@ mod tests {
             self.inner.downloads.fetch_add(1, Ordering::SeqCst);
             let delay = self.inner.download_delay_secs.load(Ordering::SeqCst) as u64;
             tokio::time::sleep(Duration::from_secs(delay)).await;
+            if self.inner.download_fails.load(Ordering::SeqCst) {
+                return Err("connection reset".into());
+            }
             on_chunk(release.len(), Some(release.len() as u64));
             Ok(release.as_bytes().to_vec())
         }
@@ -1567,9 +1578,10 @@ mod tests {
             matches!(i.state, UpdateState::Error { .. })
         })
         .await;
-        let UpdateState::Error { message, .. } = info.state else {
+        let UpdateState::Error { step, message, .. } = info.state else {
             unreachable!()
         };
+        assert_eq!(step, UpdateStep::Install);
         assert!(message.contains("disk full"), "{message}");
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 1);
         assert_eq!(h.node.starts.load(Ordering::SeqCst), 1);
@@ -1615,6 +1627,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_failed_check_is_told_apart_from_a_failed_download() {
+        let backend = FakeBackend::with_latest(Some("0.2.0"));
+        backend.inner.check_fails.store(true, Ordering::SeqCst);
+        let h = harness(UpdateMode::Notify, backend);
+        // The automatic check, with the endpoint out of reach.
+        idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
+        let info = wait_for(&h.handle, "error", |i| {
+            matches!(i.state, UpdateState::Error { .. })
+        })
+        .await;
+        assert!(
+            matches!(info.state, UpdateState::Error { step: UpdateStep::Check, ref message, .. } if message.contains("sending request")),
+            "{:?}",
+            info.state
+        );
+        assert_eq!(h.backend.count(|i| &i.downloads), 0);
+
+        // The endpoint is back; the download fails.
+        h.backend.inner.check_fails.store(false, Ordering::SeqCst);
+        h.backend.inner.download_fails.store(true, Ordering::SeqCst);
+        check_and_install(&h).await;
+        let info = wait_for(&h.handle, "download error", |i| {
+            matches!(i.state, UpdateState::Error { .. })
+        })
+        .await;
+        assert!(
+            matches!(info.state, UpdateState::Error { step: UpdateStep::Download, ref message, .. } if message.contains("connection reset")),
+            "{:?}",
+            info.state
+        );
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_bad_signature_never_stops_zebrad() {
         let backend = FakeBackend::with_latest(Some("0.2.0"));
         backend.inner.bad_signature.store(true, Ordering::SeqCst);
@@ -1632,7 +1678,7 @@ mod tests {
         })
         .await;
         assert!(
-            matches!(info.state, UpdateState::Error { ref message, .. } if message.contains("signature"))
+            matches!(info.state, UpdateState::Error { step: UpdateStep::Install, ref message, .. } if message.contains("signature"))
         );
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
         assert_eq!(h.backend.count(|i| &i.installs), 0);

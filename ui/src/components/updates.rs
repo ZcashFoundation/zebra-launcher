@@ -4,7 +4,7 @@
 use std::time::SystemTime;
 
 use launcher_types::{
-    NodeId, OpenTarget, RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateState,
+    NodeId, OpenTarget, RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateState, UpdateStep,
 };
 use leptos::{prelude::*, task::spawn_local};
 
@@ -19,7 +19,10 @@ use crate::{
     },
     format::{data_change_allowed, relative},
     node_state::NodeState,
-    update_text::{NOTES_EXCERPT_CHARS, download_progress, notes_excerpt, update_state_text},
+    update_text::{
+        NOTES_EXCERPT_CHARS, download_progress, notes_excerpt, update_failure_title,
+        update_state_text,
+    },
 };
 
 /// How the header banner treats an updater state.
@@ -77,6 +80,7 @@ enum Headline {
         version: String,
     },
     Error {
+        step: UpdateStep,
         message: String,
         at: SystemTime,
     },
@@ -110,7 +114,8 @@ fn headline_for(info: &UpdateInfo) -> Option<Headline> {
         UpdateState::Installing { version: v } => Headline::Installing {
             version: version(v),
         },
-        UpdateState::Error { message, at } => Headline::Error {
+        UpdateState::Error { step, message, at } => Headline::Error {
+            step: *step,
             message: message.clone(),
             at: *at,
         },
@@ -219,8 +224,8 @@ pub fn UpdateBanner() -> impl IntoView {
                 " The node is being stopped; the launcher restarts next."
             }
             .into_any(),
-            Headline::Error { message, at } => view! {
-                <strong>"Launcher update failed"</strong>
+            Headline::Error { step, message, at } => view! {
+                <strong>{update_failure_title(step)}</strong>
                 {move || format!(" ({}): {message}", relative(at, state.now.get()))}
             }
             .into_any(),

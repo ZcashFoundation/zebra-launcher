@@ -1086,11 +1086,26 @@ pub enum UpdateState {
     },
     /// The last check, download or install failed.
     Error {
+        /// Which of them failed.
+        step: UpdateStep,
         /// What went wrong, for the user.
         message: String,
         /// When it happened.
         at: SystemTime,
     },
+}
+
+/// The step of a launcher update that failed, in [`UpdateState::Error`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStep {
+    /// Asking the update endpoint for the latest release: nothing was being
+    /// updated.
+    Check,
+    /// Downloading the release.
+    Download,
+    /// Verifying the release, stopping the nodes or installing it.
+    Install,
 }
 
 /// A recovery the UI offers when the launcher did not come back healthy after

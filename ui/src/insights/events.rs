@@ -12,7 +12,10 @@ use std::{
 
 use launcher_types::{ApplyOutcome, ExitClass, ExitInfo, Phase, Status, UpdateInfo, UpdateState};
 
-use crate::format::{exit_class_text, exit_code_words, rough_duration};
+use crate::{
+    format::{exit_class_text, exit_code_words, rough_duration},
+    update_text::update_failure_title,
+};
 
 use super::{EventKind, Problem, ProblemLevel, RunEvent, Tone, fields::message_text};
 
@@ -422,10 +425,10 @@ pub fn update_events(
             format!("Installing launcher {version}"),
             Tone::Neutral,
         )),
-        UpdateState::Error { message, at } => events.push(event(
+        UpdateState::Error { step, message, at } => events.push(event(
             *at,
             EventKind::Update,
-            format!("Launcher update failed: {message}"),
+            format!("{}: {message}", update_failure_title(*step)),
             Tone::Warning,
         )),
     }
@@ -583,7 +586,7 @@ fn sequence_rank(kind: EventKind) -> u8 {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use launcher_types::{StaleProcessInfo, UpdateMode};
+    use launcher_types::{StaleProcessInfo, UpdateMode, UpdateStep};
 
     use super::*;
 
@@ -1016,6 +1019,7 @@ mod tests {
         assert_eq!(events[0].text, "Installing launcher 0.2.0");
         let failed = info(
             UpdateState::Error {
+                step: UpdateStep::Check,
                 message: "could not fetch latest.json".into(),
                 at: at(95),
             },
@@ -1024,10 +1028,20 @@ mod tests {
         let events = update_events(Some(&info(UpdateState::Checking, "0.1.0")), &failed, now);
         assert_eq!(
             events[0].text,
-            "Launcher update failed: could not fetch latest.json"
+            "Launcher update check failed: could not fetch latest.json"
         );
         assert_eq!(events[0].tone, Tone::Warning);
         assert_eq!(events[0].at, at(95));
+        let failed = info(
+            UpdateState::Error {
+                step: UpdateStep::Download,
+                message: "connection reset".into(),
+                at: at(95),
+            },
+            "0.1.0",
+        );
+        let events = update_events(Some(&downloading(100)), &failed, now);
+        assert_eq!(events[0].text, "Launcher update failed: connection reset");
         // The new version running: the update landed.
         let events = update_events(Some(&installing), &info(UpdateState::Idle, "0.2.0"), now);
         assert_eq!(events.len(), 1);

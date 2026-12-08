@@ -3,7 +3,7 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{UpdateMode, UpdateState};
+use launcher_types::{UpdateMode, UpdateState, UpdateStep};
 
 use crate::format::{bytes, relative};
 
@@ -115,12 +115,22 @@ pub fn update_state_text(state: &UpdateState, now: SystemTime) -> String {
         UpdateState::UpToDate { checked_at } => {
             format!("Up to date. Last checked {}.", relative(*checked_at, now))
         }
-        UpdateState::Error { message, at } => {
-            format!(
-                "The last update attempt failed ({}): {message}",
-                relative(*at, now)
-            )
+        UpdateState::Error { step, message, at } => {
+            let what = match step {
+                UpdateStep::Check => "update check",
+                UpdateStep::Download | UpdateStep::Install => "update attempt",
+            };
+            format!("The last {what} failed ({}): {message}", relative(*at, now))
         }
+    }
+}
+
+/// What failed, for the banner and the timeline: a failed check updated nothing, so it is not
+/// called a failed update.
+pub fn update_failure_title(step: UpdateStep) -> &'static str {
+    match step {
+        UpdateStep::Check => "Launcher update check failed",
+        UpdateStep::Download | UpdateStep::Install => "Launcher update failed",
     }
 }
 
@@ -230,6 +240,37 @@ mod tests {
             ),
             "Downloading Zeal 0.2.0: 1.0 MB of 4.0 MB (25 %)."
         );
+        // A failed check is not a failed update: nothing was being updated.
+        let failed = |step| UpdateState::Error {
+            step,
+            message: "offline".into(),
+            at: now - Duration::from_secs(300),
+        };
+        assert_eq!(
+            update_state_text(&failed(UpdateStep::Check), now),
+            "The last update check failed (5 min ago): offline"
+        );
+        assert_eq!(
+            update_state_text(&failed(UpdateStep::Download), now),
+            "The last update attempt failed (5 min ago): offline"
+        );
+        assert_eq!(
+            update_state_text(&failed(UpdateStep::Install), now),
+            "The last update attempt failed (5 min ago): offline"
+        );
+        // The banner's headline.
+        assert_eq!(
+            update_failure_title(UpdateStep::Check),
+            "Launcher update check failed"
+        );
+        assert_eq!(
+            update_failure_title(UpdateStep::Download),
+            "Launcher update failed"
+        );
+        assert_eq!(
+            update_failure_title(UpdateStep::Install),
+            "Launcher update failed"
+        );
     }
 
     #[test]
@@ -251,6 +292,7 @@ mod tests {
                 countdown_secs: None,
             },
             UpdateState::Error {
+                step: UpdateStep::Check,
                 message: "offline".into(),
                 at: now,
             },
