@@ -102,8 +102,10 @@ fn active_upgrade(network: Network, height: u64) -> Option<&'static str> {
 /// sums. The supply follows the block subsidy (12.5 ZEC before Blossom, 6.25 from it, halved
 /// at Canopy and again at NU6, as on Mainnet); Sprout holds 0.2 % of it, Sapling 3 % from its
 /// upgrade, Orchard 13 % from NU5, the lockbox 12 % of the subsidy from NU6, Ironwood 3 ZEC a
-/// block from NU6.3, and the transparent pool the rest.
+/// block from NU6.3, and the transparent pool the rest. A height past `u32::MAX`, which only
+/// `?tip=` can set, counts as `u32::MAX`, so the sums stay within `u64`.
 fn pools(network: Network, height: u64) -> [u64; 6] {
+    let height = height.min(u64::from(u32::MAX));
     let heights = UpgradeHeights::defaults(network);
     let at = |upgrade| heights.height(upgrade).map_or(u64::MAX, u64::from);
     // The blocks in `from..to` up to `height`.
@@ -308,5 +310,17 @@ mod tests {
                 .peers
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pools_stay_in_range_past_a_u32_height() {
+        for network in [Network::Mainnet, Network::Testnet] {
+            let top = pools(network, u64::from(u32::MAX));
+            // `?tip=10000000000` once overflowed the NU6 subsidy sum.
+            assert_eq!(pools(network, 10_000_000_000), top);
+            assert_eq!(pools(network, u64::MAX), top);
+            let total = top.iter().try_fold(0u64, |sum, &zat| sum.checked_add(zat));
+            assert!(total.is_some(), "the pools add up within u64");
+        }
     }
 }
