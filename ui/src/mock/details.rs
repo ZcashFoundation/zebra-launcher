@@ -1,14 +1,11 @@
 //! The mock's node details: the peer list and the best block from the node statistics, and
-//! the supply, the value pools and the upgrades from a rough model of the chain at the node's
-//! height.
+//! the supply, the value pools and the active upgrade from a rough model of the chain at the
+//! node's height.
 
 use std::time::Duration;
 
 use launcher_herd::herd::upgrades::{Upgrade, UpgradeHeights};
-use launcher_types::{
-    ConsensusBranches, Network, NetworkUpgrade, NodeDetails, NodeStats, PeerInfo, UpgradeStatus,
-    ValuePool,
-};
+use launcher_types::{Network, NodeDetails, NodeStats, PeerInfo, ValuePool};
 
 use super::Scenario;
 
@@ -23,12 +20,6 @@ const POOLS: [&str; 6] = [
     "orchard",
     "lockbox",
     "ironwood",
-];
-
-/// Each upgrade's consensus branch id, in [`Upgrade::ALL`]'s order.
-const BRANCH_IDS: [&str; 11] = [
-    "5ba81b19", "76b809bb", "2bb40e60", "f5b9230b", "e9ff75a6", "c2d6d0b4", "c8e71055", "4dec4df0",
-    "5437f330", "37a5165b", "77190ad9",
 ];
 
 /// Zatoshis in one ZEC.
@@ -93,35 +84,18 @@ const PEERS: [(&str, bool, &str, u32, f64); 12] = [
     ("192.0.2.77:8233", true, "/Zebra:7.0.0/", 170_120, 0.152),
 ];
 
-/// The upgrades zebrad 7.0.0 knows on `network`, the ones up to `height` active.
-fn upgrades(network: Network, height: u64) -> Vec<NetworkUpgrade> {
+/// The upgrade zebrad 7.0.0 runs at `height` on `network`: the latest one active there.
+fn active_upgrade(network: Network, height: u64) -> Option<&'static str> {
     let heights = UpgradeHeights::defaults(network);
     Upgrade::ALL
         .into_iter()
-        .zip(BRANCH_IDS)
-        .filter_map(|(upgrade, branch_id)| {
-            let start = u64::from(heights.height(upgrade)?);
-            Some(NetworkUpgrade {
-                name: upgrade.name().into(),
-                branch_id: branch_id.into(),
-                activation_height: start,
-                status: if start <= height {
-                    UpgradeStatus::Active
-                } else {
-                    UpgradeStatus::Pending
-                },
-            })
-        })
-        .collect()
-}
-
-/// The consensus branch of the block at `height`: the latest of `upgrades` active there.
-fn branch_at(upgrades: &[NetworkUpgrade], height: u64) -> String {
-    upgrades
-        .iter()
         .rev()
-        .find(|upgrade| upgrade.activation_height <= height)
-        .map_or_else(|| "00000000".into(), |upgrade| upgrade.branch_id.clone())
+        .find(|&upgrade| {
+            heights
+                .height(upgrade)
+                .is_some_and(|start| u64::from(start) <= height)
+        })
+        .map(Upgrade::name)
 }
 
 /// The value pools at `height` in zatoshis, in [`POOLS`]' order: a rough model, not zebrad's
@@ -206,11 +180,6 @@ pub(super) fn details(
         })
         .collect();
     let supply = zec(pools.iter().sum());
-    let upgrades = upgrades(network, stats.height);
-    let consensus = ConsensusBranches {
-        chain_tip: branch_at(&upgrades, stats.height),
-        next_block: branch_at(&upgrades, stats.height + 1),
-    };
     NodeDetails {
         peers,
         best_block_hash: stats.best.as_ref().map(|best| best.hash.clone()),
@@ -222,13 +191,7 @@ pub(super) fn details(
         size_on_disk: Some(state_bytes + tick * 2_500_000),
         chain_supply_zec: Some(supply),
         value_pools,
-        active_upgrade: upgrades
-            .iter()
-            .rev()
-            .find(|upgrade| upgrade.status == UpgradeStatus::Active)
-            .map(|upgrade| upgrade.name.clone()),
-        upgrades,
-        consensus: Some(consensus),
+        active_upgrade: active_upgrade(network, stats.height).map(Into::into),
         subversion: Some("/Zebra:7.0.0/".into()),
         protocol_version: Some(PROTOCOL_VERSION),
         mempool_bytes: Some(stats.mempool_transactions * 1_850),
@@ -321,16 +284,12 @@ mod tests {
         assert!((full.chain_supply_zec.unwrap() - supply).abs() < 1e-6);
         assert!(full.value_pools.iter().take(5).all(|pool| pool.zec > 0.0));
         assert_eq!(full.value_pools[5].zec, 0.0, "no Ironwood before NU6.3");
-        // Below NU6.1 the mock runs NU6, and the next block too.
+        // Below NU6.1 the mock runs NU6, up to the block before NU6.1 activates.
         assert_eq!(full.active_upgrade.as_deref(), Some("NU6"));
-        assert_eq!(full.upgrades.len(), 11);
-        assert_eq!(full.consensus.as_ref().unwrap().chain_tip, "c8e71055");
-        assert_eq!(full.consensus.as_ref().unwrap().next_block, "c8e71055");
-        let at_activation = details_at(3_146_399).consensus.unwrap();
-        assert_eq!(at_activation.chain_tip, "c8e71055");
+        assert_eq!(details_at(3_146_399).active_upgrade.as_deref(), Some("NU6"));
         assert_eq!(
-            at_activation.next_block, "4dec4df0",
-            "the next block activates NU6.1"
+            details_at(3_146_400).active_upgrade.as_deref(),
+            Some("NU6.1")
         );
         let past_nu7 = details_at(3_551_000);
         assert_eq!(past_nu7.active_upgrade.as_deref(), Some("NU7"));

@@ -189,7 +189,8 @@ every node command and event carries a node's id, and the mock's zebrad below is
 - the chain: the default mock syncs and does not follow the tip. `?attip` puts zebrad at the
   tip near block 3,551,000 (past NU7, a block every 25 s); `?tip=<h>` does the same at height
   `h`. The dashboard's best block is the node's own, and its pools, supply, difficulty and
-  upgrades come from a rough model of the chain at the node's height (`src/mock/details.rs`).
+  active upgrade come from a rough model of the chain at the node's height
+  (`src/mock/details.rs`).
   The mock's zebrad runs on its node's network as it was when it started, as zebrad does, until
   the node restarts.
 

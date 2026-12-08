@@ -552,9 +552,7 @@ which the herd compares) and, from
 the same calls, `watch<Option<NodeDetails>>`: the peer list (address, direction, user
 agent, protocol version, state, last seen, ping), the best block hash, headers,
 difficulty, size on disk, the chain supply and value pools in ZEC, the active network
-upgrade, zebrad's user agent and protocol version, the mempool's bytes and memory, the
-network upgrades (name, branch id, activation height, status) and the consensus branches of
-the tip and the next block.
+upgrade, zebrad's user agent and protocol version, and the mempool's bytes and memory.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 10 s while it runs, publishing
 `watch<Option<MetricsSnapshot>>` with the families and samples as exported
