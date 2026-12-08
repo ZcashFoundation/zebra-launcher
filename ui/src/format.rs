@@ -249,7 +249,8 @@ pub fn data_change_allowed(phase: &Phase) -> bool {
     matches!(phase, Phase::Stopped | Phase::Failed { .. })
 }
 
-/// The shortcut for the tab at `number` (1 to 5), as a tooltip: `Ctrl+1`, or `⌘1` on a Mac.
+/// The shortcut for the tab at `number` ([`Tab::number`](crate::app::Tab::number)), as a
+/// tooltip: `Ctrl+1`, or `⌘1` on a Mac.
 pub fn shortcut_label(number: usize, mac: bool) -> String {
     if mac {
         format!("\u{2318}{number}")
