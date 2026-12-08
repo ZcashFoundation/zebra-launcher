@@ -6354,7 +6354,6 @@ name = "zeal"
 version = "0.1.0"
 dependencies = [
  "launcher-core",
- "launcher-herd",
  "launcher-types",
  "serde",
  "serde_json",
