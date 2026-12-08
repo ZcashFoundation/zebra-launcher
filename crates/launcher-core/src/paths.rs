@@ -100,6 +100,42 @@ impl Paths {
         self.data_dir.join("sidecar")
     }
 
+    /// Removes the copies of zebrad that other launcher versions left under
+    /// [`Paths::sidecar_dir`] (`<channel>/<version>/`), in every channel's
+    /// folder: a channel no node uses any more is never resolved again, so
+    /// its old copy would stay for good. `keep`, the copy being resolved,
+    /// and every channel's copy for the same launcher version stay. Best
+    /// effort: a failure is logged.
+    pub fn remove_old_sidecar_copies(&self, keep: &Path) {
+        let Some(version) = keep.file_name() else {
+            return;
+        };
+        let Ok(channels) = std::fs::read_dir(self.sidecar_dir()) else {
+            return;
+        };
+        for channel in channels.flatten() {
+            let Ok(copies) = std::fs::read_dir(channel.path()) else {
+                continue;
+            };
+            for copy in copies.flatten() {
+                let path = copy.path();
+                if copy.file_name() == version || !path.is_dir() {
+                    continue;
+                }
+                match std::fs::remove_dir_all(&path) {
+                    // Another resolve removed it first.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => tracing::warn!(
+                        %err,
+                        path = %path.display(),
+                        "could not remove an old sidecar copy"
+                    ),
+                    Ok(()) => {}
+                }
+            }
+        }
+    }
+
     /// The launcher's own log.
     pub fn launcher_log(&self) -> PathBuf {
         self.log_dir.join("launcher.log")
@@ -275,6 +311,43 @@ mod tests {
                 .default_state_dir()
                 .starts_with(first.default_state_dir())
         );
+    }
+
+    #[test]
+    fn old_sidecar_copies_go_in_every_channel() {
+        let root = tempfile::tempdir().expect("tempdir is writable");
+        let paths = Paths::under(root.path());
+        let copy = |channel: &str, version: &str| {
+            let dir = paths.sidecar_dir().join(channel).join(version);
+            std::fs::create_dir_all(&dir).expect("a copy");
+            std::fs::write(dir.join("zeal-zebrad"), b"zebrad").expect("its binary");
+            dir
+        };
+        let current = "0.2.0";
+        let stable = copy("stable", current);
+        let beta = copy("beta", current);
+        // Left by the launcher before an update; no node uses beta or
+        // nightly any more, so they are never resolved again.
+        let old = [
+            copy("stable", "0.1.0"),
+            copy("beta", "0.1.0"),
+            copy("nightly", "0.1.0"),
+        ];
+
+        paths.remove_old_sidecar_copies(&stable);
+
+        assert!(stable.join("zeal-zebrad").is_file());
+        assert!(
+            beta.join("zeal-zebrad").is_file(),
+            "another channel's copy stays"
+        );
+        for dir in old {
+            assert!(!dir.exists(), "{dir:?} is left behind");
+        }
+        // Nothing to do, and no sidecar folder at all, are fine.
+        paths.remove_old_sidecar_copies(&stable);
+        let empty = Paths::under(root.path().join("none"));
+        empty.remove_old_sidecar_copies(&empty.sidecar_dir().join("stable").join(current));
     }
 
     #[test]

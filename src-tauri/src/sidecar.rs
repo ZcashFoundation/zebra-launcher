@@ -37,7 +37,7 @@ pub fn resolve(paths: &Paths, channel: ZebradChannel) -> PathBuf {
         let dir = appimage_dir(paths, &channel);
         match copy_out(&bundled, &dir) {
             Ok(copy) => {
-                remove_other_versions(&paths.sidecar_dir().join(channel.as_str()), &dir);
+                paths.remove_old_sidecar_copies(&dir);
                 return copy;
             }
             Err(err) => tracing::error!(
@@ -127,22 +127,6 @@ fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// Removes copies left by other launcher versions. Best effort.
-fn remove_other_versions(sidecar_dir: &Path, keep: &Path) {
-    let Ok(entries) = fs::read_dir(sidecar_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path != keep
-            && path.is_dir()
-            && let Err(err) = fs::remove_dir_all(&path)
-        {
-            tracing::warn!(%err, path = %path.display(), "could not remove an old sidecar copy");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,18 +149,6 @@ mod tests {
         copy_out(&source, &dir).expect("second copy");
         assert_eq!(fs::read(&copy).expect("read copy"), b"zebrad v2");
         assert!(!dir.join(format!(".{SIDECAR_NAME}.tmp")).exists());
-    }
-
-    #[test]
-    fn old_versions_are_removed() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let keep = root.path().join("0.2.0");
-        let old = root.path().join("0.1.0");
-        fs::create_dir_all(&keep).expect("mkdir");
-        fs::create_dir_all(&old).expect("mkdir");
-        remove_other_versions(root.path(), &keep);
-        assert!(keep.is_dir());
-        assert!(!old.exists());
     }
 
     #[test]
@@ -204,7 +176,7 @@ mod tests {
         fs::create_dir_all(&beta).expect("beta copy");
         fs::create_dir_all(&old_stable).expect("old stable copy");
 
-        remove_other_versions(&paths.sidecar_dir().join("stable"), &stable);
+        paths.remove_old_sidecar_copies(&stable);
 
         assert!(stable.is_dir());
         assert!(beta.is_dir());
