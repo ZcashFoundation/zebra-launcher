@@ -67,6 +67,25 @@ fn name_problem(name: &str, others: &[String]) -> Option<String> {
         .then(|| format!("Another node is called {name}."))
 }
 
+/// What a finished save does on the form, which stays mounted while the user picks another
+/// node: the save was for `saved`, named `name`, and the form now shows `shown`. Gives the
+/// fields to put in the form and the note to show under it. Another node's form keeps that
+/// node's own values and says nothing of the save, unless it failed: then the note names the
+/// node it was for, since nothing else tells the user.
+fn after_save<N: PartialEq>(
+    saved: &N,
+    shown: &N,
+    name: &str,
+    result: Result<&NodeInfo, String>,
+) -> (Option<Fields>, Option<Result<String, String>>) {
+    match (result, saved == shown) {
+        (Ok(info), true) => (Some(Fields::of(info)), Some(Ok("Saved.".into()))),
+        (Ok(_), false) => (None, None),
+        (Err(error), true) => (None, Some(Err(format!("Could not save: {error}")))),
+        (Err(error), false) => (None, Some(Err(format!("Could not save {name}: {error}")))),
+    }
+}
+
 /// What a removal does with the node's data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Keep {
@@ -131,17 +150,26 @@ pub fn NodeSettings() -> impl IntoView {
             return;
         };
         let target = state.node_untracked();
+        let name = target.info.with_untracked(|info| info.name.clone());
         saving.set(true);
         outcome.clear();
         spawn_local(async move {
-            match api::update_node(&target.id(), change).await {
-                Ok(info) => {
-                    fields.set(Some(Fields::of(&info)));
-                    target.info.set(info);
-                    state.refresh_nodes();
-                    outcome.report(Ok("Saved.".into()));
-                }
-                Err(error) => outcome.report(Err(format!("Could not save: {error}"))),
+            let result = api::update_node(&target.id(), change).await;
+            let (form, note) = after_save(
+                &target,
+                &state.node_untracked(),
+                &name,
+                result.as_ref().map_err(ToString::to_string),
+            );
+            if let Some(form) = form {
+                fields.set(Some(form));
+            }
+            if let Ok(info) = result {
+                target.info.set(info);
+                state.refresh_nodes();
+            }
+            if let Some(note) = note {
+                outcome.report(note);
             }
             saving.set(false);
         });
@@ -475,5 +503,40 @@ mod tests {
         assert!(name_problem("  ", &others).is_some());
         assert!(name_problem(&"x".repeat(NodeInfo::MAX_NAME_LEN + 1), &others).is_some());
         assert!(name_problem("zebra · mainnet", &others).is_some());
+    }
+
+    #[test]
+    fn a_save_fills_only_its_own_nodes_form() {
+        let (a, b) = ("zebrad-testnet", "zebrad-mainnet");
+        let saved = NodeInfo {
+            name: "Test bench".into(),
+            autostart: false,
+            ..info()
+        };
+        let name = "Zebra · Testnet";
+        assert_eq!(
+            after_save(&a, &a, name, Ok(&saved)),
+            (
+                Some(Fields {
+                    name: "Test bench".into(),
+                    autostart: false,
+                }),
+                Some(Ok("Saved.".into()))
+            )
+        );
+        assert_eq!(
+            after_save(&a, &a, name, Err("disk full".into())),
+            (None, Some(Err("Could not save: disk full".into())))
+        );
+        // B was picked while A's save was under way: B's form keeps B's own values, and
+        // says nothing of a save it did not make, unless it failed, naming the node.
+        assert_eq!(after_save(&a, &b, name, Ok(&saved)), (None, None));
+        assert_eq!(
+            after_save(&a, &b, name, Err("disk full".into())),
+            (
+                None,
+                Some(Err("Could not save Zebra · Testnet: disk full".into()))
+            )
+        );
     }
 }
