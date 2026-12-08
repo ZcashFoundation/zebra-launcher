@@ -1,12 +1,12 @@
 //! The launcher settings form, plus the data directory, diagnostics and "Delete node data".
 //! Save sends the whole settings object to `set_settings`. With one node the form also holds
 //! that node's start at launch, stop grace period and network, as it did when they were the
-//! launcher's, and Save sends those that changed to `update_node`; its data folder changes
+//! launcher's, and Save sends those the user changed to `update_node`; its data folder changes
 //! through `choose_data_dir` right away. With several nodes those fields are each node's and
 //! leave this page.
 
 use launcher_types::{
-    Network, NodeInfo, NodeUpdate, OpenTarget, STOP_GRACE_SECS, Settings, Theme,
+    Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, STOP_GRACE_SECS, Settings, Theme,
     is_loopback_http_url,
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -75,6 +75,36 @@ impl NodeChoices {
         };
         (update != NodeUpdate::default()).then_some(update)
     }
+}
+
+/// What Save sends to `update_node` for the selected node `selected`, stored as `stored`,
+/// when the form's node fields read `edited` and were filled from `base` (a node's id and
+/// choices then), and are `shown` (one node): the fields the user changed since the form was
+/// filled that still change something. Nothing while the fields are hidden (several nodes keep
+/// them on each node's own page) or were filled from another node: the page stays mounted
+/// while the user picks another node, and a change made elsewhere does not refill the form
+/// over a pending edit, so a field the user did not touch may hold another node's value, or an
+/// older one.
+fn node_update_to_send(
+    shown: bool,
+    base: Option<&(NodeId, NodeChoices)>,
+    edited: &NodeChoices,
+    selected: &NodeId,
+    stored: &NodeChoices,
+) -> Option<NodeUpdate> {
+    let (base_id, base) = base?;
+    if !shown || base_id != selected {
+        return None;
+    }
+    let edits = edited.update(base)?;
+    let changes = edited.update(stored)?;
+    let update = NodeUpdate {
+        autostart: edits.autostart.and(changes.autostart),
+        network: edits.network.and(changes.network),
+        stop_grace_secs: edits.stop_grace_secs.and(changes.stop_grace_secs),
+        name: None,
+    };
+    (update != NodeUpdate::default()).then_some(update)
 }
 
 /// Checks the stop grace field against the range the backend accepts, [`STOP_GRACE_SECS`].
@@ -172,6 +202,9 @@ pub fn SettingsPage() -> impl IntoView {
     let state = AppState::get();
     let draft = RwSignal::new(None::<Settings>);
     let node_draft = RwSignal::new(None::<NodeChoices>);
+    // The node `node_draft` was filled from, with its choices then: Save sends only the
+    // fields edited since, and only to that node.
+    let node_base = RwSignal::new(None::<(NodeId, NodeChoices)>);
     let fields = RwSignal::new(TextFields::default());
     let busy = RwSignal::new(None::<Mutation>);
     let saving = move || busy.get() == Some(Mutation::Save);
@@ -194,6 +227,8 @@ pub fn SettingsPage() -> impl IntoView {
             _ => TextFields::default(),
         });
         draft.set(loaded);
+        let id = state.node_untracked().id();
+        node_base.set(node.clone().map(|node| (id, node)));
         node_draft.set(node);
     };
     // Fill the form when the settings and the node arrive, and again when they change
@@ -281,10 +316,13 @@ pub fn SettingsPage() -> impl IntoView {
             ..node_choices
         };
         let stored = state.settings.get_untracked();
-        let node_update = stored_node
-            .get_untracked()
-            .and_then(|stored_node| edited_node.update(&stored_node));
         let node = state.node_untracked();
+        let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
+        let node_update = stored_node.get_untracked().and_then(|stored_node| {
+            node_base.with_untracked(|base| {
+                node_update_to_send(shown, base.as_ref(), &edited_node, &node.id(), &stored_node)
+            })
+        });
         busy.set(Some(Mutation::Save));
         outcome.clear();
         spawn_local(async move {
@@ -921,6 +959,62 @@ mod tests {
             network: Network::Mainnet,
             stop_grace_secs: 60,
         }
+    }
+
+    #[test]
+    fn save_sends_only_the_node_fields_the_user_changed_to_the_node_they_were_for() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let (a, b) = (id("zebrad-mainnet"), id("zebrad-testnet"));
+        let on_a = node();
+        let on_b = NodeChoices {
+            autostart: false,
+            network: Network::Testnet,
+            stop_grace_secs: 120,
+        };
+        let base_a = (a.clone(), on_a.clone());
+        // Several nodes: a theme edited on Settings, then B picked in the sidebar. The hidden
+        // node fields still hold A's choices; Save must not move B to Mainnet.
+        assert_eq!(
+            node_update_to_send(false, Some(&base_a), &on_a, &b, &on_b),
+            None
+        );
+        // Several nodes: A's autostart turned off on its Node settings page while a theme
+        // edit waited here. Save must not turn it back on.
+        let a_without_autostart = NodeChoices {
+            autostart: false,
+            ..on_a.clone()
+        };
+        assert_eq!(
+            node_update_to_send(false, Some(&base_a), &on_a, &a, &a_without_autostart),
+            None
+        );
+        // One node whose network changed elsewhere (the first-run wizard) while a launcher
+        // field was edited here: the network field was not touched, so it is not sent back.
+        let a_on_testnet = NodeChoices {
+            network: Network::Testnet,
+            ..on_a.clone()
+        };
+        assert_eq!(
+            node_update_to_send(true, Some(&base_a), &on_a, &a, &a_on_testnet),
+            None
+        );
+        // One node, the user unticked autostart here: that is sent, and only that.
+        assert_eq!(
+            node_update_to_send(true, Some(&base_a), &a_without_autostart, &a, &on_a),
+            Some(NodeUpdate {
+                autostart: Some(false),
+                ..NodeUpdate::default()
+            })
+        );
+        // An edit made for one node is not sent to another.
+        assert_eq!(
+            node_update_to_send(true, Some(&base_a), &a_without_autostart, &b, &on_b),
+            None
+        );
+        assert_eq!(
+            node_update_to_send(true, None, &a_without_autostart, &a, &on_a),
+            None
+        );
     }
 
     #[test]
