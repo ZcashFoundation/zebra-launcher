@@ -28,7 +28,7 @@
 //! `zebrad.toml.bak` too.
 
 use std::{
-    fs,
+    fmt, fs,
     hash::{DefaultHasher, Hasher},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -659,12 +659,27 @@ pub fn reset(paths: &NodePaths, keys: &ManagedKeys) -> Result<ConfigDocument, Co
 /// What [`recover`] rolled back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovered {
-    /// The configuration that was being applied when the launcher stopped.
-    pub abandoned_text: String,
+    /// Where the configuration that was being applied when the launcher
+    /// stopped is kept ([`NodePaths::zebrad_config_abandoned`]); `None` when
+    /// there was no `zebrad.toml`.
+    pub abandoned: Option<PathBuf>,
+}
+
+impl fmt::Display for Recovered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "a configuration change was interrupted by a launcher exit; restored the previous zebrad.toml",
+        )?;
+        match &self.abandoned {
+            Some(path) => write!(f, " and kept the interrupted one as {}", path.display()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Rolls back a configuration change interrupted by a launcher crash. Call it
-/// at launcher start, before zebrad is started.
+/// at launcher start, before zebrad is started. The interrupted file is kept
+/// as `zebrad.toml.abandoned` first: the edit has no other copy.
 ///
 /// Returns `None` when no change was pending.
 pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
@@ -672,9 +687,9 @@ pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
     if !marker.exists() {
         return Ok(None);
     }
-    let abandoned_text = match fs::read_to_string(paths.zebrad_config()) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+    let abandoned_bytes = match fs::read(paths.zebrad_config()) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
     if !paths.zebrad_config_backup().exists() {
@@ -684,8 +699,16 @@ pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
         fsutil::remove_if_exists(&marker)?;
         return Ok(None);
     }
+    let abandoned = match abandoned_bytes {
+        Some(bytes) => {
+            let path = paths.zebrad_config_abandoned();
+            fsutil::write_atomic(&path, &bytes)?;
+            Some(path)
+        }
+        None => None,
+    };
     restore_backup(paths)?;
-    Ok(Some(Recovered { abandoned_text }))
+    Ok(Some(Recovered { abandoned }))
 }
 
 fn restore_backup(paths: &NodePaths) -> Result<(), ConfigError> {
@@ -1213,13 +1236,23 @@ tx_cost_limit = 1000
         // Simulate a launcher crash: the pending apply is never resolved.
         drop(begin_apply(&paths, new_text, &original.token).expect("begin"));
 
+        let recovered = recover(&paths).expect("recover").expect("rolled back");
         assert_eq!(
-            recover(&paths).expect("recover"),
-            Some(Recovered {
-                abandoned_text: new_text.to_string()
-            })
+            recovered,
+            Recovered {
+                abandoned: Some(paths.zebrad_config_abandoned())
+            }
         );
+        // The launcher log names where it is.
+        let kept = paths.zebrad_config_abandoned().display().to_string();
+        assert!(recovered.to_string().ends_with(&kept), "{recovered}");
         assert_eq!(read(&paths).expect("read"), original);
+        // The edit the launcher exit interrupted is kept next to the restored file.
+        assert_eq!(
+            fs::read_to_string(paths.config_dir().join("zebrad.toml.abandoned"))
+                .expect("the abandoned file is kept"),
+            new_text
+        );
         assert_eq!(recover(&paths).expect("second recover"), None);
     }
 

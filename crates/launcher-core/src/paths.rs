@@ -146,6 +146,13 @@ impl NodePaths {
         self.config_dir.join("zebrad.toml.bak")
     }
 
+    /// The `zebrad.toml` a config change was writing when the launcher
+    /// stopped, kept when the next launch restores the previous one so the
+    /// edit is not lost.
+    pub fn zebrad_config_abandoned(&self) -> PathBuf {
+        self.config_dir.join("zebrad.toml.abandoned")
+    }
+
     /// A marker written while a config change is being applied, so a crash
     /// mid-apply is rolled back on the next launch.
     pub fn pending_apply_marker(&self) -> PathBuf {
@@ -205,6 +212,7 @@ mod tests {
         let all = [
             node.zebrad_config(),
             node.zebrad_config_backup(),
+            node.zebrad_config_abandoned(),
             node.pending_apply_marker(),
             paths.settings_file(),
             node.pidfile(),
@@ -236,6 +244,7 @@ mod tests {
         for path in [
             node.zebrad_config(),
             node.zebrad_config_backup(),
+            node.zebrad_config_abandoned(),
             node.pending_apply_marker(),
             node.pidfile(),
             node.rpc_cookie_file(),

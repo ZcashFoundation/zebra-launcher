@@ -250,9 +250,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // settings reads the P2P port from the first node's zebrad.toml. The
     // registry checks every node again.
     match config::recover(&paths.launcher_node()) {
-        Ok(Some(_)) => tracing::warn!(
-            "a configuration change was interrupted by a launcher exit; restored the previous zebrad.toml"
-        ),
+        Ok(Some(recovered)) => tracing::warn!("{recovered}"),
         Ok(None) => {}
         Err(err) => {
             tracing::error!(%err, "could not check for an interrupted configuration change")

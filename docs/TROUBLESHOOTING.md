@@ -163,6 +163,11 @@ page** instead.
 If zebrad rejects an edited config, the launcher restores the previous file, restarts
 zebrad, and shows zebrad's error. Fix the key named in the error and save again.
 
+If Zeal was killed or the computer shut down while a save restarted zebrad, the next
+launch restores the previous file too. The edit is kept as `zebrad.toml.abandoned` next
+to the node's `zebrad.toml`, whose path the Configure page shows; copy what you need from
+it into Configure.
+
 ## Observability stack (Prometheus and Grafana)
 
 The optional Prometheus and Grafana stack in [`observability/`](observability/README.md)

@@ -43,10 +43,7 @@ pub struct NodeActors {
 pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
     let files = spec.paths(paths);
     match config::recover(&files) {
-        Ok(Some(_)) => tracing::warn!(
-            node = %spec.id,
-            "a configuration change was interrupted by a launcher exit; restored the previous zebrad.toml"
-        ),
+        Ok(Some(recovered)) => tracing::warn!(node = %spec.id, "{recovered}"),
         Ok(None) => {}
         Err(err) => tracing::error!(
             node = %spec.id,
