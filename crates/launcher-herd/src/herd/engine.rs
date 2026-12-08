@@ -181,12 +181,13 @@ impl Engine {
         self.wake_check(now);
         self.grace_from.get_or_insert(now.mono);
         let top_height = self.top.as_ref().map(|(top, ..)| top.height);
+        let network = self.network;
         let mut members: Vec<Member> = facts
             .into_iter()
             .filter(|fact| vote(fact.kind) != Vote::None)
             .map(|fact| {
                 let memory = self.memory.entry(fact.id.clone()).or_default();
-                let lane = lane_of(&fact, memory, now);
+                let lane = lane_of(&fact, memory, network, now);
                 let lane = match lane {
                     Lane::Near(..) if memory.aside_until.is_some_and(|until| now.mono < until) => {
                         Lane::Aside
@@ -851,8 +852,16 @@ fn secs(duration: Duration) -> u32 {
     u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
 }
 
-/// Where a node goes this round, from its facts.
-fn lane_of(fact: &MemberFacts, memory: &Memory, now: Now) -> Lane {
+/// The name zebrad gives `network` in `getblockchaininfo`'s `chain` ([`NodeStats::chain`]).
+fn chain_name(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "main",
+        Network::Testnet => "test",
+    }
+}
+
+/// Where a node goes this round, from its facts, in `network`'s herd.
+fn lane_of(fact: &MemberFacts, memory: &Memory, network: Network, now: Now) -> Lane {
     if vote(fact.kind) != Vote::Witness {
         return Lane::Out(ExcludedWhy::NotCounted);
     }
@@ -875,19 +884,25 @@ fn lane_of(fact: &MemberFacts, memory: &Memory, now: Now) -> Lane {
         Ok(age) => age <= STALE_AFTER,
         Err(_) => true,
     };
-    let Some((tip, progress)) = fact
-        .stats
-        .as_ref()
-        .filter(|stats| fresh(stats))
-        .and_then(|stats| Some((stats.best.clone()?, stats.verification_progress)))
-    else {
-        // A run that has not answered yet is still starting.
-        return Lane::Out(if memory.in_run {
-            ExcludedWhy::NoStats
-        } else {
-            start
-        });
+    // A run that has not answered yet is still starting.
+    let silent = Lane::Out(if memory.in_run {
+        ExcludedWhy::NoStats
+    } else {
+        start
+    });
+    let Some(stats) = fact.stats.as_ref().filter(|stats| fresh(stats)) else {
+        return silent;
     };
+    // Its tips are no witness of this network when zebrad runs another one: its spec names
+    // this network, but the zebrad.toml it started with names another. An empty name is
+    // unknown.
+    if !stats.chain.is_empty() && stats.chain != chain_name(network) {
+        return Lane::Out(ExcludedWhy::OtherNetwork);
+    }
+    let Some(tip) = stats.best.clone() else {
+        return silent;
+    };
+    let progress = stats.verification_progress;
     // Only within one run: a node started again from an empty state reports genesis while it
     // syncs from scratch.
     if tip.height == 0 && memory.in_run && memory.tip.as_ref().is_some_and(|known| known.height > 0)

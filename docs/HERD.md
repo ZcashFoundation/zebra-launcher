@@ -67,9 +67,10 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   fork's bound stays while the pair still differs there and one block below, so it does not
   rise with every block; an engine started again finds a new one. `Family` has a variant per
   zebrad channel, so a split between channels reads as implementations that disagree.
-  `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`. `HerdView` carries the sentence
-  (`headline`) and the branches; no checks, diversity, census, validator line, alerts or
-  events yet.
+  `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`; `OtherNetwork` is a node whose
+  zebrad names another network (`NodeStats.chain`) than its spec, so its tips never set the
+  top or the 1,000-block rule. `HerdView` carries the sentence (`headline`) and the
+  branches; no checks, diversity, census, validator line, alerts or events yet.
 - The engine is the module `launcher_herd::herd` (`roles`, `spacing`, `search`, `engine`,
   `verdict`, `upgrades`, zebrad's network upgrade activation heights for the target spacing,
   and `sim`, a simulated chain behind the feature of that name for other crates' tests), not

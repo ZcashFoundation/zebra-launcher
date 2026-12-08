@@ -22,6 +22,8 @@ struct Node {
     progress: f64,
     /// When its statistics stopped being updated: its RPC hangs.
     stats_at: Option<SystemTime>,
+    /// The network zebrad names in `getblockchaininfo`.
+    chain: &'static str,
 }
 
 struct Harness {
@@ -62,6 +64,10 @@ impl Harness {
                     phase: Phase::Running,
                     progress: 1.0,
                     stats_at: None,
+                    chain: match network {
+                        Network::Mainnet => "main",
+                        Network::Testnet => "test",
+                    },
                 }
             })
             .collect();
@@ -88,7 +94,7 @@ impl Harness {
                         verification_progress: node.progress,
                         peers: 8,
                         mempool_transactions: 0,
-                        chain: "main".into(),
+                        chain: node.chain.into(),
                         zebrad_version: "7.0.0".into(),
                         last_error: None,
                         eos: None,
@@ -981,6 +987,69 @@ fn a_node_whose_chain_changed_while_it_was_stopped_is_asked_again() {
     assert_eq!(view.branches.len(), 2);
     assert_eq!(view.branches[0].nodes, [id(1), id(2)]);
     assert_eq!(view.branches[1].nodes, [id(0)]);
+}
+
+#[test]
+fn a_node_running_another_network_is_no_witness_of_this_one() {
+    // The user set the third node's zebrad.toml to Testnet by hand: its spec keeps it in the
+    // Mainnet herd, and it syncs Testnet, about 900,000 blocks above Mainnet.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.nodes[2].chain = "test";
+    herd.chain.fork(&id(2), 1, H + 900_000);
+    herd.run(180);
+    // A block reaches the first node a round before the second: the herd's top is Mainnet's.
+    let view = herd.run_with(0, |herd, _| herd.grow(&[0]));
+    assert_eq!(view.top.as_ref().map(|top| top.height), Some(H + 1));
+    assert!(!view.headline.contains("can't tell"), "{}", view.headline);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::Excluded {
+            why: ExcludedWhy::OtherNetwork
+        }
+    );
+    assert_eq!(view.node(&id(2)).unwrap().word, "on another network");
+    assert_eq!(view.state, HerdState::Agreed);
+    assert_eq!(
+        view.headline,
+        "Your 2 Mainnet nodes agree on block 3,551,205; Zebra · Mainnet 3 is on another network"
+    );
+    // The second node restarts and catches up on the blocks it missed, one a round: it is on
+    // the herd's chain, and the first never reads as forked.
+    herd.nodes[1].phase = Phase::Starting;
+    herd.run(5);
+    herd.chain.put(&id(1), 0, H - 3);
+    herd.nodes[1].phase = Phase::Running;
+    for _ in 0..4 {
+        let view = herd.run_with(0, |herd, _| herd.grow(&[1]));
+        assert_eq!(view.top.as_ref().map(|top| top.height), Some(H + 1));
+        assert!(
+            !matches!(
+                relation(&view, 1),
+                Relation::CatchingUp {
+                    same_chain: Some(false),
+                    ..
+                }
+            ),
+            "{:?}",
+            relation(&view, 1)
+        );
+        assert!(
+            !matches!(relation(&view, 0), Relation::Forked { .. }),
+            "{:?}",
+            relation(&view, 0)
+        );
+    }
+    // Still syncing the other network, below Mainnet's top: excluded too.
+    herd.nodes[2].progress = 0.5;
+    herd.chain.put(&id(2), 1, H - 2_000);
+    let view = herd.run(10);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::Excluded {
+            why: ExcludedWhy::OtherNetwork
+        }
+    );
+    assert_eq!(view.top.as_ref().map(|top| top.height), Some(H + 1));
 }
 
 #[test]

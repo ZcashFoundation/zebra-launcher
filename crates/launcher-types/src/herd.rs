@@ -98,6 +98,9 @@ pub enum ExcludedWhy {
     EndOfSupport,
     /// Running, but its RPC has not answered recently: it still counts in "of n".
     NoStats,
+    /// Running another network than its herd's: its zebrad.toml was edited by hand, or its
+    /// network changed in Settings and it has not been started again.
+    OtherNetwork,
     /// Not a witness ([`Vote`]).
     NotCounted,
 }

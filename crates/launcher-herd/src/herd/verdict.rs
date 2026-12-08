@@ -69,6 +69,7 @@ pub fn describe(name: &str, relation: &Relation) -> (String, String) {
                 ExcludedWhy::Stopping => "stopping",
                 ExcludedWhy::EndOfSupport => "halted at its end of support",
                 ExcludedWhy::NoStats => "not answering its RPC",
+                ExcludedWhy::OtherNetwork => "on another network",
                 ExcludedWhy::NotCounted => "not counted",
             };
             let rest = match why {
