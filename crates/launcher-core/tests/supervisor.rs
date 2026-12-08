@@ -495,6 +495,65 @@ async fn crashes_restart_with_backoff_then_give_up() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// Waits past every restart `fast_supervisor_config` would schedule, then
+/// checks that the one run of `handle` ended with exit code 0 that nobody in
+/// the launcher asked for, and left the node stopped.
+async fn assert_stopped_by_itself(handle: &SupervisorHandle) {
+    wait_status(handle, LIMIT, "the exit", |s| s.last_exit.is_some()).await;
+    // The backoffs are 50 to 200 ms and the third crash gives up: a restart
+    // would show by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = handle.status();
+    let history = within(handle.history_since(0)).await.expect("history");
+    assert_eq!(status.phase, Phase::Stopped, "{:#?}", messages(&history));
+    assert_eq!(status.restarts, 0, "{:#?}", messages(&history));
+    assert_eq!(status.pid, None);
+    let exit = status.last_exit.expect("exit recorded");
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    assert_eq!(exit.class, ExitClass::Clean);
+    assert!(!exit.requested, "{exit:?}");
+    assert_eq!(status.last_stop, None, "no stop was requested");
+    let exits = history
+        .iter()
+        .filter(|l| l.message.starts_with("zebrad exited"))
+        .count();
+    assert_eq!(exits, 1, "{:#?}", messages(&history));
+    assert!(!contains(&history, "restarting zebrad in"));
+}
+
+/// zebrad exits 0 by itself once it reaches `state.debug_stop_at_height`
+/// ("Stop at height" in Configure), and again at once on every later start:
+/// the node is stopped, not restarted as a crash until it fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zebrad_stopping_at_its_configured_height_leaves_the_node_stopped() {
+    let fx = fixture("stop-at-height");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    start_a_crashing_fake(&handle).await;
+    assert_stopped_by_itself(&handle).await;
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A `kill <pid>` from outside Zeal (or Activity Monitor's Quit) ends zebrad
+/// gracefully with exit code 0: Zeal does not start it again a second later.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sigterm_from_outside_the_launcher_leaves_the_node_stopped() {
+    let fx = fixture("ok");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start()).await.expect("start");
+    // zebrad handles SIGTERM only from just after `Starting zebrad`: signal it once it runs.
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    while !contains(&sub.history, "estimated progress to chain tip") {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    let pid = handle.status().pid.expect("zebrad runs");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal zebrad");
+    assert_stopped_by_itself(&handle).await;
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn database_lock_and_port_conflicts_are_deterministic_failures() {
     let fx = fixture("db-locked");

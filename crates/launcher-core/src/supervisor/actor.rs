@@ -824,7 +824,10 @@ impl Actor {
             }
         });
 
-        if stopped {
+        // zebrad also exits 0 by itself: at its `state.debug_stop_at_height`, which it exits
+        // at again on every start, or on a `SIGTERM` from outside the launcher. It chose to
+        // stop, so it is not restarted.
+        if stopped || class == ExitClass::Clean {
             self.status.send_modify(|s| s.phase = Phase::Stopped);
             replies.send();
             if self.shutdown_replies.is_none() && !self.pending_start.is_empty() {

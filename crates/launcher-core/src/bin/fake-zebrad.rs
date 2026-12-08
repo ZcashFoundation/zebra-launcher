@@ -14,6 +14,7 @@
 //! |---|---|
 //! | `ok` (default) | starts, logs a heartbeat, shuts down cleanly on request |
 //! | `crash` | exits with code 2 right after start-up |
+//! | `stop-at-height` | exits with code 0 right after start-up, as zebrad does on its own at `state.debug_stop_at_height` |
 //! | `crash-on-stop` | like `ok`, but a shutdown request ends with exit code 3 |
 //! | `config-error` | prints zebrad's config error to stderr and exits 1 |
 //! | `eos-warn` | like `ok`, plus the end-of-support warning on every heartbeat |
@@ -421,6 +422,21 @@ async fn run(
         "crash" => {
             eprintln!("fake-zebrad: simulated crash");
             return ExitCode::from(2);
+        }
+        "stop-at-height" => {
+            log(
+                "INFO",
+                None,
+                "zebra_state::service::finalized_state",
+                "stopping at configured height, flushing database to disk height=Height(1000)",
+            );
+            log(
+                "INFO",
+                None,
+                "zebra_state::service::finalized_state",
+                "exiting Zebra",
+            );
+            return ExitCode::SUCCESS;
         }
         "eos-halt" => panic_and_abort(
             "zebrad/src/components/sync/end_of_support.rs:91:9",
