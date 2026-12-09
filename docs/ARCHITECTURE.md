@@ -1344,7 +1344,7 @@ one every 10 s:
 | --- | --- | --- | --- |
 | Backend CPU, quiet nodes | 0.32 % of a core | 0.08 % | ≤0.3 %: met |
 | Backend CPU, busy nodes | 0.93 % | 0.62 % (0.64 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
-| Backend RSS, busy nodes | 28.6 MB | 12.1 MB | ≤60 MB |
+| Backend RSS, busy nodes | 28.6 MB | 12.1 MB, the launcher core alone: a test process without Tauri, GTK or the webview | ≤60 MB: not measured here |
 | Requests to each node | 53.7 a minute | 10.0, all counted on `NodeHandle.requests` | ≤16 syncing, ≤11 synced |
 | `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
 | Events to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.8 ticks a minute, 0.07 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
@@ -1365,8 +1365,10 @@ second, adds 0.36 MB a minute to the UI while its page is shown. The history's r
 larger than the 170 B its target assumed
 ([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)). Not measured here: the
 webview (no WebKitGTK on the host; its target is ≤1 % of a core on the Overview and ≤0.1 %
-hidden), the backend over an hour beside a real zebrad, and the scan on a host with
-thousands of processes.
+hidden), the backend over an hour beside a real zebrad, the share of the backend's CPU and
+memory that Tauri, GTK, the tray and the updater take, which the test process does not load
+(the ≤60 MB target is for Zeal's row of the real app, which on Linux counts the WebKitGTK
+helpers too), and the scan on a host with thousands of processes.
 
 ## Decisions
 

@@ -371,7 +371,10 @@ host:
 | Write syscalls to each node's log file | ≤1 a second, plus one per 64 KiB written and one for the edge |
 | Zeal's row (`HubHandle::zeal`): CPU and bytes written over the window | within 10 % of `getrusage(RUSAGE_SELF)` read right after the row: `ru_utime + ru_stime`, `ru_oublock × 512`. Not memory: `ru_maxrss` keeps the peak of the image the test replaced at `exec` (cargo's) |
 
-CPU and memory are reported, not checked.
+CPU and memory are reported, not checked: they depend on the host, and they are the launcher
+core's part of Zeal only, since the test process loads no Tauri runtime, GTK, tray, updater or
+webview. The backend's targets (≤0.3 % of a core, ≤60 MB) are judged on Zeal's row of the real
+app, which on Linux counts the WebKitGTK helpers too.
 
 | Variable | Effect |
 |---|---|
