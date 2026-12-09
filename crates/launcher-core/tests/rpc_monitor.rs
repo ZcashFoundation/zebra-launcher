@@ -40,6 +40,11 @@ const TIP_TO_EOS: u64 = 1_043_404 * 75 + 162_596 * 25 - 86_400;
 /// once the node catches up, 500,000 blocks at 75 s sooner than zebrad's date.
 const ESTIMATED_TO_EOS: u64 = 543_404 * 75 + 162_596 * 25 - 86_400;
 
+/// The same from fake-zebrad's highest checkpoint, 2,900,000, which zebrad dates from before
+/// its state has a block (`FAKE_ZEBRAD_NO_TIP_ANSWERS`): 643,404 blocks at 75 s, then 162,596
+/// from NU7 at 25 s, less a day.
+const CHECKPOINT_TO_EOS: u64 = 643_404 * 75 + 162_596 * 25 - 86_400;
+
 /// Whether `date` is `secs` after a whole second from `before` to now: fake-zebrad dates its
 /// end of support from the whole second of its first ask.
 fn dated_from(date: SystemTime, before: SystemTime, secs: u64) -> bool {
@@ -831,6 +836,52 @@ async fn a_zebrad_without_getdeprecationinfo_is_asked_once_per_interval() {
         seen = next.updated_at;
     }
     assert_eq!(deprecation_calls(&fake).await, 1);
+}
+
+/// A node with no tip yet, as on a first run before the syncer has genesis: zebrad dates its
+/// end of support from its highest checkpoint then, and answers heights of 0, so its date
+/// cannot be corrected by the node's lag. The first check, made with the tip's first answer,
+/// finds no tip: it publishes no date and no problem, and is made again at the tip's cadence
+/// rather than an hour later, until the fake has its tip (its 11th `getblockchaininfo`, about
+/// 1 s on). The first date published is then dated from the network's height (bugs-deferred
+/// row 15). Before, the checkpoint's date was kept for an hour as if it was corrected.
+#[tokio::test]
+async fn the_end_of_support_is_dated_once_the_node_has_a_tip() {
+    let before = SystemTime::now();
+    let fake = spawn_fake_with(&[("FAKE_ZEBRAD_NO_TIP_ANSWERS", "10")]).await;
+    let (
+        _status_tx,
+        MonitorOutput {
+            mut stats,
+            rpc_error,
+            ..
+        },
+    ) = monitor_for(&fake);
+    let first = wait_for(&mut stats, "the end-of-support countdown", |s| {
+        s.as_ref().is_some_and(|s| s.eos.is_some())
+    })
+    .await
+    .expect("some");
+    let eos = first.eos.expect("eos");
+    assert_eq!(eos.block_height, 3_706_000);
+    assert!(
+        dated_from(eos.estimated_time, before, ESTIMATED_TO_EOS),
+        "dated from the network's height, not from the checkpoint ({CHECKPOINT_TO_EOS} s on) \
+         nor clamped to the answer: {:?}",
+        eos.estimated_time
+    );
+    let counts = call_counts(&fake).await;
+    assert!(
+        counts["getblockchaininfo"].as_u64().expect("a count") > 10,
+        "{counts}"
+    );
+    // zebrad was asked once, with its tip, so no other date was ever published.
+    assert_eq!(counts["getdeprecationinfo"], 1, "{counts}");
+    assert!(
+        !rpc_error.has_changed().expect("the monitor runs"),
+        "no RPC problem: {:?}",
+        *rpc_error.borrow()
+    );
 }
 
 /// zebrad's `getinfo.errors` is its own warning: the monitor carries it in `warning`, never as

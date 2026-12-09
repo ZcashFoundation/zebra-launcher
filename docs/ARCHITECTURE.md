@@ -647,13 +647,18 @@ the address only once zebrad runs); `getinfo` and `getmempoolinfo` every minute;
 `getdeprecationinfo` hourly, on Mainnet only, and again with the next tip after a failure
 that may pass. zebrad dates its end of support from its own tip, so for a node that is behind
 (a first sync, or a restart after downtime) its date is late by the node's whole lag: right
-after the answer the check asks `getblockchaininfo` once more, and `eos_from` moves the date
-earlier by the target spacing of the blocks from the node's tip to its estimated network height
-(each at its own height's spacing, `launcher_herd::herd::spacing::duration_between`). The date
-is right from the first answer, so a node that catches up needs no new check; the correction
-never moves it before the answer, and a synced node keeps zebrad's date. The dashboard's
-countdown, the health verdict's end-of-support rules and the updater's `eos_within` read the
-corrected date. A tier is due its interval after its last call started, and is not called
+before asking it the check asks `getblockchaininfo` once more, and `eos_from` moves zebrad's
+date earlier by the target spacing of the blocks from that tip to the estimated network height
+(each at its own height's spacing, `launcher_herd::herd::spacing::duration_between`). zebrad
+dates from that tip or a later one, so the date is right, or a few blocks early for a node that
+syncs fast, and a node that catches up needs no new check; the correction never moves it before
+the answer, and a synced node keeps zebrad's date. A node with no tip yet (a new node before it
+has fetched genesis) answers an estimated height of 0, and zebrad then dates from its highest
+compiled-in checkpoint instead, which Zeal does not know: the check shows no date, raises no
+RPC problem, skips `getdeprecationinfo` and comes again with the next tip, until the node has a
+tip. The dashboard's countdown, the health verdict's end-of-support rules and the updater's
+`eos_within` read the corrected date. A tier is due its interval after its last call started,
+and is not called
 again while a call is in flight. A call of the tip may take 5 s, the others 10 s, and each
 runs apart, so a slow or failing call holds up no other tier. `getpeerinfo` is no tier: the
 peer list comes only on request (below). That is about 8 requests a minute per node, where

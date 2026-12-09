@@ -18,7 +18,10 @@
 //! clears.
 //!
 //! zebrad dates its end of support from its own tip, so the monitor moves the date earlier by
-//! the node's lag ([`eos_from`]), with the heights read right after zebrad's answer.
+//! the node's lag ([`eos_from`]), with the heights read right before zebrad's answer. A node
+//! with no tip yet, in its first moments, gets no date: zebrad dates it from its highest
+//! checkpoint then, a height the monitor does not know, so the check waits for the tip and is
+//! made again at the tip's interval.
 //!
 //! The peer list is no tier: [`peers`] asks for it on request, while the UI shows the node's
 //! peer table.
@@ -64,8 +67,9 @@ pub enum Tier {
     Info,
     /// `getmempoolinfo`.
     Mempool,
-    /// `getdeprecationinfo`, once the tip says the node is on Mainnet, then `getblockchaininfo`
-    /// for the heights its date is corrected by ([`eos_from`]).
+    /// Once the tip says the node is on Mainnet: `getblockchaininfo` for the heights zebrad
+    /// dates its end of support from, then, once they show a tip, `getdeprecationinfo`, its date
+    /// corrected by them ([`eos_from`]).
     Eos,
 }
 
@@ -102,7 +106,7 @@ pub struct Cadence {
     /// Between two `getmempoolinfo` calls.
     pub mempool: Duration,
     /// Between two end-of-support checks, on Mainnet only. A check that failed in a way that
-    /// may pass next time is due again after [`Cadence::tip`].
+    /// may pass next time, or found no tip to date from, is due again after [`Cadence::tip`].
     pub eos: Duration,
     /// How long a call of the tip may take.
     pub tip_timeout: Duration,
@@ -183,7 +187,7 @@ impl Cadence {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Polled {
     started: [Option<Instant>; TIERS],
-    /// The last end-of-support check failed in a way that may pass next time.
+    /// The last end-of-support check failed in a way that may pass next time, or found no tip.
     eos_retry: bool,
 }
 
@@ -198,8 +202,8 @@ impl Polled {
         self.started[tier.index()] = None;
     }
 
-    /// Notes whether the last end-of-support check failed in a way that may pass next time:
-    /// it is then due again after the tip's interval instead of the hour.
+    /// Notes whether the last end-of-support check failed in a way that may pass next time, or
+    /// found no tip: it is then due again after the tip's interval instead of the hour.
     pub fn retry_eos(&mut self, retry: bool) {
         self.eos_retry = retry;
     }
@@ -364,8 +368,16 @@ enum Answer {
     Tip(Result<BlockchainInfo, RpcError>),
     Info(Result<Info, RpcError>),
     Mempool(Result<MempoolInfo, RpcError>),
+    Eos(Result<EosCheck, RpcError>),
+}
+
+/// What an end-of-support check found.
+enum EosCheck {
     /// The end of support, dated by the node's lag; `None` without one.
-    Eos(Result<Option<EosInfo>, RpcError>),
+    Dated(Option<EosInfo>),
+    /// The node has no tip yet, so zebrad dates its end of support from its highest checkpoint,
+    /// which says nothing of when the node halts.
+    NoTip,
 }
 
 impl Answer {
@@ -532,10 +544,13 @@ impl Run {
             }
             Answer::Info(Ok(info)) => self.info = Some(info),
             Answer::Mempool(Ok(mempool)) => self.mempool = Some(mempool),
-            Answer::Eos(Ok(eos)) => {
+            Answer::Eos(Ok(EosCheck::Dated(eos))) => {
                 self.polled.retry_eos(false);
                 self.eos = eos;
             }
+            // No date to keep for an hour, and nothing wrong: asked again after the tip's
+            // interval, and the run keeps what it had.
+            Answer::Eos(Ok(EosCheck::NoTip)) => self.polled.retry_eos(true),
             // An older zebrad without the method: no countdown, and no point asking again
             // before the next interval.
             Answer::Eos(Err(
@@ -760,30 +775,30 @@ pub async fn peers(
     }
 }
 
-/// The node's end of support (`getdeprecationinfo`), dated by its lag ([`eos_from`]) with the
-/// heights of a `getblockchaininfo` asked right after, each call within `timeout`. A node that
-/// syncs fast has then moved only a few blocks from the tip zebrad dated it from. `None`
-/// without an end of service, and then no second call.
-async fn end_of_support(
-    client: &RpcClient,
-    timeout: Duration,
-) -> Result<Option<EosInfo>, RpcError> {
-    let info: DeprecationInfo = client
-        .call_timeout("getdeprecationinfo", json!([]), timeout)
-        .await?;
-    let Some(end_of_service) = info.end_of_service else {
-        return Ok(None);
-    };
-    let at = SystemTime::now();
+/// The node's end of support: the heights of a `getblockchaininfo`, then `getdeprecationinfo`
+/// dated by the node's lag from them ([`eos_from`]), each call within `timeout`. zebrad dates
+/// its answer from the tip read first, or from one that came while the second call was out (a
+/// tip only moves on), so the date is right or, for a node that syncs fast, a few blocks early.
+///
+/// Without a tip zebrad answers an estimated height of 0 (it estimates the network's height
+/// from its tip) and dates its end of support from its highest compiled-in checkpoint, a height
+/// Zeal does not know: [`EosCheck::NoTip`], without asking. Asked the other way round, a tip
+/// that came between the calls would have had the checkpoint's date corrected from height 0,
+/// years early.
+async fn end_of_support(client: &RpcClient, timeout: Duration) -> Result<EosCheck, RpcError> {
     let chain: BlockchainInfo = client
         .call_timeout("getblockchaininfo", json!([]), timeout)
         .await?;
-    Ok(Some(eos_from(
-        &end_of_service,
-        chain.blocks,
-        chain.estimated_height,
-        at,
-    )))
+    if chain.estimated_height == 0 {
+        return Ok(EosCheck::NoTip);
+    }
+    let info: DeprecationInfo = client
+        .call_timeout("getdeprecationinfo", json!([]), timeout)
+        .await?;
+    let at = SystemTime::now();
+    Ok(EosCheck::Dated(info.end_of_service.map(|end_of_service| {
+        eos_from(&end_of_service, chain.blocks, chain.estimated_height, at)
+    })))
 }
 
 /// zebrad's end of support, its date corrected by the node's lag. zebrad dates the halt from
@@ -1154,6 +1169,58 @@ mod tests {
         let first = stats.borrow().clone().expect("published");
         assert_eq!((first.peers, first.mempool_transactions), (8, 0));
         assert!(!cadence.due(Tier::Mempool, &run.polled, later, false));
+    }
+
+    /// A tip on Mainnet, where end of support is checked.
+    fn mainnet_tip() -> Answer {
+        Answer::Tip(Ok(serde_json::from_value(json!({
+            "blocks": 3_000_000,
+            "estimatedheight": 3_032_256,
+            "verificationprogress": 0.99,
+            "chain": "main",
+        }))
+        .expect("the fields getblockchaininfo needs")))
+    }
+
+    /// An end-of-support check that finds no tip (zebrad then dates the halt from its highest
+    /// checkpoint) publishes no date and no problem, and is made again after the tip's interval
+    /// instead of the hour; the date of the next check is kept for the hour (bugs-deferred row
+    /// 15). Before, zebrad's checkpoint date was kept for the hour as if it was corrected.
+    #[test]
+    fn an_end_of_support_check_without_a_tip_is_made_again_with_the_tip() {
+        let cadence = Cadence::default();
+        let t0 = Instant::now();
+        let p = &mut None;
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, mainnet_tip(), p, &out);
+        come_back(&mut run, info(), p, &out);
+        come_back(&mut run, mempool(), p, &out);
+        // The tip says Mainnet: the check is due at once.
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, Answer::Eos(Ok(EosCheck::NoTip)), p, &out);
+        assert!(p.is_none(), "no RPC problem: {p:?}");
+        let published = stats.borrow().clone().expect("every gated tier answered");
+        assert_eq!(published.eos, None);
+        let soon = t0 + cadence.tip;
+        let just_before = soon - Duration::from_millis(1);
+        assert!(!cadence.due(Tier::Eos, &run.polled, just_before, false));
+        assert!(cadence.due(Tier::Eos, &run.polled, soon, false));
+
+        let eos = EosInfo {
+            block_height: 3_043_776,
+            estimated_time: UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        };
+        run.start_due(&cadence, soon, false);
+        let dated = Answer::Eos(Ok(EosCheck::Dated(Some(eos.clone()))));
+        come_back(&mut run, dated, p, &out);
+        let published = stats.borrow().clone().expect("published");
+        assert_eq!(published.eos, Some(eos));
+        assert_eq!(
+            cadence.until_due(Tier::Eos, &run.polled, soon, false),
+            cadence.eos,
+            "then hourly"
+        );
     }
 
     #[tokio::test]
