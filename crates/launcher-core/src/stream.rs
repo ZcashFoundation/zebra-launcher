@@ -132,11 +132,15 @@ pub fn gap_marker(dropped: u64, next_seq: u64) -> LogLine {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use launcher_types::LogStream;
-    use tokio::sync::broadcast;
+    use launcher_types::{LogLevel, LogStream};
+    use tokio::sync::{broadcast, mpsc};
 
     use super::*;
-    use crate::tick::Visibility;
+    use crate::{
+        process::ZebradCommand,
+        supervisor::{self, SupervisorConfig},
+        tick::Visibility,
+    };
 
     fn line(seq: u64) -> Arc<LogLine> {
         Arc::new(LogLine {
@@ -149,6 +153,67 @@ mod tests {
             message: format!("line {seq}"),
             dropped: None,
         })
+    }
+
+    fn seqs(batch: &[LogLine]) -> Vec<u64> {
+        batch.iter().map(|line| line.seq).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lagged_subscription_gets_its_lines_from_history_since() {
+        // A supervisor whose zebrad is never started, with room for 4 live lines.
+        let handle = supervisor::spawn(SupervisorConfig {
+            broadcast_capacity: 4,
+            ..SupervisorConfig::new(ZebradCommand::new("zebrad", "zebrad.toml"))
+        })
+        .expect("the supervisor starts");
+        let subscription = handle.subscribe().await.expect("the actor runs");
+        for n in 0..10 {
+            assert!(
+                handle.note(LogLevel::Info, "zeal::test", format!("note {n}")),
+                "the command queue has room for 10"
+            );
+        }
+        // The actor handles its commands in order: once this answers, the notes went out.
+        let kept = handle.history_since(0).await.expect("the actor runs");
+        let kept: Vec<u64> = kept.iter().map(|line| line.seq).collect();
+        assert_eq!(kept, (0..10).collect::<Vec<_>>());
+
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(pump_logs(
+            subscription,
+            move |batch| sent_tx.send(batch).is_ok(),
+            || true,
+            || (),
+        ));
+        let mut lines: Vec<LogLine> = Vec::new();
+        while lines.last().is_none_or(|line| line.seq < 9) {
+            lines.extend(sent.recv().await.expect("the pump runs"));
+        }
+        // The feed kept the newest 4: a marker stands for the 6 lines before them.
+        let marker = lines[0].clone();
+        assert!(marker.is_gap_marker(), "{marker:?}");
+        assert_eq!((marker.seq, marker.dropped), (5, Some(6)));
+        assert_eq!(seqs(&lines[1..]), [6, 7, 8, 9]);
+
+        // The marker names the lines to ask for: `dropped` lines, the last of them its own seq.
+        let dropped = marker.dropped.expect("a marker counts its lines");
+        let since = marker.seq + 1 - dropped;
+        let filled = handle.history_since(since).await.expect("the actor runs");
+        let gap: Vec<(u64, String)> = filled
+            .iter()
+            .take_while(|line| line.seq <= marker.seq)
+            .map(|line| (line.seq, line.message.clone()))
+            .collect();
+        let expected: Vec<(u64, String)> = (0..6).map(|n| (n, format!("note {n}"))).collect();
+        assert_eq!(gap, expected, "every dropped line, in order");
+
+        // The feed closes with the actor, and the pump ends with it.
+        handle.shutdown().await.expect("the actor shuts down");
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("the pump ends with the feed")
+            .expect("no panic");
     }
 
     #[tokio::test]
