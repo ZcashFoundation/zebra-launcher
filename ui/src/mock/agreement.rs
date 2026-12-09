@@ -1,10 +1,9 @@
 //! The herd's agreement in the mock (docs/HERD.md): the real engine
 //! ([`launcher_herd::herd::Engine`]) runs a round every 5 s per network over the mock's nodes
 //! (the backend's actors, every 10 s), and answers its probes from a scripted chain. As in the
-//! backend, a network with fewer than two running nodes with a vote is Off, and its engine
-//! starts afresh when two run again. Every node's
-//! best block comes from [`best`]: on the main chain, or on a branch of its own where a
-//! scenario puts it.
+//! backend, a network with fewer than two running nodes with a vote is Off; its engine keeps
+//! running, which costs a demo nothing. Every node's best block comes from [`best`]: on the
+//! main chain, or on a branch of its own where a scenario puts it.
 //!
 //! `?herd&agree=…` picks a scenario. It adds Zebra · Mainnet 2 (except for `pair`; and for
 //! `channels` Zebra · Mainnet 3 on Beta), keeps zebrad at the tip, and puts Zakura · Mainnet at
@@ -331,7 +330,8 @@ fn mono(now: SystemTime) -> Duration {
 }
 
 /// One live round on `network`, published. With fewer than two running nodes with a vote
-/// there is nothing to compare: the view is Off, and the engine starts afresh.
+/// there is nothing to compare, and the view is Off. The engine runs all the same, so it
+/// keeps the warm-up's history and sees every node leave and come back.
 fn round(network: Network) {
     let facts = facts(network);
     let wall = clock::now();
@@ -339,11 +339,6 @@ fn round(network: Network) {
         .iter()
         .filter(|fact| fact.phase == Phase::Running && vote(fact.kind) != Vote::None)
         .count();
-    if running < 2 {
-        STATE.with_borrow_mut(|state| state.engines[index(network)] = Engine::new(network));
-        publish(HerdView::off(network, wall));
-        return;
-    }
     let now = Now {
         mono: mono(wall),
         wall,
@@ -354,7 +349,11 @@ fn round(network: Network) {
         } = state;
         engines[index(network)].round(facts, now, |probe| answer(network, positions, probe))
     });
-    publish(view);
+    publish(if running < 2 {
+        HerdView::off(network, wall)
+    } else {
+        view
+    });
 }
 
 /// The rounds of the ten minutes before the first view on `network`, for its nodes at the
