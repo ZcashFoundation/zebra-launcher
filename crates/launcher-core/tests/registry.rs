@@ -1666,6 +1666,70 @@ async fn the_node_list_and_its_changes_survive_a_restart() {
     within(registry.shutdown()).await;
 }
 
+/// A node stopping on its way to a start (a restart, a config apply) runs
+/// again without the user: an update that stops it must bring it back. A
+/// node the user stops is left stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_brings_back_a_node_it_stops_halfway_through_a_restart() {
+    // zebrad ignores the stop request, so the node stays Stopping until the
+    // supervisor kills it after the grace period (3 s).
+    let fx = fixture_from(true, |paths| {
+        config_with_modes(paths, nothing_in_use, |_| "hang-on-signal")
+    })
+    .await;
+    let node = fx.registry.first().expect("first");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+
+    let restart = tokio::spawn({
+        let node = node.clone();
+        async move { node.restart(&done()).await }
+    });
+    wait_for(&fx.registry, &node.id, "stopping", |status| {
+        status.phase == Phase::Stopping
+    })
+    .await;
+    assert_eq!(
+        fx.registry.running_nodes(),
+        std::slice::from_ref(&node.id),
+        "what the marker lists: the restart starts it again"
+    );
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    assert_eq!(
+        within(fx.registry.take_stopped_for_update()).await,
+        std::slice::from_ref(&node.id),
+        "a failed install brings it back"
+    );
+    within(restart)
+        .await
+        .expect("the restart task")
+        .expect("restarted");
+
+    // Stopped by the user: not brought back.
+    let stop = tokio::spawn({
+        let node = node.clone();
+        async move { node.supervisor.stop().await }
+    });
+    wait_for(&fx.registry, &node.id, "stopping", |status| {
+        status.phase == Phase::Stopping
+    })
+    .await;
+    assert!(fx.registry.running_nodes().is_empty());
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    assert!(
+        within(fx.registry.take_stopped_for_update())
+            .await
+            .is_empty()
+    );
+    within(stop).await.expect("the stop task").expect("stopped");
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_update_stops_the_running_nodes_and_remembers_them_once() {
     let fx = fixture().await;

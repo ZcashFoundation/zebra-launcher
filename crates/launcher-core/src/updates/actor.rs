@@ -751,23 +751,6 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
         let (release, bytes) = (found.release.clone(), bytes.clone());
         let version = found.version.clone();
         self.countdown_until = None;
-        // A herd's nodes decide alone: its folded status can lag behind a
-        // node that just stopped, and is `Failed` when a node halted at its
-        // end of support while others still run. A failed install brings
-        // back the nodes that ran, and the next launch starts and checks
-        // them.
-        let running_nodes = self.node.running_nodes();
-        let zebrad_was_running = match &running_nodes {
-            Some(nodes) => !nodes.is_empty(),
-            None => self.status.borrow().phase.is_active(),
-        };
-        let pending = PendingUpdate {
-            from_version: self.config.current_version.clone(),
-            to_version: version.clone(),
-            zebrad_was_running,
-            running_nodes: running_nodes.unwrap_or_default(),
-            written_at: SystemTime::now(),
-        };
         // The supervisor's grace is fixed at launch; the settings may have
         // changed since, so the cap comes from the supervisor.
         let stop_cap = self.node.shutdown_cap();
@@ -780,7 +763,8 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             release,
             bytes,
             marker: self.config.marker_file.clone(),
-            pending,
+            from_version: self.config.current_version.clone(),
+            to_version: version.clone(),
             stop_cap,
             events: self.events_tx.clone(),
         }));
@@ -934,7 +918,8 @@ struct InstallJob<B: UpdateBackend, N> {
     release: B::Release,
     bytes: Arc<Vec<u8>>,
     marker: Option<PathBuf>,
-    pending: PendingUpdate,
+    from_version: String,
+    to_version: String,
     stop_cap: Duration,
     events: mpsc::UnboundedSender<Event<B::Release>>,
 }
@@ -956,17 +941,17 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         release,
         bytes,
         marker,
-        pending,
+        from_version,
+        to_version,
         stop_cap,
         events,
     } = job;
-    let was_running = pending.zebrad_was_running;
     let fail = |message: String| {
         let _ = events.send(Event::InstallFailed { job: id, message });
     };
     // A start waits until zebrad runs, which a node may never do: the
     // failure is not held back for longer than a stop may take.
-    let start_again = async || {
+    let start_again = async |was_running: bool| {
         if was_running {
             tracing::info!("starting zebrad again after the failed update");
             let node = node.clone();
@@ -996,6 +981,24 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         fail(format!("the update's signature did not verify: {err}"));
         return;
     }
+    // Which nodes run, noted right before they are stopped: a node the user
+    // stopped while the package was verified stays stopped. A herd's nodes
+    // decide alone: its folded status can lag behind a node that just
+    // stopped, and is `Failed` when a node halted at its end of support while
+    // others still run. A failed install brings back the nodes that ran, and
+    // the next launch starts and checks them.
+    let running_nodes = node.running_nodes();
+    let was_running = match &running_nodes {
+        Some(nodes) => !nodes.is_empty(),
+        None => node.watch_status().borrow().phase.is_active(),
+    };
+    let pending = PendingUpdate {
+        from_version,
+        to_version,
+        zebrad_was_running: was_running,
+        running_nodes: running_nodes.unwrap_or_default(),
+        written_at: SystemTime::now(),
+    };
     tracing::info!("stopping zebrad before installing the update");
     let stop = node.stop();
     tokio::pin!(stop);
@@ -1011,7 +1014,7 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
                 "zebrad did not stop in time; waiting for the stop to finish"
             );
             if tokio::time::timeout(stop_cap, &mut stop).await.is_ok() {
-                start_again().await;
+                start_again(was_running).await;
             } else {
                 tracing::error!("zebrad is still stopping; not starting it again");
             }
@@ -1022,7 +1025,7 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         }
     };
     if let Err(err) = stopped {
-        start_again().await;
+        start_again(was_running).await;
         fail(format!("zebrad could not be stopped for the update: {err}"));
         return;
     }
@@ -1074,7 +1077,7 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
                 tracing::warn!(%err, "could not remove the pending-update marker");
             }
             if !quitting {
-                start_again().await;
+                start_again(was_running).await;
             }
             fail(format!("the update could not be installed: {err}"));
         }
@@ -1123,6 +1126,8 @@ mod tests {
         /// While true, `install` has begun but does not return: the plugin
         /// is still writing the new launcher.
         install_held: watch::Sender<bool>,
+        /// Runs while the package is verified.
+        on_verify: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl FakeBackend {
@@ -1186,6 +1191,9 @@ mod tests {
 
         fn verify(&self, release: &String, bytes: &[u8]) -> Result<(), String> {
             self.inner.verifies.fetch_add(1, Ordering::SeqCst);
+            if let Some(on_verify) = self.inner.on_verify.get() {
+                on_verify();
+            }
             if self.inner.bad_signature.load(Ordering::SeqCst) || bytes != release.as_bytes() {
                 Err("signature mismatch".into())
             } else {
@@ -1621,6 +1629,27 @@ mod tests {
         let first = NodeId::new("zebrad-mainnet").expect("an id");
         assert!(!pending.zebrad_was_running);
         assert_eq!(pending.nodes_to_check(Some(&first)), Vec::<NodeId>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_stopped_while_the_update_is_verified_is_not_brought_back() {
+        let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
+        let testnet = NodeId::new("zebrad-testnet").expect("an id");
+        h.node.running.send_replace(Some(vec![testnet]));
+        // The user stops the only running node while the package is hashed.
+        let (running, status) = (h.node.running.clone(), h.node.status.clone());
+        let hook: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+            running.send_replace(Some(Vec::new()));
+            status.send_replace(Status::default());
+        });
+        assert!(h.backend.inner.on_verify.set(hook).is_ok(), "set once");
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 1);
+        // The next launch leaves it stopped.
+        let pending = read_marker(&h.marker).expect("read").expect("marker");
+        assert!(!pending.zebrad_was_running);
+        assert!(pending.running_nodes.is_empty(), "{pending:?}");
     }
 
     #[tokio::test(start_paused = true)]

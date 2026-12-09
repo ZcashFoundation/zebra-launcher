@@ -330,7 +330,8 @@ impl Phase {
     /// ([`Phase::Starting`]), accepted its configuration ([`Phase::Running`])
     /// or crashed and is scheduled to restart ([`Phase::Backoff`]). Such a
     /// node is restarted by a configuration change and brought back after a
-    /// launcher update; a [`Phase::Stopping`] node is left stopped.
+    /// launcher update; a [`Phase::Stopping`] node is left stopped, unless a
+    /// start follows its stop (a restart, a configuration change).
     pub fn is_active(&self) -> bool {
         matches!(
             self,

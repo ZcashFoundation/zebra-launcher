@@ -311,6 +311,16 @@ impl NodeHandle {
         Ok(())
     }
 
+    /// zebrad runs or will without the user: its phase is active
+    /// ([`Phase::is_active`]), or it is stopping on the way to a start, which
+    /// holds a start permit ([`NodeGates::start_in_flight`]): a restart, a
+    /// config apply, or a start sent while it stops. A node the user stops
+    /// is left stopped.
+    pub fn will_run(&self) -> bool {
+        let phase = self.supervisor.status().phase;
+        phase.is_active() || (phase == Phase::Stopping && self.gates.start_in_flight())
+    }
+
     /// Stops the node, then starts it again, under the same rules as
     /// [`NodeHandle::start`].
     pub async fn restart(&self, settings: &Settings) -> Result<(), StartError> {
@@ -483,12 +493,12 @@ impl RegistryHandle {
     }
 
     /// The ids of the nodes that run or will without the user
-    /// ([`Phase::is_active`]), in the list's order.
+    /// ([`NodeHandle::will_run`]), in the list's order.
     pub fn running_nodes(&self) -> Vec<NodeId> {
         self.nodes
             .borrow()
             .iter()
-            .filter(|node| node.supervisor.status().phase.is_active())
+            .filter(|node| node.will_run())
             .map(|node| node.id.clone())
             .collect()
     }
@@ -1062,7 +1072,7 @@ impl Actor {
                 self.stopped_for_update = self
                     .nodes
                     .iter()
-                    .filter(|runtime| runtime.handle.supervisor.status().phase.is_active())
+                    .filter(|runtime| runtime.handle.will_run())
                     .map(|runtime| runtime.handle.id.clone())
                     .collect();
                 let _ = reply.send(self.nodes.iter().map(|r| r.handle.clone()).collect());
