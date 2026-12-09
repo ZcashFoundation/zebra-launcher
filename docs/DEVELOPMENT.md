@@ -324,8 +324,11 @@ four fake zebrads on Mainnet, wired the way the app wires them: the registry wit
 intervals, the computer's sampler, the herd, and a model of `src-tauri/src/bridge.rs` that
 serializes every event and log batch the bridge would send to the UI (each node's status,
 statistics, details, metrics and resources, the computer, the herd at most once a second per
-network, the node list, and each node's logs in 100 ms batches). The test process stands in
-for Zeal: the figures are its own, and the fakes are its children. Linux only.
+network, the node list, and each node's logs in 100 ms batches). The log batches and the
+herd's throttle run the app's own `pump_logs` and `throttle`
+(`crates/launcher-core/src/stream.rs`), so a change to them shows in the figures. The test
+process stands in for Zeal: the figures are its own, and the fakes are its children. Linux
+only.
 
 It is ignored by default. Run it in release, with nothing else building:
 
@@ -342,7 +345,7 @@ Once every node runs and has answered a poll, it waits 15 s, measures for
 | CPU seconds and % of a core, peak and final RSS, threads | `/proc/self/stat`, `/proc/self/status` |
 | Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
 | Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown | each fake's `fakegetcallcounts` |
-| Events and KB per minute sent to the UI, by kind, log lines delivered per minute, and the log batchers' ticks that found nothing to send (idle wakeups) | the bridge model |
+| Events and KB per minute sent to the UI, by kind, log lines delivered per minute, and the log batchers' timer wakeups that found nothing to send (idle wakeups) | the bridge model; the idle wakeups from `pump_logs`' `idle` hook |
 | `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
 

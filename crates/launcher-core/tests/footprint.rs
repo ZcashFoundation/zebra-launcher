@@ -30,7 +30,8 @@ use launcher_core::{
     resources::MachineSampler,
     rpc::RpcClient,
     settings::SettingsStore,
-    supervisor::{LogSubscription, StartOptions},
+    stream::{pump_logs, throttle},
+    supervisor::StartOptions,
 };
 use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
@@ -38,11 +39,7 @@ use launcher_types::{
 };
 use serde::Serialize;
 use serde_json::json;
-use tokio::{
-    sync::{broadcast::error::RecvError, watch},
-    task::JoinHandle,
-    time::MissedTickBehavior,
-};
+use tokio::{sync::watch, task::JoinHandle};
 use tracing::{
     Event, Metadata, Subscriber,
     field::{Field, Visit},
@@ -65,9 +62,8 @@ const STOP_LIMIT: Duration = Duration::from_secs(90);
 const CALL_LIMIT: Duration = Duration::from_secs(10);
 /// The id of the real zebrad that `ZEAL_FOOTPRINT_ZEBRAD` adds.
 const REAL_ID: &str = "real-zebrad";
-/// The bridge's log batch interval and size, and its herd throttle (`src-tauri/src/bridge.rs`).
-const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_LOG_BATCH: usize = 1000;
+/// The bridge's herd throttle (`HERD_INTERVAL` in `src-tauri/src/bridge.rs`). The log batching
+/// and the throttle itself are the app's own, from `launcher_core::stream`.
 const HERD_INTERVAL: Duration = Duration::from_secs(1);
 /// The name of each node's log-file writer thread (`crates/launcher-core/src/logfile.rs`):
 /// its write syscalls are the log files', counted apart from the sockets' and the wakeups'.
@@ -410,7 +406,7 @@ struct Ipc {
     bytes: [AtomicU64; 9],
     /// Log lines in the batches, gap markers left out.
     lines: AtomicU64,
-    /// Ticks of the log batchers that found no line to send: wakeups for nothing.
+    /// Timer wakeups of the log batchers that found no line to send (`pump_logs`' `idle`).
     idle_ticks: AtomicU64,
     /// Payloads serde_json refused; Tauri would log each and send nothing.
     failures: AtomicU64,
@@ -560,27 +556,11 @@ async fn forward_watch<T: Clone + Serialize>(
     }
 }
 
-/// `throttle`: the value now and after every change, at most once per `interval`.
-async fn throttle<T: Clone>(
-    mut rx: watch::Receiver<T>,
-    interval: Duration,
-    mut send: impl FnMut(T),
-) {
-    loop {
-        let value = rx.borrow_and_update().clone();
-        send(value);
-        tokio::time::sleep(interval).await;
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-/// The `subscribe_logs` command and `pump_logs`: the history, then live lines in batches every
-/// [`LOG_BATCH_INTERVAL`], a gap marker for lines the feed dropped.
+/// The `subscribe_logs` command and the bridge's `forward_logs`, around the app's own
+/// `pump_logs`: the history, then live lines in batches, a gap marker for lines the feed dropped.
 async fn forward_logs(ipc: Arc<Ipc>, node: NodeHandle) {
     let mine = node.log_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let Ok(LogSubscription { history, mut live }) = node.supervisor.subscribe().await else {
+    let Ok(subscription) = node.supervisor.subscribe().await else {
         return;
     };
     let active = || node.log_generation.load(Ordering::SeqCst) == mine;
@@ -589,50 +569,12 @@ async fn forward_logs(ipc: Arc<Ipc>, node: NodeHandle) {
         ipc.lines
             .fetch_add(u64::try_from(lines).unwrap_or(u64::MAX), Ordering::Relaxed);
         ipc.send(Kind::Logs, &batch);
+        true
     };
-    for chunk in history.chunks(MAX_LOG_BATCH) {
-        if !active() {
-            return;
-        }
-        send(chunk.iter().map(|line| LogLine::clone(line)).collect());
-    }
-    let mut batch = Vec::new();
-    let mut dropped = 0u64;
-    let mut tick = tokio::time::interval(LOG_BATCH_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            received = live.recv() => match received {
-                Ok(line) => {
-                    if dropped > 0 {
-                        batch.push(LogLine::gap_marker(dropped, line.seq.saturating_sub(1)));
-                        dropped = 0;
-                    }
-                    batch.push(Arc::unwrap_or_clone(line));
-                    if batch.len() >= MAX_LOG_BATCH {
-                        send(std::mem::take(&mut batch));
-                    }
-                }
-                Err(RecvError::Lagged(n)) => dropped = dropped.saturating_add(n),
-                Err(RecvError::Closed) => {
-                    if !batch.is_empty() {
-                        send(batch);
-                    }
-                    return;
-                }
-            },
-            _ = tick.tick() => {
-                if !active() {
-                    return;
-                }
-                if batch.is_empty() {
-                    ipc.idle_ticks.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    send(std::mem::take(&mut batch));
-                }
-            }
-        }
-    }
+    let idle = || {
+        ipc.idle_ticks.fetch_add(1, Ordering::Relaxed);
+    };
+    pump_logs(subscription, send, active, idle).await;
 }
 
 /// Adds up the hub's tree reads from the debug event each `Reader::trees` call logs ("read the
