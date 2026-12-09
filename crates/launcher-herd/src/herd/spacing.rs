@@ -8,7 +8,9 @@ use std::{collections::VecDeque, time::Duration};
 
 use launcher_types::Network;
 
-use super::upgrades::UpgradeHeights;
+use super::upgrades::{
+    POST_BLOSSOM_SPACING, POST_NU7_SPACING, PRE_BLOSSOM_SPACING, Upgrade, UpgradeHeights,
+};
 
 /// How many top blocks S_eff is measured over.
 const WINDOW_BLOCKS: u32 = 100;
@@ -24,6 +26,31 @@ pub fn target_spacing(network: Network, height: u32) -> Duration {
     Duration::from_secs(u64::from(
         UpgradeHeights::defaults(network).target_spacing(height),
     ))
+}
+
+/// The target spacing of the blocks after `from` up to `to` on `network`, each block at its own
+/// height's spacing, as zebrad 7.0.0 adds it up (`NetworkUpgrade::duration_between_heights`);
+/// zero when `to` is not above `from`.
+pub fn duration_between(network: Network, from: u32, to: u32) -> Duration {
+    let heights = UpgradeHeights::defaults(network);
+    // Where each spacing starts; an upgrade without a height never starts.
+    let starts = [
+        Some(0),
+        heights.height(Upgrade::Blossom),
+        heights.height(Upgrade::Nu7),
+    ]
+    .map(|start| start.map_or(u64::MAX, u64::from));
+    let spacings = [PRE_BLOSSOM_SPACING, POST_BLOSSOM_SPACING, POST_NU7_SPACING];
+    // The blocks `from + 1..=to`, as `first..end` in u64, where `to + 1` fits.
+    let (first, end) = (u64::from(from) + 1, u64::from(to) + 1);
+    let mut seconds = 0_u64;
+    for (i, spacing) in spacings.into_iter().enumerate() {
+        // A spacing holds until a later one starts, as `UpgradeHeights::target_spacing` has it.
+        let until = starts[i + 1..].iter().copied().min().unwrap_or(u64::MAX);
+        let blocks = end.min(until).saturating_sub(first.max(starts[i]));
+        seconds = seconds.saturating_add(blocks.saturating_mul(u64::from(spacing)));
+    }
+    Duration::from_secs(seconds)
 }
 
 /// The gaps between the top blocks Zeal saw arrive, with its own clock: S_eff.
@@ -146,6 +173,37 @@ mod tests {
         assert_eq!(
             target_spacing(Network::Testnet, 4_465_026),
             Duration::from_secs(25)
+        );
+    }
+
+    #[test]
+    fn the_duration_between_heights_charges_each_block_its_own_spacing() {
+        let between = |from, to| duration_between(Network::Mainnet, from, to).as_secs();
+        let per_block = |from: u32, to: u32| -> u64 {
+            (from + 1..=to)
+                .map(|height| target_spacing(Network::Mainnet, height).as_secs())
+                .sum()
+        };
+        // 4 weeks of 75 s blocks.
+        assert_eq!(between(3_000_000, 3_032_256), 32_256 * 75);
+        // Blossom's first block is 75 s, NU7's 25 s.
+        assert_eq!(between(653_598, 653_601), 150 + 75 + 75);
+        assert_eq!(between(3_543_403, 3_543_406), 75 + 25 + 25);
+        for (from, to) in [(653_000, 654_000), (3_543_000, 3_544_000), (0, 1_000)] {
+            assert_eq!(between(from, to), per_block(from, to), "{from}..={to}");
+        }
+        assert_eq!(between(2_500_000, 3_706_000), 1_043_404 * 75 + 162_596 * 25);
+        assert_eq!(
+            duration_between(Network::Testnet, 4_465_024, 4_465_026).as_secs(),
+            75 + 25
+        );
+        // Nothing for no blocks or backwards, and no overflow at the top.
+        assert_eq!(between(7, 7), 0);
+        assert_eq!(between(8, 7), 0);
+        assert_eq!(between(u32::MAX - 1, u32::MAX), 25);
+        assert_eq!(
+            between(0, u32::MAX),
+            653_599 * 150 + (3_543_405 - 653_600) * 75 + (u64::from(u32::MAX) - 3_543_404) * 25
         );
     }
 

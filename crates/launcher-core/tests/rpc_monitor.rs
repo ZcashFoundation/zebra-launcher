@@ -35,6 +35,11 @@ const T: Duration = Duration::from_secs(20);
 /// (1,043,404 blocks up to 3,543,404 at 75 s, then 162,596 from NU7 at 25 s), less a day.
 const TIP_TO_EOS: u64 = 1_043_404 * 75 + 162_596 * 25 - 86_400;
 
+/// The same from the network's height, fake-zebrad's estimated height 3,000,000: 543,404 blocks
+/// up to 3,543,404 at 75 s, then 162,596 from NU7 at 25 s, less a day. The halt comes this soon
+/// once the node catches up, 500,000 blocks at 75 s sooner than zebrad's date.
+const ESTIMATED_TO_EOS: u64 = 543_404 * 75 + 162_596 * 25 - 86_400;
+
 /// Whether `date` is `secs` after a whole second from `before` to now: fake-zebrad dates its
 /// end of support from the whole second of its first ask.
 fn dated_from(date: SystemTime, before: SystemTime, secs: u64) -> bool {
@@ -664,11 +669,13 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(first.zebrad_version, "7.0.0");
     assert_eq!(first.warning, None, "zebrad reports `no errors`");
     assert_eq!(first.ready, None, "the monitor does not ask `/ready`");
+    // zebrad dates it from its own tip; the monitor moves it earlier by the node's lag, from
+    // the first answer on.
     let eos = first.eos.clone().expect("end of service on Mainnet");
     assert_eq!(eos.block_height, 3_706_000);
     assert!(
-        dated_from(eos.estimated_time, before, TIP_TO_EOS),
-        "zebrad's date: {:?}",
+        dated_from(eos.estimated_time, before, ESTIMATED_TO_EOS),
+        "dated from the network's height: {:?}",
         eos.estimated_time
     );
 
@@ -1249,7 +1256,11 @@ async fn a_starting_node_is_asked_its_tip_more_often_at_first() {
     });
     wait_for(&mut stats, "stats while starting", Option::is_some).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    let tips = |counts: Value| counts["getblockchaininfo"].as_u64().expect("a count");
+    // Each end-of-support check reads the heights once more, apart from the tip's polls.
+    let tips = |counts: Value| {
+        let count = |method: &str| counts[method].as_u64().expect("a count");
+        count("getblockchaininfo") - count("getdeprecationinfo")
+    };
     let early = tips(call_counts(&fake).await);
     assert!(
         (5..=12).contains(&early),

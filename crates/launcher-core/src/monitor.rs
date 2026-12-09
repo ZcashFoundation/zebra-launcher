@@ -17,6 +17,9 @@
 //! The first failed call of any tier sets the RPC problem, which the next answer of the tip
 //! clears.
 //!
+//! zebrad dates its end of support from its own tip, so the monitor moves the date earlier by
+//! the node's lag ([`eos_from`]), with the heights read right after zebrad's answer.
+//!
 //! The peer list is no tier: [`peers`] asks for it on request, while the UI shows the node's
 //! peer table.
 
@@ -30,8 +33,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use launcher_herd::herd::spacing;
 use launcher_types::{
-    EosInfo, NodeDetails, NodeStats, PeerInfo, Phase, RpcProblem, Status, ValuePool, herd::BlockRef,
+    EosInfo, Network, NodeDetails, NodeStats, PeerInfo, Phase, RpcProblem, Status, ValuePool,
+    herd::BlockRef,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -39,8 +44,8 @@ use tokio::sync::watch;
 use crate::{
     log_span::LogSpan,
     rpc::{
-        BlockchainInfo, DeprecationInfo, Info, MempoolInfo, RpcClient, RpcError, active_upgrade,
-        zat_to_zec,
+        BlockchainInfo, DeprecationInfo, EndOfService, Info, MempoolInfo, RpcClient, RpcError,
+        active_upgrade, zat_to_zec,
     },
 };
 
@@ -59,7 +64,8 @@ pub enum Tier {
     Info,
     /// `getmempoolinfo`.
     Mempool,
-    /// `getdeprecationinfo`, once the tip says the node is on Mainnet.
+    /// `getdeprecationinfo`, once the tip says the node is on Mainnet, then `getblockchaininfo`
+    /// for the heights its date is corrected by ([`eos_from`]).
     Eos,
 }
 
@@ -358,7 +364,8 @@ enum Answer {
     Tip(Result<BlockchainInfo, RpcError>),
     Info(Result<Info, RpcError>),
     Mempool(Result<MempoolInfo, RpcError>),
-    Eos(Result<DeprecationInfo, RpcError>),
+    /// The end of support, dated by the node's lag; `None` without one.
+    Eos(Result<Option<EosInfo>, RpcError>),
 }
 
 impl Answer {
@@ -404,6 +411,7 @@ struct Run {
     tip: Option<(BlockchainInfo, SystemTime)>,
     info: Option<Info>,
     mempool: Option<MempoolInfo>,
+    /// The end of support, dated by the node's lag when it was asked.
     eos: Option<EosInfo>,
 }
 
@@ -479,13 +487,9 @@ impl Run {
                         .await,
                 )
             }),
-            Tier::Eos => Box::pin(async move {
-                Answer::Eos(
-                    client
-                        .call_timeout("getdeprecationinfo", json!([]), timeout)
-                        .await,
-                )
-            }),
+            Tier::Eos => {
+                Box::pin(async move { Answer::Eos(end_of_support(&client, timeout).await) })
+            }
         }
     }
 
@@ -528,12 +532,9 @@ impl Run {
             }
             Answer::Info(Ok(info)) => self.info = Some(info),
             Answer::Mempool(Ok(mempool)) => self.mempool = Some(mempool),
-            Answer::Eos(Ok(info)) => {
+            Answer::Eos(Ok(eos)) => {
                 self.polled.retry_eos(false);
-                self.eos = info.end_of_service.map(|eos| EosInfo {
-                    block_height: eos.block_height,
-                    estimated_time: unix_time(eos.estimated_time),
-                });
+                self.eos = eos;
             }
             // An older zebrad without the method: no countdown, and no point asking again
             // before the next interval.
@@ -759,6 +760,57 @@ pub async fn peers(
     }
 }
 
+/// The node's end of support (`getdeprecationinfo`), dated by its lag ([`eos_from`]) with the
+/// heights of a `getblockchaininfo` asked right after, each call within `timeout`. A node that
+/// syncs fast has then moved only a few blocks from the tip zebrad dated it from. `None`
+/// without an end of service, and then no second call.
+async fn end_of_support(
+    client: &RpcClient,
+    timeout: Duration,
+) -> Result<Option<EosInfo>, RpcError> {
+    let info: DeprecationInfo = client
+        .call_timeout("getdeprecationinfo", json!([]), timeout)
+        .await?;
+    let Some(end_of_service) = info.end_of_service else {
+        return Ok(None);
+    };
+    let at = SystemTime::now();
+    let chain: BlockchainInfo = client
+        .call_timeout("getblockchaininfo", json!([]), timeout)
+        .await?;
+    Ok(Some(eos_from(
+        &end_of_service,
+        chain.blocks,
+        chain.estimated_height,
+        at,
+    )))
+}
+
+/// zebrad's end of support, its date corrected by the node's lag. zebrad dates the halt from
+/// its own tip, `blocks`, at the target spacing; the network is already at `estimated_height`,
+/// so a node that is behind gets there sooner, by the target spacing of the blocks in between
+/// (Mainnet's, where end of support is enforced). A synced node keeps zebrad's date. The
+/// correction saturates and never moves the date before `at`, when zebrad answered; a date
+/// zebrad itself gives before then stays.
+fn eos_from(
+    end_of_service: &EndOfService,
+    blocks: u64,
+    estimated_height: u64,
+    at: SystemTime,
+) -> EosInfo {
+    // zebrad's heights are u32s; a larger one is no height of a real chain.
+    let height = |height: u64| u32::try_from(height).unwrap_or(u32::MAX);
+    let lag = spacing::duration_between(Network::Mainnet, height(blocks), height(estimated_height));
+    let zebrads = unix_time(end_of_service.estimated_time);
+    let earliest = zebrads.min(at);
+    EosInfo {
+        block_height: end_of_service.block_height,
+        estimated_time: zebrads
+            .checked_sub(lag)
+            .map_or(earliest, |date| date.max(earliest)),
+    }
+}
+
 /// The best block of one `getblockchaininfo` answer: `blocks` and `bestblockhash` come from
 /// one state read, so they always belong together. `None` without a hash, or for a height
 /// that does not fit zebrad's own `u32`.
@@ -804,6 +856,83 @@ mod tests {
         assert_eq!(best_block(7, None), None);
         assert_eq!(best_block(7, Some("")), None);
         assert_eq!(best_block(u64::MAX, Some("00ab")), None);
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    /// zebrad's end of support at `height`, dated `secs` after `now`.
+    fn end_of_service(height: u64, now: SystemTime, secs: u64) -> EndOfService {
+        let now = now
+            .duration_since(UNIX_EPOCH)
+            .expect("the tests' clocks are past 1970")
+            .as_secs();
+        EndOfService {
+            block_height: height,
+            estimated_time: i64::try_from(now + secs).expect("a test time fits"),
+        }
+    }
+
+    /// A node 4 weeks behind: zebrad dates the halt from its own tip, 43,776 blocks of 75 s
+    /// before the end of support, less a day. The network is 32,256 blocks further on, so the
+    /// halt comes 11,520 blocks from now. Before, the date shown was zebrad's, 4 weeks late.
+    #[test]
+    fn a_lagging_nodes_end_of_support_date_is_moved_by_its_lag() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let zebrads = end_of_service(3_043_776, now, 43_776 * 75 - DAY);
+        assert_eq!(
+            eos_from(&zebrads, 3_000_000, 3_032_256, now),
+            EosInfo {
+                block_height: 3_043_776,
+                estimated_time: now + Duration::from_secs(11_520 * 75 - DAY),
+            }
+        );
+
+        // Across NU7 each block counts at its own spacing: 4 blocks at 75 s, then 6 at 25 s.
+        let zebrads = end_of_service(3_600_000, now, 30 * DAY);
+        assert_eq!(
+            eos_from(&zebrads, 3_543_400, 3_543_410, now).estimated_time,
+            now + Duration::from_secs(30 * DAY - 4 * 75 - 6 * 25)
+        );
+
+        // A node so far behind that the network passed the end of support: the date moves no
+        // earlier than zebrad's answer.
+        let zebrads = end_of_service(3_043_776, now, 43_776 * 75 - DAY);
+        let answered = now + Duration::from_secs(5);
+        assert_eq!(
+            eos_from(&zebrads, 3_000_000, 3_100_000, answered).estimated_time,
+            answered
+        );
+        // A height too large for a chain counts as the largest one: no overflow.
+        assert_eq!(
+            eos_from(&zebrads, 0, u64::MAX, answered).estimated_time,
+            answered
+        );
+    }
+
+    #[test]
+    fn a_synced_node_keeps_zebrads_date() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let zebrads = end_of_service(3_043_776, now, 11_520 * 75 - DAY);
+        let date = now + Duration::from_secs(11_520 * 75 - DAY);
+        for (blocks, estimated_height) in [(3_032_256, 3_032_256), (3_032_257, 3_032_256)] {
+            assert_eq!(
+                eos_from(&zebrads, blocks, estimated_height, now),
+                EosInfo {
+                    block_height: 3_043_776,
+                    estimated_time: date,
+                },
+                "{blocks} of {estimated_height}"
+            );
+        }
+        // In zebrad's last day its date is before its answer, and stays, lag or none.
+        let zebrads = end_of_service(3_043_776, now, 600);
+        let answered = now + Duration::from_secs(DAY);
+        for estimated_height in [3_043_000, 3_043_100] {
+            assert_eq!(
+                eos_from(&zebrads, 3_043_000, estimated_height, answered).estimated_time,
+                now + Duration::from_secs(600)
+            );
+        }
     }
 
     /// The calls of each tier over `secs` seconds from `start`, stepping 100 ms and starting
