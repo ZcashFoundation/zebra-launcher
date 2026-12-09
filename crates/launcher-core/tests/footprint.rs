@@ -1,10 +1,17 @@
 //! Zeal's own footprint while it runs four fake zebrads, wired the way the app's `start`
 //! (`src-tauri/src/lib.rs`) wires them: the registry with production intervals, the
 //! computer's sampler, the history recorder and the herd, plus a model of
-//! `src-tauri/src/bridge.rs` that serializes every event, tick and log batch the bridge would
-//! send and counts them. This test process stands in for Zeal's backend: its CPU, memory,
-//! threads and I/O are the figures, the recorder's history files included, and the nodes are
-//! its children.
+//! `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event, tick
+//! and log batch the bridge would send and counts them. The window is shown for the first half
+//! of the measured time and hidden for the second. This test process stands in for Zeal's
+//! backend: its CPU, memory, threads and I/O are the figures, the recorder's history files
+//! included, and the nodes are its children.
+//!
+//! Besides the figures, the run checks the footprint targets that depend only on Zeal's
+//! cadence ([`targets`]: requests to each node, ticks while shown, nothing while hidden, log
+//! file writes), that Zeal's own row agrees with `getrusage`, and that each node's request
+//! counter agrees with what its fake received. CPU and memory are reported, not checked: they
+//! depend on the host.
 //!
 //! Linux only, and ignored by default: it runs for minutes. docs/DEVELOPMENT.md (Footprint)
 //! says how to run it, which variables it reads and what it reports.
@@ -38,7 +45,11 @@ use launcher_core::{
 };
 use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
-    NodeProgram, Phase, PortRole, events,
+    NodeProgram, NodeResources, Phase, PortRole, Status, at_tip, events,
+};
+use nix::sys::{
+    resource::{UsageWho, getrusage},
+    time::TimeValLike as _,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -74,6 +85,9 @@ const HERD_INTERVAL: Duration = Duration::from_secs(1);
 const LOG_WRITER: &str = "zebrad-log-writer";
 /// How much of a thread's name `/proc/<pid>/task/<tid>/comm` shows: 16 bytes with the NUL.
 const COMM_LEN: usize = 15;
+/// The log-file writer's buffer (`BUFFER` in `crates/launcher-core/src/logfile.rs`): one that
+/// fills goes to disk by itself, on top of the one write a second.
+const LOG_BUFFER: u64 = 64 * 1024;
 /// The keys of `fakegetcallcounts`, in the report's order.
 const REQUEST_KEYS: [&str; 9] = [
     "getblockchaininfo",
@@ -86,6 +100,23 @@ const REQUEST_KEYS: [&str; 9] = [
     "unauthorized",
     "unknown",
 ];
+/// The most requests a minute Zeal may send a node that syncs, and one at the tip.
+const SYNCING_REQUESTS: f64 = 16.0;
+const SYNCED_REQUESTS: f64 = 11.0;
+/// The kinds of request a node gets on a schedule (the tip, `getinfo`, `getmempoolinfo`, end of
+/// support and `/metrics`): one of each may fall on either edge of a window, so a window may
+/// hold one more of each than its length allows.
+const REQUEST_KINDS: f64 = 5.0;
+/// How many of a node's requests may be in flight as a snapshot reads them, counted by Zeal as
+/// they leave and by the fake as they arrive: one of each kind.
+const IN_FLIGHT: u64 = 5;
+/// How far Zeal's own row may be from `getrusage(RUSAGE_SELF)`, as a share of the latter.
+const ROW_TOLERANCE: f64 = 0.10;
+/// The rows a history series stores a day: 8,640 of 10 s, 1,440 of 1 min and 144 of 10 min.
+const ROWS_A_DAY: f64 = 10_224.0;
+/// The history's tier files (`crates/launcher-core/src/recorder/store.rs`) start with one of
+/// these; `node.json` and `runs.jsonl` share Zeal's and the computer's folders.
+const TIER_PREFIXES: [&str; 3] = ["10s-", "1m-", "10m-"];
 
 #[test]
 #[ignore = "runs for minutes: see docs/DEVELOPMENT.md, Footprint"]
@@ -170,7 +201,9 @@ async fn measure(reads: TreeReads) {
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());
     let ipc = Arc::new(Ipc::default());
-    bridge(&ipc, &registry, machine, &herd);
+    // The window opens shown; the UI's `set_ui_visible` sets it.
+    let visibility = Visibility::default();
+    bridge(&ipc, &registry, machine, &herd, &visibility);
 
     for i in 2..=FAKES {
         add(
@@ -219,33 +252,59 @@ async fn measure(reads: TreeReads) {
         .await
         .expect("the monitor runs");
     }
-    let fakes: Vec<NodeHandle> = nodes
-        .iter()
-        .filter(|node| node.id.as_str() != REAL_ID)
-        .cloned()
-        .collect();
     let pids: Vec<Option<u32>> = nodes.iter().map(|n| n.supervisor.status().pid).collect();
+    let mut series: Vec<PathBuf> = nodes.iter().map(|n| n.paths.history_dir()).collect();
+    series.extend([paths.zeal_history_dir(), paths.machine_history_dir()]);
+    let mut meters = Meters {
+        ipc: ipc.clone(),
+        reads,
+        fakes: nodes
+            .iter()
+            .filter(|node| node.id.as_str() != REAL_ID)
+            .cloned()
+            .collect(),
+        zeal: registry.hub().zeal(),
+        series,
+    };
 
     tokio::time::sleep(WARM_UP).await;
-    let t0 = snapshot(&ipc, &reads, &fakes).await;
-    tokio::time::sleep(Duration::from_secs(secs)).await;
-    let t1 = snapshot(&ipc, &reads, &fakes).await;
+    let t0 = meters.snapshot().await;
+    tokio::time::sleep(Duration::from_secs(secs) / 2).await;
+    // As the UI when its page is hidden: `set_ui_visible(false)`, and its log target goes to
+    // none, which the bridge model follows (`forward_shown_logs`).
+    visibility.set(false);
+    let tm = meters.snapshot().await;
+    let end = t0.at + Duration::from_secs(secs);
+    tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
+    let t1 = meters.snapshot().await;
     for (node, pid) in nodes.iter().zip(&pids) {
         let status = node.supervisor.status();
         assert_eq!(status.phase, Phase::Running, "{} ran to the end", node.id);
         assert_eq!(status.pid, *pid, "{} kept its first run", node.id);
     }
 
-    let (text, figures) = report(&t0, &t1, real.as_deref());
-    println!("{text}");
-    let problems = problems(&t0, &t1, &figures, ipc.failures.load(Ordering::Relaxed));
+    let report = report(&t0, &tm, &t1, real.as_deref());
+    println!("{}", report.text);
+    let problems = problems(
+        &t0,
+        &t1,
+        &report.figures,
+        ipc.failures.load(Ordering::Relaxed),
+    );
     within_limit(STOP_LIMIT, "stopping the nodes", registry.shutdown()).await;
     // As the app's exit path.
     assert!(recorder.flush().await, "the recorder writes its files");
     let out = std::env::var_os("ZEAL_FOOTPRINT_OUT").map(from_root);
-    if let Err(err) = append_report(&text, &problems, out.as_deref()) {
+    if let Err(err) = append_report(&report.text, &problems, out.as_deref()) {
         panic!("{err}");
     }
+    let missed: Vec<&str> = report
+        .targets
+        .iter()
+        .filter(|target| !target.met)
+        .map(|target| target.what.as_str())
+        .collect();
+    assert!(missed.is_empty(), "missed: {missed:?}");
 }
 
 /// Why the window from `t0` to `t1` is not a fair measurement, empty when it is: each fake
@@ -254,11 +313,10 @@ async fn measure(reads: TreeReads) {
 /// ran at both ends.
 fn problems(t0: &Snapshot, t1: &Snapshot, figures: &[f64], failures: u64) -> Vec<String> {
     let mut problems = Vec::new();
-    for ((id, before), (_, after)) in t0.requests.iter().zip(&t1.requests) {
+    for (before, after) in t0.requests.iter().zip(&t1.requests) {
         for key in ["getblockchaininfo", "metrics"] {
-            let count = |counts: &BTreeMap<String, u64>| counts.get(key).copied().unwrap_or(0);
-            if count(after).saturating_sub(count(before)) == 0 {
-                problems.push(format!("{id} got no {key} request in the window"));
+            if after.received(key).saturating_sub(before.received(key)) == 0 {
+                problems.push(format!("{} got no {key} request in the window", after.id));
             }
         }
     }
@@ -281,7 +339,7 @@ fn problems(t0: &Snapshot, t1: &Snapshot, figures: &[f64], failures: u64) -> Vec
 
 /// Appends the report `text` to `out`, but only for a run without `problems`: a run that
 /// failed its checks leaves the file as it was, so no table in it looks like evidence
-/// without being it.
+/// without being it. A fair run that misses a target is appended, with the miss in its table.
 fn append_report(text: &str, problems: &[String], out: Option<&Path>) -> Result<(), String> {
     if !problems.is_empty() {
         let kept = out.map_or(String::new(), |out| {
@@ -409,6 +467,8 @@ impl Kind {
 struct Ipc {
     events: [AtomicU64; KINDS],
     bytes: [AtomicU64; KINDS],
+    /// Status events whose phase differs from the node's status event before.
+    phases: AtomicU64,
     /// Log lines in the batches, gap markers left out.
     lines: AtomicU64,
     /// Timer wakeups of the log batchers that found no line to send (`pump_logs`' `idle`).
@@ -433,20 +493,23 @@ impl Ipc {
     }
 }
 
-/// The model of the bridge `setup` starts: `forward_nodes`, `forward_ticks` and `forward_herd`,
-/// with the log subscription the UI makes for the node it shows: the first node's Dashboard.
+/// The model of the bridge `setup` starts: `forward_nodes`, `forward_ticks` and `forward_herd`
+/// following `visibility`, with the log subscription the UI makes for the node it shows (the
+/// first node's Dashboard) while the window is shown.
 fn bridge(
     ipc: &Arc<Ipc>,
     registry: &RegistryHandle,
     machine: watch::Receiver<Option<MachineResources>>,
     herd: &HerdHandle,
+    visibility: &Visibility,
 ) {
     tokio::spawn(forward_list(ipc.clone(), registry.watch_summaries()));
     tokio::spawn(forward_nodes(ipc.clone(), registry.watch_nodes()));
-    tokio::spawn(forward_shown_logs(ipc.clone(), registry.clone()));
-    // The window stays shown: the loops keep the visibility's last value once its sender is
-    // gone with this function.
-    let visibility = Visibility::default();
+    tokio::spawn(forward_shown_logs(
+        ipc.clone(),
+        registry.clone(),
+        visibility.watch(),
+    ));
     let builder = TickBuilder::new(registry.watch_nodes(), machine, registry.hub().zeal());
     let ticks = ipc.clone();
     tokio::spawn(emit_every(
@@ -494,20 +557,40 @@ async fn forward_nodes(ipc: Arc<Ipc>, mut nodes: watch::Receiver<Arc<Vec<NodeHan
     }
 }
 
-/// The UI's log subscription to the node it shows, the first node: subscribed again, as the UI
-/// does, whenever another node is first, which a new subscription of the registry's ends.
-async fn forward_shown_logs(ipc: Arc<Ipc>, registry: RegistryHandle) {
+/// The UI's log streams (`LogStreams` and `log_target` in `ui/src/app.rs`): while the window
+/// is shown, the log of the node it shows, the first node, subscribed again whenever another
+/// node is first, which ends the subscription before; while it is hidden, none
+/// (`unsubscribe_logs`).
+async fn forward_shown_logs(
+    ipc: Arc<Ipc>,
+    registry: RegistryHandle,
+    mut visible: watch::Receiver<bool>,
+) {
     let mut nodes = registry.watch_nodes();
-    let mut shown = None;
+    // The serial of the node whose log streams, `None` while none does.
+    let mut streamed = None;
+    // Whether `visible`'s sender is still there; once it is gone, its last value holds.
+    let mut told = true;
     loop {
+        let shown = *visible.borrow_and_update();
         let first = nodes.borrow_and_update().first().cloned();
-        if let Some(node) = first.filter(|node| shown != Some(node.serial)) {
-            shown = Some(node.serial);
-            let turn = registry.new_log_subscription();
-            tokio::spawn(forward_logs(ipc.clone(), turn, node));
+        match first.filter(|_| shown) {
+            Some(node) if streamed != Some(node.serial) => {
+                streamed = Some(node.serial);
+                let turn = registry.new_log_subscription();
+                tokio::spawn(forward_logs(ipc.clone(), turn, node, visible.clone()));
+            }
+            None if streamed.is_some() => {
+                streamed = None;
+                registry.end_log_subscription();
+            }
+            _ => {}
         }
-        if nodes.changed().await.is_err() {
-            return;
+        tokio::select! {
+            changed = nodes.changed() => if changed.is_err() {
+                return;
+            },
+            changed = visible.changed(), if told => told = changed.is_ok(),
         }
     }
 }
@@ -531,14 +614,16 @@ async fn forward_list(ipc: Arc<Ipc>, mut summaries: watch::Receiver<Vec<NodeSumm
     }
 }
 
-/// `forward_watch` for a node's status: the value now and on every change.
-async fn forward_status<T: Clone + Serialize>(
-    ipc: Arc<Ipc>,
-    node: NodeId,
-    mut rx: watch::Receiver<T>,
-) {
+/// `forward_watch` for a node's status: the value now and on every change, counting the
+/// changes of phase.
+async fn forward_status(ipc: Arc<Ipc>, node: NodeId, mut rx: watch::Receiver<Status>) {
+    let mut phase = None;
     loop {
         let value = rx.borrow_and_update().clone();
+        if phase.as_ref().is_some_and(|before| *before != value.phase) {
+            ipc.phases.fetch_add(1, Ordering::Relaxed);
+        }
+        phase = Some(value.phase.clone());
         ipc.send(
             Kind::Status,
             &NodeEvent {
@@ -553,8 +638,14 @@ async fn forward_status<T: Clone + Serialize>(
 }
 
 /// The `subscribe_logs` command and the bridge's `forward_logs`, around the app's own
-/// `pump_logs`: the history, then live lines in batches, a gap marker for lines the feed dropped.
-async fn forward_logs(ipc: Arc<Ipc>, turn: LogTurn, node: NodeHandle) {
+/// `pump_logs`: the history, then live lines in batches, a gap marker for lines the feed
+/// dropped, nothing while `visible` says the window is hidden.
+async fn forward_logs(
+    ipc: Arc<Ipc>,
+    turn: LogTurn,
+    node: NodeHandle,
+    visible: watch::Receiver<bool>,
+) {
     let Ok(subscription) = node.supervisor.subscribe().await else {
         return;
     };
@@ -570,14 +661,11 @@ async fn forward_logs(ipc: Arc<Ipc>, turn: LogTurn, node: NodeHandle) {
     let idle = || {
         ipc.idle_ticks.fetch_add(1, Ordering::Relaxed);
     };
-    // The window stays shown: with its sender gone at once, the visibility keeps its value, and
-    // the pump never reads the ring for lines it held back.
-    let shown = Visibility::default().watch();
     let history = |since| {
         let supervisor = node.supervisor.clone();
         async move { supervisor.history_since(since).await.unwrap_or_default() }
     };
-    pump_logs(subscription, shown, history, send, active, replaced, idle).await;
+    pump_logs(subscription, visible, history, send, active, replaced, idle).await;
 }
 
 /// Adds up the hub's tree reads from the debug event each `Reader::trees` call logs ("read the
@@ -682,6 +770,45 @@ fn own() -> Own {
     }
 }
 
+/// Zeal's own row as the hub published it, and `getrusage(RUSAGE_SELF)` read right after.
+/// Not its memory: `ru_maxrss` keeps the peak of the image this process replaced at `exec`
+/// (cargo's, for a test), so it tells nothing of Zeal's own peak.
+#[derive(Clone, Copy, Debug, Default)]
+struct RowCheck {
+    /// The row's CPU-seconds since Zeal started, and its written bytes.
+    row_cpu: f64,
+    row_written: u64,
+    /// `ru_utime + ru_stime`, and `ru_oublock × 512`.
+    usage_cpu: f64,
+    usage_written: u64,
+}
+
+/// [`RowCheck`] at the hub's next publication of Zeal's row: the two are read within
+/// moments of each other.
+async fn row_check(zeal: &mut watch::Receiver<Option<NodeResources>>) -> RowCheck {
+    zeal.mark_unchanged();
+    within_limit(CALL_LIMIT, "Zeal's next row", zeal.changed())
+        .await
+        .expect("the hub runs while the registry does");
+    let usage = getrusage(UsageWho::RUSAGE_SELF).expect("a process can read its own usage");
+    let row = zeal
+        .borrow_and_update()
+        .clone()
+        .expect("Linux measures Zeal's own process");
+    let micros = usage
+        .user_time()
+        .num_microseconds()
+        .saturating_add(usage.system_time().num_microseconds());
+    // The kernel's counts are never negative; a negative one would read as 0.
+    let count = |n: i64| u64::try_from(n).unwrap_or(0);
+    RowCheck {
+        row_cpu: row.cpu_secs,
+        row_written: row.written_bytes.expect("Linux reads Zeal's own I/O"),
+        usage_cpu: float(count(micros)) / 1e6,
+        usage_written: count(usage.block_writes()).saturating_mul(512),
+    }
+}
+
 /// The count after `key:` in a `/proc` file such as `status` or `io`.
 fn count_of(text: &str, key: &str) -> u64 {
     text.lines()
@@ -697,10 +824,17 @@ fn is_log_writer(comm: &str) -> bool {
     comm == shown
 }
 
-/// The write syscalls of each log-file writer thread of this process, by thread id, from
+/// One log-file writer thread's write syscalls and the bytes it passed to them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WriterIo {
+    syscw: u64,
+    wchar: u64,
+}
+
+/// The I/O of each log-file writer thread of this process, by thread id, from
 /// `/proc/self/task/<tid>/io`, which counts that thread alone. `/proc/self/io` adds up every
 /// thread's, the sockets' writes and the runtime's wakeups (an eventfd write each) included.
-fn log_writers() -> BTreeMap<u32, u64> {
+fn log_writers() -> BTreeMap<u32, WriterIo> {
     let tasks = std::fs::read_dir("/proc/self/task").expect("Linux lists this process's threads");
     let mut writers = BTreeMap::new();
     for task in tasks {
@@ -719,83 +853,324 @@ fn log_writers() -> BTreeMap<u32, u64> {
         let Ok(io) = std::fs::read_to_string(task.path().join("io")) else {
             continue;
         };
-        writers.insert(tid, count_of(&io, "syscw"));
+        let io = WriterIo {
+            syscw: count_of(&io, "syscw"),
+            wchar: count_of(&io, "wchar"),
+        };
+        writers.insert(tid, io);
     }
     writers
+}
+
+/// The history's tier files, every series together.
+#[derive(Clone, Copy, Debug, Default)]
+struct History {
+    bytes: u64,
+    rows: u64,
+    /// The most bytes a row of one series takes, on average over its rows.
+    largest_row: f64,
+}
+
+/// The tier files in the series folders `dirs`; a folder with none yet adds nothing.
+fn history(dirs: &[PathBuf]) -> History {
+    let mut history = History::default();
+    for dir in dirs {
+        let (mut bytes, mut rows) = (0u64, 0u64);
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !(name.ends_with(".jsonl") && TIER_PREFIXES.iter().any(|t| name.starts_with(t))) {
+                continue;
+            }
+            // A file pruned between the listing and the read adds nothing.
+            let Ok(file) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let lines = file.iter().filter(|&&b| b == b'\n').count();
+            bytes = bytes.saturating_add(u64::try_from(file.len()).unwrap_or(u64::MAX));
+            rows = rows.saturating_add(u64::try_from(lines).unwrap_or(u64::MAX));
+        }
+        if rows > 0 {
+            history.largest_row = history.largest_row.max(float(bytes) / float(rows));
+        }
+        history.bytes = history.bytes.saturating_add(bytes);
+        history.rows = history.rows.saturating_add(rows);
+    }
+    history
+}
+
+/// One fake's requests at a snapshot.
+struct Requests {
+    id: NodeId,
+    /// Its `fakegetcallcounts`: what it received, by key.
+    counts: BTreeMap<String, u64>,
+    /// Its node's `NodeHandle::requests`: what Zeal sent it, read just before.
+    sent: u64,
+    /// Its statistics say it is at the tip, where the synced limit holds.
+    synced: bool,
+}
+
+impl Requests {
+    fn received(&self, key: &str) -> u64 {
+        self.counts.get(key).copied().unwrap_or(0)
+    }
+
+    fn total(&self) -> u64 {
+        self.counts.values().sum()
+    }
 }
 
 /// Everything counted, at one moment.
 struct Snapshot {
     at: Instant,
     own: Own,
+    zeal: RowCheck,
     events: [u64; KINDS],
     bytes: [u64; KINDS],
+    phases: u64,
     lines: u64,
     idle_ticks: u64,
     read_micros: u64,
     reads: u64,
     loadavg: String,
-    /// Each fake's `fakegetcallcounts`.
-    requests: Vec<(NodeId, BTreeMap<String, u64>)>,
-    /// Each log-file writer thread's write syscalls, by thread id.
-    writers: BTreeMap<u32, u64>,
+    requests: Vec<Requests>,
+    /// Each log-file writer thread's I/O, by thread id.
+    writers: BTreeMap<u32, WriterIo>,
+    history: History,
+    /// How many series the history holds: [`Meters::series`].
+    series: usize,
 }
 
-async fn snapshot(ipc: &Ipc, reads: &TreeReads, fakes: &[NodeHandle]) -> Snapshot {
-    let load =
-        |counters: &[AtomicU64; KINDS]| counters.each_ref().map(|c| c.load(Ordering::Relaxed));
-    let at = Instant::now();
-    let own = own();
-    let writers = log_writers();
-    let events = load(&ipc.events);
-    let bytes = load(&ipc.bytes);
-    let lines = ipc.lines.load(Ordering::Relaxed);
-    let idle_ticks = ipc.idle_ticks.load(Ordering::Relaxed);
-    let read_micros = reads.micros.load(Ordering::Relaxed);
-    let read_count = reads.count.load(Ordering::Relaxed);
-    let loadavg = std::fs::read_to_string("/proc/loadavg")
-        .map(|text| {
-            text.split_whitespace()
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_else(|err| format!("unread: {err}"));
-    let mut requests = Vec::new();
-    for node in fakes {
-        let addr = node
-            .supervisor
-            .status()
-            .rpc_addr
-            .expect("a running fake has its RPC address");
-        let client = RpcClient::new(addr, node.paths.rpc_cookie_file()).expect("an RPC client");
-        let counts = within_limit(
-            CALL_LIMIT,
-            "fakegetcallcounts",
-            client.call("fakegetcallcounts", json!([])),
-        )
-        .await
-        .unwrap_or_else(|err| panic!("{} answered fakegetcallcounts: {err}", node.id));
-        requests.push((node.id.clone(), counts));
-    }
-    Snapshot {
-        at,
-        own,
-        events,
-        bytes,
-        lines,
-        idle_ticks,
-        read_micros,
-        reads: read_count,
-        loadavg,
-        requests,
-        writers,
+/// What the snapshots read.
+struct Meters {
+    ipc: Arc<Ipc>,
+    reads: TreeReads,
+    fakes: Vec<NodeHandle>,
+    /// [`registry::RegistryHandle::hub`]'s Zeal's row.
+    zeal: watch::Receiver<Option<NodeResources>>,
+    /// Every series' history folder: each node's, Zeal's and the computer's.
+    series: Vec<PathBuf>,
+}
+
+impl Meters {
+    /// Everything counted, once the hub publishes Zeal's next row (within 5 s).
+    async fn snapshot(&mut self) -> Snapshot {
+        let zeal = row_check(&mut self.zeal).await;
+        let load =
+            |counters: &[AtomicU64; KINDS]| counters.each_ref().map(|c| c.load(Ordering::Relaxed));
+        let at = Instant::now();
+        let own = own();
+        let writers = log_writers();
+        let ipc = &self.ipc;
+        let events = load(&ipc.events);
+        let bytes = load(&ipc.bytes);
+        let phases = ipc.phases.load(Ordering::Relaxed);
+        let lines = ipc.lines.load(Ordering::Relaxed);
+        let idle_ticks = ipc.idle_ticks.load(Ordering::Relaxed);
+        let read_micros = self.reads.micros.load(Ordering::Relaxed);
+        let read_count = self.reads.count.load(Ordering::Relaxed);
+        let loadavg = std::fs::read_to_string("/proc/loadavg")
+            .map(|text| {
+                text.split_whitespace()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_else(|err| format!("unread: {err}"));
+        let history = history(&self.series);
+        let mut requests = Vec::new();
+        for node in &self.fakes {
+            let addr = node
+                .supervisor
+                .status()
+                .rpc_addr
+                .expect("a running fake has its RPC address");
+            let synced = node.stats.borrow().as_ref().is_some_and(|stats| {
+                at_tip(
+                    stats.height,
+                    stats.estimated_height,
+                    stats.verification_progress,
+                )
+            });
+            // A client of its own: its calls count on no node's counter.
+            let client = RpcClient::new(addr, node.paths.rpc_cookie_file()).expect("an RPC client");
+            let sent = node.requests.load(Ordering::Relaxed);
+            let counts = within_limit(
+                CALL_LIMIT,
+                "fakegetcallcounts",
+                client.call("fakegetcallcounts", json!([])),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{} answered fakegetcallcounts: {err}", node.id));
+            requests.push(Requests {
+                id: node.id.clone(),
+                counts,
+                sent,
+                synced,
+            });
+        }
+        Snapshot {
+            at,
+            own,
+            zeal,
+            events,
+            bytes,
+            phases,
+            lines,
+            idle_ticks,
+            read_micros,
+            reads: read_count,
+            loadavg,
+            requests,
+            writers,
+            history,
+            series: self.series.len(),
+        }
     }
 }
 
 /// A count as a float: the counts here stay far below 2^53, where `f64` is exact.
 fn float(n: u64) -> f64 {
     n as f64
+}
+
+/// Seconds from `a` to `b`.
+fn secs_between(a: &Snapshot, b: &Snapshot) -> f64 {
+    b.at.duration_since(a.at).as_secs_f64()
+}
+
+/// Whether `count` in `secs` seconds keeps to `per_min` a minute, with `edge` more for what
+/// may fall on the window's edges.
+fn within_rate(count: u64, secs: f64, per_min: f64, edge: f64) -> bool {
+    float(count) <= per_min * secs / 60.0 + edge
+}
+
+/// Whether Zeal's row's `row` is within [`ROW_TOLERANCE`] of `getrusage`'s `usage`.
+fn agrees(row: f64, usage: f64) -> bool {
+    (row - usage).abs() <= ROW_TOLERANCE * usage
+}
+
+/// One checked target.
+#[derive(Debug)]
+struct Target {
+    what: String,
+    limit: String,
+    measured: String,
+    met: bool,
+}
+
+/// The targets of the window from `t0` to `t1`, shown until `tm` and hidden from it: requests
+/// to each fake, ticks while shown, nothing but statuses while hidden, the log files' writes,
+/// Zeal's request counters against the fakes', and Zeal's own row against `getrusage`.
+fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
+    let whole = secs_between(t0, t1);
+    let mut targets = Vec::new();
+
+    for (before, after) in t0.requests.iter().zip(&t1.requests) {
+        let count = after.total().saturating_sub(before.total());
+        let (limit, state) = if after.synced {
+            (SYNCED_REQUESTS, "synced")
+        } else {
+            (SYNCING_REQUESTS, "syncing")
+        };
+        targets.push(Target {
+            what: format!("Requests to `{}`", after.id),
+            limit: format!("≤{limit:.0}/min ({state})"),
+            measured: format!("{:.1}/min", float(count) / whole * 60.0),
+            met: within_rate(count, whole, limit, REQUEST_KINDS),
+        });
+    }
+    let counters: Vec<(u64, u64)> = t0
+        .requests
+        .iter()
+        .zip(&t1.requests)
+        .map(|(before, after)| {
+            (
+                after.sent.saturating_sub(before.sent),
+                after.total().saturating_sub(before.total()),
+            )
+        })
+        .collect();
+    targets.push(Target {
+        what: "Zeal's count of its requests to each fake (`NodeHandle.requests`)".into(),
+        limit: format!("the fake's, give or take {IN_FLIGHT} in flight"),
+        measured: counters
+            .iter()
+            .map(|(sent, received)| format!("{sent} sent, {received} received"))
+            .collect::<Vec<_>>()
+            .join("; "),
+        met: counters
+            .iter()
+            .all(|(sent, received)| sent.abs_diff(*received) <= IN_FLIGHT),
+    });
+
+    let shown = secs_between(t0, tm);
+    let tick = Kind::Tick.index();
+    let ticks = tm.events[tick].saturating_sub(t0.events[tick]);
+    let phases = tm.phases.saturating_sub(t0.phases);
+    let per_min = 60.0 / TICK_INTERVAL.as_secs_f64();
+    targets.push(Target {
+        what: "Ticks while shown".into(),
+        limit: format!("≤{per_min:.0}/min, plus phase changes"),
+        measured: format!(
+            "{:.1}/min, {phases} phase changes",
+            float(ticks) / shown * 60.0
+        ),
+        // The first tick may fall on the window's edge.
+        met: within_rate(ticks, shown, per_min, 1.0 + float(phases)),
+    });
+    let hidden = [Kind::Tick, Kind::Herd, Kind::Logs]
+        .map(|kind| t1.events[kind.index()].saturating_sub(tm.events[kind.index()]));
+    targets.push(Target {
+        what: "Ticks, herd events and log batches while hidden".into(),
+        limit: "0".into(),
+        measured: hidden.map(|n| n.to_string()).join(", "),
+        met: hidden.iter().all(|&n| n == 0),
+    });
+
+    let mut most = 0.0_f64;
+    let mut kept = true;
+    for (tid, after) in &t1.writers {
+        // `problems` reports a writer that is not there at both ends.
+        let Some(before) = t0.writers.get(tid) else {
+            continue;
+        };
+        let writes = after.syscw.saturating_sub(before.syscw);
+        let full_buffers = after.wchar.saturating_sub(before.wchar) / LOG_BUFFER;
+        kept &= within_rate(writes, whole, 60.0, float(full_buffers) + 1.0);
+        most = most.max(float(writes) / whole);
+    }
+    targets.push(Target {
+        what: "Write syscalls to each node's log file".into(),
+        limit: "≤1/s, plus one per 64 KiB written".into(),
+        measured: format!("{most:.2}/s at most, {} files", t1.writers.len()),
+        met: kept,
+    });
+
+    let (z0, z1) = (t0.zeal, t1.zeal);
+    let cpu = (z1.row_cpu - z0.row_cpu, z1.usage_cpu - z0.usage_cpu);
+    let written = (
+        float(z1.row_written.saturating_sub(z0.row_written)),
+        float(z1.usage_written.saturating_sub(z0.usage_written)),
+    );
+    for (what, (row, usage), unit, scale) in [
+        ("CPU", cpu, "s", 1.0),
+        ("bytes written", written, "KB", 1e3),
+    ] {
+        targets.push(Target {
+            what: format!("Zeal's row: {what}, against `getrusage`"),
+            limit: format!("within {:.0} %", ROW_TOLERANCE * 100.0),
+            measured: format!(
+                "{:.2} {unit} against {:.2} {unit}",
+                row / scale,
+                usage / scale
+            ),
+            met: agrees(row, usage),
+        });
+    }
+    targets
 }
 
 /// One markdown table row.
@@ -805,14 +1180,22 @@ fn row(out: &mut String, cells: &[String]) {
     out.push_str(" |\n");
 }
 
-/// The report of the window from `t0` to `t1` in markdown, and every figure in it.
-fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64>) {
+/// The run's markdown, every figure in it, and the targets checked.
+struct Report {
+    text: String,
+    figures: Vec<f64>,
+    targets: Vec<Target>,
+}
+
+/// The report of the window from `t0` to `t1`, shown until `tm` and hidden from it.
+fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> Report {
     let mut figures = Vec::new();
     let mut fig = |x: f64| {
         figures.push(x);
         x
     };
-    let secs = fig(t1.at.duration_since(t0.at).as_secs_f64());
+    let secs = fig(secs_between(t0, t1));
+    let (shown_secs, hidden_secs) = (fig(secs_between(t0, tm)), fig(secs_between(tm, t1)));
     let minutes = secs / 60.0;
     let per_min = |a: u64, b: u64| float(b.saturating_sub(a)) / minutes;
     let ticks = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
@@ -823,6 +1206,8 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
     let seconds_of = |a: u64, b: u64| float(b.saturating_sub(a)) / float(ticks);
     let cpu = fig(seconds_of(t0.own.cpu_ticks, t1.own.cpu_ticks));
     let cpu_pct = fig(cpu / secs * 100.0);
+    let shown_pct = fig(seconds_of(t0.own.cpu_ticks, tm.own.cpu_ticks) / shown_secs * 100.0);
+    let hidden_pct = fig(seconds_of(tm.own.cpu_ticks, t1.own.cpu_ticks) / hidden_secs * 100.0);
     let reaped = fig(seconds_of(t0.own.reaped_ticks, t1.own.reaped_ticks));
     let peak_rss = fig(float(t1.own.peak_rss) / 1e6);
     let rss = fig(float(t1.own.rss) / 1e6);
@@ -835,79 +1220,103 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
     let log_writes: u64 = t1
         .writers
         .iter()
-        .filter_map(|(tid, after)| Some(after.saturating_sub(*t0.writers.get(tid)?)))
+        .filter_map(|(tid, after)| Some(after.syscw.saturating_sub(t0.writers.get(tid)?.syscw)))
         .sum();
     let syscw = fig(float(all_writes) / minutes);
     let log_syscw = fig(float(log_writes) / minutes);
     let other_syscw = fig(float(all_writes.saturating_sub(log_writes)) / minutes);
-    let lines = fig(per_min(t0.lines, t1.lines));
-    let idle_ticks = fig(per_min(t0.idle_ticks, t1.idle_ticks));
+    // The log stream runs only while shown.
+    let shown_minutes = shown_secs / 60.0;
+    let lines = fig(float(tm.lines.saturating_sub(t0.lines)) / shown_minutes);
+    let idle_ticks = fig(float(tm.idle_ticks.saturating_sub(t0.idle_ticks)) / shown_minutes);
     let five_s = secs / 5.0;
     let read_ms = fig(float(t1.read_micros.saturating_sub(t0.read_micros)) / 1000.0 / five_s);
     let reads = fig(float(t1.reads.saturating_sub(t0.reads)) / five_s);
+    let series = float(u64::try_from(t1.series).unwrap_or(u64::MAX));
+    let history_kb = fig(per_min(t0.history.bytes, t1.history.bytes) / 1000.0);
+    let grown_a_day = fig(history_kb * 1000.0 * 60.0 * 24.0 / series / 1e6);
+    let row_bytes = fig(float(t1.history.bytes) / float(t1.history.rows.max(1)));
+    let rows_a_day = fig(row_bytes * ROWS_A_DAY / 1e6);
+    let largest_row = fig(t1.history.largest_row);
+    let largest_a_day = fig(largest_row * ROWS_A_DAY / 1e6);
 
-    // Requests per minute: a row per key, a column per fake.
+    // Requests per minute: a row per key, a column per fake, then Zeal's own count.
     let mut requests = String::new();
     let mut header = vec!["Requests/min".to_string()];
-    header.extend(t1.requests.iter().map(|(id, _)| format!("`{id}`")));
+    header.extend(t1.requests.iter().map(|fake| format!("`{}`", fake.id)));
     row(&mut requests, &header);
     row(&mut requests, &vec!["---".to_string(); header.len()]);
-    let pairs = || {
-        t0.requests
-            .iter()
-            .zip(&t1.requests)
-            .map(|((_, a), (_, b))| (a, b))
-    };
+    let pairs = || t0.requests.iter().zip(&t1.requests);
     for key in REQUEST_KEYS {
         let mut cells = vec![format!("`{key}`")];
         for (before, after) in pairs() {
-            cells.push(format!("{:.1}", fig(per_min(before[key], after[key]))));
+            let count = fig(per_min(before.received(key), after.received(key)));
+            cells.push(format!("{count:.1}"));
         }
         row(&mut requests, &cells);
     }
     let totals: Vec<f64> = pairs()
-        .map(|(before, after)| fig(per_min(before.values().sum(), after.values().sum())))
+        .map(|(before, after)| fig(per_min(before.total(), after.total())))
         .collect();
-    let mut cells = vec!["total".to_string()];
+    let mut cells = vec!["total received".to_string()];
     cells.extend(totals.iter().map(|total| format!("**{total:.1}**")));
+    row(&mut requests, &cells);
+    let mut cells = vec!["sent, by Zeal's count".to_string()];
+    for (before, after) in pairs() {
+        cells.push(format!("{:.1}", fig(per_min(before.sent, after.sent))));
+    }
     row(&mut requests, &cells);
     let fakes = float(u64::try_from(totals.len()).unwrap_or(u64::MAX));
     let mean_requests = fig(totals.iter().sum::<f64>() / fakes);
 
-    // What reached the UI, by kind.
+    // What reached the UI, by kind, while shown and while hidden.
     let mut kinds = String::new();
     row(
         &mut kinds,
-        &["Sent to the UI".into(), "per min".into(), "KB/min".into()],
-    );
-    row(&mut kinds, &["---".into(), "---".into(), "---".into()]);
-    let (mut events, mut kb) = (0.0, 0.0);
-    for kind in Kind::ALL {
-        let i = kind.index();
-        let count = fig(per_min(t0.events[i], t1.events[i]));
-        let size = fig(per_min(t0.bytes[i], t1.bytes[i]) / 1000.0);
-        events += count;
-        kb += size;
-        row(
-            &mut kinds,
-            &[
-                format!("`{}`", kind.name()),
-                format!("{count:.1}"),
-                format!("{size:.1}"),
-            ],
-        );
-    }
-    row(
-        &mut kinds,
         &[
-            "total".into(),
-            format!("**{events:.1}**"),
-            format!("**{kb:.1}**"),
+            "Sent to the UI".into(),
+            "shown: per min".into(),
+            "shown: KB/min".into(),
+            "hidden: per min".into(),
+            "hidden: KB/min".into(),
         ],
     );
+    row(&mut kinds, &vec!["---".to_string(); 5]);
+    // Per minute and KB per minute, shown then hidden: everything, and the events alone.
+    let mut sent = [0.0; 4];
+    let mut events = [0.0; 4];
+    for kind in Kind::ALL {
+        let i = kind.index();
+        let mut cells = vec![format!("`{}`", kind.name())];
+        for (half, (a, b, half_secs)) in [(t0, tm, shown_secs), (tm, t1, hidden_secs)]
+            .into_iter()
+            .enumerate()
+        {
+            let half_min = half_secs / 60.0;
+            let count = fig(float(b.events[i].saturating_sub(a.events[i])) / half_min);
+            let size = fig(float(b.bytes[i].saturating_sub(a.bytes[i])) / 1000.0 / half_min);
+            sent[2 * half] += count;
+            sent[2 * half + 1] += size;
+            if !matches!(kind, Kind::Logs) {
+                events[2 * half] += count;
+                events[2 * half + 1] += size;
+            }
+            cells.extend([format!("{count:.1}"), format!("{size:.1}")]);
+        }
+        row(&mut kinds, &cells);
+    }
+    let mut cells = vec!["total".to_string()];
+    cells.extend(sent.iter().map(|total| format!("**{total:.1}**")));
+    row(&mut kinds, &cells);
 
     let figures_table = [
-        ("CPU", format!("{cpu:.2} s, {cpu_pct:.2} % of a core")),
+        (
+            "CPU",
+            format!(
+                "{cpu:.2} s, {cpu_pct:.2} % of a core: {shown_pct:.2} % shown, \
+                 {hidden_pct:.2} % hidden"
+            ),
+        ),
         ("RSS", format!("peak {peak_rss:.1} MB, final {rss:.1} MB")),
         ("Threads", t1.own.threads.to_string()),
         (
@@ -931,16 +1340,35 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
             format!("{other_syscw:.1}/min"),
         ),
         (
+            "History files",
+            format!(
+                "{history_kb:.2} KB/min for {} series, {grown_a_day:.2} MB a day each; \
+                 {row_bytes:.0} B a row, so {rows_a_day:.2} MB a day each at 10,224 rows; \
+                 the largest series {largest_row:.0} B a row, {largest_a_day:.2} MB a day",
+                t1.series
+            ),
+        ),
+        (
             "Requests to each fake",
             format!("{mean_requests:.1}/min (mean)"),
         ),
         (
             "Events and log batches to the UI",
-            format!("{events:.1}/min, {kb:.1} KB/min"),
+            format!(
+                "shown {:.1}/min, {:.1} KB/min; hidden {:.1}/min, {:.1} KB/min",
+                sent[0], sent[1], sent[2], sent[3]
+            ),
         ),
-        ("Log lines delivered", format!("{lines:.1}/min")),
         (
-            "Log batcher wakeups with nothing to send",
+            "Events alone, log batches left out",
+            format!(
+                "shown {:.1}/min, {:.1} KB/min; hidden {:.1}/min, {:.1} KB/min",
+                events[0], events[1], events[2], events[3]
+            ),
+        ),
+        ("Log lines delivered while shown", format!("{lines:.1}/min")),
+        (
+            "Log batcher wakeups with nothing to send, while shown",
             format!("{idle_ticks:.1}/min"),
         ),
         (
@@ -988,7 +1416,8 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
         None => format!("{FAKES} fake zebrads on Mainnet"),
     };
     let mut out = format!(
-        "### Zeal's footprint: {nodes}, {secs:.0} s\n\n\
+        "### Zeal's footprint: {nodes}, {secs:.0} s, shown {shown_secs:.0} s then hidden \
+         {hidden_secs:.0} s\n\n\
          Host: {host}. Fakes: {env}. The window opens {warm} s after every node runs with \
          statistics. 1 KB = 1,000 bytes, 1 MB = 1,000,000 bytes.\n\n",
         warm = WARM_UP.as_secs(),
@@ -998,33 +1427,68 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
     for (what, value) in figures_table {
         row(&mut out, &[what.to_string(), value]);
     }
+    let targets = targets(t0, tm, t1);
+    out.push('\n');
+    row(
+        &mut out,
+        &[
+            "Checked".into(),
+            "Limit".into(),
+            "Measured".into(),
+            "Verdict".into(),
+        ],
+    );
+    row(&mut out, &vec!["---".to_string(); 4]);
+    for target in &targets {
+        let verdict = if target.met { "met" } else { "**missed**" };
+        row(
+            &mut out,
+            &[
+                target.what.clone(),
+                target.limit.clone(),
+                target.measured.clone(),
+                verdict.into(),
+            ],
+        );
+    }
     out.push('\n');
     out.push_str(&requests);
     out.push('\n');
     out.push_str(&kinds);
-    (out, figures)
+    Report {
+        text: out,
+        figures,
+        targets,
+    }
 }
 
-/// A snapshot with these request counts for one fake, and nothing else counted.
-fn counted(requests: &[(&str, u64)]) -> Snapshot {
+/// A snapshot at `at` with these request counts for one fake, Zeal's count of them as
+/// `sent`, and nothing else counted.
+fn counted(at: Instant, requests: &[(&str, u64)], sent: u64) -> Snapshot {
     Snapshot {
-        at: Instant::now(),
+        at,
         own: Own::default(),
+        zeal: RowCheck::default(),
         events: [0; KINDS],
         bytes: [0; KINDS],
+        phases: 0,
         lines: 0,
         idle_ticks: 0,
         read_micros: 0,
         reads: 0,
         loadavg: String::new(),
-        requests: vec![(
-            NodeId::new("zebrad-mainnet").expect("a valid id"),
-            requests
+        requests: vec![Requests {
+            id: NodeId::new("zebrad-mainnet").expect("a valid id"),
+            counts: requests
                 .iter()
                 .map(|(key, count)| (key.to_string(), *count))
                 .collect(),
-        )],
-        writers: BTreeMap::from([(1, 0)]),
+            sent,
+            synced: false,
+        }],
+        writers: BTreeMap::from([(1, WriterIo::default())]),
+        history: History::default(),
+        series: 1,
     }
 }
 
@@ -1032,10 +1496,11 @@ fn counted(requests: &[(&str, u64)]) -> Snapshot {
 fn a_run_that_fails_its_checks_appends_nothing() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a folder");
     let out = dir.path().join("evidence.md");
-    let t0 = counted(&[("getblockchaininfo", 3), ("metrics", 2)]);
+    let now = Instant::now();
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
 
     // The metrics poll stopped, a figure came out NaN and a payload did not serialize.
-    let stalled = counted(&[("getblockchaininfo", 5), ("metrics", 2)]);
+    let stalled = counted(now, &[("getblockchaininfo", 5), ("metrics", 2)], 7);
     let found = problems(&t0, &stalled, &[1.0, f64::NAN], 1);
     assert_eq!(
         found,
@@ -1049,7 +1514,7 @@ fn a_run_that_fails_its_checks_appends_nothing() {
     assert!(err.contains("no metrics request"), "{err}");
     assert!(!out.exists(), "nothing was written");
 
-    let polled = counted(&[("getblockchaininfo", 5), ("metrics", 3)]);
+    let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
     let found = problems(&t0, &polled, &[1.0, 2.5], 0);
     assert!(found.is_empty(), "{found:?}");
     append_report("a table", &found, Some(&out)).expect("a valid run is appended");
@@ -1091,12 +1556,19 @@ fn the_log_files_write_syscalls_are_counted_apart() {
     drop(to_writer);
     writer.join().expect("the writer ends");
     assert!(before.contains_key(&tid), "{before:?} has the writer {tid}");
-    assert_eq!(after[&tid].saturating_sub(before[&tid]), 10, "one per line");
+    let (before, after) = (before[&tid], after[&tid]);
+    assert_eq!(after.syscw.saturating_sub(before.syscw), 10, "one per line");
+    assert_eq!(
+        after.wchar.saturating_sub(before.wchar),
+        70,
+        "the lines' bytes"
+    );
 
     // A window without the writers, or with others at its end, is not a fair measurement.
-    let t0 = counted(&[("getblockchaininfo", 3), ("metrics", 2)]);
-    let mut t1 = counted(&[("getblockchaininfo", 5), ("metrics", 3)]);
-    t1.writers = BTreeMap::from([(2, 0)]);
+    let now = Instant::now();
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
+    let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    t1.writers = BTreeMap::from([(2, WriterIo::default())]);
     assert_eq!(
         problems(&t0, &t1, &[], 0),
         ["a log-file writer thread started or ended in the window"],
@@ -1107,4 +1579,122 @@ fn the_log_files_write_syscalls_are_counted_apart() {
         problems(&t0, &t1, &[], 0),
         ["no `zebrad-log-writer` thread was found, so the log files' writes are not counted"],
     );
+}
+
+/// The log-file writer thread 1, after `syscw` writes of `wchar` bytes.
+fn writer(syscw: u64, wchar: u64) -> BTreeMap<u32, WriterIo> {
+    BTreeMap::from([(1, WriterIo { syscw, wchar })])
+}
+
+/// What `targets` says of a window shown for 300 s, then hidden for 300 s, whose three
+/// snapshots `change` changes first: met, as given, by Zeal's cadence.
+fn verdicts(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec<(String, bool)> {
+    let start = Instant::now();
+    let shown = Duration::from_secs(300);
+    // Ten minutes at eight requests a minute, as Zeal polls a node.
+    let mut t0 = counted(start, &[("getblockchaininfo", 10), ("metrics", 2)], 12);
+    let mut tm = counted(
+        start + shown,
+        &[("getblockchaininfo", 40), ("metrics", 12)],
+        52,
+    );
+    let mut t1 = counted(
+        start + 2 * shown,
+        &[("getblockchaininfo", 70), ("metrics", 22)],
+        92,
+    );
+    // A tick every 5 s while shown, then none.
+    tm.events[Kind::Tick.index()] = 60;
+    t1.events[Kind::Tick.index()] = 60;
+    // One write a second, of 20 KB.
+    t1.writers = writer(600, 12_000_000);
+    // Zeal's row as getrusage, give or take a clock tick.
+    t0.zeal = RowCheck {
+        row_cpu: 10.0,
+        row_written: 1_000_000,
+        usage_cpu: 10.004,
+        usage_written: 1_000_000,
+    };
+    t1.zeal = RowCheck {
+        row_cpu: 13.0,
+        row_written: 9_000_000,
+        usage_cpu: 13.006,
+        usage_written: 9_000_000,
+    };
+    change(&mut t0, &mut tm, &mut t1);
+    targets(&t0, &tm, &t1)
+        .into_iter()
+        .map(|target| (target.what, target.met))
+        .collect()
+}
+
+/// The targets of [`verdicts`] that were missed.
+fn missed(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec<String> {
+    verdicts(change)
+        .into_iter()
+        .filter(|(_, met)| !met)
+        .map(|(what, _)| what)
+        .collect()
+}
+
+#[test]
+fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
+    let all = verdicts(|_, _, _| ());
+    assert_eq!(all.len(), 7, "{all:?}");
+    assert!(missed(|_, _, _| ()).is_empty(), "{all:?}");
+
+    // 17 requests a minute to a node that syncs, 90 more than Zeal counted.
+    let more = missed(|_, _, t1| {
+        t1.requests[0].counts.insert("getinfo".into(), 90);
+    });
+    assert_eq!(
+        more,
+        [
+            "Requests to `zebrad-mainnet`",
+            "Zeal's count of its requests to each fake (`NodeHandle.requests`)",
+        ]
+    );
+    // 12 a minute is too many at the tip, not while syncing.
+    let at_tip = |synced: bool| {
+        missed(move |_, _, t1| {
+            t1.requests[0].counts.insert("getinfo".into(), 40);
+            t1.requests[0].sent = 132;
+            t1.requests[0].synced = synced;
+        })
+    };
+    assert!(at_tip(false).is_empty());
+    assert_eq!(at_tip(true), ["Requests to `zebrad-mainnet`"]);
+
+    // A tick more than one every 5 s, unless a phase changed meanwhile.
+    let ticks = |phases: u64| {
+        missed(move |_, tm, t1| {
+            tm.events[Kind::Tick.index()] = 62;
+            t1.events[Kind::Tick.index()] = 62;
+            tm.phases = phases;
+            t1.phases = phases;
+        })
+    };
+    assert_eq!(ticks(0), ["Ticks while shown"]);
+    assert!(ticks(1).is_empty());
+
+    // Anything but a status while hidden.
+    for kind in [Kind::Tick, Kind::Herd, Kind::Logs] {
+        let found = missed(|_, _, t1| t1.events[kind.index()] += 1);
+        assert_eq!(found, ["Ticks, herd events and log batches while hidden"]);
+    }
+    assert!(missed(|_, _, t1| t1.events[Kind::Status.index()] += 3).is_empty());
+
+    // Two writes a second, unless their bytes filled the buffer that often.
+    let writes = |wchar: u64| missed(move |_, _, t1| t1.writers = writer(1_200, wchar));
+    assert_eq!(
+        writes(12_000_000),
+        ["Write syscalls to each node's log file"]
+    );
+    assert!(writes(600 * LOG_BUFFER).is_empty());
+
+    // Zeal's row 11 % off getrusage, in each figure.
+    let cpu = missed(|_, _, t1| t1.zeal.row_cpu = 13.34);
+    assert_eq!(cpu, ["Zeal's row: CPU, against `getrusage`"]);
+    let written = missed(|_, _, t1| t1.zeal.row_written = 9_880_000);
+    assert_eq!(written, ["Zeal's row: bytes written, against `getrusage`"]);
 }

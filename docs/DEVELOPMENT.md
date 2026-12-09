@@ -325,17 +325,17 @@ so plain `cargo test` still needs no zebrad.
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
 four fake zebrads on Mainnet, wired the way the app wires them: the registry with production
 intervals, the computer's sampler, the history recorder, the herd, and a model of
-`src-tauri/src/bridge.rs` that
-serializes every event and log batch the bridge would send to the UI (each node's status, a
-tick every 5 s with what changed of the nodes' statistics, details, metrics and resources, the
-computer's and Zeal's own row, the herd at most once a second per network, the node list, and
-the logs of the node the UI shows, the first node's Dashboard, in batches, each sent 100 ms
-after its first line). The log batches, the
-herd's throttle and the ticks run the app's own `pump_logs`, `throttle`
-(`crates/launcher-core/src/stream.rs`) and `emit_every` (`crates/launcher-core/src/tick.rs`),
-so a change to them shows in the figures. The test
-process stands in for Zeal: the figures are its own, and the fakes are its children. Linux
-only.
+`src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event and log
+batch the bridge would send (each node's status, a tick every 5 s with what changed of the
+nodes' statistics, details, RPC problems, metrics, resources and log counts, the computer's
+and Zeal's own row, the herd at most once a second per network, the node list, and the log of
+the one node the UI shows, the first node's Dashboard). The ticks, the herd's throttle and the
+log batches run the app's own `emit_every` and `Visibility` (`crates/launcher-core/src/tick.rs`),
+`throttle` and `pump_logs` (`crates/launcher-core/src/stream.rs`), so a change to them shows
+in the figures. The window is shown for the first half of the measured time; then the model
+does what the UI does when its page is hidden (`set_ui_visible(false)` and
+`unsubscribe_logs`), and the second half is measured hidden. The test process stands in for
+Zeal: the figures are its own, and the fakes are its children. Linux only.
 
 It is ignored by default. Run it in release, with nothing else building:
 
@@ -345,37 +345,58 @@ ZEAL_FOOTPRINT_SECS=600 ZEAL_FOOTPRINT_OUT=footprint.md \
 ```
 
 Once every node runs and has answered a poll, it waits 15 s, measures for
-`ZEAL_FOOTPRINT_SECS` seconds, stops the nodes and prints markdown tables:
+`ZEAL_FOOTPRINT_SECS` seconds, stops the nodes and prints markdown tables. Each snapshot waits
+for the hub's next publication of Zeal's own row (at most 5 s), so a window is up to 5 s
+longer than asked, and its shown half ends with the moments it waits after the hide.
 
 | Figure | Source |
 |---|---|
-| CPU seconds and % of a core, peak and final RSS, threads | `/proc/self/stat`, `/proc/self/status` |
+| CPU seconds and % of a core over the window, shown and hidden; peak and final RSS; threads | `/proc/self/stat`, `/proc/self/status` |
 | Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
-| Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown | each fake's `fakegetcallcounts` |
-| Events and KB per minute sent to the UI, by kind, log lines delivered per minute, and the log batchers' timer wakeups that found nothing to send (idle wakeups) | the bridge model; the idle wakeups from `pump_logs`' `idle` hook |
+| History files: growth per minute, and the bytes of a row, on average and in the largest series, times the 10,224 rows a series stores a day | the tier files (`10s-`, `1m-`, `10m-`) in every series' folder |
+| Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown; and Zeal's own count of them | each fake's `fakegetcallcounts`; `NodeHandle.requests` |
+| Events and KB per minute sent to the UI, by kind, shown and hidden; log lines delivered and the log batchers' timer wakeups that found nothing to send (idle wakeups), while shown | the bridge model; the idle wakeups from `pump_logs`' `idle` hook |
 | `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
 
+Then a table of checks, each `met` or `missed`. They depend only on Zeal's cadence, not on the
+host:
+
+| Check | Limit |
+|---|---|
+| Requests to each fake | ≤16 a minute while it syncs, ≤11 at the tip (the fakes sync), plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`) for the window's edges |
+| Zeal's count of its requests to each fake (`NodeHandle.requests`) | what the fake received, give or take 5 in flight |
+| Ticks while shown | ≤12 a minute (one per 5 s), plus one for the edge and one per phase change |
+| Ticks, herd events and log batches while hidden | none; statuses and the node list still go out |
+| Write syscalls to each node's log file | ≤1 a second, plus one per 64 KiB written and one for the edge |
+| Zeal's row (`HubHandle::zeal`): CPU and bytes written over the window | within 10 % of `getrusage(RUSAGE_SELF)` read right after the row: `ru_utime + ru_stime`, `ru_oublock × 512`. Not memory: `ru_maxrss` keeps the peak of the image the test replaced at `exec` (cargo's) |
+
+CPU and memory are reported, not checked.
+
 | Variable | Effect |
 |---|---|
-| `ZEAL_FOOTPRINT_SECS` | The measured window in seconds (default 180). |
-| `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file, once the run has passed its checks. A relative path is taken from the workspace root. |
+| `ZEAL_FOOTPRINT_SECS` | The measured window in seconds (default 180), half shown and half hidden. |
+| `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file, once the run has passed its fairness checks (below), even when it misses a target. A relative path is taken from the workspace root. |
 | `ZEAL_FOOTPRINT_ZEBRAD` | Adds a real zebrad, the binary at this path, on Testnet; it syncs into the test's folder. Its requests are not counted. |
 | `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. |
 
-The run fails, and appends nothing, when a fake got no `getblockchaininfo` or no `/metrics`
-request in the window, a figure is not finite, a payload did not serialize, or no
-`zebrad-log-writer` thread ran through the whole window: its tables are printed but are not
-evidence.
+The run fails, and appends nothing, when the window is not a fair measurement: a fake got no
+`getblockchaininfo` or no `/metrics` request in it, a figure is not finite, a payload did not
+serialize, or no `zebrad-log-writer` thread ran through the whole window. Its tables are
+printed but are not evidence. A fair run that misses a check is appended with the miss marked,
+then fails.
 
-A log batcher arms its 100 ms deadline only while a batch waits, so its idle wakeups should
-stay at 0 with any heartbeat. A slow heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`,
-leaves the nodes nearly silent, which is where idle wakeups would show; the write syscalls
-left are then mostly the sockets' and the wakeups'.
+**Reading it.** The busy 50 ms heartbeat shows the log path at its worst: one node's 20 lines a
+second reach the UI while shown, and each node's file still takes one write a second. A slow
+heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`, leaves the nodes nearly silent: what
+is left is Zeal's own cadence, the write syscalls are then mostly the sockets' and the
+wakeups', and the idle wakeups should stay at 0, as a log batcher arms its 100 ms deadline only
+while a batch waits. The "Events alone" row leaves the log batches out: their size is the
+shown node's logging, not Zeal's. Compare runs only on a quiet machine; the load average shows
+what else ran. [ARCHITECTURE.md](ARCHITECTURE.md#footprint) has the latest figures.
 
 The nodes' folders are under `target/tmp`, on disk, so their log writes count as storage. The
-webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows. Compare
-runs only on a quiet machine; the load average shows what else ran.
+webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows.
 
 ## Observability stack
 

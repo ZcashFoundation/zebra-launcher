@@ -53,6 +53,30 @@ for the launcher version; `ZEBRAD_VERSION`/`ZEBRAD_COMMIT`/`ZEBRAD_DATE` for Sta
 the `ZEBRAD_BETA_*` and `ZEBRAD_NIGHTLY_*` root pins for the other channels; and
 [`rust-toolchain.toml`](../rust-toolchain.toml) for the toolchain.
 
+## Actors
+
+Each piece of state has one writer: an actor owns it, and the others read what it publishes
+over `watch`, `broadcast` or `mpsc` channels. An actor is a task, or a thread of its own
+where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMENT.md#no-mutexes)).
+
+| Actor | Runs as | Owns (single writer of) | Publishes | Read by |
+| --- | --- | --- | --- | --- |
+| Registry, one | a task | the node list and each node's runtime | `watch<Arc<Vec<NodeHandle>>>`, `watch<Vec<NodeSummary>>` | commands, the bridge, the herd, the Recorder, the machine sampler |
+| Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, commands |
+| Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the bridge |
+| Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
+| Spawner, one | the thread `zebrad-spawner` | every node's spawn; on Linux `PDEATHSIG` follows that thread, which lives as long as the registry | — | the supervisors |
+| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers | `stats`, `details`, `rpc_error` and `rpc` (the client); every request adds to `NodeHandle.requests` | the herd, the Recorder, the bridge's tick, `get_node_peers` |
+| Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the bridge's tick |
+| ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the bridge's tick |
+| Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the bridge's tick |
+| Herd, one per network | a task, started again by the task beside it after a panic | its agreement engine | `watch<HerdView>` | the bridge, `get_herd` |
+| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series answers | `get_series` |
+| Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
+| Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
+
+What this costs Zeal, measured: [Footprint](#footprint).
+
 ## Nodes
 
 Zeal runs a list of nodes, each a zebrad with its own files, ports, configuration, log
@@ -1300,6 +1324,42 @@ shellcheck and actionlint over the scripts and workflows; clippy and tests on
 the stable zebrad pin, the real-zebrad contract tests against the verified release binary.
 `bundle.yml` builds unsigned bundles with all three real zebrad sidecars and their offline
 documentation for all five targets.
+
+## Footprint
+
+Zeal measures its nodes, so its own cost must stay too small to skew theirs. It polls each
+node's RPC in tiers and its metrics every 30 s, reads every node's process tree and its own
+in one `/proc` scan every 5 s, sends the UI one `tick` of what changed every 5 s and nothing
+while the window is hidden, streams the log of the one node the UI shows, and writes each
+node's log file at most once a second ([Actors](#actors)).
+`crates/launcher-core/tests/footprint.rs` measures the backend with four fake zebrads, the
+window shown for half the time and hidden for the other half, and fails when a check that
+depends only on that cadence is missed ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)).
+Measured on 2026-12-09 on a 32-CPU WSL2 host running about 120 processes, beside the same
+harness run on the code before this work. Busy nodes log 20 lines a second each, quiet ones
+one every 10 s:
+
+| Cost | Before | Now | Target |
+| --- | --- | --- | --- |
+| Backend CPU, quiet nodes | 0.32 % of a core | 0.08 % | ≤0.3 % |
+| Backend CPU, busy nodes | 0.93 % | 0.62 % (0.64 % shown, 0.60 % hidden) | — |
+| Backend RSS, busy nodes | 28.6 MB | 12.1 MB | ≤60 MB |
+| Requests to each node | 53.7 a minute | 10.0, all counted on `NodeHandle.requests` | ≤16 syncing, ≤11 synced |
+| `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
+| Events to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.8 ticks a minute, 0.07 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
+| Anything to the UI while hidden | as when shown | nothing | nothing |
+| Log lines to the UI, busy nodes | every node's, 4,694 a minute | the shown node's, 1,125 a minute | one node's |
+| Log batcher wakeups with nothing to send, quiet nodes | 2,376 a minute | 0 | 0 |
+| Write syscalls to the node log files, busy nodes | 4,695 a minute, one per line | 240 a minute, one a second per node | ≤1 a second per node |
+| Write syscalls in all, quiet nodes | 384 a minute | 104 a minute | — |
+| History files | none | 1.84 to 1.86 MB a day per series, 2.0 MB for the largest | ≤1.8 MB a day per series |
+
+The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while its page is
+shown. The history's rows came out larger than the 170 B its target assumed
+([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)). Not measured here: the
+webview (no WebKitGTK on the host; its target is ≤1 % of a core on the Overview and ≤0.1 %
+hidden), the backend over an hour beside a real zebrad, and the scan on a host with
+thousands of processes.
 
 ## Decisions
 

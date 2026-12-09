@@ -623,6 +623,12 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
     fake-zebrad that spins 1.5 s and writes 64 MiB is tracked as a node and reaped by the
     test. Over its life, Zeal's row must gain less than 1 CPU-second and less than 16 MiB
     written.
+  - The footprint test (`tests/footprint.rs`, [DEVELOPMENT.md](DEVELOPMENT.md#footprint))
+    reads `getrusage(RUSAGE_SELF)` right after each publication of the row it waits for,
+    and checks the row's CPU-seconds and bytes written over its window, minutes long with
+    four fake nodes, against `ru_utime + ru_stime` and `ru_oublock × 512`: within 10 %. Not
+    its memory: on Linux `ru_maxrss` keeps the peak of the image a process replaced at
+    `exec` (cargo's, for a test), so it is no measure of Zeal's.
 
 ### The machine sampler
 
@@ -710,6 +716,23 @@ impl MachineSampler {
   slow read now delays every node's next tick, never piling reads up; a failing read stays
   that node's.
 
+### What the monitoring costs Zeal
+
+`tests/footprint.rs` ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)) measured it on
+2026-12-09, with four fake zebrads on a 32-CPU WSL2 host running about 120 processes, beside
+the same harness run before the hub and the Recorder existed. The rest of Zeal's footprint is
+in [ARCHITECTURE.md](ARCHITECTURE.md#footprint).
+
+| | Now | Before |
+| --- | --- | --- |
+| `/proc` reads | one scan per 5 s for every node and Zeal: 1.5 ms | a scan per node: four per 5 s, 2.9 ms |
+| Zeal's row against `getrusage(RUSAGE_SELF)` over 605 s | 3.75 against 3.76 CPU-seconds; 13,087 KB written against 13,087 KB | no row |
+| History files, six series (four nodes, Zeal, the computer) | 7.5 KB a minute in all; 180 to 182 B a row on average and 195 B in the largest series, so 1.84 to 1.86 MB a day per series and 2.0 MB for the largest, at 10,224 rows a day | none |
+
+The rows came out larger than the 170 B the 1.8 MB a day estimate assumed. On a host with
+2,600 processes one scan took 11 ms ([Open questions](#open-questions), phase 2), so the hub's
+one scan per tick stays near that there, where a scan per node would cost it once per node.
+
 ### History on disk
 
 `recorder/store.rs` keeps the history of each node, of Zeal and of the computer on disk, as
@@ -744,7 +767,8 @@ rows.
   computer. Over `CAP_BYTES` (1 GiB) for every series together, `prune` deletes the oldest
   files first, by the day their period starts and a coarser tier first on the same day, but
   never the newest file of a tier, which rows go to. Only file names of a tier's shape are
-  touched.
+  touched. Measured, rows take 180 to 195 B, so a series writes about 1.8 to 2.0 MB a day
+  ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null}`: the
   lifetime counters before the open run (under the row's keys), and the run while it is
   live. It is replaced through a temporary file and a rename when a run starts and when it
