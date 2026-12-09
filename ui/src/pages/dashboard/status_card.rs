@@ -5,7 +5,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::OpenTarget;
+use launcher_types::{NodeId, OpenTarget};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -150,8 +150,23 @@ pub fn verification_note(checkpoint: Option<u64>, full_since: Option<&str>) -> O
     }
 }
 
+/// Ends `id`'s command in the card's `commands`, with `failure` as its outcome. The card may
+/// have gone while the command was under way (the Dashboard is mounted only while it is shown,
+/// M3 §2.7), and `commands` with it: the failure is then handed back, to be shown elsewhere.
+fn end_command(
+    commands: RwSignal<NodeCommands<String>>,
+    id: &NodeId,
+    failure: Option<String>,
+) -> Option<String> {
+    if commands.is_disposed() {
+        return failure;
+    }
+    commands.update(|commands| commands.end(id, failure));
+    None
+}
+
 /// Runs an action: the tab switches at once, the backend calls as a command of the selected
-/// node in `commands`, a failure as its outcome.
+/// node in `commands`, a failure as its outcome, or in the banner once the card went.
 fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String>>) {
     let state = dash.state;
     match &action {
@@ -187,7 +202,9 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
         let failure = result
             .err()
             .map(|error| format!("Could not {}: {error}", action_verb(&action)));
-        commands.update(|commands| commands.end(&id, failure));
+        if let Some(failure) = end_command(commands, &id, failure) {
+            state.backend_error.set(Some(failure));
+        }
     });
 }
 
@@ -393,6 +410,26 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// A command's failure is the card's outcome while the card is there; once the Dashboard
+    /// went (it is mounted only while shown), it is handed back for the banner, not lost.
+    #[test]
+    fn a_failure_after_the_card_went_is_handed_back() {
+        let id = NodeId::new("zebrad-mainnet").expect("a lowercase slug is a node id");
+        let failure = || Some("Could not restart: the node did not stop".to_owned());
+        let card = Owner::new();
+        let commands = card.with(|| RwSignal::new(NodeCommands::<String>::default()));
+        commands.update(|commands| commands.begin(&id));
+        assert_eq!(end_command(commands, &id, failure()), None);
+        assert_eq!(
+            commands
+                .with_untracked(|commands| (commands.is_busy(&id), commands.outcome(&id).cloned())),
+            (false, failure())
+        );
+        card.cleanup();
+        assert_eq!(end_command(commands, &id, failure()), failure());
+        assert_eq!(end_command(commands, &id, None), None);
     }
 
     #[test]

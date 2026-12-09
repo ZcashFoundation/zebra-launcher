@@ -180,8 +180,10 @@ pub fn Logs() -> impl IntoView {
             .with(|logs| level_count(logs, &filter, level))
     };
 
+    // A frame asked for may come after the page went (it is mounted only while shown, M3 §2.7,
+    // and a hidden window holds its frames back), and `scroller` with it.
     let scroll_to_bottom = move || {
-        if let Some(element) = scroller.get_untracked() {
+        if let Some(element) = scroller.try_get_untracked().flatten() {
             element.set_scroll_top(element.scroll_height());
         }
     };

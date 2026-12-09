@@ -235,14 +235,20 @@ impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
         call: impl AsyncFnOnce(NodeId) -> api::ApiResult<Option<Vec<PeerInfo>>>,
         at: SystemTime,
     ) -> Option<String> {
-        if self.in_flight.with_value(|out| out.contains(&node)) {
+        // A page that went before its ask ran (it is mounted only while shown) asks nothing.
+        if self.in_flight.try_with_value(|out| out.contains(&node)) != Some(false) {
             return None;
         }
         self.in_flight.update_value(|out| out.push(node));
         let result = call(node.id()).await;
+        // The page may have gone meanwhile (it is mounted only while shown), and these values
+        // with it: the answer still lands, as the first of a streak.
         self.in_flight
             .update_value(|out| out.retain(|other| *other != node));
-        let failing = self.failing.with_value(|failing| failing.contains(&node));
+        let failing = self
+            .failing
+            .try_with_value(|failing| failing.contains(&node))
+            .unwrap_or(false);
         match result {
             Ok(peers) => {
                 if failing {
@@ -1161,6 +1167,52 @@ mod tests {
             );
             assert_eq!(ask(b, refused()), None);
             assert_eq!(ask(a, refused()), None);
+        });
+    }
+
+    /// The Dashboard is mounted only while it is shown (M3 §2.7), so it can go while an ask is
+    /// out, and its asks' state with it. The answer still lands: the list is the node's, which
+    /// outlives the page, and a failure still reaches the banner. An ask that first runs after
+    /// the page went asks nothing. Each of these read a disposed value and panicked before.
+    #[test]
+    fn an_ask_out_when_the_page_goes_still_lands() {
+        let app = Owner::new();
+        app.with(|| {
+            let (node, other) = (
+                running_node("zebrad-mainnet", "Mainnet"),
+                running_node("zebrad-testnet", "Testnet"),
+            );
+            let api = FakeApi::default();
+            let page = app.child();
+            let (mut listed, mut refused, mut late) = page.with(|| {
+                let asks = PeerAsks::<u32>::new(
+                    RwSignal::new(Tab::Dashboard),
+                    RwSignal::new(true),
+                    RwSignal::new(node),
+                );
+                (
+                    Box::pin(asks.ask(node, api.call(), at(5))),
+                    Box::pin(asks.ask(other, api.call(), at(5))),
+                    // Spawned, but first run after the page went.
+                    Box::pin(asks.ask(node, api.call(), at(6))),
+                )
+            });
+            assert!(poll(listed.as_mut()).is_pending());
+            assert!(poll(refused.as_mut()).is_pending());
+            assert_eq!(api.count(), 2);
+            page.cleanup();
+            assert_eq!(poll(late.as_mut()), Poll::Ready(None));
+            assert_eq!(api.count(), 2, "nothing is asked for a page that went");
+            api.answer(0, Ok(Some(peer_list(1, 2))));
+            assert_eq!(poll(listed.as_mut()), Poll::Ready(None));
+            assert_eq!(node.peers.get_untracked(), Some(peer_list(1, 2)));
+            api.answer(1, Err(ApiError("connection refused".into())));
+            assert_eq!(
+                poll(refused.as_mut()),
+                Poll::Ready(Some(
+                    "Reading the peers of Testnet: connection refused".to_owned()
+                ))
+            );
         });
     }
 

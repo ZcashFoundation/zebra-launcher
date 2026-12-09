@@ -143,6 +143,13 @@ fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     }
 }
 
+/// Whether the read numbered `mine` may publish: it is still the newest of `request`, and the
+/// page that made it has not gone (it goes when another tab is shown, M3 §2.7, and `request`
+/// with it).
+fn newest(request: RwSignal<u64>, mine: u64) -> bool {
+    request.try_get_untracked() == Some(mine)
+}
+
 #[component]
 pub fn Docs() -> impl IntoView {
     let state = AppState::get();
@@ -173,7 +180,7 @@ pub fn Docs() -> impl IntoView {
         load_error.set(None);
         spawn_local(async move {
             let result = api::get_node_docs(&id).await;
-            if request.get_untracked() != mine {
+            if !newest(request, mine) {
                 return;
             }
             match result {
@@ -323,6 +330,18 @@ mod tests {
             config: "/converted/beta/config.html".into(),
             changes: "/converted/beta/changes.html".into(),
         }
+    }
+
+    /// Only the newest read publishes, and none once the page went: its `request` read
+    /// panicked then.
+    #[test]
+    fn only_the_newest_read_of_a_page_still_there_publishes() {
+        let page = Owner::new();
+        let request = page.with(|| RwSignal::new(2u64));
+        assert!(newest(request, 2));
+        assert!(!newest(request, 1), "an older read");
+        page.cleanup();
+        assert!(!newest(request, 2), "the page went");
     }
 
     #[test]
