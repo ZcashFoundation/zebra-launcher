@@ -120,18 +120,27 @@ pub fn get_status(state: State<'_, AppState>, node: NodeId) -> Result<Status, St
 
 /// Streams the node's output to `channel`: first the retained history, then
 /// live lines in batches, each sent 100 ms after its first line or once it
-/// holds 1,000 ([`launcher_core::stream::pump_logs`]). A newer subscription
-/// to the same node ends this one.
+/// holds 1,000 ([`launcher_core::stream::pump_logs`]). While the window is
+/// hidden ([`Visibility`]) nothing is sent, and once it is shown, one gap
+/// marker for the lines held back, which `log_history` returns. A newer
+/// subscription to the same node ends this one.
 #[tauri::command]
 pub async fn subscribe_logs(
     state: State<'_, AppState>,
+    visibility: State<'_, Visibility>,
     node: NodeId,
     channel: Channel<Vec<LogLine>>,
 ) -> Result<(), String> {
     let node = state.node(&node)?;
     let mine = node.log_generation.fetch_add(1, Ordering::SeqCst) + 1;
     let subscription = node.supervisor.subscribe().await.map_err(message)?;
-    bridge::forward_logs(subscription, channel, node.log_generation.clone(), mine);
+    bridge::forward_logs(
+        subscription,
+        visibility.watch(),
+        channel,
+        node.log_generation.clone(),
+        mine,
+    );
     Ok(())
 }
 
@@ -404,10 +413,11 @@ pub fn get_herd(state: State<'_, AppState>) -> Vec<HerdView> {
 }
 
 /// Whether the UI's page is shown, from its `visibilitychange` events and
-/// once as it starts ([`Visibility`]). While it is hidden no `tick` is built
-/// and the `herd` events wait; each call that says shown brings a `tick` with
-/// every current value at once, and the latest `herd` of a network that
-/// changed while hidden.
+/// once as it starts ([`Visibility`]). While it is hidden no `tick` is built,
+/// the `herd` events wait and the log channels send nothing; each call that
+/// says shown brings a `tick` with every current value at once, the latest
+/// `herd` of a network that changed while hidden, and on each log channel
+/// that held lines back one gap marker for them.
 #[tauri::command]
 pub fn set_ui_visible(visibility: State<'_, Visibility>, visible: bool) {
     visibility.set(visible);

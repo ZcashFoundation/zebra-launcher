@@ -21,10 +21,12 @@ use crate::{registry::NodeHandle, stream::sender_gone};
 pub const TICK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Whether the desktop UI is shown. A hidden UI shows nothing, so while it is hidden
-/// [`emit_every`] builds no tick and [`throttle`](crate::stream::throttle) holds the herd's
-/// changes; once it is shown again they send what it missed at once. The UI sets it from its
-/// `visibilitychange` events and once as it starts; Zeal sets it too when it hides or shows its
-/// window itself, since a webview may not report that. Shown at start: the window opens shown.
+/// [`emit_every`] builds no tick, [`throttle`](crate::stream::throttle) holds the herd's
+/// changes and [`pump_logs`](crate::stream::pump_logs) drops the log lines it would send;
+/// once it is shown again they send what it missed at once, the log pump as one gap marker.
+/// The UI sets it from its `visibilitychange` events and once as it starts; Zeal sets it too
+/// when it hides or shows its window itself, since a webview may not report that. Shown at
+/// start: the window opens shown.
 #[derive(Clone, Debug)]
 pub struct Visibility(watch::Sender<bool>);
 
@@ -47,8 +49,9 @@ impl Visibility {
         *self.0.borrow()
     }
 
-    /// The receiver [`emit_every`] and [`throttle`](crate::stream::throttle) follow: it changes
-    /// on every [`set`](Self::set), whether or not the value does.
+    /// The receiver [`emit_every`], [`throttle`](crate::stream::throttle) and
+    /// [`pump_logs`](crate::stream::pump_logs) follow: it changes on every [`set`](Self::set),
+    /// whether or not the value does.
     pub fn watch(&self) -> watch::Receiver<bool> {
         self.0.subscribe()
     }

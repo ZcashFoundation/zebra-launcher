@@ -71,53 +71,83 @@ pub(crate) async fn sender_gone<T>(rx: &mut watch::Receiver<T>) {
 /// at the deadline, or at once when it holds [`MAX_LOG_BATCH`] lines. With no batch pending no
 /// deadline is armed, so an idle feed wakes nothing.
 ///
+/// Nothing is sent while `visible` ([`Visibility::watch`]) says the UI is hidden: the lines are
+/// dropped and counted, the batch waiting for its deadline as it hides included, and so is the
+/// history of a subscription made while hidden. Once the UI is shown, one [`gap_marker`] for
+/// them goes out at once; the lines are in the supervisor's ring
+/// ([`SupervisorHandle::history_since`]) as long as it keeps them. Once `visible`'s sender is
+/// gone, its last value holds.
+///
 /// `send` returns false when the receiver is gone; `active` returns false when this forwarder
 /// has been replaced, and is asked before every send, so a replaced forwarder ends when it next
 /// has something to send, or when the feed closes. When the live feed lags, a [`gap_marker`]
 /// takes the place of the dropped lines. `idle` is called each time the deadline wakes the
 /// loop and finds no line to send: a wakeup for nothing, which the footprint test
 /// (`tests/footprint.rs`) counts, and which the deadline's arming leaves at none.
+///
+/// [`Visibility::watch`]: crate::tick::Visibility::watch
+/// [`SupervisorHandle::history_since`]: crate::supervisor::SupervisorHandle::history_since
 pub async fn pump_logs(
     subscription: LogSubscription,
+    mut visible: watch::Receiver<bool>,
     mut send: impl FnMut(Vec<LogLine>) -> bool,
     active: impl Fn() -> bool,
     mut idle: impl FnMut(),
 ) {
     let LogSubscription { history, mut live } = subscription;
-    for chunk in history.chunks(MAX_LOG_BATCH) {
-        if !active() || !send(chunk.iter().map(|line| LogLine::clone(line)).collect()) {
-            return;
+    // The seq of the next live line. The supervisor numbers its lines one after another from 0
+    // and its ring keeps the newest, so with an empty history the next line is the first.
+    let mut next_seq = history.last().map_or(0, |line| line.seq.saturating_add(1));
+    // The lines not sent since the last one that was: a gap marker stands for them.
+    let mut dropped = 0u64;
+    let mut shown = *visible.borrow_and_update();
+    if shown {
+        for chunk in history.chunks(MAX_LOG_BATCH) {
+            if !active() || !send(chunk.iter().map(|line| LogLine::clone(line)).collect()) {
+                return;
+            }
         }
+    } else {
+        dropped = u64::try_from(history.len()).unwrap_or(u64::MAX);
     }
     drop(history);
 
     let mut batch = Vec::new();
-    let mut dropped = 0u64;
     // Armed while `batch` waits: one timer, reset for each batch, and polled only then.
     let deadline = tokio::time::sleep(LOG_BATCH_INTERVAL);
     tokio::pin!(deadline);
     let mut armed = false;
+    // False once `visible`'s sender is gone: its last value holds.
+    let mut following = true;
     loop {
         tokio::select! {
             received = live.recv() => match received {
                 Ok(line) => {
-                    if batch.is_empty() {
-                        deadline.as_mut().reset(Instant::now() + LOG_BATCH_INTERVAL);
-                        armed = true;
-                    }
-                    if dropped > 0 {
-                        batch.push(gap_marker(dropped, line.seq));
-                        dropped = 0;
-                    }
-                    batch.push(Arc::unwrap_or_clone(line));
-                    if batch.len() >= MAX_LOG_BATCH {
-                        armed = false;
-                        if !active() || !send(std::mem::take(&mut batch)) {
-                            return;
+                    next_seq = line.seq.saturating_add(1);
+                    if shown {
+                        if batch.is_empty() {
+                            deadline.as_mut().reset(Instant::now() + LOG_BATCH_INTERVAL);
+                            armed = true;
                         }
+                        if dropped > 0 {
+                            batch.push(gap_marker(dropped, line.seq));
+                            dropped = 0;
+                        }
+                        batch.push(Arc::unwrap_or_clone(line));
+                        if batch.len() >= MAX_LOG_BATCH {
+                            armed = false;
+                            if !active() || !send(std::mem::take(&mut batch)) {
+                                return;
+                            }
+                        }
+                    } else {
+                        dropped = dropped.saturating_add(1);
                     }
                 }
-                Err(RecvError::Lagged(n)) => dropped = dropped.saturating_add(n),
+                Err(RecvError::Lagged(n)) => {
+                    dropped = dropped.saturating_add(n);
+                    next_seq = next_seq.saturating_add(n);
+                }
                 Err(RecvError::Closed) => {
                     if !batch.is_empty() && active() {
                         send(batch);
@@ -133,13 +163,35 @@ pub async fn pump_logs(
                     return;
                 }
             }
+            said = visible.changed(), if following => {
+                if said.is_err() {
+                    following = false;
+                } else {
+                    let now = *visible.borrow_and_update();
+                    if shown && !now {
+                        // The waiting batch is not sent: the marker on show stands for it. A
+                        // marker in it stands for its own lines.
+                        dropped = batch.drain(..).fold(dropped, |sum, line| {
+                            sum.saturating_add(line.dropped.unwrap_or(1))
+                        });
+                        armed = false;
+                    } else if !shown && now && dropped > 0 {
+                        if !active() || !send(vec![gap_marker(dropped, next_seq)]) {
+                            return;
+                        }
+                        dropped = 0;
+                    }
+                    shown = now;
+                }
+            }
         }
     }
 }
 
-/// A launcher line standing in for `dropped` lines the UI fell behind on
-/// ([`LogLine::gap_marker`]), placed before the live line with `next_seq`: it
-/// takes the sequence number of the last dropped line, `next_seq - 1`.
+/// A launcher line standing in for `dropped` lines the UI fell behind on or
+/// was not sent while hidden ([`LogLine::gap_marker`]), placed before the
+/// live line with `next_seq`: it takes the sequence number of the last
+/// dropped line, `next_seq - 1`.
 pub fn gap_marker(dropped: u64, next_seq: u64) -> LogLine {
     LogLine::gap_marker(dropped, next_seq.saturating_sub(1))
 }
@@ -198,6 +250,7 @@ mod tests {
         let (sent_tx, mut sent) = mpsc::unbounded_channel();
         let pump = tokio::spawn(pump_logs(
             subscription,
+            Visibility::default().watch(),
             move |batch| sent_tx.send(batch).is_ok(),
             || true,
             || (),
@@ -250,6 +303,7 @@ mod tests {
             Duration::from_secs(5),
             pump_logs(
                 subscription,
+                Visibility::default().watch(),
                 |batch| {
                     batches.push(batch);
                     true
@@ -287,10 +341,11 @@ mod tests {
         }
     }
 
-    /// A pump of `live`, with no history, that counts its calls in `calls` and sends its
-    /// batches to the returned receiver.
+    /// A pump of `live`, with no history, shown while `visible` says so, that counts its calls
+    /// in `calls` and sends its batches to the returned receiver.
     fn spawn_pump(
         live: broadcast::Receiver<Arc<LogLine>>,
+        visible: watch::Receiver<bool>,
         calls: &Calls,
     ) -> (
         tokio::task::JoinHandle<()>,
@@ -305,6 +360,7 @@ mod tests {
         let idle = calls.idle.clone();
         let pump = tokio::spawn(pump_logs(
             subscription,
+            visible,
             move |batch| sent_tx.send(batch).is_ok(),
             move || {
                 active.fetch_add(1, Ordering::Relaxed);
@@ -321,10 +377,14 @@ mod tests {
     async fn an_idle_pump_does_not_wake() {
         let (tx, live) = broadcast::channel(16);
         let calls = Calls::default();
-        let (pump, mut sent) = spawn_pump(live, &calls);
+        let visibility = Visibility::default();
+        let (pump, mut sent) = spawn_pump(live, visibility.watch(), &calls);
 
-        // A silent feed: no batch is pending, so no deadline is armed and nothing wakes.
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // A silent feed: no batch is pending, so no deadline is armed and nothing wakes, also
+        // once the visibility's sender is gone and its last value holds.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(visibility);
+        tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(calls.active(), 0, "not checked once in 10 s");
         assert_eq!(calls.idle(), 0, "no wakeup for nothing");
         assert!(sent.try_recv().is_err());
@@ -345,7 +405,8 @@ mod tests {
     async fn a_batch_goes_out_within_its_deadline() {
         let (tx, live) = broadcast::channel(2 * MAX_LOG_BATCH);
         let calls = Calls::default();
-        let (pump, mut sent) = spawn_pump(live, &calls);
+        // Its sender gone, the visibility stays as it was: shown.
+        let (pump, mut sent) = spawn_pump(live, Visibility::default().watch(), &calls);
         let start = tokio::time::Instant::now();
 
         // The deadline runs from a batch's first line, not on a grid that started earlier.
@@ -379,6 +440,94 @@ mod tests {
         assert!(sent.try_recv().is_err(), "nothing was left to send");
         assert_eq!(calls.idle(), 0, "no deadline was left armed for nothing");
         assert_eq!(calls.active(), 3, "checked once before each batch");
+
+        drop(tx);
+        pump.await.expect("the pump ends when the feed closes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hidden_window_gets_a_gap_marker_on_show() {
+        // Room for 4 lines, so a burst while hidden also lags the feed.
+        let (tx, live) = broadcast::channel(4);
+        let visibility = Visibility::default();
+        let calls = Calls::default();
+        let (pump, mut sent) = spawn_pump(live, visibility.watch(), &calls);
+        let start = tokio::time::Instant::now();
+
+        tx.send(line(0)).expect("the pump listens");
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(seqs(&batch), [0], "shown: sent");
+
+        // Hidden: the batch waiting for its deadline is not sent, nor anything after it, a
+        // burst the feed drops 6 lines of included.
+        tx.send(line(1)).expect("the pump listens");
+        tokio::task::yield_now().await;
+        visibility.set(false);
+        tokio::time::sleep(LOG_BATCH_INTERVAL * 5).await;
+        for seq in 2..12 {
+            tx.send(line(seq)).expect("the pump listens");
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(sent.try_recv().is_err(), "nothing goes out while hidden");
+        let checks = calls.active();
+
+        // Shown: at once, one marker for the 11 lines, with the seq of the last of them.
+        let shown_at = start.elapsed();
+        visibility.set(true);
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(start.elapsed(), shown_at, "at once");
+        assert_eq!(batch.len(), 1, "{batch:?}");
+        assert!(batch[0].is_gap_marker(), "{batch:?}");
+        assert_eq!((batch[0].seq, batch[0].dropped), (11, Some(11)));
+        assert_eq!(calls.active(), checks + 1, "checked before the marker");
+
+        // Then the lines go out as before, from the one after the marker.
+        tx.send(line(12)).expect("the pump listens");
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(seqs(&batch), [12]);
+
+        // A show while shown, and a hide and show with nothing logged between, send nothing.
+        visibility.set(true);
+        tokio::task::yield_now().await;
+        visibility.set(false);
+        tokio::task::yield_now().await;
+        visibility.set(true);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(sent.try_recv().is_err(), "nothing was dropped");
+        assert_eq!(calls.idle(), 0, "no deadline was left armed for nothing");
+
+        drop(tx);
+        pump.await.expect("the pump ends when the feed closes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_made_while_hidden_counts_its_replay_in_the_marker() {
+        let (tx, live) = broadcast::channel(16);
+        let visibility = Visibility::default();
+        visibility.set(false);
+        let subscription = LogSubscription {
+            history: vec![line(0), line(1), line(2)],
+            live,
+        };
+        let (sent_tx, mut sent) = mpsc::unbounded_channel();
+        let pump = tokio::spawn(pump_logs(
+            subscription,
+            visibility.watch(),
+            move |batch| sent_tx.send(batch).is_ok(),
+            || true,
+            || (),
+        ));
+        tx.send(line(3)).expect("the pump listens");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            sent.try_recv().is_err(),
+            "neither the replay nor a live line"
+        );
+
+        visibility.set(true);
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(batch.len(), 1, "{batch:?}");
+        assert_eq!((batch[0].seq, batch[0].dropped), (3, Some(4)));
 
         drop(tx);
         pump.await.expect("the pump ends when the feed closes");

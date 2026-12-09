@@ -304,8 +304,8 @@ pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
 }
 
 /// Streams a node's log batches to `on_batch` for the rest of the page's life. When the
-/// backend fell behind, a gap marker (`LogLine::gap_marker`, with `dropped` set) takes the
-/// place of the lost lines.
+/// backend fell behind, or held lines back while the page was hidden, a gap marker
+/// (`LogLine::gap_marker`, with `dropped` set) takes the place of those lines.
 pub async fn subscribe_logs(
     node: &NodeId,
     on_batch: impl Fn(Vec<LogLine>) + 'static,

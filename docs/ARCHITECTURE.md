@@ -327,8 +327,9 @@ dropped. Each value has a snapshot command: `get_status`, `get_node_stats`,
 `get_node_details`, `get_metrics` and `get_node_resources {node}`, `get_machine_resources`,
 `get_herd` and `get_update_info`.
 
-A hidden page shows nothing, so the ticks and the herd events wait while it is hidden
-(`launcher_core::tick::Visibility`, a `watch<bool>` that is shown at start). The UI sets it
+A hidden page shows nothing, so the ticks, the herd events and the log channels wait while
+it is hidden (`launcher_core::tick::Visibility`, a `watch<bool>` that is shown at start).
+The UI sets it
 with `set_ui_visible` on each `visibilitychange` and once at startup, one call at a time so
 two cannot arrive out of order. Zeal sets it too when it hides its window (to the tray, or
 for the startup error) and shows it (`show_main_window`: the tray's Show, a second launch,
@@ -339,7 +340,12 @@ builds nothing. Each time the page is said to be shown, even when it already was
 with every current value goes out at once and the 5 s interval starts again from it, so the
 UI's call at startup brings every value, Zeal's row included, which has no snapshot
 command. `stream::throttle` holds a network's herd change while hidden and sends the latest
-at once on show; a show with nothing changed sends nothing. The UI's 1 Hz clock
+at once on show; a show with nothing changed sends nothing. `stream::pump_logs` sends no log
+line while hidden: it drops and counts them, with the batch that waited for its deadline as
+the page hid, and the replay of a subscription made while hidden. On show it sends at once
+one gap marker that stands for them all (the `seq` of the last, the count in `dropped`);
+the lines are in the node's ring, which `log_history` reads, as long as it keeps them. A
+show with nothing held back sends nothing. The UI's 1 Hz clock
 (`AppState::now`, `PageClock`) stands still while `document.hidden`. Shown again, it waits
 for the tick the show asks for and moves with it, or after 2 s without one (the mock, a
 failed call): moved first, it would read the values from before the hide as old as the hide

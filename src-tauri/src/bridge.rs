@@ -8,9 +8,10 @@
 //! changed. Logs can arrive by the thousand per second, so they go through a
 //! `tauri::ipc::Channel` in batches, one subscription per node.
 //! Each network's herd is an event too ([`events::HERD`]), at most once a second per
-//! network. While the window is hidden ([`Visibility`]) no tick is built and
-//! the herd's changes wait; once it is shown, a full tick and the latest herd
-//! of each network that changed go out at once.
+//! network. While the window is hidden ([`Visibility`]) no tick is built, the
+//! herd's changes wait and the log channels send nothing; once it is shown, a
+//! full tick, the latest herd of each network that changed and, on each log
+//! channel that held lines back, one gap marker for them go out at once.
 
 use std::{
     sync::{
@@ -168,9 +169,12 @@ async fn forward_watch<R: Runtime, T: Clone + Serialize>(
 
 /// Sends the subscription's history, then live lines in batches, to
 /// `channel` until the supervisor ends or `generation` moves past `mine`
-/// (a newer subscription replaced this one).
+/// (a newer subscription replaced this one). While `visible` says the window
+/// is hidden it sends nothing, and once it is shown, one gap marker for what
+/// it held back ([`pump_logs`]).
 pub fn forward_logs(
     subscription: LogSubscription,
+    visible: watch::Receiver<bool>,
     channel: Channel<Vec<LogLine>>,
     generation: Arc<AtomicU64>,
     mine: u64,
@@ -184,6 +188,6 @@ pub fn forward_logs(
                 false
             }
         };
-        pump_logs(subscription, send, current, || ()).await;
+        pump_logs(subscription, visible, send, current, || ()).await;
     });
 }

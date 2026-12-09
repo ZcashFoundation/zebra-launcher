@@ -546,7 +546,9 @@ async fn forward_logs(ipc: Arc<Ipc>, node: NodeHandle) {
     let idle = || {
         ipc.idle_ticks.fetch_add(1, Ordering::Relaxed);
     };
-    pump_logs(subscription, send, active, idle).await;
+    // The window stays shown: with its sender gone at once, the visibility keeps its value.
+    let shown = Visibility::default().watch();
+    pump_logs(subscription, shown, send, active, idle).await;
 }
 
 /// Adds up the hub's tree reads from the debug event each `Reader::trees` call logs ("read the
