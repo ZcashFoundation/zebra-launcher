@@ -62,6 +62,9 @@ pub struct Insights {
     /// timestamp and take it, since they follow the line they belong to.
     last_at: Option<SystemTime>,
     unseen_problems: u32,
+    /// Lines were left out since [`Insights::mark_seen`]: a gap marker, or a `seq` that jumps
+    /// past the line after the last one taken in. So `unseen_problems` may miss some.
+    missed_unseen: bool,
     /// Oldest first, consecutive minutes, at most [`BUCKETS_KEPT`].
     buckets: VecDeque<MinuteBucket>,
     problems: Vec<Problem>,
@@ -399,6 +402,14 @@ impl Insights {
             if self.last_seq.is_some_and(|seen| line.seq <= seen) {
                 continue;
             }
+            // The first line ever taken in may start anywhere: the backend keeps the newest.
+            if line.is_gap_marker()
+                || self
+                    .last_seq
+                    .is_some_and(|seen| line.seq > seen.saturating_add(1))
+            {
+                self.missed_unseen = true;
+            }
             self.last_seq = Some(line.seq);
             if line.is_gap_marker() {
                 continue;
@@ -709,9 +720,17 @@ impl Insights {
         self.unseen_problems
     }
 
+    /// Whether lines were left out since [`Insights::mark_seen`] (a gap marker, or lines the
+    /// backend no longer kept when a replay came), so that [`Insights::unseen_problems`] may
+    /// miss some of the problems that came meanwhile.
+    pub fn missed_unseen(&self) -> bool {
+        self.missed_unseen
+    }
+
     /// The user has looked at the problems.
     pub fn mark_seen(&mut self) {
         self.unseen_problems = 0;
+        self.missed_unseen = false;
     }
 
     /// Lines per minute for the 60 minutes ending at `now`'s minute, oldest first.
@@ -1147,6 +1166,28 @@ mod tests {
         // Older lines arriving late are duplicates too.
         insights.ingest(&[line(2, LogLevel::Info, "x", "late")], now);
         assert_eq!(counted(&insights), (1, 1, 2, 1));
+    }
+
+    #[test]
+    fn lines_left_out_since_the_look_are_noted() {
+        let now = at(T0);
+        let mut insights = Insights::default();
+        // The first lines may start anywhere: the backend keeps its newest.
+        insights.ingest(&[line(40, LogLevel::Info, "t", "a")], now);
+        insights.ingest(&[line(41, LogLevel::Warn, "t", "b")], now);
+        assert!(!insights.missed_unseen());
+        // A replay that starts past the next line: the lines between were not taken in.
+        insights.ingest(&[line(50, LogLevel::Warn, "t", "c")], now);
+        assert!(insights.missed_unseen());
+        assert_eq!(insights.unseen_problems(), 2, "only the lines taken in");
+        insights.mark_seen();
+        assert!(!insights.missed_unseen());
+        // A duplicate is no jump; a gap marker stands for lines left out.
+        insights.ingest(&[line(45, LogLevel::Info, "t", "d")], now);
+        insights.ingest(&[line(51, LogLevel::Info, "t", "e")], now);
+        assert!(!insights.missed_unseen());
+        insights.ingest(&[LogLine::gap_marker(3, 54)], now);
+        assert!(insights.missed_unseen());
     }
 
     #[test]
