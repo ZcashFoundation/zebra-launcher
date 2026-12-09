@@ -85,6 +85,9 @@ const HERD_INTERVAL: Duration = Duration::from_secs(1);
 /// The name of each node's log-file writer thread (`crates/launcher-core/src/logfile.rs`):
 /// its write syscalls are the log files', counted apart from the sockets' and the wakeups'.
 const LOG_WRITER: &str = "zebrad-log-writer";
+/// The name of the history Recorder's thread (`crates/launcher-core/src/recorder.rs`): what it
+/// writes to storage is the history files', counted apart.
+const RECORDER: &str = "zeal-recorder";
 /// How much of a thread's name `/proc/<pid>/task/<tid>/comm` shows: 16 bytes with the NUL.
 const COMM_LEN: usize = 15;
 /// The log-file writer's buffer (`BUFFER` in `crates/launcher-core/src/logfile.rs`): one that
@@ -405,6 +408,11 @@ fn problems(
         ));
     } else if t0.writers.keys().ne(t1.writers.keys()) {
         problems.push("a log-file writer thread started or ended in the window".to_string());
+    }
+    if t0.recorder.len() != 1 || t0.recorder.keys().ne(t1.recorder.keys()) {
+        problems.push(format!(
+            "not one `{RECORDER}` thread through the window, so the history's storage is not counted"
+        ));
     }
     problems
 }
@@ -1035,17 +1043,30 @@ fn is_log_writer(comm: &str) -> bool {
     comm == shown
 }
 
-/// One log-file writer thread's write syscalls and the bytes it passed to them.
+/// One writer thread's write syscalls, the bytes it passed to them, and the bytes of storage it
+/// dirtied (`write_bytes`: a page counts each time a write dirties it again after it was
+/// written back, so small appends cost a page each).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct WriterIo {
     syscw: u64,
     wchar: u64,
+    write_bytes: u64,
 }
 
 /// The I/O of each log-file writer thread of this process, by thread id, from
 /// `/proc/self/task/<tid>/io`, which counts that thread alone. `/proc/self/io` adds up every
 /// thread's, the sockets' writes and the runtime's wakeups (an eventfd write each) included.
 fn log_writers() -> BTreeMap<u32, WriterIo> {
+    threads_io(is_log_writer)
+}
+
+/// The I/O of the history Recorder's thread, by thread id, as [`log_writers`].
+fn recorder_threads() -> BTreeMap<u32, WriterIo> {
+    threads_io(|comm| comm == RECORDER)
+}
+
+/// The I/O of each thread of this process whose `comm` is `wanted`, by thread id.
+fn threads_io(wanted: fn(&str) -> bool) -> BTreeMap<u32, WriterIo> {
     let tasks = std::fs::read_dir("/proc/self/task").expect("Linux lists this process's threads");
     let mut writers = BTreeMap::new();
     for task in tasks {
@@ -1058,7 +1079,7 @@ fn log_writers() -> BTreeMap<u32, WriterIo> {
         let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) else {
             continue;
         };
-        if !is_log_writer(comm.trim_end_matches('\n')) {
+        if !wanted(comm.trim_end_matches('\n')) {
             continue;
         }
         let Ok(io) = std::fs::read_to_string(task.path().join("io")) else {
@@ -1067,6 +1088,7 @@ fn log_writers() -> BTreeMap<u32, WriterIo> {
         let io = WriterIo {
             syscw: count_of(&io, "syscw"),
             wchar: count_of(&io, "wchar"),
+            write_bytes: count_of(&io, "write_bytes"),
         };
         writers.insert(tid, io);
     }
@@ -1151,6 +1173,8 @@ struct Snapshot {
     requests: Vec<Requests>,
     /// Each log-file writer thread's I/O, by thread id.
     writers: BTreeMap<u32, WriterIo>,
+    /// The history Recorder's thread's I/O, by thread id.
+    recorder: BTreeMap<u32, WriterIo>,
     history: History,
     /// How many series the history holds: [`Meters::series`].
     series: usize,
@@ -1176,6 +1200,7 @@ impl Meters {
         let at = Instant::now();
         let own = own();
         let writers = log_writers();
+        let recorder = recorder_threads();
         let ipc = &self.ipc;
         let events = load(&ipc.events);
         let bytes = load(&ipc.bytes);
@@ -1240,6 +1265,7 @@ impl Meters {
             loadavg,
             requests,
             writers,
+            recorder,
             history,
             series: self.series.len(),
         }
@@ -1521,6 +1547,22 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         .iter()
         .filter_map(|(tid, after)| Some(after.syscw.saturating_sub(t0.writers.get(tid)?.syscw)))
         .sum();
+    // What the threads that ran at both ends of the window dirtied in storage.
+    let dirtied = |before: &BTreeMap<u32, WriterIo>, after: &BTreeMap<u32, WriterIo>| {
+        let bytes: u64 = after
+            .iter()
+            .filter_map(|(tid, after)| {
+                Some(
+                    after
+                        .write_bytes
+                        .saturating_sub(before.get(tid)?.write_bytes),
+                )
+            })
+            .sum();
+        float(bytes) / minutes / 1000.0
+    };
+    let history_storage = fig(dirtied(&t0.recorder, &t1.recorder));
+    let logs_storage = fig(dirtied(&t0.writers, &t1.writers));
     let syscw = fig(float(all_writes) / minutes);
     let log_syscw = fig(float(log_writes) / minutes);
     let other_syscw = fig(float(all_writes.saturating_sub(log_writes)) / minutes);
@@ -1660,6 +1702,10 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         (
             "Storage written, net of cancelled writes",
             format!("{storage:.1} KB/min"),
+        ),
+        (
+            "Storage written by the history (the `zeal-recorder` thread) and by the node log writers",
+            format!("{history_storage:.1} KB/min and {logs_storage:.1} KB/min"),
         ),
         (
             "Bytes passed to write calls (wchar)",
@@ -1825,6 +1871,7 @@ fn counted(at: Instant, requests: &[(&str, u64)], sent: u64) -> Snapshot {
             synced: false,
         }],
         writers: BTreeMap::from([(1, WriterIo::default())]),
+        recorder: BTreeMap::from([(2, WriterIo::default())]),
         history: History::default(),
         series: 1,
     }
@@ -1951,11 +1998,28 @@ fn the_log_files_write_syscalls_are_counted_apart() {
         problems(&t0, &tm, &t1, &[], 0),
         ["no `zebrad-log-writer` thread was found, so the log files' writes are not counted"],
     );
+    // The same for the Recorder's thread.
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
+    let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    t1.recorder.clear();
+    assert_eq!(
+        problems(&t0, &tm, &t1, &[], 0),
+        [
+            "not one `zeal-recorder` thread through the window, so the history's storage is not counted"
+        ],
+    );
 }
 
 /// The log-file writer thread 1, after `syscw` writes of `wchar` bytes.
 fn writer(syscw: u64, wchar: u64) -> BTreeMap<u32, WriterIo> {
-    BTreeMap::from([(1, WriterIo { syscw, wchar })])
+    BTreeMap::from([(
+        1,
+        WriterIo {
+            syscw,
+            wchar,
+            ..WriterIo::default()
+        },
+    )])
 }
 
 /// What `targets` says of a window shown for 300 s, then hidden for 300 s, whose three
