@@ -833,6 +833,43 @@ async fn a_wrong_cookie_is_refused_by_401_or_by_closing() {
     assert_eq!(info["blocks"], 2_500_000);
 }
 
+/// zebrad 7.0.0 and Zakura refuse a stale cookie by closing the connection: the client reads
+/// the cookie again after that as after a `401`, and carries on once zebrad's new cookie is in
+/// the file.
+#[tokio::test]
+async fn a_new_cookie_is_read_after_a_closed_connection() {
+    let fake = spawn_fake_with(&[("FAKE_ZEBRAD_MODE", "close-on-wrong-cookie")]).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cookie_file = dir.path().join(".cookie");
+    std::fs::write(&cookie_file, "__cookie__:stale").expect("write");
+    let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
+
+    // The file still holds the stale cookie: one attempt, a read again that finds the same
+    // cookie, and the closed connection.
+    let err = timeout(T, client.get_info())
+        .await
+        .expect("in time")
+        .expect_err("stale cookie");
+    assert!(
+        matches!(&err, RpcError::Http(err) if !err.is_timeout()),
+        "{err:?}"
+    );
+    assert_eq!(client.cookie_reads(), 2);
+
+    // zebrad wrote a new cookie: the kept one is refused once more, the client reads the new
+    // one and the call succeeds with it.
+    std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
+    let info = timeout(T, client.get_info())
+        .await
+        .expect("in time")
+        .expect("getinfo after a re-read");
+    assert_eq!(info.release(), "7.0.0");
+    assert_eq!(client.cookie_reads(), 3);
+    let counts = call_counts(&fake).await;
+    assert_eq!(counts["unauthorized"], 2, "{counts}");
+    assert_eq!(counts["getinfo"], 1, "{counts}");
+}
+
 /// Beside the six methods, `fakegetcallcounts` counts the metrics pages served, the requests
 /// refused for their cookie (answered `401` or closed) and the calls of unknown methods, but not
 /// its own calls.

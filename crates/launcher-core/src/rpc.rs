@@ -606,9 +606,10 @@ mod tests {
         assert_eq!(info.size, 2);
     }
 
-    #[tokio::test]
-    async fn a_call_gives_up_at_its_own_timeout() {
-        // A server that accepts and never answers.
+    /// A loopback server that accepts connections and never answers: it keeps each one open
+    /// with `hold`, and closes each at once without it, as zebrad 7.0.0 and Zakura close a
+    /// connection that sent a wrong cookie.
+    async fn silent_server(hold: bool) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -616,13 +617,28 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut held = Vec::new();
             while let Ok((stream, _)) = listener.accept().await {
-                held.push(stream);
+                if hold {
+                    held.push(stream);
+                }
             }
         });
+        (addr, server)
+    }
+
+    /// A client of `addr` with a cookie file that holds `__cookie__:x`, and the folder that
+    /// keeps the file.
+    fn client_of(addr: SocketAddr) -> (RpcClient, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let cookie_file = dir.path().join(".cookie");
         std::fs::write(&cookie_file, "__cookie__:x").expect("write");
         let client = RpcClient::new(addr, cookie_file).expect("client");
+        (client, dir)
+    }
+
+    #[tokio::test]
+    async fn a_call_gives_up_at_its_own_timeout() {
+        let (addr, server) = silent_server(true).await;
+        let (client, _dir) = client_of(addr);
         let started = std::time::Instant::now();
         let err = client
             .call_timeout::<Value>("getinfo", json!([]), Duration::from_millis(200))
@@ -657,10 +673,43 @@ mod tests {
         assert!(!printed.contains("c2VjcmV0"), "{printed}");
     }
 
-    #[test]
-    fn a_refusal_an_empty_body_or_a_lost_connection_may_mean_a_stale_cookie() {
+    #[tokio::test]
+    async fn a_refusal_an_empty_body_or_a_lost_connection_may_mean_a_stale_cookie() {
         assert!(may_be_stale_cookie(&RpcError::Status(401)));
         assert!(may_be_stale_cookie(&RpcError::EmptyResponse));
+
+        // A connection closed without an answer: the client reads the cookie again, finds the
+        // same one, and gives the closed connection back.
+        let (addr, server) = silent_server(false).await;
+        let (client, _dir) = client_of(addr);
+        let err = client
+            .call::<Value>("getinfo", json!([]))
+            .await
+            .expect_err("closed without an answer");
+        assert!(
+            matches!(&err, RpcError::Http(err) if !err.is_timeout()),
+            "{err:?}"
+        );
+        assert!(may_be_stale_cookie(&err), "{err:?}");
+        assert_eq!(client.cookie_reads(), 2);
+        server.abort();
+
+        // A timeout says nothing about the cookie: after a slow answer the client does not read
+        // it again.
+        let (addr, server) = silent_server(true).await;
+        let (client, _dir) = client_of(addr);
+        let err = client
+            .call_timeout::<Value>("getinfo", json!([]), Duration::from_millis(200))
+            .await
+            .expect_err("no answer");
+        assert!(
+            matches!(&err, RpcError::Http(err) if err.is_timeout()),
+            "{err:?}"
+        );
+        assert!(!may_be_stale_cookie(&err), "{err:?}");
+        assert_eq!(client.cookie_reads(), 1);
+        server.abort();
+
         // Answers that come past the cookie check say nothing about it.
         assert!(!may_be_stale_cookie(&RpcError::Status(500)));
         assert!(!may_be_stale_cookie(&RpcError::Rpc {
