@@ -2,16 +2,17 @@
 //! (`src-tauri/src/lib.rs`) wires them: the registry with production intervals, the
 //! computer's sampler, the history recorder and the herd, plus a model of
 //! `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event, tick
-//! and log batch the bridge would send and counts them. The window is shown for the first half
-//! of the measured time and hidden for the second. This test process stands in for Zeal's
-//! backend: its CPU, memory, threads and I/O are the figures, the recorder's history files
-//! included, and the nodes are its children.
+//! and log batch the bridge would send, and every reply to the Dashboard's asks (the shown
+//! node's peer list every 15 s, its series of the stored history every 30 s), and counts them.
+//! The window is shown for the first half of the measured time and hidden for the second. This
+//! test process stands in for Zeal's backend: its CPU, memory, threads and I/O are the
+//! figures, the recorder's history files included, and the nodes are its children.
 //!
 //! Besides the figures, the run checks the footprint targets that depend only on Zeal's
-//! cadence ([`targets`]: requests to each node, ticks while shown, nothing while hidden, log
-//! file writes), that Zeal's own row agrees with `getrusage`, and that each node's request
-//! counter agrees with what its fake received. CPU and memory are reported, not checked: they
-//! depend on the host.
+//! cadence ([`targets`]: requests to each node in each half, the peer list only for the node
+//! on screen, ticks while shown, nothing while hidden, log file writes), that Zeal's own row
+//! agrees with `getrusage`, and that each node's request counter agrees with what its fake
+//! received. CPU and memory are reported, not checked: they depend on the host.
 //!
 //! Linux only, and ignored by default: it runs for minutes. docs/DEVELOPMENT.md (Footprint)
 //! says how to run it, which variables it reads and what it reports.
@@ -34,7 +35,7 @@ use launcher_core::{
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
     paths::Paths,
-    recorder::{self, RecorderConfig, Sources},
+    recorder::{self, MACHINE, RecorderConfig, RecorderHandle, Sources},
     registry::{self, LogTurn, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
     rpc::RpcClient,
@@ -46,6 +47,7 @@ use launcher_core::{
 use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
     NodeProgram, NodeResources, Phase, PortRole, Status, at_tip, events,
+    history::{SeriesKind, Span},
 };
 use nix::sys::{
     resource::{UsageWho, getrusage},
@@ -53,7 +55,7 @@ use nix::sys::{
 };
 use serde::Serialize;
 use serde_json::json;
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{sync::watch, task::JoinHandle, time::MissedTickBehavior};
 use tracing::{
     Event, Metadata, Subscriber,
     field::{Field, Visit},
@@ -105,11 +107,31 @@ const SYNCING_REQUESTS: f64 = 16.0;
 const SYNCED_REQUESTS: f64 = 11.0;
 /// The kinds of request a node gets on a schedule (the tip, `getinfo`, `getmempoolinfo`, end of
 /// support and `/metrics`): one of each may fall on either edge of a window, so a window may
-/// hold one more of each than its length allows.
+/// hold one more of each than its length allows. The node on screen gets one kind more while
+/// shown, its peer list.
 const REQUEST_KINDS: f64 = 5.0;
 /// How many of a node's requests may be in flight as a snapshot reads them, counted by Zeal as
-/// they leave and by the fake as they arrive: one of each kind.
-const IN_FLIGHT: u64 = 5;
+/// they leave and by the fake as they arrive: one of each kind, the peer list included.
+const IN_FLIGHT: u64 = 6;
+/// How often the Dashboard asks for the shown node's peer list (`PEERS_INTERVAL` in
+/// `ui/src/pages/dashboard.rs`), and for its series of the stored history (`SERIES_INTERVAL` in
+/// `ui/src/series.rs`).
+const PEERS_INTERVAL: Duration = Duration::from_secs(15);
+const SERIES_INTERVAL: Duration = Duration::from_secs(30);
+/// The series the Dashboard draws (`KINDS` in `ui/src/series.rs`), a `get_series` each; CPU and
+/// memory with the computer's.
+const SERIES_KINDS: [SeriesKind; 7] = [
+    SeriesKind::CpuCores,
+    SeriesKind::Memory,
+    SeriesKind::ReadRate,
+    SeriesKind::WriteRate,
+    SeriesKind::Height,
+    SeriesKind::Behind,
+    SeriesKind::Peers,
+];
+/// The span the Dashboard's default range, the last hour, reads (`span_of` in
+/// `ui/src/series.rs`).
+const SERIES_SPAN: Span = Span::H1;
 /// How far Zeal's own row may be from `getrusage(RUSAGE_SELF)`, as a share of the latter, on
 /// top of what the two readings' rounding and timing allow ([`CPU_SLACK_TICKS`],
 /// [`WRITTEN_SLACK`]), which a short or quiet window would otherwise fail on.
@@ -213,7 +235,16 @@ async fn measure(reads: TreeReads) {
     let ipc = Arc::new(Ipc::default());
     // The window opens shown; the UI's `set_ui_visible` sets it.
     let visibility = Visibility::default();
-    bridge(&ipc, &registry, machine, &herd, &visibility);
+    let (asks_idle_tx, mut asks_idle) = watch::channel(true);
+    bridge(
+        &ipc,
+        &registry,
+        machine,
+        &herd,
+        &recorder,
+        &visibility,
+        asks_idle_tx,
+    );
 
     for i in 2..=FAKES {
         add(
@@ -281,8 +312,16 @@ async fn measure(reads: TreeReads) {
     let t0 = meters.snapshot().await;
     tokio::time::sleep(Duration::from_secs(secs) / 2).await;
     // As the UI when its page is hidden: `set_ui_visible(false)`, and its log target goes to
-    // none, which the bridge model follows (`forward_shown_logs`).
+    // none, which the bridge model follows (`forward_shown_logs`); the Dashboard's intervals
+    // are cleared. Its asks out at the hide count with the shown half, as they were made then.
     visibility.set(false);
+    within_limit(
+        CALL_LIMIT,
+        "the Dashboard's asks out at the hide",
+        asks_idle.wait_for(|idle| *idle),
+    )
+    .await
+    .expect("the Dashboard model runs while the visibility it follows is there");
     let tm = meters.snapshot().await;
     let end = t0.at + Duration::from_secs(secs);
     tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
@@ -297,6 +336,7 @@ async fn measure(reads: TreeReads) {
     println!("{}", report.text);
     let problems = problems(
         &t0,
+        &tm,
         &t1,
         &report.figures,
         ipc.failures.load(Ordering::Relaxed),
@@ -317,11 +357,18 @@ async fn measure(reads: TreeReads) {
     assert!(missed.is_empty(), "missed: {missed:?}");
 }
 
-/// Why the window from `t0` to `t1` is not a fair measurement, empty when it is: each fake
-/// was polled for its status and its metrics, every figure is finite, every payload
-/// serialized (`failures` counts the ones that did not), and the same log-file writer threads
-/// ran at both ends.
-fn problems(t0: &Snapshot, t1: &Snapshot, figures: &[f64], failures: u64) -> Vec<String> {
+/// Why the window from `t0` to `t1`, shown until `tm`, is not a fair measurement, empty when it
+/// is: each fake was polled for its status and its metrics, the Dashboard asked for the shown
+/// node's peer list and for its series while shown and none of its asks failed, every figure
+/// is finite, every payload serialized (`failures` counts the ones that did not), and the same
+/// log-file writer threads ran at both ends.
+fn problems(
+    t0: &Snapshot,
+    tm: &Snapshot,
+    t1: &Snapshot,
+    figures: &[f64],
+    failures: u64,
+) -> Vec<String> {
     let mut problems = Vec::new();
     for (before, after) in t0.requests.iter().zip(&t1.requests) {
         for key in ["getblockchaininfo", "metrics"] {
@@ -329,6 +376,21 @@ fn problems(t0: &Snapshot, t1: &Snapshot, figures: &[f64], failures: u64) -> Vec
                 problems.push(format!("{} got no {key} request in the window", after.id));
             }
         }
+    }
+    // The first fake is the node on screen.
+    if let (Some(before), Some(after)) = (t0.requests.first(), tm.requests.first()) {
+        let key = "getpeerinfo";
+        if after.received(key).saturating_sub(before.received(key)) == 0 {
+            problems.push(format!("{} got no {key} request while shown", after.id));
+        }
+    }
+    let series = Kind::Series.index();
+    if tm.events[series].saturating_sub(t0.events[series]) == 0 {
+        problems.push("the Dashboard got no get_series reply while shown".to_string());
+    }
+    let failed = t1.failed_asks.saturating_sub(t0.failed_asks);
+    if failed > 0 {
+        problems.push(format!("the Dashboard's asks that failed: {failed}"));
     }
     let infinite = figures.iter().filter(|figure| !figure.is_finite()).count();
     if infinite > 0 {
@@ -434,18 +496,21 @@ fn from_root(value: OsString) -> PathBuf {
     }
 }
 
-/// What the bridge sends: its events, then the log channel's batches.
+/// What the bridge sends: its events, the replies to the Dashboard's asks, then the log
+/// channel's batches.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Nodes,
     Status,
     Tick,
     Herd,
+    Peers,
+    Series,
     Logs,
 }
 
 /// How many kinds there are: the length of [`Kind::ALL`].
-const KINDS: usize = 5;
+const KINDS: usize = 7;
 
 impl Kind {
     const ALL: [Kind; KINDS] = [
@@ -453,6 +518,8 @@ impl Kind {
         Kind::Status,
         Kind::Tick,
         Kind::Herd,
+        Kind::Peers,
+        Kind::Series,
         Kind::Logs,
     ];
 
@@ -462,13 +529,25 @@ impl Kind {
             Kind::Status => events::STATUS,
             Kind::Tick => events::TICK,
             Kind::Herd => events::HERD,
+            Kind::Peers => "get_node_peers replies",
+            Kind::Series => "get_series replies",
             Kind::Logs => "log batches (channel)",
         }
     }
 
     fn index(self) -> usize {
-        // A fieldless enum's discriminant: 0 to 4, its place in `ALL`.
+        // A fieldless enum's discriminant: 0 to 6, its place in `ALL`.
         self as usize
+    }
+
+    /// Whether it is an event, not a reply to an ask or a log batch.
+    fn is_event(self) -> bool {
+        matches!(self, Kind::Nodes | Kind::Status | Kind::Tick | Kind::Herd)
+    }
+
+    /// Whether it is a reply to one of the Dashboard's asks.
+    fn is_reply(self) -> bool {
+        matches!(self, Kind::Peers | Kind::Series)
     }
 }
 
@@ -485,6 +564,8 @@ struct Ipc {
     idle_ticks: AtomicU64,
     /// Payloads serde_json refused; Tauri would log each and send nothing.
     failures: AtomicU64,
+    /// The Dashboard's asks that failed: the backend's error went back instead of the answer.
+    failed_asks: AtomicU64,
 }
 
 impl Ipc {
@@ -504,14 +585,17 @@ impl Ipc {
 }
 
 /// The model of the bridge `setup` starts: `forward_nodes`, `forward_ticks` and `forward_herd`
-/// following `visibility`, with the log subscription the UI makes for the node it shows (the
-/// first node's Dashboard) while the window is shown.
+/// following `visibility`, with what the UI asks for the node it shows (the first node's
+/// Dashboard) while the window is shown: its log subscription, its peer list and its series of
+/// the stored history ([`dashboard_asks`], which says on `asks_idle` when no ask is out).
 fn bridge(
     ipc: &Arc<Ipc>,
     registry: &RegistryHandle,
     machine: watch::Receiver<Option<MachineResources>>,
     herd: &HerdHandle,
+    recorder: &RecorderHandle,
     visibility: &Visibility,
+    asks_idle: watch::Sender<bool>,
 ) {
     tokio::spawn(forward_list(ipc.clone(), registry.watch_summaries()));
     tokio::spawn(forward_nodes(ipc.clone(), registry.watch_nodes()));
@@ -519,6 +603,13 @@ fn bridge(
         ipc.clone(),
         registry.clone(),
         visibility.watch(),
+    ));
+    tokio::spawn(dashboard_asks(
+        ipc.clone(),
+        registry.clone(),
+        recorder.clone(),
+        visibility.watch(),
+        asks_idle,
     ));
     let builder = TickBuilder::new(registry.watch_nodes(), machine, registry.hub().zeal());
     let ticks = ipc.clone();
@@ -603,6 +694,116 @@ async fn forward_shown_logs(
             changed = visible.changed(), if told => told = changed.is_ok(),
         }
     }
+}
+
+/// One of the Dashboard's asks.
+#[derive(Clone, Copy, Debug)]
+enum Ask {
+    Peers,
+    Series,
+}
+
+/// The Dashboard's asks while it shows the first node in a shown window
+/// (`ask_for_peers_while_shown` and `ask_for_series_while_shown` in
+/// `ui/src/pages/dashboard.rs`): the node's peer list (`get_node_peers`, through
+/// `NodeHandle::peers`) while it runs, and its series of the stored history with the
+/// computer's (`get_series`, a call for each of [`SERIES_KINDS`] over [`SERIES_SPAN`], one
+/// after the other), each at once when the window is shown, then every [`PEERS_INTERVAL`] and
+/// [`SERIES_INTERVAL`] until it is hidden. After the series' first answers, each asks only for
+/// the rows since its last answer's `at`, as `DashSeries::asks` does. Each reply is counted as
+/// what the command sends back. `idle` is true while no ask is out, so the hide can wait for
+/// the asks the shown window started.
+async fn dashboard_asks(
+    ipc: Arc<Ipc>,
+    registry: RegistryHandle,
+    recorder: RecorderHandle,
+    mut visible: watch::Receiver<bool>,
+    idle: watch::Sender<bool>,
+) {
+    let every = |period| {
+        let mut timer = tokio::time::interval(period);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        timer
+    };
+    // The node the series are of, and the `at` of each kind's last answer.
+    let mut series_of: Option<(NodeId, [Option<u64>; SERIES_KINDS.len()])> = None;
+    loop {
+        if visible.wait_for(|shown| *shown).await.is_err() {
+            return;
+        }
+        let (mut peers, mut series) = (every(PEERS_INTERVAL), every(SERIES_INTERVAL));
+        loop {
+            let ask = tokio::select! {
+                _ = peers.tick() => Ask::Peers,
+                _ = series.tick() => Ask::Series,
+                changed = visible.changed() => match changed {
+                    Err(_) => return,
+                    Ok(()) if *visible.borrow_and_update() => continue,
+                    Ok(()) => break,
+                },
+            };
+            idle.send_replace(false);
+            // Hidden since the timer fired: the UI has cleared its intervals.
+            let first = registry.nodes().first().cloned();
+            if let Some(node) = first.filter(|_| *visible.borrow()) {
+                match ask {
+                    Ask::Peers => ask_for_peers(&ipc, &node).await,
+                    Ask::Series => ask_for_series(&ipc, &recorder, &node, &mut series_of).await,
+                }
+            }
+            idle.send_replace(true);
+        }
+    }
+}
+
+/// `get_node_peers` for `node`, as the Dashboard asks it: only while the node runs.
+async fn ask_for_peers(ipc: &Ipc, node: &NodeHandle) {
+    if node.supervisor.status().phase != Phase::Running {
+        return;
+    }
+    match node.peers().await {
+        Ok(peers) => ipc.send(Kind::Peers, &peers),
+        Err(err) => {
+            ipc.failed_asks.fetch_add(1, Ordering::Relaxed);
+            ipc.send(Kind::Peers, &err.to_string());
+        }
+    }
+}
+
+/// `get_series` for each of [`SERIES_KINDS`] of `node`, as the Dashboard asks them: the whole
+/// span at first, or for another node than `series_of`'s, then only the rows after each
+/// kind's last answer. A failure ends the round and keeps the `at`s, as the UI keeps its
+/// series.
+async fn ask_for_series(
+    ipc: &Ipc,
+    recorder: &RecorderHandle,
+    node: &NodeHandle,
+    series_of: &mut Option<(NodeId, [Option<u64>; SERIES_KINDS.len()])>,
+) {
+    let known = match series_of.take() {
+        Some((id, known)) if id == node.id => known,
+        _ => [None; SERIES_KINDS.len()],
+    };
+    let mut answered = known;
+    for (kind, (since, at)) in SERIES_KINDS.iter().zip(known.iter().zip(&mut answered)) {
+        let mut names = vec![node.id.to_string()];
+        if matches!(kind, SeriesKind::CpuCores | SeriesKind::Memory) {
+            names.push(MACHINE.to_owned());
+        }
+        match recorder.series(names, *kind, SERIES_SPAN, *since).await {
+            Some(reply) => {
+                *at = Some(reply.at);
+                ipc.send(Kind::Series, &reply);
+            }
+            None => {
+                ipc.failed_asks.fetch_add(1, Ordering::Relaxed);
+                ipc.send(Kind::Series, &"the history recorder did not answer");
+                *series_of = Some((node.id.clone(), known));
+                return;
+            }
+        }
+    }
+    *series_of = Some((node.id.clone(), answered));
 }
 
 /// `forward_list`: the node list whenever the nodes' infos change.
@@ -942,6 +1143,8 @@ struct Snapshot {
     phases: u64,
     lines: u64,
     idle_ticks: u64,
+    /// The Dashboard's asks that failed so far.
+    failed_asks: u64,
     read_micros: u64,
     reads: u64,
     loadavg: String,
@@ -979,6 +1182,7 @@ impl Meters {
         let phases = ipc.phases.load(Ordering::Relaxed);
         let lines = ipc.lines.load(Ordering::Relaxed);
         let idle_ticks = ipc.idle_ticks.load(Ordering::Relaxed);
+        let failed_asks = ipc.failed_asks.load(Ordering::Relaxed);
         let read_micros = self.reads.micros.load(Ordering::Relaxed);
         let read_count = self.reads.count.load(Ordering::Relaxed);
         let loadavg = std::fs::read_to_string("/proc/loadavg")
@@ -1030,6 +1234,7 @@ impl Meters {
             phases,
             lines,
             idle_ticks,
+            failed_asks,
             read_micros,
             reads: read_count,
             loadavg,
@@ -1081,27 +1286,85 @@ struct Target {
     met: bool,
 }
 
+/// The requests a fake got from `a` to `b`, `secs` apart, a minute, the limit and the state it
+/// holds for (from `b`), and whether they kept to it; `on_screen` for the node on screen while
+/// shown, which gets its peer list too.
+fn requests_in(a: &Requests, b: &Requests, secs: f64, on_screen: bool) -> (f64, String, bool) {
+    let count = b.total().saturating_sub(a.total());
+    let (limit, state) = if b.synced {
+        (SYNCED_REQUESTS, "synced")
+    } else {
+        (SYNCING_REQUESTS, "syncing")
+    };
+    let edge = REQUEST_KINDS + if on_screen { 1.0 } else { 0.0 };
+    (
+        float(count) / secs * 60.0,
+        format!("≤{limit:.0}/min ({state})"),
+        within_rate(count, secs, limit, edge),
+    )
+}
+
 /// The targets of the window from `t0` to `t1`, shown until `tm` and hidden from it: requests
-/// to each fake, ticks while shown, nothing but statuses while hidden, the log files' writes,
-/// Zeal's request counters against the fakes', and Zeal's own row against `getrusage`.
+/// to each fake in each half, the peer list only for the node on screen while shown, ticks
+/// while shown, nothing but statuses while hidden, the log files' writes, Zeal's request
+/// counters against the fakes', and Zeal's own row against `getrusage`.
 fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
     let whole = secs_between(t0, t1);
+    let (shown, hidden) = (secs_between(t0, tm), secs_between(tm, t1));
     let mut targets = Vec::new();
 
-    for (before, after) in t0.requests.iter().zip(&t1.requests) {
-        let count = after.total().saturating_sub(before.total());
-        let (limit, state) = if after.synced {
-            (SYNCED_REQUESTS, "synced")
+    // Each half on its own, so the hidden half does not dilute what the node on screen, the
+    // first fake, gets while shown.
+    for (i, ((before, middle), after)) in t0
+        .requests
+        .iter()
+        .zip(&tm.requests)
+        .zip(&t1.requests)
+        .enumerate()
+    {
+        let (shown_rate, shown_limit, shown_met) = requests_in(before, middle, shown, i == 0);
+        let (hidden_rate, hidden_limit, hidden_met) = requests_in(middle, after, hidden, false);
+        let limit = if shown_limit == hidden_limit {
+            format!("{shown_limit} in each half")
         } else {
-            (SYNCING_REQUESTS, "syncing")
+            format!("{shown_limit} shown, {hidden_limit} hidden")
         };
         targets.push(Target {
             what: format!("Requests to `{}`", after.id),
-            limit: format!("≤{limit:.0}/min ({state})"),
-            measured: format!("{:.1}/min", float(count) / whole * 60.0),
-            met: within_rate(count, whole, limit, REQUEST_KINDS),
+            limit,
+            measured: format!("{shown_rate:.1}/min shown, {hidden_rate:.1}/min hidden"),
+            met: shown_met && hidden_met,
         });
     }
+    let peer_lists = |a: &Snapshot, b: &Snapshot| -> Vec<u64> {
+        a.requests
+            .iter()
+            .zip(&b.requests)
+            .map(|(x, y)| {
+                y.received("getpeerinfo")
+                    .saturating_sub(x.received("getpeerinfo"))
+            })
+            .collect()
+    };
+    let (asked_shown, asked_hidden) = (peer_lists(t0, tm), peer_lists(tm, t1));
+    let on_screen = asked_shown.first().copied().unwrap_or(0);
+    let elsewhere: u64 = asked_shown.iter().skip(1).chain(&asked_hidden).sum();
+    let peers_a_minute = 60.0 / PEERS_INTERVAL.as_secs_f64();
+    targets.push(Target {
+        what: "`getpeerinfo`: the peer list of the node on screen, while shown".into(),
+        limit: format!(
+            "≤{peers_a_minute:.0}/min to the node on screen while shown, plus one; none otherwise"
+        ),
+        measured: format!(
+            "{:.1}/min to `{}` while shown; {elsewhere} otherwise",
+            float(on_screen) / shown * 60.0,
+            t1.requests
+                .first()
+                .map_or("no fake", |fake| fake.id.as_str()),
+        ),
+        // The first ask goes out at once, so the window may hold one more.
+        met: within_rate(on_screen, shown, peers_a_minute, 1.0) && elsewhere == 0,
+    });
     let counters: Vec<(u64, u64)> = t0
         .requests
         .iter()
@@ -1126,7 +1389,6 @@ fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
             .all(|(sent, received)| sent.abs_diff(*received) <= IN_FLIGHT),
     });
 
-    let shown = secs_between(t0, tm);
     let tick = Kind::Tick.index();
     let ticks = tm.events[tick].saturating_sub(t0.events[tick]);
     let phases = tm.phases.saturating_sub(t0.phases);
@@ -1141,13 +1403,19 @@ fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
         // The first tick may fall on the window's edge.
         met: within_rate(ticks, shown, per_min, 1.0 + float(phases)),
     });
-    let hidden = [Kind::Tick, Kind::Herd, Kind::Logs]
-        .map(|kind| t1.events[kind.index()].saturating_sub(tm.events[kind.index()]));
+    let sent_hidden = [
+        Kind::Tick,
+        Kind::Herd,
+        Kind::Logs,
+        Kind::Peers,
+        Kind::Series,
+    ]
+    .map(|kind| t1.events[kind.index()].saturating_sub(tm.events[kind.index()]));
     targets.push(Target {
-        what: "Ticks, herd events and log batches while hidden".into(),
+        what: "Ticks, herd events, log batches and replies to the Dashboard while hidden".into(),
         limit: "0".into(),
-        measured: hidden.map(|n| n.to_string()).join(", "),
-        met: hidden.iter().all(|&n| n == 0),
+        measured: sent_hidden.map(|n| n.to_string()).join(", "),
+        met: sent_hidden.iter().all(|&n| n == 0),
     });
 
     let mut most = 0.0_f64;
@@ -1292,6 +1560,25 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     let mut cells = vec!["total received".to_string()];
     cells.extend(totals.iter().map(|total| format!("**{total:.1}**")));
     row(&mut requests, &cells);
+    // Each half's total: the node on screen, the first, gets its peer list while shown.
+    let rate = |a: &Requests, b: &Requests, half_secs: f64| {
+        float(b.total().saturating_sub(a.total())) / half_secs * 60.0
+    };
+    for (label, a, b, half_secs) in [
+        ("received while shown", t0, tm, shown_secs),
+        ("received while hidden", tm, t1, hidden_secs),
+    ] {
+        let mut cells = vec![label.to_string()];
+        for (before, after) in a.requests.iter().zip(&b.requests) {
+            cells.push(format!("{:.1}", fig(rate(before, after, half_secs))));
+        }
+        row(&mut requests, &cells);
+    }
+    let on_screen_shown = t0
+        .requests
+        .first()
+        .zip(tm.requests.first())
+        .map_or(0.0, |(before, after)| rate(before, after, shown_secs));
     let mut cells = vec!["sent, by Zeal's count".to_string()];
     for (before, after) in pairs() {
         cells.push(format!("{:.1}", fig(per_min(before.sent, after.sent))));
@@ -1299,6 +1586,10 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     row(&mut requests, &cells);
     let fakes = float(u64::try_from(totals.len()).unwrap_or(u64::MAX));
     let mean_requests = fig(totals.iter().sum::<f64>() / fakes);
+    let on_screen = t1
+        .requests
+        .first()
+        .map_or("no fake", |fake| fake.id.as_str());
 
     // What reached the UI, by kind, while shown and while hidden.
     let mut kinds = String::new();
@@ -1313,9 +1604,11 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         ],
     );
     row(&mut kinds, &vec!["---".to_string(); 5]);
-    // Per minute and KB per minute, shown then hidden: everything, and the events alone.
+    // Per minute and KB per minute, shown then hidden: everything, the events alone, the
+    // replies to the Dashboard's asks alone, and both.
     let mut sent = [0.0; 4];
     let mut events = [0.0; 4];
+    let mut replies = [0.0; 4];
     for kind in Kind::ALL {
         let i = kind.index();
         let mut cells = vec![format!("`{}`", kind.name())];
@@ -1328,9 +1621,16 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
             let size = fig(float(b.bytes[i].saturating_sub(a.bytes[i])) / 1000.0 / half_min);
             sent[2 * half] += count;
             sent[2 * half + 1] += size;
-            if !matches!(kind, Kind::Logs) {
-                events[2 * half] += count;
-                events[2 * half + 1] += size;
+            let into = if kind.is_event() {
+                Some(&mut events)
+            } else if kind.is_reply() {
+                Some(&mut replies)
+            } else {
+                None
+            };
+            if let Some(into) = into {
+                into[2 * half] += count;
+                into[2 * half + 1] += size;
             }
             cells.extend([format!("{count:.1}"), format!("{size:.1}")]);
         }
@@ -1339,6 +1639,13 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     let mut cells = vec!["total".to_string()];
     cells.extend(sent.iter().map(|total| format!("**{total:.1}**")));
     row(&mut kinds, &cells);
+    let both: [f64; 4] = std::array::from_fn(|i| events[i] + replies[i]);
+    let halves = |x: [f64; 4]| {
+        format!(
+            "shown {:.1}/min, {:.1} KB/min; hidden {:.1}/min, {:.1} KB/min",
+            x[0], x[1], x[2], x[3]
+        )
+    };
 
     let figures_table = [
         (
@@ -1381,22 +1688,21 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         ),
         (
             "Requests to each fake",
-            format!("{mean_requests:.1}/min (mean)"),
-        ),
-        (
-            "Events and log batches to the UI",
             format!(
-                "shown {:.1}/min, {:.1} KB/min; hidden {:.1}/min, {:.1} KB/min",
-                sent[0], sent[1], sent[2], sent[3]
+                "{mean_requests:.1}/min (mean); `{on_screen}`, the node on screen, \
+                 {on_screen_shown:.1}/min while shown"
             ),
         ),
         (
-            "Events alone, log batches left out",
-            format!(
-                "shown {:.1}/min, {:.1} KB/min; hidden {:.1}/min, {:.1} KB/min",
-                events[0], events[1], events[2], events[3]
-            ),
+            "Sent to the UI in all: events, replies and log batches",
+            halves(sent),
         ),
+        ("Events alone", halves(events)),
+        (
+            "Replies to the Dashboard's asks: `get_node_peers` every 15 s, `get_series` every 30 s",
+            halves(replies),
+        ),
+        ("Events and replies, log batches left out", halves(both)),
         ("Log lines delivered while shown", format!("{lines:.1}/min")),
         (
             "Log batcher wakeups with nothing to send, while shown",
@@ -1505,6 +1811,7 @@ fn counted(at: Instant, requests: &[(&str, u64)], sent: u64) -> Snapshot {
         phases: 0,
         lines: 0,
         idle_ticks: 0,
+        failed_asks: 0,
         read_micros: 0,
         reads: 0,
         loadavg: String::new(),
@@ -1523,16 +1830,26 @@ fn counted(at: Instant, requests: &[(&str, u64)], sent: u64) -> Snapshot {
     }
 }
 
+/// `snapshot` once the Dashboard asked for the node's peer list and its series: a
+/// `getpeerinfo` and a `get_series` reply counted.
+fn asked(mut snapshot: Snapshot) -> Snapshot {
+    snapshot.requests[0].counts.insert("getpeerinfo".into(), 1);
+    snapshot.requests[0].sent += 1;
+    snapshot.events[Kind::Series.index()] = 1;
+    snapshot
+}
+
 #[test]
 fn a_run_that_fails_its_checks_appends_nothing() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a folder");
     let out = dir.path().join("evidence.md");
     let now = Instant::now();
     let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
+    let tm = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)], 6));
 
     // The metrics poll stopped, a figure came out NaN and a payload did not serialize.
     let stalled = counted(now, &[("getblockchaininfo", 5), ("metrics", 2)], 7);
-    let found = problems(&t0, &stalled, &[1.0, f64::NAN], 1);
+    let found = problems(&t0, &tm, &stalled, &[1.0, f64::NAN], 1);
     assert_eq!(
         found,
         [
@@ -1546,12 +1863,35 @@ fn a_run_that_fails_its_checks_appends_nothing() {
     assert!(!out.exists(), "nothing was written");
 
     let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
-    let found = problems(&t0, &polled, &[1.0, 2.5], 0);
+    let found = problems(&t0, &tm, &polled, &[1.0, 2.5], 0);
     assert!(found.is_empty(), "{found:?}");
     append_report("a table", &found, Some(&out)).expect("a valid run is appended");
     assert_eq!(
         std::fs::read_to_string(&out).expect("the report"),
         "a table\n"
+    );
+}
+
+#[test]
+fn a_shown_half_without_the_dashboards_asks_is_not_fair() {
+    let now = Instant::now();
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
+    let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    // Neither the peer list nor the series were asked for while shown.
+    let silent = counted(now, &[("getblockchaininfo", 4), ("metrics", 2)], 6);
+    assert_eq!(
+        problems(&t0, &silent, &polled, &[], 0),
+        [
+            "zebrad-mainnet got no getpeerinfo request while shown",
+            "the Dashboard got no get_series reply while shown",
+        ],
+    );
+    // An ask that failed brought the backend's error, not what the UI draws.
+    let mut failed = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    failed.failed_asks = 1;
+    assert_eq!(
+        problems(&t0, &asked(silent), &failed, &[], 0),
+        ["the Dashboard's asks that failed: 1"],
     );
 }
 
@@ -1598,16 +1938,17 @@ fn the_log_files_write_syscalls_are_counted_apart() {
     // A window without the writers, or with others at its end, is not a fair measurement.
     let now = Instant::now();
     let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
+    let tm = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)], 6));
     let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
     t1.writers = BTreeMap::from([(2, WriterIo::default())]);
     assert_eq!(
-        problems(&t0, &t1, &[], 0),
+        problems(&t0, &tm, &t1, &[], 0),
         ["a log-file writer thread started or ended in the window"],
     );
     let mut t0 = t0;
     t0.writers.clear();
     assert_eq!(
-        problems(&t0, &t1, &[], 0),
+        problems(&t0, &tm, &t1, &[], 0),
         ["no `zebrad-log-writer` thread was found, so the log files' writes are not counted"],
     );
 }
@@ -1622,21 +1963,32 @@ fn writer(syscw: u64, wchar: u64) -> BTreeMap<u32, WriterIo> {
 fn verdicts(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec<(String, bool)> {
     let start = Instant::now();
     let shown = Duration::from_secs(300);
-    // Ten minutes at eight requests a minute, as Zeal polls a node.
+    // Ten minutes at eight requests a minute, as Zeal polls a node, and its peer list four
+    // times a minute while it is on screen in a shown window.
     let mut t0 = counted(start, &[("getblockchaininfo", 10), ("metrics", 2)], 12);
     let mut tm = counted(
         start + shown,
-        &[("getblockchaininfo", 40), ("metrics", 12)],
-        52,
+        &[
+            ("getblockchaininfo", 40),
+            ("metrics", 12),
+            ("getpeerinfo", 20),
+        ],
+        72,
     );
     let mut t1 = counted(
         start + 2 * shown,
-        &[("getblockchaininfo", 70), ("metrics", 22)],
-        92,
+        &[
+            ("getblockchaininfo", 70),
+            ("metrics", 22),
+            ("getpeerinfo", 20),
+        ],
+        112,
     );
-    // A tick every 5 s while shown, then none.
+    // A tick every 5 s while shown, then none; the series' seven replies every 30 s.
     tm.events[Kind::Tick.index()] = 60;
     t1.events[Kind::Tick.index()] = 60;
+    tm.events[Kind::Series.index()] = 70;
+    t1.events[Kind::Series.index()] = 70;
     // One write a second, of 20 KB.
     t1.writers = writer(600, 12_000_000);
     // Zeal's row as getrusage, give or take a clock tick.
@@ -1671,10 +2023,10 @@ fn missed(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec<S
 #[test]
 fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     let all = verdicts(|_, _, _| ());
-    assert_eq!(all.len(), 7, "{all:?}");
+    assert_eq!(all.len(), 8, "{all:?}");
     assert!(missed(|_, _, _| ()).is_empty(), "{all:?}");
 
-    // 17 requests a minute to a node that syncs, 90 more than Zeal counted.
+    // 26 requests a minute while hidden to a node that syncs, 90 more than Zeal counted.
     let more = missed(|_, _, t1| {
         t1.requests[0].counts.insert("getinfo".into(), 90);
     });
@@ -1685,16 +2037,46 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
             "Zeal's count of its requests to each fake (`NodeHandle.requests`)",
         ]
     );
-    // 12 a minute is too many at the tip, not while syncing.
+    // 16 a minute is too many at the tip, not while syncing.
     let at_tip = |synced: bool| {
         missed(move |_, _, t1| {
             t1.requests[0].counts.insert("getinfo".into(), 40);
-            t1.requests[0].sent = 132;
+            t1.requests[0].sent = 152;
             t1.requests[0].synced = synced;
         })
     };
     assert!(at_tip(false).is_empty());
     assert_eq!(at_tip(true), ["Requests to `zebrad-mainnet`"]);
+    // The node on screen: Zeal's ten polls a minute and its peer list four times make 14,
+    // under the syncing limit, over the synced one; the hidden half's 10 do not dilute them.
+    let on_screen = |synced: bool| {
+        missed(move |_, tm, t1| {
+            for (snapshot, each, sent) in [(&mut *tm, 5, 82), (&mut *t1, 10, 132)] {
+                for key in ["getinfo", "getmempoolinfo"] {
+                    snapshot.requests[0].counts.insert(key.into(), each);
+                }
+                snapshot.requests[0].sent = sent;
+            }
+            tm.requests[0].synced = synced;
+        })
+    };
+    assert!(on_screen(false).is_empty());
+    assert_eq!(on_screen(true), ["Requests to `zebrad-mainnet`"]);
+
+    // The peer list: four a minute and one more, while shown, and none while hidden.
+    let peers = "`getpeerinfo`: the peer list of the node on screen, while shown";
+    let asked_hidden = missed(|_, _, t1| {
+        t1.requests[0].counts.insert("getpeerinfo".into(), 21);
+        t1.requests[0].sent = 113;
+    });
+    assert_eq!(asked_hidden, [peers]);
+    let five_a_minute = missed(|_, tm, t1| {
+        for (snapshot, sent) in [(&mut *tm, 77), (&mut *t1, 117)] {
+            snapshot.requests[0].counts.insert("getpeerinfo".into(), 25);
+            snapshot.requests[0].sent = sent;
+        }
+    });
+    assert_eq!(five_a_minute, [peers]);
 
     // A tick more than one every 5 s, unless a phase changed meanwhile.
     let ticks = |phases: u64| {
@@ -1709,9 +2091,18 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     assert!(ticks(1).is_empty());
 
     // Anything but a status while hidden.
-    for kind in [Kind::Tick, Kind::Herd, Kind::Logs] {
+    for kind in [
+        Kind::Tick,
+        Kind::Herd,
+        Kind::Logs,
+        Kind::Peers,
+        Kind::Series,
+    ] {
         let found = missed(|_, _, t1| t1.events[kind.index()] += 1);
-        assert_eq!(found, ["Ticks, herd events and log batches while hidden"]);
+        assert_eq!(
+            found,
+            ["Ticks, herd events, log batches and replies to the Dashboard while hidden"]
+        );
     }
     assert!(missed(|_, _, t1| t1.events[Kind::Status.index()] += 3).is_empty());
 

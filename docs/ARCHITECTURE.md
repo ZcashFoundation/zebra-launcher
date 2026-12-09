@@ -1342,33 +1342,39 @@ one every 10 s:
 
 | Cost | Before | Now | Target |
 | --- | --- | --- | --- |
-| Backend CPU, quiet nodes | 0.32 % of a core | 0.08 % | ≤0.3 %: met |
-| Backend CPU, busy nodes | 0.93 % | 0.62 % (0.64 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
-| Backend RSS, busy nodes | 28.6 MB | 12.1 MB, the launcher core alone: a test process without Tauri, GTK or the webview | ≤60 MB: not measured here |
-| Requests to each node | 53.7 a minute | 10.0, all counted on `NodeHandle.requests` | ≤16 syncing, ≤11 synced |
+| Backend CPU, quiet nodes | 0.32 % of a core | 0.07 % | ≤0.3 %: met |
+| Backend CPU, busy nodes | 0.93 % | 0.63 % (0.65 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
+| Backend RSS, busy nodes | 28.6 MB | 13.6 MB, the launcher core alone: a test process without Tauri, GTK or the webview | ≤60 MB: not measured here |
+| Requests to each node | 53.7 a minute | 10.0; the node on screen 14.0 while its Dashboard is shown (its peer list, 4 a minute); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: the node on screen, at 14, would miss it while shown |
 | `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
-| Events to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.8 ticks a minute, 0.07 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
+| Events and replies to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.4 ticks, 3.9 peer lists and 13.8 series replies a minute, 0.08 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
 | Anything to the UI while hidden | as when shown | nothing | nothing |
-| Log lines to the UI, busy nodes | every node's, 4,694 a minute | the shown node's, 1,125 a minute | one node's |
+| Log lines to the UI, busy nodes | every node's, 4,694 a minute | the shown node's, 1,116 a minute | one node's |
 | Log batcher wakeups with nothing to send, quiet nodes | 2,376 a minute | 0 | 0 |
 | Write syscalls to the node log files, busy nodes | 4,695 a minute, one per line | 240 a minute, one a second per node | ≤1 a second per node |
-| Write syscalls in all, quiet nodes | 384 a minute | 104 a minute | — |
-| History files | none | 1.84 to 1.86 MB a day per series, 2.0 MB for the largest | ≤1.8 MB a day per series: **missed** |
+| Write syscalls in all, quiet nodes | 384 a minute | 110 a minute | — |
+| History files | none | 1.85 to 1.86 MB a day per series, 2.0 MB for the largest | ≤1.8 MB a day per series: **missed** |
 
 The busy nodes are the fakes of the workload the target is set for (a 50 ms heartbeat), and
 there the backend takes twice the ≤0.3 % target. Hiding the window barely lowers it, and the
-quiet run, whose nodes differ only in how much they log, takes 0.08 %: the cost is in each log
+quiet run, whose nodes differ only in how much they log, takes 0.07 %: the cost is in each log
 line's way through the backend, from the node's pipe to its ring and its file, about 65 µs a
 line at 80 lines a second, not in what reaches the UI. The hour beside a real zebrad adds to
-that load, so the target is likely missed there too. The busy nodes' log, at 20 lines a
-second, adds 0.36 MB a minute to the UI while its page is shown. The history's rows came out
-larger than the 170 B its target assumed
-([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)). Not measured here: the
-webview (no WebKitGTK on the host; its target is ≤1 % of a core on the Overview and ≤0.1 %
-hidden), the backend over an hour beside a real zebrad, the share of the backend's CPU and
-memory that Tauri, GTK, the tray and the updater take, which the test process does not load
-(the ≤60 MB target is for Zeal's row of the real app, which on Linux counts the WebKitGTK
-helpers too), and the scan on a host with thousands of processes.
+that load, so the target is likely missed there too.
+
+The Dashboard asks for the node it shows: its peer list every 15 s and its stored history
+every 30 s. The peer list takes that node from Zeal's 10 requests a minute to 14 while the
+page is shown, above the ≤11 a synced node is allowed: the target's arithmetic counts only
+the polls. The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while
+its page is shown. The fakes share one tip, so the herd's block hash probes of nodes at
+different heights are not in these figures. The history's rows came out larger than the
+170 B its target assumed ([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)).
+
+Not measured here: the webview (no WebKitGTK on the host; its target is ≤1 % of a core on
+the Overview and ≤0.1 % hidden), the backend over an hour beside a real zebrad, the share of
+the backend's CPU and memory that Tauri, GTK, the tray and the updater take, which the test
+process does not load (the ≤60 MB target is for Zeal's row of the real app, which on Linux
+counts the WebKitGTK helpers too), and the scan on a host with thousands of processes.
 
 ## Decisions
 

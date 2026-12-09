@@ -726,8 +726,8 @@ in [ARCHITECTURE.md](ARCHITECTURE.md#footprint).
 | | Now | Before |
 | --- | --- | --- |
 | `/proc` reads | one scan per 5 s for every node and Zeal: 1.5 ms | a scan per node: four per 5 s, 2.9 ms |
-| Zeal's row against `getrusage(RUSAGE_SELF)` over 605 s | 3.75 against 3.76 CPU-seconds; 13,087 KB written against 13,087 KB | no row |
-| History files, six series (four nodes, Zeal, the computer) | 7.5 KB a minute in all; 180 to 182 B a row on average and 195 B in the largest series, so 1.84 to 1.86 MB a day per series and 2.0 MB for the largest, at 10,224 rows a day | none |
+| Zeal's row against `getrusage(RUSAGE_SELF)` over 605 s | 3.79 against 3.79 CPU-seconds; 13,107 KB written against 13,107 KB | no row |
+| History files, six series (four nodes, Zeal, the computer) | 7.4 to 7.5 KB a minute in all; 181 to 182 B a row on average and 193 to 195 B in the largest series, so 1.85 to 1.86 MB a day per series and 2.0 MB for the largest, at 10,224 rows a day | none |
 
 The rows came out larger than the 170 B the 1.8 MB a day estimate assumed. On a host with
 2,600 processes one scan took 11 ms ([Open questions](#open-questions), phase 2), so the hub's
