@@ -270,6 +270,21 @@ pub fn volume_fresh(volume: &VolumeUsage, now: SystemTime) -> bool {
     now.duration_since(volume.measured_at).unwrap_or_default() <= VOLUME_GAP
 }
 
+/// How often the backend reads each data folder's volume (`VOLUME_INTERVAL` in launcher-core).
+const VOLUME_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a volume reading taken at `next`, in a sample after one whose reading was taken at
+/// `last`, is that reading again. The samples carry a reading until the next one, with its
+/// time. A volume that holds several nodes' data folders has the newest of their reads, so when
+/// a folder leaves the list or its read fails, it falls back to another folder's read of the
+/// same round, a little older: less than [`VOLUME_INTERVAL`] older counts as the same reading.
+/// One further back is a new reading, after the wall clock stepped back, which an episode
+/// takes for a gap.
+fn same_reading(last: SystemTime, next: SystemTime) -> bool {
+    last.duration_since(next)
+        .is_ok_and(|back| back < VOLUME_INTERVAL)
+}
+
 /// The share of a computer's memory available: `None` without the figure.
 pub fn available_share(machine: &MachineResources) -> Option<f64> {
     let available = machine.memory_available_bytes?;
@@ -351,8 +366,12 @@ impl MachineHistory {
                     .let_go
                     .entry(node.clone())
                     .or_insert_with(|| LetGo::new(&volume.label, free.len()));
-                // The samples carry a reading for 60 s.
-                if gone.measured_at == Some(volume.measured_at) {
+                // The samples carry a reading for 60 s ([`same_reading`]).
+                if gone.label == volume.label
+                    && gone
+                        .measured_at
+                        .is_some_and(|last| same_reading(last, volume.measured_at))
+                {
                     continue;
                 }
                 // Its data folder moved to another volume ([`Self::current_volume_readings`]).
@@ -414,19 +433,25 @@ impl MachineHistory {
             (Some(gone), Some(index)) => (gone.folds[index], gone.measured_at),
             _ => (EpisodeFold::default(), None),
         };
-        // Only the oldest reading kept can be the newest let go, carried across.
+        // The oldest samples kept may still carry the newest reading let go, or a shared
+        // volume's fallback from it: each reading counts once, as in the fold once these
+        // samples are let go ([`same_reading`]).
+        let mut last = after;
         for volume in &readings[start..] {
-            if after != Some(volume.measured_at) {
+            if last.is_none_or(|last| !same_reading(last, volume.measured_at)) {
                 condition.step(&mut fold, volume);
+                last = Some(volume.measured_at);
             }
         }
         fold.episode()
     }
 
     /// The readings of the volume that holds `node`'s data folder, in the order of the
-    /// samples: one per reading, though the samples carry each for 60 s. After the wall clock
-    /// stepped back, the first samples dated after the step still carry the reading from
-    /// before it: the readings then go back in time, which the episodes take for a gap.
+    /// samples: one per reading, though the samples carry each for 60 s and a volume shared
+    /// with other nodes may fall back to an older read of the same round ([`same_reading`]).
+    /// After the wall clock stepped back, the first samples dated after the step still carry
+    /// the reading from before it: the readings then go back in time, which the episodes take
+    /// for a gap.
     pub fn volume_readings(&self, node: &NodeId) -> Vec<&VolumeUsage> {
         let mut readings: Vec<&VolumeUsage> = Vec::new();
         for volume in self
@@ -434,10 +459,9 @@ impl MachineHistory {
             .iter()
             .filter_map(|sample| sample.volume_of(node))
         {
-            if readings
-                .last()
-                .is_none_or(|last| last.measured_at != volume.measured_at)
-            {
+            if readings.last().is_none_or(|last| {
+                last.label != volume.label || !same_reading(last.measured_at, volume.measured_at)
+            }) {
                 readings.push(volume);
             }
         }
@@ -726,6 +750,81 @@ mod tests {
         history.push(&memory(685, 0.6));
         assert_eq!(history.episode(out).map(|e| e.since), Some(at(565)));
         assert_eq!(history.episode(low).map(|e| e.since), Some(at(565)));
+    }
+
+    /// Review of bugs-deferred row 12's fix: two nodes keep their data on one volume, which has
+    /// the newest of their folders' reads. When one folder leaves the list (its node was
+    /// removed) or its read fails, the volume falls back to the other folder's read of the same
+    /// round, a few ms older. The episodes took that reading for a clock step back: a disk-low
+    /// episode of an hour was counted from it, and again when its sample was let go. A reading
+    /// less than a read interval before the one before it is the same reading.
+    #[test]
+    fn a_shared_volumes_slightly_older_reading_is_the_same_reading() {
+        let low = FreeBelow {
+            bytes: 2_000,
+            share: None,
+            sustain: Duration::from_secs(60),
+            margin: 1_000,
+        };
+        let a = NodeId::new("zebrad-mainnet").unwrap();
+        let b = NodeId::new("zebrad-testnet").unwrap();
+        // A sample at `secs` with the volume's reading taken at `measured`, for `nodes`.
+        let read = |secs: u64, measured: SystemTime, nodes: &[&NodeId]| MachineResources {
+            volumes: vec![VolumeUsage {
+                label: "/".into(),
+                total_bytes: 1_000_000,
+                free_bytes: 1_400,
+                nodes: nodes.iter().map(|&node| node.clone()).collect(),
+                measured_at: measured,
+            }],
+            ..sample(secs, None)
+        };
+        // Every minute A's folder is read, and B's 5 ms later: the volume has B's reading.
+        let a_read = |secs: u64| at(secs / 60 * 60);
+        let b_read = |secs: u64| a_read(secs) + Duration::from_millis(5);
+        let mut history = MachineHistory::following(&[], &[low]);
+        for secs in (0..=3600).step_by(5) {
+            history.push(&read(secs, b_read(secs), &[&a, &b]));
+        }
+        let since = history.free_episode(&a, low).map(|e| e.since);
+        assert_eq!(since, Some(b_read(0)));
+        // B is removed: the volume has A's reading of the same round.
+        for secs in (3605..=3655).step_by(5) {
+            history.push(&read(secs, a_read(secs), &[&a]));
+        }
+        assert_eq!(history.free_episode(&a, low).map(|e| e.since), since);
+        let newest = |history: &MachineHistory| {
+            history
+                .volume_readings(&a)
+                .last()
+                .map(|volume| volume.measured_at)
+        };
+        assert_eq!(newest(&history), Some(b_read(3600)), "the same reading");
+        // A's next read is a new one.
+        for secs in (3660..=3720).step_by(5) {
+            history.push(&read(secs, a_read(secs), &[&a]));
+        }
+        assert_eq!(newest(&history), Some(a_read(3720)));
+        assert_eq!(history.free_episode(&a, low).map(|e| e.since), since);
+        // Once the samples of the fallback are let go, the fold carried past them took it for
+        // the same reading too.
+        let end = 3720 + 5 * MAX_SAMPLES as u64;
+        for secs in (3725..=end).step_by(5) {
+            history.push(&read(secs, a_read(secs), &[&a]));
+        }
+        assert_eq!(history.samples.front().map(|s| s.at), Some(at(3725)));
+        assert_eq!(history.free_episode(&a, low).map(|e| e.since), since);
+
+        // A reading a read interval or more before the one before it is a new one: the clock
+        // stepped back.
+        let readings = |back: u64| {
+            let mut history = MachineHistory::default();
+            history.push(&read(0, at(600), &[&a]));
+            history.push(&read(5, at(600 - back), &[&a]));
+            history.volume_readings(&a).len()
+        };
+        assert_eq!(readings(59), 1);
+        assert_eq!(readings(60), 2);
     }
 
     #[test]

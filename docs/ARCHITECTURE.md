@@ -896,9 +896,12 @@ delta or episode spans the step, as in the stored history, whose first row after
 starts with a gap. The peer lists, which the Dashboard asks for one at a time, start again
 from a list asked for before the newest. The computer's history first lets its samples go
 into the episodes it carries, which take a reading dated before the one before it for a gap,
-as they take a sleep. The resource history drops only the samples dated after the new one:
-its rates take no interval, and its memory mean no sample, from more than their span of the
-run's own clock before the newest sample, so a minute after a step is still one minute.
+as they take a sleep; a volume reading only when it is a read interval (60 s) or more
+before, since a volume that holds several nodes' folders falls back to another folder's
+slightly older read when a folder leaves the list or its read fails. The resource history
+drops only the samples dated after the new one: its rates take no interval, and its memory
+mean no sample, from more than their span of the run's own clock before the newest sample,
+so a minute after a step is still one minute.
 
 **Health verdict.** `ui/src/health.rs` folds the status, the latest statistics, both
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a

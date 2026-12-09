@@ -2260,8 +2260,13 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      and go once none of them is in a run or an episode, as the readings kept then say all
      there is.
      `MachineHistory` also gains `latest`, `volume_readings(node)` (one per reading, though
-     the samples carry each for 60 s), `current_volume_readings(node)` (the newest run of
-     them with one label, for rules 19 and 21) and `any_between` for the exit sentences.
+     the samples carry each for 60 s; a reading of the same volume less than 60 s older than
+     the one before is that reading again, as a shared volume falls back to another folder's
+     read of the same round when a folder leaves the list or its read fails, and only one
+     further back is a clock step, which the episodes take for a gap),
+     `current_volume_readings(node)` (the newest run of them with one label, for rules 19
+     and 21) and `any_between` for the exit sentences. The folds carried past the samples let
+     go count a reading once by the same rule.
    - Rule 20 checks the computer sample's age, as designed. Rules 19 and 21, the Disk tile,
      the card's footer (and Copy summary's computer line) and the exit's disk sentence leave
      out a volume reading more than `VOLUME_GAP` (90 s) old (`volume_fresh`), since a folder
