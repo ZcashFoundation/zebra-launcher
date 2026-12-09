@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, PeerInfo, Phase, eos_within,
+    metrics::names,
 };
 use leptos::{prelude::*, task::spawn_local};
 
@@ -32,7 +33,7 @@ use crate::{
     },
     format::{local_date_short, relative, thousands},
     health::{HealthInput, ResourceInput, Verdict, health_verdict},
-    metrics_history::{MetricsHistory, names},
+    metrics_history::MetricsHistory,
     node_state::NodeState,
     stats_history::{Field, Sample},
 };

@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeStats, Phase, RecoveryAction,
     RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateState, eos_within,
+    UpdateState, eos_within, metrics::names,
 };
 pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
 pub use resources::{ResourceInput, machine_history, memory_carrier};
@@ -25,7 +25,7 @@ use crate::{
         rough_duration, thousands,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
-    metrics_history::{MetricsHistory, names},
+    metrics_history::MetricsHistory,
     stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
 };
 

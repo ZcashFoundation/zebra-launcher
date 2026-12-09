@@ -756,8 +756,8 @@ the tip, the last height change and how long the peer count has been low, and wh
 lists of the current run cover the last 15 minutes without an inbound peer: lists at most
 30 s apart from one at or before that time up to now, none with an inbound peer (two lists
 far apart, from two visits to the Dashboard, cover nothing between them). `ui/src/metrics_history.rs` holds every
-`MetricsSnapshot` reduced to the families the page derives series from (`KEPT_FAMILIES`:
-disk and memory bytes, the network byte counters, ready and unready peers, downloads in
+`MetricsSnapshot` reduced to the families the page derives series from (`KEPT_FAMILIES` in
+`launcher_types::metrics`: disk and memory bytes, the network byte counters, ready and unready peers, downloads in
 flight, the checkpoint height and so on; 4 h of 10 s snapshots), the newest kept whole for
 the one-off gauges. `ui/src/resource_history.rs` holds the samples of the node's process tree
 (4 h of 5 s samples, the newest minute with their process lists) and answers the one-minute
