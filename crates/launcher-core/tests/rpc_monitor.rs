@@ -22,10 +22,11 @@ use tokio::{
 
 const T: Duration = Duration::from_secs(20);
 
-/// A running fake-zebrad with its RPC server.
+/// A running fake-zebrad with its RPC server and metrics endpoint.
 struct Fake {
     child: Child,
     addr: SocketAddr,
+    metrics_addr: SocketAddr,
     cookie_file: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -42,7 +43,10 @@ async fn spawn_fake_with(env: &[(&str, &str)]) -> Fake {
     let cookie_dir_toml = toml_edit::Value::from(cookie_dir.to_str().expect("utf-8 tempdir"));
     std::fs::write(
         &config,
-        format!("[rpc]\nlisten_addr = \"127.0.0.1:0\"\ncookie_dir = {cookie_dir_toml}\n"),
+        format!(
+            "[rpc]\nlisten_addr = \"127.0.0.1:0\"\ncookie_dir = {cookie_dir_toml}\n\n\
+             [metrics]\nendpoint_addr = \"127.0.0.1:0\"\n"
+        ),
     )
     .expect("write config");
 
@@ -59,15 +63,23 @@ async fn spawn_fake_with(env: &[(&str, &str)]) -> Fake {
         .spawn()
         .expect("fake-zebrad spawns");
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-    let addr = timeout(T, async {
+    let (addr, metrics_addr) = timeout(T, async {
+        let parse = |addr: &str| addr.trim().parse::<SocketAddr>().expect("a socket address");
+        // The metrics line comes first.
+        let mut metrics_addr = None;
         loop {
             let line = lines
                 .next_line()
                 .await
                 .expect("stdout is readable")
                 .expect("fake-zebrad printed the RPC line before exiting");
+            if let Some((_, addr)) = line.split_once("Opened metrics endpoint at ") {
+                metrics_addr = Some(parse(addr));
+            }
             if let Some((_, addr)) = line.split_once("Opened RPC endpoint at ") {
-                return addr.trim().parse::<SocketAddr>().expect("a socket address");
+                let metrics_addr =
+                    metrics_addr.expect("the fake prints its metrics line before its RPC line");
+                return (parse(addr), metrics_addr);
             }
         }
     })
@@ -77,9 +89,11 @@ async fn spawn_fake_with(env: &[(&str, &str)]) -> Fake {
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
 
     assert_ne!(addr.port(), 0, "the bound port is printed");
+    assert_ne!(metrics_addr.port(), 0, "the bound port is printed");
     Fake {
         child,
         addr,
+        metrics_addr,
         cookie_file: cookie_dir.join(".cookie"),
         _dir: dir,
     }
@@ -438,14 +452,20 @@ async fn monitor_follows_the_supervisor_status() {
     assert!(closed.is_err(), "the monitor task ended");
 }
 
-/// How often the fake answered `getdeprecationinfo`.
-async fn deprecation_calls(fake: &Fake) -> u64 {
+/// What the fake counted so far (`fakegetcallcounts`).
+async fn call_counts(fake: &Fake) -> Value {
     let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
-    let counts: Value = timeout(T, client.call("fakegetcallcounts", json!([])))
+    timeout(T, client.call("fakegetcallcounts", json!([])))
         .await
         .expect("in time")
-        .expect("call counts");
-    counts["getdeprecationinfo"].as_u64().expect("count")
+        .expect("call counts")
+}
+
+/// How often the fake answered `getdeprecationinfo`.
+async fn deprecation_calls(fake: &Fake) -> u64 {
+    call_counts(fake).await["getdeprecationinfo"]
+        .as_u64()
+        .expect("count")
 }
 
 /// Starts a monitor that polls `fake` every 100 ms with hourly EOS checks.
@@ -583,4 +603,65 @@ async fn a_wrong_cookie_is_refused_by_401_or_by_closing() {
         .expect("in time")
         .expect("the right cookie still gets answers");
     assert_eq!(info["blocks"], 2_500_000);
+}
+
+/// Beside the six methods, `fakegetcallcounts` counts the metrics pages served, the requests
+/// refused for their cookie (answered `401` or closed) and the calls of unknown methods, but not
+/// its own calls.
+#[tokio::test]
+async fn the_fake_counts_metrics_pages_and_refused_requests() {
+    let fake = spawn_fake().await;
+    let http = reqwest::Client::new();
+    for _ in 0..2 {
+        let page = timeout(T, async {
+            http.get(format!("http://{}/metrics", fake.metrics_addr))
+                .send()
+                .await?
+                .error_for_status()?
+                .text()
+                .await
+        })
+        .await
+        .expect("in time")
+        .expect("the metrics page");
+        assert!(page.contains("zcash_chain_verified_block_total"), "{page}");
+    }
+    let refused = raw_request(fake.addr, Some("Basic d3Jvbmc6Y29va2ll")).await;
+    assert!(
+        String::from_utf8_lossy(&refused).starts_with("HTTP/1.1 401"),
+        "{}",
+        String::from_utf8_lossy(&refused)
+    );
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    let unknown = timeout(T, client.call::<Value>("nosuchmethod", json!([])))
+        .await
+        .expect("in time");
+    assert!(
+        matches!(unknown, Err(RpcError::Rpc { code: -32601, .. })),
+        "{unknown:?}"
+    );
+
+    let counts = call_counts(&fake).await;
+    assert_eq!(counts["metrics"], 2, "{counts}");
+    assert_eq!(counts["unauthorized"], 1, "{counts}");
+    assert_eq!(counts["unknown"], 1, "{counts}");
+    // The refused request never reached its method.
+    assert_eq!(counts["getinfo"], 0, "{counts}");
+    assert_eq!(
+        call_counts(&fake).await,
+        counts,
+        "its own calls are not counted"
+    );
+
+    // A refusal by closing the connection counts too, with or without a cookie.
+    let closing = spawn_fake_with(&[("FAKE_ZEBRAD_MODE", "close-on-wrong-cookie")]).await;
+    assert!(raw_request(closing.addr, None).await.is_empty());
+    assert!(
+        raw_request(closing.addr, Some("Basic d3Jvbmc6Y29va2ll"))
+            .await
+            .is_empty()
+    );
+    let counts = call_counts(&closing).await;
+    assert_eq!(counts["unauthorized"], 2, "{counts}");
+    assert_eq!(counts["metrics"], 0, "{counts}");
 }

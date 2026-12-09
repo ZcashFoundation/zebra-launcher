@@ -65,7 +65,7 @@
 //! network upgrades, eight peers with user agents and ping times),
 //! `getblockhash` with a hash derived from the height up to its tip
 //! (`fake/chain.rs`) and zebrad's `-8` above it,
-//! `fakegetcallcounts` with the number of calls per method so far, and
+//! `fakegetcallcounts` with what the fake counted so far (below), and
 //! `-32601` to anything else.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
 //! calls fail with the JSON-RPC error code in
@@ -78,6 +78,16 @@
 //! key it only prints the line, with zebrad's default address. When the
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
+//!
+//! `fakegetcallcounts` answers an object with one count per key, since the
+//! start; its own calls are not counted:
+//!
+//! | key | counts |
+//! |---|---|
+//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash` | the calls of that method |
+//! | `metrics` | `GET /metrics` requests on the metrics endpoint |
+//! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
+//! | `unknown` | calls of any other method, answered `-32601` |
 //!
 //! When the config sets `rpc.lightwalletd_listen_addr`, the fake binds it as
 //! zebrad's light wallet endpoint, prints the `Opened lightwalletd gRPC
@@ -769,6 +779,7 @@ async fn serve_metrics(stream: TcpStream) -> std::io::Result<()> {
         }
     }
     let (status, body) = if is_metrics {
+        METRICS_PAGES.fetch_add(1, Ordering::Relaxed);
         ("200 OK", METRICS_PAGE)
     } else {
         ("404 Not Found", "")
@@ -876,12 +887,14 @@ async fn serve_connection(
 
     let wrong_cookie = expected_auth.is_some() && authorization != expected_auth;
     if wrong_cookie && close_on_wrong_cookie {
+        UNAUTHORIZED.fetch_add(1, Ordering::Relaxed);
         // zebrad 7.0.0 drops the connection without an HTTP answer.
         return Ok(());
     }
     let (status, body) = if content_length > MAX_BODY {
         ("413 Payload Too Large", String::new())
     } else if wrong_cookie {
+        UNAUTHORIZED.fetch_add(1, Ordering::Relaxed);
         ("401 Unauthorized", String::new())
     } else {
         let mut body = vec![0; content_length];
@@ -908,6 +921,12 @@ const METHODS: [&str; 6] = [
 
 /// How often each of [`METHODS`] was called.
 static CALL_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `GET /metrics` requests on the metrics endpoint.
+static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Requests refused for a wrong or missing cookie, by a `401` or by closing the connection.
+static UNAUTHORIZED: AtomicU64 = AtomicU64::new(0);
+/// Calls of a method the fake does not answer.
+static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
 /// Answers one JSON-RPC request body.
 fn handle_rpc(body: &[u8]) -> Value {
@@ -917,9 +936,16 @@ fn handle_rpc(body: &[u8]) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "fakegetcallcounts" {
+        let others = [
+            ("metrics", &METRICS_PAGES),
+            ("unauthorized", &UNAUTHORIZED),
+            ("unknown", &UNKNOWN),
+        ];
         let counts: serde_json::Map<String, Value> = METHODS
             .iter()
+            .copied()
             .zip(&CALL_COUNTS)
+            .chain(others)
             .map(|(m, c)| (m.to_string(), json!(c.load(Ordering::Relaxed))))
             .collect();
         return json!({ "jsonrpc": "2.0", "id": id, "result": counts });
@@ -945,11 +971,14 @@ fn handle_rpc(body: &[u8]) -> Value {
             }
             json!({ "jsonrpc": "2.0", "id": id, "result": canned(method) })
         }
-        None => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": "Method not found" },
-        }),
+        None => {
+            UNKNOWN.fetch_add(1, Ordering::Relaxed);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" },
+            })
+        }
     }
 }
 
