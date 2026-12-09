@@ -729,9 +729,12 @@ in [ARCHITECTURE.md](ARCHITECTURE.md#footprint).
 | --- | --- | --- |
 | `/proc` reads | one scan per 5 s for every node and Zeal: 1.5 ms | a scan per node: four per 5 s, 2.9 ms |
 | Zeal's row against `getrusage(RUSAGE_SELF)` over 605 s | 3.79 against 3.79 CPU-seconds; 13,107 KB written against 13,107 KB | no row |
-| History files, six series (four nodes, Zeal, the computer) | 7.4 to 7.5 KB a minute in all; 181 to 182 B a row on average and 193 to 195 B in the largest series, so 1.85 to 1.86 MB a day per series and 2.0 MB for the largest, at 10,224 rows a day | none |
+| History files, six series (four nodes, Zeal, the computer) | 5.6 to 5.7 KB a minute in all; 136 to 137 B a row on average and 155 to 161 B in the largest series, so 1.4 MB a day per series and 1.6 MB for the largest, at 10,224 rows a day | none |
+| Storage the history dirties (the Recorder thread's `write_bytes`, quiet nodes) | 16.4 KB a minute for the six series, about 3.9 MB a day each: an append dirties a 4 KiB page of each tier file again, so it is about three times the rows' bytes with appends every 5 minutes (about twelve times when they came every minute) | none |
 
-The rows came out larger than the 170 B the 1.8 MB a day estimate assumed. On a host with
+These are from the M3 review's runs (2026-12-09, 600 s each), after the rows lost their empty
+fields and the appends went to every 5 minutes; the first runs measured 181 to 195 B a row,
+larger than the 170 B the 1.8 MB a day estimate assumed. On a host with
 2,600 processes one scan took 11 ms ([Open questions](#open-questions), phase 2), so the hub's
 one scan per tick stays near that there, where a scan per node would cost it once per node.
 
@@ -751,7 +754,7 @@ rows.
 
 | Tier | File (UTC dates) | Rows | Kept |
 | --- | --- | --- | --- |
-| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 180 to 195 B (measured) | 2 days |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured) | 2 days |
 | 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute; `mx` is the most memory of the minute's rows | 31 days |
 | 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
 
@@ -769,13 +772,13 @@ rows.
   its buffered rows, and the error goes to the caller.
 - **Bounds.** A file goes once every row it can hold is older than its tier keeps
   (`prune`). A series keeps 167,040 rows (17,280 of 10 s, 44,640 of 1 min and 105,120 of
-  10 min); at the measured 180 to 195 B a row that is about 30 to 33 MB per series, and 300 to
-  330 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
-  day, a month and a year of rows more just before its oldest files go: about 53 MB at 195 B a
-  row, 530 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, `prune`
+  10 min); at the measured 137 to 161 B a row that is about 23 to 27 MB per series, and 230 to
+  270 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
+  day, a month and a year of rows more just before its oldest files go: about 44 MB at 161 B a
+  row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, `prune`
   deletes the oldest files first, by the day their period starts and a coarser tier first on
   the same day, but never the newest file of a tier, which rows go to. Only file names of a
-  tier's shape are touched. A series writes its 10,224 rows a day, about 1.8 to 2.0 MB
+  tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB
   ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null}`: the
   lifetime counters before the open run (under the row's keys), and the run while it is

@@ -1365,7 +1365,7 @@ one every 10 s:
 | Backend CPU, quiet nodes | 0.32 % of a core | 0.07 % | ≤0.3 %: met |
 | Backend CPU, busy nodes | 0.93 % | 0.63 % (0.65 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
 | Backend RSS, busy nodes | 28.6 MB | 13.6 MB, the launcher core alone: a test process without Tauri, GTK or the webview | ≤60 MB: not measured here |
-| Requests to each node | 53.7 a minute | 10.0; the node on screen 14.0 while its Dashboard is shown (its peer list, 4 a minute); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: the node on screen, at 14, would miss it while shown |
+| Requests to each node | 53.7 a minute | 10.0; the node on screen 14.0 while its Dashboard is shown (its peer list, 4 a minute); the main branch's top node one `getblockhash` per syncing node every 5 minutes, for the herd (not in the harness, whose fakes share one tip); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: the node on screen, at 14, would miss it while shown |
 | `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
 | Events and replies to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.4 ticks, 3.9 peer lists and 13.8 series replies a minute, 0.08 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
 | Anything to the UI while hidden | as when shown | nothing | nothing |
@@ -1373,7 +1373,8 @@ one every 10 s:
 | Log batcher wakeups with nothing to send, quiet nodes | 2,376 a minute | 0 | 0 |
 | Write syscalls to the node log files, busy nodes | 4,695 a minute, one per line | 240 a minute, one a second per node | ≤1 a second per node |
 | Write syscalls in all, quiet nodes | 384 a minute | 110 a minute | — |
-| History files | none | 1.85 to 1.86 MB a day per series, 2.0 MB for the largest | ≤1.8 MB a day per series: **missed** |
+| History files | none | 1.4 MB a day per series, 1.65 MB for the largest (rows of 136 to 161 B) | ≤1.8 MB a day per series: met |
+| Storage the history dirties, quiet nodes | none | 16.4 KB a minute for six series, about 3.9 MB a day each (appends every 5 minutes) | — |
 
 The busy nodes are the fakes of the workload the target is set for (a 50 ms heartbeat), and
 there the backend takes twice the ≤0.3 % target. Hiding the window barely lowers it, and the
