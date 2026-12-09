@@ -1011,6 +1011,58 @@ async fn log_counts_are_published_at_most_every_five_seconds() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// A run that crashes and restarts before its counts' deadline goes out with its last counts as
+/// the next run starts, and they stay out until the next run's turn: the lines it logged since
+/// its last publish are not lost to the next run's 0s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crashed_runs_last_counts_go_out_before_its_restart_counts_from_0() {
+    let mut fx = fixture("crash");
+    // Each run lives through the startup delay, then crashes. The first crash restarts zebrad
+    // after 50 ms; the second gives up.
+    fx.config.command.env.push((
+        "FAKE_ZEBRAD_STARTUP_DELAY_MS".into(),
+        "1500".to_string().into(),
+    ));
+    fx.config.restart.max_crashes = 2;
+    // Longer than the test: once run 1's 0s are out, nothing goes out on the deadline.
+    fx.config.log_counts_every = Duration::from_secs(600);
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let mut counts = handle.watch_log_counts();
+    within(handle.start()).await.expect("start");
+    assert_eq!(
+        *counts.borrow_and_update(),
+        LogCounts::new(1),
+        "run 1's 0s go out as it starts, so what it counts next waits"
+    );
+    assert!(
+        handle.note(LogLevel::Warn, "zeal::test", "a warning inside the window"),
+        "queued"
+    );
+
+    let status = wait_phase(&handle, |p| matches!(p, Phase::Failed { .. })).await;
+    assert_eq!(status.restarts, 1, "{status:?}");
+    // Run 1 went out as run 2 started, with the WARN and the crash's stderr line, and stays
+    // out: run 2's counts wait for its turn.
+    assert_eq!(
+        *counts.borrow_and_update(),
+        LogCounts {
+            warn: 1,
+            stderr: 1,
+            ..LogCounts::new(1)
+        }
+    );
+
+    // Run 2's counts go out as the supervisor shuts down.
+    within(handle.shutdown()).await.expect("shutdown");
+    assert_eq!(
+        *counts.borrow(),
+        LogCounts {
+            stderr: 1,
+            ..LogCounts::new(2)
+        }
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_utf8_is_replaced_not_fatal() {
     let fx = fixture("non-utf8");

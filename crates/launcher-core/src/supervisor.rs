@@ -123,7 +123,8 @@ pub struct SupervisorConfig {
     pub spawner: Option<Spawner>,
     /// How often, at most, the run's [`LogCounts`] are published
     /// ([`SupervisorHandle::watch_log_counts`]): a count that moves goes out at once when the
-    /// last publish is that old, and otherwise once it is.
+    /// last publish is that old, and otherwise once it is. A run that ends goes out with its
+    /// last counts as the next one starts, whatever the time; the next run's 0s then wait.
     pub log_counts_every: Duration,
 }
 
@@ -345,9 +346,9 @@ impl SupervisorHandle {
 
     /// A receiver of the current run's [`LogCounts`]: its WARN, ERROR and stderr lines, the
     /// launcher's notes included, published at most every
-    /// [`SupervisorConfig::log_counts_every`]. A new run counts from 0 under its own id; before
-    /// the first, the counts are run 0's. The sender closes when the actor ends, once it has
-    /// published its last counts.
+    /// [`SupervisorConfig::log_counts_every`]. A new run counts from 0 under its own id, once
+    /// the run before it went out with its last counts; before the first, the counts are run
+    /// 0's. The sender closes when the actor ends, once it has published its last counts.
     pub fn watch_log_counts(&self) -> watch::Receiver<LogCounts> {
         self.log_counts.clone()
     }

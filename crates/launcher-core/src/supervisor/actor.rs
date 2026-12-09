@@ -678,6 +678,12 @@ impl Actor {
             started_at: spawned,
             tasks,
         });
+        // The ending run's counts that wait for their deadline go out now, past the rate limit
+        // once per run: the new run's would replace them before that deadline. The new run's
+        // then wait their turn, so the old run's last counts stay out until then.
+        if self.log_counts_due.is_some() {
+            self.publish_log_counts(tokio::time::Instant::now());
+        }
         self.log_counts = LogCounts::new(id);
         self.log_counts_moved();
         self.probe.send_replace(Some(probe));
