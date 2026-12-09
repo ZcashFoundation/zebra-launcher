@@ -1291,14 +1291,10 @@ impl Actor {
         .await
         .map_err(|err| NodeError::Failed(format!("could not create the node's files: {err}")))?;
         let folder = files.data_dir().to_path_buf();
-        let remove_folder = || async {
-            let folder = folder.clone();
-            let _ = blocking(move || std::fs::remove_dir_all(folder)).await;
-        };
         let runtime = match self.new_runtime(spec.clone()) {
             Ok(runtime) => runtime,
             Err(err) => {
-                remove_folder().await;
+                let _ = remove_folder(folder).await;
                 return Err(NodeError::Failed(format!(
                     "could not start the node's supervisor: {err}"
                 )));
@@ -1307,10 +1303,12 @@ impl Actor {
         let mut next = specs;
         next.push(spec);
         if let Err(err) = self.save(next).await {
-            // The supervisor closes the node's log file when it ends; only then
-            // can the folder go (Windows keeps open files).
+            // The node's log file is closed by its writer thread a moment after
+            // the supervisor has ended, and Windows (or a virus scan of the new
+            // files) keeps a folder with an open file: `remove_folder` retries
+            // meanwhile.
             let _ = runtime.handle.supervisor.shutdown().await;
-            remove_folder().await;
+            let _ = remove_folder(folder).await;
             return Err(err);
         }
         let info = runtime.handle.info();
@@ -1715,8 +1713,8 @@ async fn delete_files(
     Ok(freed)
 }
 
-/// Removes a removed node's own folder, retrying for a moment while its log
-/// file is still being closed.
+/// Removes a node's own folder, of a removed node or of one whose add failed,
+/// retrying for a moment while its log file is still being closed.
 async fn remove_folder(folder: PathBuf) -> io::Result<()> {
     let mut attempt = 0;
     loop {
