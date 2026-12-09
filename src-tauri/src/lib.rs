@@ -341,8 +341,9 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     if let Some(notes) = notes {
         logging::forward_notes(notes, registry.clone());
     }
-    // Each node's runtime samples its own process tree; the computer is the
-    // app's, with the volumes of the nodes' data folders.
+    // The registry's ResourceHub samples every node's process tree and Zeal's
+    // own in one pass; the MachineSampler samples the computer and the volumes
+    // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
     // A row of every node, of Zeal and of the computer every 10 s, on disk.
     let recorder = recorder::spawn(
