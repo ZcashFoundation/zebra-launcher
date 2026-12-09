@@ -137,8 +137,10 @@ pub struct StatsHistory {
 }
 
 impl StatsHistory {
-    /// Records a published statistics value. A value with the newest sample's time is a repeat
-    /// and is ignored. An older time means the wall clock stepped back: every sample kept was
+    /// Records a published statistics value. A value with the newest sample's time replaces it:
+    /// the monitor publishes the answers of `getinfo` and `getmempoolinfo` with the time of the
+    /// tip they followed, so the peers and the mempool of that round come that way, and a
+    /// repeat replaces the sample with itself. An older time means the wall clock stepped back: every sample kept was
     /// taken before it, however it is dated, and how long before is not known, so the history
     /// starts again from it and no rate, delta or change spans the step. Past [`MAX_SAMPLES`]
     /// the oldest go. The sample takes the counts by direction of the peer list that reaches
@@ -146,7 +148,9 @@ impl StatsHistory {
     pub fn push(&mut self, stats: &NodeStats) {
         let mut sample = Sample::from_stats(stats);
         match self.samples.last() {
-            Some(newest) if newest.at == sample.at => return,
+            Some(newest) if newest.at == sample.at => {
+                self.samples.pop();
+            }
             Some(newest) if newest.at > sample.at => self.samples.clear(),
             _ => {}
         }
@@ -472,7 +476,6 @@ mod tests {
         let mut history = history(&[(0, 100), (5, 110), (10, 120)]);
         // The same event delivered twice.
         history.push(&stats(10, 120));
-        history.push(&stats(10, 999));
         assert_eq!(history.window(None, at(10)).len(), 3);
         assert_eq!(history.latest().unwrap().height, 120);
         // An older sample: the clock stepped back. The history starts again from it.
@@ -489,6 +492,38 @@ mod tests {
             Some(111)
         );
         assert_eq!(history.oldest_from(Some(at(6))), None);
+    }
+
+    /// M3 review: the monitor's `getinfo` and `getmempoolinfo` tiers publish their answers with
+    /// the time of the tip they followed, and a value with the newest sample's time was dropped
+    /// as a repeat. A tick built between the tip's answer and theirs filed the round's old peer
+    /// and mempool counts, and the tiles, which prefer the filed sample of the published time,
+    /// kept them until the next tip. The value now replaces the sample of its time.
+    #[test]
+    fn a_later_answer_of_the_tips_round_replaces_its_sample() {
+        let mut history = history(&[(0, 100), (10, 110)]);
+        // The tip answered first, with the peers and mempool of the round before.
+        let tip = NodeStats {
+            peers: 8,
+            mempool_transactions: 3,
+            ..stats(20, 120)
+        };
+        history.push(&tip);
+        // `getinfo` and `getmempoolinfo` answer milliseconds later, with the tip's time.
+        let round = NodeStats {
+            peers: 12,
+            mempool_transactions: 7,
+            ..tip.clone()
+        };
+        history.push(&round);
+        let newest = history.latest().expect("a sample");
+        assert_eq!(
+            (newest.at, newest.peers, newest.mempool_transactions),
+            (at(20), 12, 7)
+        );
+        assert_eq!(history.window(None, at(20)).len(), 3, "replaced, not added");
+        let shown = history.sample_for(Some(&round)).expect("a sample");
+        assert_eq!((shown.peers, shown.mempool_transactions), (12, 7));
     }
 
     /// Bugs-deferred row 18: the wall clock steps back 5 h, as on a dual-boot computer whose
