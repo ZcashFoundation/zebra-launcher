@@ -28,6 +28,12 @@ pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 /// first reads from disk into many MB/s.
 const MIN_RATE_SECS: f64 = 1.0;
 
+/// A sparkline's or a chart's interval shorter than this, half the sampler's 5 s, is joined to
+/// the one before it. The ResourceHub never reads a run again so soon on its tick, but a run's
+/// final reading can come milliseconds after a tick's, and a rate over those milliseconds
+/// would turn one clock tick of CPU into cores.
+const MIN_INTERVAL_SECS: f64 = 2.5;
+
 /// More than this between two samples is a gap in a chart's line: three of the sampler's
 /// intervals. A restart is one too.
 pub const GAP: Duration = Duration::from_secs(15);
@@ -157,11 +163,30 @@ impl ResourceHistory {
     /// The points from `now - span` on, and the one just before, which starts the first
     /// interval in the window. All of them for `None`.
     fn window(&self, span: Option<Duration>, now: SystemTime) -> &[Point] {
+        &self.points[self.window_start(span, now)..]
+    }
+
+    /// The index of [`Self::window`]'s first point.
+    fn window_start(&self, span: Option<Duration>, now: SystemTime) -> usize {
         let Some(cutoff) = span.and_then(|span| now.checked_sub(span)) else {
-            return &self.points;
+            return 0;
         };
-        let start = self.points.partition_point(|p| p.at < cutoff);
-        &self.points[start.saturating_sub(1)..]
+        self.points
+            .partition_point(|p| p.at < cutoff)
+            .saturating_sub(1)
+    }
+
+    /// Where the interval of a sparkline or a chart that ends at the point `index` starts: the
+    /// newest earlier point of its run at least [`MIN_INTERVAL_SECS`] before it, so a shorter
+    /// interval is joined to the one before it. `None` for the run's spawn. It may lie before
+    /// the window.
+    fn interval_start(&self, index: usize) -> Option<&Point> {
+        let point = self.points.get(index)?;
+        self.points[..index]
+            .iter()
+            .rev()
+            .take_while(|earlier| earlier.run == point.run && earlier.run_secs < point.run_secs)
+            .find(|earlier| point.run_secs - earlier.run_secs >= MIN_INTERVAL_SECS)
     }
 
     /// Whether the newest sample was taken within `span` of `now`.
@@ -292,7 +317,8 @@ impl ResourceHistory {
     /// A sparkline's values over the newest run's samples in the range (all of them for
     /// `None`), at most [`MAX_POINTS`]. Each rate is over the interval that ends at its
     /// sample: since the run's previous sample, or since the spawn for its first, over at
-    /// least a second. Empty while the newest sample cannot read what it plots.
+    /// least a second; an interval under [`MIN_INTERVAL_SECS`] is joined to the one before
+    /// it. Empty while the newest sample cannot read what it plots.
     pub fn spark(&self, kind: SparkKind, span: Option<Duration>, now: SystemTime) -> Vec<f64> {
         let Some(run) = self.points.last().map(|p| p.run) else {
             return Vec::new();
@@ -306,18 +332,14 @@ impl ResourceHistory {
         if unreadable {
             return Vec::new();
         }
-        let window = self.window(span, now);
+        let start = self.window_start(span, now);
         let cutoff = span.and_then(|span| now.checked_sub(span));
-        let values: Vec<f64> = window
+        let values: Vec<f64> = self.points[start..]
             .iter()
             .enumerate()
             .filter(|(_, point)| point.run == run && cutoff.is_none_or(|cutoff| point.at >= cutoff))
             .map(|(index, point)| {
-                let previous = index
-                    .checked_sub(1)
-                    .and_then(|i| window.get(i))
-                    .filter(|previous| previous.run == run && previous.run_secs < point.run_secs);
-                let (secs, base_cpu, base_written) = match previous {
+                let (secs, base_cpu, base_written) = match self.interval_start(start + index) {
                     Some(p) => (point.run_secs - p.run_secs, p.cpu_secs, p.written),
                     None => (point.run_secs.max(MIN_RATE_SECS), 0.0, Some(0)),
                 };
@@ -334,10 +356,11 @@ impl ResourceHistory {
 
     /// A chart of the samples in the range (all of them for `None`): every sample, each rate
     /// over the interval that ends at it (the first of a run's since the spawn, over at least
-    /// a second), the computer's figures from its newest sample at or before it. A restart, or
-    /// more than [`GAP`] between two samples, leaves a gap: a point between them without a
-    /// value. A series with no value in the range is left out: CPU or I/O the system does not
-    /// report, or a computer that is not read.
+    /// a second; one under [`MIN_INTERVAL_SECS`] joined to the one before), the computer's
+    /// figures from its newest sample at or before it. A restart, or more than [`GAP`] between
+    /// two samples, leaves a gap: a point between them without a value. A series with no value
+    /// in the range is left out: CPU or I/O the system does not report, or a computer that is
+    /// not read.
     pub fn chart(
         &self,
         kind: ChartKind,
@@ -356,7 +379,8 @@ impl ResourceHistory {
             ),
             ChartKind::Io => (("Read", "chart-series-1"), ("Written", "chart-series-2")),
         };
-        let window = self.window(span, now);
+        let start = self.window_start(span, now);
+        let window = &self.points[start..];
         let cutoff = span.and_then(|span| now.checked_sub(span));
         let mut times = Vec::with_capacity(window.len());
         let mut values: [Vec<f64>; 2] = [
@@ -378,11 +402,7 @@ impl ResourceHistory {
                 }
             }
             drawn = Some(point);
-            let previous = index
-                .checked_sub(1)
-                .and_then(|i| window.get(i))
-                .filter(|previous| previous.run == point.run && previous.run_secs < point.run_secs);
-            let (secs, base) = match previous {
+            let (secs, base) = match self.interval_start(start + index) {
                 Some(p) => (point.run_secs - p.run_secs, Some(p)),
                 None => (point.run_secs.max(MIN_RATE_SECS), None),
             };
@@ -722,6 +742,54 @@ mod tests {
             ResourceHistory::default()
                 .spark(SparkKind::Cpu, None, now)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_interval_of_a_few_milliseconds_is_joined_to_the_one_before() {
+        // A run idles at 0.05 cores and writes 1 kB/s, read every 5 s. It exits just after its
+        // reading at 15 s, and the hub's final reading comes 5 ms after that one, with one more
+        // 10 ms clock tick of CPU and 500 bytes more written.
+        let mut history = ResourceHistory::default();
+        for (secs, cpu) in [(5, 0.25), (10, 0.5), (15, 0.75)] {
+            history.push(&sample(1, secs, cpu, 1000 * secs));
+        }
+        let mut last = sample(1, 15, 0.76, 15_500);
+        last.run_secs = 15.005;
+        last.at = at(1015) + Duration::from_millis(5);
+        history.push(&last);
+        let now = last.at;
+        // Over the 5.005 s from the reading at 10 s, not 2 cores over the last 5 ms.
+        let cores = (0.76 - 0.5) / (15.005 - 10.0);
+        let written = 5_500.0 / (15.005 - 10.0);
+
+        let cpu = history.spark(SparkKind::Cpu, None, now);
+        assert_eq!(cpu.len(), 4, "{cpu:?}");
+        assert!(close(cpu[2], 0.05) && close(cpu[3], cores), "{cpu:?}");
+        let disk = history.spark(SparkKind::Written, None, now);
+        assert!(close(disk[3], written), "{disk:?}");
+        // A range that starts between the two readings: the interval starts before the point
+        // the range keeps to start it.
+        let recent = history.spark(SparkKind::Cpu, Some(Duration::from_millis(3)), now);
+        assert_eq!(recent.len(), 1, "{recent:?}");
+        assert!(close(recent[0], cores), "{recent:?}");
+
+        let none = MachineHistory::default();
+        let chart = |kind, span| history.chart(kind, span, now, &none);
+        let cpu = values(&chart(ChartKind::Cpu, None), 0);
+        assert_eq!(cpu.len(), 4, "{cpu:?}");
+        assert!(cpu[3].is_some_and(|value| close(value, cores)), "{cpu:?}");
+        let disk = values(&chart(ChartKind::Io, None), 1);
+        assert!(
+            disk[3].is_some_and(|value| close(value, written)),
+            "{disk:?}"
+        );
+        let recent = chart(ChartKind::Cpu, Some(Duration::from_millis(3)));
+        assert_eq!(recent.times, vec![now]);
+        assert!(
+            values(&recent, 0)[0].is_some_and(|value| close(value, cores)),
+            "{:?}",
+            values(&recent, 0)
         );
     }
 

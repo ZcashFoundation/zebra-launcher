@@ -504,7 +504,10 @@ impl FinalReadings {
      whose gross writes the rusage holds: see [Disk I/O](#disk-io)) before the fold. Members still alive come with the reading, and the
      fold settles departures as on a tick. The hub publishes the reading, then acks.
    - A final reading less than half an interval after the run's last reading keeps that
-     reading's rate, as a tick would not read it so soon.
+     reading's rate, as a tick would not read it so soon. The UI's sparklines and charts,
+     which take each interval's rate from the counters, join an interval under half the
+     sampler's (`MIN_INTERVAL_SECS` in `ui/src/resource_history.rs`) to the one before it,
+     so the run's last point is a rate over both.
    - The hub closes each run at most once: a second request for it, or a request for a run
      the probe no longer names, is acked without a read. A run that ends before the hub
      followed its probe gets one read, its final one. The closed run is still read on the
@@ -1118,7 +1121,9 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
     `io_rates(span, now)` gives bytes per second.
   - **Charts.** `chart(kind, span, now, &MachineHistory) -> ChartData` puts NaN at a run
     boundary or a gap of more than 15 s. `spark(kind, span, now)` covers the current run
-    only.
+    only. Both take each rate over the interval that ends at its sample, and join an
+    interval under `MIN_INTERVAL_SECS` (2.5 s) to the one before it: a run's final reading
+    can come milliseconds after a tick's.
   - **Table and summary.** `process_rates()` gives cores and bytes per second per
     identity over the kept minute. `last_run()` gives
     `RunSummary { started_at, ended_at, length, avg_cores, peak, read, written }`:
@@ -1458,6 +1463,7 @@ config sets no `block_notify_command`), and its descriptor count is above zero.
 - **`resource_history`:**
   - rates over windows;
   - NaN at run boundaries and gaps;
+  - an interval of a few milliseconds (a final reading) joined to the one before it;
   - `process_rates`;
   - `last_run`, whose length counts a sleep and survives a clock stepped back.
 - **`machine_history`:** episodes with their leave margins, and a stale sample; the
