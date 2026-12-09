@@ -520,47 +520,56 @@ where
 }
 
 /// Says when `member`'s tip, phase or spec changed, while it is on `network` (or its spec
-/// moved it), until its channels or the actor are gone.
-async fn forward(mut member: MemberInput, network: Network, ticks: mpsc::Sender<()>) {
+/// moved it), until its channels or the actor are gone. It reads what it compares against
+/// when it is called, not when its task first runs: the actor decides whether to compare
+/// right after it spawns the task, and with no herd it waits for a tick alone, so a change
+/// made in between must still be said.
+pub(super) fn forward(
+    mut member: MemberInput,
+    network: Network,
+    ticks: mpsc::Sender<()>,
+) -> impl Future<Output = ()> + Send + 'static {
     let tip_of = |stats: &Option<NodeStats>| stats.as_ref().and_then(|stats| stats.best.clone());
     let mut tip = tip_of(&member.stats.borrow_and_update());
     let mut phase = member.status.borrow_and_update().phase.clone();
     member.spec.borrow_and_update();
-    loop {
-        let changed = tokio::select! {
-            changed = member.stats.changed() => {
-                if changed.is_err() {
-                    return;
+    async move {
+        loop {
+            let changed = tokio::select! {
+                changed = member.stats.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let now = tip_of(&member.stats.borrow_and_update());
+                    let moved = now != tip;
+                    tip = now;
+                    moved && member.network() == network
                 }
-                let now = tip_of(&member.stats.borrow_and_update());
-                let moved = now != tip;
-                tip = now;
-                moved && member.network() == network
-            }
-            changed = member.status.changed() => {
-                if changed.is_err() {
-                    return;
+                changed = member.status.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let now = member.status.borrow_and_update().phase.clone();
+                    let moved = now != phase;
+                    phase = now;
+                    moved && member.network() == network
                 }
-                let now = member.status.borrow_and_update().phase.clone();
-                let moved = now != phase;
-                phase = now;
-                moved && member.network() == network
-            }
-            changed = member.spec.changed() => {
-                if changed.is_err() {
-                    return;
+                changed = member.spec.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    member.spec.borrow_and_update();
+                    true
                 }
-                member.spec.borrow_and_update();
-                true
+            };
+            if changed
+                && matches!(
+                    ticks.try_send(()),
+                    Err(mpsc::error::TrySendError::Closed(_))
+                )
+            {
+                return;
             }
-        };
-        if changed
-            && matches!(
-                ticks.try_send(()),
-                Err(mpsc::error::TrySendError::Closed(_))
-            )
-        {
-            return;
         }
     }
 }

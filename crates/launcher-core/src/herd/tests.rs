@@ -16,10 +16,10 @@ use launcher_types::{
     Network, NodeId, NodeStats, Phase, Status,
     herd::{HerdState, HerdView, Relation},
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::{
-    agreement::{HerdConfig, MemberInput, spawn_with},
+    agreement::{HerdConfig, MemberInput, forward, spawn_with},
     tips::TipSource,
 };
 use crate::{
@@ -509,6 +509,23 @@ async fn a_second_running_node_starts_the_rounds() {
     let rounds = rounds_seen(&view, Duration::from_secs(60)).await;
     assert!(rounds.is_empty(), "rounds at {rounds:?} s");
     assert_eq!(fixture.asked(), asked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forwarder_says_when_a_phase_changed_before_its_task_first_ran() {
+    // The actor decides whether to compare right after it spawns a member's forwarder, and
+    // waits with no timer when it does not: a change between the two must still wake it.
+    let (fixture, _herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    fixture.stop(1);
+    let member = fixture.members.borrow()[1].clone();
+    let (ticks_tx, mut ticks_rx) = mpsc::channel(1);
+    let forwarder = forward(member, Network::Mainnet, ticks_tx);
+    fixture.run(1);
+    tokio::spawn(forwarder);
+    tokio::time::timeout(Duration::from_secs(1), ticks_rx.recv())
+        .await
+        .expect("the start is said")
+        .expect("the forwarder runs");
 }
 
 #[tokio::test(start_paused = true)]
