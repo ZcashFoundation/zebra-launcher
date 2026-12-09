@@ -27,7 +27,8 @@ backend that makes every page demoable. Its node-scoped API is the backend's (`m
 every node command and event carries a node's id, and the mock's zebrad below is the first node.
 Like the backend, the mock sends a status change at once and the other values (statistics,
 details, metrics, resources, the computer's) in a tick every 5 s, so they show up to 5 s after
-they change.
+they change. Unlike the backend, it ignores `set_ui_visible`: its ticks go on while the page is
+hidden.
 
 - zebrad "starts" on load (Starting, then Running) and Start / Stop / Restart change the phase
   after short delays;
@@ -273,7 +274,7 @@ to the CSP when it serves the bundled assets.
 | `src/tauri.rs` | `#[wasm_bindgen]` externs to `window.__TAURI__`, JSON-compatible (de)serialization |
 | `src/api.rs` | One typed function per backend command or event, Tauri or mock; the node commands and events carry the node's id, and the `tick` event (`on_tick`), every 5 s, each changed node's statistics, details, metrics and resources under its id, and the computer's resources |
 | `src/mock.rs`, `src/mock/` | The fake backend for `trunk serve`; its values go through the same JSON round trip as Tauri payloads. `nodes.rs` is the node-scoped API, the node list's rules and the ticks (every 5 s, what changed, like the backend's), `herd.rs` the light simulation of every node but the first, and `resources.rs` the resource samples, pure and tested natively |
-| `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions (each tick's node values go to the node with their id, dropped before the list arrives), the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, and the first-run wizard |
+| `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions (each tick's node values go to the node with their id, dropped before the list arrives), `set_ui_visible` from `visibilitychange` and once the list is in, the 1 Hz clock (`now`, still while the page is hidden), the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, and the first-run wizard |
 | `src/node_state.rs` | One node's state: what the backend reports about it and the histories and log analysis the UI keeps for it. A tick's values and the first load's snapshots go through it: a snapshot is not applied over a value of its kind that a tick or a `status` event brought meanwhile |
 | `src/node_summary.rs` | A node's state in a few words, for the sidebar and the overview. Pure, tested natively |
 | `src/herd_view.rs` | The herd as the window shows it: the overview's sentence, a node's state on its card, the network tab's mark and the words a sidebar item's title gains, from the `herd` event's `HerdView`. Pure, tested natively |

@@ -22,6 +22,7 @@ use launcher_core::{
     diagnostics,
     firstrun::{self, LegacyLocations},
     supervisor::StartOptions,
+    tick::Visibility,
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
@@ -387,6 +388,16 @@ pub fn get_machine_resources(state: State<'_, AppState>) -> Option<MachineResour
 #[tauri::command]
 pub fn get_herd(state: State<'_, AppState>) -> Vec<HerdView> {
     state.herd.views()
+}
+
+/// Whether the UI's page is shown, from its `visibilitychange` events and
+/// once as it starts ([`Visibility`]). While it is hidden no `tick` is built
+/// and the `herd` events wait; each call that says shown brings a `tick` with
+/// every current value at once, and the latest `herd` of a network that
+/// changed while hidden.
+#[tauri::command]
+pub fn set_ui_visible(visibility: State<'_, Visibility>, visible: bool) {
+    visibility.set(visible);
 }
 
 fn path_arg(path: &Path) -> String {

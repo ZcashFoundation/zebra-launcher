@@ -274,6 +274,22 @@ pub async fn get_herd() -> ApiResult<Vec<HerdView>> {
     Ok(tauri::invoke0("get_herd").await?)
 }
 
+#[derive(Serialize)]
+struct VisibleArgs {
+    visible: bool,
+}
+
+/// Tells the backend whether the page is shown. While it is hidden no `tick` comes and the
+/// `herd` events wait; each call that says shown brings a `tick` with every current value at
+/// once, and the latest `herd` of a network that changed meanwhile. The mock ignores it.
+pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
+    if !is_tauri() {
+        mock::set_ui_visible(visible);
+        return Ok(());
+    }
+    Ok(tauri::invoke("set_ui_visible", &VisibleArgs { visible }).await?)
+}
+
 /// Streams a node's log batches to `on_batch` for the rest of the page's life. When the
 /// backend fell behind, a gap marker (`LogLine::gap_marker`, with `dropped` set) takes the
 /// place of the lost lines.

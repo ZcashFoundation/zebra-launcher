@@ -1190,6 +1190,9 @@ pub async fn open_path(target: OpenTarget, node: Option<&NodeId>) {
     leptos::logging::log!("(mock) open_path({target:?}, {node:?})");
 }
 
+/// A no-op: the mock sends its ticks and herd events whether the page is shown or not.
+pub fn set_ui_visible(_visible: bool) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

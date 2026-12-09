@@ -31,6 +31,7 @@
     "allow-get-node-resources",
     "allow-get-machine-resources",
     "allow-get-herd",
+    "allow-set-ui-visible",
     "allow-open-path",
     "allow-get-first-run-info",
     "allow-pick-data-dir",

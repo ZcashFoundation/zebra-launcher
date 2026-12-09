@@ -266,7 +266,7 @@ for a node's folders and metrics page. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list.
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
-herd](#the-herd).
+herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
 
 Events carry changes the UI did not ask for:
 
@@ -275,8 +275,8 @@ Events carry changes the UI did not ask for:
 | `nodes` | the list, a `Vec<NodeInfo>` | whenever a node's info changes |
 | `status` | `NodeEvent {node, value: Status}` | every `Status` change of a node, at once: phase changes drive the buttons |
 | `stale_process` | `NodeEvent {node, value: StaleProcessInfo}` | a zebrad from an earlier launcher run blocked the start at launch |
-| `tick` | `Tick {at_ms, nodes, machine, zeal}` | every 5 s, with what changed since the previous tick; none when nothing did |
-| `herd` | one network's `HerdView` | whenever it changes, at most once a second per network |
+| `tick` | `Tick {at_ms, nodes, machine, zeal}` | every 5 s while the page is shown, with what changed since the previous tick, and none when nothing did; with every value at once each time the page is said to be shown |
+| `herd` | one network's `HerdView` | whenever it changes, at most once a second per network; a change while the page is hidden waits, and the latest goes out at once on show |
 | `update_info`, `update_state`, `update_health_failed` | `UpdateInfo`, its `UpdateState`, an `UpdateHealthFailure` | every `UpdateInfo` change; its state when that changed; an update that did not come back healthy |
 
 A tick (`launcher_core::tick`) carries, for each node whose values changed, a `NodeTick`
@@ -297,18 +297,32 @@ dropped. Each value has a snapshot command: `get_status`, `get_node_stats`,
 `get_node_details`, `get_metrics` and `get_node_resources {node}`, `get_machine_resources`,
 `get_herd` and `get_update_info`.
 
+A hidden page shows nothing, so the ticks and the herd events wait while it is hidden
+(`launcher_core::tick::Visibility`, a `watch<bool>` that is shown at start). The UI sets it
+with `set_ui_visible` on each `visibilitychange` and once at startup, one call at a time so
+two cannot arrive out of order. Zeal sets it too when it hides its window (to the tray, or
+for the startup error) and shows it (`show_main_window`: the tray's Show, a second launch,
+the macOS dock), since a webview may not report that. While hidden, `tick::emit_every`
+builds nothing. Each time the page is said to be shown, even when it already was, a tick
+with every current value goes out at once and the 5 s interval starts again from it, so the
+UI's call at startup brings every value, Zeal's row included, which has no snapshot
+command. `stream::throttle` holds a network's herd change while hidden and sends the latest
+at once on show; a show with nothing changed sends nothing. The UI's 1 Hz clock
+(`AppState::now`) stands still while `document.hidden` and reads the time at once on show.
+
 At startup the UI listens first and then fetches the node list (`list_nodes`), then
 `get_machine_resources` and `get_update_info`, so no change falls between the two; each
 node, once the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
 `get_node_details`, `get_metrics`, `get_node_resources`) and subscribes to its log, which
-streams the retained history before live lines, so logs need no snapshot request. A status
-or a tick for a node the list has not brought yet is dropped; that node's snapshots cover
-it. A value that arrives while a snapshot request is in flight is newer than the snapshot,
-so the UI drops a node's snapshot once a `status` event or a tick has brought a value of
-the same kind for that node, the list snapshot once a `nodes` event has, and the computer's
-snapshot once a tick has brought the computer's resources (for the updater: `update_info`;
-an `update_state` that arrives before any `update_info` replaces the snapshot's state).
-Log batches are merged by `seq`, so their order does not matter.
+streams the retained history before live lines, so logs need no snapshot request. Once the
+list is in, the UI calls `set_ui_visible` with the page's state, which, shown, brings a tick
+with every value. A status or a tick for a node the list has not brought yet is dropped;
+that node's snapshots cover it. A value that arrives while a snapshot request is in flight
+is newer than the snapshot, so the UI drops a node's snapshot once a `status` event or a
+tick has brought a value of the same kind for that node, the list snapshot once a `nodes`
+event has, and the computer's snapshot once a tick has brought the computer's resources
+(for the updater: `update_info`; an `update_state` that arrives before any `update_info`
+replaces the snapshot's state). Log batches are merged by `seq`, so their order does not matter.
 `stale_process` may be emitted before the UI listens, so the stale-process banner is
 driven by `status.stale`, which the snapshot carries; likewise `update_health_failed`
 is also in `UpdateInfo.health_failure`. A payload that does not deserialize is shown in
@@ -560,7 +574,8 @@ the node while it is stopped and removed.
 ```text
 tray menu: Show | Start zebrad | Stop zebrad | Quit      tooltip: "Zeal: zebrad running"
   (several nodes: Show | Start all | Stop all | Quit     tooltip: "Zeal: 2 running, 1 stopped")
-window close --(close_to_tray && tray exists)--> hide; the nodes keep running
+window close --(close_to_tray && tray exists)--> hide; the nodes keep running, and the
+  ticks and herd events wait until the window is shown again
             '--(otherwise)--> last window closed -> ExitRequested
 Quit / ExitRequested -> prevent_exit -> wait for an update install that is replacing the
   launcher's files, capped at 120 s (no install begins any more) -> registry.shutdown():

@@ -71,7 +71,8 @@ impl StartupError {
 
 /// Builds and runs the app. Returns when the app exits.
 pub fn run() {
-    // Whether the window is shown, for the ticks and the herd events.
+    // Whether the window is shown, for the ticks and the herd events. Managed from the start:
+    // `set_ui_visible` and the window's hides and shows reach it whether startup succeeded or not.
     let visibility = Visibility::default();
     let app = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.
@@ -111,6 +112,7 @@ pub fn run() {
             commands::get_node_resources,
             commands::get_machine_resources,
             commands::get_herd,
+            commands::set_ui_visible,
             commands::open_path,
             commands::get_first_run_info,
             commands::pick_data_dir,
@@ -127,6 +129,7 @@ pub fn run() {
             commands::install_update,
             commands::cancel_update,
         ])
+        .manage(visibility.clone())
         .setup(move |app| {
             setup(app.handle(), &visibility);
             Ok(())
@@ -149,6 +152,15 @@ pub(crate) fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        window_shown(app, true);
+    }
+}
+
+/// Notes that Zeal itself showed or hid the main window, for the ticks and
+/// the herd events ([`Visibility`]): a webview may not report it to the UI.
+pub(crate) fn window_shown<R: tauri::Runtime>(app: &AppHandle<R>, shown: bool) {
+    if let Some(visibility) = app.try_state::<Visibility>() {
+        visibility.set(shown);
     }
 }
 
@@ -205,6 +217,7 @@ const STARTUP_ERROR_DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
 fn show_startup_error(app: &AppHandle, err: &StartupError) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
+        window_shown(app, false);
     }
     let log_hint = match app.path().app_log_dir() {
         Ok(dir) if err.after_the_log_opened() => {

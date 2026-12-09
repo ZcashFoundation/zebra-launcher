@@ -230,7 +230,8 @@ pub struct AppState {
     /// The appearance chosen in the Settings form while it differs from the stored one, so the
     /// choice shows at once; `None` otherwise. Set by the Settings page, read by `theme`.
     pub preview_theme: RwSignal<Option<Theme>>,
-    /// Ticks every second, for countdowns and "5 s ago" texts.
+    /// Ticks every second, for countdowns and "5 s ago" texts; stands still while the page is
+    /// hidden ([`clock_reading`]).
     pub now: RwSignal<SystemTime>,
     /// The last error from loading or subscribing, shown under the header.
     pub backend_error: RwSignal<Option<String>>,
@@ -576,6 +577,58 @@ fn follow_first_node(
         .filter(|&network| last != Some(network))
 }
 
+/// The 1 Hz clock's next reading: `now` while the page is shown, and nothing while it is hidden,
+/// where moving it would only wake the pages' clock sites for no one. Asked each second and on
+/// each `visibilitychange`, so a page shown again reads the time at once.
+fn clock_reading(page_hidden: bool, now: SystemTime) -> Option<SystemTime> {
+    (!page_hidden).then_some(now)
+}
+
+/// Whether the page is hidden (`document.hidden`): the window minimized, or hidden to the tray,
+/// as the webview reports it.
+fn page_hidden() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .is_some_and(|document| document.hidden())
+}
+
+/// Tells the backend whether the page is shown (`set_ui_visible`), one call at a time, so two
+/// calls cannot reach it out of order and leave it thinking a shown page is hidden.
+#[derive(Clone, Copy)]
+struct VisibilityReports {
+    /// Whether a call is in flight.
+    sending: StoredValue<bool>,
+    /// Whether a call was asked for since the one in flight read the page's state.
+    asked: StoredValue<bool>,
+}
+
+impl VisibilityReports {
+    fn new() -> Self {
+        VisibilityReports {
+            sending: StoredValue::new(false),
+            asked: StoredValue::new(false),
+        }
+    }
+
+    /// Sends the page's state now, or once the call in flight returns: the asks made meanwhile
+    /// make one call, with the state as it is then.
+    fn send(self, state: AppState) {
+        self.asked.set_value(true);
+        if self.sending.get_value() {
+            return;
+        }
+        self.sending.set_value(true);
+        spawn_local(async move {
+            while self.asked.get_value() {
+                self.asked.set_value(false);
+                let result = api::set_ui_visible(!page_hidden()).await;
+                state.report("Telling Zeal whether the window is shown", result);
+            }
+            self.sending.set_value(false);
+        });
+    }
+}
+
 /// The network the window shows: the chosen scope with several nodes, the node's own with one.
 fn shown_network(state: AppState, herd: bool) -> Network {
     if herd {
@@ -743,7 +796,21 @@ pub fn App() -> impl IntoView {
     provide_context(state);
     theme::init(&state);
 
-    set_interval(move || state.now.set(clock::now()), Duration::from_secs(1));
+    // The clock and the backend's ticks and herd events stand still while the page is hidden
+    // (the window minimized or hidden to the tray), where no one sees them. Shown again, the
+    // clock reads the time at once and the backend sends a tick with every current value.
+    let move_clock = move || {
+        if let Some(now) = clock_reading(page_hidden(), clock::now()) {
+            state.now.set(now);
+        }
+    };
+    set_interval(move_clock, Duration::from_secs(1));
+    let reports = VisibilityReports::new();
+    let visibility = window_event_listener(ev::visibilitychange, move |_| {
+        move_clock();
+        reports.send(state);
+    });
+    on_cleanup(move || visibility.remove());
 
     // Every node's events and the ticks are listened to before any snapshot is read: the node
     // list (with its own snapshot, see `subscribe_then_fetch`), each node's status, and the
@@ -805,6 +872,9 @@ pub fn App() -> impl IntoView {
             move |list| state.apply_nodes(list),
         )
         .await;
+        // Once the list is in, so no node's values are dropped: shown, the page gets a tick with
+        // every current value, the values without a snapshot of their own included.
+        reports.send(state);
         fetch_unless_seen(
             state,
             machine_seen,
@@ -1105,6 +1175,35 @@ mod tests {
     use launcher_types::NodeStats;
 
     use super::*;
+
+    #[test]
+    fn the_clock_ticks_only_while_visible() {
+        let at = |millis: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
+        // What asks the clock, in order, with whether the page is hidden then: the interval
+        // each second, and the `visibilitychange` events between.
+        let asks = [
+            (1_000, false),
+            (2_000, false),
+            // Minimized: the event, then the seconds, find the page hidden.
+            (2_400, true),
+            (3_000, true),
+            (4_000, true),
+            (60_000, true),
+            // Shown again, the time is read at once, not at the next second.
+            (60_700, false),
+            (61_000, false),
+        ];
+        let mut now = at(0);
+        let mut sets = Vec::new();
+        for (millis, hidden) in asks {
+            if let Some(reading) = clock_reading(hidden, at(millis)) {
+                now = reading;
+                sets.push(millis);
+            }
+        }
+        assert_eq!(sets, [1_000, 2_000, 60_700, 61_000]);
+        assert_eq!(now, at(61_000));
+    }
 
     #[test]
     fn a_change_of_network_keeps_or_moves_the_selection() {

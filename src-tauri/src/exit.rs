@@ -19,7 +19,9 @@
 //! Closing the main window hides it instead when `close_to_tray` is on and
 //! the tray icon exists, so the nodes keep running; without a tray (Linux
 //! without libappindicator) closing the window quits as above. The tray's
-//! Show item, a second launch and the macOS dock icon show it again. A
+//! Show item, a second launch and the macOS dock icon show it again. Each
+//! hide and show is also noted for the ticks and the herd events
+//! ([`crate::window_shown`]), which wait while the window is hidden. A
 //! second launch or a dock click while Zeal is quitting asks for a restart
 //! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped.
 
@@ -103,10 +105,13 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
                 && state.settings.current().close_to_tray;
             if hide && let Some(window) = app.get_webview_window(&label) {
                 api.prevent_close();
-                if let Err(err) = window.hide() {
-                    tracing::warn!(%err, "could not hide the window");
+                match window.hide() {
+                    Ok(()) => {
+                        crate::window_shown(app, false);
+                        tracing::info!("window hidden to the tray; the nodes keep running");
+                    }
+                    Err(err) => tracing::warn!(%err, "could not hide the window"),
                 }
-                tracing::info!("window hidden to the tray; the nodes keep running");
             }
         }
         #[cfg(target_os = "macos")]
