@@ -1,4 +1,4 @@
-//! A chart card: one or two lines over time, with a hover crosshair, keyboard navigation and
+//! A chart card: one or more lines over time, with a hover crosshair, keyboard navigation and
 //! a table view. The geometry comes from [`crate::charts::geometry`]; a non-finite value is a
 //! gap in its line, and a dash in the tooltip and the table.
 
@@ -20,6 +20,12 @@ fn px(value: f64) -> String {
 /// computer's when this node's is not read).
 fn shows_legend(series: usize, separate: bool) -> bool {
     series >= 2 || (separate && series == 1)
+}
+
+/// Whether the tooltip adds the sum of the lines: not for lines of `separate` quantities, nor
+/// when the first line is the others' total already.
+fn tooltip_sums(separate: bool, first_is_total: bool) -> bool {
+    !separate && !first_is_total
 }
 
 /// Whether the area under the line is washed: an `area` chart's lone line, when it is the
@@ -59,7 +65,12 @@ pub fn LineChart(
     /// gives no total of them, and a lone line is named in the legend.
     #[prop(optional)]
     separate: bool,
+    /// The first line is the total the others are parts of (the peers, beside their counts by
+    /// direction), so the tooltip adds no sum of the lines.
+    #[prop(optional)]
+    first_is_total: bool,
 ) -> impl IntoView {
+    let sums = tooltip_sums(separate, first_is_total);
     let table = RwSignal::new(false);
     let table_data = table_data.unwrap_or(data);
     let note_text = move || note.and_then(|note| note.get());
@@ -129,7 +140,7 @@ pub fn LineChart(
                                     }
                                 }
                             >
-                                <Plot layout data label hover width area unit separate />
+                                <Plot layout data label hover width area unit sums />
                             </Show>
                         }
                     }
@@ -151,7 +162,7 @@ fn Plot(
     width: RwSignal<f64>,
     area: bool,
     unit: Unit,
-    separate: bool,
+    sums: bool,
 ) -> impl IntoView {
     let plot_ref = NodeRef::<leptos::html::Div>::new();
     let count = move || layout.with(|l| l.as_ref().map_or(0, |g| g.xs.len()));
@@ -340,9 +351,9 @@ fn Plot(
                     )
                 })
                 .collect();
-            // Two lines of one quantity (peers by direction, bytes read and written): their
-            // sum too, a dash unless both have a reading.
-            if d.series.len() >= 2 && !separate {
+            // Two lines of one quantity (bytes read and written): their sum too, a dash unless
+            // both have a reading.
+            if d.series.len() >= 2 && sums {
                 rows.push(("chart-series-muted", "Total", unit.full(d.total_at(index))));
             }
             (d.times.get(index).copied(), rows)
@@ -461,5 +472,15 @@ mod tests {
         assert!(!washes(false, &["chart-series-1"]));
         assert!(!washes(true, &["chart-series-muted"]));
         assert!(!washes(true, &["chart-series-1", "chart-series-muted"]));
+    }
+
+    #[test]
+    fn the_tooltip_sums_only_parts_of_one_quantity_without_their_total() {
+        assert!(tooltip_sums(false, false), "bytes read and written");
+        assert!(!tooltip_sums(true, false), "a node and the whole computer");
+        assert!(
+            !tooltip_sums(false, true),
+            "the peers beside their counts by direction"
+        );
     }
 }

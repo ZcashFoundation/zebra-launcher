@@ -315,11 +315,12 @@ pub(crate) fn behind_table(window: &[Sample]) -> ChartData {
     data
 }
 
-/// The Peers chart: connected peers by direction, Outbound and Inbound, once a peer list
-/// reaches a sample of the window (`split`); one series of the total until then. A sample no
-/// list reaches is a gap in both lines, not 0: the lists come only while the Dashboard shows
-/// the node.
+/// The Peers chart: the connected peers of every sample (`getinfo.connections`), and once a
+/// peer list reaches a sample of the window (`split`), the Outbound and Inbound lines beside
+/// them. A sample no list reaches is a gap in the direction lines, not 0: the lists come only
+/// while the Dashboard shows the node, so the total is the only line of the times between.
 pub(crate) fn peers_chart(window: &[Sample], split: bool) -> ChartData {
+    let mut data = ChartData::from_samples(window, &[("Peers", "chart-series-1", Field::Peers)]);
     if split {
         let direction = |field: Field| -> Vec<f64> {
             window
@@ -331,38 +332,25 @@ pub(crate) fn peers_chart(window: &[Sample], split: bool) -> ChartData {
                 })
                 .collect()
         };
-        ChartData {
-            times: window.iter().map(|sample| sample.at).collect(),
-            series: vec![
-                Series {
-                    name: "Outbound",
-                    class: "chart-series-1",
-                    values: direction(Field::PeersOutbound),
-                },
-                Series {
-                    name: "Inbound",
-                    class: "chart-series-2",
-                    values: direction(Field::PeersInbound),
-                },
-            ],
-        }
-    } else {
-        ChartData::from_samples(window, &[("Peers", "chart-series-1", Field::Peers)])
-    }
-}
-
-/// The Peers chart's table: the plotted series, their total when they are two, then the peer
-/// set's ready and unready counts from the metrics page (the newest reading at or before
-/// each sample, a dash before the first) while the history has any.
-pub(crate) fn peers_table(window: &[Sample], split: bool, metrics: &MetricsHistory) -> ChartData {
-    let mut data = peers_chart(window, split);
-    if split {
         data.series.push(Series {
-            name: "Total",
-            class: "chart-series-muted",
-            values: window.iter().map(|s| f64::from(s.peers)).collect(),
+            name: "Outbound",
+            class: "chart-series-2",
+            values: direction(Field::PeersOutbound),
+        });
+        data.series.push(Series {
+            name: "Inbound",
+            class: "chart-series-3",
+            values: direction(Field::PeersInbound),
         });
     }
+    data
+}
+
+/// The Peers chart's table: the plotted series, then the peer set's ready and unready counts
+/// from the metrics page (the newest reading at or before each sample, a dash before the
+/// first) while the history has any.
+pub(crate) fn peers_table(window: &[Sample], split: bool, metrics: &MetricsHistory) -> ChartData {
+    let mut data = peers_chart(window, split);
     for (name, metric) in [
         ("Ready", names::READY_PEERS),
         ("Unready", names::UNREADY_PEERS),
@@ -569,12 +557,13 @@ pub fn Dashboard() -> impl IntoView {
                 />
                 <LineChart
                     title="Peers"
-                    subtitle="Connected peers, by who opened the connection"
+                    subtitle="Connected peers, and by who opened the connection while this page was shown"
                     data=peers
                     table_data=peers_rows
                     empty=empty
                     from_zero=true
                     area=true
+                    first_is_total=true
                 />
             </div>
             <ResourcesCard dash />
@@ -707,18 +696,20 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                ("Outbound", "chart-series-1"),
-                ("Inbound", "chart-series-2")
+                ("Peers", "chart-series-1"),
+                ("Outbound", "chart-series-2"),
+                ("Inbound", "chart-series-3")
             ]
         );
-        // A sample no list reaches is a gap in both lines, not 0.
-        assert!(split.series[0].values[0].is_nan());
+        // The total stays; a sample no list reaches is a gap in both directions, not 0.
+        assert_eq!(split.series[0].values, vec![8.0, 9.0]);
         assert!(split.series[1].values[0].is_nan());
-        assert_eq!(split.series[0].values[1], 6.0);
-        assert_eq!(split.series[1].values[1], 3.0);
+        assert!(split.series[2].values[0].is_nan());
+        assert_eq!(split.series[1].values[1], 6.0);
+        assert_eq!(split.series[2].values[1], 3.0);
         assert_eq!(split.times, vec![at(0), at(5)]);
-        // The table adds the total and, with metrics, the peer set's readiness per sample:
-        // the newest reading at or before the sample, none before the first.
+        // The table adds, with metrics, the peer set's readiness per sample: the newest
+        // reading at or before the sample, none before the first.
         let plain = peers_table(&window, false, &MetricsHistory::default());
         let names: Vec<_> = plain.series.iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["Peers"]);
@@ -734,12 +725,36 @@ mod tests {
         let names: Vec<_> = table.series.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
-            vec!["Outbound", "Inbound", "Total", "Ready", "Unready"]
+            vec!["Peers", "Outbound", "Inbound", "Ready", "Unready"]
         );
-        assert_eq!(table.series[2].values, vec![8.0, 9.0]);
+        assert_eq!(table.series[0].values, vec![8.0, 9.0]);
         assert!(table.series[3].values[0].is_nan());
         assert_eq!(table.series[3].values[1], 7.0);
         assert_eq!(table.series[4].values[1], 1.0);
+    }
+
+    /// The peer lists come only while the Dashboard shows the node: opened after two hours on
+    /// the Overview, it has lists for its last minutes alone. The peer count of the hours
+    /// before, which every poll brings, stays drawn. Before, the first list replaced the
+    /// chart's one line by the two directions, and those hours were gaps.
+    #[test]
+    fn the_peer_count_before_the_first_list_stays_drawn() {
+        let mut window: Vec<Sample> = (0..1440)
+            .map(|i| sample(i * 10, 2_950_000 + i, 3_120_000, 8))
+            .collect();
+        for newest in window.iter_mut().rev().take(3) {
+            newest.peers_inbound = Some(2);
+            newest.peers_outbound = Some(6);
+        }
+        let data = peers_chart(&window, true);
+        let total = &data.series[0];
+        assert_eq!(total.name, "Peers");
+        assert!(
+            total.values.iter().all(|v| *v == 8.0),
+            "every sample keeps its count"
+        );
+        let outbound = &data.series[1].values;
+        assert_eq!(outbound.iter().filter(|v| v.is_finite()).count(), 3);
     }
 
     #[test]

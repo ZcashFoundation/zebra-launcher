@@ -711,7 +711,8 @@ pub fn spark_paths(values: &[f64]) -> Option<(String, String, (f64, f64))> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     pub name: &'static str,
-    /// The CSS class that sets `--series`: `chart-series-1` or `chart-series-muted`.
+    /// The CSS class that sets `--series`: `chart-series-1` to `chart-series-3`, or
+    /// `chart-series-muted`.
     pub class: &'static str,
     pub values: Vec<f64>,
 }

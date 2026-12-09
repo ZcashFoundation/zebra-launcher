@@ -809,9 +809,10 @@ from the statistics history, the metrics and the free space on the node's data v
 (Disk) and the status (Uptime); the Peers and Disk tiles take the warning tone while the
 verdict's peer or disk rules hold. The page itself
 mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
-crosshair, keyboard navigation and a table view): "Blocks behind the tip" and "Peers" by
-direction, whose table adds the peer set's ready and unready counts from the metrics; a
-sample no peer list reaches is a gap in the direction lines. A
+crosshair, keyboard navigation and a table view): "Blocks behind the tip" and "Peers", the
+count of every sample with an Outbound and an Inbound line beside it where a peer list
+reaches (a gap elsewhere, so the count is the only line while the page was not shown), whose
+table adds the peer set's ready and unready counts from the metrics. A
 chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
 value is a gap in its line. `resources.rs` is the Resources card under the charts (see

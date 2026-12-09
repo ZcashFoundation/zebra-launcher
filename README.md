@@ -39,7 +39,7 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   ([MULTI-NODE.md](docs/MULTI-NODE.md)).
 - **Dashboard:** a health verdict with the actions that fix it, sync progress with the
   block rate and the time left to the tip, stat tiles, charts of blocks behind the tip and
-  peers since the launcher opened (by direction while the dashboard was shown), recent
+  peers since the launcher opened (and by direction while the dashboard was shown), recent
   problems and this run's events read from zebrad's and the launcher's log, the connected
   peers, and the node and chain details.
 - **Logs:** zebrad's output with level, target and text filters, match highlighting,
