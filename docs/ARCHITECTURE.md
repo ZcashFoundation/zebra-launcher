@@ -365,7 +365,7 @@ stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 (`zebrad started (pid N)`, `stop requested (stdin closed)`, `restarting zebrad in 4s`,
 `not restarting zebrad (ConfigError)`) and every `tracing` event at INFO or louder from
 the rest of the launcher about the node (a configuration applied or rolled back, a
-stale process handled), which the layer in `src-tauri/src/logging.rs` forwards
+stale process handled, its post-update check), which the layer in `src-tauri/src/logging.rs` forwards
 through `RegistryHandle::note` to the node's `SupervisorHandle::note`. An event about no
 node (an update check, startup) is left out by `RegistryHandle::note`: the launcher log
 has it, and a copy in every node's ring and file would only crowd out the nodes' own
