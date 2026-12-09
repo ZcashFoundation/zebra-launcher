@@ -59,7 +59,13 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
         let nodes = order_for(&untrack(|| state.scoped_nodes()), starting);
         spawn_local(async move {
             for node in nodes {
+                // A node removed while the ones before it started or stopped is skipped: its
+                // state went with it. Its name is read now for the same reason.
+                if node.is_disposed() {
+                    continue;
+                }
                 let can = node.status.with_untracked(|status| controls(&status.phase));
+                let name = node.info.with_untracked(|info| info.name.clone());
                 let result = if starting && can.start {
                     node.start().await
                 } else if !starting && can.stop {
@@ -68,7 +74,6 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                     Ok(())
                 };
                 if let Err(error) = result {
-                    let name = node.info.with_untracked(|info| info.name.clone());
                     state.backend_error.set(Some(format!("{name}: {error}")));
                 }
             }

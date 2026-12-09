@@ -111,6 +111,11 @@ pub struct NodeState {
     /// save (a `reset_config` from any page), so the Configure page (always mounted) re-reads
     /// it.
     pub config_changed: RwSignal<u64>,
+    /// The reactive owner of the signals above, and of what the shell makes for the node under
+    /// it ([`NodeState::within`]: its effect and its snapshot reads), which go with the node
+    /// when it leaves the list ([`NodeState::dispose`]). Kept here, inside it: an owner that is
+    /// dropped disposes of what it owns.
+    owner: StoredValue<Owner>,
 }
 
 /// One of the snapshots a node new to the UI reads: what the backend holds now, for each value
@@ -131,8 +136,13 @@ impl NodeState {
     }
 
     /// [`NodeState::new`] at `now`: the clock reads JavaScript's, which a native test has not.
+    /// Its signals get an owner of their own, a child of the current one if there is one: the
+    /// shell makes nodes in event handlers and tasks, where no owner is current and the
+    /// signals would otherwise never be disposed of.
     pub(crate) fn new_at(info: NodeInfo, now: SystemTime) -> Self {
-        NodeState {
+        let owner = Owner::new();
+        owner.with(|| NodeState {
+            owner: StoredValue::new(owner.clone()),
             info: RwSignal::new(info),
             seen: StoredValue::new(Seen::default()),
             status: RwSignal::new(Status::default()),
@@ -155,7 +165,30 @@ impl NodeState {
             resource_history: RwSignal::new(ResourceHistory::default()),
             phase_since: RwSignal::new(now),
             config_changed: RwSignal::new(0),
+        })
+    }
+
+    /// Runs `make` under the node's owner, so the effects and tasks it makes go with the node
+    /// ([`NodeState::dispose`]). Nothing runs for a node already disposed of.
+    pub fn within(&self, make: impl FnOnce()) {
+        if let Some(owner) = self.owner.try_get_value() {
+            owner.with(make);
         }
+    }
+
+    /// Disposes of the node's state: its signals, and the effects and tasks made under its
+    /// owner ([`NodeState::within`]). The shell calls it once the node left the list and no
+    /// list, selection or page names it any more. A read of its signals after that panics
+    /// unless it is a `try_` read; a write is dropped.
+    pub fn dispose(self) {
+        if let Some(owner) = self.owner.try_get_value() {
+            owner.cleanup();
+        }
+    }
+
+    /// Whether the node was disposed of ([`NodeState::dispose`]): it left the list.
+    pub fn is_disposed(&self) -> bool {
+        self.info.is_disposed()
     }
 
     /// Applies the node's part of a tick: each value it carries is marked seen, so a snapshot
@@ -329,13 +362,8 @@ impl NodeState {
     /// ([`gap_start`]). The insights take in only the lines after the last one they took in
     /// ([`Insights::ingest`]), so the replay of a new subscription counts no line twice.
     /// Problems that arrive while the user is looking at this node's Logs page
-    /// (`on_logs_page`) are seen as they come.
-    pub fn record_logs(&self, batch: Vec<LogLine>, on_logs_page: bool) -> Option<u64> {
-        self.record_logs_at(batch, on_logs_page, clock::now())
-    }
-
-    /// [`NodeState::record_logs`] at `now`, for native tests.
-    pub(crate) fn record_logs_at(
+    /// (`on_logs_page`) are seen as they come, at `now`.
+    pub fn record_logs_at(
         &self,
         batch: Vec<LogLine>,
         on_logs_page: bool,
@@ -846,7 +874,7 @@ mod tests {
                 line(0, LogStream::Stdout, Some(LogLevel::Warn)),
                 line(1, LogStream::Stderr, None),
             ];
-            // `record_logs` without its clock, which is JavaScript's.
+            // What `record_logs_at` does to the insights.
             node.insights
                 .update(|insights| insights.ingest(&batch, at(10)));
             tick(counts(3, 9, 9, 9, 31));

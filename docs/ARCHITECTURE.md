@@ -385,7 +385,11 @@ was long, and a node that is fine would read "RPC not answering" until the tick 
 At startup the UI listens first and then fetches the node list (`list_nodes`), then
 `get_machine_resources` and `get_update_info`, so no change falls between the two; each
 node, once the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
-`get_node_details`, `get_metrics`, `get_node_resources`). The UI subscribes to the log of the
+`get_node_details`, `get_metrics`, `get_node_resources`). A node that leaves the list takes
+its UI state with it: its signals, its effect and its snapshot reads still out live under a
+reactive owner of its own, which `AppState::apply_nodes` disposes of once the list, the
+selection and the tab no longer name the node (`NodeState::dispose`); a log batch or a gap's
+lines that land later are dropped. The UI subscribes to the log of the
 node whose Dashboard or Logs page is shown while the page is (`log_target`, `LogStreams` in
 `ui/src/app.rs`, one call at a time, the last target winning), and of no other; the
 subscription streams the retained history before live lines, so logs need no snapshot

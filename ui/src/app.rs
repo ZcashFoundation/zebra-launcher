@@ -7,7 +7,11 @@ use launcher_types::{
     ApplyError, ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo,
     NodeTick, Settings, Theme, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
 };
-use leptos::{ev, prelude::*, task::spawn_local};
+use leptos::{
+    ev,
+    prelude::*,
+    task::{spawn_local, spawn_local_scoped_with_cancellation},
+};
 use wasm_bindgen::JsCast;
 
 use crate::{
@@ -439,7 +443,9 @@ impl AppState {
     /// Brings the node list in line with the backend's `list`. A node keeps its state (its
     /// histories, log and analysis) by id; a node whose id the first run changed keeps it by
     /// its place in the list; a new node gets a fresh state, its snapshots and its log; a node
-    /// that left the list leaves. The first list fills the placeholder.
+    /// that left the list leaves, and its state is disposed of ([`NodeState::dispose`]). The
+    /// first list fills the placeholder. Called from event handlers and tasks, outside any
+    /// view: a new node's owner is a child of the current one, which would take it along.
     pub fn apply_nodes(self, list: Vec<NodeInfo>) {
         self.apply_nodes_at(list, clock::now(), fetch_snapshots);
     }
@@ -461,9 +467,11 @@ impl AppState {
         let ids: Vec<NodeId> = list.iter().map(|info| info.id.clone()).collect();
         let plan = reuse_plan(&current_ids, &ids, first_load);
         let mut next: Vec<NodeState> = Vec::with_capacity(list.len());
+        let mut kept = vec![false; current.len()];
         for (info, reuse) in list.into_iter().zip(plan) {
             match reuse {
                 Some(index) => {
+                    kept[index] = true;
                     let node = current[index];
                     if node.info.with_untracked(|known| *known != info) {
                         node.info.set(info);
@@ -500,6 +508,15 @@ impl AppState {
         if first_load && several && self.tab.get_untracked() == Tab::Dashboard {
             self.tab.set(Tab::Overview);
         }
+        // A node that left the list goes with its state (seeds 27 and 31), last: the list, the
+        // selection and the tab no longer name it, so the views that showed it run again before
+        // the views inside them that read it (Leptos runs an outer view first, and the inner
+        // ones go with it), and none reads it again.
+        for (node, kept) in current.into_iter().zip(kept) {
+            if !kept {
+                node.dispose();
+            }
+        }
     }
 
     /// `node`'s data folder as the pages name it: `None` for the launcher's own data folder,
@@ -522,13 +539,28 @@ impl AppState {
 
     /// Folds a batch of `node`'s log lines into its state; problems in it count as seen when
     /// its Logs page is the one shown. A gap marker in it asks `log_history` for the lines it
-    /// stands for, which take their places in the node's log as they come (seed 30).
+    /// stands for, which take their places in the node's log as they come (seed 30). A batch
+    /// that lands once the node left the list (sent before its subscription ended) is dropped,
+    /// and so is the answer to a gap's read.
     fn record_logs(&self, node: NodeState, batch: Vec<LogLine>) {
+        self.record_logs_at(node, batch, clock::now());
+    }
+
+    /// [`AppState::record_logs`] at `now`, for native tests.
+    fn record_logs_at(&self, node: NodeState, batch: Vec<LogLine>, now: SystemTime) {
+        if node.is_disposed() {
+            return;
+        }
         let on_logs_page = self.tab.get_untracked() == Tab::Logs && self.node_untracked() == node;
-        if let Some(since) = node.record_logs(batch, on_logs_page) {
+        if let Some(since) = node.record_logs_at(batch, on_logs_page, now) {
             let state = *self;
+            let id = node.id();
             spawn_local(async move {
-                match api::log_history(&node.id(), since).await {
+                let result = api::log_history(&id, since).await;
+                if node.is_disposed() {
+                    return;
+                }
+                match result {
                     Ok(lines) => node.fill_gap(lines),
                     Err(error) => {
                         state.report("Reading the log lines a gap stands for", Err(error))
@@ -886,17 +918,20 @@ fn shown_network(state: AppState, herd: bool) -> Network {
 /// Feeds a node's state: its snapshots (unless a newer value arrived meanwhile, see
 /// [`NodeState::apply_snapshot`]; the listeners for the `status` events and the ticks are
 /// already in place) and the run events that a replaced config adds. Its log streams while
-/// its page is shown ([`LogStreams`]).
+/// its page is shown ([`LogStreams`]). Both under the node's owner, so they go with it.
 fn subscribe_node(state: AppState, node: NodeState, fetch: impl FnOnce(AppState, NodeState)) {
-    fetch(state, node);
-    record_config_resets(node);
+    node.within(|| {
+        fetch(state, node);
+        record_config_resets(node);
+    });
 }
 
 /// Reads a node's snapshots, each applied unless a newer value arrived meanwhile
-/// ([`NodeState::apply_snapshot`]).
+/// ([`NodeState::apply_snapshot`]). Run under the node's owner, the reads stop when the node
+/// is disposed of: one that lands after a removal has nowhere to go.
 fn fetch_snapshots(state: AppState, node: NodeState) {
     let id = node.id();
-    spawn_local(async move {
+    spawn_local_scoped_with_cancellation(async move {
         match api::get_status(&id).await {
             Ok(status) => node.apply_snapshot(Snapshot::Status(status)),
             Err(error) => state.report("Reading status", Err(error)),
@@ -2123,5 +2158,231 @@ mod tests {
         assert_eq!(Badge::Dot.label(), "needs attention");
         assert_eq!(Badge::Count(1).label(), "1 new");
         assert_eq!(Badge::Count(12).label(), "12 new");
+    }
+
+    thread_local! {
+        /// The tasks this thread spawned ([`TestTasks`]).
+        static TASKS: std::cell::RefCell<Vec<any_spawner::PinnedLocalFuture<()>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// An executor for the effects of native tests: each thread keeps the tasks it spawned and
+    /// polls them in [`run_tasks`], so tests on parallel threads do not see each other's.
+    struct TestTasks;
+
+    impl any_spawner::CustomExecutor for TestTasks {
+        fn spawn(&self, task: any_spawner::PinnedFuture<()>) {
+            TASKS.with_borrow_mut(|tasks| tasks.push(task));
+        }
+
+        fn spawn_local(&self, task: any_spawner::PinnedLocalFuture<()>) {
+            TASKS.with_borrow_mut(|tasks| tasks.push(task));
+        }
+
+        fn poll_local(&self) {
+            run_tasks();
+        }
+    }
+
+    /// Makes [`TestTasks`] the executor, and drops what an earlier test on this thread left.
+    fn test_tasks() {
+        // `Err`: another test set it already, and every test sets this one.
+        let _ = any_spawner::Executor::init_custom_executor(TestTasks);
+        drop(TASKS.take());
+    }
+
+    /// Polls each of this thread's tasks a few times (an effect runs on the poll after the
+    /// change that woke it; its first run on its first poll) and returns how many are left:
+    /// an effect's task ends once the effect is disposed of.
+    fn run_tasks() -> usize {
+        use std::task::{Context, Waker};
+
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..4 {
+            let mut pending: Vec<_> = TASKS
+                .take()
+                .into_iter()
+                .filter_map(|mut task| {
+                    task.as_mut()
+                        .poll(&mut context)
+                        .is_pending()
+                        .then_some(task)
+                })
+                .collect();
+            // The tasks spawned while these were polled go after them.
+            TASKS.with_borrow_mut(|spawned| {
+                pending.append(spawned);
+                *spawned = pending;
+            });
+        }
+        TASKS.with_borrow(Vec::len)
+    }
+
+    /// The shell's state as `App` makes it before the backend's list arrives: the placeholder
+    /// for the first node, selected, and none of the backend's values.
+    fn shell_state(now: SystemTime) -> AppState {
+        let placeholder = NodeState::new_at(node_state::placeholder(), now);
+        AppState {
+            tab: RwSignal::new(Tab::Dashboard),
+            docs_section: RwSignal::new(DocsSection::Book),
+            nodes: RwSignal::new(vec![placeholder]),
+            nodes_loaded: RwSignal::new(false),
+            default_data_dir: RwSignal::new(None),
+            selected: RwSignal::new(placeholder),
+            network: RwSignal::new(Network::Mainnet),
+            settings: RwSignal::new(None),
+            resolved_dark: RwSignal::new(true),
+            preview_theme: RwSignal::new(None),
+            now: RwSignal::new(now),
+            shown: RwSignal::new(true),
+            backend_error: RwSignal::new(None),
+            update: RwSignal::new(None),
+            update_health: RwSignal::new(None),
+            log_filter_request: RwSignal::new(None),
+            machine: RwSignal::new(None),
+            machine_history: RwSignal::new(MachineHistory::default()),
+            memory_carrier: Memo::new(|_| None),
+            add_node: Callback::new(|()| {}),
+            herds: RwSignal::new(Vec::new()),
+        }
+    }
+
+    /// A Mainnet zebrad named after its id.
+    fn node_info(id: &str) -> NodeInfo {
+        NodeInfo {
+            id: NodeId::new(id).expect("the tests' ids are valid slugs"),
+            name: id.to_owned(),
+            ..node_state::placeholder()
+        }
+    }
+
+    /// The tip `height`, answered at `at`.
+    fn tip(height: u64, at: SystemTime) -> NodeStats {
+        NodeStats {
+            height,
+            estimated_height: 3_000_000,
+            best: None,
+            verification_progress: 0.5,
+            peers: 8,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "7.3.0".into(),
+            warning: None,
+            ready: None,
+            eos: None,
+            updated_at: at,
+        }
+    }
+
+    /// The node with `id` in the shell's list.
+    fn listed(state: AppState, id: &str) -> NodeState {
+        let id = NodeId::new(id).expect("the tests' ids are valid slugs");
+        state
+            .find(&id)
+            .expect("the test applied a list with that node")
+    }
+
+    /// Bugs-deferred row 11 (seeds 27 and 31): a removed node's state was made outside any
+    /// owner and never disposed of, so each removal kept the node's histories, log, analysis
+    /// and its config effect for the rest of the session. The node's state, its effect and
+    /// the reads made for it now live under an owner of its own, which the list disposes of.
+    #[test]
+    fn a_removed_nodes_state_is_disposed() {
+        use launcher_types::{LogLevel, LogStream};
+
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = shell_state(at(0));
+            state.apply_nodes_at(
+                vec![node_info("zebrad-mainnet"), node_info("zebrad-mainnet-2")],
+                at(1),
+                |_, _| {},
+            );
+            let (a, b) = (
+                listed(state, "zebrad-mainnet"),
+                listed(state, "zebrad-mainnet-2"),
+            );
+            assert_eq!(run_tasks(), 2, "each node's config effect runs");
+            b.record_stats(Some(tip(100, at(2))));
+            b.record_logs_at(
+                vec![LogLine {
+                    seq: 0,
+                    stream: LogStream::Stdout,
+                    timestamp: None,
+                    level: Some(LogLevel::Warn),
+                    spans: None,
+                    target: None,
+                    message: "a warning".into(),
+                    dropped: None,
+                }],
+                false,
+                at(3),
+            );
+            state.selected.set(b);
+
+            state.apply_nodes_at(vec![node_info("zebrad-mainnet")], at(4), |_, _| {});
+
+            assert_eq!(state.nodes.get_untracked(), [a]);
+            assert_eq!(
+                state.selected.get_untracked(),
+                a,
+                "the selection moved first"
+            );
+            assert!(b.history.try_with_untracked(|_| ()).is_none());
+            assert!(b.logs.try_with_untracked(|_| ()).is_none());
+            assert!(b.insights.try_with_untracked(|_| ()).is_none());
+            assert!(b.config_changed.try_get_untracked().is_none());
+            assert_eq!(run_tasks(), 1, "b's config effect ended with it");
+            assert!(a.history.try_with_untracked(|_| ()).is_some());
+
+            // A batch sent before b's subscription ended lands now, with a gap marker: it is
+            // dropped, and asks for no gap's lines (that read b's id, which panics now).
+            state.record_logs_at(b, vec![LogLine::gap_marker(5, 20)], at(5));
+            assert_eq!(run_tasks(), 1);
+        });
+    }
+
+    /// A node that stays in the list keeps its state and its effect, whatever leaves or comes,
+    /// and so does the node whose id the first run changed, which keeps its place.
+    #[test]
+    fn a_kept_nodes_state_survives_a_list_change() {
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = shell_state(at(0));
+            state.apply_nodes_at(
+                vec![node_info("zebrad-mainnet"), node_info("zebrad-mainnet-2")],
+                at(1),
+                |_, _| {},
+            );
+            let a = listed(state, "zebrad-mainnet");
+            a.record_stats(Some(tip(100, at(2))));
+            assert_eq!(run_tasks(), 2);
+
+            // The other node leaves; the first run gives the node its network's id; a new
+            // node comes before it.
+            state.apply_nodes_at(vec![node_info("zebrad-mainnet")], at(3), |_, _| {});
+            state.apply_nodes_at(vec![node_info("zebrad-testnet")], at(4), |_, _| {});
+            state.apply_nodes_at(
+                vec![node_info("zebrad-mainnet-3"), node_info("zebrad-testnet")],
+                at(5),
+                |_, _| {},
+            );
+
+            assert_eq!(listed(state, "zebrad-testnet"), a);
+            assert_eq!(
+                a.history
+                    .with_untracked(|history| history.latest().map(|sample| sample.height)),
+                Some(100)
+            );
+            assert_eq!(
+                run_tasks(),
+                2,
+                "the kept node's effect and the new node's; the other's ended"
+            );
+        });
     }
 }

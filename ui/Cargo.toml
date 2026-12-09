@@ -34,5 +34,9 @@ serde-wasm-bindgen = "0.6"
 toml_edit = { workspace = true }
 console_error_panic_hook = "0.1"
 
+[dev-dependencies]
+# The executor the native tests run effects on (leptos depends on it already).
+any_spawner = "0.3"
+
 [lints]
 workspace = true
