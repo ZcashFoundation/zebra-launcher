@@ -95,7 +95,7 @@ pub struct SupervisorConfig {
     /// backstop: the check binds each address briefly ([`addr_in_use`]),
     /// which some systems allow even while another program listens there.
     pub listeners: watch::Receiver<Vec<Listener>>,
-    /// Where the actor and its log-file writer log. By default the span
+    /// Where the actor, its log-file writer and each run's exit waiter log. By default the span
     /// current at [`spawn`]; a node's runtime gives the node's spec, so the
     /// lines of a renamed node name its new id.
     pub log_span: LogSpan,
@@ -263,8 +263,8 @@ pub struct SupervisorHandle {
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
-/// The actor and its log-file writer log in [`SupervisorConfig::log_span`],
-/// so a node's supervisor logs to that node.
+/// The actor, its log-file writer and each run's exit waiter log in
+/// [`SupervisorConfig::log_span`], so a node's supervisor logs to that node.
 ///
 /// zebrad is not started until [`SupervisorHandle::start`] is called.
 pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {

@@ -608,15 +608,23 @@ impl Actor {
         let spawned = Instant::now();
         let probe = handle.probe(id, spawned_at, spawned);
 
+        // A spawned task does not inherit the actor's span: the exit waiter, which logs, runs in
+        // the node's own. The pumps log nothing, so they are not entered into it on every line.
         let tasks = vec![
             tokio::spawn(pump(stdout, id, LogStream::Stdout, self.child_tx.clone())),
             tokio::spawn(pump(stderr, id, LogStream::Stderr, self.child_tx.clone())),
-            tokio::spawn(wait_for_exit(
-                child,
-                id,
-                self.child_tx.clone(),
-                self.config.final_readings.clone(),
-            )),
+            tokio::spawn(
+                self.config
+                    .log_span
+                    .clone()
+                    .here()
+                    .instrument(wait_for_exit(
+                        child,
+                        id,
+                        self.child_tx.clone(),
+                        self.config.final_readings.clone(),
+                    )),
+            ),
         ];
 
         if let Some(path) = &self.config.pidfile

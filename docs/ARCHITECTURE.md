@@ -163,7 +163,8 @@ files are brought up to date and its actors started in
   inside a tracing span that has one (each node command that changes something runs in
   one, blocking work and a removal's task included), goes to that node's log; any other
   to every node's. The node's long-lived actors (its supervisor, the supervisor's
-  log-file writer, its RPC monitor and metrics poller, and the ResourceHub for its tree)
+  log-file writer and the exit waiter of each run, its RPC monitor and metrics poller, and
+  the ResourceHub for its tree)
   outlive a rename by the first run, and the app reads a span's `node` once, when the
   span is made. So they do not keep a span made when they start: each builds the node's
   span again from its spec watch when the id changed (`log_span::LogSpan::Node`; the hub
