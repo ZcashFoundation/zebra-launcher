@@ -127,11 +127,18 @@ fn edit_error(err: ConfigEditError) -> ApplyError {
     apply_error(kind, err)
 }
 
-/// Runs blocking filesystem work off the async runtime.
+/// Runs blocking filesystem work off the async runtime, in the caller's
+/// span and under its subscriber: what the work logs (an earlier change
+/// undone, a marker without a backup) goes to the node's log, as the
+/// caller's own lines do.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApplyError> {
-    spawn_blocking(f).await.map_err(join_error)
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
+    spawn_blocking(move || tracing::dispatcher::with_default(&dispatch, || span.in_scope(f)))
+        .await
+        .map_err(join_error)
 }
 
 /// Saves `text` as `zebrad.toml` and, if zebrad was running, restarts it
@@ -284,9 +291,13 @@ mod tests {
 
     use launcher_types::{ConfigDocument, ExitInfo, Network};
     use tokio::sync::watch;
+    use tracing::Instrument;
 
     use super::*;
-    use crate::paths::Paths;
+    use crate::{
+        log_span::testing::{capture, received},
+        paths::Paths,
+    };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -667,6 +678,36 @@ mod tests {
             fs::read_to_string(paths.zebrad_config_abandoned()).expect("abandoned"),
             new_text(&original)
         );
+    }
+
+    /// The save that undoes a change an earlier apply could not finish does so off the
+    /// runtime, and says so in the node's span, as the apply's own lines are: the line reaches
+    /// the node's log, where the user looks for what became of the refused file.
+    #[tokio::test]
+    async fn undoing_an_earlier_change_is_logged_in_the_nodes_span() {
+        let (_dir, paths, keys, original) = setup();
+        // A rollback that could not restore leaves the refused file and the marker.
+        let mut node = ScriptedNode::new(Phase::Running, vec![StartOutcome::ConfigError]);
+        let backup = paths.zebrad_config_backup();
+        let aside = paths.config_dir().join("aside");
+        let hook_aside = aside.clone();
+        node.before_start = Some(Box::new(move || {
+            fs::rename(&backup, &hook_aside).expect("move the backup aside");
+        }));
+        apply(&paths, &node, &keys, &original)
+            .await
+            .expect_err("the rollback fails");
+        fs::rename(&aside, paths.zebrad_config_backup()).expect("put the backup back");
+
+        let (_capture, mut events) = capture();
+        let node = ScriptedNode::new(Phase::Stopped, vec![]);
+        let outcome = apply(&paths, &node, &keys, &original)
+            .instrument(tracing::info_span!("node", node = "zebrad-mainnet"))
+            .await;
+        assert_eq!(outcome, Ok(ApplyOutcome::Applied { restarted: false }));
+        let lines = received(&mut events, "a configuration change that could not finish");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].node.as_deref(), Some("zebrad-mainnet"));
     }
 
     /// zebrad got past loading the file, then stopped: the file is kept,
