@@ -180,6 +180,11 @@ pub struct Series {
 /// rows are `step_secs` apart. Only rows newer than `since` give points; a row at or before it
 /// can still start the first point's interval.
 ///
+/// - Only a row taken at or before the time of every row after it gives a point. After the
+///   clock stepped back, the rows from before the step whose times the rows taken since have
+///   reached again give none: they would sit after the newest row, or between the new ones.
+///   The older rows stay, so one step does not hide the history before it, and the first row
+///   after the step starts with a gap.
 /// - A rate is the counter's change over the seconds between a row and the row before it. A
 ///   window's first point takes the row before it when that row is in reach, and is a gap
 ///   otherwise: never a lifetime average.
@@ -203,12 +208,15 @@ pub fn series_from_rows(
             .checked_sub(before.t)
             .filter(|secs| (1..=reach).contains(secs))
     };
+    let shown = not_stepped_over(rows);
     let read = kind.read();
     let mut items = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        if since.is_some_and(|since| row.t <= since) {
+        if !shown[index] || since.is_some_and(|since| row.t <= since) {
             continue;
         }
+        // The row taken just before, shown or not: one the clock stepped back over was taken
+        // later than `row`, so the two are not joined.
         let before = index.checked_sub(1).and_then(|index| rows.get(index));
         let x = float(row.t);
         match read {
@@ -229,7 +237,9 @@ pub fn series_from_rows(
                     if let Some(before) = before
                         && (apart(before, row).is_none() || value(level, before).is_none())
                     {
-                        push(&mut items, Item::Gap(midpoint(float(before.t), x)));
+                        // Halfway from the row before, or at `x` when that row is not older.
+                        let from = float(before.t.min(row.t));
+                        push(&mut items, Item::Gap(midpoint(from, x)));
                     }
                     push(&mut items, Item::Level { x, y });
                 }
@@ -264,6 +274,24 @@ pub fn series_from_rows(
     // A merged rate too large for f64 is a gap too, which may now follow another.
     points.dedup_by(|newer, older| newer.1.is_none() && older.1.is_none());
     points
+}
+
+/// For each of `rows`, in the order they were taken, whether it was taken at or before the
+/// time of every row after it: false for a row from before a backward step of the clock whose
+/// time the rows taken since have reached again.
+fn not_stepped_over(rows: &[Row]) -> Vec<bool> {
+    let mut earliest_after = u64::MAX;
+    let mut shown: Vec<bool> = rows
+        .iter()
+        .rev()
+        .map(|row| {
+            let shown = row.t <= earliest_after;
+            earliest_after = earliest_after.min(row.t);
+            shown
+        })
+        .collect();
+    shown.reverse();
+    shown
 }
 
 /// How a kind reads a row.
@@ -564,34 +592,60 @@ mod tests {
 
     #[test]
     fn a_backward_clock_step_is_a_gap_never_a_negative_rate() {
-        // 1 core and 100 B/s; after 100 rows the clock steps back an hour while the counters
-        // keep rising, and the last row is taken on the same second as the one before it.
-        let mut rows: Vec<Row> = (0..200u32)
+        // 1 core and 100 B/s; after 400 rows the clock steps back an hour and 5 s while the
+        // counters keep rising, and the last row is taken on the same second as the one before.
+        let mut rows: Vec<Row> = (0..500u32)
             .map(|i| {
                 let t = T0 + 10 * u64::from(i);
-                let t = if i < 100 { t } else { t - 3_600 };
-                row(t, 10.0 * f64::from(i), 1_000 * u64::from(i))
+                let t = if i < 400 { t } else { t - 3_605 };
+                Row {
+                    rss: 1_000,
+                    ..row(t, 10.0 * f64::from(i), 1_000 * u64::from(i))
+                }
             })
             .collect();
-        let last = rows[199];
+        let last = rows[499];
         rows.push(Row {
             cpu_secs: last.cpu_secs + 10.0,
             written: last.written + 1_000,
             ..last
         });
+        // Rows 40 to 399 were taken at times the rows after the step reach again: they give
+        // no point, and the step is a gap. The 40 rows before them keep theirs.
+        let shown: Vec<usize> = (0..40).chain(400..=500).collect();
+        let x = |i: usize| float(rows[i].t);
         for (kind, rate) in [(SeriesKind::CpuCores, 1.0), (SeriesKind::WriteRate, 100.0)] {
             let points = series_from_rows(&rows, kind, 10, None);
-            assert_eq!(points.len(), 201, "{kind:?}");
             assert_eq!(
-                gaps(&points),
-                [float(rows[0].t), float(rows[100].t), float(rows[200].t)],
+                points.iter().map(|&(x, _)| x).collect::<Vec<_>>(),
+                shown.iter().map(|&i| x(i)).collect::<Vec<_>>(),
                 "{kind:?}"
             );
+            assert_eq!(gaps(&points), [x(0), x(400), x(500)], "{kind:?}");
             assert!(
                 points.iter().filter_map(|&(_, y)| y).all(|y| y == rate),
                 "{kind:?}: {points:?}"
             );
         }
+        // A value's line breaks at the step, where its first row after the step is.
+        let memory = series_from_rows(&rows, SeriesKind::Memory, 10, None);
+        assert_eq!(gaps(&memory), [x(400), x(500)]);
+        assert_eq!(memory.len(), shown.len() + 2);
+        assert!(
+            memory.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "{memory:?}"
+        );
+
+        // A step back of less than a row's interval is no step: every row keeps its point.
+        let small: Vec<Row> = (0..20u32)
+            .map(|i| {
+                let t = T0 + 10 * u64::from(i) - if i < 10 { 0 } else { 7 };
+                row(t, 10.0 * f64::from(i), 0)
+            })
+            .collect();
+        let points = series_from_rows(&small, SeriesKind::CpuCores, 10, None);
+        assert_eq!(points.len(), 20);
+        assert_eq!(gaps(&points), [float(small[0].t)]);
     }
 
     #[test]
@@ -826,7 +880,18 @@ mod tests {
                             pair[0].1.is_some() || pair[1].1.is_some(),
                             "{kind:?}: two gaps in a row"
                         );
+                        // Against the time, whatever the clock did, the points go forward.
+                        assert!(
+                            kind.x_is_height() || pair[0].0 <= pair[1].0,
+                            "{kind:?}: {pair:?} go back"
+                        );
                     }
+                    // And none is after the newest row.
+                    let newest = float(rows[n - 1].t);
+                    assert!(
+                        kind.x_is_height() || points.iter().all(|&(x, _)| x <= newest),
+                        "{kind:?}: a point after {newest}"
+                    );
                     for &(x, y) in &points {
                         assert!(x.is_finite(), "{kind:?}: x {x}");
                         if let Some(y) = y {

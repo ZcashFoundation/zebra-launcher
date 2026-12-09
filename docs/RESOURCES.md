@@ -856,6 +856,13 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   older line by the time it starts with (`{"t":…`, the key a row is written with first),
   unparsed. A series carries the node's name for a legend, "Zeal" or "Whole computer",
   and at most 720 points.
+- **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
+  time), the rows are still read in the order they were taken, but `series_from_rows`
+  gives a point only to a row taken at or before the time of every row after it. The rows
+  from before the step whose times the new rows reach again give none, so no point sits
+  after the newest row or between the new ones; the rows older than the step keep theirs,
+  and the first row after the step starts with a gap, so no rate spans it. A step of less
+  than a tick (10 s) moves no row behind another.
 - **Failures.** A series whose files cannot be opened records nothing and is tried again
   every tick. A failed write (open, append, `node.json`, `runs.jsonl`) is logged once per
   streak for each series (`logfile::FailureStreak`). A run closes once even when its line or

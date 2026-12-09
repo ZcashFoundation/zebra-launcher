@@ -1240,6 +1240,96 @@ fn since_returns_only_newer_points() {
     assert_eq!(none.points, []);
 }
 
+/// How far [`stepped_back`]'s clock steps back.
+const STEP_BACK: u64 = 3_605;
+
+/// A recorder whose node ran at 1 core for 2 h, a block a tick, after which the clock stepped
+/// back an hour and 5 s, and 30 more ticks: the newest row is at the returned time, and the
+/// rows from before the step reach an hour past it.
+fn stepped_back(root: &Path, node: &FakeNode) -> (Recorder, u64) {
+    let (mut recorder, _tx, _zeal) = recorder(root, node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    let ticks = (1..=720u32)
+        .map(|i| T0 + 10 * u64::from(i))
+        .chain((1..=30u64).map(|j| T0 + 7_200 - STEP_BACK + 10 * j));
+    let mut newest = T0;
+    for (i, t) in (1u32..).zip(ticks) {
+        node.sample(sample(1, T0, t, 10.0 * f64::from(i), 0, GIB));
+        node.stats.send_replace(Some(stats(100 + u64::from(i), 8)));
+        recorder.tick_at(at(t));
+        newest = t;
+    }
+    assert_eq!(recorder.latest().borrow().at, newest);
+    (recorder, newest)
+}
+
+/// Every point of `series` is at or before `newest`, and they go forward.
+fn assert_forward(series: &history::Series, newest: u64, what: &str) {
+    let xs: Vec<f64> = series.points.iter().map(|&(x, _)| x).collect();
+    assert!(!xs.is_empty(), "{what}: no point");
+    assert!(
+        xs.iter().all(|&x| x <= x_of(newest)),
+        "{what}: a point after the newest row at {newest}: {xs:?}"
+    );
+    assert!(
+        xs.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{what}: the points go back: {xs:?}"
+    );
+}
+
+/// After the clock stepped back an hour, a chart over the last hour or day has no point after
+/// the newest row: the rows from before the step that the rows taken since reach again give
+/// none, the older ones keep theirs, and the step is a gap (bugs-deferred rows 13 and 18,
+/// "old points to the right of now").
+#[test]
+fn a_backward_clock_step_leaves_no_point_after_the_newest_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (recorder, newest) = stepped_back(dir.path(), &node);
+    let first_after_step = T0 + 7_200 - STEP_BACK + 10;
+
+    // The ring: the hour before the newest row, then the rows since the step.
+    let hour = node_series(&recorder, SeriesKind::CpuCores, Span::H1, None);
+    assert_forward(&hour, newest, "H1");
+    assert_rate(&hour, 1.0, "H1");
+    let gaps: Vec<f64> = hour
+        .points
+        .iter()
+        .filter(|(_, y)| y.is_none())
+        .map(|&(x, _)| x)
+        .collect();
+    assert_eq!(gaps, [x_of(first_after_step)]);
+    assert_eq!(
+        hour.points.first().map(|&(x, _)| x),
+        Some(x_of(newest - 3_600 + 5))
+    );
+
+    // The minute tier, from its file and its open minute: the minutes before the step, a gap
+    // at the first written after it, and those since.
+    let day = node_series(&recorder, SeriesKind::CpuCores, Span::D1, None);
+    assert_forward(&day, newest, "D1");
+    assert_rate(&day, 1.0, "D1");
+    assert_eq!(
+        day.points
+            .iter()
+            .rev()
+            .take(5)
+            .map(|&(x, _)| x)
+            .collect::<Vec<_>>(),
+        [3_895, 3_835, 3_775, 3_715, 3_655].map(|secs| x_of(T0 + secs))
+    );
+    assert_eq!(day.points[day.points.len() - 5].1, None);
+
+    // A value and a height too.
+    for kind in [SeriesKind::Memory, SeriesKind::Height] {
+        for span in [Span::H1, Span::D1] {
+            let series = node_series(&recorder, kind, span, None);
+            assert_forward(&series, newest, &format!("{kind:?} {span:?}"));
+        }
+    }
+}
+
 /// However many rows a span holds, a series has at most 720 points, each still the run's
 /// rate: 6 h of 10 s rows, a week of minute rows, and 30 days of 10-minute rows.
 #[test]
