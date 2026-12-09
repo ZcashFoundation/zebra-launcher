@@ -1,5 +1,5 @@
-//! The resource sampler against `fake-zebrad`'s process trees, through the supervisor's probe,
-//! on Linux, macOS and Windows.
+//! The ResourceHub against `fake-zebrad`'s process trees, through the supervisor's probe, on
+//! Linux, macOS and Windows.
 //!
 //! On Unix a reaped child's CPU reaches its parent's rollup; on Windows the job keeps the CPU of
 //! every process ever in it, and members have no parent links. Every wait is bounded, so a hang
@@ -14,17 +14,18 @@ use std::time::Duration;
 use launcher_core::pidfile;
 use launcher_core::{
     firstrun,
-    resources::{self, ResourceSampler, platform_reader},
+    nodes::NodeSpec,
+    resources::{self, platform_reader},
     supervisor::{self, SupervisorHandle},
 };
-use launcher_types::{NodeResources, Platform, ProcessUsage};
+use launcher_types::{Network, NodeResources, Platform, ProcessUsage};
 use tokio::sync::watch;
 
 #[path = "support/helpers.rs"]
 mod support;
 use support::{LIMIT, fake_zebrad_command, fast_supervisor_config, within, within_limit};
 
-/// The sampler's interval in these tests.
+/// The hub's interval in these tests.
 const INTERVAL: Duration = Duration::from_millis(200);
 
 /// Whether members name their parent: on Unix, not on Windows, where the job's list is the tree.
@@ -49,7 +50,7 @@ struct Live {
 
 impl Live {
     /// fake-zebrad with `env`, on a config in a directory on the build's disk (a tmpfs `/tmp`
-    /// would not count written bytes), sampled every `interval`.
+    /// would not count written bytes), sampled by a hub of its own every `interval`.
     async fn start(env: &[(&str, &str)], interval: Duration) -> Live {
         Self::start_with(env, interval, |_| {}).await
     }
@@ -70,8 +71,9 @@ impl Live {
         let mut config = fast_supervisor_config(command);
         configure(&mut config);
         let handle = supervisor::spawn(config).expect("supervisor");
-        let samples =
-            ResourceSampler::spawn_with(handle.watch_probe(), interval, platform_reader());
+        let hub = resources::spawn_hub(platform_reader(), interval);
+        let spec = watch::channel(NodeSpec::first(Network::Mainnet)).1;
+        let samples = hub.track(spec, handle.watch_probe());
         within(handle.start()).await.expect("start");
         Live {
             _dir: dir,
@@ -97,7 +99,10 @@ impl Live {
                         return sample;
                     }
                 }
-                self.samples.changed().await.expect("the sampler is alive");
+                self.samples
+                    .changed()
+                    .await
+                    .expect("the hub runs while it tracks the node");
             }
         })
         .await
@@ -296,7 +301,10 @@ async fn samples_stop_with_the_run_and_start_again_with_the_next() {
     within(live.handle.stop()).await.expect("stop");
     within(async {
         while live.samples.borrow_and_update().is_some() {
-            live.samples.changed().await.expect("the sampler is alive");
+            live.samples
+                .changed()
+                .await
+                .expect("the hub runs while it tracks the node");
         }
     })
     .await;
@@ -317,7 +325,7 @@ async fn samples_stop_with_the_run_and_start_again_with_the_next() {
     live.stop().await;
 }
 
-/// Windows: the sampler holds the run's job only while it reads, and what is left in the job
+/// Windows: the hub holds the run's job only while it reads, and what is left in the job
 /// dies when the supervisor finalizes the run (`KILL_ON_JOB_CLOSE`, and the handle's drop).
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -343,7 +343,7 @@ Once every node runs and has answered a poll, it waits 15 s, measures for
 | Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
 | Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown | each fake's `fakegetcallcounts` |
 | Events and KB per minute sent to the UI, by kind, log lines delivered per minute, and the log batchers' ticks that found nothing to send (idle wakeups) | the bridge model |
-| `/proc` read time per 5 s | the resource samplers' "read the node's process tree" debug events |
+| `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
 
 | Variable | Effect |

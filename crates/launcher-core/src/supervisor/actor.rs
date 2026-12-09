@@ -184,7 +184,7 @@ pub(super) struct Actor {
     cmd_rx: mpsc::Receiver<Cmd>,
     cmd_closed: bool,
     status: watch::Sender<Status>,
-    /// The current run's tree, for the resource sampler: set in `install_run`, cleared in
+    /// The current run's tree, for the ResourceHub: set in `install_run`, cleared in
     /// `finalize`.
     probe: watch::Sender<Option<TreeProbe>>,
     logs: broadcast::Sender<Arc<LogLine>>,

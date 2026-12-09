@@ -42,7 +42,7 @@ kept as the historical design record; where the two differ, this file describes 
 | Path | Role |
 | --- | --- |
 | `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, resource samplers, paths, end-of-support and install kind. |
+| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, paths, end-of-support and install kind. |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
 | `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
 | `src-tauri` | Thin Tauri 2.12 app: commands, the `Channel` bridge, per-channel sidecar and offline documentation resources, tray, updater, exit flow, capabilities. |
@@ -162,8 +162,9 @@ files are brought up to date and its actors started in
 - **Launcher lines** go to the node they are about: an event with a `node` field, or
   inside a tracing span that has one (each node command that changes something runs in
   one, blocking work and a removal's task included, and so do the node's supervisor, its
-  log-file writer, RPC monitor, metrics poller and resource sampler), goes to that node's
-  log; any other to every node's.
+  log-file writer, RPC monitor and metrics poller; the ResourceHub builds the span from the
+  node's spec watch each time it logs about the node, so its lines follow a rename), goes to
+  that node's log; any other to every node's.
 - **The updater** sees the nodes as one: `herd_phase` folds their phases (halted at the
   end of support when any node is, running while any is active), the end-of-support
   estimate is the earliest of the running Mainnet zebrad nodes' (kept while they are
@@ -232,7 +233,7 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
 | `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`) |
 | `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `pid`, `started_at`, the `rpc_addr` and `metrics_addr` zebrad logged as opened, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
-| `watch<Option<TreeProbe>>` | out | the current run's process tree for the resource sampler (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
+| `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
 | `oneshot` | reply | each command's answer; `History{since}` returns lines from the 10 000-line `VecDeque` ring, for late subscribers |
 
@@ -616,11 +617,15 @@ spawned tasks: an `OwnedSession` is `Clone` and `'static`, and a cookie one clon
 again reaches the others.
 
 **Resources.** `resources.rs` measures zebrad's process tree and the computer
-([RESOURCES.md](RESOURCES.md)). `ResourceSampler` follows a supervisor's probe watch (each
-node's runtime runs one, on its own supervisor's): from the spawn until the run is finalized it reads the
-tree at once and then every 5 s, and publishes `watch<Option<NodeResources>>` (`None`
-between runs); unlike the RPC monitor and the metrics poller it does not wait for
-`Running`. `MachineSampler` reads the computer's CPU and memory every 5 s into
+([RESOURCES.md](RESOURCES.md)). One ResourceHub (`resources/hub.rs`) samples every node: the
+registry starts it (or takes `RegistryConfig::hub`; `RegistryHandle::hub` returns it), and
+each node's runtime tracks the node on it with the node's spec watch and its supervisor's
+probe watch. From a run's spawn until the run is finalized, the hub reads that tree at once,
+then on its shared tick every 5 s, when one `Reader::trees` call reads every node's tree (on
+Linux from one `/proc` scan, listing the `fd` folders every 6th tick), and publishes each
+node's `watch<Option<NodeResources>>` (`None` between runs); unlike the RPC monitor and the
+metrics poller it does not wait for `Running`. It names the node in what it logs from the
+spec watch, so a node the first run renames logs under its new id. `MachineSampler` reads the computer's CPU and memory every 5 s into
 `watch<Option<MachineResources>>`, and every 30 s, and whenever the registry's data folders
 change (`RegistryHandle::watch_data_dirs`), the volumes that hold them (`firstrun::volume`:
 `statvfs` and the mount point on Unix, `GetDiskFreeSpaceExW` and `GetVolumePathNameW` of
@@ -628,13 +633,13 @@ the folder with its links resolved on Windows), one read at a time for each fold
 network mount can hang it: a hung folder keeps its last reading, with its time, and the
 other folders' readings go on.
 Each read is a
-`spawn_blocking` task that takes its inputs by value and returns an owned reading, and each
-sampler is an actor that owns its state. `resources/fold.rs` keeps the tree's totals
+`spawn_blocking` task that takes its inputs by value and returns an owned reading, and the
+hub and the machine sampler are actors that own their state. `resources/fold.rs` keeps the tree's totals
 continuous across exits: each live process counts its own CPU and its reaped children's,
 and a process that left without reaching a live member's rollup moves its last-seen
 counters to a lost total; the published totals never fall within a run. A read that spans
 a probe change is dropped, failures are logged once per run, and a reader panic stops
-sampling until the next run; each tick logs its read time at debug (about 4 µs per process
+sampling that node until its next run; each tick logs its read time at debug (about 4 µs per process
 on the computer: 0.6 ms for 150 processes, 11 ms for 2,600). Linux reads `/proc`
 (`resources/linux.rs`, no `unsafe`), macOS libproc and Mach's host statistics
 (`resources/macos.rs`), and Windows the node's job and a few calls per process
@@ -642,7 +647,7 @@ on the computer: 0.6 ms for 150 processes, 11 ms for 2,600). Linux reads `/proc`
 around those OS calls. The fold's rule for a departed member follows the OS: Linux rolls a
 reaped child's CPU and I/O into its parent, macOS only its CPU, and on Windows the job's
 totals replace the sum; a member missing from readings and back within a minute (XNU may
-refuse an exiting process while it tears it down) had not left. On other platforms the samplers publish `None` and the dashboard's
+refuse an exiting process while it tears it down) had not left. On other platforms the hub and the machine sampler publish `None` and the dashboard's
 Resources card stays hidden.
 
 **Dashboard.** The UI keeps three histories since the launcher opened; nothing is persisted.
@@ -716,7 +721,7 @@ computer's, and disk I/O read and written), the table of the node's processes in
 and a line about the computer's CPUs (busy over the last minute), memory and swap (commit on
 Windows, memory pressure on macOS). It stays
 hidden until the node's first sample, a stopped node shows its last run instead of live
-values, and a running node whose sampler stopped after a panic says it is not measured until
+values, and a running node whose sampling stopped after a reader panic says it is not measured until
 the next run; only its Memory tile takes a tone, the warning while the verdict's memory rule
 holds. `activity.rs` is the activity row: Recent problems and This run (views from
 `ui/src/components/log_insights.rs`) and the Peers card with its caption, the table of

@@ -39,7 +39,7 @@
 //! also shuts down when stdin reaches EOF, mirroring the flag proposed for
 //! zebrad.
 //!
-//! These give the process tree something for the resource sampler to measure,
+//! These give the process tree something for the ResourceHub to measure,
 //! right after `Starting zebrad`:
 //!
 //! | variable | effect |

@@ -623,6 +623,18 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_node_without_a_run_has_no_sample_and_is_not_read() {
+        let (reader, mut calls) = Fake::new(steady);
+        let hub = spawn_hub(reader, EVERY);
+        let (_probe, probe_rx) = watch::channel(None);
+        let mut rx = hub.track(spec("zebrad-mainnet"), probe_rx);
+        tokio::time::sleep(EVERY * 3).await;
+        assert!(!rx.has_changed().expect("the hub is alive"));
+        assert_eq!(*rx.borrow_and_update(), None);
+        assert!(drain(&mut calls).is_empty(), "no run, no read");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_new_run_is_read_at_once_then_on_the_shared_tick() {
         let start = tokio::time::Instant::now();
         let (reader, mut calls) = Fake::new(steady);

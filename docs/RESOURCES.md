@@ -3,7 +3,8 @@
 > **Status, 2026-11-16: phases 1 to 5 are built (the Resources card, live on Linux, macOS and
 > Windows, with its history charts; the data volumes' free space and the disk and memory
 > verdicts), and of phase 7 the parts the node registry of MULTI-NODE phase 2a makes possible
-> (a sampler per node, the node-scoped event and command, the herd's figures in the mock,
+> (a sampler per node, since replaced by one [ResourceHub](#the-resourcehub) for every node,
+> the node-scoped event and command, the herd's figures in the mock,
 > the machine sampler fed the registry's data folders); phase 6 and the rest of phase 7 are
 > the design.** Phase 3 was built on Linux, where the
 > macOS and Windows code is only type-checked; its tests run on CI's macos-15 and windows-2025
@@ -24,9 +25,9 @@ Nothing reads the OS's counters for that tree today. zebrad 7.0.0 exports no pro
 metrics, which is why the Grafana overview's CPU, memory and file-descriptor panels are
 empty ([observability/README.md](observability/README.md)).
 
-This design measures each tree with small per-OS readers in `launcher-core`. It reads every
-5 s from the spawn until the supervisor finalizes the run, and a second sampler reads the
-computer's totals. It adds no crate. The UI gains:
+This design measures each tree with small per-OS readers in `launcher-core`. One hub reads
+every node's tree every 5 s, from the spawn until the supervisor finalizes the run, and a
+second sampler reads the computer's totals. It adds no crate. The UI gains:
 
 - a Resources card on each node's page;
 - a resources table and sparklines on the overview;
@@ -41,7 +42,7 @@ the sysinfo crate. In short:
 - **Zeal's own readers and the job's accounting** report the figures the OS's own monitors
   show, and keep the CPU time of children that have already exited. sysinfo can do neither.
 - **A quiet UI:** few verdicts, readable chart units, a mock flag per OS.
-- **One sampler per node.**
+- **One sampler for every node**, the ResourceHub: one `/proc` scan per tick on Linux.
 
 ## Goals and non-goals
 
@@ -265,9 +266,8 @@ started after a step would find its root.
 processes took 0.84 ms. A Rust scan of a few hundred should take under 5 ms (unconfirmed;
 phase 2 logs each tick's time). If hosts with thousands of processes prove slow, the
 fallback is a full scan every 30 s and reads of known members in between. `Reader::trees`
-reads several trees from one scan, so a tick's cost does not grow with the number of nodes;
-the node samplers still call `tree`, one scan each, and the
-[ResourceHub](#the-resourcehub), not wired yet, calls `trees` once per tick.
+reads several trees from one scan, so a tick's cost does not grow with the number of nodes:
+the [ResourceHub](#the-resourcehub) calls `trees` once per tick for every node.
 
 `/proc/<pid>/task/<tid>/children` is not used: proc_tid_children(5) says it is reliable
 only when the children are frozen.
@@ -353,8 +353,10 @@ Windows needs none of this: the job keeps the totals.
 
 | File | What it holds |
 | --- | --- |
-| `resources.rs` | `ResourceSampler` (one per node), `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
-| `resources/hub.rs` | The ResourceHub: `spawn_hub`, `HubHandle::track`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node. |
+| `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
+| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub`, `HubHandle::track`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node. |
+| `registry.rs` | `RegistryConfig.reader` (this platform's by default) and `RegistryConfig.hub`; `spawn` starts a hub when none is given; `RegistryHandle::hub`. |
+| `runtime.rs` | `spawn` tracks the node on the hub with the node's spec watch and its supervisor's probe. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks. Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
 | `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask. |
@@ -370,7 +372,7 @@ Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windo
 reuses the image-name code in `executable_of`, the extraction lands first, as a pure-move
 commit of its own.
 
-### The probe: from the supervisor to the sampler
+### The probe: from the supervisor to the hub
 
 `Status` cannot carry a handle, so the supervisor publishes a second watch:
 
@@ -396,57 +398,19 @@ after it clears the probe, before it answers the run's callers or spawns the nex
 in flight holds the job open to the end of that read, so dropping the handle terminates a
 kill-on-close job itself.
 
-### The node sampler
-
-```rust
-impl ResourceSampler {
-    /// Samples the probe's tree every INTERVAL while the probe is `Some`. Must be called
-    /// inside a Tokio runtime.
-    pub fn spawn(probe: watch::Receiver<Option<TreeProbe>>) -> watch::Receiver<Option<NodeResources>>;
-    /// Like `spawn`, with another interval or reader (tests).
-    pub fn spawn_with(
-        probe: watch::Receiver<Option<TreeProbe>>,
-        interval: Duration,
-        reader: Arc<dyn Reader>,
-    ) -> watch::Receiver<Option<NodeResources>>;
-}
-```
-
-Its lifecycle follows the metrics poller (`metrics/poller.rs`):
-
-1. While the probe is `None`, the sampler publishes `None` and waits for a change.
-2. When the probe becomes `Some` with a new run id, it starts a new `Fold`. It reads at
-   once, then every 5 s (`tokio::time::interval`, `MissedTickBehavior::Delay`).
-3. Each tick moves three things into `spawn_blocking`: a clone of the probe, the fold's
-   sticky identities and the reader (an `Arc`). The blocking task returns an owned
-   `TreeReading`. If the probe changed during the read, the reading is dropped, as the
-   metrics poller drops a read that spans a status change. Otherwise the actor folds the
-   reading and calls `send_replace(Some(sample))`.
-4. Failures never end the task:
-   - Malformed `/proc` text or an unexpected OS answer is an `Err` from `tree`, never a
-     panic. The first one in a run logs one warning, and later ones log at debug, as the
-     metrics poller does after `FAILURE_LIMIT`.
-   - A reader panic is a bug. It arrives as a `JoinError`, and the launcher's panic hook
-     (`logging.rs`) has already logged it as an ERROR, which reaches the node's log and
-     rule 14 (errors in the log). So the sampler logs one warning, publishes `None` and
-     reads nothing more until the next run.
-   - EACCES, EPERM or ERROR_ACCESS_DENIED on a field makes that field `None`, with one
-     debug line per node and field.
-   - A process that has vanished simply drops out of the tick.
-5. The task ends when the probe's sender (the supervisor) or every receiver is dropped.
-
-**Why 5 s:**
-
-- It is the RPC monitor's cadence, so the card moves with the statistics beside it.
-- A 10 ms CPU tick is 0.2 % of an interval.
-- The cost stays negligible.
-
 ### The ResourceHub
 
 The ResourceHub (`resources/hub.rs`) samples the trees of every node it tracks from one
 actor, with one `Reader::trees` call per tick, so on Linux one `/proc` scan serves every
-node. It is not wired yet: each node still has its `ResourceSampler`, which the hub replaces
-next.
+node. It replaced a `ResourceSampler` per node, which read each tree with a `/proc` scan of
+its own, on ticks that were not aligned.
+
+**Wiring.** `registry::spawn` takes `RegistryConfig::hub`, or when it is `None` starts a hub
+with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) every
+`RegistryConfig::resource_interval` (5 s); `RegistryHandle::hub` returns it. For each node,
+`Actor::new_runtime` makes the node's spec watch first, and `runtime::spawn` calls
+`hub.track(spec_rx, supervisor.watch_probe())`. `NodeHandle.resources` is the receiver that
+returns.
 
 ```rust
 /// Starts the hub, which reads with `reader` every `every` (5 s).
@@ -495,13 +459,20 @@ impl HubHandle {
    every receiver of its samples is gone. The hub ends when no handle and no node are left.
 8. **Logs.** What the hub logs about a node goes in `info_span!("node", node = %id)`, built
    when it logs from the node's spec watch as it is then. A node that the first run's
-   network switch renames (bugs-deferred row 21) logs under its new id. The hub logs in no
+   network switch renames (bugs-deferred row 21) logs under its new id; the registry's
+   `a_renamed_first_nodes_resource_warnings_name_its_new_id` checks it. The hub logs in no
    span of its caller.
 
 **One task for all nodes.** The actor waits on each node's probe, and on the receivers of
 its samples, without a task per node. Each node keeps one boxed future that owns clones of
 its probe receiver and its sender; the actor arms it when it polls it, and it is spent when
 it wakes.
+
+**Why 5 s:**
+
+- It is the RPC monitor's cadence, so the card moves with the statistics beside it.
+- A 10 ms CPU tick is 0.2 % of an interval.
+- The cost stays negligible.
 
 ### The machine sampler
 
@@ -555,41 +526,35 @@ impl MachineSampler {
 - **App state.** `AppState` gains `node_resources` and `machine` receivers.
 - **UI subscription.** The UI uses `subscribe_then_fetch` (`app.rs`), so an event that
   arrives while the snapshot is in flight wins.
-- **Wiring in `start`**, next to `MetricsPoller::spawn` (`lib.rs:266`):
+- **Wiring in `start`** (`src-tauri/src/lib.rs`): the registry tracks every node on its hub
+  ([The ResourceHub](#the-resourcehub)), and `start` starts the machine sampler on the
+  registry's data folders:
 
   ```rust
-  let node_resources = ResourceSampler::spawn(supervisor.watch_probe());
-  let machine = MachineSampler::spawn(data_dirs(settings.watch(), paths.clone()));
+  let machine = MachineSampler::spawn(registry.watch_data_dirs());
   ```
 
-  `data_dirs` is a few lines in src-tauri. It maps the settings watch to
-  `[DataDir { node, path: state_dir(..) }]`. `node` is
-  `NodeId::suggest(NodeKind::Zebrad, settings.network, &[])`, the id
-  `node_state::primary_info` gives the UI's primary node (`zebrad-mainnet` or
-  `zebrad-testnet`), so the UI finds the node's volume. It is recomputed on every settings
-  change, so it follows a change of network as the UI's does, and `choose_data_dir` needs
-  no extra call. A unit test of `data_dirs` checks the id on Mainnet and after a change to
-  Testnet.
+  `watch_data_dirs` follows the node list: each node's id and its chain's folder, so a node
+  added, removed, renamed or given another folder needs no extra call.
 - **Diagnostics.** `copy_diagnostics` appends `diagnostics::resources_section(..)`.
 
 ### Several nodes
 
-- **Samplers.** Each `NodeRuntime` gets one `ResourceSampler`, next to its supervisor, RPC
-  monitor and metrics poller. The sampler takes that runtime's probe watch and is dropped
-  with it. The app has one `MachineSampler`, which takes the registry's data folders.
+- **Sampling.** The registry has one ResourceHub. Each node's runtime tracks the node on it,
+  next to its supervisor, RPC monitor and metrics poller, with the node's spec watch and its
+  supervisor's probe; the hub drops the node when the supervisor or every receiver of its
+  samples is gone. The app has one `MachineSampler`, which takes the registry's data folders.
 - **Summaries.** `NodeSummary`, planned in MULTI-NODE.md, gains `cpu_cores: Option<f64>`
   and `memory_bytes: Option<u64>` for the tray; the overview's card lines and table read
   the UI's histories.
-- **Why one sampler per node** rather than one actor for all (where both alternatives started):
-  - The sampler's lifecycle is the runtime's, so no add-and-remove protocol is needed.
-  - A slow or failing read of one node never delays another.
-  - Tests stay per node.
-
-  The cost: on Linux, one `/proc` scan per node per tick, about a millisecond each, since
-  each sampler calls `tree` on its own (`Reader::trees` can serve them all from one scan). The
-  samplers' ticks are not aligned; the overview absorbs that by using one-minute averages.
-  The [ResourceHub](#the-resourcehub) answers both: one actor, one scan per tick, one tick
-  for every node.
+- **Why one hub for all nodes.** A sampler per node came first: its lifecycle was the
+  runtime's, so it needed no add-and-remove protocol, and a slow read of one node never
+  delayed another. But on Linux it cost one `/proc` scan per node per tick, about a
+  millisecond each on a busy host, and the nodes' ticks were not aligned. The hub reads every
+  node from one scan on one tick. Its add-and-remove protocol is small: a track when the
+  runtime starts, and a drop when the probe's sender or the samples' receivers are gone. A
+  slow read now delays every node's next tick, never piling reads up; a failing read stays
+  that node's.
 
 ## Types
 
@@ -610,7 +575,7 @@ use crate::NodeId;
 pub const MAX_MEMBERS: usize = 32;
 
 /// A node's process tree, read every 5 s from the spawn until the run is finalized or a
-/// reader panics (the node sampler, step 4); the `node_resources` event and
+/// reader panics (the ResourceHub, step 6); the `node_resources` event and
 /// `get_node_resources` carry it. `None` on the wire while the node has no run, and after a
 /// reader panic until the next run. Counters are cumulative since the spawn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1301,20 +1266,14 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - An unreadable field keeps its last value in the totals.
   - A reading that lists no member's open files, with none refused, keeps the last count.
   - The peak follows its rule.
-- **`resources.rs`, the actors with a scripted `Reader`.**
-  - A `None` probe publishes `None`.
-  - Samples arrive every interval, and the first comes at once.
-  - A run change resets the fold, and its first rate is the average since the spawn.
-  - A slow reader does not pile up ticks.
-  - A read that spans a probe change is dropped.
-  - A reader panic stops sampling until the next run, and repeated reader errors log one
-    warning per run.
-  - Dropping the probe's sender ends the task.
+- **`resources.rs`, the machine sampler with a scripted `MachineReader`.**
+  - The default `Reader::trees` reads each request with `tree`, in order.
   - The machine's busy cores come from two readings.
   - A hung volume read does not block the CPU and memory ticks, nor the other folders'
     volumes, also after its folder leaves the list.
   - Volumes are grouped by device and list their nodes.
 - **`resources/hub.rs`, the hub with a fake `Reader`.**
+  - A node without a run has no sample and is not read.
   - Three nodes cost one `trees` call per tick.
   - A new run is read at once, alone, then on the shared tick.
   - A new run starts a new fold.
@@ -1337,7 +1296,8 @@ timebase path runs) and windows-2025 (`ci.yml`).
 
 ### Live tests (`crates/launcher-core/tests/resources.rs`)
 
-They use `support/helpers.rs`, a 200 ms interval and `watch::Receiver::wait_for`.
+They use `support/helpers.rs`, a 200 ms interval and `watch::Receiver::wait_for`. Each test
+samples its fake-zebrad through a hub of its own (`spawn_hub` with `platform_reader()`).
 
 New fake-zebrad modes, documented in its mode table:
 
@@ -1477,9 +1437,9 @@ libc 0.2.191 binds the first two but marks them deprecated
 
 ### No mutexes
 
-- Each sampler is an actor that owns its state; the fold never leaves it.
 - The ResourceHub is one actor that owns every tracked node's fold; tracks reach it over a
-  channel.
+  channel, and the folds never leave it.
+- The machine sampler is an actor that owns its state.
 - A blocking read takes its inputs by value and returns owned output.
 - Outputs are `watch` channels.
 - `Arc<Job>` and `Weak<Job>` (reference counts, not locks) are the only shared ownership,
@@ -1944,7 +1904,9 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      receiver, and the sampler ends with the node's supervisor. `RegistryConfig` gains
      `resource_interval` (5 s) for the tests. The sampler is started in the node's tracing
      span and its task runs in the span current at its spawn, so what it logs goes to that
-     node's log, not to every node's.
+     node's log, not to every node's. M3 replaced these samplers with one
+     [ResourceHub](#the-resourcehub), which names each line's node from its spec watch, so a
+     rename by the first run no longer leaves the lines under the old id (bugs-deferred row 21).
    - `node_resources` carries a `NodeEvent { node, value }`, like every other node event
      (MULTI-NODE.md, "Built differently"), not the `NodeResourcesEvent { node, resources }`
      of [Types](#types), which is not added. `get_node_resources` takes the node's id;

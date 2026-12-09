@@ -8,13 +8,14 @@
 //!        │          SettingsHandle::save_nodes (launcher.json)
 //!        ▼
 //!   NodeHandle ──▶ the node's supervisor, RPC monitor, metrics poller,
-//!                  resource sampler and gates
+//!                  gates, and its samples from the ResourceHub
 //! ```
 //!
 //! Each node runs on its own actors, as the single node did: its supervisor
 //! (with its log ring, log file, pid file and restart policy), its RPC
-//! monitor, its metrics poller and its resource sampler, which reads the
-//! process tree of the supervisor's runs, created from the node's spec. The
+//! monitor and its metrics poller, created from the node's spec. One
+//! ResourceHub, shared by every node, reads the process trees of the
+//! supervisors' runs. The
 //! registry actor only changes the list and saves it; starting, stopping and
 //! the node's files go straight to the node's actors through its
 //! [`NodeHandle`], which callers look up by id in the published list without
@@ -49,7 +50,8 @@ use crate::{
     monitor,
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
-    pidfile, resources,
+    pidfile,
+    resources::{self, HubHandle, Reader},
     runtime::{self, NodeActors},
     settings::SettingsHandle,
     supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
@@ -90,8 +92,14 @@ pub struct RegistryConfig {
     pub monitor_interval: Duration,
     /// How often each node's metrics page is read.
     pub metrics_interval: Duration,
-    /// How often each node's process tree is read while it has a run.
+    /// How often the hub [`spawn`] starts reads the nodes' process trees.
     pub resource_interval: Duration,
+    /// What the hub [`spawn`] starts reads the trees with: this platform's reader
+    /// ([`resources::platform_reader`]), or a test's.
+    pub reader: Arc<dyn Reader>,
+    /// The hub that samples every node's process tree. `None` has [`spawn`] start one with
+    /// `reader`, every `resource_interval`.
+    pub hub: Option<HubHandle>,
     /// Whether another program holds a port, for a new node's ports.
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
@@ -103,11 +111,12 @@ pub struct RegistryConfig {
 }
 
 impl RegistryConfig {
-    /// The single-stable-path configuration: zebrad's polling intervals, the
-    /// resource samplers' [`resources::INTERVAL`], a port counts as in use
-    /// when binding it fails ([`port_in_use`]), and folders are resolved with
-    /// [`firstrun::resolve`] within [`FOLDER_READ_LIMIT`]. Use
-    /// [`Self::with_resolver`] to run beta or nightly nodes.
+    /// The single-stable-path configuration: zebrad's polling intervals, a
+    /// hub of its own that reads this platform's trees every
+    /// [`resources::INTERVAL`], a port counts as in use when binding it fails
+    /// ([`port_in_use`]), and folders are resolved with [`firstrun::resolve`]
+    /// within [`FOLDER_READ_LIMIT`]. Use [`Self::with_resolver`] to run beta
+    /// or nightly nodes.
     pub fn new(paths: Paths, zebrad: impl Into<PathBuf>) -> Self {
         Self {
             paths,
@@ -117,6 +126,8 @@ impl RegistryConfig {
             monitor_interval: monitor::DEFAULT_INTERVAL,
             metrics_interval: poller::DEFAULT_INTERVAL,
             resource_interval: resources::INTERVAL,
+            reader: resources::platform_reader(),
+            hub: None,
             port_in_use: Arc::new(port_in_use),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
@@ -441,6 +452,7 @@ pub struct RegistryHandle {
     nodes: watch::Receiver<Arc<Vec<NodeHandle>>>,
     summaries: watch::Receiver<Vec<NodeSummary>>,
     links: LinkCheck,
+    hub: HubHandle,
 }
 
 /// The check that a data folder the user chose is no other node's with links
@@ -502,7 +514,9 @@ impl LinkCheck {
 }
 
 /// Starts a runtime for every node in `settings` and the registry actor.
-/// Must be called inside a Tokio runtime.
+/// Must be called inside a Tokio runtime. Every node is tracked on
+/// [`RegistryConfig::hub`], or, when it is `None`, on a hub started here
+/// ([`RegistryHandle::hub`]).
 ///
 /// Before a node's runtime starts, a configuration change that a launcher
 /// exit interrupted is rolled back ([`config::recover`]) and the managed keys
@@ -514,8 +528,12 @@ impl LinkCheck {
 pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<RegistryHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let (events_tx, events_rx) = mpsc::channel(64);
+    let hub = config.hub.clone().unwrap_or_else(|| {
+        resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval)
+    });
     let mut actor = Actor {
         config,
+        hub,
         settings,
         nodes: Vec::new(),
         adding: Vec::new(),
@@ -541,6 +559,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes: actor.nodes_tx.subscribe(),
         summaries: actor.summaries_tx.subscribe(),
         links: LinkCheck::new(&actor.config),
+        hub: actor.hub.clone(),
     };
     tokio::spawn(actor.run());
     Ok(handle)
@@ -606,6 +625,11 @@ impl RegistryHandle {
     /// the list.
     pub fn watch_summaries(&self) -> watch::Receiver<Vec<NodeSummary>> {
         self.summaries.clone()
+    }
+
+    /// The ResourceHub that samples the nodes' process trees.
+    pub fn hub(&self) -> &HubHandle {
+        &self.hub
     }
 
     /// The folder each node's chain database is in, in the list's order,
@@ -989,6 +1013,8 @@ async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
 
 struct Actor {
     config: RegistryConfig,
+    /// Samples every node's process tree.
+    hub: HubHandle,
     settings: SettingsHandle,
     nodes: Vec<Runtime>,
     /// Nodes planned by an add that waits for its check of the data folder
@@ -1026,18 +1052,20 @@ impl Actor {
         }
     }
 
-    /// The runtime for `spec`: its supervisor, monitor, poller, sampler and
-    /// gates.
+    /// The runtime for `spec`: its spec watch, its supervisor, monitor and
+    /// poller, its track on the hub, and its gates.
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
         let paths = spec.paths(&self.config.paths);
         let (listeners_tx, listeners_rx) = watch::channel(listeners(&spec));
+        // Made first: the hub names the node from it, so a rename reaches its lines.
+        let (spec_tx, spec_rx) = watch::channel(spec.clone());
         let NodeActors {
             supervisor,
             stats,
             details,
             metrics,
             resources,
-        } = runtime::spawn(&self.config, &spec, listeners_rx)?;
+        } = runtime::spawn(&self.config, &self.hub, spec_rx.clone(), listeners_rx)?;
         // Phase changes reach the summaries through the actor.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();
@@ -1053,7 +1081,6 @@ impl Actor {
                 }
             }
         });
-        let (spec_tx, spec_rx) = watch::channel(spec.clone());
         let serial = self.next_serial;
         self.next_serial += 1;
         Ok(Runtime {

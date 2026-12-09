@@ -14,7 +14,7 @@
 //!                 stdout/stderr readers, exit waiter ──ChildEvent──┘
 //! ```
 //!
-//! The probe watch tells a resource sampler which process tree to read: `Some` from the spawn
+//! The probe watch tells the ResourceHub which process tree to read: `Some` from the spawn
 //! until the run is finalized, after its exit drain.
 //!
 //! The log stream also carries the launcher's own lines (`LogStream::Launcher`):

@@ -1,6 +1,6 @@
 //! One node's runtime: its files brought up to date, then the zebrad
-//! supervisor, the RPC monitor, the metrics poller and the resource sampler
-//! that run it.
+//! supervisor, the RPC monitor and the metrics poller that run it, and its
+//! track on the ResourceHub, which samples its process tree.
 
 use std::{io, time::Duration};
 
@@ -16,7 +16,7 @@ use crate::{
     paths::Paths,
     process::ZebradCommand,
     registry::RegistryConfig,
-    resources::{self, ResourceSampler},
+    resources::HubHandle,
     supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
 };
 
@@ -32,8 +32,8 @@ pub struct NodeActors {
     /// The latest read of zebrad's Prometheus metrics page, `None` while
     /// zebrad is not running or the page stopped answering.
     pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
-    /// The newest sample of the node's process tree, `None` while it has no
-    /// run or on a platform that is not measured yet.
+    /// The newest sample of the node's process tree from the hub, `None`
+    /// while it has no run or on a platform that is not measured yet.
     pub resources: watch::Receiver<Option<NodeResources>>,
 }
 
@@ -62,32 +62,35 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
     }
 }
 
-/// Starts the actors of `spec`'s node as `config` says: its supervisor, which
-/// runs the zebrad in `config`, checks `listeners` before every start and
-/// kills zebrad when a stop takes longer than the node's stop grace, its RPC
-/// monitor, its metrics poller and its resource sampler, which reads the
-/// process tree of each of the supervisor's runs. Fails only when the
-/// supervisor cannot start.
+/// Starts the actors of the node whose spec `spec` follows, as `config` says:
+/// its supervisor, which runs the zebrad in `config`, checks `listeners`
+/// before every start and kills zebrad when a stop takes longer than the
+/// node's stop grace, its RPC monitor and its metrics poller; and tracks the
+/// node on `hub`, which reads the process tree of each of the supervisor's
+/// runs. Fails only when the supervisor cannot start.
 ///
 /// The actors run in the node's span, so what they log goes to this node's
-/// log only, not to every node's.
+/// log only, not to every node's. The hub builds that span from `spec` each
+/// time it logs, so its lines name the node's id as it is then.
 pub fn spawn(
     config: &RegistryConfig,
-    spec: &NodeSpec,
+    hub: &HubHandle,
+    spec: watch::Receiver<NodeSpec>,
     listeners: watch::Receiver<Vec<Listener>>,
 ) -> io::Result<NodeActors> {
-    let span = tracing::info_span!("node", node = %spec.id);
+    let current = spec.borrow().clone();
+    let span = tracing::info_span!("node", node = %current.id);
     let _entered = span.enter();
-    let node = spec.paths(&config.paths);
-    let zebrad = config.zebrad_for(&spec.program)?;
+    let node = current.paths(&config.paths);
+    let zebrad = config.zebrad_for(&current.program)?;
     let command = ZebradCommand::new(zebrad, node.zebrad_config());
     let mut supervisor_config = SupervisorConfig::new(command);
-    supervisor_config.stop_grace = Duration::from_secs(spec.stop_grace_secs);
+    supervisor_config.stop_grace = Duration::from_secs(current.stop_grace_secs);
     supervisor_config.pidfile = Some(node.pidfile());
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));
     supervisor_config.listeners = listeners;
     if let Some(customize) = &config.customize {
-        customize(spec, &mut supervisor_config);
+        customize(&current, &mut supervisor_config);
     }
     let supervisor = supervisor::spawn(supervisor_config)?;
 
@@ -97,11 +100,7 @@ pub fn spawn(
         config.monitor_interval,
     );
     let metrics = MetricsPoller::spawn_with(supervisor.watch_status(), config.metrics_interval);
-    let resources = ResourceSampler::spawn_with(
-        supervisor.watch_probe(),
-        config.resource_interval,
-        resources::platform_reader(),
-    );
+    let resources = hub.track(spec, supervisor.watch_probe());
     Ok(NodeActors {
         supervisor,
         stats,
@@ -133,7 +132,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::monitor::MonitorConfig;
+    use crate::{monitor::MonitorConfig, resources};
 
     /// An event: its message and the node of the span it is in, if any.
     #[derive(Debug)]
@@ -246,7 +245,9 @@ mod tests {
         let _default =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
         let (_listeners, listeners) = watch::channel(Vec::new());
-        let actors = spawn(&config, &spec, listeners).expect("spawn");
+        let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+        let actors =
+            spawn(&config, &hub, watch::channel(spec.clone()).1, listeners).expect("spawn");
         let _ = actors.supervisor.start().await;
         actors.supervisor.note(LogLevel::Info, "test", "one");
         actors.supervisor.note(LogLevel::Info, "test", "two");

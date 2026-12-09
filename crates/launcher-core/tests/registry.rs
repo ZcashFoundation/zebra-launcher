@@ -21,6 +21,7 @@ use launcher_core::{
     paths::Paths,
     pidfile,
     policy::RestartPolicy,
+    process::TreeProbe,
     registry::{self, RegistryConfig, RegistryHandle, StartError},
     resources,
     settings::{SettingsHandle, SettingsStore},
@@ -30,6 +31,17 @@ use launcher_core::{
 use launcher_types::{
     ExitClass, LogLevel, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram,
     NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
+};
+use tokio::sync::{mpsc, watch};
+use tracing::{
+    Event, Level, Subscriber,
+    field::{Field, Visit},
+    span,
+};
+use tracing_subscriber::{
+    Layer,
+    layer::{Context, SubscriberExt},
+    registry::LookupSpan,
 };
 
 #[path = "support/helpers.rs"]
@@ -421,10 +433,10 @@ async fn two_nodes_run_side_by_side_on_their_own_ports_folders_and_cookies() {
     drop(fx.dir);
 }
 
-/// Each node's process tree is sampled on its own: the second node's fake
-/// zebrad holds 128 MiB, which shows in its samples only, and each node's
-/// samples name its own zebrad. A node that stops has no sample while the
-/// other's go on. On the platforms with resource readers.
+/// Each node's process tree is sampled on its own, by the registry's one hub:
+/// the second node's fake zebrad holds 128 MiB, which shows in its samples
+/// only, and each node's samples name its own zebrad. A node that stops has no
+/// sample while the other's go on. On the platforms with resource readers.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_node_samples_its_own_process_tree() {
@@ -471,14 +483,14 @@ async fn each_node_samples_its_own_process_tree() {
             .is_some_and(|sample| sample.memory_bytes >= 100 << 20)
     }))
     .await
-    .expect("the second node's sampler")
+    .expect("the hub runs while it tracks the node")
     .clone()
     .expect("a sample");
     assert_eq!(big.members[0].pid, pid_b, "{big:?}");
     let mut samples_a = first.resources.clone();
     let small = within(samples_a.wait_for(Option::is_some))
         .await
-        .expect("the first node's sampler")
+        .expect("the hub runs while it tracks the node")
         .clone()
         .expect("a sample");
     assert_eq!(small.members[0].pid, pid_a, "{small:?}");
@@ -500,7 +512,7 @@ async fn each_node_samples_its_own_process_tree() {
         .expect("stop the first");
     within(samples_a.wait_for(Option::is_none))
         .await
-        .expect("the first node's sampler");
+        .expect("the hub runs while it tracks the node");
     let seen = samples_b
         .borrow_and_update()
         .as_ref()
@@ -510,7 +522,7 @@ async fn each_node_samples_its_own_process_tree() {
         samples_b.wait_for(|sample| sample.as_ref().is_some_and(|sample| sample.run_secs > seen)),
     )
     .await
-    .expect("the second node's sampler")
+    .expect("the hub runs while it tracks the node")
     .clone()
     .expect("a sample");
     assert_eq!(later.members[0].pid, pid_b);
@@ -1730,6 +1742,129 @@ async fn the_first_run_gives_the_first_node_its_networks_id_and_ports() {
     assert_eq!(back.id.as_str(), "zebrad-testnet");
     assert_eq!(back.network, Network::Mainnet);
     assert_eq!(back.name, "Zebra · Mainnet");
+    within(fx.registry.shutdown()).await;
+}
+
+/// A tree reader whose every read fails, as on malformed `/proc` text.
+struct Unreadable;
+
+impl resources::Reader for Unreadable {
+    fn tree(
+        &self,
+        _probe: &TreeProbe,
+        _sticky: &[resources::Identity],
+    ) -> std::io::Result<resources::TreeReading> {
+        Err(std::io::Error::other("malformed /proc text"))
+    }
+}
+
+/// Sends, for each warning from `launcher_core::resources`, the `node` field of the innermost
+/// span in its scope that has one: how the app's log routing (`src-tauri/src/logging.rs`) finds
+/// the node a line is about.
+struct ResourceWarnings(mpsc::UnboundedSender<Option<String>>);
+
+/// A span's `node` field.
+struct NodeField(String);
+
+#[derive(Default)]
+struct NodeVisitor(Option<String>);
+
+impl Visit for NodeVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "node" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
+}
+
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for ResourceWarnings {
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        let mut node = NodeVisitor::default();
+        attrs.record(&mut node);
+        if let (Some(node), Some(span)) = (node.0, ctx.span(id)) {
+            span.extensions_mut().insert(NodeField(node));
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        if *meta.level() != Level::WARN || !meta.target().starts_with("launcher_core::resources") {
+            return;
+        }
+        let node = ctx.event_scope(event).and_then(|mut scope| {
+            scope.find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
+        });
+        let _ = self.0.send(node);
+    }
+}
+
+/// bugs-deferred row 21: the first run's switch to Testnet renames the first node from
+/// zebrad-mainnet to zebrad-testnet, and the node keeps its runtime. What Zeal logs about the
+/// node's resources then names zebrad-testnet: a line naming zebrad-mainnet would land in the
+/// log of a Mainnet node added later, which gets that id.
+#[tokio::test]
+async fn a_renamed_first_nodes_resource_warnings_name_its_new_id() {
+    // The runtime has one thread, so this subscriber sees what every task logs.
+    let (tx, mut warnings) = mpsc::unbounded_channel();
+    let _default =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(ResourceWarnings(tx)));
+    let fx = fixture_from(false, |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.reader = Arc::new(Unreadable);
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            // Testnet's default ports may be another program's: the fake waits before it binds
+            // any, and the supervisor checks none.
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "60000".into()));
+            supervisor.listeners = watch::channel(Vec::new()).1;
+        }));
+        config
+    })
+    .await;
+    let first = fx.registry.first().expect("the first node");
+    assert_eq!(first.id.as_str(), "zebrad-mainnet");
+    let to_testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    let info = within(fx.registry.update(&first.id, to_testnet))
+        .await
+        .expect("the first run picks Testnet");
+    assert_eq!(info.id.as_str(), "zebrad-testnet");
+    let node = fx.registry.node(&info.id).expect("the new id");
+
+    // Other tests log from the same callsites on other threads, and one that registers a
+    // callsite while this subscriber is being set can leave it out of the callsite's interest:
+    // the line is lost. So the cache is rebuilt, and up to 3 runs are tried.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        tracing::callsite::rebuild_interest_cache();
+        // The fake waits, so the run never reaches Running: the start is sent, not awaited.
+        // The run's first read fails, and warns.
+        drop(
+            within(node.supervisor.send_start(StartOptions::default()))
+                .await
+                .expect("the start is sent"),
+        );
+        if let Ok(warning) = tokio::time::timeout(Duration::from_secs(10), warnings.recv()).await {
+            seen.push(warning.expect("the layer is alive"));
+        }
+        within(node.supervisor.stop()).await.expect("stop");
+        seen.extend(std::iter::from_fn(|| warnings.try_recv().ok()));
+        if seen.iter().any(Option::is_some) {
+            break;
+        }
+    }
+    let testnet = Some("zebrad-testnet".to_owned());
+    assert!(seen.contains(&testnet), "{seen:?}");
+    assert!(
+        !seen.contains(&Some("zebrad-mainnet".to_owned())),
+        "a warning names the node's old id: {seen:?}"
+    );
     within(fx.registry.shutdown()).await;
 }
 

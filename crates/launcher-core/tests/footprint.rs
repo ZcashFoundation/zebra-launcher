@@ -90,8 +90,8 @@ const REQUEST_KEYS: [&str; 9] = [
 #[test]
 #[ignore = "runs for minutes: see docs/DEVELOPMENT.md, Footprint"]
 fn footprint_of_four_fake_nodes() {
-    // The resource samplers' read times come from their debug events, so the subscriber is in
-    // place before any of them starts.
+    // The hub's read times come from its debug events, so the subscriber is in place before
+    // the hub starts.
     let reads = TreeReads::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(reads.clone()))
         .expect("this test binary installs no other subscriber");
@@ -635,9 +635,10 @@ async fn forward_logs(ipc: Arc<Ipc>, node: NodeHandle) {
     }
 }
 
-/// Adds up the resource samplers' tree reads from the debug event each read logs ("read the
-/// node's process tree", with its `ms`). Every other callsite is never enabled, so the rest of
-/// Zeal's tracing costs what it costs without a subscriber.
+/// Adds up the hub's tree reads from the debug event each `Reader::trees` call logs ("read the
+/// nodes' process trees", with its `ms`): one read is one `/proc` scan for every node. Every
+/// other callsite is never enabled, so the rest of Zeal's tracing costs what it costs without a
+/// subscriber.
 #[derive(Clone, Default)]
 struct TreeReads {
     micros: Arc<AtomicU64>,
@@ -647,7 +648,7 @@ struct TreeReads {
 impl TreeReads {
     fn wanted(meta: &Metadata<'_>) -> bool {
         meta.is_event()
-            && meta.target() == "launcher_core::resources"
+            && meta.target() == "launcher_core::resources::hub"
             && meta.fields().field("ms").is_some()
     }
 }

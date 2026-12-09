@@ -4,8 +4,9 @@
 //! start the launcher log, make sure no other Zeal runs on them
 //! ([`launcher_core::instance`]), roll back an interrupted config change of the
 //! first node, load the settings and the node list, start the node registry
-//! (each node's supervisor, RPC monitor, metrics poller and resource sampler,
-//! with its managed `zebrad.toml` keys brought up to date) and the computer's
+//! (each node's supervisor, RPC monitor and metrics poller, with its managed
+//! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
+//! every node's process tree) and the computer's
 //! sampler, forward their state to the UI, and start the nodes that start at
 //! launch. Quitting stops every node first; see [`exit`].
 
