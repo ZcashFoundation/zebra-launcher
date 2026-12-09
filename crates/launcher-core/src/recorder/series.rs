@@ -445,7 +445,7 @@ pub struct NodeSeries {
     no_size: Option<NoSize>,
     /// How many times the history was forgotten: a size measured before is stale.
     pub generation: u64,
-    /// Forgotten since the last tick, which takes no row of it.
+    /// Forgotten within the tick that runs, after its borrow: it takes no row of it.
     pub forgotten: bool,
     /// What the last tick borrowed.
     pub view: NodeView,
@@ -486,7 +486,6 @@ impl NodeSeries {
         self.data = None;
         self.no_size = None;
         self.generation = self.generation.wrapping_add(1);
-        self.forgotten = true;
     }
 
     /// Takes the node's feed as the list has it now. Another runtime in the same folder (a

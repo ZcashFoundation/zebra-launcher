@@ -40,9 +40,9 @@
 //!
 //! [`RecMsg::Forget`], from a deletion of a node's chain state or a removal of the node with
 //! its data ([`forget`]), is handled as soon as it comes, between ticks or within one: the
-//! node's series starts again from nothing, with no write and no row at that tick, and its
-//! files go ([`store::forget`]). A node still listed gets new files at the next tick, its
-//! counters from 0.
+//! node's series starts again from nothing, with no write, and its files go
+//! ([`store::forget`]). A tick that borrowed the node before the forget takes no row of it. A
+//! node still listed gets a row and new files at the next tick, its counters from 0.
 //!
 //! [`RecMsg::Series`], from [`RecorderHandle::series`] (the app's `get_series`), is answered
 //! as soon as it comes, between ticks or within one: the chart series of the named nodes, of
@@ -532,7 +532,7 @@ impl Recorder {
                 .rx
                 .recv_timeout(next.saturating_duration_since(Instant::now()))
             {
-                Ok(message) => self.receive(message),
+                Ok(message) => self.receive(message, false),
                 Err(RecvTimeoutError::Timeout) => {
                     self.tick_at(SystemTime::now());
                     let now = Instant::now();
@@ -599,7 +599,7 @@ impl Recorder {
                 }
                 RecMsg::Flush(done) => self.flushes.push(done),
                 RecMsg::Forget { files, done } => {
-                    let _ = done.send(self.forget(&files));
+                    let _ = done.send(self.forget(&files, true));
                 }
                 RecMsg::Series(query) => self.answer(query),
             }
@@ -761,20 +761,28 @@ impl Recorder {
         }
     }
 
-    /// Takes what the channel holds now.
+    /// Takes what the channel holds now, within a tick, after its borrow.
     fn drain(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
-            self.receive(message);
+            self.receive(message, true);
+        }
+    }
+
+    /// Takes what the channel holds now, as the thread does while it waits for the next tick.
+    /// For callers that drive the ticks with [`Recorder::tick_at`], such as tests.
+    pub fn receive_between_ticks(&mut self) {
+        while let Ok(message) = self.rx.try_recv() {
+            self.receive(message, false);
         }
     }
 
     /// Takes a message: a flush is noted, a forget done and series answered at once, the rest
-    /// kept for the tick.
-    fn receive(&mut self, message: RecMsg) {
+    /// kept for the tick. `borrowed` within a tick, which borrowed the nodes before.
+    fn receive(&mut self, message: RecMsg, borrowed: bool) {
         match message {
             RecMsg::Flush(done) => self.flushes.push(done),
             RecMsg::Forget { files, done } => {
-                let _ = done.send(self.forget(&files));
+                let _ = done.send(self.forget(&files, borrowed));
             }
             RecMsg::Series(query) => self.answer(query),
             message => self.pending.push(message),
@@ -837,14 +845,18 @@ impl Recorder {
     }
 
     /// Forgets a node's history: its series, if the Recorder has it, starts again from
-    /// nothing with no write ([`NodeSeries::forget`]), and its files go.
-    fn forget(&mut self, files: &SeriesFiles) -> Result<(), (PathBuf, io::Error)> {
+    /// nothing with no write ([`NodeSeries::forget`]), and its files go. A tick that
+    /// `borrowed` the node before takes no row of it, since the node may be gone, and its
+    /// folder with it. Between ticks none is needed: a node removed has left the list
+    /// already, which the next tick follows, and a node still listed gets its row.
+    fn forget(&mut self, files: &SeriesFiles, borrowed: bool) -> Result<(), (PathBuf, io::Error)> {
         if let Some(node) = self
             .nodes
             .iter_mut()
             .find(|node| node.series.files.dir == files.dir)
         {
             node.forget();
+            node.forgotten |= borrowed;
         }
         let forgotten = store::forget(files);
         match &forgotten {

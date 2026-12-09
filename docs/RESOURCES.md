@@ -372,7 +372,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), forgetting a node's history (`forget`, `RecorderHandle::forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row`, `recent_rows` and `rows_from`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `RecorderHandle::forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row`, `recent_rows` and `rows_from`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -873,7 +873,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   requests Zeal sent so far are not counted again), a tick that borrowed the node before
   the forget takes no row of it, and `store::forget` deletes `node.json`, `runs.jsonl` and
   the history folder. A node still listed opens new files at the next tick and counts from
-  0. Without a Recorder, or when it does not answer or cannot delete them, the registry
+  0; between ticks, a node removed has left the list already, which the next tick follows.
+  `Recorder::receive_between_ticks` lets a test that drives the ticks take the messages as
+  the thread does between them. Without a Recorder, or when it does not answer or cannot delete them, the registry
   deletes the files itself, retrying for a moment. A history that cannot be deleted fails
   Delete node data (after the state went) and names its path in a removal's error. For a
   node with a folder of its own, the folder's removal takes what the forget left. A
@@ -888,7 +890,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   that tick, so the run closes exactly; `mx` is the highest of the hub's samples; the
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
   not recorded, nor is an unreadable state folder's (a missing one is 0); a node forgotten within a tick gets no row and its files do not come back,
-  then it counts from 0; `Latest`'s rows from a minute, 10 minutes and a day before after a
+  then it counts from 0, while one forgotten between ticks gets its row, from 0, at the next; `Latest`'s rows from a minute, 10 minutes and a day before after a
   restart, and none from before a backward step of the clock; one warning per streak of failed writes; each span reads its
   ring or tier with the rows not written yet and reaches back its length from the last
   tick; `since` gives only the points of newer rows, the first a rate from the row before

@@ -1643,6 +1643,54 @@ fn a_node_forgotten_within_a_tick_gets_no_row_then_counts_from_zero() {
     );
 }
 
+/// A node's history forgotten between ticks (Delete node data while the thread waits for the
+/// next tick) is gone before the next tick borrows the node, so that tick takes its row,
+/// counted from 0, and opens its new files.
+#[test]
+fn a_node_forgotten_between_ticks_gets_a_row_at_the_next_tick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = T0 - 100;
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, T0, 50.0, 1_000, GIB));
+    node.requests.store(7, Ordering::Relaxed);
+    recorder.tick_at(at(T0));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 50.0);
+
+    node.stop();
+    let (done, forgotten) = tokio::sync::oneshot::channel();
+    tx.send(RecMsg::Forget {
+        files: node.files.clone(),
+        done,
+    })
+    .expect("the recorder listens");
+    recorder.receive_between_ticks();
+    assert!(
+        matches!(forgotten.blocking_recv(), Ok(Ok(()))),
+        "the forget is answered"
+    );
+    assert!(
+        fs::symlink_metadata(&node.files.dir).is_err(),
+        "the history is gone"
+    );
+
+    recorder.tick_at(at(T0 + 10));
+    let row = recorder
+        .latest()
+        .borrow()
+        .get(NODE)
+        .map(|recent| recent.now);
+    let row = row.expect("a row at the tick after the forget");
+    assert_eq!(
+        (row.cpu_secs, row.up_secs, row.zeal_requests),
+        (0.0, 0, 0),
+        "{row:?}"
+    );
+    assert!(node.files.dir.is_dir(), "the node's new history");
+}
+
 /// The variable that makes this test binary the recorder that gets killed.
 const CHILD: &str = "ZEAL_RECORDER_CHILD";
 
