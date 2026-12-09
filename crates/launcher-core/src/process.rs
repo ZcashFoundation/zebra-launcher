@@ -534,6 +534,7 @@ mod tests {
                 .expect("ping joins the job");
             let handle = ChildHandle {
                 pid: ping.id(),
+                _launched: Launched::register(ping.id()),
                 stdin: None,
                 job: Arc::new(job),
             };
