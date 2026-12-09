@@ -48,6 +48,11 @@ pub struct NodeState {
     /// The details behind `stats` (the best block, the chain's supply and pools), from the same
     /// polls; `None` whenever `stats` is.
     pub details: RwSignal<Option<NodeDetails>>,
+    /// The newest details the node published, kept once `details` goes (it stopped or failed,
+    /// and while its next run has published none), so the Dashboard's Chain card keeps its last
+    /// values, as the hero keeps the history's last sample. The node keeps them, not the page:
+    /// the Dashboard is mounted only while it is shown, and they outlive a switch of tabs.
+    pub last_details: RwSignal<Option<NodeDetails>>,
     /// The node's newest peer list, which the Dashboard asks for while it shows the node
     /// ([`NodeState::record_peers`]); `None` before the first answer and while the node is not
     /// running. Its counts by direction also go into `history`.
@@ -119,6 +124,7 @@ impl NodeState {
             status_loaded: RwSignal::new(false),
             stats: RwSignal::new(None),
             details: RwSignal::new(None),
+            last_details: RwSignal::new(None),
             peers: RwSignal::new(None),
             rpc_error: RwSignal::new(None),
             logs: RwSignal::new(LogBuffer::default()),
@@ -250,8 +256,12 @@ impl NodeState {
         self.stats.set(stats);
     }
 
-    /// Publishes the details behind the statistics.
+    /// Publishes the details behind the statistics, and keeps the ones it has as the node's
+    /// last details: `None` leaves those.
     pub fn record_details(&self, details: Option<NodeDetails>) {
+        if let Some(details) = &details {
+            self.last_details.set(Some(details.clone()));
+        }
         self.details.set(details);
     }
 
@@ -1122,6 +1132,49 @@ mod tests {
             assert_eq!(node.peers.get_untracked(), None, "a stopping node has none");
             node.record_peers(at(30), Some(list));
             assert_eq!(node.peers.get_untracked(), None, "landed after the stop");
+        });
+    }
+
+    /// Review of S33 (43d1c4d): the node keeps its last details for the Chain card, which the
+    /// Dashboard kept before and lost on every switch of tabs once it was mounted only while
+    /// shown. Details that go (a tick, a snapshot) leave them; newer ones replace them, and a
+    /// new run keeps them until its first.
+    #[test]
+    fn the_last_details_stay_once_the_details_go() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            node.record_details(Some(details(10)));
+            node.record_details(None);
+            assert_eq!(node.details.get_untracked(), None);
+            assert_eq!(node.last_details.get_untracked(), Some(details(10)));
+
+            let tick = |details| {
+                node.apply_tick(NodeTick {
+                    details: Some(details),
+                    ..unchanged()
+                })
+            };
+            tick(Some(details(20)));
+            assert_eq!(node.last_details.get_untracked(), Some(details(20)));
+            tick(None);
+            assert_eq!(node.details.get_untracked(), None);
+            assert_eq!(node.last_details.get_untracked(), Some(details(20)));
+
+            let fresh = NodeState::new_at(node.info.get_untracked(), at(0));
+            fresh.apply_snapshot(Snapshot::Details(None));
+            assert_eq!(fresh.last_details.get_untracked(), None, "none yet");
+            fresh.apply_snapshot(Snapshot::Details(Some(details(30))));
+            assert_eq!(fresh.last_details.get_untracked(), Some(details(30)));
+
+            node.record_status_at(status(Phase::Starting, Some(40)), at(40));
+            assert_eq!(
+                node.last_details.get_untracked(),
+                Some(details(20)),
+                "until the new run's first"
+            );
+            tick(Some(details(50)));
+            assert_eq!(node.last_details.get_untracked(), Some(details(50)));
         });
     }
 

@@ -952,7 +952,9 @@ dropped, and a node that stops loses its list. A failed ask keeps the last list,
 first failure of each node's streak shows in the error banner. The caption says the P2P port is not
 reachable only at the tip and when the lists of the run cover the last 15 minutes without
 an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
-statistics, the details, the settings, the metrics and the log facts. Every other slot
+statistics, the details, the settings, the metrics and the log facts. A stopped node's Chain
+card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
+outlive the page, which is mounted only while it is shown. Every other slot
 renders in every state: loading, running, stopped and refetching replace values in place.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a

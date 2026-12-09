@@ -145,8 +145,9 @@ pub(crate) struct Dash {
     /// The facts from the newest metrics snapshot, kept while zebrad is stopped.
     pub metrics: Memo<Option<MetricsFacts>>,
     /// The details behind the statistics (the best block, the chain's supply and pools): the
-    /// published ones, or the last ones once zebrad stopped publishing, so the Chain card keeps
-    /// its last values. The peer table reads the node's peer list, `state.node().peers`.
+    /// published ones, or the node's last ones once zebrad stopped publishing, so the Chain
+    /// card keeps its last values, across switches of tabs too ([`shown_details`]). The peer
+    /// table reads the node's peer list, `state.node().peers`.
     pub details: Memo<Option<NodeDetails>>,
 }
 
@@ -426,6 +427,16 @@ fn ask_for_series_while_shown(state: AppState, range: RwSignal<Range>) -> RwSign
     });
     on_cleanup(stop);
     series
+}
+
+/// The details the cards show for the `selected` node ([`Dash::details`]): the published ones,
+/// or the node's last ones ([`NodeState::last_details`]), which the node keeps for the page,
+/// mounted only while it is shown; another node's never stand in.
+fn shown_details(selected: RwSignal<NodeState>) -> Memo<Option<NodeDetails>> {
+    Memo::new(move |_| {
+        let node = selected.get();
+        node.details.get().or_else(|| node.last_details.get())
+    })
 }
 
 /// Runs `f` with the verdict's input borrowed from the state. Inside a reactive context every
@@ -723,14 +734,7 @@ pub fn Dashboard() -> impl IntoView {
             .with(MetricsFacts::from_history)
     });
     // A stopped node keeps showing its last details; another node's never stand in.
-    let kept_details = Memo::new(move |previous: Option<&(NodeState, Option<NodeDetails>)>| {
-        let node = state.node();
-        let kept = previous
-            .filter(|(was, _)| *was == node)
-            .and_then(|(_, details)| details.clone());
-        (node, node.details.get().or(kept))
-    });
-    let details = Memo::new(move |_| kept_details.with(|(_, details)| details.clone()));
+    let details = shown_details(state.selected);
     // Until the first status the launcher is still connecting; the rules need a status.
     let verdict = Memo::new(move |_| {
         if !state.node().status_loaded.get() {
@@ -1378,6 +1382,72 @@ mod tests {
                     "Reading the peers of Testnet: connection refused".to_owned()
                 ))
             );
+        });
+    }
+
+    /// The details of a poll at `secs`, with the rows only they give the Chain card.
+    fn chain_details(secs: u64) -> NodeDetails {
+        NodeDetails {
+            best_block_hash: Some("00000000019a7c4b".into()),
+            headers: Some(3_120_010),
+            difficulty: Some(84_012_345.5),
+            size_on_disk: Some(260_000_000_000),
+            chain_supply_zec: Some(15_400_000.0),
+            value_pools: Vec::new(),
+            active_upgrade: Some("NU6.1".into()),
+            subversion: Some("/Zebra:7.3.0/".into()),
+            protocol_version: Some(170_140),
+            mempool_bytes: Some(44_400),
+            mempool_usage: None,
+            updated_at: at(secs),
+        }
+    }
+
+    /// Review of S33 (43d1c4d): the Dashboard is mounted only while it is shown, and it kept a
+    /// stopped node's last details in a memo of its own, which each visit started empty, so
+    /// the Chain card lost its Headers, Best block, Difficulty, Size on disk, mempool bytes,
+    /// Chain supply and Value pools on a switch of tabs. The node keeps them now: a visit after
+    /// the node stopped shows them, whether it stopped while the page was on screen or not, and
+    /// another node's never stand in.
+    #[test]
+    fn a_stopped_nodes_last_details_outlive_the_page() {
+        let app = Owner::new();
+        app.with(|| {
+            let (node, other) = (
+                running_node("zebrad-mainnet", "Mainnet"),
+                running_node("zebrad-testnet", "Testnet"),
+            );
+            node.record_details(Some(chain_details(10)));
+            let selected = RwSignal::new(node);
+            let visit = || {
+                let page = app.child();
+                let details = page.with(|| shown_details(selected));
+                (page, details)
+            };
+            let (page, details) = visit();
+            assert_eq!(details.get_untracked(), Some(chain_details(10)));
+            // The node stops while the page is on screen.
+            node.record_details(None);
+            assert_eq!(details.get_untracked(), Some(chain_details(10)));
+            page.cleanup();
+            // The Logs tab, then the Dashboard again: a new page.
+            let (page, details) = visit();
+            assert_eq!(
+                details.get_untracked(),
+                Some(chain_details(10)),
+                "kept across a switch of tabs"
+            );
+            selected.set(other);
+            assert_eq!(details.get_untracked(), None, "not another node's");
+            selected.set(node);
+            assert_eq!(details.get_untracked(), Some(chain_details(10)));
+            page.cleanup();
+            // The other node stops while another tab is on screen.
+            other.record_details(Some(chain_details(20)));
+            other.record_details(None);
+            selected.set(other);
+            let (_page, details) = visit();
+            assert_eq!(details.get_untracked(), Some(chain_details(20)));
         });
     }
 
