@@ -439,6 +439,13 @@ impl HubHandle {
    before it takes anything else. A slow reader delays the next tick
    (`MissedTickBehavior::Delay`) instead of piling reads up, and a track or a probe change
    waits for the read in flight.
+   A tick leaves out a run whose last reading was read (counted from the read's start)
+   less than half an interval before it: a new run read at once just before the tick, or
+   while the tick was due, joins the following tick. Read on that tick, its second reading
+   would come a few milliseconds after its first, and the fold's rate and the UI's
+   per-interval rates would divide a clock tick or two of CPU (Linux counts in 10 ms
+   steps), or a burst of I/O, by those milliseconds: 0 or several cores, and a spike that
+   would set the CPU and Written charts' scale for 4 h.
 4. **Open files.** Every 6th tick (`DESCRIPTORS_EVERY`, every 30 s) and the first read of
    each run ask for the open files. The Linux reader lists the `fd` folders only then, and on
    the other ticks the fold keeps the last count. A refusal is not hidden that way: it shows.
@@ -1276,6 +1283,8 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - A node without a run has no sample and is not read.
   - Three nodes cost one `trees` call per tick.
   - A new run is read at once, alone, then on the shared tick.
+  - A run read a millisecond before a tick waits for the next one: its first two readings
+    are at least half an interval apart.
   - A new run starts a new fold.
   - A read that spans a probe change is dropped.
   - A slow reader does not pile up reads.
@@ -1568,7 +1577,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
    - The root's identity stays among the sticky ids after the root exits, so its start
      time is checked once per run.
    - The first reading comes within milliseconds of the spawn, so a run's first rate is
-     averaged over at least 1 s.
+     averaged over at least 1 s. The second comes at least half an interval after the
+     first (the ResourceHub, step 3).
    - On a platform without a reader, each sampler publishes `None` after its first attempt
      and stops for good.
    - After a reader panic the sampler publishes `None` while zebrad keeps running, until

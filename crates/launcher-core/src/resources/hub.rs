@@ -10,6 +10,10 @@
 //!
 //! - A node's new run is read at once, alone. After that it is read on the shared tick, every
 //!   `every`, in one [`Reader::trees`] call with the runs of every other node.
+//! - A tick leaves out a run whose last reading was read less than half an interval before
+//!   it: a new run read just before the tick joins the next one. Two readings milliseconds
+//!   apart would give a rate of a clock tick or two of CPU, or a burst of I/O, over those
+//!   milliseconds.
 //! - Every [`DESCRIPTORS_EVERY`]th tick asks for the open files. Between those ticks the
 //!   Linux reader lists no `fd` folder, and the fold keeps the last count.
 //! - The actor awaits each read before it takes anything else, so a slow reader delays the
@@ -32,7 +36,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::Poll,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use launcher_types::NodeResources;
@@ -132,6 +136,8 @@ struct Run {
     warned: bool,
     /// The reader panicked on this run's tree: it is not read again.
     stopped: bool,
+    /// When the read of its last folded reading started, on the hub's clock.
+    read_at: Option<tokio::time::Instant>,
 }
 
 /// What woke the actor for a node.
@@ -214,6 +220,14 @@ impl Node {
             own_process: false,
         })
     }
+
+    /// Whether its run's last reading was read less than `gap` before `now`.
+    fn read_within(&self, gap: Duration, now: tokio::time::Instant) -> bool {
+        self.run
+            .as_ref()
+            .and_then(|run| run.read_at)
+            .is_some_and(|at| now.saturating_duration_since(at) < gap)
+    }
 }
 
 impl Hub {
@@ -283,16 +297,22 @@ impl Hub {
                     probe,
                     warned: false,
                     stopped: false,
+                    read_at: None,
                 });
                 self.read(&[i], true).await
             }
         }
     }
 
-    /// Reads every node's run on the shared tick.
+    /// Reads every node's run on the shared tick, except a run read less than half an interval
+    /// ago: a new run read at once just before the tick, or while the tick was due. Its next
+    /// reading waits for the following tick, so no rate is taken over a few milliseconds.
     async fn tick(&mut self) -> Result<(), Unsupported> {
         self.ticks = self.ticks.wrapping_add(1);
-        let due: Vec<usize> = (0..self.nodes.len()).collect();
+        let (gap, now) = (self.every / 2, tokio::time::Instant::now());
+        let due: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| !self.nodes[i].read_within(gap, now))
+            .collect();
         self.read(&due, self.ticks.is_multiple_of(DESCRIPTORS_EVERY))
             .await
     }
@@ -307,7 +327,7 @@ impl Hub {
         if requests.is_empty() {
             return Ok(());
         }
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let trees = requests.len();
         match read_trees(&self.reader, requests).await {
             Ok(readings) => {
@@ -317,7 +337,7 @@ impl Hub {
                     "read the nodes' process trees"
                 );
                 for (&i, reading) in due.iter().zip(readings) {
-                    self.take(i, Some(reading))?;
+                    self.take(i, Some(reading), started)?;
                 }
             }
             // A panic in the reader is a bug, which the panic hook has logged. Each node is
@@ -327,30 +347,33 @@ impl Hub {
                     let Some(request) = self.nodes[i].request(descriptors) else {
                         continue;
                     };
+                    let started = tokio::time::Instant::now();
                     match read_trees(&self.reader, vec![request]).await {
                         Ok(readings) => {
                             if let Some(reading) = readings.into_iter().next() {
-                                self.take(i, Some(reading))?;
+                                self.take(i, Some(reading), started)?;
                             }
                         }
-                        Err(_) => self.take(i, None)?,
+                        Err(_) => self.take(i, None, started)?,
                     }
                 }
             }
             Err(_) => {
                 for &i in &due {
-                    self.take(i, None)?;
+                    self.take(i, None, started)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// Takes node `i`'s reading of its run: `None` when the reader panicked on its tree.
+    /// Takes node `i`'s reading of its run, from a read that started at `started`: `None` when
+    /// the reader panicked on its tree.
     fn take(
         &mut self,
         i: usize,
         reading: Option<io::Result<TreeReading>>,
+        started: tokio::time::Instant,
     ) -> Result<(), Unsupported> {
         let node = &mut self.nodes[i];
         let Some(run) = node.run.as_mut() else {
@@ -368,6 +391,7 @@ impl Hub {
                     node_span(&node.spec).in_scope(|| log_denied(&mut node.logged, denied));
                 }
                 node.tx.send_replace(Some(run.fold.fold(reading)));
+                run.read_at = Some(started);
             }
             Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
                 tracing::debug!(%err, "the nodes' resources are not read on this platform");
@@ -404,7 +428,10 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicU32, Ordering},
+        time::Instant,
+    };
 
     use launcher_types::{Network, NodeId};
     use tracing::{
@@ -665,6 +692,30 @@ mod tests {
                 vec![asked(100, 2, true)],
                 vec![asked(100, 2, false), asked(200, 1, false)],
             ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_read_just_before_a_tick_waits_for_the_next_one() {
+        // Read again on that tick, B's second reading would come a millisecond after its
+        // first: on Linux, CPU time moves in 10 ms steps, so its rate would read 0 or cores.
+        let start = tokio::time::Instant::now();
+        let (reader, mut calls) = Fake::new(steady);
+        let hub = spawn_hub(reader, EVERY);
+        let mut a = track(&hub, "zebrad-mainnet", 100, 1);
+        next(&mut a.rx).await.expect("a sample");
+        tokio::time::sleep(EVERY - Duration::from_millis(1)).await;
+        let mut b = track(&hub, "zebrad-testnet", 200, 1);
+        next(&mut b.rx).await.expect("a sample");
+        let first = tokio::time::Instant::now();
+        next(&mut b.rx).await.expect("a sample");
+        let gap = first.elapsed();
+        assert!(gap >= EVERY / 2, "{gap:?} between B's first two readings");
+        assert_eq!(start.elapsed(), EVERY * 2, "B joins the following tick");
+        assert_eq!(
+            pids(&mut calls),
+            [vec![100], vec![200], vec![100], vec![100, 200]],
+            "the tick a millisecond after B's first read leaves B out"
         );
     }
 
