@@ -1074,7 +1074,8 @@ keeps working while a node's RPC is silent.
   | Memory | "This node", "In use on this computer" (total − available, muted) | GiB |
   | Disk or I/O | "Read" (series 1), "Written" (series 2) | MB/s |
 
-  A restart, or a gap of more than 15 s between two samples, leaves a gap in the line. The empty text
+  A restart, or a gap of more than 15 s between two samples, leaves a gap in the line, and the
+  rate charts start again at the second sample after it. The empty text
   reads "Measuring… every 5 s"; `chart_empty_text` hard-codes the RPC's wording.
 - **Process table** (`chart-table`, captioned "Processes of this node").
   - Columns: Process (indented under its parent), PID, CPU (cores over the last minute),
@@ -1137,10 +1138,16 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
     lists. Older ones shrink to `Point { at, run, run_secs, cpu_secs, memory, peak, read,
     written, processes }`, as `MetricsHistory` keeps only its newest snapshot whole.
   - **Rates.** `cpu_cores(span, now)` is ΣΔcpu ÷ ΣΔrun_secs within runs, and
-    `io_rates(span, now)` gives bytes per second.
+    `io_rates(span, now)` gives bytes per second. An interval longer than `GAP` (15 s) of
+    the run's time is left out (`spans_gap`): the UI missed the samples in it, as a hidden
+    page gets no tick, and its earlier end may lie long before the minute. Without another
+    interval, CPU is the newest sample's own `cpu_cores` and I/O has no rate until the next
+    sample. A sleep of the computer on Linux or macOS is no gap, since `run_secs` stops
+    with it.
   - **Charts.** `chart(kind, span, now, &MachineHistory) -> ChartData` puts NaN at a run
-    boundary or a gap of more than 15 s. `spark(kind, span, now)` covers the current run
-    only. Both take each rate over the interval that ends at its sample, and join an
+    boundary or a gap of more than 15 s, and gives the sample after a gap no rate.
+    `spark(kind, span, now)` covers the current run only, and leaves out a rate over a gap,
+    which it cannot draw. Both take each rate over the interval that ends at its sample, and join an
     interval under `MIN_INTERVAL_SECS` (2.5 s) to the one before it: a run's final reading
     can come milliseconds after a tick's.
   - **Table and summary.** `process_rates()` gives cores and bytes per second per

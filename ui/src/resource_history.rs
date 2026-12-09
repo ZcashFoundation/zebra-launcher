@@ -35,7 +35,8 @@ const MIN_RATE_SECS: f64 = 1.0;
 const MIN_INTERVAL_SECS: f64 = 2.5;
 
 /// More than this between two samples is a gap in a chart's line: three of the sampler's
-/// intervals. A restart is one too.
+/// intervals. A restart is one too. An interval longer than this of the run's time
+/// ([`spans_gap`]) gives no rate.
 pub const GAP: Duration = Duration::from_secs(15);
 
 /// One sample reduced to its totals.
@@ -135,6 +136,14 @@ fn growth(a: Option<u64>, b: Option<u64>) -> Option<f64> {
     Some(b?.saturating_sub(a?) as f64)
 }
 
+/// Whether the interval from `earlier` to `later`, of one run, is longer than [`GAP`] of the
+/// run's time: the UI missed the samples between (a hidden page gets no tick), so a rate over
+/// it is an average over that whole time, not the rate at `later`. A sleep of the computer on
+/// Linux or macOS is no gap: the run's clock stops with it.
+fn spans_gap(earlier: &Point, later: &Point) -> bool {
+    later.run_secs - earlier.run_secs > GAP.as_secs_f64()
+}
+
 impl ResourceHistory {
     /// Records a published sample. A sample of the newest sample's run that is not newer
     /// than it is a repeat and is ignored; past [`MAX_SAMPLES`] the oldest go.
@@ -213,7 +222,8 @@ impl ResourceHistory {
     }
 
     /// The intervals of the window within the newest run, as `(earlier, later)` pairs: after a
-    /// restart, the previous run's last minute is not this run's.
+    /// restart, the previous run's last minute is not this run's. One that spans a gap
+    /// ([`spans_gap`]) is left out: its earlier end may lie long before the window.
     fn intervals(
         &self,
         span: Duration,
@@ -226,14 +236,16 @@ impl ResourceHistory {
                 Some(pair[1].run) == newest
                     && pair[0].run == pair[1].run
                     && pair[1].run_secs > pair[0].run_secs
+                    && !spans_gap(&pair[0], &pair[1])
             })
             .map(|pair| (&pair[0], &pair[1]))
     }
 
     /// The cores the tree used over the last `span`: the CPU time's growth over the run time
-    /// between the newest run's samples. With a single sample of the newest run, that
-    /// sample's own rate (since the spawn, for a run's first). `None` without a recent sample,
-    /// or when CPU cannot be read.
+    /// between the newest run's samples. Without such an interval (a single sample of the
+    /// newest run, or the first after a gap), the newest sample's own rate: over its last
+    /// interval, or since the spawn for a run's first. `None` without a recent sample, or when
+    /// CPU cannot be read.
     pub fn cpu_cores(&self, span: Duration, now: SystemTime) -> Option<f64> {
         let newest = self.fresh(span, now)?;
         newest.cpu_cores?;
@@ -253,11 +265,20 @@ impl ResourceHistory {
     }
 
     /// Bytes read and written per second over the last `span`, like [`Self::cpu_cores`]; a
-    /// run's only sample gives its average since the spawn, over at least a second.
+    /// run's only sample gives its average since the spawn, over at least a second. The first
+    /// sample after a gap gives none until the next: unlike CPU, a sample carries no I/O rate
+    /// of its own, and the run's average is no more the last minute's than the gap's.
     pub fn io_rates(&self, span: Duration, now: SystemTime) -> (Option<f64>, Option<f64>) {
         let Some(newest) = self.fresh(span, now) else {
             return (None, None);
         };
+        // The newest point is the newest sample's (`push` adds both or neither).
+        let runs_first = self
+            .points
+            .iter()
+            .rev()
+            .nth(1)
+            .is_none_or(|before| before.run != newest.run);
         let rate = |field: fn(&Point) -> Option<u64>| {
             let (bytes, secs) = self
                 .intervals(span, now)
@@ -265,9 +286,11 @@ impl ResourceHistory {
                 .fold((0.0, 0.0), |(bytes, secs), (b, s)| (bytes + b, secs + s));
             if secs > 0.0 {
                 Some(bytes / secs)
-            } else {
+            } else if runs_first {
                 let total = field(&Point::of(newest))? as f64;
                 Some(total / newest.run_secs.max(MIN_RATE_SECS))
+            } else {
+                None
             }
         };
         (rate(|p| p.read), rate(|p| p.written))
@@ -334,7 +357,8 @@ impl ResourceHistory {
     /// `None`), at most [`MAX_POINTS`]. Each rate is over the interval that ends at its
     /// sample: since the run's previous sample, or since the spawn for its first, over at
     /// least a second; an interval under [`MIN_INTERVAL_SECS`] is joined to the one before
-    /// it. Empty while the newest sample cannot read what it plots.
+    /// it. A sparkline draws no gap, so a rate over one ([`spans_gap`]) is left out. Empty
+    /// while the newest sample cannot read what it plots.
     pub fn spark(&self, kind: SparkKind, span: Option<Duration>, now: SystemTime) -> Vec<f64> {
         let Some(run) = self.points.last().map(|p| p.run) else {
             return Vec::new();
@@ -354,17 +378,19 @@ impl ResourceHistory {
             .iter()
             .enumerate()
             .filter(|(_, point)| point.run == run && cutoff.is_none_or(|cutoff| point.at >= cutoff))
-            .map(|(index, point)| {
-                let (secs, base_cpu, base_written) = match self.interval_start(start + index) {
+            .filter_map(|(index, point)| {
+                let from = self.interval_start(start + index);
+                let (secs, base_cpu, base_written) = match from {
                     Some(p) => (point.run_secs - p.run_secs, p.cpu_secs, p.written),
                     None => (point.run_secs.max(MIN_RATE_SECS), 0.0, Some(0)),
                 };
-                match kind {
+                Some(match kind {
                     SparkKind::Memory => point.memory as f64,
+                    _ if from.is_some_and(|p| spans_gap(p, point)) => return None,
                     _ if secs <= 0.0 => 0.0,
                     SparkKind::Cpu => (point.cpu_secs - base_cpu).max(0.0) / secs,
                     SparkKind::Written => growth(base_written, point.written).unwrap_or(0.0) / secs,
-                }
+                })
             })
             .collect();
         downsample(&values, MAX_POINTS)
@@ -374,9 +400,9 @@ impl ResourceHistory {
     /// over the interval that ends at it (the first of a run's since the spawn, over at least
     /// a second; one under [`MIN_INTERVAL_SECS`] joined to the one before), the computer's
     /// figures from its newest sample at or before it. A restart, or more than [`GAP`] between
-    /// two samples, leaves a gap: a point between them without a value. A series with no value
-    /// in the range is left out: CPU or I/O the system does not report, or a computer that is
-    /// not read.
+    /// two samples, leaves a gap: a point between them without a value. The sample after a gap
+    /// has no rate either ([`spans_gap`]). A series with no value in the range is left out: CPU
+    /// or I/O the system does not report, or a computer that is not read.
     pub fn chart(
         &self,
         kind: ChartKind,
@@ -422,7 +448,11 @@ impl ResourceHistory {
                 Some(p) => (point.run_secs - p.run_secs, Some(p)),
                 None => (point.run_secs.max(MIN_RATE_SECS), None),
             };
+            let missed = base.is_some_and(|p| spans_gap(p, point));
             let rate = |now: Option<u64>, then: Option<u64>| -> f64 {
+                if missed {
+                    return f64::NAN;
+                }
                 let grown = match base {
                     Some(_) => growth(then, now),
                     None => now.map(|bytes| bytes as f64),
@@ -432,7 +462,7 @@ impl ResourceHistory {
             let computer = machine.at(point.at, GAP);
             let pair = match kind {
                 ChartKind::Cpu => (
-                    if point.cpu_known {
+                    if point.cpu_known && !missed {
                         (point.cpu_secs - base.map_or(0.0, |p| p.cpu_secs)).max(0.0) / secs
                     } else {
                         f64::NAN
@@ -864,8 +894,8 @@ mod tests {
         let two = Some(2.0);
         assert_eq!(
             values(&cpu, 0),
-            vec![two, two, two, two, None, two, None, Some(1.0), Some(1.0)],
-            "a gap after 40 s without samples, and at the restart"
+            vec![two, two, two, two, None, None, None, Some(1.0), Some(1.0)],
+            "a gap after 40 s without samples, no rate over them, and a gap at the restart"
         );
         assert_eq!(cpu.times[4], at(1040), "half way between the two samples");
         assert_eq!(cpu.times[6], at(1083) - Duration::from_millis(500));
@@ -885,7 +915,12 @@ mod tests {
         );
         let mb = Some(1_000_000.0);
         assert_eq!(values(&io, 1)[..5], [mb, mb, mb, mb, None]);
-        assert_eq!(values(&io, 1)[5], mb, "over the 40 s it missed");
+        assert_eq!(values(&io, 1)[5], None, "no rate over the 40 s it missed");
+        assert_eq!(
+            values(&io, 1)[7],
+            Some(0.0),
+            "the restart's first, since its spawn"
+        );
         assert_eq!(values(&io, 0)[0], Some(500_000.0));
         // The tooltip's total: of both lines at a sample, a dash at a gap and at the restart,
         // where nothing was measured.
@@ -897,6 +932,59 @@ mod tests {
         let recent = history.chart(ChartKind::Cpu, Some(Duration::from_secs(7)), now, &machine);
         assert_eq!(recent.times, vec![at(1105), at(1110)]);
         assert_eq!(values(&recent, 0), vec![Some(1.0), Some(1.0)]);
+    }
+
+    #[test]
+    fn a_rate_over_a_hidden_page_is_not_the_last_minutes() {
+        // A node syncs at 3 cores and 50 MB/s, read every 5 s for 10 min. The page is then
+        // hidden for an hour, which gets it no tick: the node syncs on for 55 min, reaches the
+        // tip and idles at 0.2 cores and 0.1 MB/s. Shown again, the tick brings its newest
+        // sample, whose own rate is the idle one.
+        let mut history = ResourceHistory::default();
+        for secs in (5..=600).step_by(5) {
+            history.push(&sample(1, secs, 3.0 * secs as f64, 50_000_000 * secs));
+        }
+        let mut shown = sample(
+            1,
+            4200,
+            1800.0 + 3.0 * 3300.0 + 0.2 * 300.0,
+            30_000_000_000 + 165_000_000_000 + 30_000_000,
+        );
+        shown.cpu_cores = Some(0.2);
+        history.push(&shown);
+        let now = shown.at;
+        // Not the hour's 2.77 cores and 54 MB/s as the last minute's.
+        assert_eq!(history.cpu_cores(RATE_WINDOW, now), Some(0.2));
+        assert_eq!(history.io_rates(RATE_WINDOW, now), (None, None));
+        let quarter = Some(Duration::from_secs(15 * 60));
+        assert!(history.spark(SparkKind::Cpu, quarter, now).is_empty());
+        assert!(history.spark(SparkKind::Written, quarter, now).is_empty());
+        assert_eq!(history.spark(SparkKind::Memory, quarter, now), vec![5200.0]);
+        let all = history.spark(SparkKind::Cpu, None, now);
+        assert!(all.iter().all(|&cores| close(cores, 3.0)), "{all:?}");
+        let none = MachineHistory::default();
+        let cpu = values(&history.chart(ChartKind::Cpu, None, now, &none), 0);
+        assert_eq!(cpu.last(), Some(&None), "{cpu:?}");
+
+        // The next sample has an interval of its own.
+        let mut next = sample(1, 4205, shown.cpu_secs + 1.0, 195_030_500_000);
+        next.cpu_cores = Some(0.2);
+        history.push(&next);
+        let now = next.at;
+        assert!(close(history.cpu_cores(RATE_WINDOW, now).unwrap(), 0.2));
+        let (_, written) = history.io_rates(RATE_WINDOW, now);
+        assert!(close(written.unwrap(), 100_000.0), "{written:?}");
+        let cpu = history.spark(SparkKind::Cpu, quarter, now);
+        assert_eq!(cpu.len(), 1);
+        assert!(close(cpu[0], 0.2), "{cpu:?}");
+
+        // A sleep of the computer is no gap: the run's clock stopped with it, so the interval
+        // across it is the 5 s the node was awake.
+        let mut woken = sample(1, 4210, next.cpu_secs + 1.0, 195_031_000_000);
+        woken.at = next.at + Duration::from_secs(3600 + 5);
+        history.push(&woken);
+        let (_, written) = history.io_rates(RATE_WINDOW, woken.at);
+        assert!(close(written.unwrap(), 100_000.0), "{written:?}");
     }
 
     #[test]
