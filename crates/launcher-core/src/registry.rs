@@ -1480,7 +1480,8 @@ impl Actor {
             runtime.handle.id = next.id.clone();
             runtime.handle.serial = self.next_serial;
             self.next_serial += 1;
-            tracing::info!(from = %current.id, to = %next.id, "the first node takes its network's id");
+            // About the node, under the id its log is found by now.
+            tracing::info!(node = %next.id, from = %current.id, "the first node takes its network's id");
         }
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, "changed a node");

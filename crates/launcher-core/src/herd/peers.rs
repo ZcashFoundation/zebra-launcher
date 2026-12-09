@@ -48,7 +48,7 @@ pub fn adopt(node: &NodeSpec, paths: &Paths, zebra_cache_dir: Option<&Path>) -> 
         Ok(PeerCacheKey::Shared) => {
             let own = files.data_dir().to_path_buf();
             if let Some(shared) = zebra_cache_dir
-                && let Err(err) = copy_shared(shared, &own, node.network)
+                && let Err(err) = copy_shared(shared, &own, node)
             {
                 tracing::warn!(node = %node.id, %err, "could not copy the shared peer cache");
             }
@@ -62,11 +62,11 @@ pub fn adopt(node: &NodeSpec, paths: &Paths, zebra_cache_dir: Option<&Path>) -> 
     }
 }
 
-/// Copies the peer file of `network` from the shared cache folder `shared` into `own`,
-/// unless `own` already has one or `shared` has none.
-fn copy_shared(shared: &Path, own: &Path, network: Network) -> io::Result<()> {
-    let from = peer_file(shared, network);
-    let to = peer_file(own, network);
+/// Copies the peer file of `node`'s network from the shared cache folder `shared` into
+/// `own`, unless `own` already has one or `shared` has none.
+fn copy_shared(shared: &Path, own: &Path, node: &NodeSpec) -> io::Result<()> {
+    let from = peer_file(shared, node.network);
+    let to = peer_file(own, node.network);
     if to.exists() || !from.is_file() {
         return Ok(());
     }
@@ -74,7 +74,7 @@ fn copy_shared(shared: &Path, own: &Path, network: Network) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     fs::copy(&from, &to)?;
-    tracing::info!(to = %to.display(), "copied the shared peer cache into the node's own folder");
+    tracing::info!(node = %node.id, to = %to.display(), "copied the shared peer cache into the node's own folder");
     Ok(())
 }
 
@@ -83,7 +83,10 @@ mod tests {
     use launcher_types::NodeId;
 
     use super::*;
-    use crate::nodes::NodeLayout;
+    use crate::{
+        log_span::testing::{capture, received},
+        nodes::NodeLayout,
+    };
 
     #[test]
     fn the_peer_file_is_where_zebra_network_puts_it() {
@@ -104,6 +107,23 @@ mod tests {
             peer_cache: PeerCache::Undecided,
             ..NodeSpec::first(network)
         }
+    }
+
+    /// The copy is the launcher's line about one node, so it names the node and reaches its
+    /// log: a line about no node reaches none.
+    #[test]
+    fn the_copy_of_the_shared_peer_file_is_logged_about_its_node() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(root.path().join("zeal"));
+        let shared = root.path().join("cache/zebra");
+        fs::create_dir_all(shared.join("network")).expect("mkdir");
+        fs::write(peer_file(&shared, Network::Mainnet), "[\"192.0.2.1:8233\"]").expect("peers");
+        let node = undecided(Network::Mainnet, "zebrad-mainnet-2", NodeLayout::Folder);
+        let (_capture, mut events) = capture();
+        assert_eq!(adopt(&node, &paths, Some(&shared)), PeerCache::Own);
+        let lines = received(&mut events, "copied the shared peer cache");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].node.as_deref(), Some("zebrad-mainnet-2"));
     }
 
     #[test]

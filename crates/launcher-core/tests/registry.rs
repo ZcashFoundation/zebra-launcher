@@ -1792,19 +1792,20 @@ impl resources::Reader for Unreadable {
     }
 }
 
-/// A warning: its message, and the `node` field of the innermost span in its scope that has
-/// one.
+/// An event: its message, and the node it is about: its own `node` field, or else that of the
+/// innermost span in its scope that has one.
 #[derive(Debug)]
-struct Warning {
+struct Line {
     message: String,
     node: Option<String>,
 }
 
-/// Sends each warning from a target under `target`, with its node found the way the app's log
-/// routing (`src-tauri/src/logging.rs`) finds the node a line is about.
-struct Warnings {
+/// Sends each event at `level` from a target under `target`, with its node found the way the
+/// app's log routing (`src-tauri/src/logging.rs`) finds the node a line is about.
+struct Lines {
     target: &'static str,
-    tx: mpsc::UnboundedSender<Warning>,
+    level: Level,
+    tx: mpsc::UnboundedSender<Line>,
 }
 
 /// A span's `node` field.
@@ -1827,7 +1828,7 @@ impl Visit for FieldVisitor {
     }
 }
 
-impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Warnings {
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Lines {
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
         let mut fields = FieldVisitor::default();
         attrs.record(&mut fields);
@@ -1838,15 +1839,16 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Warnings {
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
-        if *meta.level() != Level::WARN || !meta.target().starts_with(self.target) {
+        if *meta.level() != self.level || !meta.target().starts_with(self.target) {
             return;
         }
         let mut fields = FieldVisitor::default();
         event.record(&mut fields);
-        let node = ctx.event_scope(event).and_then(|mut scope| {
-            scope.find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
+        let node = fields.node.take().or_else(|| {
+            ctx.event_scope(event)?
+                .find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
         });
-        let _ = self.tx.send(Warning {
+        let _ = self.tx.send(Line {
             message: fields.message.unwrap_or_default(),
             node,
         });
@@ -1861,11 +1863,11 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Warnings {
 async fn a_renamed_first_nodes_resource_warnings_name_its_new_id() {
     // The runtime has one thread, so this subscriber sees what every task logs.
     let (tx, mut warnings) = mpsc::unbounded_channel();
-    let _default =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings {
-            target: "launcher_core::resources",
-            tx,
-        }));
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+        target: "launcher_core::resources",
+        level: Level::WARN,
+        tx,
+    }));
     let fx = fixture_from(false, |paths| {
         let mut config = config(paths, nothing_in_use);
         config.reader = Arc::new(Unreadable);
@@ -1937,11 +1939,11 @@ async fn a_renamed_first_nodes_resource_warnings_name_its_new_id() {
 async fn a_renamed_first_nodes_supervisor_warnings_name_its_new_id() {
     // The runtime has one thread, so this subscriber sees what every task logs.
     let (tx, mut warnings) = mpsc::unbounded_channel();
-    let _default =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings {
-            target: "launcher_core::supervisor",
-            tx,
-        }));
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+        target: "launcher_core::supervisor",
+        level: Level::WARN,
+        tx,
+    }));
     // A pid file that is a directory can be neither read nor written nor removed: each start
     // and stop warns.
     let files = tempfile::tempdir().expect("tempdir");
@@ -2007,6 +2009,40 @@ async fn a_renamed_first_nodes_supervisor_warnings_name_its_new_id() {
             "a warning names the node's old id, or none: {seen:?}"
         );
     }
+    within(fx.registry.shutdown()).await;
+}
+
+/// The first run's switch to Testnet renames the first node, and the launcher's line that
+/// says so is about the node, under its new id: a line about no node reaches no node's log,
+/// and one naming zebrad-mainnet would reach that of a Mainnet node added under the old id.
+#[tokio::test]
+async fn the_first_nodes_rename_is_logged_about_its_new_id() {
+    // The runtime has one thread, so this subscriber sees what the registry's actor logs.
+    let (tx, mut lines) = mpsc::unbounded_channel();
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+        target: "launcher_core::registry",
+        level: Level::INFO,
+        tx,
+    }));
+    // With one dispatcher registered, tracing-core asks only the default of the thread that
+    // first reaches a callsite whether it is interested, and keeps the answer. With a second
+    // dispatcher, idle, it asks every one registered.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let fx = fixture_from(false, |paths| config(paths, nothing_in_use)).await;
+    let first = fx.registry.first().expect("the first node");
+    let to_testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    let info = within(fx.registry.update(&first.id, to_testnet))
+        .await
+        .expect("the first run picks Testnet");
+    assert_eq!(info.id.as_str(), "zebrad-testnet");
+    let renamed: Vec<Line> = std::iter::from_fn(|| lines.try_recv().ok())
+        .filter(|line| line.message.contains("takes its network's id"))
+        .collect();
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert_eq!(renamed[0].node.as_deref(), Some("zebrad-testnet"));
     within(fx.registry.shutdown()).await;
 }
 
