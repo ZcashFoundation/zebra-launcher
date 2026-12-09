@@ -14,6 +14,7 @@
 //! [`LogFileWriter::close`] waits until the queued lines are on disk.
 
 use std::{
+    borrow::Cow,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
@@ -122,7 +123,7 @@ impl LogFileWriter {
             .spawn(move || {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 before();
-                let mut failures = FailureStreak::default();
+                let mut failures = FailureStreak::new(ZEBRAD_LOG);
                 // Never at first, so that a first line goes to disk at once.
                 let mut flushed_at: Option<Instant> = None;
                 let mut buffered = false;
@@ -241,19 +242,34 @@ impl LogFileWriter {
     }
 }
 
-/// Reports the writer's failures to the log once per streak, on the first
+/// Reports a writer's failures to the log once per streak, on the first
 /// failure after a success. A disk that stays full would otherwise get one
-/// warning per line, and the launcher's log events are copied into this very
-/// file, so each warning would be one more line to fail, without end.
-#[derive(Debug, Default)]
-struct FailureStreak {
+/// warning per line, and the launcher's log events are copied into the zebrad
+/// log file, so each warning would be one more line to fail, without end. The
+/// history recorder reports its writes through one of these per series.
+#[derive(Debug)]
+pub(crate) struct FailureStreak {
+    /// What is written, as the warnings name it: `the zebrad log file`.
+    what: Cow<'static, str>,
     /// A write failed and was reported; quiet until one succeeds.
     writes: bool,
     /// A rotation failed and was reported; quiet until one succeeds.
     rotations: bool,
 }
 
+/// What the zebrad log file's warnings call it.
+const ZEBRAD_LOG: &str = "the zebrad log file";
+
 impl FailureStreak {
+    /// A streak of none yet, for writes to `what`, as the warnings name it.
+    pub(crate) fn new(what: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            what: what.into(),
+            writes: false,
+            rotations: false,
+        }
+    }
+
     /// Notes how writing a line went.
     fn observe(&mut self, written: io::Result<Written>) {
         match written {
@@ -277,20 +293,22 @@ impl FailureStreak {
         }
     }
 
-    /// Notes how a flush of the buffer went.
-    fn flushed(&mut self, flushed: io::Result<()>) {
+    /// Notes how a write, or a flush of a buffer, went: a success ends the streak.
+    pub(crate) fn flushed(&mut self, flushed: io::Result<()>) {
         match flushed {
             Ok(()) => self.writes = false,
             Err(err) => self.write_failed(err),
         }
     }
 
-    fn write_failed(&mut self, err: io::Error) {
+    /// Notes a failed write: the first of a streak is reported.
+    pub(crate) fn write_failed(&mut self, err: io::Error) {
         if !self.writes {
             self.writes = true;
             tracing::warn!(
                 ?err,
-                "could not write to the zebrad log file; later failures are not reported until a write succeeds"
+                "could not write to {}; later failures are not reported until a write succeeds",
+                self.what
             );
         }
     }
@@ -891,7 +909,7 @@ mod tests {
                 .open(&config.path)
                 .expect("open append")
         };
-        let mut failures = FailureStreak::default();
+        let mut failures = FailureStreak::new(ZEBRAD_LOG);
         // A line reaches the file when the buffer is flushed.
         let mut write = |file: &mut RotatingFile| {
             failures.observe(file.write_line(b"line\n"));
@@ -939,7 +957,7 @@ mod tests {
         block();
         let mut file = RotatingFile::open(config.clone()).expect("open");
         let line = |i: usize| format!("line {i:02} {}\n", "x".repeat(21));
-        let mut failures = FailureStreak::default();
+        let mut failures = FailureStreak::new(ZEBRAD_LOG);
 
         // Three rotations fail and truncate instead: one warning.
         let warned = warnings(|| {
