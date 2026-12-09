@@ -85,7 +85,8 @@ pub struct SupervisorConfig {
     /// After zebrad exits, how long to wait for its pipes to close before the
     /// run is classified (a grandchild could keep them open).
     pub exit_drain: Duration,
-    /// How many log lines to keep for late subscribers.
+    /// How many log lines to keep for late subscribers: a new subscription's replay and
+    /// [`SupervisorHandle::history_since`] come from these.
     pub history_capacity: usize,
     /// Capacity of the live log broadcast; slow subscribers see a gap.
     pub broadcast_capacity: usize,
@@ -162,7 +163,7 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
 
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
-    /// task shutdown timeout is 20 s), 10 000 lines of history, the default
+    /// task shutdown timeout is 20 s), 2,000 lines of history, the default
     /// restart policy, no pid file, no log file, no listeners to check, logs
     /// in the span current at [`spawn`], no final readings, a spawner thread
     /// of its own, and log counts published at most every [`LOG_COUNTS_EVERY`].
@@ -171,7 +172,7 @@ impl SupervisorConfig {
             command,
             stop_grace: Duration::from_secs(60),
             exit_drain: Duration::from_secs(2),
-            history_capacity: 10_000,
+            history_capacity: 2_000,
             broadcast_capacity: 1024,
             restart: RestartPolicy::default(),
             pidfile: None,
@@ -456,5 +457,46 @@ impl SupervisorHandle {
             .send(cmd)
             .await
             .map_err(|_| SupervisorError::Closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A supervisor with the production defaults whose zebrad is never started.
+    fn idle_supervisor() -> SupervisorHandle {
+        spawn(SupervisorConfig::new(ZebradCommand::new(
+            "zebrad",
+            "zebrad.toml",
+        )))
+        .expect("the supervisor starts")
+    }
+
+    #[tokio::test]
+    async fn history_keeps_two_thousand_lines() {
+        let handle = idle_supervisor();
+        for n in 0..2_500 {
+            // Through the queue, waiting for room: `note` would drop a line once 64 wait.
+            let note = Note {
+                at: SystemTime::now(),
+                level: LogLevel::Info,
+                target: "zeal::test".to_string(),
+                message: format!("note {n}"),
+            };
+            handle.send(Cmd::Note(note)).await.expect("the actor runs");
+        }
+
+        let history = handle.history_since(0).await.expect("the actor runs");
+        assert_eq!(history.len(), 2_000, "the newest 2,000 lines");
+        assert_eq!(history.first().map(|line| line.seq), Some(500));
+        assert_eq!(
+            history.last().map(|line| line.message.as_str()),
+            Some("note 2499")
+        );
+        // A late subscriber's replay is the ring, so it is capped too.
+        let replay = handle.subscribe().await.expect("the actor runs").history;
+        assert_eq!(replay.len(), 2_000);
+        handle.shutdown().await.expect("the actor shuts down");
     }
 }
