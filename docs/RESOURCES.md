@@ -130,10 +130,10 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | The tree's live processes, their threads, and their open files (Unix) or handles (Windows). |
 | Unit | Counts. |
-| Linux | The members come from the tree scan. Threads: `stat` field 20. Open files: the number of entries in `/proc/<pid>/fd`. |
+| Linux | The members come from the tree scan. Threads: `stat` field 20. Open files: the number of entries in `/proc/<pid>/fd`, listed only for a `Reader::trees` request that asks for them (`TreeRequest::descriptors`; `tree` always lists them). A reading without them carries no count, and the tree keeps the count it last published. |
 | macOS | `proc_pidinfo(PROC_PIDTASKALLINFO)` gives `pti_threadnum`, and also the name, parent, process group and start time. Open files: the bytes `proc_pidinfo(PROC_PIDLISTFDS)` fills ÷ `size_of::<proc_fdinfo>()`. |
 | Windows | The members come from the job's process list. Threads are not read, because that needs a machine-wide Toolhelp snapshot. Handles: `GetProcessHandleCount`. |
-| Cost | Linux: one directory listing per member (zebrad holds a few hundred files). macOS and Windows: one call per member. |
+| Cost | Linux: one directory listing per member (zebrad holds a few hundred files), on the readings that ask for it. macOS and Windows: one call per member. |
 | Caveats | Shown only, never used by a rule. zebrad manages its own file limit: it raises it to 1024 and gives RocksDB (limit − 48) / 2. |
 
 ### The computer's CPU and memory
@@ -355,7 +355,7 @@ Windows needs none of this: the job keeps the totals.
 | `resources.rs` | `ResourceSampler` (one per node), `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks. Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made. |
+| `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
@@ -768,7 +768,8 @@ pub struct TreeReading {
 pub struct TreeRequest {
     pub probe: TreeProbe,
     pub sticky: Vec<Identity>,
-    /// Whether to count the open files; every reader counts them on every reading for now.
+    /// Whether to count the open files: the Linux reader lists the `fd` folders only when it
+    /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
     /// Whether the tree is Zeal's own; no reader reads it apart from a node's yet.
     pub own_process: bool,
@@ -1232,6 +1233,7 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - Windows job totals pass through.
   - A new run resets the counters.
   - An unreadable field keeps its last value in the totals.
+  - A reading that lists no member's open files, with none refused, keeps the last count.
   - The peak follows its rule.
 - **`resources.rs`, the actors with a scripted `Reader`.**
   - A `None` probe publishes `None`.

@@ -307,6 +307,8 @@ pub(crate) struct Fold {
     /// Whether any member's I/O was readable this run.
     io_seen: bool,
     peak: u64,
+    /// The open files last published: a reading that lists none keeps them.
+    descriptors: Option<u32>,
     /// The previous reading's time and CPU total, for the rate.
     previous: Option<(Instant, f64)>,
     rate: Option<f64>,
@@ -334,6 +336,7 @@ impl Fold {
             published: Counters::default(),
             io_seen: false,
             peak: 0,
+            descriptors: None,
             previous: None,
             rate: None,
         }
@@ -434,6 +437,12 @@ impl Fold {
             );
         }
         self.last = last;
+        // A reading whose members' open files were not listed (the hub lists them every sixth
+        // tick) keeps the last count. A refusal or an empty tree is no such gap.
+        if descriptors.is_none() && !denied.descriptors && !members.is_empty() {
+            descriptors = self.descriptors;
+        }
+        self.descriptors = descriptors;
         if self.cpu_rollup == Rollup::JobTotal {
             // The members' sum misses the processes that exited; a reading without the job's
             // totals keeps the last ones.
@@ -1787,6 +1796,35 @@ mod tests {
         );
         assert_eq!(second.threads, Some(2));
         assert_eq!(second.descriptors, Some(10));
+    }
+
+    #[test]
+    fn the_open_files_are_kept_when_a_reading_lists_none() {
+        // The hub lists the fd folders every sixth tick only: the readings between count no
+        // member's open files, and the last count stands for them. A refusal is no such gap,
+        // and neither is a tree with no member left.
+        let clock = clock();
+        let mut fold = Fold::new(&clock.probe(1), Platform::Linux);
+        let unlisted = |pid, ppid| MemberReading {
+            descriptors: None,
+            ..member(pid, ppid, 1.0, 0.0, 0)
+        };
+        let listed = fold.fold(clock.reading(
+            1,
+            vec![member(100, 1, 1.0, 0.0, 0), member(101, 100, 1.0, 0.0, 0)],
+        ));
+        assert_eq!(listed.descriptors, Some(20));
+        let between = fold.fold(clock.reading(2, vec![unlisted(100, 1), unlisted(101, 100)]));
+        assert_eq!(between.descriptors, Some(20), "the last count is kept");
+        assert_eq!(between.threads, Some(4), "the other counts are read");
+        let mut refused = clock.reading(3, vec![unlisted(100, 1), unlisted(101, 100)]);
+        refused.denied.descriptors = true;
+        assert_eq!(fold.fold(refused).descriptors, None, "a refusal is shown");
+        let after = fold.fold(clock.reading(4, vec![unlisted(100, 1)]));
+        assert_eq!(after.descriptors, None, "kept as the refusal left it");
+        let relisted = fold.fold(clock.reading(5, vec![member(100, 1, 1.0, 0.0, 0)]));
+        assert_eq!(relisted.descriptors, Some(10));
+        assert_eq!(fold.fold(clock.reading(6, Vec::new())).descriptors, None);
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! picks the members ([`fold::select`]), then reads each member's `stat`, `status`, `io` and
 //! `fd` directory in tree order. Reading a parent before its children means a reap between the
 //! two reads can hide the child's time for one reading, which the fold absorbs, but never
-//! counts it twice. A [`Reader::trees`] call reads all its trees from one scan.
+//! counts it twice. A [`Reader::trees`] call reads all its trees from one scan, and lists the
+//! `fd` directories only for the requests that ask for them.
 //!
 //! A member's start is dated from the boot time read when the reader was made, so a step of
 //! the wall clock, which moves the kernel's btime, never moves it. A new run's root is checked
@@ -113,13 +114,15 @@ impl LinuxReader {
         scan(buf)
     }
 
-    /// Reads the tree of `probe` among `entries`, the processes of one scan. `btime_now` keeps
-    /// btime as `/proc/stat` gives it at this scan, read at most once for all its trees.
+    /// Reads the tree of `probe` among `entries`, the processes of one scan, counting the open
+    /// files when `descriptors` is set. `btime_now` keeps btime as `/proc/stat` gives it at
+    /// this scan, read at most once for all its trees.
     fn read_tree(
         &self,
         entries: &[ProcEntry],
         probe: &TreeProbe,
         sticky: &[Identity],
+        descriptors: bool,
         btime_now: &mut Option<u64>,
         buf: &mut Vec<u8>,
     ) -> io::Result<TreeReading> {
@@ -142,7 +145,9 @@ impl LinuxReader {
         let mut members = Vec::with_capacity(ids.len());
         for id in ids {
             let dir = PathBuf::from(format!("/proc/{}", id.pid));
-            if let Some(member) = self.read_member(&dir, id, btime, buf, &mut denied)? {
+            if let Some(member) =
+                self.read_member(&dir, id, btime, descriptors, buf, &mut denied)?
+            {
                 members.push(member);
             }
         }
@@ -155,13 +160,14 @@ impl LinuxReader {
         })
     }
 
-    /// Reads one member from `dir`, its `/proc/<pid>`. `None` when it is gone, or its pid names
-    /// another process now.
+    /// Reads one member from `dir`, its `/proc/<pid>`, listing its `fd` directory only when
+    /// `descriptors` is set. `None` when it is gone, or its pid names another process now.
     fn read_member(
         &self,
         dir: &Path,
         id: Identity,
         btime: u64,
+        descriptors: bool,
         buf: &mut Vec<u8>,
         denied: &mut Denied,
     ) -> io::Result<Option<MemberReading>> {
@@ -202,10 +208,12 @@ impl LinuxReader {
             }
             Err(err) => return Err(err),
         };
-        let descriptors = match fs::read_dir(dir.join("fd")) {
-            Ok(entries) => Some(u32::try_from(entries.count()).unwrap_or(u32::MAX)),
-            Err(err) if gone(&err) => return Ok(None),
-            Err(err) if refused(&err) => {
+        // Not listed: no count, and no refusal either.
+        let descriptors = match descriptors.then(|| fs::read_dir(dir.join("fd"))) {
+            None => None,
+            Some(Ok(entries)) => Some(u32::try_from(entries.count()).unwrap_or(u32::MAX)),
+            Some(Err(err)) if gone(&err) => return Ok(None),
+            Some(Err(err)) if refused(&err) => {
                 if exiting(dir, buf) {
                     Some(0)
                 } else {
@@ -213,7 +221,7 @@ impl LinuxReader {
                     None
                 }
             }
-            Err(err) => return Err(err),
+            Some(Err(err)) => return Err(err),
         };
         let name = clean_name(name.as_deref().unwrap_or(&stat.comm));
         Ok(Some(MemberReading {
@@ -323,11 +331,12 @@ impl Reader for LinuxReader {
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading> {
         let mut buf = Vec::with_capacity(4096);
         let entries = self.processes(&mut buf)?;
-        self.read_tree(&entries, probe, sticky, &mut None, &mut buf)
+        self.read_tree(&entries, probe, sticky, true, &mut None, &mut buf)
     }
 
     /// Every tree from one scan of `/proc`, which reads one `stat` per process on the
-    /// computer: the bulk of a reading's cost.
+    /// computer: the bulk of a reading's cost. A request's `fd` directories are listed only
+    /// when it asks for them.
     fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>> {
         if requests.is_empty() {
             return Vec::new();
@@ -350,6 +359,7 @@ impl Reader for LinuxReader {
                     &entries,
                     &request.probe,
                     &request.sticky,
+                    request.descriptors,
                     &mut btime_now,
                     &mut buf,
                 )
@@ -471,7 +481,7 @@ mod tests {
         let btime = btime(&mut Vec::new()).expect("btime");
         let mut denied = Denied::default();
         let member = reader
-            .read_member(&dir, me, btime, &mut Vec::new(), &mut denied)
+            .read_member(&dir, me, btime, true, &mut Vec::new(), &mut denied)
             .expect("a reading")
             .expect("the member is alive");
         assert_eq!((member.read, member.written), (None, None), "{member:?}");
@@ -482,7 +492,14 @@ mod tests {
         // A process that has exited has no folder left: it is gone.
         fs::remove_dir_all(&dir).expect("remove the folder");
         let gone = reader
-            .read_member(&dir, me, btime, &mut Vec::new(), &mut Denied::default())
+            .read_member(
+                &dir,
+                me,
+                btime,
+                true,
+                &mut Vec::new(),
+                &mut Denied::default(),
+            )
             .expect("a reading");
         assert_eq!(gone, None);
     }
@@ -506,7 +523,14 @@ mod tests {
         let read_and_written = |io: &[u8]| {
             fs::write(dir.join("io"), io).expect("io");
             let member = reader
-                .read_member(&dir, me, btime, &mut Vec::new(), &mut Denied::default())
+                .read_member(
+                    &dir,
+                    me,
+                    btime,
+                    true,
+                    &mut Vec::new(),
+                    &mut Denied::default(),
+                )
                 .expect("a reading")
                 .expect("the member is alive");
             (member.read, member.written)
@@ -685,6 +709,36 @@ mod tests {
             reader.scans.load(Ordering::Relaxed),
             2,
             "a `tree` scans once"
+        );
+    }
+
+    #[test]
+    fn fd_folders_are_listed_only_when_asked() {
+        // Listing `/proc/<pid>/fd` is one directory read per member and an entry per open
+        // file: the hub asks for it every sixth tick. A tree read without it counts no member's
+        // open files, and that is no refusal.
+        let reader = LinuxReader::new();
+        let me = me();
+        let mine = probe(me.pid);
+        let unlisted = TreeRequest {
+            descriptors: false,
+            ..request(&mine, &[me])
+        };
+        let readings = reader.trees(&[unlisted, request(&mine, &[me])]);
+        let skipped = member(&readings[0], me.pid);
+        assert_eq!(skipped.descriptors, None, "{skipped:?}");
+        assert!(
+            skipped.threads.is_some() && skipped.memory.is_some(),
+            "{skipped:?}"
+        );
+        let denied = readings[0].as_ref().expect("a reading").denied;
+        assert!(!denied.descriptors, "{denied:?}");
+        let listed = member(&readings[1], me.pid);
+        assert!(listed.descriptors.unwrap_or(0) > 0, "{listed:?}");
+        let alone = reader.tree(&mine, &[me]);
+        assert!(
+            member(&alone, me.pid).descriptors.unwrap_or(0) > 0,
+            "`tree` always lists them"
         );
     }
 

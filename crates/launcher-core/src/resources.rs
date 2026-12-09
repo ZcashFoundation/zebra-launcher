@@ -163,7 +163,8 @@ pub struct TreeRequest {
     pub probe: TreeProbe,
     /// The identities seen as members before, as [`Reader::tree`] takes them.
     pub sticky: Vec<Identity>,
-    /// Whether to count the open files. Every reader counts them on every reading for now.
+    /// Whether to count the open files. The Linux reader lists the `fd` folders only when it
+    /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
     /// Whether the tree is Zeal's own. No reader reads it apart from a node's yet.
     pub own_process: bool,
