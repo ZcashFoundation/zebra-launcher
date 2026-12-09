@@ -118,8 +118,8 @@ pub struct MemberReading {
     pub read: Option<u64>,
     pub written: Option<u64>,
     /// Linux: the bytes of the writes it cancelled, already taken off `written`. The fold keeps
-    /// the root's, to take them off the gross figure its exit gives ([`ExitIo`]). `None`
-    /// elsewhere.
+    /// them, to take the root's, and those of the members the root reaped after its last
+    /// reading, off the gross figure its exit gives ([`ExitIo`]). `None` elsewhere.
     pub cancelled: Option<u64>,
     /// `None` on Windows.
     pub threads: Option<u32>,
