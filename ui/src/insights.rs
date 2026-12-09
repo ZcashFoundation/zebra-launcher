@@ -225,6 +225,8 @@ pub enum EventKind {
     ConfigApplied,
     /// zebrad rejected a new `zebrad.toml` and the old one is back.
     ConfigRolledBack,
+    /// A save of a new `zebrad.toml` failed while the Configure page showed another node.
+    ConfigFailed,
     /// A step of the launcher's updater.
     Update,
     /// Something went wrong: an ERROR or stderr line's first appearance, a launcher failure, a

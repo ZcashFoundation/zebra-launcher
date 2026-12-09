@@ -4,8 +4,8 @@
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo, Settings, Theme,
-    UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
+    ApplyError, ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo,
+    Settings, Theme, UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
 };
 use leptos::{ev, prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
@@ -24,7 +24,9 @@ use crate::{
     health::{machine_history, memory_carrier},
     insights::{
         RunEvent,
-        events::{config_outcome_event, config_replaced_event, update_events},
+        events::{
+            config_failure_event, config_outcome_event, config_replaced_event, update_events,
+        },
     },
     machine_history::MachineHistory,
     node_state::{self, NodeState},
@@ -392,6 +394,13 @@ impl AppState {
     /// ("Configuration applied", or rolled back when zebrad rejected it).
     pub fn record_config_outcome(&self, node: NodeState, outcome: &ApplyOutcome) {
         node.record_event(config_outcome_event(outcome, clock::now()));
+    }
+
+    /// A save of `node`'s config failed where the Configure page did not show it (another node
+    /// was shown when the failure arrived): the failure joins its timeline instead, so it is
+    /// not lost.
+    pub fn record_config_failure(&self, node: NodeState, error: &ApplyError) {
+        node.record_event(config_failure_event(error, clock::now()));
     }
 
     /// Brings the node list in line with the backend's `list`. A node keeps its state (its

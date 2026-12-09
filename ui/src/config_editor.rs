@@ -413,7 +413,8 @@ enum OnPage {
 /// id) while the save was for `saved`. `same_draft` is false once another node's file replaced
 /// the draft ([`ConfigEditor::forget_file`]), even if the saved node is shown again. Only the
 /// draft that was saved gets [`after_apply`]: no other draft was kept, rolled back or put back
-/// on a fresh file.
+/// on a fresh file. An outcome the page does not show is on the saved node's timeline
+/// ([`failure_for_timeline`]).
 fn outcome_on_page<N: PartialEq>(
     saved: &(N, NodeId),
     now: &(N, NodeId),
@@ -429,6 +430,18 @@ fn outcome_on_page<N: PartialEq>(
         NodeChange::Same => OnPage::Reread,
         NodeChange::Renamed | NodeChange::Other => OnPage::Elsewhere,
     }
+}
+
+/// The failure a save's outcome leaves to the saved node's timeline: one the page did not show
+/// (`shown`), since another draft was shown when it arrived. Some failures arrive only after
+/// the stop and the start, by when the user may well have picked another node; nothing else
+/// would tell them the save did not go through. A success or a rollback is always on the
+/// timeline.
+fn failure_for_timeline(
+    result: &Result<ApplyOutcome, ApplyError>,
+    shown: bool,
+) -> Option<&ApplyError> {
+    result.as_ref().err().filter(|_| !shown)
 }
 
 /// What a change of the selected node means for the editor's file.
@@ -897,7 +910,8 @@ impl ConfigEditor {
             && self.render_error.with(Option::is_none)
     }
 
-    /// Applies the draft and treats the outcome as [`outcome_on_page`] says.
+    /// Applies the draft and treats the outcome as [`outcome_on_page`] says; a failure the page
+    /// does not show goes to the saved node's timeline ([`failure_for_timeline`]).
     pub fn save(self) {
         if !untrack(|| self.can_save()) {
             return;
@@ -919,22 +933,34 @@ impl ConfigEditor {
                 self.state.record_config_outcome(saved.0, outcome);
             }
             let same_draft = self.draft_epoch.get_value() == epoch;
-            let page = outcome_on_page(&saved, &self.shown_untracked(), same_draft, result, || {
-                self.keeps_draft()
-            });
-            match page {
+            let page = outcome_on_page(
+                &saved,
+                &self.shown_untracked(),
+                same_draft,
+                result.clone(),
+                || self.keeps_draft(),
+            );
+            let shown = match page {
                 OnPage::Draft(reload, notice) => {
                     let notice = match reload {
                         Some(reload) => notice_after(notice, self.reload(reload).await),
                         None => notice,
                     };
                     // Another node may have been picked during the re-read.
-                    if self.shows_draft(&saved, epoch) {
+                    let shown = self.shows_draft(&saved, epoch);
+                    if shown {
                         self.show_notice(notice);
                     }
+                    shown
                 }
-                OnPage::Reread => self.reload_pending().await,
-                OnPage::Elsewhere => {}
+                OnPage::Reread => {
+                    self.reload_pending().await;
+                    false
+                }
+                OnPage::Elsewhere => false,
+            };
+            if let Some(error) = failure_for_timeline(&result, shown) {
+                self.state.record_config_failure(saved.0, error);
             }
             self.saving_nodes.update(|saving| {
                 saving.remove(&saved.1);
@@ -1606,6 +1632,36 @@ mod tests {
             ),
             OnPage::Elsewhere
         );
+    }
+
+    /// A save fails after the long stop and start while another draft is shown (another node, or
+    /// the saved node picked again): the failure goes to the saved node's timeline, since the
+    /// page did not show it. One the page showed does not, and successes and rollbacks are on
+    /// the timeline anyway.
+    #[test]
+    fn a_failure_the_page_did_not_show_goes_to_the_saved_nodes_timeline() {
+        for kind in [
+            ApplyErrorKind::Io,
+            ApplyErrorKind::Internal,
+            ApplyErrorKind::Closed,
+            ApplyErrorKind::Conflict,
+        ] {
+            let result = Err(apply_error(kind));
+            assert_eq!(
+                failure_for_timeline(&result, false),
+                Some(&apply_error(kind)),
+                "{kind:?}"
+            );
+            assert_eq!(failure_for_timeline(&result, true), None, "{kind:?}");
+        }
+        for result in [
+            Ok(ApplyOutcome::Applied { restarted: true }),
+            Ok(ApplyOutcome::RolledBack {
+                error: "bad port".to_owned(),
+            }),
+        ] {
+            assert_eq!(failure_for_timeline(&result, false), None);
+        }
     }
 
     #[test]

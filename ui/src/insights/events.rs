@@ -10,7 +10,9 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{ApplyOutcome, ExitClass, ExitInfo, Phase, Status, UpdateInfo, UpdateState};
+use launcher_types::{
+    ApplyError, ApplyOutcome, ExitClass, ExitInfo, Phase, Status, UpdateInfo, UpdateState,
+};
 
 use crate::{
     format::{exit_class_text, exit_code_words, rough_duration},
@@ -464,6 +466,17 @@ pub fn config_outcome_event(outcome: &ApplyOutcome, now: SystemTime) -> RunEvent
     }
 }
 
+/// A save on the Configure page that failed while the page showed another node, so it did not
+/// show why: `Configuration change failed: <the launcher's message>`.
+pub fn config_failure_event(error: &ApplyError, now: SystemTime) -> RunEvent {
+    event(
+        now,
+        EventKind::ConfigFailed,
+        format!("Configuration change failed: {}", error.message),
+        Tone::Warning,
+    )
+}
+
 /// A problem's first appearance in the current run as a timeline row:
 /// `ERROR: block download failed ×3`.
 pub fn problem_event(problem: &Problem) -> RunEvent {
@@ -575,7 +588,7 @@ fn sequence_rank(kind: EventKind) -> u8 {
         EventKind::Restarting => 2,
         EventKind::Started => 3,
         EventKind::Milestone => 4,
-        EventKind::ConfigApplied | EventKind::ConfigRolledBack => 5,
+        EventKind::ConfigApplied | EventKind::ConfigRolledBack | EventKind::ConfigFailed => 5,
         EventKind::Update => 6,
         EventKind::StopRequested => 7,
         EventKind::Problem => 8,
@@ -586,7 +599,7 @@ fn sequence_rank(kind: EventKind) -> u8 {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use launcher_types::{StaleProcessInfo, UpdateMode, UpdateStep};
+    use launcher_types::{ApplyErrorKind, StaleProcessInfo, UpdateMode, UpdateStep};
 
     use super::*;
 
@@ -1085,6 +1098,19 @@ mod tests {
             "Configuration rolled back: zebrad rejected it"
         );
         assert_eq!(rolled_back.tone, Tone::Warning);
+        let failed = config_failure_event(
+            &ApplyError {
+                kind: ApplyErrorKind::Io,
+                message: "zebrad refused the new configuration (bad key), and the previous one could not be restored: disk full".into(),
+            },
+            now,
+        );
+        assert_eq!(failed.kind, EventKind::ConfigFailed);
+        assert_eq!(
+            failed.text,
+            "Configuration change failed: zebrad refused the new configuration (bad key), and the previous one could not be restored: disk full"
+        );
+        assert_eq!(failed.tone, Tone::Warning);
 
         let problem = Problem {
             level: ProblemLevel::Error,
