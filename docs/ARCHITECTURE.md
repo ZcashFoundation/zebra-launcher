@@ -269,7 +269,7 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (the node's `FinalReadings` from the hub): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
 | `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream, with the WARN and ERROR lines of every run (`LogCounts{run, warn, error, stderr, problems_total}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, the run's counts started again from 0 under the new run's id in `install_run` while `problems_total` carries on, and published at most every 5 s (`SupervisorConfig::log_counts_every`): a count that moves goes out at once when the last publish is 5 s old, and otherwise when it is, a deadline of the actor's loop. `install_run` first publishes the ending run's counts that wait for that deadline, whatever the time, so a crash and restart within 5 s of a publish do not lose its last warnings; the new run's 0s then wait their turn. The UI badges a node whose log it does not stream from them (**Log analysis** under [Status and metrics](#status-and-metrics)) |
-| `oneshot` | reply | each command's answer; `History{since}` returns lines from the 2,000-line `VecDeque` ring (`SupervisorConfig::history_capacity`), for late subscribers; a `Subscribe` replays the whole ring, so the replay is at most 2,000 lines too |
+| `oneshot` | reply | each command's answer; `History{since}` returns lines from the 2,000-line `VecDeque` ring (`SupervisorConfig::history_capacity`), for late subscribers; a `Subscribe` replays the whole ring, so the replay is at most 2,000 lines too; `LogSubscription::from_seq` keeps of it the lines a subscriber does not hold yet |
 
 The actor also writes a rotating `zebrad.log` for post-crash support
 (`crates/launcher-core/src/logfile.rs`), on a thread of its own (`zebrad-log-writer`)
@@ -419,8 +419,10 @@ node whose Dashboard or Logs page is shown while the page is (`log_target`, `Log
 `ui/src/app.rs`, one call at a time, the last target winning), and of no other; the
 subscription streams the retained history before live lines, so logs need no snapshot
 request. A node switched away from keeps the lines and the analysis it received, and its
-next subscription's replay adds to them: the analysis takes in only lines with a `seq` above
-the last one it took in (`Insights::ingest`), so none counts twice. Once the
+next subscription asks only for the lines after the last one it took in (`subscribe_logs`'
+`since`, `Insights::next_seq`; `LogSubscription::from_seq` in the backend), so a show or a
+return to its page does not bring the whole ring again; the analysis takes in only lines with
+a `seq` above the last one it took in (`Insights::ingest`), so none counts twice. Once the
 list is in, the UI calls `set_ui_visible` with the page's state, which, shown, brings a tick
 with every value. A status or a tick for a node the list has not brought yet is dropped;
 that node's snapshots cover it. A value that arrives while a snapshot request is in flight

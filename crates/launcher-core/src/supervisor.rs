@@ -240,6 +240,24 @@ pub struct LogSubscription {
     pub live: broadcast::Receiver<Arc<LogLine>>,
 }
 
+impl LogSubscription {
+    /// Leaves out of the history the lines before `since`, which the subscriber holds already:
+    /// a window that streams a node's log again after a hide or another page needs only what
+    /// came since, not the whole ring again. A `since` past the line after the newest kept is
+    /// not this log's: the node was removed and added again, its lines numbered from 0 again,
+    /// so the whole history stays.
+    pub fn from_seq(mut self, since: u64) -> Self {
+        let next = self
+            .history
+            .last()
+            .map_or(0, |line| line.seq.saturating_add(1));
+        if since <= next {
+            self.history.retain(|line| line.seq >= since);
+        }
+        self
+    }
+}
+
 /// A launcher line for the log stream: what the launcher did or decided,
 /// shown next to zebrad's lines. See [`SupervisorHandle::note`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -501,6 +519,34 @@ mod tests {
         // A late subscriber's replay is the ring, so it is capped too.
         let replay = handle.subscribe().await.expect("the actor runs").history;
         assert_eq!(replay.len(), 2_000);
+        handle.shutdown().await.expect("the actor shuts down");
+    }
+
+    /// M3 review: every show of the window, and every return to the Dashboard or the Logs page,
+    /// subscribed again with no `since`, so the whole ring (2,000 lines, about 0.64 MB) went to
+    /// the UI again, which dropped every line it held. A subscription from a line on replays
+    /// only the lines from it.
+    #[tokio::test]
+    async fn a_subscription_from_a_line_replays_only_the_lines_from_it() {
+        let handle = idle_supervisor();
+        for n in 0..100 {
+            let note = Note {
+                at: SystemTime::now(),
+                level: LogLevel::Info,
+                target: "zeal::test".to_string(),
+                message: format!("note {n}"),
+            };
+            handle.send(Cmd::Note(note)).await.expect("the actor runs");
+        }
+        let seqs = |subscription: LogSubscription| -> Vec<u64> {
+            subscription.history.iter().map(|line| line.seq).collect()
+        };
+        let subscribe = || async { handle.subscribe().await.expect("the actor runs") };
+        assert_eq!(seqs(subscribe().await.from_seq(97)), [97, 98, 99]);
+        assert!(seqs(subscribe().await.from_seq(100)).is_empty(), "all held");
+        assert_eq!(seqs(subscribe().await.from_seq(0)).len(), 100);
+        // Numbers past the next line are another runtime's: the whole ring.
+        assert_eq!(seqs(subscribe().await.from_seq(5_000)).len(), 100);
         handle.shutdown().await.expect("the actor shuts down");
     }
 }

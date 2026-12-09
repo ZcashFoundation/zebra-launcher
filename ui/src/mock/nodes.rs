@@ -398,10 +398,12 @@ fn log_ring(node: &NodeId) -> Option<LogRing> {
     }
 }
 
-/// Streams `node`'s log to `on_batch`, as the bridge does: the ring first, then every 400 ms the
-/// lines logged since, until another subscription or `unsubscribe_logs` ends it.
+/// Streams `node`'s log to `on_batch`, as the bridge does: the ring first, from `since` on, then
+/// every 400 ms the lines logged since, until another subscription or `unsubscribe_logs` ends
+/// it.
 pub fn subscribe_logs(
     node: &NodeId,
+    since: Option<u64>,
     on_batch: impl Fn(Vec<LogLine>) + 'static,
 ) -> Result<(), String> {
     let ring = log_ring(node).ok_or_else(|| not_found(node))?;
@@ -411,7 +413,11 @@ pub fn subscribe_logs(
         mine
     });
     let on_batch: Rc<dyn Fn(Vec<LogLine>)> = Rc::new(on_batch);
-    set_timeout(move || send_logs(ring, mine, 0, on_batch), Duration::ZERO);
+    let from = since.unwrap_or(0);
+    set_timeout(
+        move || send_logs(ring, mine, from, on_batch),
+        Duration::ZERO,
+    );
     Ok(())
 }
 

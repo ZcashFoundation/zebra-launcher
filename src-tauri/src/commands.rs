@@ -120,8 +120,10 @@ pub fn get_status(state: State<'_, AppState>, node: NodeId) -> Result<Status, St
 }
 
 /// Streams the node's output to `channel`: first the retained history (at
-/// most 2,000 lines, the supervisor's ring), then live lines in batches, each
-/// sent 100 ms after its first line or once it holds 1,000
+/// most 2,000 lines, the supervisor's ring) from `since` on, the lines the UI
+/// does not hold yet ([`launcher_core::supervisor::LogSubscription::from_seq`];
+/// all of it without), then live lines in batches, each sent 100 ms after its
+/// first line or once it holds 1,000
 /// ([`launcher_core::stream::pump_logs`]). While the window is hidden
 /// ([`Visibility`]) nothing is sent, and once it is shown, the lines held back
 /// that the ring still keeps, in order, as a replay. The window streams one
@@ -133,11 +135,15 @@ pub async fn subscribe_logs(
     state: State<'_, AppState>,
     visibility: State<'_, Visibility>,
     node: NodeId,
+    since: Option<u64>,
     channel: Channel<Vec<LogLine>>,
 ) -> Result<(), String> {
     let turn = state.registry.new_log_subscription();
     let node = state.node(&node)?;
-    let subscription = node.supervisor.subscribe().await.map_err(message)?;
+    let mut subscription = node.supervisor.subscribe().await.map_err(message)?;
+    if let Some(since) = since {
+        subscription = subscription.from_seq(since);
+    }
     bridge::forward_logs(
         subscription,
         node.supervisor.clone(),

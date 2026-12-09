@@ -851,8 +851,12 @@ impl LogStreams {
             spawn_local(
                 self.run(async move |target: Option<NodeState>| match target {
                     Some(node) => {
+                        // From the line after the last the node took in: the lines before it
+                        // need not come again.
+                        let since = node.insights.with_untracked(|insights| insights.next_seq());
                         let result = api::subscribe_logs(
                             &node.id(),
+                            since,
                             move |batch| state.record_logs(node, batch),
                             state.payload_error(),
                         )

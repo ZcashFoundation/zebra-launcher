@@ -304,24 +304,31 @@ pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
     Ok(tauri::invoke("set_ui_visible", &VisibleArgs { visible }).await?)
 }
 
-/// Streams a node's log batches to `on_batch`: its retained lines (at most 2,000), then live
-/// ones, until the page subscribes again, to any node, or calls [`unsubscribe_logs`]: the
-/// window streams one node's log. When the backend fell behind, a gap marker
-/// (`LogLine::gap_marker`, with `dropped` set) takes the place of those lines, which
-/// [`log_history`] returns while the backend keeps them. The lines it held back while the page
-/// was hidden come on show instead, those it still keeps, in order.
+/// Streams a node's log batches to `on_batch`: its retained lines (at most 2,000) from `since`
+/// on, the page holding those before (all of them without), then live ones, until the page
+/// subscribes again, to any node, or calls [`unsubscribe_logs`]: the window streams one node's
+/// log. When the backend fell behind, a gap marker (`LogLine::gap_marker`, with `dropped` set)
+/// takes the place of those lines, which [`log_history`] returns while the backend keeps them.
+/// The lines it held back while the page was hidden come on show instead, those it still
+/// keeps, in order.
 pub async fn subscribe_logs(
     node: &NodeId,
+    since: Option<u64>,
     on_batch: impl Fn(Vec<LogLine>) + 'static,
     on_error: impl Fn(String) + 'static,
 ) -> ApiResult<()> {
     if !is_tauri() {
-        return mock::nodes::subscribe_logs(node, mock_handler("log batch", on_batch, on_error))
-            .map_err(ApiError);
+        return mock::nodes::subscribe_logs(
+            node,
+            since,
+            mock_handler("log batch", on_batch, on_error),
+        )
+        .map_err(ApiError);
     }
     let channel = tauri::channel("log batch", on_batch, on_error);
     let args = js_sys::Object::new();
     js_sys::Reflect::set(&args, &JsValue::from_str("node"), &tauri::to_js(node)?)?;
+    js_sys::Reflect::set(&args, &JsValue::from_str("since"), &tauri::to_js(&since)?)?;
     js_sys::Reflect::set(&args, &JsValue::from_str("channel"), &channel)?;
     tauri::invoke_js("subscribe_logs", &args).await?;
     Ok(())

@@ -29,7 +29,7 @@ Like the backend, the mock sends a status change at once and the other values (s
 details, metrics, resources, log counts, the computer's) in a tick every 5 s, so they show up to
 5 s after they change; every node counts the lines it logs as the supervisor does, from 0 again
 at each start, and keeps its newest 2,000 lines whether or not the page streams them, which a
-subscription replays and `log_history` reads; the page streams one node's log at a time, a new
+subscription replays from its `since` and `log_history` reads; the page streams one node's log at a time, a new
 subscription or `unsubscribe_logs` ending the last; a run's last sample goes in the tick that brings the run's end, as `ended`. Unlike the backend, it ignores `set_ui_visible`: its ticks go on while the page is
 hidden.
 

@@ -930,6 +930,12 @@ impl Insights {
     pub fn last_at(&self) -> Option<SystemTime> {
         self.last_at
     }
+
+    /// The `seq` of the line after the last one taken in, from which a new subscription's
+    /// replay brings what is new; `None` before the first.
+    pub fn next_seq(&self) -> Option<u64> {
+        self.last_seq.map(|seq| seq.saturating_add(1))
+    }
 }
 
 /// Orders problems newest first by the minute they were last seen, errors and stderr ahead of
@@ -1215,6 +1221,26 @@ mod tests {
                 .sum::<u32>(),
             1
         );
+    }
+
+    #[test]
+    fn a_new_subscription_asks_for_the_lines_after_the_last_taken_in() {
+        let mut insights = Insights::default();
+        assert_eq!(insights.next_seq(), None, "nothing held: the whole ring");
+        let lines: Vec<LogLine> = (0..100)
+            .map(|seq| LogLine {
+                seq,
+                stream: LogStream::Stdout,
+                timestamp: None,
+                level: Some(LogLevel::Info),
+                spans: None,
+                target: None,
+                message: format!("line {seq}"),
+                dropped: None,
+            })
+            .collect();
+        insights.ingest(&lines, SystemTime::UNIX_EPOCH);
+        assert_eq!(insights.next_seq(), Some(100));
     }
 
     #[test]
