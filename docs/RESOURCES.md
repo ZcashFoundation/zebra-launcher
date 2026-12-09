@@ -372,7 +372,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `RecorderHandle::forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row`, `recent_rows` and `rows_from`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `RecorderHandle::forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row`, `recent_rows` and `rows_back_to`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -847,8 +847,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   `machine`; a name with no series gets none. Each series is
   `launcher_types::history::series_from_rows` over the rows its span reads
   (`Series::rows`): the 6 h ring for 1 and 6 hours; the 1-minute tier for 1 and 7 days and
-  the 10-minute tier for 30 days and all, from the tier's files (`store::rows_from`) and
-  then its rows not written yet, those buffered and the minute or 10 minutes still open
+  the 10-minute tier for 30 days and all, from the tier's files (`store::rows_back_to`)
+  and then its rows not written yet, those buffered and the minute or 10 minutes still open
   (`SeriesStore::unwritten`), so a chart has the last tick's row. A span reaches back from
   the last tick, whose time the answer carries (`SeriesReply::at`): asked within a tick, the
   thread answers after the tick's borrow and before its rows, so `at` is the tick before,
@@ -858,11 +858,17 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   loses no row, for the by-height kinds too, whose x is no time. A `since` later than `at`
   comes from before a backward step of the clock: it gets the whole span, and the answer's
   `since` is `None`, so the chart replaces its points instead of waiting, empty, until the
-  clock passes it again.
-  `rows_from` reads only the files of periods from the first row's, and passes over an
-  older line by the time it starts with (`{"t":…`, the key a row is written with first),
-  unparsed. A series carries the node's name for a legend, "Zeal" or "Whole computer",
-  and at most 720 points.
+  clock passes it again. A span reads the rows counting back from the newest, through the
+  rows not written yet and then each file from its end, until the first row taken before
+  its start: rows before that one are older, or from before a backward step of the clock,
+  which a chart does not show (below). `rows_back_to` reads a file in chunks from its end,
+  8 KiB first and twice as many each time up to 1 MiB, so a refresh every 30 s reads a few
+  KiB of the month's file of minute rows (up to about 7.6 MB) or of the year's file of
+  10-minute rows, not all of it; it tells a line before the start by the time it starts with
+  (`{"t":…`, the key a row is written with first), unparsed, and does not read a file of a
+  period after the newest row's (rows from before a backward step) or before the span's
+  start. A series carries the node's name for a legend, "Zeal" or "Whole computer", and at
+  most 720 points.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows

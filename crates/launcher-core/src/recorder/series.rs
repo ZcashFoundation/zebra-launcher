@@ -215,35 +215,32 @@ impl Series {
         recent
     }
 
-    /// The rows a chart over `span` reads, taken at `from` or later, in the order they were
-    /// stored: the 6 h ring for 1 and 6 hours, the 1-minute tier for 1 and 7 days and the
-    /// 10-minute tier for 30 days and all, from its files and then its rows not written yet.
-    /// Files that cannot be read give only the latter.
-    pub fn rows(&self, span: Span, from: u64) -> Vec<Row> {
+    /// The rows a chart over `span` from `from` on reads, in the order they were stored:
+    /// counting back from the newest, every row until the first taken before `from`. They
+    /// come from the 6 h ring for 1 and 6 hours, and for 1 and 7 days from the 1-minute tier,
+    /// for 30 days and all from the 10-minute tier: its rows not written yet, then its files
+    /// read from their ends ([`store::rows_back_to`]), none of a period after `until`'s. Files
+    /// that cannot be read give only the rows not written yet.
+    pub fn rows(&self, span: Span, from: u64, until: u64) -> Vec<Row> {
         let tier = match span {
-            Span::H1 | Span::H6 => {
-                return self
-                    .ring
-                    .iter()
-                    .filter(|row| row.t >= from)
-                    .copied()
-                    .collect();
-            }
+            Span::H1 | Span::H6 => return back_to(self.ring.iter().copied(), from).0,
             Span::D1 | Span::D7 => Tier::Minute,
             Span::D30 | Span::All => Tier::TenMinutes,
         };
-        let mut rows = store::rows_from(&self.files.dir, tier, from).unwrap_or_else(|err| {
-            tracing::debug!(%err, series = %self.name, "could not read the stored rows");
-            Vec::new()
-        });
-        if let Some(store) = &self.store {
-            rows.extend(
-                store
-                    .unwritten(tier)
-                    .into_iter()
-                    .filter(|row| row.t >= from),
-            );
+        let unwritten = self
+            .store
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.unwritten(tier));
+        let (newer, reached) = back_to(unwritten.into_iter(), from);
+        if reached {
+            return newer;
         }
+        let mut rows =
+            store::rows_back_to(&self.files.dir, tier, from, until).unwrap_or_else(|err| {
+                tracing::debug!(%err, series = %self.name, "could not read the stored rows");
+                Vec::new()
+            });
+        rows.extend(newer);
         rows
     }
 
@@ -262,6 +259,21 @@ impl Series {
             self.wrote(result, now);
         }
     }
+}
+
+/// Of `rows`, oldest first, those after the newest taken before `from`, oldest first, and
+/// whether there is one.
+fn back_to(rows: impl DoubleEndedIterator<Item = Row>, from: u64) -> (Vec<Row>, bool) {
+    let mut reached = false;
+    let mut newer: Vec<Row> = rows
+        .rev()
+        .take_while(|row| {
+            reached = row.t < from;
+            !reached
+        })
+        .collect();
+    newer.reverse();
+    (newer, reached)
 }
 
 fn push_ring(ring: &mut VecDeque<Row>, row: Row) {

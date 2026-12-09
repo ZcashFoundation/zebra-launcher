@@ -837,36 +837,99 @@ pub fn recent_rows(dir: &Path, tier: Tier, since: u64, tail: u64) -> io::Result<
     Ok(rows)
 }
 
-/// The rows of a tier in `dir` taken at `from` or later, in the order they were stored: file by
-/// file, the oldest file first. The files of periods before `from`'s are not read, and a line
-/// whose row was taken before `from` is passed over by the time it starts with
-/// ([`leading_t`]), unparsed, so a month's file of minute rows costs little more than its read.
-pub fn rows_from(dir: &Path, tier: Tier, from: u64) -> io::Result<Vec<Row>> {
-    let first = tier.file_name(from);
-    let mut rows = Vec::new();
-    for path in tier_files(dir, tier)? {
+/// The rows of a tier in `dir` that a chart from `from` on reads, in the order they were
+/// stored: counting back from the newest, every row until the first taken before `from`,
+/// which is left out. Rows from before that one are older, or were taken before a backward
+/// step of the clock that the rows after them reach again, which a chart does not show
+/// either ([`launcher_types::history::series_from_rows`]).
+///
+/// Each file is read from its end, a chunk at a time ([`FIRST_CHUNK`], doubling up to
+/// [`MAX_CHUNK`]), so a chart that refreshes with a recent `from` reads a few lines, not the
+/// month's or the year's file. A line before `from` is told by the time it starts with
+/// ([`leading_t`]), unparsed. A file of a period after `until`'s holds only rows taken after
+/// it, before a backward step of the clock, and is not read; nor is one of a period before
+/// `from`'s, whose rows are all older.
+pub fn rows_back_to(dir: &Path, tier: Tier, from: u64, until: u64) -> io::Result<Vec<Row>> {
+    read_back_to(dir, tier, from, until).map(|(rows, _)| rows)
+}
+
+/// The bytes the backward read of a tier file starts with ([`rows_back_to`]): a few dozen
+/// rows, more than a chart that refreshes needs. Each read after it takes twice as many.
+const FIRST_CHUNK: u64 = 8 * 1024;
+
+/// The most bytes one backward read of a tier file takes.
+const MAX_CHUNK: u64 = 1 << 20;
+
+/// [`rows_back_to`], with how many bytes of the files it read.
+fn read_back_to(dir: &Path, tier: Tier, from: u64, until: u64) -> io::Result<(Vec<Row>, u64)> {
+    let (first, last) = (tier.file_name(from), tier.file_name(until));
+    let mut newest_first = Vec::new();
+    let mut read: u64 = 0;
+    for path in tier_files(dir, tier)?.into_iter().rev() {
         // Names of one tier sort as text in time order.
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name < first.as_str())
-        {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name > last.as_str()) {
             continue;
         }
-        let bytes = match fs::read(&path) {
+        if name.is_some_and(|name| name < first.as_str()) {
+            break;
+        }
+        match read_file_back(&path, from, &mut newest_first) {
+            Ok((reached, bytes)) => {
+                read = read.saturating_add(bytes);
+                if reached {
+                    break;
+                }
+            }
             // Pruned since the listing.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            other => other?,
-        };
-        rows.extend(
-            bytes
-                .split(|byte| *byte == b'\n')
-                .filter(|line| leading_t(line).is_none_or(|t| t >= from))
-                .filter_map(|line| serde_json::from_slice::<Row>(line).ok())
-                .filter(|row| row.t >= from),
-        );
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
     }
-    Ok(rows)
+    newest_first.reverse();
+    Ok((newest_first, read))
+}
+
+/// Reads `path` back from its end, a chunk at a time, and pushes onto `rows` (newest first)
+/// each row until one taken before `from`. Whether it found one, and the bytes it read. A line
+/// that does not parse, such as a torn last line, is skipped.
+fn read_file_back(path: &Path, from: u64, rows: &mut Vec<Row>) -> io::Result<(bool, u64)> {
+    let mut file = File::open(path)?;
+    let mut end = file.metadata()?.len();
+    let mut chunk = FIRST_CHUNK;
+    let mut read: u64 = 0;
+    // The start of the line the newer chunk began inside: the end of the next one read.
+    let mut partial: Vec<u8> = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(chunk);
+        let len = usize::try_from(end - start)
+            .expect("a chunk is at most MAX_CHUNK bytes, 1 MiB, which fits a usize");
+        let mut bytes = vec![0; len];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut bytes)?;
+        read = read.saturating_add(end - start);
+        bytes.extend_from_slice(&partial);
+        // Unless the file starts here, the chunk starts inside a line, which the next has.
+        let (head, lines) = match bytes.iter().position(|byte| *byte == b'\n') {
+            _ if start == 0 => (0, 0),
+            Some(newline) => (newline, newline + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        for line in bytes[lines..].rsplit(|byte| *byte == b'\n') {
+            if leading_t(line).is_some_and(|t| t < from) {
+                return Ok((true, read));
+            }
+            match serde_json::from_slice::<Row>(line) {
+                Ok(row) if row.t < from => return Ok((true, read)),
+                Ok(row) => rows.push(row),
+                Err(_) => {}
+            }
+        }
+        partial = bytes[..head].to_vec();
+        end = start;
+        chunk = chunk.saturating_mul(2).min(MAX_CHUNK);
+    }
+    Ok((false, read))
 }
 
 /// When the row on `line` was taken, read from the line's start, `{"t":<seconds>,`: a row is
@@ -1140,10 +1203,11 @@ mod tests {
         );
     }
 
-    /// `rows_from` passes over a row before `from` by its line's start, which is how every row
-    /// is written; a line written otherwise is parsed, and a torn one skipped.
+    /// `rows_back_to` counts back from the newest row of the files of periods up to `until`'s,
+    /// and stops at the first row taken before `from`, told by its line's start, which is how
+    /// every row is written; a line written otherwise is parsed, and a torn one skipped.
     #[test]
-    fn rows_from_reads_a_rows_time_from_its_lines_start() {
+    fn rows_back_to_stops_at_the_first_row_before_from() {
         let line = json_line(&row(NEW_YEARS_EVE));
         assert_eq!(leading_t(&line), Some(NEW_YEARS_EVE));
         assert_eq!(leading_t(br#"{"up":true,"t":5}"#), None);
@@ -1177,15 +1241,61 @@ mod tests {
         ] {
             fs::write(dir.join(Tier::TenMinutes.file_name(t)), lines).expect("a tier file");
         }
+        let back = |from: u64, until: u64| {
+            rows_back_to(dir, Tier::TenMinutes, from, until).expect("the files read")
+        };
+        assert_eq!(back(NEW_YEARS_EVE - 300, new_year.t), [after, new_year]);
+        assert_eq!(back(0, new_year.t), [old, before, after, new_year]);
+        // Next year's file is of a period after `until`'s: it is not read.
+        assert_eq!(back(NEW_YEARS_EVE - 300, NEW_YEARS_EVE), [after]);
+        assert_eq!(back(0, NEW_YEARS_EVE), [old, before, after]);
 
-        assert_eq!(
-            rows_from(dir, Tier::TenMinutes, NEW_YEARS_EVE - 300).expect("the files read"),
-            [after, new_year]
-        );
-        assert_eq!(
-            rows_from(dir, Tier::TenMinutes, 0).expect("the files read"),
-            [old, before, after, new_year]
-        );
+        // After the clock stepped back, the rows come in the order they were stored, back to
+        // the first before `from`: one from before the step, later than the rows after it,
+        // comes too; the one before it ends the count.
+        let stepped = root.path().join("stepped");
+        fs::create_dir(&stepped).expect("a folder");
+        let rows = [
+            row(DEC_9 - 2_000),
+            row(DEC_9 - 100),
+            row(DEC_9 - 1_000),
+            row(DEC_9 - 990),
+        ];
+        let lines: Vec<u8> = rows.iter().flat_map(json_line).collect();
+        fs::write(stepped.join(Tier::Minute.file_name(DEC_9)), lines).expect("a tier file");
+        let back = |from: u64| rows_back_to(&stepped, Tier::Minute, from, DEC_9).expect("reads");
+        assert_eq!(back(DEC_9 - 1_500), rows[1..]);
+        // The newest row is before `from`: none.
+        assert_eq!(back(DEC_9 - 500), []);
+    }
+
+    /// A chart that refreshes reads the end of the month's file of minute rows, not all of it;
+    /// one from a day back reads a few times that, and one from before the file all of it.
+    #[test]
+    fn a_refresh_reads_only_the_end_of_a_tier_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path();
+        // A row a minute from 2026-12-01 00:00 UTC to Dec 9 12:00: about 2 MB.
+        let rows: Vec<Row> = (DEC_9 - 734_400..=DEC_9).step_by(60).map(row).collect();
+        let lines: Vec<u8> = rows.iter().flat_map(json_line).collect();
+        fs::write(dir.join(Tier::Minute.file_name(DEC_9)), &lines).expect("a tier file");
+        let size = u64::try_from(lines.len()).expect("a test file's length fits a u64");
+        let back = |from: u64| read_back_to(dir, Tier::Minute, from, DEC_9).expect("reads");
+
+        // A refresh from 4 minutes back: its first chunk holds those rows and the one before.
+        let (newest, read) = back(DEC_9 - 240);
+        assert_eq!(newest, rows[rows.len() - 5..]);
+        assert_eq!(read, FIRST_CHUNK);
+
+        // A day back: the chunks double until they reach it, lines split between them whole.
+        let (day, read) = back(DEC_9 - DAY_SECS);
+        assert_eq!(day, rows[rows.len() - 1_441..]);
+        assert!(read < size / 4, "{read} of {size} bytes");
+
+        // From before the file: all of it, read once.
+        let (all, read) = back(0);
+        assert_eq!(all, rows);
+        assert_eq!(read, size);
     }
 
     #[test]

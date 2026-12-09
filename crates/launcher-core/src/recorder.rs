@@ -835,7 +835,7 @@ impl Recorder {
                     node: name.clone(),
                     name: label,
                     x_is_height: kind.x_is_height(),
-                    points: series_from_rows(&series.rows(span, from), kind, step, after),
+                    points: series_from_rows(&series.rows(span, from, now), kind, step, after),
                 })
             })
             .collect();
