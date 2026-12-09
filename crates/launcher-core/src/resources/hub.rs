@@ -1461,6 +1461,9 @@ mod tests {
         assert_eq!(alone.members[1].cpu_rollup, 2.0);
     }
 
+    /// Windows is left out: Zeal's row is never read there (`own_probe`), and the fold takes
+    /// the job's totals, not the members'.
+    #[cfg(not(windows))]
     #[tokio::test(start_paused = true)]
     async fn zeals_row_is_read_with_the_nodes_and_its_first_sample_has_no_rate() {
         // Zeal (pid 10) at half a core, with a webview helper (20), and a rollup that grows by
