@@ -718,7 +718,7 @@ mod tests {
     }
 
     /// A replaced pump of a quiet node ends at once, shown or hidden, without waiting for the
-    /// node's next line: it lets go of its feed, and the bridge's of its channel.
+    /// node's next line: it lets go of its feed, and in the bridge of its channel too.
     #[tokio::test(start_paused = true)]
     async fn a_replaced_pump_ends_at_once_with_nothing_to_send() {
         for shown in [true, false] {

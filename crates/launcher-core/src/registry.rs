@@ -506,8 +506,8 @@ impl LogTurn {
     }
 
     /// Returns once the turn is no longer current, at once if it is not now: a forwarder that
-    /// waits for it ends as it is replaced, with no line to send too. Never returns once every
-    /// [`RegistryHandle`] is gone, since no newer turn can come then.
+    /// waits for it ends as it is replaced, with no line to send too. A turn still current when
+    /// every [`RegistryHandle`] is gone stays so, and this never returns.
     pub async fn replaced(mut self) {
         let mine = self.mine;
         if self
