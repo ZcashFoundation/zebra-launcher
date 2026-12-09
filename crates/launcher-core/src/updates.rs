@@ -9,7 +9,7 @@
 //!
 //! ```text
 //!   UpdaterHandle ──Cmd──▶ actor ──▶ watch<UpdateInfo>
-//!   watch<Settings> ──────▶  │  ◀── watch<Option<NodeStats>> (end of support)
+//!   watch<Settings> ──────▶  │  ◀── watch<EosStats> (end of support)
 //!   watch<Status>  ───────▶  │  ──▶ UpdateBackend: check / download / verify / install
 //!                            └───▶ NodeControl: stop zebrad before installing
 //! ```
@@ -148,6 +148,20 @@ pub fn stale_check_warning(
             .duration_since(at)
             .is_ok_and(|age| age > STALE_CHECK_AFTER),
     }
+}
+
+/// What the updater reads zebrad's end of support from
+/// ([`crate::registry::RegistryHandle::eos_stats`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum EosStats {
+    /// No zebrad node is on Mainnet, the only network with an end of support
+    /// (a Mainnet node was never added, was removed or moved to Testnet):
+    /// none is near, and no node halted at one.
+    NoMainnetNode,
+    /// The statistics of the running Mainnet zebrad node whose end of
+    /// support comes first; `None` while none of them runs, when the last
+    /// estimate seen still holds.
+    Mainnet(Option<NodeStats>),
 }
 
 /// Auto mode downloads a found update in the background.

@@ -53,6 +53,7 @@ use crate::{
     runtime::{self, NodeActors},
     settings::SettingsHandle,
     supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
+    updates::EosStats,
 };
 
 /// Whether another program holds a node's port: `(role, port)`.
@@ -193,6 +194,16 @@ pub fn herd_phase<'a>(phases: impl IntoIterator<Item = &'a Phase>) -> Phase {
         Phase::Running
     } else {
         Phase::Stopped
+    }
+}
+
+/// What [`RegistryHandle::eos_stats`] publishes for the statistics of the
+/// Mainnet zebrad nodes, `sources`: none means no node is on Mainnet.
+fn eos_of(sources: &[watch::Receiver<Option<NodeStats>>]) -> EosStats {
+    if sources.is_empty() {
+        EosStats::NoMainnetNode
+    } else {
+        EosStats::Mainnet(earliest_eos(sources))
     }
 }
 
@@ -773,15 +784,17 @@ impl RegistryHandle {
     /// The statistics the updater reads the end of support from: those of
     /// the zebrad node on Mainnet, the only network with one, whose end of
     /// support comes first, among the nodes that report statistics (a node
-    /// reports none while it is not running); `None` while no such node
-    /// does. Kept up to date by a task, which follows the node list too,
+    /// reports none while it is not running); `Mainnet(None)` while no such
+    /// node does, and [`EosStats::NoMainnetNode`] while no zebrad node is on
+    /// Mainnet. Kept up to date by a task, which follows the node list too,
     /// until the receiver or the registry is gone; the receiver hears of a
     /// change of the value only.
-    pub fn eos_stats(&self) -> watch::Receiver<Option<NodeStats>> {
+    pub fn eos_stats(&self) -> watch::Receiver<EosStats> {
         let registry = self.clone();
-        let (tx, rx) = watch::channel(None);
+        // Until the task looked: nothing heard, which clears nothing.
+        let (tx, rx) = watch::channel(EosStats::Mainnet(None));
         tokio::spawn(async move {
-            let publish = |latest: Option<NodeStats>| {
+            let publish = |latest: EosStats| {
                 tx.send_if_modified(|current| {
                     let changed = *current != latest;
                     *current = latest;
@@ -826,12 +839,12 @@ impl RegistryHandle {
                 }
                 drop(wake_tx);
                 loop {
-                    publish(earliest_eos(&sources));
+                    publish(eos_of(&sources));
                     tokio::select! {
                         woken = wake.recv() => if woken.is_none() {
                             // Every node's monitor ended, or there is no
                             // node: nothing more comes until the list changes.
-                            publish(earliest_eos(&sources));
+                            publish(eos_of(&sources));
                             tokio::select! {
                                 changed = summaries.changed() => if changed.is_err() {
                                     return;

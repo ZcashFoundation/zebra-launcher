@@ -25,6 +25,7 @@ use launcher_core::{
     resources,
     settings::{SettingsHandle, SettingsStore},
     supervisor::{Note, StartOptions, SupervisorError},
+    updates::EosStats,
 };
 use launcher_types::{
     ExitClass, LogLevel, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram,
@@ -1544,7 +1545,7 @@ async fn a_running_node_keeps_its_network_until_it_is_stopped() {
     within(first.start(&done(), StartOptions::default()))
         .await
         .expect("start");
-    within(eos.wait_for(Option::is_some))
+    within(eos.wait_for(|eos| matches!(eos, EosStats::Mainnet(Some(_)))))
         .await
         .expect("the Mainnet node's statistics");
     let to_testnet = NodeUpdate {
@@ -1562,7 +1563,10 @@ async fn a_running_node_keeps_its_network_until_it_is_stopped() {
     assert_eq!(fx.settings.nodes()[0].network, Network::Mainnet);
     let toml = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
     assert!(toml.contains("network = \"Mainnet\""), "{toml}");
-    assert!(eos.borrow().is_some(), "the end of support stays known");
+    assert!(
+        matches!(*eos.borrow(), EosStats::Mainnet(Some(_))),
+        "the end of support stays known"
+    );
     // Other changes do not wait for a stop.
     let renamed = within(fx.registry.update(
         &first.id,
@@ -1877,7 +1881,7 @@ async fn the_end_of_support_follower_waits_once_the_mainnet_nodes_runtime_ended(
         changes += 1;
     }
     assert!(changes <= 1, "{changes} changes while nothing changed");
-    assert_eq!(*eos.borrow(), None);
+    assert_eq!(*eos.borrow(), EosStats::Mainnet(None));
     within(shutdown).await.expect("join");
 }
 
@@ -1903,23 +1907,52 @@ async fn the_updater_follows_the_herd_and_the_mainnet_nodes_statistics() {
     within(testnet_stats.wait_for(Option::is_some))
         .await
         .expect("Testnet stats");
-    assert_eq!(*eos.borrow(), None, "not the Testnet node's statistics");
+    assert_eq!(
+        *eos.borrow(),
+        EosStats::Mainnet(None),
+        "not the Testnet node's statistics"
+    );
 
     // The Mainnet node's statistics are the ones.
     let first = fx.registry.first().expect("first");
     within(first.start(&done(), StartOptions::default()))
         .await
         .expect("start");
-    within(eos.wait_for(Option::is_some))
+    within(eos.wait_for(|eos| matches!(eos, EosStats::Mainnet(Some(_)))))
         .await
         .expect("the Mainnet node's statistics");
     within(fx.registry.stop_all()).await.expect("stop all");
     within(herd.wait_for(|status| status.phase == Phase::Stopped))
         .await
         .expect("the herd stops");
-    within(eos.wait_for(Option::is_none))
+    within(eos.wait_for(|eos| *eos == EosStats::Mainnet(None)))
         .await
         .expect("no statistics while it is stopped");
+
+    // Without a node on Mainnet, nothing has an end of support: the updater
+    // drops the estimate it kept while the node was stopped.
+    let network = |network| NodeUpdate {
+        network: Some(network),
+        ..NodeUpdate::default()
+    };
+    within(fx.registry.update(&first.id, network(Network::Testnet)))
+        .await
+        .expect("to Testnet");
+    within(eos.wait_for(|eos| *eos == EosStats::NoMainnetNode))
+        .await
+        .expect("no Mainnet node");
+    within(fx.registry.update(&first.id, network(Network::Mainnet)))
+        .await
+        .expect("back to Mainnet");
+    within(eos.wait_for(|eos| *eos == EosStats::Mainnet(None)))
+        .await
+        .expect("a Mainnet node again");
+    within(fx.registry.remove(&first.id, false))
+        .await
+        .expect("remove");
+    within(eos.wait_for(|eos| *eos == EosStats::NoMainnetNode))
+        .await
+        .expect("no Mainnet node");
     within(fx.registry.shutdown()).await;
 }
 
@@ -1938,9 +1971,11 @@ async fn the_updater_reads_the_end_of_support_of_a_mainnet_node_that_is_not_the_
     within(second.start(&done(), StartOptions::default()))
         .await
         .expect("start");
-    within(eos.wait_for(|stats| stats.as_ref().is_some_and(|stats| stats.eos.is_some())))
-        .await
-        .expect("the running Mainnet node's end of support");
+    within(
+        eos.wait_for(|eos| matches!(eos, EosStats::Mainnet(Some(stats)) if stats.eos.is_some())),
+    )
+    .await
+    .expect("the running Mainnet node's end of support");
     within(fx.registry.shutdown()).await;
 }
 

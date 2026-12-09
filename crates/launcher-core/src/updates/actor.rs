@@ -11,8 +11,8 @@ use std::{
 };
 
 use launcher_types::{
-    EosInfo, ExitClass, NodeStats, Phase, Settings, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateMode, UpdateState, UpdateStep,
+    EosInfo, ExitClass, Phase, Settings, Status, UpdateHealthFailure, UpdateInfo, UpdateMode,
+    UpdateState, UpdateStep,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -21,9 +21,9 @@ use tokio::{
 };
 
 use super::{
-    FoundUpdate, Jitter, NodeControl, PendingUpdate, UpdateBackend, UpdaterRecord, clear_marker,
-    eos_warning_active, next_check, save_record, should_auto_download, should_auto_install,
-    stale_check_warning, write_marker,
+    EosStats, FoundUpdate, Jitter, NodeControl, PendingUpdate, UpdateBackend, UpdaterRecord,
+    clear_marker, eos_warning_active, next_check, save_record, should_auto_download,
+    should_auto_install, stale_check_warning, write_marker,
 };
 
 /// Download progress is published at most this often.
@@ -177,7 +177,7 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
     backend: B,
     node: N,
     settings: watch::Receiver<Settings>,
-    stats: watch::Receiver<Option<NodeStats>>,
+    stats: watch::Receiver<EosStats>,
     config: UpdaterConfig,
 ) -> UpdaterHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
@@ -308,7 +308,7 @@ struct Actor<B: UpdateBackend, N: NodeControl> {
     events_rx: mpsc::UnboundedReceiver<Event<B::Release>>,
     settings: watch::Receiver<Settings>,
     settings_open: bool,
-    stats: watch::Receiver<Option<NodeStats>>,
+    stats: watch::Receiver<EosStats>,
     stats_open: bool,
     status: watch::Receiver<Status>,
     status_open: bool,
@@ -320,9 +320,11 @@ struct Actor<B: UpdateBackend, N: NodeControl> {
     next_check: Option<Instant>,
     jitter: Jitter,
     last_success: Option<SystemTime>,
-    /// The last end-of-support estimate seen; kept while zebrad is stopped.
+    /// The last end-of-support estimate seen; kept while zebrad is stopped,
+    /// dropped once no node is on Mainnet.
     eos: Option<EosInfo>,
-    /// zebrad refused to run because it is past its end of support.
+    /// zebrad refused to run because it is past its end of support; kept
+    /// until no node is on Mainnet.
     eos_halted: bool,
 
     state: UpdateState,
@@ -513,14 +515,21 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
     }
 
     fn on_stats(&mut self) {
-        let stats = self.stats.borrow_and_update().clone();
-        if let Some(stats) = stats {
-            if let Some(eos) = stats.eos {
-                self.eos = Some(eos);
-            } else if stats.chain != "main" {
-                // Testnet has no end of support.
+        match self.stats.borrow_and_update().clone() {
+            // Testnet has no end of support, and no node on it halts at one.
+            EosStats::NoMainnetNode => {
                 self.eos = None;
+                self.eos_halted = false;
             }
+            EosStats::Mainnet(Some(stats)) => {
+                if let Some(eos) = stats.eos {
+                    self.eos = Some(eos);
+                } else if stats.chain != "main" {
+                    self.eos = None;
+                }
+            }
+            // Stopped: the last estimate still holds.
+            EosStats::Mainnet(None) => {}
         }
         self.maybe_start_countdown();
     }
@@ -532,7 +541,8 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 class: ExitClass::EosHalt
             }
         );
-        // Sticky for this launch: a halted zebrad never reports its estimate.
+        // Sticky while a node is on Mainnet: a halted zebrad never reports
+        // its estimate.
         self.eos_halted |= halted;
         self.maybe_start_countdown();
     }
@@ -1091,7 +1101,7 @@ mod tests {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
-    use launcher_types::NodeId;
+    use launcher_types::{NodeId, NodeStats};
 
     use super::*;
     use crate::{
@@ -1303,7 +1313,7 @@ mod tests {
         backend: FakeBackend,
         node: FakeNode,
         settings: watch::Sender<Settings>,
-        stats: watch::Sender<Option<NodeStats>>,
+        stats: watch::Sender<EosStats>,
         _dir: tempfile::TempDir,
         marker: PathBuf,
         record: PathBuf,
@@ -1318,7 +1328,8 @@ mod tests {
             update_mode: mode,
             ..Settings::default()
         });
-        let (stats, stats_rx) = watch::channel(None);
+        // A Mainnet node that reports nothing yet.
+        let (stats, stats_rx) = watch::channel(EosStats::Mainnet(None));
         let handle = spawn(
             backend.clone(),
             node.clone(),
@@ -1397,7 +1408,8 @@ mod tests {
     async fn off_mode_makes_zero_requests() {
         let h = harness(UpdateMode::Off, FakeBackend::with_latest(Some("0.2.0")));
         // Everything that could tempt it: EOS imminent, then a halted zebrad.
-        h.stats.send_replace(Some(stats_with_eos(1)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(1))));
         idle(Duration::from_secs(60)).await;
         h.node.status.send_replace(Status {
             phase: Phase::Failed {
@@ -1497,7 +1509,8 @@ mod tests {
     async fn auto_downloads_then_installs_at_eos_after_a_countdown() {
         let h = harness(UpdateMode::Auto, FakeBackend::with_latest(Some("0.2.0")));
         // EOS far away: download, then wait for the user.
-        h.stats.send_replace(Some(stats_with_eos(40)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(40))));
         idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
         wait_for(&h.handle, "ready", |i| {
             i.state
@@ -1511,7 +1524,8 @@ mod tests {
         assert_eq!(h.backend.count(|i| &i.installs), 0, "never silently");
 
         // The EOS warning starts a visible countdown.
-        h.stats.send_replace(Some(stats_with_eos(10)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(10))));
         let info = wait_for(&h.handle, "countdown", |i| {
             matches!(
                 i.state,
@@ -1533,10 +1547,72 @@ mod tests {
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 1);
     }
 
+    /// The only Mainnet node, which reported its end of support 10 days away,
+    /// is removed or moved to Testnet. Testnet has no end of support: neither
+    /// the warning nor an automatic install outlives that node.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_support_goes_with_the_last_mainnet_node() {
+        let h = harness(UpdateMode::Auto, FakeBackend::with_latest(None));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(10))));
+        idle(Duration::from_secs(1)).await;
+        assert!(h.handle.info().stale_check_warning, "never checked");
+        h.stats.send_replace(EosStats::NoMainnetNode);
+        idle(Duration::from_secs(1)).await;
+        assert!(!h.handle.info().stale_check_warning);
+
+        // An update found later waits for the user.
+        h.backend.inner.latest.send_replace(Some("0.2.0".into()));
+        idle(FIRST_CHECK_DELAY + AUTO_INSTALL_COUNTDOWN + Duration::from_secs(5)).await;
+        assert_eq!(
+            h.handle.state(),
+            UpdateState::ReadyToInstall {
+                version: "0.2.0".into(),
+                countdown_secs: None
+            }
+        );
+        assert_eq!(h.backend.count(|i| &i.installs), 0);
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
+    }
+
+    /// The same for a Mainnet node that halted at its end of support.
+    #[tokio::test(start_paused = true)]
+    async fn a_halt_goes_with_the_last_mainnet_node() {
+        let h = harness(UpdateMode::Auto, FakeBackend::with_latest(None));
+        let testnet = halted_beside_a_running_node(&h);
+        idle(Duration::from_secs(1)).await;
+        assert!(h.handle.info().stale_check_warning, "never checked");
+        // The halted node is removed; the Testnet node runs on.
+        h.node.status.send_replace(running());
+        h.stats.send_replace(EosStats::NoMainnetNode);
+        idle(Duration::from_secs(1)).await;
+        assert!(!h.handle.info().stale_check_warning);
+
+        h.backend.inner.latest.send_replace(Some("0.2.0".into()));
+        idle(FIRST_CHECK_DELAY + AUTO_INSTALL_COUNTDOWN + Duration::from_secs(5)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 0);
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(h.node.running.borrow().clone(), Some(vec![testnet]));
+    }
+
+    /// A Mainnet node that is only stopped keeps its end of support: the
+    /// countdown still starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_mainnet_node_keeps_its_end_of_support() {
+        let h = harness(UpdateMode::Auto, FakeBackend::with_latest(Some("0.2.0")));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(10))));
+        idle(Duration::from_secs(1)).await;
+        h.stats.send_replace(EosStats::Mainnet(None));
+        idle(FIRST_CHECK_DELAY + AUTO_INSTALL_COUNTDOWN + Duration::from_secs(5)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelling_the_countdown_keeps_the_update_waiting() {
         let h = harness(UpdateMode::Auto, FakeBackend::with_latest(Some("0.2.0")));
-        h.stats.send_replace(Some(stats_with_eos(3)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(3))));
         idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
         wait_for(&h.handle, "countdown", |i| {
             matches!(
@@ -1849,7 +1925,8 @@ mod tests {
         let backend = FakeBackend::with_latest(Some("0.2.0"));
         backend.inner.not_installable.store(true, Ordering::SeqCst);
         let h = harness(UpdateMode::Auto, backend);
-        h.stats.send_replace(Some(stats_with_eos(1)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(1))));
         idle(FIRST_CHECK_DELAY + DAY).await;
         let info = h.handle.info();
         assert!(!info.can_install);

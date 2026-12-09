@@ -163,7 +163,8 @@ files are brought up to date and its actors started in
   log; any other to every node's.
 - **The updater** sees the nodes as one: `herd_phase` folds their phases (halted at the
   end of support when any node is, running while any is active), the end-of-support
-  estimate is the earliest of the running Mainnet zebrad nodes', and a stop for an update
+  estimate is the earliest of the running Mainnet zebrad nodes' (kept while they are
+  stopped, dropped with a halt once no node is on Mainnet), and a stop for an update
   stops every node that runs and remembers which, to start those again. Which nodes ran
   before an update comes from each node's own phase, not the folded one: the fold shows a
   halt when another node halted, so a Testnet node beside a halted Mainnet one is still
