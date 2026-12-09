@@ -2,14 +2,16 @@
 //!
 //! Writes happen on a dedicated thread, through a [`BUFFER`]-byte buffer.
 //! When the queue to the thread empties, the buffer goes to disk if
-//! [`FLUSH_EVERY`] has passed since it last did, and otherwise once it has:
-//! about one write a second, however much zebrad logs. A rotation writes the
-//! buffer out first. The supervisor never blocks on disk: the queue holds at
-//! most [`QUEUE_BYTES`] of lines, and a line that would take it past that is
-//! dropped and counted; the next line that fits carries a
-//! `[launcher] N lines dropped` marker. A write that fails is reported to the
-//! log once per streak of failures ([`FailureStreak`]), not once per line.
-//! [`LogFileWriter::close`] waits until the queued lines are on disk.
+//! [`FLUSH_EVERY`] has passed since the last such flush, and otherwise once
+//! it has. A buffer that fills goes to disk by itself, so the file gets at
+//! most one write a second, plus one for each [`BUFFER`] bytes of output
+//! beyond that. A rotation writes the buffer out first. The supervisor never
+//! blocks on disk: the queue holds at most [`QUEUE_BYTES`] of lines, and a
+//! line that would take it past that is dropped and counted; the next line
+//! that fits carries a `[launcher] N lines dropped` marker. A write that
+//! fails is reported to the log once per streak of failures
+//! ([`FailureStreak`]), not once per line. [`LogFileWriter::close`] waits
+//! until the queued lines are on disk.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -54,8 +56,7 @@ impl RotatingLogConfig {
 /// The writer thread's buffer in front of the file.
 const BUFFER: usize = 64 * 1024;
 
-/// The longest a line waits in the buffer, and the shortest time between two
-/// flushes while lines keep coming.
+/// The longest a line waits in the buffer before it goes to disk.
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 
 /// The most bytes of lines queued for the writer thread.
@@ -118,8 +119,9 @@ impl LogFileWriter {
                 loop {
                     let next = if buffered {
                         // Lines join the buffer until FLUSH_EVERY after the
-                        // last flush; from then on it is flushed as soon as
-                        // the queue is empty.
+                        // last flush made here (not one of a full buffer);
+                        // from then on it is flushed as soon as the queue is
+                        // empty.
                         let wait = flushed_at.map_or(Duration::ZERO, |at| {
                             FLUSH_EVERY.saturating_sub(at.elapsed())
                         });

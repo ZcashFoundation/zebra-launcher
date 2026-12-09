@@ -246,9 +246,10 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 The actor also writes a rotating `zebrad.log` for post-crash support
 (`crates/launcher-core/src/logfile.rs`), on a thread of its own (`zebrad-log-writer`)
 through a 64 KiB buffer. When the queue to that thread empties, the buffer goes to disk if
-a second has passed since it last did, and otherwise once it has: about one write a
-second per node, however much zebrad logs, and no line waits more than about a second. A
-rotation writes the buffer out first. The queue holds at most 1 MiB of lines (counted in
+a second has passed since the last such flush, and otherwise once it has, so no line
+waits more than about a second. A buffer that fills goes to disk by itself: at most one
+write a second per node, plus one for each 64 KiB of output beyond that. A rotation
+writes the buffer out first. The queue holds at most 1 MiB of lines (counted in
 an `AtomicUsize`): when the writer falls behind, a line that would take it past that is
 dropped, and the next line written is preceded by `[launcher] N lines dropped`. Before it
 answers a `Shutdown`, the actor closes the file
