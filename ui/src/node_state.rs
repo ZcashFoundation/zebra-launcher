@@ -33,6 +33,19 @@ pub struct Seen {
     pub resources: bool,
 }
 
+/// Where the Dashboard's asks for a node's peer list stand. The node keeps it, not the page:
+/// the Dashboard is mounted only while it is shown, and an ask and a failure streak outlive a
+/// switch of tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerAsk {
+    /// An ask is out: one at a time per node, so the node's answers land in the order they
+    /// were asked for, whichever visit of the page asked.
+    pub out: bool,
+    /// The last ask failed: only the first failure of a streak goes to the banner, however
+    /// often the page is left and shown again meanwhile.
+    pub failing: bool,
+}
+
 /// One node's signals. `Copy`, like [`AppState`](crate::app::AppState): every field is a signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeState {
@@ -57,6 +70,8 @@ pub struct NodeState {
     /// ([`NodeState::record_peers`]); `None` before the first answer and while the node is not
     /// running. Its counts by direction also go into `history`.
     pub peers: RwSignal<Option<Vec<PeerInfo>>>,
+    /// Where the Dashboard's asks for `peers` stand: one out, the last one failed.
+    pub peer_ask: StoredValue<PeerAsk>,
     /// Why Zeal's calls to the node's RPC are failing, while they are; `None` once the tip
     /// answers or the node stops. Only ticks bring it: the full tick the UI asks for as it
     /// starts (`set_ui_visible`) seeds it, and every failed call changes it.
@@ -126,6 +141,7 @@ impl NodeState {
             details: RwSignal::new(None),
             last_details: RwSignal::new(None),
             peers: RwSignal::new(None),
+            peer_ask: StoredValue::new(PeerAsk::default()),
             rpc_error: RwSignal::new(None),
             logs: RwSignal::new(LogBuffer::default()),
             insights: RwSignal::new(Insights::default()),

@@ -949,7 +949,9 @@ is `Running` and has answered in this run (it has statistics), one ask at a time
 (a node selected again while its ask is out gets no second one), each list filed as of the
 time it was asked for. A list that lands once the node no longer runs is
 dropped, and a node that stops loses its list. A failed ask keeps the last list, and the
-first failure of each node's streak shows in the error banner. The caption says the P2P port is not
+first failure of each node's streak shows in the error banner. The node keeps where its asks
+stand (`NodeState.peer_ask`), not the page, so a visit while its ask is out sends no second
+one and a streak's banner shows once, however often the page is left. The caption says the P2P port is not
 reachable only at the tip and when the lists of the run cover the last 15 minutes without
 an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
 statistics, the details, the settings, the metrics and the log facts. A stopped node's Chain

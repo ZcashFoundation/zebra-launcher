@@ -174,18 +174,13 @@ pub(crate) fn asks_for_peers(tab: Tab, shown: bool, phase: &Phase, answered: boo
 }
 
 /// The Dashboard's asks for peer lists, apart from the browser's timer and the backend call so a
-/// native test can drive them: which node to ask about, the nodes with an ask out and those
-/// whose asks fail, and the interval that asks again (`H`, its handle).
+/// native test can drive them: which node to ask about, and the interval that asks again (`H`,
+/// its handle). Each node keeps where its asks stand ([`NodeState::peer_ask`]): an ask out and
+/// a failure streak outlive the page, which is mounted only while it is shown.
 #[derive(Clone, Copy)]
 struct PeerAsks<H: Send + Sync + 'static> {
     /// The node to ask about now, tracked ([`asks_for_peers`]); `None` asks about none.
     wanted: Memo<Option<NodeState>>,
-    /// The nodes with an ask out: one at a time per node, so the answers of a node land in the
-    /// order they were asked for, a node selected again meanwhile included.
-    in_flight: StoredValue<Vec<NodeState>>,
-    /// The nodes whose last ask failed: only the first failure of each node's streak goes to
-    /// the banner.
-    failing: StoredValue<Vec<NodeState>>,
     /// The interval that asks again, while a node is wanted.
     interval: StoredValue<Option<H>>,
 }
@@ -202,8 +197,6 @@ impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
         });
         PeerAsks {
             wanted,
-            in_flight: StoredValue::new(Vec::new()),
-            failing: StoredValue::new(Vec::new()),
             interval: StoredValue::new(None),
         }
     }
@@ -233,10 +226,10 @@ impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
         }
     }
 
-    /// Asks for `node`'s peer list with `call` at `at`, unless an ask for that node is out, and
-    /// records the list it brings as of `at`: when it was asked for, not when it landed. A failed
-    /// ask keeps the node's last list; its error is the banner's text, for the first failure of
-    /// the node's streak only.
+    /// Asks for `node`'s peer list with `call` at `at`, unless an ask for that node is out,
+    /// whichever visit of the page sent it, and records the list it brings as of `at`: when it
+    /// was asked for, not when it landed. A failed ask keeps the node's last list; its error is
+    /// the banner's text, for the first failure of the node's streak only, across visits too.
     async fn ask(
         self,
         node: NodeState,
@@ -244,30 +237,29 @@ impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
         at: SystemTime,
     ) -> Option<String> {
         // A page that went before its ask ran (it is mounted only while shown) asks nothing.
-        if self.in_flight.try_with_value(|out| out.contains(&node)) != Some(false) {
+        if self.interval.is_disposed() {
             return None;
         }
-        self.in_flight.update_value(|out| out.push(node));
+        // `None`: the node went (it was removed), and nothing is asked about it.
+        let free = node
+            .peer_ask
+            .try_update_value(|ask| !std::mem::replace(&mut ask.out, true));
+        if free != Some(true) {
+            return None;
+        }
         let result = call(node.id()).await;
-        // The page may have gone meanwhile (it is mounted only while shown), and these values
-        // with it: the answer still lands, as the first of a streak.
-        self.in_flight
-            .update_value(|out| out.retain(|other| *other != node));
-        let failing = self
-            .failing
-            .try_with_value(|failing| failing.contains(&node))
-            .unwrap_or(false);
+        // The page may have gone meanwhile: the answer still lands, on the node, which outlives
+        // it. A node removed meanwhile files nothing.
+        let was_failing = node.peer_ask.try_update_value(|ask| {
+            ask.out = false;
+            std::mem::replace(&mut ask.failing, result.is_err())
+        })?;
         match result {
             Ok(peers) => {
-                if failing {
-                    self.failing
-                        .update_value(|failing| failing.retain(|other| *other != node));
-                }
                 node.record_peers(at, peers);
                 None
             }
-            Err(error) if !failing => {
-                self.failing.update_value(|failing| failing.push(node));
+            Err(error) if !was_failing => {
                 let name = node.info.with_untracked(|info| info.name.clone());
                 Some(format!("Reading the peers of {name}: {error}"))
             }
@@ -1340,7 +1332,7 @@ mod tests {
     }
 
     /// The Dashboard is mounted only while it is shown (M3 §2.7), so it can go while an ask is
-    /// out, and its asks' state with it. The answer still lands: the list is the node's, which
+    /// out. The answer still lands: the list and where the asks stand are the node's, which
     /// outlives the page, and a failure still reaches the banner. An ask that first runs after
     /// the page went asks nothing. Each of these read a disposed value and panicked before.
     #[test]
@@ -1381,6 +1373,70 @@ mod tests {
                 Poll::Ready(Some(
                     "Reading the peers of Testnet: connection refused".to_owned()
                 ))
+            );
+        });
+    }
+
+    /// Review of S33 (43d1c4d): each visit of the Dashboard made its asks' bookkeeping afresh.
+    /// A visit while a node's ask was out sent it a second one, so an older, slower answer
+    /// could land last and replace the newer list (the bug the review of 592be95 fixed), and
+    /// each visit showed a failure streak's banner again, however often the user dismissed it.
+    /// The node keeps that bookkeeping now, so it spans visits.
+    #[test]
+    fn a_nodes_ask_and_failure_streak_span_visits_of_the_page() {
+        let app = Owner::new();
+        app.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            let api = FakeApi::default();
+            let visit = || {
+                let page = app.child();
+                let asks = page.with(|| {
+                    PeerAsks::<u32>::new(
+                        RwSignal::new(Tab::Dashboard),
+                        RwSignal::new(true),
+                        RwSignal::new(node),
+                    )
+                });
+                (page, asks)
+            };
+            let timed_out = || Err(ApiError("timed out".into()));
+            // An ask goes out, and the user leaves the page before it lands.
+            let (page, asks) = visit();
+            let mut first = Box::pin(asks.ask(node, api.call(), at(5)));
+            assert!(poll(first.as_mut()).is_pending());
+            page.cleanup();
+            // Back on the Dashboard while it is out: no second ask for the node.
+            let (page, asks) = visit();
+            let mut again = Box::pin(asks.ask(node, api.call(), at(20)));
+            assert_eq!(poll(again.as_mut()), Poll::Ready(None));
+            assert_eq!(api.count(), 1, "the first ask is still out");
+            // It fails: the first failure of the streak reaches the banner.
+            api.answer(0, timed_out());
+            assert_eq!(
+                poll(first.as_mut()),
+                Poll::Ready(Some("Reading the peers of Mainnet: timed out".to_owned()))
+            );
+            page.cleanup();
+            // The user dismissed it, left and came back: the same streak, no banner.
+            let (page, asks) = visit();
+            api.answer_next(timed_out());
+            let mut next = Box::pin(asks.ask(node, api.call(), at(35)));
+            assert_eq!(poll(next.as_mut()), Poll::Ready(None), "the same streak");
+            assert_eq!(api.count(), 2);
+            page.cleanup();
+            // An answer ends the streak; the next failure is a new one, on any visit.
+            let (page, asks) = visit();
+            api.answer_next(Ok(Some(peer_list(1, 2))));
+            let mut listed = Box::pin(asks.ask(node, api.call(), at(50)));
+            assert_eq!(poll(listed.as_mut()), Poll::Ready(None));
+            assert_eq!(node.peers.get_untracked(), Some(peer_list(1, 2)));
+            page.cleanup();
+            let (_page, asks) = visit();
+            api.answer_next(timed_out());
+            let mut failed = Box::pin(asks.ask(node, api.call(), at(65)));
+            assert!(
+                matches!(poll(failed.as_mut()), Poll::Ready(Some(_))),
+                "a new streak"
             );
         });
     }
