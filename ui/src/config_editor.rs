@@ -394,17 +394,41 @@ fn after_apply(
     }
 }
 
+/// What a save's outcome does on the page, which stays mounted while the user picks another
+/// node during the restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OnPage {
+    /// The page still shows the draft that was saved: [`after_apply`]'s reload and notice.
+    Draft(Option<Reload>, Notice),
+    /// The saved node is shown again, but its draft is its file as read when it was picked
+    /// again during the save, which may be the file the save then replaced (a rollback puts the
+    /// previous one back): the file is read again around that draft. The outcome is not this
+    /// draft's, so it is not shown.
+    Reread,
+    /// Another node is shown: its draft is left alone.
+    Elsewhere,
+}
+
 /// What a save's outcome does on the page, which now shows `now` (the selected node and its
-/// id) while the save was for `saved`: [`after_apply`] on the saved node's page; nothing on
-/// another node's, whose draft is not the one saved (the saved node's timeline has the
-/// outcome). The page stays mounted while the user picks another node during the restart.
+/// id) while the save was for `saved`. `same_draft` is false once another node's file replaced
+/// the draft ([`ConfigEditor::forget_file`]), even if the saved node is shown again. Only the
+/// draft that was saved gets [`after_apply`]: no other draft was kept, rolled back or put back
+/// on a fresh file.
 fn outcome_on_page<N: PartialEq>(
     saved: &(N, NodeId),
     now: &(N, NodeId),
+    same_draft: bool,
     result: Result<ApplyOutcome, ApplyError>,
     keeps_draft: impl FnOnce() -> bool,
-) -> Option<(Option<Reload>, Notice)> {
-    (node_change(saved, now) == NodeChange::Same).then(|| after_apply(result, keeps_draft))
+) -> OnPage {
+    match node_change(saved, now) {
+        NodeChange::Same if same_draft => {
+            let (reload, notice) = after_apply(result, keeps_draft);
+            OnPage::Draft(reload, notice)
+        }
+        NodeChange::Same => OnPage::Reread,
+        NodeChange::Renamed | NodeChange::Other => OnPage::Elsewhere,
+    }
 }
 
 /// What a change of the selected node means for the editor's file.
@@ -478,6 +502,9 @@ pub struct ConfigEditor {
     pub render_error: RwSignal<Option<String>>,
     /// The nodes whose save is under way; read it for the selected node with [`Self::saving`].
     saving_nodes: RwSignal<HashSet<NodeId>>,
+    /// How many times another node's file replaced the draft ([`Self::forget_file`]): a save's
+    /// outcome is treated only while the draft it saved is shown ([`Self::shows_draft`]).
+    draft_epoch: StoredValue<u64>,
     /// The outcome of the last save or re-read: a "Saved" for a while, the rest until the next
     /// outcome or Discard.
     pub notice: Transient<Notice>,
@@ -557,6 +584,7 @@ impl ConfigEditor {
             edited,
             render_error: RwSignal::new(None),
             saving_nodes: RwSignal::new(HashSet::new()),
+            draft_epoch: StoredValue::new(0),
             notice: Transient::new(),
             text_mode: RwSignal::new(false),
             last_edited: RwSignal::new(None),
@@ -623,6 +651,14 @@ impl ConfigEditor {
     fn shown_untracked(self) -> (NodeState, NodeId) {
         let node = self.state.node_untracked();
         (node, node.id())
+    }
+
+    /// The page still shows the draft saved as `saved` (the node and its id) when the draft
+    /// epoch was `epoch`: the same node under the same id, and no other node's file replaced the
+    /// draft since, so picking another node and then this one again does not count.
+    fn shows_draft(self, saved: &(NodeState, NodeId), epoch: u64) -> bool {
+        node_change(saved, &self.shown_untracked()) == NodeChange::Same
+            && self.draft_epoch.get_value() == epoch
     }
 
     /// Whether the selected node's save is under way, tracked.
@@ -754,6 +790,7 @@ impl ConfigEditor {
     /// Drops the file and the draft, which were another node's, until the selected node's file
     /// is read: the page shows it loading, and a failed read leaves nothing of the other file.
     fn forget_file(self) {
+        self.draft_epoch.update_value(|epoch| *epoch += 1);
         self.document.set(None);
         self.load.set(Load::Loading);
         self.edits.set(FormState::default());
@@ -860,7 +897,7 @@ impl ConfigEditor {
             && self.render_error.with(Option::is_none)
     }
 
-    /// Applies the draft and treats the outcome as [`after_apply`] says.
+    /// Applies the draft and treats the outcome as [`outcome_on_page`] says.
     pub fn save(self) {
         if !untrack(|| self.can_save()) {
             return;
@@ -871,6 +908,7 @@ impl ConfigEditor {
         };
         let text = self.draft.get_untracked();
         let saved = self.shown_untracked();
+        let epoch = self.draft_epoch.get_value();
         self.saving_nodes.update(|saving| {
             saving.insert(saved.1.clone());
         });
@@ -880,18 +918,23 @@ impl ConfigEditor {
             if let Ok(outcome) = &result {
                 self.state.record_config_outcome(saved.0, outcome);
             }
-            let page = outcome_on_page(&saved, &self.shown_untracked(), result, || {
+            let same_draft = self.draft_epoch.get_value() == epoch;
+            let page = outcome_on_page(&saved, &self.shown_untracked(), same_draft, result, || {
                 self.keeps_draft()
             });
-            if let Some((reload, notice)) = page {
-                let notice = match reload {
-                    Some(reload) => notice_after(notice, self.reload(reload).await),
-                    None => notice,
-                };
-                // Another node may have been picked during the re-read.
-                if node_change(&saved, &self.shown_untracked()) == NodeChange::Same {
-                    self.show_notice(notice);
+            match page {
+                OnPage::Draft(reload, notice) => {
+                    let notice = match reload {
+                        Some(reload) => notice_after(notice, self.reload(reload).await),
+                        None => notice,
+                    };
+                    // Another node may have been picked during the re-read.
+                    if self.shows_draft(&saved, epoch) {
+                        self.show_notice(notice);
+                    }
                 }
+                OnPage::Reread => self.reload_pending().await,
+                OnPage::Elsewhere => {}
             }
             self.saving_nodes.update(|saving| {
                 saving.remove(&saved.1);
@@ -1513,17 +1556,56 @@ mod tests {
         };
         for result in outcomes() {
             assert_eq!(
-                outcome_on_page(&a, &b, result, || unreachable!("B's draft is not A's")),
-                None
+                outcome_on_page(&a, &b, false, result, || unreachable!(
+                    "B's draft is not A's"
+                )),
+                OnPage::Elsewhere
             );
         }
-        // Back on the saved node, the outcome is treated as usual.
+        // On the saved node's draft, the outcome is treated as usual.
         for result in outcomes() {
+            assert_eq!(outcome_on_page(&a, &a, true, result.clone(), || true), {
+                let (reload, notice) = after_apply(result, || true);
+                OnPage::Draft(reload, notice)
+            });
+        }
+    }
+
+    /// The user saves node A (zebrad rejects the file), picks B, then picks A again while A's
+    /// zebrad starts with the restored file: A's draft is now its file as read on the way back,
+    /// not the one saved. The rollback holds no "Your draft is kept" over it, nor does any other
+    /// outcome treat it as the saved draft; the file is read again, since it may have been read
+    /// before the rollback put the previous one back.
+    #[test]
+    fn a_saves_outcome_stays_off_its_own_page_shown_again_with_another_draft() {
+        let a = (0, NodeId::new("zebrad-mainnet").unwrap());
+        for result in [
+            Ok(ApplyOutcome::Applied { restarted: true }),
+            Ok(ApplyOutcome::RolledBack {
+                error: "Configuration error: unknown field `bogus`".to_owned(),
+            }),
+            Err(apply_error(ApplyErrorKind::Conflict)),
+            Err(apply_error(ApplyErrorKind::Io)),
+        ] {
             assert_eq!(
-                outcome_on_page(&a, &a, result.clone(), || true),
-                Some(after_apply(result, || true))
+                outcome_on_page(&a, &a, false, result, || unreachable!(
+                    "the draft shown is not the one saved"
+                )),
+                OnPage::Reread
             );
         }
+        // Under another id (a rename), the page reads the file itself; the outcome stays off.
+        let renamed = (0, NodeId::new("zebrad-testnet").unwrap());
+        assert_eq!(
+            outcome_on_page(
+                &a,
+                &renamed,
+                true,
+                Ok(ApplyOutcome::Applied { restarted: true }),
+                || { unreachable!("the page reads the renamed node's file itself") }
+            ),
+            OnPage::Elsewhere
+        );
     }
 
     #[test]
