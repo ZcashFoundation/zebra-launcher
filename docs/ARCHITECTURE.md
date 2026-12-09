@@ -381,8 +381,8 @@ dropped. Each value has a snapshot command: `get_status`, `get_node_stats`,
 A hidden page shows nothing, so the ticks, the herd events and the log channels wait while
 it is hidden (`launcher_core::tick::Visibility`, a `watch<bool>` that is shown at start).
 The UI sets it
-with `set_ui_visible` on each `visibilitychange` and once at startup, one call at a time so
-two cannot arrive out of order. Zeal sets it too when it hides its window (to the tray, or
+with `set_ui_visible` on each `visibilitychange` and `window_shown` and once at startup, one
+call at a time so two cannot arrive out of order. Zeal sets it too when it hides its window (to the tray, or
 for the startup error) and shows it (`show_main_window`: the tray's Show, a second launch,
 the macOS dock), since a webview may not report that, and tells the UI with the
 `window_shown` event: `AppState.shown`, which gates what the UI asks for on a timer, is false
@@ -401,10 +401,14 @@ the jump in `seq` before them. A live line the ring already sent is not sent aga
 show with nothing held back sends and reads nothing. The UI also ends its log subscription
 while the page is hidden and subscribes again once it is shown; a subscription that reaches
 the backend before the show does sends its replay that way on show. The UI's 1 Hz clock
-(`AppState::now`, `PageClock`) stands still while `document.hidden`. Shown again, it waits
-for the tick the show asks for and moves with it, or after 2 s without one (the mock, a
-failed call): moved first, it would read the values from before the hide as old as the hide
-was long, and a node that is fine would read "RPC not answering" until the tick landed.
+(`AppState::now`, `PageClock`) stands still while `AppState.shown` is false: the page hidden
+by the webview, or the window hidden by Zeal, which a webview may not tell the page. Shown
+again, by either, it waits for the tick the show asks for and moves with it, or after 2 s
+without one (the mock, a failed call): moved first, it would read the values from before
+the hide as old as the hide was long, and a node that is fine would read "RPC not answering"
+until the tick landed. `set_ui_visible` carries `AppState.shown` too, from the page's
+`visibilitychange` and from Zeal's `window_shown`, so a stray `visibilitychange` while the
+window is in the tray does not start the ticks, and the last call has the state of now.
 
 At startup the UI listens first and then fetches the node list (`list_nodes`), then
 `get_machine_resources` and `get_update_info`, so no change falls between the two; each
@@ -423,7 +427,7 @@ next subscription asks only for the lines after the last one it took in (`subscr
 `since`, `Insights::next_seq`; `LogSubscription::from_seq` in the backend), so a show or a
 return to its page does not bring the whole ring again; the analysis takes in only lines with
 a `seq` above the last one it took in (`Insights::ingest`), so none counts twice. Once the
-list is in, the UI calls `set_ui_visible` with the page's state, which, shown, brings a tick
+list is in, the UI calls `set_ui_visible` with whether the page is shown, which, shown, brings a tick
 with every value. A status or a tick for a node the list has not brought yet is dropped;
 that node's snapshots cover it. A value that arrives while a snapshot request is in flight
 is newer than the snapshot, so the UI drops a node's snapshot once a `status` event or a

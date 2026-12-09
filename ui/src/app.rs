@@ -655,31 +655,40 @@ fn follow_first_node(
 /// How long a page shown again keeps its clock for the tick it asked for ([`PageClock`]).
 const SHOW_HOLD: Duration = Duration::from_secs(2);
 
-/// The 1 Hz clock, [`AppState::now`]. It stands still while the page is hidden, where moving it
-/// would only wake the pages' clock sites for no one; the backend sends no tick then either.
-/// Shown again, it waits for the tick that the show asks for, which brings every current value,
-/// or for [`SHOW_HOLD`] when none comes (the mock's ticks keep their own beat; a call may fail).
-/// Moved first, it would read the values from before the hide as that old: a node that is fine
-/// would read "RPC not answering" until the tick landed.
+/// The 1 Hz clock, [`AppState::now`]. It stands still while the page is hidden
+/// ([`AppState::shown`]: by the webview or by Zeal, which hides its window to the tray without
+/// every webview telling the page), where moving it would only wake the pages' clock sites for
+/// no one; the backend sends no tick then either. Shown again, it waits for the tick that the
+/// show asks for, which brings every current value, or for [`SHOW_HOLD`] when none comes (the
+/// mock's ticks keep their own beat; a call may fail). Moved first, it would read the values
+/// from before the hide as that old: a node that is fine would read "RPC not answering" until
+/// the tick landed.
 #[derive(Clone, Copy)]
 struct PageClock {
     now: RwSignal<SystemTime>,
+    /// Whether the page is shown: [`AppState::shown`], which [`ShownReports`] keeps.
+    shown: RwSignal<bool>,
     /// When the page was shown again, until a tick lands or [`SHOW_HOLD`] passes.
     shown_at: StoredValue<Option<SystemTime>>,
 }
 
 impl PageClock {
-    fn new(now: RwSignal<SystemTime>) -> Self {
+    fn new(now: RwSignal<SystemTime>, shown: RwSignal<bool>) -> Self {
         PageClock {
             now,
+            shown,
             shown_at: StoredValue::new(None),
         }
     }
 
+    fn hidden(self) -> bool {
+        !self.shown.get_untracked()
+    }
+
     /// The interval's step, each second: the time `now`, unless the page is hidden or waits for
     /// its tick. A wall clock stepped back since the show ends the wait.
-    fn second(self, page_hidden: bool, now: SystemTime) {
-        if page_hidden {
+    fn second(self, now: SystemTime) {
+        if self.hidden() {
             return;
         }
         let waiting = self.shown_at.get_value().is_some_and(|shown| {
@@ -692,9 +701,11 @@ impl PageClock {
         }
     }
 
-    /// The `visibilitychange` listener's step: shown at `now`, the clock waits for the tick.
-    fn changed(self, page_hidden: bool, now: SystemTime) {
-        if !page_hidden {
+    /// The step of a report that the page is shown or hidden (`visibilitychange`, or Zeal's
+    /// `window_shown`), once [`ShownReports`] took it: shown at `now`, the clock waits for the
+    /// tick.
+    fn changed(self, now: SystemTime) {
+        if !self.hidden() {
             self.shown_at.set_value(Some(now));
         }
     }
@@ -702,10 +713,10 @@ impl PageClock {
     /// A tick's step, once its values are applied: they are current at `now`, so a clock that
     /// waits for them moves. Otherwise the interval moves it: a move with every tick would wake
     /// the clock sites once more each 5 s.
-    fn ticked(self, page_hidden: bool, now: SystemTime) {
+    fn ticked(self, now: SystemTime) {
         let waiting = self.shown_at.get_value().is_some();
         self.shown_at.set_value(None);
-        if waiting && !page_hidden {
+        if waiting && !self.hidden() {
             self.now.set(now);
         }
     }
@@ -758,8 +769,11 @@ impl ShownReports {
     }
 }
 
-/// Tells the backend whether the page is shown (`set_ui_visible`), one call at a time, so two
-/// calls cannot reach it out of order and leave it thinking a shown page is hidden.
+/// Tells the backend whether the page is shown (`set_ui_visible`): [`AppState::shown`], which is
+/// false while Zeal hid its window whatever the page says, so a stray `visibilitychange` cannot
+/// start the ticks for a window in the tray. One call at a time, so two calls cannot reach it
+/// out of order and leave it thinking a shown page is hidden; each reads the state as it
+/// starts.
 #[derive(Clone, Copy)]
 struct VisibilityReports {
     /// Whether a call is in flight.
@@ -780,7 +794,8 @@ impl VisibilityReports {
     /// make one call, with the state as it is then.
     fn send(self, state: AppState) {
         if self.ask() {
-            spawn_local(self.run(page_hidden, async move |visible| {
+            let hidden = move || !state.shown.get_untracked();
+            spawn_local(self.run(hidden, async move |visible| {
                 let result = api::set_ui_visible(visible).await;
                 state.report("Telling Zeal whether the window is shown", result);
             }));
@@ -799,11 +814,11 @@ impl VisibilityReports {
     }
 
     /// Makes the calls [`Self::ask`] asked for, one at a time: `call` with whether the page is
-    /// shown, read from `page_hidden` as each call starts, until an answer finds no new ask.
-    async fn run(self, page_hidden: impl Fn() -> bool, call: impl AsyncFn(bool)) {
+    /// shown, read from `hidden` as each call starts, until an answer finds no new ask.
+    async fn run(self, hidden: impl Fn() -> bool, call: impl AsyncFn(bool)) {
         while self.asked.get_value() {
             self.asked.set_value(false);
-            call(!page_hidden()).await;
+            call(!hidden()).await;
         }
         self.sending.set_value(false);
     }
@@ -1106,22 +1121,29 @@ pub fn App() -> impl IntoView {
     // The clock and the backend's ticks and herd events stand still while the page is hidden
     // (the window minimized or hidden to the tray), where no one sees them. Shown again, the
     // backend sends a tick with every current value, and the clock moves with it.
-    let page_clock = PageClock::new(state.now);
+    let page_clock = PageClock::new(state.now, state.shown);
     set_interval(
-        move || page_clock.second(page_hidden(), clock::now()),
+        move || page_clock.second(clock::now()),
         Duration::from_secs(1),
     );
     let reports = VisibilityReports::new();
     let shown = ShownReports::new(state.shown);
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
-        page_clock.changed(page_hidden(), clock::now());
         shown.page(page_hidden());
+        page_clock.changed(clock::now());
         reports.send(state);
     });
     on_cleanup(move || visibility.remove());
+    // Zeal's own hides and shows: the backend follows them itself, and is told again what the
+    // page's state is now, since a `set_ui_visible` the page sent as the window changed may
+    // reach it after Zeal's own (a show brings a tick either way).
     spawn_local(async move {
         let result = api::on_window_shown(
-            move |window_shown| shown.window(window_shown, page_hidden()),
+            move |window_shown| {
+                shown.window(window_shown, page_hidden());
+                page_clock.changed(clock::now());
+                reports.send(state);
+            },
             state.payload_error(),
         )
         .await;
@@ -1177,7 +1199,7 @@ pub fn App() -> impl IntoView {
                             machine_seen.mark();
                         }
                         state.apply_tick(tick);
-                        page_clock.ticked(page_hidden(), clock::now());
+                        page_clock.ticked(clock::now());
                     },
                     state.payload_error(),
                 )
@@ -1552,7 +1574,13 @@ mod tests {
         let owner = Owner::new();
         owner.with(|| {
             let now = RwSignal::new(at(0));
-            let clock = PageClock::new(now);
+            let shown = RwSignal::new(true);
+            let clock = PageClock::new(now, shown);
+            // The page's own reports, as the `visibilitychange` listener applies them.
+            let page = |hidden: bool, at: SystemTime| {
+                shown.set(!hidden);
+                clock.changed(at);
+            };
             // A syncing node's line in the sidebar, at the clock's time.
             let summary = |stats: &NodeStats| {
                 let summary =
@@ -1562,57 +1590,97 @@ mod tests {
             let syncing = (Tone::Busy, "Syncing 50.0 %".to_owned());
 
             // Shown, each second reads the time.
-            clock.second(false, at(1_000));
-            clock.second(false, at(2_000));
+            clock.second(at(1_000));
+            clock.second(at(2_000));
             assert_eq!(now.get_untracked(), at(2_000));
             // The last tick before the hide.
             let before = stats(at(1_500));
 
             // Minimized: the event, then ten minutes of seconds, find the page hidden.
-            clock.changed(true, at(2_400));
+            page(true, at(2_400));
             for second in 3..=600 {
-                clock.second(true, at(second * 1_000));
+                clock.second(at(second * 1_000));
             }
             assert_eq!(now.get_untracked(), at(2_000), "still while hidden");
 
             // Shown again: until the tick lands, the values from before the hide are as old as
             // they were then, not ten minutes, so the node does not read "RPC not answering".
-            clock.changed(false, at(600_700));
+            page(false, at(600_700));
             assert_eq!(now.get_untracked(), at(2_000));
-            clock.second(false, at(601_000));
+            clock.second(at(601_000));
             assert_eq!(now.get_untracked(), at(2_000), "no tick yet");
             assert_eq!(summary(&before), syncing);
             // The tick brings the values of now, and the clock moves with it.
             let fresh = stats(at(600_900));
-            clock.ticked(false, at(601_050));
+            clock.ticked(at(601_050));
             assert_eq!(now.get_untracked(), at(601_050));
             assert_eq!(summary(&fresh), syncing);
-            clock.second(false, at(602_000));
+            clock.second(at(602_000));
             assert_eq!(now.get_untracked(), at(602_000));
             // A tick that no show waits for leaves the clock to the interval.
-            clock.ticked(false, at(602_200));
+            clock.ticked(at(602_200));
             assert_eq!(now.get_untracked(), at(602_000));
 
             // Shown again, but no tick comes (the mock's keep their own beat; a call failed):
             // the clock moves once SHOW_HOLD has passed.
-            clock.changed(true, at(602_400));
-            clock.second(true, at(603_000));
-            clock.changed(false, at(700_700));
-            clock.second(false, at(701_000));
-            clock.second(false, at(702_000));
+            page(true, at(602_400));
+            clock.second(at(603_000));
+            page(false, at(700_700));
+            clock.second(at(701_000));
+            clock.second(at(702_000));
             assert_eq!(now.get_untracked(), at(602_000));
-            clock.second(false, at(703_000));
+            clock.second(at(703_000));
             assert_eq!(now.get_untracked(), at(703_000));
 
             // A wall clock stepped back since the show ends the wait.
-            clock.changed(false, at(800_000));
-            clock.second(false, at(500_000));
+            page(false, at(800_000));
+            clock.second(at(500_000));
             assert_eq!(now.get_untracked(), at(500_000));
 
             // A tick while hidden (the mock's) leaves the clock still.
-            clock.changed(true, at(500_400));
-            clock.ticked(true, at(505_000));
+            page(true, at(500_400));
+            clock.ticked(at(505_000));
             assert_eq!(now.get_untracked(), at(500_000));
+        });
+    }
+
+    /// M3 review: the clock read only `document.hidden`, so on a webview that does not tell the
+    /// page when Zeal hides its window to the tray (the case `window_shown` exists for), it kept
+    /// moving every second, and every clock site with it, while no tick came; and a show from
+    /// the tray did not wait for its tick, so the values from before the hide read as old as
+    /// the hide was long. It now follows `AppState::shown`, Zeal's hides included.
+    #[test]
+    fn a_window_zeal_hid_stops_the_clock_and_its_show_waits_for_the_tick() {
+        let at = |millis: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
+        let owner = Owner::new();
+        owner.with(|| {
+            let now = RwSignal::new(at(0));
+            let shown = RwSignal::new(true);
+            let clock = PageClock::new(now, shown);
+            let reports = ShownReports::new(shown);
+            // As the `window_shown` handler: the report, then the clock's step.
+            let window = |window_shown: bool, at: SystemTime| {
+                reports.window(window_shown, false);
+                clock.changed(at);
+            };
+            clock.second(at(1_000));
+            assert_eq!(now.get_untracked(), at(1_000));
+
+            // Hidden to the tray; the page still says it is shown.
+            window(false, at(1_500));
+            for second in 2..=120 {
+                clock.second(at(second * 1_000));
+            }
+            assert_eq!(now.get_untracked(), at(1_000), "still while in the tray");
+
+            // Shown from the tray: the clock waits for the tick the show brings.
+            window(true, at(120_200));
+            clock.second(at(121_000));
+            assert_eq!(now.get_untracked(), at(1_000), "no tick yet");
+            clock.ticked(at(121_300));
+            assert_eq!(now.get_untracked(), at(121_300));
+            clock.second(at(122_000));
+            assert_eq!(now.get_untracked(), at(122_000));
         });
     }
 
