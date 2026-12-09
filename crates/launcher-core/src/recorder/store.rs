@@ -668,22 +668,58 @@ pub fn read_rows(path: &Path) -> io::Result<Vec<Row>> {
     read_jsonl(path)
 }
 
-/// The last line of `path` that parses as a `T`, read from the file's end.
-fn last_jsonl<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+/// The whole lines among the last `tail` bytes of `path`, and whether they are the whole file.
+fn tail_lines(path: &Path, tail: u64) -> io::Result<(Vec<Vec<u8>>, bool)> {
     let mut file = File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    let start = file.metadata()?.len().saturating_sub(tail);
     file.seek(SeekFrom::Start(start))?;
-    let mut tail = Vec::new();
-    file.take(TAIL_BYTES).read_to_end(&mut tail)?;
-    let mut lines: Vec<&[u8]> = tail.split(|byte| *byte == b'\n').collect();
+    let mut bytes = Vec::new();
+    file.take(tail).read_to_end(&mut bytes)?;
+    let mut lines: Vec<Vec<u8>> = bytes
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect();
     if start > 0 {
         // The tail starts inside a line.
         lines.remove(0);
     }
+    Ok((lines, start == 0))
+}
+
+/// The last line of `path` that parses as a `T`, read from the file's end.
+fn last_jsonl<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let (lines, _) = tail_lines(path, TAIL_BYTES)?;
     Ok(lines
-        .into_iter()
+        .iter()
         .rev()
         .find_map(|line| serde_json::from_slice(line).ok()))
+}
+
+/// The rows of a tier in `dir` taken at `since` or later, in the order they were stored. They
+/// are read from the ends of the tier's two newest files, at most `tail` bytes of each, so a
+/// row older than those bytes reach is left out: pick `tail` to hold the span asked for.
+pub fn recent_rows(dir: &Path, tier: Tier, since: u64, tail: u64) -> io::Result<Vec<Row>> {
+    let mut rows: Vec<Row> = Vec::new();
+    for path in tier_files(dir, tier)?.into_iter().rev().take(2) {
+        let (lines, whole) = match tail_lines(&path, tail) {
+            Ok(read) => read,
+            // Pruned since the listing.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let mut older: Vec<Row> = lines
+            .iter()
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect();
+        let reached = !whole || older.first().is_some_and(|row| row.t <= since);
+        older.append(&mut rows);
+        rows = older;
+        if reached {
+            break;
+        }
+    }
+    rows.retain(|row| row.t >= since);
+    Ok(rows)
 }
 
 /// A tier's files in `dir`, oldest first; a missing folder has none.

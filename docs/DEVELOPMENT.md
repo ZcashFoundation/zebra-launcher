@@ -324,7 +324,8 @@ so plain `cargo test` still needs no zebrad.
 
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
 four fake zebrads on Mainnet, wired the way the app wires them: the registry with production
-intervals, the computer's sampler, the herd, and a model of `src-tauri/src/bridge.rs` that
+intervals, the computer's sampler, the history recorder, the herd, and a model of
+`src-tauri/src/bridge.rs` that
 serializes every event and log batch the bridge would send to the UI (each node's status, a
 tick every 5 s with what changed of the nodes' statistics, details, metrics and resources, the
 computer's and Zeal's own row, the herd at most once a second per network, the node list, and

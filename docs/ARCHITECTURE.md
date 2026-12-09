@@ -42,7 +42,7 @@ kept as the historical design record; where the two differ, this file describes 
 | Path | Role |
 | --- | --- |
 | `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors), and the stored history's rows and the chart series built from them (`history`: rates with gaps, by-height lines, at most 720 points). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, paths, end-of-support and install kind. |
+| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, paths, end-of-support and install kind. |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
 | `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
 | `src-tauri` | Thin Tauri 2.12 app: commands, the `Channel` bridge, per-channel sidecar and offline documentation resources, tray, updater, exit flow, capabilities. |
@@ -654,7 +654,7 @@ window close --(close_to_tray && tray exists)--> hide; the nodes keep running, a
 Quit / ExitRequested -> prevent_exit -> wait for an update install that is replacing the
   launcher's files, capped at 120 s (no install begins any more) -> registry.shutdown():
   every node side by side, each within its own stop grace, capped at the longest
-  max(grace + 10 s, 70 s) -> exit
+  max(grace + 10 s, 70 s) -> the history recorder's flush, capped at 10 s -> exit
 Show / second launch (single-instance) / macOS dock -> show + focus the window
 second launch / macOS dock while quitting -> exit::restart: Zeal starts again after the exit
 ```
@@ -813,7 +813,22 @@ totals replace the sum; a member missing from readings and back within a minute 
 refuse an exiting process while it tears it down) had not left. On other platforms the hub and the machine sampler publish `None` and the dashboard's
 Resources card stays hidden.
 
-**Dashboard.** The UI keeps three histories since the launcher opened; nothing is persisted.
+**History.** The history recorder (`crates/launcher-core/src/recorder.rs`, RESOURCES.md, "The
+Recorder thread") is one OS thread, `zeal-recorder`, that every 10 s borrows every node's
+watches (`recorder::NodeFeed`), Zeal's row and the computer's, and stores one row of each,
+with lifetime counters, in tier files in the node's data folder (`<data>/zeal/history` and
+`<data>/zeal/machine` for Zeal and the computer), with `node.json` and `runs.jsonl` per
+series. `start` makes its std `mpsc` channel before the registry, whose hub
+(`RegistryConfig::recorder`) sends it each run's close (`RecMsg::RunClosed`, once per run,
+`exact` after the run's final reading, and before any sample of the next run) and the memory
+of every sample (`RecMsg::Memory`). The thread publishes `watch<Arc<Latest>>`: each series'
+row and its rows from 1 minute, 10 minutes and a day before, and since when a write has
+been failing. It appends its buffered rows every 60 s; the exit flow flushes it once the
+nodes stopped (`RecorderHandle::flush`: a last row, the closed runs, every file written and
+synced). `AppState::recorder` keeps its handle. Nothing in the UI reads the stored history
+yet.
+
+**Dashboard.** The UI keeps three histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
 monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
 was asked for (up to 4 h of the Dashboard's asks every 15 s; a sample takes the counts of the

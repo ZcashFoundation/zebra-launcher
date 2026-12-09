@@ -359,8 +359,8 @@ Windows needs none of this: the job keeps the totals.
 | File | What it holds |
 | --- | --- |
 | `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `ExitIo`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (60 s). |
-| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub`, `HubHandle::register` and `Registration::track` (`HubHandle::track` for a node without final readings), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; the pure filter of Zeal's reading (`without_nodes`). |
-| `registry.rs` | `RegistryConfig.reader` (this platform's by default) and `RegistryConfig.hub`; `spawn` starts a hub when none is given; `RegistryHandle::hub`. |
+| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub` and `spawn_hub_with` (with the history Recorder's sender), `HubHandle::register` and `Registration::track` (`HubHandle::track` for a node without final readings), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; each run's close and every sample's memory to the Recorder; the pure filter of Zeal's reading (`without_nodes`). |
+| `registry.rs` | `RegistryConfig.reader` (this platform's by default), `RegistryConfig.hub` and `RegistryConfig.recorder`; `spawn` starts a hub when none is given, with the Recorder's sender; `RegistryHandle::hub`. |
 | `runtime.rs` | `spawn` registers the node on the hub with its spec watch, gives the registration's `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
@@ -372,7 +372,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk): `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, and the readers `read_rows`, `tier_files` and `newest_row`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`). `series.rs`: each series' rows, rings and runs. `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, and the readers `read_rows`, `tier_files`, `newest_row` and `recent_rows`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -541,6 +541,19 @@ impl FinalReadings {
    `a_renamed_first_nodes_resource_warnings_name_its_new_id` checks it. The node's other
    actors follow its spec the same way (docs/ARCHITECTURE.md, "Launcher lines"). Zeal's own lines go
    in no span, so they reach the launcher's log. The hub logs in no span of its caller.
+10. **The history Recorder.** With the Recorder's sender (`spawn_hub_with`, which
+    `registry::spawn` calls with `RegistryConfig::recorder`), the hub tells the
+    [Recorder](#the-recorder-thread) of each node's runs:
+    - `RecMsg::RunClosed { node, run, spawned_at, totals, exact }`, once per run, with the
+      run's last published sample as `totals`. `exact: true` once its final reading is
+      published, before the ack; `exact: false` when the run ends without one: its probe
+      changes or closes first, the final read fails, the platform takes none, the node is
+      dropped or the hub ends. It is sent before any reading of the node's next run is
+      published, so the Recorder, which reads its channel after the samples, finds the close
+      of a run before any sample of the next one. Zeal's own row has no runs to close.
+    - `RecMsg::Memory`, after each read that publishes samples (a tick, a new run's first
+      read, a final reading): the memory of each, so the Recorder's `mx` is the highest of
+      every 5 s sample, not only of those it borrows every 10 s.
 
 **One task for all nodes.** The actor waits on each node's probe, and on the receivers of
 its samples, without a task per node. Each node keeps one boxed future that owns clones of
@@ -556,8 +569,8 @@ it wakes.
 ### Zeal's own row
 
 The hub also measures Zeal itself, so Zeal's cost can be set beside the nodes'.
-`HubHandle::zeal()` returns its `watch<Option<NodeResources>>`. Nothing reads it yet: the
-bridge's tick and the history recorder will.
+`HubHandle::zeal()` returns its `watch<Option<NodeResources>>`. The bridge's tick carries it,
+and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
 
 - **Probe.** `spawn_hub` tracks Zeal before any node, as run 0 of `std::process::id()`,
   dated at the hub's start. Zeal is read at once, then on every tick in the same `trees`
@@ -700,9 +713,9 @@ impl MachineSampler {
 
 `recorder/store.rs` keeps the history of each node, of Zeal and of the computer on disk, as
 `launcher_types::history::Row`s. A row's counters are lifetime totals, so what was used over
-any window is one row minus another. Nothing records into it yet: the recorder thread, a
-row every 10 s for every series, comes next, and the UI's histories stay in its memory until
-then.
+any window is one row minus another. [The Recorder thread](#the-recorder-thread) takes a row
+of every series every 10 s; the UI's histories stay in its memory until it reads the stored
+rows.
 
 | Series | Folder | `node.json` and `runs.jsonl` |
 | --- | --- | --- |
@@ -741,6 +754,74 @@ then.
   so no counter goes back. A run `node.json` still holds open is closed with a line built
   from that row and marked `exact: false`, unless its line was written before the crash.
   The crash loses the rows not flushed yet and the coarse rows still open.
+
+#### The Recorder thread
+
+`recorder.rs` runs one OS thread, `zeal-recorder`, that owns every series' files and
+publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
+
+- **Wiring** (`start` in `src-tauri/src/lib.rs`, and the footprint test): `recorder::channel()`
+  makes the std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
+  registry's hub can hold it. After the registry and the machine sampler, `recorder::spawn`
+  starts the thread on the receiver with `Sources::of(&registry, machine)`: the node list
+  (a `NodeFeed` per node, made from its handle every tick), the hub's row of Zeal and the
+  computer's samples. `AppState::recorder` keeps the `RecorderHandle`.
+- **The loop.** The thread waits on `recv_timeout` until its next tick, every 10 s
+  (`recorder::EVERY`), the first at once, and keeps the messages that come meanwhile.
+- **Each tick:**
+  1. It borrows every node's probe, status, statistics, details, samples (`resources` and
+     `ended`), metrics and request counter, Zeal's row and the computer's.
+  2. It takes the kept messages and those still in the channel: after the borrow, since a
+     borrowed sample of a node's next run then always finds the hub's close of the run
+     before it.
+  3. It builds one `Row` per series. A node's counters are its base (the lifetime totals
+     before its open run, in `node.json`) plus that run's own: CPU, read and written from the
+     run's samples, up seconds on the wall clock from its spawn, the network bytes from its
+     metrics page (`zcash_net_{in,out}_bytes_total`, taken only from a page read after the
+     run's spawn), and Zeal's requests from `NodeHandle.requests`. `up` is whether the probe
+     names a run. `m`, `f` and `th` come from the live run's sample, and `mx` is the most
+     memory of every sample the hub sent since the last row. Zeal's row counts from its
+     base plus this session's, and the computer's busy CPU-seconds add up the busy cores over
+     the time between its samples (not across a gap of more than 3 ticks). The state size
+     (`d`) stays empty for now.
+  4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
+     both filled from the files when the series opens, and buffers it for the tiers. The
+     buffers are appended every 6 ticks (60 s), and the tier files past their retention or
+     over the cap are pruned every 10 minutes.
+  5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
+     day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
+     writes, for an alert.
+- **A node's runs.** A run opens with the first sample the hub publishes of it:
+  `node.json` notes it, with the height the node last had. It closes when the hub's
+  `RunClosed` came and the probe moved on (at once when a newer run's sample shows): its
+  totals, which never fall below what its samples showed, join the base, and its line,
+  with the exit class and code of the supervisor's status, goes to `runs.jsonl`. From the
+  `RunClosed` on, the run's counters stay as they are, so the row does not move when they
+  join the base. A close of a run no sample of reached the Recorder counts that run at once;
+  a duplicate, or a close of a run older than the one counted, is ignored. A run whose
+  probe moved on and whose close has not come within 3 ticks (a hub with no sender) is
+  closed with the last counters seen, `exact: false`.
+- **Zeal's series** has one run per session of Zeal, from the hub's row; the flush at exit
+  closes it with `exact: true`, and after a crash the next start closes it with
+  `exact: false`. **The computer's** has no runs.
+- **Exit.** Once the nodes stopped, the exit flow calls `RecorderHandle::flush`, which sends
+  `RecMsg::Flush` and waits at most 10 s (`FLUSH_WAIT`). The thread takes a last row of
+  every series, closes the runs whose probe moved on and Zeal's, writes the coarse rows still
+  open, appends and syncs every file, answers and ends.
+- **Failures.** A series whose files cannot be opened records nothing and is tried again
+  every tick. A failed write (open, append, `node.json`, `runs.jsonl`) is logged once per
+  streak for each series (`logfile::FailureStreak`), and a run whose line could not be
+  written stays open and is closed again next tick, so its totals join the base once.
+- **Nodes that leave the list** are dropped without a write, since a removal may be
+  deleting their folders: their rows not flushed yet are lost, and a run left open is
+  closed when their history is opened again.
+- **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
+  tick; counters never fall across runs, closes and their races; the hub closes each run
+  once and before the next run's readings; `mx` is the highest of the hub's samples;
+  `Latest`'s rows from a minute, 10 minutes and a day before after a restart; one warning per
+  streak of failed writes; and a crash: the test binary runs itself as a child that records
+  a running node, is killed with `SIGKILL` after two ticks, and a Recorder started on the
+  same folder lowers no counter and writes one `exact: false` line to `runs.jsonl`.
 
 ## Types
 

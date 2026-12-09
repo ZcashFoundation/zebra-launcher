@@ -46,6 +46,15 @@
 //!   on every tick with the nodes. Its reading leaves out the trees of the nodes, which have
 //!   rows of their own, and the CPU time of the children Zeal reaped ([`without_nodes`]). Its
 //!   first sample has no rate. On Windows it is not measured.
+//! - The history Recorder (`crate::recorder`), when the hub has its sender: once per run of a
+//!   node, the hub sends [`RecMsg::RunClosed`] with the run's last sample. `exact` is true
+//!   after the run's final reading, and false when the run ends without one (the probe
+//!   changed first, the final read failed, or the platform takes none). It is sent before the
+//!   hub publishes any reading of the node's next run, so the Recorder, which reads the
+//!   channel after the samples, finds a run's close before any sample of the next run, and
+//!   no lifetime counter of its falls. After each read that publishes
+//!   samples, the hub sends their memory in one [`RecMsg::Memory`], so the Recorder's `mx` is
+//!   the highest of every sample, not only of those it borrows every 10 s.
 
 #[cfg(not(windows))]
 use std::time::{Instant, SystemTime};
@@ -68,7 +77,12 @@ use tokio::{
 use super::{
     Denied, ExitIo, Identity, Reader, TreeReading, TreeRequest, fold::Fold, log_denied, platform,
 };
-use crate::{log_span, nodes::NodeSpec, process::TreeProbe};
+use crate::{
+    log_span,
+    nodes::NodeSpec,
+    process::TreeProbe,
+    recorder::{MemoryReading, RecMsg, RecorderSender, Whose},
+};
 
 /// Every how many ticks the hub asks for the open files: every 30 s at the 5 s interval.
 /// Listing a member's `fd` folder reads an entry per open file, and the count moves slowly.
@@ -83,7 +97,17 @@ const FINAL_REQUESTS: usize = 2;
 /// runtime. The hub runs until the platform proves unsupported, or until every handle and
 /// every tracked node is gone, Zeal's row counting as tracked while a receiver of it lives.
 pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
-    start(reader, every, own_probe())
+    spawn_hub_with(reader, every, None)
+}
+
+/// [`spawn_hub`], which also tells `recorder`, when it is set, of each node's closed runs and
+/// of the memory it reads ([`RecMsg::RunClosed`], [`RecMsg::Memory`]).
+pub fn spawn_hub_with(
+    reader: Arc<dyn Reader>,
+    every: Duration,
+    recorder: Option<RecorderSender>,
+) -> HubHandle {
+    start(reader, every, own_probe(), recorder)
 }
 
 /// Zeal's own process as the hub reads it: this process, as run 0, from now. On Windows,
@@ -105,7 +129,12 @@ fn own_probe() -> Option<TreeProbe> {
 }
 
 /// Starts the hub, reading the process of `own` as Zeal's row when it is set.
-fn start(reader: Arc<dyn Reader>, every: Duration, own: Option<TreeProbe>) -> HubHandle {
+fn start(
+    reader: Arc<dyn Reader>,
+    every: Duration,
+    own: Option<TreeProbe>,
+    recorder: Option<RecorderSender>,
+) -> HubHandle {
     // Unbounded, so `track` needs no await: each node's runtime tracks its node once, and the
     // actor takes each track as it comes, so at most MAX_NODES + 1 (the nodes and Zeal) wait.
     let (cmds, rx) = mpsc::unbounded_channel();
@@ -127,6 +156,8 @@ fn start(reader: Arc<dyn Reader>, every: Duration, own: Option<TreeProbe>) -> Hu
         every,
         nodes: Vec::new(),
         ticks: 0,
+        recorder,
+        memory: Vec::new(),
     };
     tokio::spawn(hub.run(rx));
     HubHandle { cmds, zeal }
@@ -294,6 +325,14 @@ impl Who {
         matches!(self, Who::Zeal { .. })
     }
 
+    /// Whose series the Recorder files it in: a node's by its id as it is now.
+    fn whose(&self) -> Whose {
+        match self {
+            Who::Node(spec) => Whose::Node(spec.borrow().id.clone()),
+            Who::Zeal { .. } => Whose::Zeal,
+        }
+    }
+
     /// The span of a line about it: a node's, built from its spec as it is now. Zeal's lines
     /// go in none, so they reach the launcher's log.
     fn span(&self) -> tracing::Span {
@@ -322,6 +361,10 @@ struct Hub {
     nodes: Vec<Node>,
     /// The ticks so far, which pick the ones that count the open files.
     ticks: u64,
+    /// Where each node's closed runs and the memory read go, when Zeal records its history.
+    recorder: Option<RecorderSender>,
+    /// The memory of the samples published since the last [`RecMsg::Memory`].
+    memory: Vec<MemoryReading>,
 }
 
 /// A tracked node, or Zeal's own process.
@@ -351,6 +394,10 @@ struct Run {
     stopped: bool,
     /// Its final reading was asked for: no other is taken.
     closed: bool,
+    /// Its final reading was folded and published.
+    final_taken: bool,
+    /// The Recorder was told the run is closed ([`Hub::report_closed`]): it is told once.
+    reported: bool,
     /// When the read of its last folded reading started, on the hub's clock.
     read_at: Option<tokio::time::Instant>,
 }
@@ -363,6 +410,8 @@ impl Run {
             warned: false,
             stopped: false,
             closed: false,
+            final_taken: false,
+            reported: false,
             read_at: None,
         }
     }
@@ -574,13 +623,16 @@ impl Hub {
                     Wake::Probe => self.follow(i).await,
                     Wake::Final(request) => self.close(i, request).await,
                     Wake::Gone => {
+                        self.report_closed(i, false);
                         self.nodes.swap_remove(i);
                         Ok(())
                     }
                 },
             };
             if next.is_err() {
-                for node in &self.nodes {
+                for i in 0..self.nodes.len() {
+                    self.report_closed(i, false);
+                    let node = &self.nodes[i];
                     publish(&node.tx, &node.ended, None);
                 }
                 return;
@@ -593,20 +645,70 @@ impl Hub {
 
     /// Follows node `i`'s probe: `None` ends its run, and a new run gets a new fold and is
     /// read at once.
+    /// The run that ends is reported to the Recorder first, unless it was already.
     async fn follow(&mut self, i: usize) -> Result<(), Unsupported> {
-        let node = &mut self.nodes[i];
-        let probe = node.probe.borrow_and_update().clone();
+        let probe = self.nodes[i].probe.borrow_and_update().clone();
+        let current = self.nodes[i].run.as_ref().map(|run| run.probe.run);
         match probe {
             None => {
+                self.report_closed(i, false);
+                let node = &mut self.nodes[i];
                 node.run = None;
                 publish(&node.tx, &node.ended, None);
                 Ok(())
             }
-            Some(probe) if node.run.as_ref().map(|run| run.probe.run) == Some(probe.run) => Ok(()),
+            Some(probe) if current == Some(probe.run) => Ok(()),
             Some(probe) => {
-                node.run = Some(Run::new(probe));
+                self.report_closed(i, false);
+                self.nodes[i].run = Some(Run::new(probe));
                 self.read(&[i], true).await
             }
+        }
+    }
+
+    /// Tells the Recorder, once, that node `i`'s run is closed, with its last sample: `exact`
+    /// after its final reading. Zeal's own row has no runs to close.
+    fn report_closed(&mut self, i: usize, exact: bool) {
+        let node = &mut self.nodes[i];
+        let Who::Node(spec) = &node.who else {
+            return;
+        };
+        let Some(run) = node.run.as_mut().filter(|run| !run.reported) else {
+            return;
+        };
+        run.reported = true;
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let number = run.probe.run;
+        // The run's newest sample, or its last one if it was withdrawn already.
+        let totals = [&node.tx, &node.ended]
+            .into_iter()
+            .find_map(|samples| {
+                samples
+                    .borrow()
+                    .clone()
+                    .filter(|sample| sample.run == number)
+            })
+            .map(Box::new);
+        // A Recorder that has ended takes nothing more.
+        let _ = recorder.send(RecMsg::RunClosed {
+            node: spec.borrow().id.clone(),
+            run: number,
+            spawned_at: run.probe.spawned_at,
+            totals,
+            exact,
+        });
+    }
+
+    /// Sends the memory of the samples published since the last call, if any.
+    fn send_memory(&mut self) {
+        if self.memory.is_empty() {
+            return;
+        }
+        let memory = std::mem::take(&mut self.memory);
+        if let Some(recorder) = &self.recorder {
+            let _ = recorder.send(RecMsg::Memory(memory));
         }
     }
 
@@ -617,6 +719,15 @@ impl Hub {
     async fn close(&mut self, i: usize, request: FinalReq) -> Result<(), Unsupported> {
         let FinalReq { run, io, ack } = request;
         let result = self.read_final(i, run, io).await;
+        // Before the answer, which lets the supervisor reap the run and move on.
+        if self.nodes[i]
+            .run
+            .as_ref()
+            .is_some_and(|state| state.probe.run == run && state.final_taken)
+        {
+            self.report_closed(i, true);
+        }
+        self.send_memory();
         let _ = ack.send(());
         result
     }
@@ -633,8 +744,10 @@ impl Hub {
         };
         if node.run.as_ref().map(|run| run.probe.run) != Some(run) {
             // The run ended before the hub followed its probe: its final reading is its first.
-            node.run = Some(Run::new(probe));
+            self.report_closed(i, false);
+            self.nodes[i].run = Some(Run::new(probe));
         }
+        let node = &mut self.nodes[i];
         let Some(state) = node.run.as_mut().filter(|state| !state.closed) else {
             return Ok(());
         };
@@ -677,6 +790,22 @@ impl Hub {
         }
         let started = tokio::time::Instant::now();
         let trees = requests.len();
+        let result = self
+            .read_due(&due, requests, descriptors, started, trees)
+            .await;
+        self.send_memory();
+        result
+    }
+
+    /// [`Self::read`]'s call for `requests`, the runs of the nodes `due`, and its folds.
+    async fn read_due(
+        &mut self,
+        due: &[usize],
+        requests: Vec<TreeRequest>,
+        descriptors: bool,
+        started: tokio::time::Instant,
+        trees: usize,
+    ) -> Result<(), Unsupported> {
         match read_trees(&self.reader, requests).await {
             Ok(readings) => {
                 tracing::debug!(
@@ -691,7 +820,7 @@ impl Hub {
             // A panic in the reader is a bug, which the panic hook has logged. Each node is
             // read alone, to stop only the one whose tree it was on.
             Err(_) if due.len() > 1 => {
-                for &i in &due {
+                for &i in due {
                     let Some(request) = self.nodes[i].request(descriptors) else {
                         continue;
                     };
@@ -707,7 +836,7 @@ impl Hub {
                 }
             }
             Err(_) => {
-                for &i in &due {
+                for &i in due {
                     self.take(i, None, started, Kind::Sample)?;
                 }
             }
@@ -768,8 +897,16 @@ impl Hub {
                 if matches!(kind, Kind::Final(_)) && just_read {
                     sample.cpu_cores = node.tx.borrow().as_ref().and_then(|last| last.cpu_cores);
                 }
+                if self.recorder.is_some() {
+                    self.memory.push(MemoryReading {
+                        whose: node.who.whose(),
+                        run: sample.run,
+                        bytes: sample.memory_bytes,
+                    });
+                }
                 publish(&node.tx, &node.ended, Some(sample));
                 run.read_at = Some(started);
+                run.final_taken |= matches!(kind, Kind::Final(_));
             }
             Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
                 tracing::debug!(%err, "the nodes' resources are not read on this platform");
@@ -955,7 +1092,7 @@ mod tests {
 
     /// A hub without Zeal's row: the fake answers only the nodes' requests.
     fn nodes_only(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
-        start(reader, every, None)
+        start(reader, every, None, None)
     }
 
     fn probe(pid: u32, run: u64) -> TreeProbe {
@@ -1589,7 +1726,7 @@ mod tests {
                 Ok(reading)
             }
         });
-        let hub = start(reader, EVERY, Some(probe(10, 0)));
+        let hub = start(reader, EVERY, Some(probe(10, 0)), None);
         let mut zeal = hub.zeal();
         let first = next(&mut zeal).await.expect("Zeal's first sample");
         assert_eq!(first.run, 0);

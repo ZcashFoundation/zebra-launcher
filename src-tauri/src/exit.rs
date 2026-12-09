@@ -3,8 +3,9 @@
 //! On [`RunEvent::ExitRequested`] the exit is prevented, an update install
 //! that is replacing the launcher's files is waited for (and none begins any
 //! more), every node's supervisor is shut down side by side (graceful stop,
-//! then kill after that node's grace period) with an overall cap, and the app
-//! exits again with the requested code. The second request
+//! then kill after that node's grace period) with an overall cap, the history
+//! recorder writes and syncs its files, and the app exits again with the
+//! requested code. The second request
 //! passes through because the guard records that the shutdown finished.
 //! [`RunEvent::Exit`] is the last resort when the event loop ends before
 //! that (on macOS, Cmd+Q and the Dock's Quit always do): it blocks the main
@@ -29,6 +30,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use launcher_core::{
     exit::{Ending, OnExitRequest, OnLoopEnd, OnRestart, Relaunch},
+    recorder,
     updates::UpdaterHandle,
 };
 use tauri::{AppHandle, Manager, RunEvent, Runtime, WindowEvent};
@@ -185,7 +187,9 @@ fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
 
 /// Waits for an update install under way, up to `install_cap`, and keeps any
 /// other from beginning, then stops every node and its supervisor, giving up
-/// after the nodes' cap.
+/// after the nodes' cap, then has the history recorder take its last rows and
+/// write and sync its files ([`recorder::RecorderHandle::flush`], at most
+/// [`recorder::FLUSH_WAIT`]).
 ///
 /// The nodes' cap is the longest of the supervisors' (they stop side by
 /// side): each grace is fixed at launch, while the settings may have changed
@@ -209,5 +213,12 @@ async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>, install_cap
             cap_secs = cap.as_secs(),
             "the nodes did not stop in time; exiting anyway"
         ),
+    }
+    // After the nodes, so their runs' ends are in the history.
+    if !state.recorder.flush().await {
+        tracing::warn!(
+            wait_secs = recorder::FLUSH_WAIT.as_secs(),
+            "the history recorder did not write its files in time; up to a minute of history may be lost"
+        );
     }
 }

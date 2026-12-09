@@ -15,6 +15,7 @@ use launcher_core::{
     herd::HerdHandle,
     instance::InstanceLock,
     paths::Paths,
+    recorder::RecorderHandle,
     registry::{NodeHandle, RegistryHandle},
     settings::SettingsHandle,
 };
@@ -40,6 +41,9 @@ pub struct AppState {
     pub zeal: watch::Receiver<Option<NodeResources>>,
     /// Each network's herd: whether the nodes agree on one chain.
     pub herd: HerdHandle,
+    /// The history recorder: a row of every node, of Zeal and of the computer every 10 s.
+    /// The exit flow flushes it once the nodes stopped.
+    pub recorder: RecorderHandle,
     /// Makes the exit flow run once.
     pub exit: Arc<ExitGuard>,
     /// Set once the tray icon exists, so closing the window may hide it
@@ -56,6 +60,8 @@ pub struct AppState {
 
 impl AppState {
     /// Bundles the handles. Zeal's row comes from the registry's hub.
+    // One argument per handle `start` makes, in the order it makes them.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         paths: Paths,
         registry: RegistryHandle,
@@ -63,6 +69,7 @@ impl AppState {
         sizes: Arc<SizeCache>,
         machine: watch::Receiver<Option<MachineResources>>,
         herd: HerdHandle,
+        recorder: RecorderHandle,
         instance: Option<InstanceLock>,
     ) -> Self {
         let zeal = registry.hub().zeal();
@@ -73,6 +80,7 @@ impl AppState {
             machine,
             zeal,
             herd,
+            recorder,
             exit: Arc::new(ExitGuard::default()),
             tray_ready: Arc::new(AtomicBool::new(false)),
             sizes,

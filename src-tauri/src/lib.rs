@@ -6,8 +6,8 @@
 //! first node, load the settings and the node list, start the node registry
 //! (each node's supervisor, RPC monitor and metrics poller, with its managed
 //! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
-//! every node's process tree) and the computer's
-//! sampler, forward their state to the UI (each change of the node list and
+//! every node's process tree), the computer's sampler and the history
+//! recorder, forward their state to the UI (each change of the node list and
 //! of a node's status at once, the other values in a tick every 5 s; see
 //! [`bridge`]), and start the nodes that start at launch. Quitting stops
 //! every node first; see [`exit`].
@@ -30,6 +30,7 @@ use launcher_core::{
     herd::HerdConfig,
     instance::{self, ClaimError},
     pidfile::StaleProcess,
+    recorder::{self, RecorderConfig, Sources},
     registry::{self, NodeHandle, RegistryConfig, StartError},
     resources::MachineSampler,
     runtime,
@@ -59,6 +60,8 @@ enum StartupError {
     Settings(#[from] launcher_core::settings::SettingsError),
     #[error("could not start the nodes' supervisors: {0}")]
     Supervisor(#[from] std::io::Error),
+    #[error("could not start the history recorder: {0}")]
+    Recorder(std::io::Error),
 }
 
 impl StartupError {
@@ -329,6 +332,9 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         supervisor.command.shutdown_on_stdin_close = stdin_close;
     }));
     config.sizes = sizes.clone();
+    // Made first, so the registry's hub can tell the recorder of each run's end.
+    let (recorder_tx, recorder_rx) = recorder::channel();
+    config.recorder = Some(recorder_tx.clone());
     let registry = registry::spawn(config, settings.clone())?;
     // From here on the launcher's own events show in the Logs tab too.
     if let Some(notes) = notes {
@@ -337,10 +343,17 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // Each node's runtime samples its own process tree; the computer is the
     // app's, with the volumes of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
+    // A row of every node, of Zeal and of the computer every 10 s, on disk.
+    let recorder = recorder::spawn(
+        RecorderConfig::new(paths.clone()),
+        (recorder_tx, recorder_rx),
+        Sources::of(&registry, machine.clone()),
+    )
+    .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
     Ok(AppState::new(
-        paths, registry, settings, sizes, machine, herd, instance,
+        paths, registry, settings, sizes, machine, herd, recorder, instance,
     ))
 }
 

@@ -56,6 +56,7 @@ use crate::{
     paths::{NodePaths, Paths},
     pidfile,
     process::Spawner,
+    recorder::RecorderSender,
     resources::{self, HubHandle, Reader},
     rpc::{RpcClient, RpcError},
     runtime::{self, NodeActors},
@@ -106,6 +107,9 @@ pub struct RegistryConfig {
     /// The hub that samples every node's process tree. `None` has [`spawn`] start one with
     /// `reader`, every `resource_interval`.
     pub hub: Option<HubHandle>,
+    /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
+    /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
+    pub recorder: Option<RecorderSender>,
     /// Whether another program holds a port, for a new node's ports.
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
@@ -134,6 +138,7 @@ impl RegistryConfig {
             resource_interval: resources::INTERVAL,
             reader: resources::platform_reader(),
             hub: None,
+            recorder: None,
             port_in_use: Arc::new(port_in_use),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
@@ -596,7 +601,11 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let (events_tx, events_rx) = mpsc::channel(64);
     let hub = config.hub.clone().unwrap_or_else(|| {
-        resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval)
+        resources::spawn_hub_with(
+            Arc::clone(&config.reader),
+            config.resource_interval,
+            config.recorder.clone(),
+        )
     });
     let spawner = Spawner::new(tokio::runtime::Handle::current())?;
     let mut actor = Actor {

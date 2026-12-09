@@ -1,8 +1,9 @@
 //! Zeal's own footprint while it runs four fake zebrads, wired the way the app's `start`
 //! (`src-tauri/src/lib.rs`) wires them: the registry with production intervals, the
-//! computer's sampler and the herd, plus a model of `src-tauri/src/bridge.rs` that serializes
-//! every event, tick and log batch the bridge would send and counts them. This test process stands
-//! in for Zeal's backend: its CPU, memory, threads and I/O are the figures, and the nodes are
+//! computer's sampler, the history recorder and the herd, plus a model of
+//! `src-tauri/src/bridge.rs` that serializes every event, tick and log batch the bridge would
+//! send and counts them. This test process stands in for Zeal's backend: its CPU, memory,
+//! threads and I/O are the figures, the recorder's history files included, and the nodes are
 //! its children.
 //!
 //! Linux only, and ignored by default: it runs for minutes. docs/DEVELOPMENT.md (Footprint)
@@ -26,6 +27,7 @@ use launcher_core::{
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
     paths::Paths,
+    recorder::{self, RecorderConfig, Sources},
     registry::{self, LogTurn, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
     rpc::RpcClient,
@@ -155,9 +157,17 @@ async fn measure(reads: TreeReads) {
         supervisor.command.env.extend(fake_env.iter().cloned());
         supervisor.stop_grace = Duration::from_secs(3);
     }));
+    let (recorder_tx, recorder_rx) = recorder::channel();
+    config.recorder = Some(recorder_tx.clone());
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     // As `start` in src-tauri/src/lib.rs.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
+    let recorder = recorder::spawn(
+        RecorderConfig::new(paths.clone()),
+        (recorder_tx, recorder_rx),
+        Sources::of(&registry, machine.clone()),
+    )
+    .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());
     let ipc = Arc::new(Ipc::default());
     bridge(&ipc, &registry, machine, &herd);
@@ -230,6 +240,8 @@ async fn measure(reads: TreeReads) {
     println!("{text}");
     let problems = problems(&t0, &t1, &figures, ipc.failures.load(Ordering::Relaxed));
     within_limit(STOP_LIMIT, "stopping the nodes", registry.shutdown()).await;
+    // As the app's exit path.
+    assert!(recorder.flush().await, "the recorder writes its files");
     let out = std::env::var_os("ZEAL_FOOTPRINT_OUT").map(from_root);
     if let Err(err) = append_report(&text, &problems, out.as_deref()) {
         panic!("{err}");
