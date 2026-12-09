@@ -344,7 +344,9 @@ A sidebar replaces the top tab bar once there is more than one node:
   add-node dialog starts on the network shown, and a node added on the other network takes
   the window there.
 - The sidebar lists the network's nodes with a status dot and one fact (sync percentage,
-  "at tip", "serving", "stopped"). Under 900 px it folds to a rail of dots.
+  "at tip", "serving", "stopped", or "no answer" once a running node's RPC has been quiet for
+  30 s, a problem after 5 min, like the dashboard's verdict). Under 900 px it folds to a rail
+  of dots.
 - A node's page has tabs scoped to it (Dashboard, Logs, Docs, Configure) plus Node
   settings (name, autostart, stop grace, data folder, ports, binary, remove). Docs offers
   Book, Config and Changes for that node's fixed channel in a sandboxed, light/dark local
