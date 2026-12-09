@@ -251,10 +251,22 @@ The root's identity is checked once, at the run's first reading: btime +
 starttime ÷ CLK_TCK must be within 5 s of the spawn time. After that the root is known by
 (pid, starttime).
 
+**Boot time.** The kernel derives `/proc/stat`'s btime from the wall clock, so a clock step
+moves it. The reader reads btime once, when it is made, and dates every member's
+`started_at` from that value (if it cannot be read then, each scan reads its own), so a
+step never moves a member's start. The UI's per-process rates match a process by pid and
+start: a moved start would make a process look new for one sample, rated by its lifetime
+total. The root check is the exception: the supervisor
+dates the spawn on the wall clock as it reads at the spawn, so a run whose root is still
+unknown is checked against btime as it reads at that scan. With the stored value, no run
+started after a step would find its root.
+
 **Cost.** The scan reads one `stat` per process on the computer. A Python scan of 146
 processes took 0.84 ms. A Rust scan of a few hundred should take under 5 ms (unconfirmed;
 phase 2 logs each tick's time). If hosts with thousands of processes prove slow, the
-fallback is a full scan every 30 s and reads of known members in between.
+fallback is a full scan every 30 s and reads of known members in between. `Reader::trees`
+reads several trees from one scan, so a tick's cost does not grow with the number of nodes;
+the node samplers still call `tree`, one scan each.
 
 `/proc/<pid>/task/<tid>/children` is not used: proc_tid_children(5) says it is reliable
 only when the children are frozen.
@@ -340,10 +352,10 @@ Windows needs none of this: the job keeps the totals.
 
 | File | What it holds |
 | --- | --- |
-| `resources.rs` | `ResourceSampler` (one per node), `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
+| `resources.rs` | `ResourceSampler` (one per node), `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks. Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. |
+| `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
@@ -509,7 +521,8 @@ impl MachineSampler {
   - A slow or failing read of one node never delays another.
   - Tests stay per node.
 
-  The cost: on Linux, one `/proc` scan per node per tick, about a millisecond each. The
+  The cost: on Linux, one `/proc` scan per node per tick, about a millisecond each, since
+  each sampler calls `tree` on its own (`Reader::trees` can serve them all from one scan). The
   samplers' ticks are not aligned; the overview absorbs that by using one-minute averages.
 
 ## Types
@@ -751,9 +764,22 @@ pub struct TreeReading {
     pub job: Option<JobAccounting>,
 }
 
+/// One tree to read in a `Reader::trees` call.
+pub struct TreeRequest {
+    pub probe: TreeProbe,
+    pub sticky: Vec<Identity>,
+    /// Whether to count the open files; every reader counts them on every reading for now.
+    pub descriptors: bool,
+    /// Whether the tree is Zeal's own; no reader reads it apart from a node's yet.
+    pub own_process: bool,
+}
+
 pub trait Reader: Send + Sync + 'static {
     /// Reads the probe's tree. `sticky` holds the identities seen as members before.
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading>;
+    /// Every tree of one tick, one result per request in order. The default calls `tree`
+    /// for each (macOS, Windows, test fakes); the Linux reader serves them from one scan.
+    fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>>;
 }
 
 pub trait MachineReader: Send + Sync + 'static {

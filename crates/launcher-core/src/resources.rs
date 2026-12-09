@@ -12,8 +12,9 @@
 //! by value and returning an owned reading; each actor keeps its own state, and nothing is
 //! shared. The per-OS readers implement [`Reader`] and [`MachineReader`]: the Linux one reads
 //! `/proc`, the macOS one libproc and Mach's host statistics, and the Windows one the node's
-//! job and a few calls per process. On other platforms reading is not supported, and the
-//! samplers publish `None` and stop.
+//! job and a few calls per process. [`Reader::trees`] reads several trees in one call, which
+//! the Linux reader serves from one scan of `/proc`. On other platforms reading is not
+//! supported, and the samplers publish `None` and stop.
 //!
 //! ```text
 //!   watch<Option<TreeProbe>> ──▶ ResourceSampler ──spawn_blocking──▶ Reader::tree
@@ -155,12 +156,35 @@ pub struct TreeReading {
     pub job: Option<JobTotals>,
 }
 
+/// One tree to read in a [`Reader::trees`] call.
+#[derive(Clone, Debug)]
+pub struct TreeRequest {
+    /// The run whose tree to read.
+    pub probe: TreeProbe,
+    /// The identities seen as members before, as [`Reader::tree`] takes them.
+    pub sticky: Vec<Identity>,
+    /// Whether to count the open files. Every reader counts them on every reading for now.
+    pub descriptors: bool,
+    /// Whether the tree is Zeal's own. No reader reads it apart from a node's yet.
+    pub own_process: bool,
+}
+
 /// Reads a node's process tree.
 pub trait Reader: Send + Sync + 'static {
     /// Reads the tree of `probe`. `sticky` holds the identities seen as members before, the
     /// root's included once it was found. Malformed OS text or an unexpected answer is an
     /// error, never a panic; [`io::ErrorKind::Unsupported`] means this platform has no reader.
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading>;
+
+    /// Reads every tree of one tick: one result per request, in the requests' order, each as
+    /// [`Reader::tree`] gives it. This default reads each request with `tree` (macOS, Windows);
+    /// the Linux reader serves them all from one scan of `/proc`.
+    fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>> {
+        requests
+            .iter()
+            .map(|request| self.tree(&request.probe, &request.sticky))
+            .collect()
+    }
 }
 
 /// The computer's cumulative CPU time spent busy and idle, in the OS's unit.
@@ -859,6 +883,64 @@ mod tests {
         assert_eq!(clean_name(b"a\nb\tc"), "a\u{FFFD}b\u{FFFD}c");
         assert_eq!(clean_name(b"cut\xe2\x82"), "cut\u{FFFD}");
         assert_eq!(clean_name("zéro".as_bytes()), "zéro");
+    }
+
+    #[test]
+    fn the_default_trees_reads_each_request_with_tree() {
+        // macOS, Windows and the test readers have no `trees` of their own: one call reads
+        // each request with `tree`, in order, and a failed request leaves the others theirs.
+        /// Answers with the root and then the sticky identities, counting its calls.
+        struct Echo(AtomicU32);
+        impl Reader for Echo {
+            fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if probe.pid == 200 {
+                    return Err(io::Error::other("pid 200 is unreadable"));
+                }
+                let mut reading = steady(0, probe)?;
+                let root = reading.members[0].clone();
+                reading.members.extend(
+                    sticky
+                        .iter()
+                        .map(|&id| MemberReading { id, ..root.clone() }),
+                );
+                Ok(reading)
+            }
+        }
+        let request = |pid, sticky: Vec<Identity>| TreeRequest {
+            probe: TreeProbe {
+                pid,
+                ..probe(1, Instant::now())
+            },
+            sticky,
+            descriptors: true,
+            own_process: false,
+        };
+        let id = |pid, start| Identity { pid, start };
+        let reader = Echo(AtomicU32::new(0));
+        let readings = reader.trees(&[
+            request(100, Vec::new()),
+            request(200, Vec::new()),
+            request(300, vec![id(301, 9)]),
+        ]);
+        assert_eq!(reader.0.load(Ordering::SeqCst), 3, "one `tree` per request");
+        let members: Vec<Result<Vec<Identity>, String>> = readings
+            .into_iter()
+            .map(|reading| match reading {
+                Ok(reading) => Ok(reading.members.iter().map(|member| member.id).collect()),
+                Err(err) => Err(err.to_string()),
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                Ok(vec![id(100, 7)]),
+                Err("pid 200 is unreadable".to_owned()),
+                Ok(vec![id(300, 7), id(301, 9)]),
+            ]
+        );
+        assert!(reader.trees(&[]).is_empty());
+        assert_eq!(reader.0.load(Ordering::SeqCst), 3, "no request, no read");
     }
 
     #[tokio::test]
