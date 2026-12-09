@@ -337,7 +337,7 @@ impl SeriesAsks {
     }
 
     /// Asks with `call` for what the series lack ([`DashSeries::asks`]), kind after kind, and
-    /// takes the answers together, unless the node or span changed meanwhile, or an ask
+    /// takes the answers together, unless the series started over meanwhile, or an ask
     /// failed: the next ask asks for the same again. Nothing is asked while an ask is out, nor
     /// once the page went. The text for the banner, for the first failure of a streak only.
     async fn ask(
@@ -347,9 +347,13 @@ impl SeriesAsks {
         if self.out.try_get_value() != Some(false) {
             return None;
         }
-        let (node, span, asks) = self.series.try_with_untracked(|series| {
-            (series.node().to_owned(), series.span(), series.asks())
-        })?;
+        // The series as the asks leave it: only `follow` and `apply` move its version, and
+        // only this ask applies while it is out, so a version moved meanwhile is a series
+        // started over, perhaps for the same node and span again, which the answers, from
+        // where the old one reached, do not fit.
+        let (version, span, asks) = self
+            .series
+            .try_with_untracked(|series| (series.version(), series.span(), series.asks()))?;
         self.out.set_value(true);
         let mut answers = Vec::with_capacity(asks.len());
         let mut failure = None;
@@ -370,7 +374,7 @@ impl SeriesAsks {
         match failure {
             None => {
                 self.series.try_maybe_update(|series| {
-                    (series.is_for(&node, span) && series.apply(answers), ())
+                    (series.version() == version && series.apply(answers), ())
                 });
                 None
             }
@@ -1511,12 +1515,27 @@ mod tests {
     type Asked = (SeriesKind, Vec<String>, Option<u64>);
 
     /// A fake `get_series` for [`SeriesAsks::ask`]: each call notes what it asks for, waits
-    /// while the test holds the answers, and answers two points of the node's, or fails.
-    #[derive(Clone, Default)]
+    /// while the test holds the answers, and answers as the backend does, or fails. The first
+    /// named node has a row every 10 s from 1000 s to [`FakeSeries::at`]; an answer to a
+    /// `since` has only the rows after it.
+    #[derive(Clone)]
     struct FakeSeries {
         calls: Rc<RefCell<Vec<Asked>>>,
         held: Rc<Cell<bool>>,
         failing: Rc<Cell<bool>>,
+        /// When the newest row was taken.
+        at: Rc<Cell<u64>>,
+    }
+
+    impl Default for FakeSeries {
+        fn default() -> Self {
+            FakeSeries {
+                calls: Rc::default(),
+                held: Rc::default(),
+                failing: Rc::default(),
+                at: Rc::new(Cell::new(1010)),
+            }
+        }
     }
 
     impl FakeSeries {
@@ -1526,6 +1545,7 @@ mod tests {
         {
             let fake = self.clone();
             async move |kind: SeriesKind, names: Vec<String>, _span: Span, since: Option<u64>| {
+                let node = names[0].clone();
                 fake.calls.borrow_mut().push((kind, names, since));
                 poll_fn(|_| {
                     if fake.held.get() {
@@ -1538,8 +1558,53 @@ mod tests {
                 if fake.failing.get() {
                     return Err(ApiError("timed out".into()));
                 }
-                Ok(answer(1010, &[(1000.0, Some(1.0)), (1010.0, Some(2.0))]))
+                let at = fake.at.get();
+                let since = SeriesReply::follows(since, at);
+                let points = (1000..=at)
+                    .step_by(10)
+                    .filter(|t| since.is_none_or(|since| *t > since))
+                    // The fake's times are far below 2^53, exact in an f64.
+                    .map(|t| (t as f64, Some((t - 1000) as f64 / 10.0 + 1.0)))
+                    .collect();
+                Ok(SeriesReply {
+                    at,
+                    since,
+                    series: vec![launcher_types::history::Series {
+                        name: node.clone(),
+                        node,
+                        x_is_height: false,
+                        points,
+                    }],
+                })
             }
+        }
+
+        /// The `since`s of the calls from the `from`th on.
+        fn sinces(&self, from: usize) -> Vec<Option<u64>> {
+            self.calls.borrow()[from..]
+                .iter()
+                .map(|(_, _, since)| *since)
+                .collect()
+        }
+
+        /// The first name of each call from the `from`th on.
+        fn nodes(&self, from: usize) -> Vec<String> {
+            self.calls.borrow()[from..]
+                .iter()
+                .map(|(_, names, _)| names[0].clone())
+                .collect()
+        }
+
+        /// The times of the node's drawn Height points in `series`.
+        fn heights_at(series: RwSignal<DashSeries>) -> Vec<f64> {
+            series.with_untracked(|series| {
+                series
+                    .window(SeriesKind::Height, series.node(), Range::All)
+                    .iter()
+                    .filter(|(_, y)| y.is_some())
+                    .map(|(x, _)| *x)
+                    .collect()
+            })
         }
 
         fn count(&self) -> usize {
@@ -1626,6 +1691,28 @@ mod tests {
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
             assert!(!series.with_untracked(|series| series.has_points(SeriesKind::Height)));
             assert_eq!(series.with_untracked(DashSeries::version), 2);
+
+            // A node left and picked again while a refresh is out (A, B, A): the series
+            // started over, and the refresh's answers, which follow the points it had before,
+            // are dropped: they would leave only the rows after its `since`.
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            assert_eq!(ask(), None);
+            assert_eq!(FakeSeries::heights_at(series), [1000.0, 1010.0]);
+            api.held.set(true);
+            api.at.set(1020);
+            let from = api.count();
+            let mut out = pin!(asks.ask(api.call()));
+            assert!(poll(out.as_mut()).is_pending());
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            api.held.set(false);
+            assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            assert_eq!(api.sinces(from)[..7], [Some(1010); 7], "a refresh");
+            assert_eq!(
+                FakeSeries::heights_at(series),
+                [] as [f64; 0],
+                "the refresh's answers are not the new series'"
+            );
 
             // A failure streak reaches the banner once.
             api.failing.set(true);

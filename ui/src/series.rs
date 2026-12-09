@@ -151,7 +151,8 @@ impl DashSeries {
         self.span
     }
 
-    /// Bumped by every change of the points: a chart is built again only when it moves.
+    /// Bumped by every change of the points, starting over ([`DashSeries::follow`]) included:
+    /// a chart is built again only when it moves.
     pub fn version(&self) -> u64 {
         self.version
     }

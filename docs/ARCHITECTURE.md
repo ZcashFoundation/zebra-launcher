@@ -849,7 +849,9 @@ handle. The Dashboard's charts and sparklines read it (below).
 memory, read and write rates, height, blocks behind and peers (the count; the directions
 come only from the peer lists). The page asks for them at once and every 30 s while it is
 on screen in a shown window, each time with `since` from where the last answers reached,
-and takes the answers of all kinds together. A range reads a span: 15 min and 1 h the
+and takes the answers of all kinds together, one ask at a time. Answers that land after the
+series started over, for another node or span or for the same one picked again (the series'
+version moved), are dropped: they follow points the series no longer has. A range reads a span: 15 min and 1 h the
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
 all of the stored history, whose tile figures (Height and Peers deltas, Blocks per minute)
 say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
