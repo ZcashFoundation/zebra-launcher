@@ -449,8 +449,16 @@ fn health_failure(
     message: String,
     recovery: Vec<RecoveryAction>,
 ) -> UpdateHealthFailure {
+    // A newer launcher than the update's, which the user installed since, counts as updated:
+    // a failure then is its node's, on the version that runs.
+    let newer = update_reached(&pending.to_version, current_version)
+        && !versions_match(&pending.to_version, current_version);
     UpdateHealthFailure {
-        expected_version: pending.to_version.clone(),
+        expected_version: if newer {
+            current_version.to_string()
+        } else {
+            pending.to_version.clone()
+        },
         running_version: current_version.to_string(),
         message,
         recovery,
@@ -1746,6 +1754,42 @@ mod tests {
         assert_eq!(result, Some(Ok(())));
         assert_eq!(node.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
 
+        // A node that fails on the newer launcher is the node's failure, on the version that
+        // runs: it does not name the update's older version as the one expected.
+        write_marker(&marker, &pending("0.2.0", true)).expect("write");
+        let failed = InstantNode {
+            status: Arc::new(
+                watch::channel(Status {
+                    phase: Phase::Failed {
+                        class: ExitClass::ConfigError,
+                    },
+                    ..Status::default()
+                })
+                .0,
+            ),
+            stats: Arc::new(watch::channel(None).0),
+            starts: Arc::default(),
+        };
+        let nodes = move |_: &PendingUpdate| {
+            vec![GateNode {
+                node: failed,
+                id: NodeId::new("zebrad-mainnet").unwrap(),
+                program: NodeProgram::Bundled,
+                start: false,
+                name: None,
+            }]
+        };
+        let failure = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.3.0", nodes, HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time")
+        .expect("a marker")
+        .expect_err("the node failed");
+        assert_eq!(failure.expected_version, "0.3.0");
+        assert_eq!(failure.running_version, "0.3.0");
+
         // Still the old launcher, or an older one than the update: it did not complete.
         for current in ["0.1.0", "0.2.0-beta.1"] {
             write_marker(&marker, &pending("0.2.0", false)).expect("write");
@@ -1758,6 +1802,7 @@ mod tests {
             .expect("a marker")
             .expect_err("not updated");
             assert!(failure.message.contains("did not complete"), "{current}");
+            assert_eq!(failure.expected_version, "0.2.0");
             assert_eq!(failure.node, None);
         }
     }

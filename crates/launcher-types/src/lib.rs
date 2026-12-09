@@ -1128,7 +1128,8 @@ pub enum RecoveryAction {
 /// `update_health_failed` event, also kept in [`UpdateInfo::health_failure`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateHealthFailure {
-    /// The version the update was installing.
+    /// The version the update was installing, or the newer one the user installed since,
+    /// which counts as updated.
     pub expected_version: String,
     /// The version that is running now.
     pub running_version: String,
