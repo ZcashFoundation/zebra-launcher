@@ -950,11 +950,13 @@ when the update did not complete), and recovery hints:
 | a running node's RPC stats report another base version than its channel pin | reinstall the intended bundle, open logs, releases page |
 | zebrad `Failed { EosHalt }`: past its end of support, update required | releases page |
 | zebrad failed otherwise, stopped by itself (exit code 0 with no stop asked for, which is not restarted), or not `Running` with RPC in 5 minutes | open logs, reset config, releases page |
-| a stale zebrad (`Status.stale`) still blocks the start at the limit; names its pid and binary | open logs |
+| a stale zebrad (`Status.stale`) still blocks the start at the limit, or blocked it and exited while the node stayed stopped; names its pid and binary | open logs |
 
 A stale zebrad from an earlier launcher run is not an update failure: the gate's start
 (and the restart after a failed install) emits `stale_process` like the start at launch,
-the gate waits for the user to resolve it, and the 5 minutes start again once it is gone.
+the gate waits for the user to resolve it, and the 5 minutes start again once a start goes
+ahead. One that exits by itself (or is ended outside Zeal) leaves the node stopped: nothing
+starts it again, so the gate keeps its time limit and then says the node was not started.
 Nor is a node the user stops during the check and leaves stopped until the 5 minutes are
 up, or stops and removes. A restart (Restart, or a saved configuration) passes through
 that stop, so a node started again is still checked within the same 5 minutes.

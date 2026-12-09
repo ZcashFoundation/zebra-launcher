@@ -484,8 +484,9 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 ///
 /// A zebrad left by an earlier launcher run (`Status::stale`) is not a
 /// failure of the update: the gate waits for the user to resolve it, and the
-/// time limit restarts once it is gone. If it is still there at the limit,
-/// the failure names it and offers only the logs. Neither is a stop the user
+/// time limit restarts once a start goes ahead. If it is still there at the
+/// limit, or it exited by itself and the node is still stopped, the failure
+/// names it and offers only the logs. Neither is a stop the user
 /// asks for during the check (`Status::last_stop` changes with an exit the
 /// stop asked for, and zebrad is `Stopped`), which may also precede the node's
 /// removal: a node still stopped that way when the time is up, or removed,
@@ -551,6 +552,9 @@ async fn health_gate_inner(
     }
     let mut deadline = Instant::now() + timeout;
     let mut stale: Option<StaleProcessInfo> = None;
+    // A stale zebrad that blocked the start and has since exited, while the node stays
+    // stopped: nothing starts it again by itself.
+    let mut blocked: Option<StaleProcessInfo> = None;
     let mut stats_open = zebrad.is_some();
     // A stop recorded after this is one the user asked for during the check; an exit recorded
     // after it, without such a stop, is zebrad stopping by itself.
@@ -596,9 +600,18 @@ async fn health_gate_inner(
             }
             // A zebrad from an earlier launcher run blocks the start. That is
             // not the update's fault: the user was told (`stale_process`) and
-            // decides. Once it is resolved, zebrad gets the full time again.
-            if stale.is_some() && status.stale.is_none() {
-                deadline = Instant::now() + timeout;
+            // decides. Once a start goes ahead, zebrad gets the full time
+            // again. The status also stops showing it when it exits by itself,
+            // and then the node stays stopped until the user starts it.
+            if let Some(gone) = stale.take_if(|_| status.stale.is_none()) {
+                blocked = Some(gone);
+            }
+            let stopped = matches!(status.phase, Phase::Stopped);
+            if blocked.is_some() && (!stopped || status.stale.is_some()) {
+                if !stopped {
+                    deadline = Instant::now() + timeout;
+                }
+                blocked = None;
             }
             stale = status.stale.clone();
         }
@@ -666,8 +679,8 @@ async fn health_gate_inner(
                     tracing::info!("zebrad was stopped during the post-update check");
                     return Ok(());
                 }
-                return Err(match &stale {
-                    Some(stale) => health_failure(
+                return Err(match (&stale, &blocked) {
+                    (Some(stale), _) => health_failure(
                         pending,
                         current_version,
                         releases_url,
@@ -679,12 +692,24 @@ async fn health_gate_inner(
                         ),
                         vec![RecoveryAction::OpenLogs],
                     ),
-                    None if waiting_for_version => fail(format!(
+                    (None, Some(gone)) => health_failure(
+                        pending,
+                        current_version,
+                        releases_url,
+                        format!(
+                            "zebrad was not started after the update: a zebrad from an earlier \
+                             launcher run (pid {}, {}) blocked its start and has since exited. \
+                             Start the node.",
+                            gone.pid, gone.binary
+                        ),
+                        vec![RecoveryAction::OpenLogs],
+                    ),
+                    (None, None) if waiting_for_version => fail(format!(
                         "zebrad reached Running with RPC but did not report its version within {} \
                          minutes after the update.",
                         timeout.as_secs() / 60
                     )),
-                    None => fail(format!(
+                    (None, None) => fail(format!(
                         "zebrad did not reach Running with RPC within {} minutes after the update.",
                         timeout.as_secs() / 60
                     )),
@@ -1502,6 +1527,89 @@ mod tests {
             failure.message
         );
         assert_eq!(failure.recovery, vec![RecoveryAction::OpenLogs]);
+    }
+
+    /// The stale zebrad that blocked the start exits by itself (or the user ends it outside
+    /// Zeal), and the supervisor takes it off the status, but nothing starts the node again:
+    /// at the time limit the check names the stale zebrad and offers only the logs, without
+    /// blaming the update's zebrad or its configuration.
+    #[tokio::test(start_paused = true)]
+    async fn gate_names_a_stale_process_that_exited_while_the_node_stayed_stopped() {
+        let (tx, rx) = watch::channel(Status {
+            stale: Some(stale_info()),
+            ..Status::default()
+        });
+        let began = Instant::now();
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "u",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tx.send_replace(Status::default());
+        let failure = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+            .await
+            .expect("in time")
+            .expect("join")
+            .expect_err("the node was never started");
+        assert!(
+            began.elapsed() < HEALTH_GATE_TIMEOUT + Duration::from_secs(1),
+            "the time limit restarts only when a start goes ahead"
+        );
+        assert!(failure.message.contains("4242"), "{}", failure.message);
+        assert!(
+            failure.message.contains("has since exited"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains("did not reach Running"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(failure.recovery, vec![RecoveryAction::OpenLogs]);
+        drop(tx);
+    }
+
+    /// The stale zebrad exits while the node stays stopped, and the user starts the node later:
+    /// zebrad gets the full time from that start.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_started_after_its_stale_process_exited_gets_the_full_time() {
+        let (tx, rx) = watch::channel(Status {
+            stale: Some(stale_info()),
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "u",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tx.send_replace(Status::default());
+        tokio::time::sleep(HEALTH_GATE_TIMEOUT - Duration::from_secs(70)).await;
+        tx.send_replace(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        // Past the limit the check began with: zebrad is still given time.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!gate.is_finished());
+        tx.send_replace(running());
+        let result = tokio::time::timeout(T, gate)
+            .await
+            .expect("in time")
+            .expect("join");
+        assert_eq!(result, Ok(()));
     }
 
     #[tokio::test]
