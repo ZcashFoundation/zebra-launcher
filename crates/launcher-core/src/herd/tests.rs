@@ -512,6 +512,38 @@ async fn a_second_running_node_starts_the_rounds() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_quick_restart_finds_the_herd_where_it_left_it() {
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    let mut view = herd.watch(Network::Mainnet);
+    until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    // The second node restarts: no herd while it is down.
+    fixture.stop(1);
+    until(&mut view, "no herd", |view| view.state == HerdState::Off).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    fixture.run(1);
+    let mut states = vec![view.borrow_and_update().state];
+    while states.last() != Some(&HerdState::Agreed) {
+        tokio::time::timeout(Duration::from_secs(600), view.changed())
+            .await
+            .expect("agreement again in time")
+            .expect("the actor runs");
+        let state = view.borrow_and_update().state;
+        if states.last() != Some(&state) {
+            states.push(state);
+        }
+    }
+    // The first node is still through its probation, so one node checks the chain at once,
+    // not "checking" again; the herd saw the second stop, so it goes through its own first.
+    assert_eq!(
+        states,
+        [HerdState::Off, HerdState::Single, HerdState::Agreed]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_forwarder_says_when_a_phase_changed_before_its_task_first_ran() {
     // The actor decides whether to compare right after it spawns a member's forwarder, and
     // waits with no timer when it does not: a change between the two must still wake it.

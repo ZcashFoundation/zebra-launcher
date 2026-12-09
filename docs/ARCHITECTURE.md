@@ -1053,8 +1053,10 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   engine. A small task per node says when its tip, phase or spec changed. While two or more of
   the network's nodes with a vote are Running, a round runs then (changes within 250 ms make
   one) and every 10 s, and once more if the tips moved while it ran. With fewer, the actor
-  publishes Off, drops its engine and sources, and waits with no timer until a member or a
-  phase changes; the engine starts afresh when the rounds resume.
+  runs one last round, unpublished, so the engine sees the node that left, publishes Off,
+  drops its sources, and waits with no timer until a member or a phase changes; the engine
+  keeps what it knew, and a spell Off longer than a minute restarts its timers as a sleep
+  does.
   Probes run on the node's own cookie-authenticated RPC (`tips::RpcTipSource`, over a clone of
   the client its monitor made for the run, `MemberInput.rpc`, rebuilt when the monitor makes
   a new one), at most two in flight per node, each within 3 s, and reach the engine

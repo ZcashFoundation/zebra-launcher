@@ -11,9 +11,10 @@
 //!
 //! Rounds run only while two or more of the network's nodes with a vote are Running: then a
 //! round runs when a node's tip or phase changes (changes within 250 ms make one round) and
-//! every 10 s for the engine's timers. With fewer, there is nothing to compare: the actor
-//! publishes [`HerdView::off`], forgets what its engine learned, and sleeps until a member or
-//! a phase changes, so a single node costs no probes and no timer. Probes run concurrently,
+//! every 10 s for the engine's timers. With fewer, there is nothing to compare: after one last
+//! round, unpublished, so the engine sees the node that left, the actor publishes
+//! [`HerdView::off`] and sleeps until a member or a phase changes, so a single node costs no
+//! probes and no timer. The engine keeps what it knew through the spell. Probes run concurrently,
 //! at most two per node, each with a 3 s timeout, and their answers reach the engine as they
 //! arrive, so a slow node does not hold up the others. A round whose tips moved while it ran
 //! runs once more before it is published. No locks: the actor owns the engine and the
@@ -335,17 +336,21 @@ where
                 () = self.out.closed() => return ControlFlow::Break(()),
             }
             if !self.comparing() {
+                // One last round, unpublished, so the engine sees the node that left: back,
+                // it goes through its probation again.
+                self.round().await;
                 return ControlFlow::Continue(());
             }
-            self.round().await;
+            let view = self.round().await;
+            self.publish(view);
         }
     }
 
-    /// Publishes Off and waits, with no timer, until two members run. The engine starts
-    /// afresh when they do, as at launch: its timers and each node's probation never count
-    /// time the herd did not watch. Breaks when the actor is to stop.
+    /// Publishes Off and waits, with no timer and no probes, until two members run. The
+    /// engine keeps what it knew: a spell Off longer than a minute restarts its timers and
+    /// the herd's grace, as a sleep does, so they never count time the herd did not watch.
+    /// Breaks when the actor is to stop.
     async fn idle(&mut self) -> ControlFlow<()> {
-        self.engine = Engine::new(self.network);
         self.sources.clear();
         self.publish(HerdView::off(self.network, SystemTime::now()));
         loop {
@@ -390,9 +395,10 @@ where
         }
     }
 
-    /// One round, and once more if the tips moved meanwhile, then the view.
-    async fn round(&mut self) {
-        for pass in 0..2 {
+    /// One round, and once more if the tips moved meanwhile: the view it ends with.
+    async fn round(&mut self) -> HerdView {
+        let mut again = false;
+        loop {
             let members: Vec<MemberInput> = self
                 .members
                 .borrow()
@@ -417,10 +423,10 @@ where
                 .iter()
                 .zip(&tips)
                 .any(|(member, tip)| member.tip() != *tip);
-            if !moved || pass == 1 {
-                self.publish(view);
-                return;
+            if !moved || again {
+                return view;
             }
+            again = true;
         }
     }
 

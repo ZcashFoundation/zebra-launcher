@@ -106,12 +106,13 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   the view's sender, not by the registry. The view is published when more than its time
   changed; the `herd` event is throttled to once a second per network. Rounds run only while
   two or more of the network's nodes with a vote are Running, every 10 s (the monitor's tip
-  poll) and when a tip or phase changes; with fewer the actor publishes Off, drops its
-  engine and its sources, and waits with no timer for a member or phase change ([A
-  round](#a-round)). The tests drive the actors with a scripted `TipSource` over the
-  simulated chain under a paused clock, and pin that one running node gets no probes and an
-  Off view, that a second one starts the rounds, and that they come every 10 s; fake-zebrad
-  has no `getblockhash` yet, and the Regtest contract test is not written.
+  poll) and when a tip or phase changes; with fewer the actor runs one last round,
+  unpublished, publishes Off, drops its sources, and waits with no timer for a member or
+  phase change ([A round](#a-round)). The tests drive the actors with a scripted `TipSource` over the simulated chain under a
+  paused clock, and pin that one running node gets no probes and an Off view, that a second
+  one starts the rounds, that they come every 10 s, and that a quick restart of one node
+  finds the herd where it left it; fake-zebrad has no `getblockhash` yet, and the Regtest
+  contract test is not written.
 - The UI shows, for the network the window is scoped to, the herd's sentence at the top of the
   overview, each witness's word on its card ("In the herd: agrees"), a check, warning or cross
   mark on the network's tab with the sentence in its tooltip, and a node's state in its sidebar
@@ -477,9 +478,12 @@ loopback RPC to the user's own nodes, and asks no outside service:
 One actor per network. It runs rounds only while two or more of the network's nodes with a
 vote are Running: a round when a witness's tip or a phase changes (changes within 250 ms are
 taken together), and every 10 s for the timers. With fewer there is nothing to compare: the
-actor publishes Off and waits, with no timer and no probes, until a member or a phase
-changes. Its engine starts afresh when the rounds resume, as at launch, so its timers and
-each node's probation never count time the herd did not watch. A node alone on its network
+actor runs one last round, unpublished, so its engine sees the node that left (back, it goes
+through its probation again), then publishes Off and waits, with no timer and no probes,
+until a member or a phase changes. The engine keeps what it knew of the others, so a quick
+restart of one node of two does not send the herd back to "checking"; a spell Off longer
+than a minute restarts its timers and the startup grace, as a sleep does, so they never
+count time the herd did not watch. A node alone on its network
 still has the dashboard's stall rules (rules 9 and 10 of the health verdict, from its own
 samples), which never read the herd.
 
