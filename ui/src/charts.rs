@@ -42,6 +42,11 @@ pub const SPARK_H: f64 = 32.0;
 /// At most this many sparkline points and table rows.
 pub const MAX_POINTS: usize = 60;
 
+/// How long after a range's start its first value may come and still stand for the whole
+/// range ([`Range::since`]): a few of the steps between the values, which are 10 s for the
+/// statistics and the stored rows, 30 s for the metrics.
+pub const LATE_START: Duration = Duration::from_secs(60);
+
 /// The time range the dashboard's rates, tiles and charts cover.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
@@ -74,17 +79,37 @@ impl Range {
         }
     }
 
-    /// Words for a delta or an average: `+1,240 in the last hour`. All reads from when its
-    /// first value was taken, `since 23 Oct, 21:13` (`first`, as
-    /// [`crate::format::datetime_short`] writes it), which can be days ago, or `in the stored
-    /// history` without one.
+    /// Words for a delta or an average: `+1,240 in the last hour`. A figure whose values start
+    /// at `first` reads from then, `since 23 Oct, 21:13` (as [`crate::format::datetime_short`]
+    /// writes it): over All, which can reach days back, and over a shorter range whose values
+    /// start after it does ([`Range::since`] gives which). All without one is `in the stored
+    /// history`.
     pub fn phrase(self, first: Option<&str>) -> String {
         match (self, first) {
-            (Range::Min15, _) => "in the last 15 min".to_owned(),
-            (Range::Hour1, _) => "in the last hour".to_owned(),
-            (Range::Hour4, _) => "in the last 4 h".to_owned(),
-            (Range::All, Some(first)) => format!("since {first}"),
+            (_, Some(first)) => format!("since {first}"),
+            (Range::Min15, None) => "in the last 15 min".to_owned(),
+            (Range::Hour1, None) => "in the last hour".to_owned(),
+            (Range::Hour4, None) => "in the last 4 h".to_owned(),
             (Range::All, None) => "in the stored history".to_owned(),
+        }
+    }
+
+    /// The start a figure over the range names ([`Range::phrase`]'s `first`) when its first
+    /// value was taken at `first` and the range reaches back from `end`: over All always, and
+    /// over a shorter range when the value came more than [`LATE_START`] after the range's
+    /// start, as the page's own samples do for the hours after Zeal or the page starts. A
+    /// figure over minutes then does not read as the whole range's.
+    pub fn since(self, first: Option<SystemTime>, end: SystemTime) -> Option<SystemTime> {
+        let first = first?;
+        match self.span() {
+            None => Some(first),
+            Some(span) => {
+                let start = end.checked_sub(span)?;
+                first
+                    .duration_since(start)
+                    .is_ok_and(|late| late > LATE_START)
+                    .then_some(first)
+            }
         }
     }
 
@@ -976,14 +1001,39 @@ mod tests {
         assert_eq!(Range::Hour4.span(), Some(Duration::from_secs(14_400)));
         assert_eq!(Range::All.span(), None);
         assert_eq!(Range::Min15.label(), "15 min");
+        assert_eq!(Range::Hour1.phrase(None), "in the last hour");
         assert_eq!(
             Range::Hour1.phrase(Some("9 Dec, 12:09")),
-            "in the last hour"
+            "since 9 Dec, 12:09"
         );
         assert_eq!(
             Range::All.phrase(Some("9 Dec, 12:09")),
             "since 9 Dec, 12:09"
         );
+    }
+
+    /// M3 review: the tiles' figures from the page's own samples, which start when the page
+    /// does, read "in the last 4 h" for the 4 h after each start of Zeal, while they spanned a
+    /// few minutes. A figure over a range whose values start late names when they start.
+    #[test]
+    fn a_figure_whose_values_start_after_its_range_says_since_when() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let end = at(100_000);
+        // Values from the range's start, or a step or two after it: the whole range.
+        assert_eq!(Range::Hour4.since(Some(at(100_000 - 14_400)), end), None);
+        assert_eq!(Range::Hour4.since(Some(at(100_000 - 14_370)), end), None);
+        // Values from 5 minutes ago: since then.
+        assert_eq!(
+            Range::Hour4.since(Some(at(100_000 - 300)), end),
+            Some(at(100_000 - 300))
+        );
+        assert_eq!(
+            Range::Min15.since(Some(at(100_000 - 300)), end),
+            Some(at(100_000 - 300))
+        );
+        // All always names its start; nothing has none.
+        assert_eq!(Range::All.since(Some(at(5)), end), Some(at(5)));
+        assert_eq!(Range::Hour1.since(None, end), None);
     }
 
     #[test]

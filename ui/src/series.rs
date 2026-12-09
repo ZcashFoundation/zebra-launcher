@@ -85,6 +85,11 @@ impl Change {
         time_of(self.from).unwrap_or(UNIX_EPOCH)
     }
 
+    /// [`Change::to`] as a time: where the range it was taken over ends.
+    pub fn until(&self) -> SystemTime {
+        time_of(self.to).unwrap_or(UNIX_EPOCH)
+    }
+
     /// [`Change::by`] as a whole count, for a count's delta.
     pub fn count(&self) -> i64 {
         // Heights and peer counts are whole numbers below 2^32, exact in an f64; `as` saturates

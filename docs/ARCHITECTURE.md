@@ -891,8 +891,10 @@ version moved), are dropped: they follow points the series no longer has. A node
 picked, or the page shown again, while an ask is out is asked for as soon as that ask
 lands, not 30 s later; the interval's own asks do not queue behind it. A range reads a span: 15 min and 1 h the
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
-all of the stored history, whose tile figures (Height and Peers deltas, Blocks per minute)
-say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
+all of the stored history. The Height and Peers tiles' deltas come from it over every
+range, as their sparklines do, and so does the Blocks per minute unless zebrad's own
+counter in the page's metrics reaches back to the range's start, so they reach past a start
+of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
 so a chart is built again only when an answer brings new points (the series' version) or
 the range changes, never on the page's 1 s clock: a chart's data holds NaN at its
 gaps, and a memo compared by value would tell its readers it changed every time it ran.
@@ -916,8 +918,9 @@ over more than 15 s of a run without samples, such as a hidden page's.
 `ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s samples) and answers its
 CPU busy over a span and the episodes of the disk and memory verdicts, which it carries past
 the samples it lets go. The tiles read them over the range the user picks up to 4 h (the
-Mempool sparkline and the Mempool and Disk deltas over All too, which then say since their
-oldest sample); the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
+Mempool sparkline and the Mempool and Disk deltas over All too). A figure from them whose
+samples start after the range does, as in the hours after Zeal or the page starts, says
+since when (`Range::since`: more than a minute late), not `in the last 4 h`; the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
 so they do not move with the range control.
 The four histories keep their samples in the order of their dates, which their windows
 search by, and a sample dated before the newest one kept means the wall clock stepped back
@@ -973,8 +976,8 @@ shows the verdict with its actions and the Copy summary button beside the sync h
 (figure, meter, rate, ETA, last block, and the checkpoint or full-validation line from the
 metrics and the log). `tiles.rs` holds the range row with its freshness sentence and the
 six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk, Uptime)
-from the stored history (the Height and Peers sparklines, and over All the Height and Peers
-deltas and Blocks per minute), the statistics history, the metrics and the free space on
+from the stored history (the Height and Peers sparklines and deltas, and the Blocks per
+minute from the heights; `count_change`), the statistics history, the metrics and the free space on
 the node's data volume (Disk) and the status (Uptime); the Peers and Disk tiles take the
 warning tone while the verdict's peer or disk rules hold. The page itself
 mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover

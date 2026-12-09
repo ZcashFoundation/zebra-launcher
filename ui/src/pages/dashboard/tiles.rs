@@ -1,9 +1,10 @@
 //! The range row (specification 3.4): the range control and the freshness sentence; and the
 //! tile row (3.5): Height, Blocks per minute, Peers, Mempool, Disk and Uptime, each a
-//! [`StatTile`] with the tone the specification gives. The Height and Peers sparklines, and
-//! over All the Height, Blocks per minute and Peers figures, come from the stored history
-//! ([`crate::series`]); the rest from the page's own samples. The sentences are pure
-//! functions, tested natively.
+//! [`StatTile`] with the tone the specification gives. The Height and Peers sparklines and
+//! figures, and the Blocks per minute from the heights, come from the stored history
+//! ([`crate::series`]), which reaches past a start of Zeal or of the page; the rest from the
+//! page's own samples, whose words name when they start when that is after the range's start
+//! ([`Range::since`]). The sentences are pure functions, tested natively.
 
 use std::time::{Duration, SystemTime};
 
@@ -19,8 +20,8 @@ use crate::{
     format::{bytes, exit_class_text, exit_code_text, local_datetime_short, relative, thousands},
     health::STALE_AFTER,
     machine_history::volume_fresh,
-    series::{self, Change},
-    stats_history::{Field, MIN_RATE_SPAN},
+    series::{self, Change, DashSeries},
+    stats_history::{Field, MIN_RATE_SPAN, StatsHistory},
 };
 
 use super::{Dash, Icon};
@@ -102,6 +103,31 @@ pub fn delta_text(delta: Option<i64>, over: &str) -> String {
     delta.map_or_else(
         || "—".to_owned(),
         |delta| format!("{} {over}", signed(delta)),
+    )
+}
+
+/// How a count changed over `range`, and the start its words name ([`Range::since`]): from
+/// the stored history's series of `kind` when it has two points in the range, as the tile's
+/// sparkline, so the two agree and reach past a start of Zeal or of the page; otherwise from
+/// the page's own samples of `field`, which start with the page. `now` is the page's clock.
+pub fn count_change(
+    series: &DashSeries,
+    kind: Option<SeriesKind>,
+    history: &StatsHistory,
+    field: Field,
+    range: Range,
+    now: SystemTime,
+) -> (Option<i64>, Option<SystemTime>) {
+    if let Some(change) = kind.and_then(|kind| series.change(kind, range)) {
+        return (
+            Some(change.count()),
+            range.since(Some(change.since()), change.until()),
+        );
+    }
+    let first = history.window(range.span(), now).first().map(|s| s.at);
+    (
+        history.delta(field, range.span(), now),
+        range.since(first, now),
     )
 }
 
@@ -230,31 +256,31 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
     let running = Signal::derive(move || dash.running());
     let stopped_tone = move |tone: Tone| if running.get() { tone } else { Tone::Muted };
 
-    // The words for a figure over the range; over All, since when its first value was taken
-    // (`first`), from wherever the figure comes from.
-    let over = move |first: Option<SystemTime>| {
-        let range = range.get();
-        let first = first.filter(|_| range == Range::All);
-        range.phrase(first.map(local_datetime_short).as_deref())
+    // The words for a figure over the range, from the start `Range::since` names: over All
+    // since its first value, and over a shorter range since its first value when that came
+    // after the range's start.
+    let over = move |since: Option<SystemTime>| {
+        range
+            .get()
+            .phrase(since.map(local_datetime_short).as_deref())
     };
-    // A count's change over the range, with its words. Over All a count with a stored series
-    // reads all of it, which can reach back days; otherwise the page's own samples.
+    // A count's change over the range, with its words: from the stored series for a count
+    // that has one, as its sparkline; otherwise the page's own samples.
     let delta = move |field: Field| -> (Option<i64>, String) {
-        let range = range.get();
         let kind = match field {
             Field::Height => Some(SeriesKind::Height),
             Field::Peers => Some(SeriesKind::Peers),
             _ => None,
         };
-        if let (Range::All, Some(kind)) = (range, kind) {
-            let change = dash.series.with(|series| series.change(kind, range));
-            return (change.map(|c| c.count()), over(change.map(|c| c.since())));
-        }
+        let range = range.get();
         let now = state.now.get();
-        state.node().history.with(|history| {
-            let first = history.window(range.span(), now).first().map(|s| s.at);
-            (history.delta(field, range.span(), now), over(first))
-        })
+        let (delta, since) = dash.series.with(|series| {
+            state
+                .node()
+                .history
+                .with(|history| count_change(series, kind, history, field, range, now))
+        });
+        (delta, over(since))
     };
     // A counted field's detail: the delta over the range while running, when the last sample
     // was taken once zebrad stopped.
@@ -294,40 +320,53 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         }
     });
 
-    // Blocks per minute over the range, from zebrad's own verified-blocks counter when the
-    // metrics page gives one (gossiped blocks count too), else from the RPC heights; over All,
-    // from the stored heights, and since when they reach. The hero's pace is the status card's.
-    let stored_rate = Memo::new(move |_| {
-        (range.get() == Range::All)
-            .then(|| {
-                dash.series
-                    .with(|series| series.change(SeriesKind::Height, Range::All))
-            })
-            .flatten()
-    });
-    let rate = Memo::new(move |_| {
-        if range.get() == Range::All {
-            return stored_rate.get().as_ref().and_then(rate_of);
-        }
+    // Blocks per minute over the range, with the start its words name: from zebrad's own
+    // verified-blocks counter (gossiped blocks count too) while the page's metrics reach the
+    // range's start; otherwise from the stored heights, as the Height tile, which reach past a
+    // start of Zeal or of the page; else from whichever the page has. Over All, the stored
+    // heights. The hero's pace is the status card's.
+    let rate = Memo::new(move |_| -> Option<(f64, Option<SystemTime>)> {
+        let range = range.get();
         let now = state.now.get();
         let span = dash.span();
-        state
-            .node()
-            .metrics_history
-            .with(|metrics| metrics.verified_block_rate(span, now))
-            .or_else(|| {
-                state
-                    .node()
-                    .history
-                    .with(|history| history.block_rate(span, now))
-            })
+        let stored = dash
+            .series
+            .with(|series| series.change(SeriesKind::Height, range))
+            .and_then(|change| {
+                Some((
+                    rate_of(&change)?,
+                    range.since(Some(change.since()), change.until()),
+                ))
+            });
+        if range == Range::All {
+            return stored;
+        }
+        let metrics = state.node().metrics_history.with(|metrics| {
+            let first = metrics
+                .window(span, now)
+                .first()
+                .map(|snapshot| snapshot.at);
+            Some((
+                metrics.verified_block_rate(span, now)?,
+                range.since(first, now),
+            ))
+        });
+        match (metrics, stored) {
+            (Some(metrics), _) if metrics.1.is_none() => Some(metrics),
+            (_, Some(stored)) => Some(stored),
+            (Some(metrics), None) => Some(metrics),
+            (None, None) => state.node().history.with(|history| {
+                let first = history.window(span, now).first().map(|s| s.at);
+                Some((history.block_rate(span, now)?, range.since(first, now)))
+            }),
+        }
     });
     let rate_value = Signal::derive(move || {
         if !running.get() {
             "—".to_owned()
         } else {
             rate.get()
-                .map_or_else(|| "estimating…".to_owned(), rate_text)
+                .map_or_else(|| "estimating…".to_owned(), |(rate, _)| rate_text(rate))
         }
     });
     let rate_tone = Signal::derive(move || {
@@ -348,8 +387,9 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         } else {
             None
         };
-        let since = stored_rate.get().map(|change| change.since());
-        rate_detail(rate.get(), from_logs, &over(since))
+        let rate = rate.get();
+        let since = rate.and_then(|(_, since)| since);
+        rate_detail(rate.map(|(rate, _)| rate), from_logs, &over(since))
     });
 
     // Peers: by direction once the peer list landed; the warning tone follows the verdict's
@@ -450,7 +490,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                 .map(|snapshot| snapshot.at);
             (history.disk_delta(span, now), first)
         });
-        disk_detail(delta, &over(first), free.get())
+        disk_detail(delta, &over(range.get().since(first, now)), free.get())
     });
 
     // Uptime: since the run was spawned; stopped, how the last run ended.
@@ -543,6 +583,99 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    /// M3 review: the Height and Peers sparklines came from the stored history, but their
+    /// figures over 15 min, 1 h and 4 h from the page's own samples, which start with the page,
+    /// and read "in the last 4 h" all the same: for the 4 h after each start of Zeal, a tile
+    /// showed a 4 h sparkline beside "+600 in the last 4 h" counted over 5 minutes. A count with
+    /// a stored series now reads it over every range; one without names when its samples start.
+    #[test]
+    fn a_count_over_a_range_comes_from_the_stored_history_and_says_since_when_it_does_not() {
+        use launcher_types::{
+            NodeStats,
+            history::{self, SeriesReply, Span},
+        };
+
+        use crate::format::datetime_short;
+
+        const NODE: &str = "zebrad-mainnet";
+        let t = 1_800_000_000;
+        let now = at(t);
+        // Six hours of stored rows, 10 s apart, a block each. Times and heights are below 2^53,
+        // exact in an f64.
+        let points = (0..=2_160u64)
+            .map(|i| ((t - 21_600 + 10 * i) as f64, Some((1_000_000 + i) as f64)))
+            .collect();
+        let mut stored = DashSeries::new(NODE, Span::H6);
+        stored.apply([(
+            SeriesKind::Height,
+            SeriesReply {
+                at: t,
+                since: None,
+                series: vec![history::Series {
+                    node: NODE.into(),
+                    name: "Zebra".into(),
+                    x_is_height: false,
+                    points,
+                }],
+            },
+        )]);
+        // The page opened 5 minutes ago.
+        let mut page = StatsHistory::default();
+        for i in 0..=30u64 {
+            page.push(&NodeStats {
+                height: 1_002_130 + i,
+                estimated_height: 3_000_000,
+                best: None,
+                verification_progress: 0.4,
+                peers: 8,
+                mempool_transactions: i,
+                chain: "main".into(),
+                zebrad_version: "7.3.0".into(),
+                warning: None,
+                ready: None,
+                eos: None,
+                updated_at: at(t - 300 + 10 * i),
+            });
+        }
+        let words = |range: Range, since: Option<SystemTime>| {
+            range.phrase(since.map(|since| datetime_short(since, 0)).as_deref())
+        };
+
+        // The stored history spans the range, as the sparkline: the whole 4 h.
+        let (delta, since) = count_change(
+            &stored,
+            Some(SeriesKind::Height),
+            &page,
+            Field::Height,
+            Range::Hour4,
+            now,
+        );
+        assert_eq!((delta, since), (Some(1_439), None));
+        assert_eq!(words(Range::Hour4, since), "in the last 4 h");
+
+        // Before the stored history answers, and for the mempool, which has none: the page's
+        // own samples, since when they start.
+        let empty = DashSeries::new(NODE, Span::H6);
+        let (delta, since) = count_change(
+            &empty,
+            Some(SeriesKind::Height),
+            &page,
+            Field::Height,
+            Range::Hour4,
+            now,
+        );
+        assert_eq!((delta, since), (Some(30), Some(at(t - 300))));
+        let (delta, since) = count_change(&stored, None, &page, Field::Mempool, Range::Hour4, now);
+        assert_eq!(delta, Some(30));
+        assert_eq!(
+            words(Range::Hour4, since),
+            format!("since {}", datetime_short(at(t - 300), 0))
+        );
+        // Five minutes of samples are late for 15 minutes too.
+        let (_, since) = count_change(&empty, None, &page, Field::Mempool, Range::Min15, now);
+        assert_eq!(since, Some(at(t - 300)));
+    }
+
     #[test]
     fn freshness_sentences() {
         let now = at(1000);
@@ -598,7 +731,7 @@ mod tests {
         assert_eq!(rate_text(9.96), "10");
         assert_eq!(rate_text(0.84), "0.8");
         assert_eq!(rate_text(-2.0), "0.0");
-        let words = |range: Range| range.phrase(Some("9 Dec, 12:09"));
+        let words = |range: Range| range.phrase((range == Range::All).then_some("9 Dec, 12:09"));
         assert_eq!(
             delta_text(Some(2_640), &words(Range::Hour1)),
             "+2,640 in the last hour"
