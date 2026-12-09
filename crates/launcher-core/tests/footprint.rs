@@ -32,7 +32,7 @@ use launcher_core::{
     settings::SettingsStore,
     stream::{pump_logs, throttle},
     supervisor::StartOptions,
-    tick::{TICK_INTERVAL, TickBuilder, emit_every},
+    tick::{TICK_INTERVAL, TickBuilder, Visibility, emit_every},
 };
 use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
@@ -431,16 +431,25 @@ fn bridge(
 ) {
     tokio::spawn(forward_list(ipc.clone(), registry.watch_summaries()));
     tokio::spawn(forward_nodes(ipc.clone(), registry.watch_nodes()));
+    // The window stays shown: the loops keep the visibility's last value once its sender is
+    // gone with this function.
+    let visibility = Visibility::default();
     let builder = TickBuilder::new(registry.watch_nodes(), machine, registry.hub().zeal());
     let ticks = ipc.clone();
-    tokio::spawn(emit_every(builder, TICK_INTERVAL, move |tick| {
-        ticks.send(Kind::Tick, &tick)
-    }));
+    tokio::spawn(emit_every(
+        builder,
+        TICK_INTERVAL,
+        visibility.watch(),
+        move |tick| ticks.send(Kind::Tick, &tick),
+    ));
     for network in herd::NETWORKS {
         let ipc = ipc.clone();
-        tokio::spawn(throttle(herd.watch(network), HERD_INTERVAL, move |view| {
-            ipc.send(Kind::Herd, &view)
-        }));
+        tokio::spawn(throttle(
+            herd.watch(network),
+            HERD_INTERVAL,
+            visibility.watch(),
+            move |view| ipc.send(Kind::Herd, &view),
+        ));
     }
 }
 

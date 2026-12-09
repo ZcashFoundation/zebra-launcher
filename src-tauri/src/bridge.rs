@@ -8,7 +8,9 @@
 //! changed. Logs can arrive by the thousand per second, so they go through a
 //! `tauri::ipc::Channel` in batches, one subscription per node.
 //! Each network's herd is an event too ([`events::HERD`]), at most once a second per
-//! network.
+//! network. While the window is hidden ([`Visibility`]) no tick is built and
+//! the herd's changes wait; once it is shown, a full tick and the latest herd
+//! of each network that changed go out at once.
 
 use std::{
     sync::{
@@ -23,7 +25,7 @@ use launcher_core::{
     registry::{NodeHandle, NodeSummary, RegistryHandle},
     stream::{pump_logs, throttle},
     supervisor::LogSubscription,
-    tick::{TICK_INTERVAL, TickBuilder, emit_every},
+    tick::{TICK_INTERVAL, TickBuilder, Visibility, emit_every},
 };
 use launcher_types::{LogLine, NodeEvent, NodeId, NodeInfo, events};
 use serde::Serialize;
@@ -75,18 +77,25 @@ fn forward_status<R: Runtime>(app: &AppHandle<R>, node: &NodeHandle) -> JoinHand
 
 /// Emits [`events::TICK`] every [`TICK_INTERVAL`] with what changed since
 /// the previous one, the first at once with everything, and nothing when
-/// nothing changed; until the registry ends.
-pub fn forward_ticks<R: Runtime>(app: AppHandle<R>, state: &AppState) {
+/// nothing changed; until the registry ends. Nothing while the window is
+/// hidden, and everything at once each time it is said to be shown
+/// ([`emit_every`]).
+pub fn forward_ticks<R: Runtime>(app: AppHandle<R>, state: &AppState, visibility: &Visibility) {
     let builder = TickBuilder::new(
         state.registry.watch_nodes(),
         state.machine.clone(),
         state.zeal.clone(),
     );
-    tauri::async_runtime::spawn(emit_every(builder, TICK_INTERVAL, move |tick| {
-        if let Err(err) = app.emit(events::TICK, tick) {
-            tracing::warn!(%err, "could not emit a tick to the UI");
-        }
-    }));
+    tauri::async_runtime::spawn(emit_every(
+        builder,
+        TICK_INTERVAL,
+        visibility.watch(),
+        move |tick| {
+            if let Err(err) = app.emit(events::TICK, tick) {
+                tracing::warn!(%err, "could not emit a tick to the UI");
+            }
+        },
+    ));
 }
 
 /// Emits the list whenever the nodes' infos change; a change of a phase
@@ -118,15 +127,21 @@ async fn forward_list<R: Runtime>(
 pub const HERD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Emits [`events::HERD`] with each network's view now and on every change, at most once per
-/// [`HERD_INTERVAL`] per network, until its actor ends.
-pub fn forward_herd<R: Runtime>(app: AppHandle<R>, herd: &HerdHandle) {
+/// [`HERD_INTERVAL`] per network, until its actor ends. A change while the window is hidden
+/// waits, and the latest goes out once it is shown ([`throttle`]).
+pub fn forward_herd<R: Runtime>(app: AppHandle<R>, herd: &HerdHandle, visibility: &Visibility) {
     for network in herd::NETWORKS {
         let app = app.clone();
-        tauri::async_runtime::spawn(throttle(herd.watch(network), HERD_INTERVAL, move |view| {
-            if let Err(err) = app.emit(events::HERD, view) {
-                tracing::warn!(%err, "could not emit herd to the UI");
-            }
-        }));
+        tauri::async_runtime::spawn(throttle(
+            herd.watch(network),
+            HERD_INTERVAL,
+            visibility.watch(),
+            move |view| {
+                if let Err(err) = app.emit(events::HERD, view) {
+                    tracing::warn!(%err, "could not emit herd to the UI");
+                }
+            },
+        ));
     }
 }
 

@@ -18,12 +18,36 @@ pub const MAX_LOG_BATCH: usize = 1000;
 
 /// Sends the watch's value now and after every change, waiting `interval` after each send: the
 /// latest value always arrives, and the ones in between may not.
+///
+/// Nothing is sent while `visible` ([`Visibility::watch`]) says the UI is hidden: a change
+/// waits, and once the UI is shown the latest value goes out at once. Once `visible`'s sender
+/// is gone, its last value holds. Ends when `rx`'s sender is gone.
+///
+/// [`Visibility::watch`]: crate::tick::Visibility::watch
 pub async fn throttle<T: Clone>(
     mut rx: watch::Receiver<T>,
     interval: Duration,
+    mut visible: watch::Receiver<bool>,
     mut send: impl FnMut(T),
 ) {
     loop {
+        // Hidden: the changes made meanwhile go out as one, the latest, once shown.
+        loop {
+            let shown = *visible.borrow_and_update();
+            if shown {
+                break;
+            }
+            tokio::select! {
+                said = visible.changed() => if said.is_err() {
+                    // Hidden for good: the value is never sent again.
+                    sender_gone(&mut rx).await;
+                    return;
+                },
+                changed = rx.changed() => if changed.is_err() {
+                    return;
+                },
+            }
+        }
         let value = rx.borrow_and_update().clone();
         send(value);
         tokio::time::sleep(interval).await;
@@ -31,6 +55,11 @@ pub async fn throttle<T: Clone>(
             return;
         }
     }
+}
+
+/// Waits until the watch's sender is gone.
+pub(crate) async fn sender_gone<T>(rx: &mut watch::Receiver<T>) {
+    while rx.changed().await.is_ok() {}
 }
 
 /// The batching loop behind the bridge's `forward_logs`, independent of Tauri.
@@ -107,6 +136,7 @@ mod tests {
     use tokio::sync::broadcast;
 
     use super::*;
+    use crate::tick::Visibility;
 
     fn line(seq: u64) -> Arc<LogLine> {
         Arc::new(LogLine {
@@ -209,9 +239,16 @@ mod tests {
     async fn throttled_events_end_on_the_latest() {
         let (tx, rx) = watch::channel(0u32);
         let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(throttle(rx, Duration::from_millis(100), move |value| {
-            let _ = sent_tx.send(value);
-        }));
+        // Its sender gone, the visibility stays as it was: shown.
+        let visible = Visibility::default().watch();
+        let task = tokio::spawn(throttle(
+            rx,
+            Duration::from_millis(100),
+            visible,
+            move |value| {
+                let _ = sent_tx.send(value);
+            },
+        ));
         assert_eq!(sent.recv().await, Some(0));
         for value in 1..=10 {
             tx.send_replace(value);
@@ -227,6 +264,58 @@ mod tests {
             .expect("the forwarder ends with the watch")
             .expect("no panic");
         assert!(sent.try_recv().is_err(), "nothing else was sent");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_throttled_watch_waits_while_hidden_and_sends_the_latest_on_show() {
+        let interval = Duration::from_secs(1);
+        let (tx, rx) = watch::channel(0u32);
+        let visibility = Visibility::default();
+        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(throttle(rx, interval, visibility.watch(), move |value| {
+            let _ = sent_tx.send(value);
+        }));
+        assert_eq!(sent.recv().await, Some(0), "shown at start: sent at once");
+
+        // Hidden: the changes wait, long past the interval.
+        visibility.set(false);
+        for value in 1..=3 {
+            tx.send_replace(value);
+        }
+        tokio::time::sleep(interval * 10).await;
+        tx.send_replace(4);
+        tokio::time::sleep(interval * 10).await;
+        assert!(sent.try_recv().is_err(), "nothing goes out while hidden");
+
+        // Shown: the latest goes out at once.
+        let shown_at = start.elapsed();
+        visibility.set(true);
+        assert_eq!(sent.recv().await, Some(4));
+        assert_eq!(start.elapsed(), shown_at, "at once");
+
+        // Shown, a change waits out the interval after the previous send, as before.
+        tx.send_replace(5);
+        assert_eq!(sent.recv().await, Some(5));
+        assert_eq!(start.elapsed(), shown_at + interval);
+
+        // Hidden and shown again with nothing changed: there is nothing to send.
+        visibility.set(false);
+        tokio::time::sleep(interval * 3).await;
+        visibility.set(true);
+        tokio::time::sleep(interval * 3).await;
+        assert!(sent.try_recv().is_err(), "nothing changed while hidden");
+
+        // The watch ends while a change waits for a show: the forwarder ends with it.
+        visibility.set(false);
+        tx.send_replace(6);
+        tokio::time::sleep(interval * 2).await;
+        drop(tx);
+        tokio::time::timeout(interval, task)
+            .await
+            .expect("the forwarder ends with the watch, hidden or not")
+            .expect("no panic");
+        assert!(sent.recv().await.is_none(), "nothing went out while hidden");
     }
 
     #[test]

@@ -35,6 +35,7 @@ use launcher_core::{
     resources::MachineSampler,
     settings::SettingsStore,
     supervisor::{StartOptions, SupervisorError},
+    tick::Visibility,
 };
 use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
@@ -70,6 +71,8 @@ impl StartupError {
 
 /// Builds and runs the app. Returns when the app exits.
 pub fn run() {
+    // Whether the window is shown, for the ticks and the herd events.
+    let visibility = Visibility::default();
     let app = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.
         // Without a session D-Bus on Linux it lets the second launch run, and the
@@ -124,8 +127,8 @@ pub fn run() {
             commands::install_update,
             commands::cancel_update,
         ])
-        .setup(|app| {
-            setup(app.handle());
+        .setup(move |app| {
+            setup(app.handle(), &visibility);
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -157,7 +160,7 @@ pub(crate) fn try_state<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<AppStat
 
 /// Starts everything. A failure is logged, shown in an error dialog, and ends
 /// the app with exit code 1 rather than panicking inside the event loop.
-fn setup(app: &AppHandle) {
+fn setup(app: &AppHandle, visibility: &Visibility) {
     match tauri::async_runtime::block_on(start(app)) {
         Ok(state) => {
             app.manage(state.clone());
@@ -166,8 +169,8 @@ fn setup(app: &AppHandle) {
             let plan = launch_plan(&state.settings.current(), &state.registry.infos());
             app.manage(updater::start(app, &state, &plan));
             bridge::forward_nodes(app.clone(), state.registry.clone());
-            bridge::forward_ticks(app.clone(), &state);
-            bridge::forward_herd(app.clone(), &state.herd);
+            bridge::forward_ticks(app.clone(), &state, visibility);
+            bridge::forward_herd(app.clone(), &state.herd, visibility);
             tray::install(app, &state);
             for id in &plan.start_now {
                 if let Ok(node) = state.node(id) {
