@@ -7,7 +7,9 @@
 //! exits again with the requested code. The second request
 //! passes through because the guard records that the shutdown finished.
 //! [`RunEvent::Exit`] is the last resort when the event loop ends before
-//! that: it blocks until the shutdown finishes or the cap expires.
+//! that (on macOS, Cmd+Q and the Dock's Quit always do): it blocks the main
+//! thread until the shutdown finishes or the caps expire, with a short wait
+//! for an install on macOS ([`LOOP_END_INSTALL_CAP`]).
 //!
 //! Tauri does not let a restart request be prevented, so a restart (the
 //! updater's after an install, or a second launch while quitting) goes
@@ -125,7 +127,11 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
                 }
             }
             // If a shutdown is already running, this waits for the actor to end.
-            tauri::async_runtime::block_on(shutdown(state.inner(), updater(app).as_ref()));
+            tauri::async_runtime::block_on(shutdown(
+                state.inner(),
+                updater(app).as_ref(),
+                LOOP_END_INSTALL_CAP,
+            ));
             // Tauri restarts by itself if a restart was asked of it.
             state.exit.finish();
         }
@@ -139,7 +145,7 @@ fn run_exit_flow<R: Runtime>(app: &AppHandle<R>, state: AppState, code: i32) {
     let updater = updater(app);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        shutdown(&state, updater.as_ref()).await;
+        shutdown(&state, updater.as_ref(), UPDATE_INSTALL_CAP).await;
         match state.exit.finish() {
             Ending::Restart => app.request_restart(),
             Ending::Exit => app.exit(code),
@@ -151,27 +157,42 @@ fn run_exit_flow<R: Runtime>(app: &AppHandle<R>, state: AppState, code: i32) {
 /// launcher's files: writing a few hundred MB, even to a slow disk.
 const UPDATE_INSTALL_CAP: Duration = Duration::from_secs(120);
 
+/// How long the shutdown at the end of the event loop waits for an update
+/// install. It blocks the main thread, which on macOS an install that needs
+/// admin rights to replace the app waits for (tauri-plugin-updater runs its
+/// AppleScript there): a longer wait would only freeze Zeal, and the end of
+/// the event loop is how Cmd+Q and the Dock's Quit end Zeal on macOS (tao
+/// handles `applicationWillTerminate` only, so they skip
+/// [`RunEvent::ExitRequested`]). A few seconds still let an install that
+/// needs no admin rights finish its renames, which swap the bundles in one
+/// step where the file system can. Elsewhere no part of an install needs the
+/// main thread.
+#[cfg(target_os = "macos")]
+const LOOP_END_INSTALL_CAP: Duration = Duration::from_secs(5);
+#[cfg(not(target_os = "macos"))]
+const LOOP_END_INSTALL_CAP: Duration = UPDATE_INSTALL_CAP;
+
 /// The updater, once startup started it.
 fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
     app.try_state::<UpdaterHandle>()
         .map(|updater| updater.inner().clone())
 }
 
-/// Waits for an update install under way and keeps any other from
-/// beginning, then stops every node and its supervisor, giving up after the
-/// caps.
+/// Waits for an update install under way, up to `install_cap`, and keeps any
+/// other from beginning, then stops every node and its supervisor, giving up
+/// after the nodes' cap.
 ///
 /// The nodes' cap is the longest of the supervisors' (they stop side by
 /// side): each grace is fixed at launch, while the settings may have changed
 /// since.
-async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>) {
+async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>, install_cap: Duration) {
     if let Some(updater) = updater
-        && tokio::time::timeout(UPDATE_INSTALL_CAP, updater.close_for_exit())
+        && tokio::time::timeout(install_cap, updater.close_for_exit())
             .await
             .is_err()
     {
         tracing::error!(
-            cap_secs = UPDATE_INSTALL_CAP.as_secs(),
+            cap_secs = install_cap.as_secs(),
             "the update install did not finish in time; exiting anyway"
         );
     }

@@ -563,7 +563,10 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
   skipped with a warning, `AppState::tray_ready` stays false and closing the window quits.
 - The exit flow (`src-tauri/src/exit.rs`) runs once, guarded by atomics
   (`launcher_core::exit::ExitGuard`): a second exit request passes through once the
-  shutdown finished; `RunEvent::Exit` blocks on the shutdown as a last resort. Tauri does
+  shutdown finished; `RunEvent::Exit` blocks on the shutdown as a last resort. On macOS,
+  where Cmd+Q and the Dock's Quit end the event loop without an exit request, that wait
+  for an update install is capped at 5 s: it blocks the main thread, which an install
+  that needs admin rights waits for, so a longer wait would only freeze Zeal. Tauri does
   not let its restart request be prevented, so a restart (the updater's after an install,
   or a second launch while quitting) goes through `exit::restart` instead: the same flow,
   which asks Tauri for the restart once the nodes stopped.
@@ -918,8 +921,9 @@ stop exceeds the cap -> keep waiting for it (up to the cap again), then start th
 install fails -> remove the marker, start the nodes again that ran, Error
 (Error once the nodes run again, or after the cap while they are still starting)
 Zeal quits before the install began -> no install and no marker; the quit stops the nodes
-Zeal quits during the install -> the quit waits for it (up to 120 s), then exits instead of
-                                 restarting; the next launch runs the new version
+Zeal quits during the install -> the quit waits for it (up to 120 s; 5 s for Cmd+Q on
+                                 macOS), then exits instead of restarting; the next launch
+                                 runs the new version
 ```
 
 The launcher verifies the package once, right before stopping zebrad; the plugin also
