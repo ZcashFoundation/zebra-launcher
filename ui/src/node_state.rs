@@ -280,6 +280,13 @@ impl NodeState {
         if status.phase != Phase::Running && self.peers.with_untracked(Option::is_some) {
             self.peers.set(None);
         }
+        // A run the log may not bring: the status counts it ([`Insights::run_spawned`]).
+        if let Some(spawned) = status.started_at
+            && previous.started_at != Some(spawned)
+        {
+            self.insights
+                .update(|insights| insights.run_spawned(spawned));
+        }
         self.status.set(status);
     }
 

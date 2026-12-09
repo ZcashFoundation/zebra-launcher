@@ -1023,7 +1023,17 @@ summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing
 the tip, at the tip, slow, stalled, waiting for genesis), deduplicated warnings, errors
 and stderr lines with counts, lines per minute by level over the last hour, and the
 startup milestones of the current run (state opened, peers, RPC, first progress report)
-with the peer, checkpoint and mempool facts. The Logs page shows these cards in a
+with the peer, checkpoint and mempool facts. The log is streamed only while the node's
+page is shown, so two things do not rest on its lines alone. A minute whose lines never
+reached the analysis (a replay or a batch that starts past the line after the last one it
+took in, or a gap marker: the ring let them go before the log was streamed again) is
+unknown, not quiet: the activity chart draws it as a dashed outline whose tooltip says it
+was not received, and its table row has dashes. And the runs follow the status too: each
+spawn the status shows (`Status.started_at`) starts a run, its facts afresh, even when its
+first lines never came (`Insights::run_spawned`); zebrad's first line of a run, when it
+comes, belongs to the run the status started for it, and while that line has not come,
+the lines from before the run's spawn, which a replay brings, tell nothing of it (an earlier
+run's start line among them counts as an earlier run). The Logs page shows these cards in a
 collapsible analysis panel, with the stage card and the activity chart; the dashboard
 shows the recent problems and This run; picking a problem filters the Logs page to it. The
 Logs tab and the node's sidebar item carry a count of the problems that came since the node's
