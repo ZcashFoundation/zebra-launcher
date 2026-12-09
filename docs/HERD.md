@@ -118,7 +118,8 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   item's title. Not yet: the panel's three checks, the herd page, the alert bar, the sidebar
   word replacing "at tip", the tray line, the node page's card and the health verdict rules.
 - The mock runs the engine every 5 s per network over its nodes and answers from a scripted
-  chain (`ui/src/mock/agreement.rs`); ten minutes of rounds run before the first view. Its
+  chain (`ui/src/mock/agreement.rs`); ten minutes of rounds run before the first view. As in
+  the backend, a network with fewer than two running nodes with a vote is Off. Its
   scenarios are `?herd&agree` and `&agree=behind` (`lag` too), `stall`, `fork`, `race`,
   `split`, `impl`, `channels` (Zebra Stable against Zebra Beta), `restart`, `deepfork`,
   `silent`, `herdstall`, `replaced` (stuck on a block the others replaced), `pair` (zebrad and

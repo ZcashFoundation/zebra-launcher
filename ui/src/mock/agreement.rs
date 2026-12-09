@@ -1,6 +1,8 @@
 //! The herd's agreement in the mock (docs/HERD.md): the real engine
-//! ([`launcher_herd::herd::Engine`]) runs a round every 5 s per network over the mock's nodes,
-//! as the backend's actors do, and answers its probes from a scripted chain. Every node's
+//! ([`launcher_herd::herd::Engine`]) runs a round every 5 s per network over the mock's nodes
+//! (the backend's actors, every 10 s), and answers its probes from a scripted chain. As in the
+//! backend, a network with fewer than two running nodes with a vote is Off, and its engine
+//! starts afresh when two run again. Every node's
 //! best block comes from [`best`]: on the main chain, or on a branch of its own where a
 //! scenario puts it.
 //!
@@ -37,10 +39,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult};
+use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
 use launcher_types::{
     Network, NodeId, NodeStats, Phase, SYNCED_PROGRESS,
-    herd::{BlockRef, HerdView},
+    herd::{BlockRef, HerdView, Vote},
 };
 use leptos::prelude::*;
 
@@ -107,7 +109,7 @@ pub(super) fn chain_stopped() -> bool {
 
 /// How much history the rounds before the first view cover.
 const WARMUP: Duration = Duration::from_secs(600);
-/// The rounds' interval, as the backend's.
+/// The rounds' interval. The backend's is 10 s; the scenarios' times were set with 5 s.
 const ROUND: Duration = Duration::from_secs(5);
 /// The block spacing at the mock's tip, past NU7.
 const SPACING: i64 = 25;
@@ -328,10 +330,20 @@ fn mono(now: SystemTime) -> Duration {
     WARMUP + now.duration_since(zero).unwrap_or_default()
 }
 
-/// One live round on `network`, published.
+/// One live round on `network`, published. With fewer than two running nodes with a vote
+/// there is nothing to compare: the view is Off, and the engine starts afresh.
 fn round(network: Network) {
     let facts = facts(network);
     let wall = clock::now();
+    let running = facts
+        .iter()
+        .filter(|fact| fact.phase == Phase::Running && vote(fact.kind) != Vote::None)
+        .count();
+    if running < 2 {
+        STATE.with_borrow_mut(|state| state.engines[index(network)] = Engine::new(network));
+        publish(HerdView::off(network, wall));
+        return;
+    }
     let now = Now {
         mono: mono(wall),
         wall,
