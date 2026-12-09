@@ -15,8 +15,12 @@
 //! receiver. The thread waits on its channel until the next tick (`recv_timeout`), keeping the
 //! messages, and each tick:
 //!
-//! 1. borrows every node's probe, status, statistics, details, samples, metrics and request
-//!    count ([`NodeFeed`]), Zeal's row and the computer's;
+//! 1. follows the node list and borrows every node's probe, status, statistics, details,
+//!    samples, metrics and request count ([`NodeFeed`]), Zeal's row and the computer's. A
+//!    node removed with its data kept and added again since the last tick has another runtime
+//!    on the same folder: its earlier runtime's open run closes at once, with the totals of the
+//!    hub's close of it, which the channel is read for first (it was sent as that runtime
+//!    stopped), and no later close of that runtime's runs counts again;
 //! 2. takes the messages kept and those still in the channel. That comes after the borrow: the
 //!    hub sends a run's [`RecMsg::RunClosed`] before it publishes any sample of the node's
 //!    next run, so a borrowed sample of the next run always finds the close of the run before
@@ -556,7 +560,12 @@ impl Recorder {
         let t = unix(now);
         self.ticks = self.ticks.wrapping_add(1);
 
-        // 1. The nodes and every watch.
+        // 1. The nodes and every watch. The messages in the channel are taken as they are
+        // first, so a node removed and added again finds its earlier runtime's last close,
+        // sent as it stopped; like those taken after the borrow, they are handled after it.
+        while let Ok(message) = self.rx.try_recv() {
+            self.pending.push(message);
+        }
         self.follow_nodes((self.sources.nodes)(), t);
         let views: Vec<NodeView> = self
             .nodes
@@ -891,7 +900,7 @@ impl Recorder {
                 .iter_mut()
                 .find(|node| node.series.files.dir == feed.files.dir)
             {
-                Some(node) => node.follow(feed, now),
+                Some(node) => node.follow(feed, now, &self.pending),
                 None => self.nodes.push(NodeSeries::new(feed)),
             }
         }

@@ -944,6 +944,133 @@ fn a_close_sent_before_the_borrow_reaches_the_same_tick() {
     );
 }
 
+/// M3 review: a node removed with its data kept and added again within one tick's interval
+/// left its old runtime's close of the run that was live in the channel. The tick that
+/// followed the new runtime closed that run with what it saw, and the close drained after it,
+/// which found no run open and no run closed under the new runtime's numbering, counted and
+/// closed the run a second time: `node.json`'s base had its counters twice, and `runs.jsonl`
+/// two lines for it. The run now closes once, with the close's own totals.
+#[test]
+fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    // One folder, two runtimes: the second is the node added again.
+    let old = Arc::new(FakeNode::new(&paths));
+    let new = Arc::new(FakeNode::new(&paths));
+    let (tx, rx) = recorder::channel();
+    let added_again = Arc::new(AtomicBool::new(false));
+    let nodes = {
+        let (old, new, added_again) =
+            (Arc::clone(&old), Arc::clone(&new), Arc::clone(&added_again));
+        move || {
+            if added_again.load(Ordering::SeqCst) {
+                vec![new.feed()]
+            } else {
+                vec![old.feed()]
+            }
+        }
+    };
+    let sources = Sources {
+        nodes: Box::new(nodes),
+        zeal: watch::Sender::new(None).subscribe(),
+        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
+    };
+    let config = RecorderConfig {
+        flush_ticks: 1,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let mut recorder = Recorder::new(config, rx, sources);
+    let close = |run: u64, spawned: u64, totals: NodeResources, exact: bool| RecMsg::RunClosed {
+        node: NodeId::new(NODE).expect("an id"),
+        run,
+        spawned_at: at(spawned),
+        totals: Some(Box::new(totals)),
+        exact,
+    };
+
+    // The old runtime's run 3, seen live.
+    old.probe.send_replace(Some(probe(3, T0)));
+    old.sample(sample(3, T0, T0 + 10, 10.0, 100, GIB));
+    old.requests.store(4, Ordering::Relaxed);
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 10.0);
+
+    // Removed with its data kept: the hub's final reading closes run 3, the supervisor
+    // publishes its exit and the run stops. Added again on the same folder before the tick.
+    tx.send(close(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), true))
+        .expect("the recorder's channel");
+    old.status.send_replace(Status {
+        last_exit: Some(ExitInfo {
+            code: Some(0),
+            class: ExitClass::Clean,
+            detail: None,
+            at: at(T0 + 16),
+            requested: true,
+        }),
+        ..Status::default()
+    });
+    old.stop();
+    added_again.store(true, Ordering::SeqCst);
+    recorder.tick_at(at(T0 + 20));
+    let row = node_row(&recorder).now;
+    assert_eq!(
+        row.cpu_secs, 15.0,
+        "run 3 counts once, with its close's totals"
+    );
+    assert_eq!((row.read, row.zeal_requests), (150, 4));
+    let lines = runs(&new.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.started, line.cpu, line.class, line.exact))
+            .collect::<Vec<_>>(),
+        [(T0, 15.0, Some(ExitClass::Clean), true)]
+    );
+
+    // The new runtime's run 1 counts on top, from its own numbering: a late copy of the old
+    // runtime's close of run 3, numbered above it, does not end it.
+    new.probe.send_replace(Some(probe(1, T0 + 25)));
+    new.sample(sample(1, T0 + 25, T0 + 30, 2.0, 20, GIB));
+    recorder.tick_at(at(T0 + 30));
+    tx.send(close(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), false))
+        .expect("the recorder's channel");
+    new.sample(sample(1, T0 + 25, T0 + 40, 3.0, 30, GIB));
+    recorder.tick_at(at(T0 + 40));
+    let row = node_row(&recorder).now;
+    assert_eq!((row.cpu_secs, row.read), (18.0, 180));
+    assert!(row.up);
+    assert_eq!(runs(&new.files).len(), 1, "run 1 is still open");
+
+    // Run 1 ends: the base holds run 3 once and run 1.
+    tx.send(close(
+        1,
+        T0 + 25,
+        sample(1, T0 + 25, T0 + 45, 4.0, 40, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    new.status.send_replace(Status {
+        last_exit: Some(ExitInfo {
+            code: Some(0),
+            class: ExitClass::Clean,
+            detail: None,
+            at: at(T0 + 46),
+            requested: true,
+        }),
+        ..Status::default()
+    });
+    new.stop();
+    recorder.tick_at(at(T0 + 50));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 19.0);
+    assert_eq!(
+        runs(&new.files)
+            .iter()
+            .map(|line| (line.started, line.cpu))
+            .collect::<Vec<_>>(),
+        [(T0, 15.0), (T0 + 25, 4.0)]
+    );
+}
+
 #[test]
 fn latest_holds_the_rows_from_one_and_ten_minutes_and_a_day_ago() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -23,7 +23,7 @@ use launcher_types::{
 };
 
 use super::{
-    NodeFeed, Recent,
+    NodeFeed, RecMsg, Recent,
     store::{self, ClosedRun, Counters, OpenRun, SeriesFiles, SeriesStore, Tier},
 };
 use crate::logfile::FailureStreak;
@@ -446,6 +446,12 @@ pub struct NodeSeries {
     pub live: Option<Live>,
     /// The newest run closed: a later message about it, or about an older run, is late.
     last_closed: Option<u64>,
+    /// When the newest run closed was spawned, on the wall clock.
+    last_closed_spawn: Option<SystemTime>,
+    /// When the newest run the node's earlier runtimes ran that this series closed was
+    /// spawned ([`Self::follow`]): a close of a run spawned then or before is theirs, and late.
+    /// A runtime's run numbers start again from 1, so only the spawn tells its runs apart.
+    earlier_runtimes: Option<SystemTime>,
     /// The node's request counter up to which its requests are in the base.
     rq_mark: u64,
     /// The node's newest height, the next run's start.
@@ -471,6 +477,8 @@ impl NodeSeries {
             feed,
             live: None,
             last_closed: None,
+            last_closed_spawn: None,
+            earlier_runtimes: None,
             rq_mark: 0,
             last_height: None,
             data: None,
@@ -502,15 +510,46 @@ impl NodeSeries {
 
     /// Takes the node's feed as the list has it now. Another runtime in the same folder (a
     /// node removed with its data kept and added again) counts its runs and requests from
-    /// the start: the open run of the old one is closed with what was seen of it.
-    pub fn follow(&mut self, feed: NodeFeed, now: u64) {
+    /// the start. The open run of the old one is closed at once: with the totals of the hub's
+    /// close of that run among the messages `pending`, which the old one sent as it stopped,
+    /// else with what was seen of it. Every close of a run of the old one is then late
+    /// ([`Self::on_closed`]), however its run is numbered, so none counts twice.
+    pub fn follow(&mut self, feed: NodeFeed, now: u64, pending: &[RecMsg]) {
         if !Arc::ptr_eq(&feed.requests, &self.feed.requests) {
             if let Some(live) = &mut self.live {
+                // The same run: its number and its spawn.
+                let close = pending.iter().find_map(|message| match message {
+                    RecMsg::RunClosed {
+                        node,
+                        run,
+                        spawned_at,
+                        totals,
+                        exact,
+                    } if *node == self.feed.id
+                        && *run == live.run
+                        && *spawned_at == live.spawned_at =>
+                    {
+                        Some((totals, *exact))
+                    }
+                    _ => None,
+                });
+                if let Some((totals, exact)) = close
+                    && live.closing.is_none()
+                {
+                    if let Some(totals) = totals {
+                        live.absorb(totals);
+                    }
+                    live.closing = Some(exact);
+                }
                 live.closing.get_or_insert(false);
+                // How the old one's run ended and what it was asked, as its watches last had
+                // them: it stopped after the last tick borrowed them.
+                self.view = NodeView::of(&self.feed);
                 self.finish(now);
             }
             self.live = None;
             self.last_closed = None;
+            self.earlier_runtimes = self.earlier_runtimes.max(self.last_closed_spawn);
             self.rq_mark = 0;
         }
         if feed.state != self.feed.state {
@@ -641,6 +680,17 @@ impl NodeSeries {
         {
             return;
         }
+        if self
+            .earlier_runtimes
+            .is_some_and(|spawned| message.spawned_at <= spawned)
+        {
+            tracing::debug!(
+                series = %self.series.name,
+                run = message.run,
+                "the hub closed a run of the node's earlier runtime, counted already"
+            );
+            return;
+        }
         match &mut self.live {
             Some(live) if live.run == message.run => {
                 if live.closing.is_none() {
@@ -714,6 +764,7 @@ impl NodeSeries {
         });
         self.series.wrote(ended.map(|_| ()), now);
         self.last_closed = Some(live.run);
+        self.last_closed_spawn = self.last_closed_spawn.max(Some(live.spawned_at));
         self.rq_mark = self.view.requests;
         self.live = None;
     }
