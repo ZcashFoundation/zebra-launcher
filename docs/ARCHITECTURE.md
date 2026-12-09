@@ -540,7 +540,9 @@ Applying an edit:
    stderr plus "rolled back". A launcher exit during the restart restores the `.bak` too,
    since zebrad never loaded the new file. A crash mid-apply rolls back on the next
    launch via the marker. Both ways the interrupted file is kept as
-   `zebrad.toml.abandoned`, and the launcher log names it.
+   `zebrad.toml.abandoned`, and a line in the node's log names it (the first node's
+   rollback runs before the node list is read, and is logged once the list says which
+   node uses the launcher's own files: `runtime::recover_launcher_node`).
 
 `reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one

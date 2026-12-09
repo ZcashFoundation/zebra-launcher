@@ -26,14 +26,14 @@ pub mod updater;
 use std::{sync::Arc, time::Duration};
 
 use launcher_core::{
-    config,
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
     instance::{self, ClaimError},
     pidfile::StaleProcess,
     registry::{self, NodeHandle, RegistryConfig, StartError},
     resources::MachineSampler,
-    settings::SettingsStore,
+    runtime,
+    settings::{SettingsHandle, SettingsStore},
     supervisor::{StartOptions, SupervisorError},
     tick::Visibility,
 };
@@ -302,20 +302,19 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // Before the settings are read: migrating a single-node launcher's
     // settings reads the P2P port from the first node's zebrad.toml. The
     // registry checks every node again.
-    match config::recover(&paths.launcher_node()) {
-        Ok(Some(recovered)) => tracing::warn!("{recovered}"),
-        Ok(None) => {}
-        Err(err) => {
-            tracing::error!(%err, "could not check for an interrupted configuration change")
-        }
-    }
+    let recovered = runtime::recover_launcher_node(&paths);
 
     // A node saved before Zeal gave each node its own peer cache starts from
     // a copy of zebrad's shared one.
     let settings = SettingsStore::open_with(
         &paths,
         LegacyLocations::current().zebra_cache_dir.as_deref(),
-    )?;
+    );
+    // Logged about the node in those files, which the list names, so the
+    // line reaches that node's log; logged even when the list is unreadable.
+    let nodes = settings.as_ref().map(SettingsHandle::nodes);
+    recovered.log(nodes.as_deref().unwrap_or_default());
+    let settings = settings?;
 
     let sizes = Arc::new(SizeCache::default());
     let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");

@@ -221,3 +221,112 @@ mod tests {
         assert_eq!(id, Some("zebrad-testnet"));
     }
 }
+
+/// Test help: each event with the node the app's log routing sends it to.
+#[cfg(test)]
+pub(crate) mod testing {
+    use tokio::sync::mpsc;
+    use tracing::{
+        Dispatch, Event, Level, Subscriber,
+        field::{Field, Visit},
+        span,
+        subscriber::DefaultGuard,
+    };
+    use tracing_subscriber::{
+        Layer,
+        layer::{Context, SubscriberExt},
+        registry::LookupSpan,
+    };
+
+    /// An event as the app's log routing sees it.
+    #[derive(Clone, Debug)]
+    pub struct Routed {
+        pub level: Level,
+        pub message: String,
+        /// The node whose log it goes to: its own `node` field, or else that of the innermost
+        /// span in its scope that has one, as `src-tauri/src/logging.rs` finds it.
+        pub node: Option<String>,
+    }
+
+    /// Sends every event as [`Routed`].
+    struct Route(mpsc::UnboundedSender<Routed>);
+
+    /// A span's `node` field.
+    struct NodeField(String);
+
+    /// The `message` and `node` fields of an event or a span.
+    #[derive(Default)]
+    struct Fields {
+        message: Option<String>,
+        node: Option<String>,
+    }
+
+    impl Visit for Fields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.record_str(field, &format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            match field.name() {
+                "message" => self.message = Some(value.to_string()),
+                "node" => self.node = Some(value.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Route {
+        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+            let mut fields = Fields::default();
+            attrs.record(&mut fields);
+            if let (Some(node), Some(span)) = (fields.node, ctx.span(id)) {
+                span.extensions_mut().insert(NodeField(node));
+            }
+        }
+
+        fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+            let mut fields = Fields::default();
+            event.record(&mut fields);
+            let node = fields.node.or_else(|| {
+                ctx.event_scope(event)?
+                    .find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
+            });
+            let _ = self.0.send(Routed {
+                level: *event.metadata().level(),
+                message: fields.message.unwrap_or_default(),
+                node,
+            });
+        }
+    }
+
+    /// Keeps [`capture`]'s subscriber the thread's default while it lives.
+    pub struct Capture {
+        _default: DefaultGuard,
+        _second: Dispatch,
+    }
+
+    /// Sends what this thread logs, and what a thread that takes its subscriber logs, to the
+    /// receiver while the [`Capture`] lives.
+    pub fn capture() -> (Capture, mpsc::UnboundedReceiver<Routed>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        // With one dispatcher registered, tracing-core asks only the default of the thread
+        // that first reaches a callsite whether it is interested, and keeps the answer: a test
+        // on a thread without a subscriber that reaches a callsite first leaves it out. With
+        // a second dispatcher, idle, it asks every one registered.
+        let second = Dispatch::new(tracing_subscriber::registry());
+        let default =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(Route(tx)));
+        let capture = Capture {
+            _default: default,
+            _second: second,
+        };
+        (capture, rx)
+    }
+
+    /// The events received so far whose message contains `needle`.
+    pub fn received(events: &mut mpsc::UnboundedReceiver<Routed>, needle: &str) -> Vec<Routed> {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.message.contains(needle))
+            .collect()
+    }
+}

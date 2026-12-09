@@ -9,16 +9,16 @@ use std::{
     time::Duration,
 };
 
-use launcher_types::{MetricsSnapshot, NodeDetails, NodeResources, NodeStats, RpcProblem};
+use launcher_types::{MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, RpcProblem};
 use tokio::sync::watch;
 
 use crate::{
-    config,
+    config::{self, ConfigError, Recovered},
     log_span::{self, LogSpan},
     logfile::RotatingLogConfig,
     metrics::poller::MetricsPoller,
     monitor::{Monitor, MonitorConfig, MonitorOutput},
-    nodes::NodeSpec,
+    nodes::{NodeLayout, NodeSpec},
     paths::Paths,
     process::{Spawner, ZebradCommand},
     registry::RegistryConfig,
@@ -56,20 +56,57 @@ pub struct NodeActors {
     pub ended: watch::Receiver<Option<NodeResources>>,
 }
 
+/// Logs what [`config::recover`] found for `node`'s files: the rollback,
+/// which is the only place that says where the interrupted edit went, or why
+/// the files could not be checked. About no node when `node` is `None`.
+fn log_recovery(node: Option<&NodeId>, recovered: Result<Option<Recovered>, ConfigError>) {
+    let node = node.map(tracing::field::display);
+    match recovered {
+        Ok(Some(recovered)) => tracing::warn!(node, "{recovered}"),
+        Ok(None) => {}
+        Err(err) => tracing::error!(
+            node,
+            %err,
+            "could not check for an interrupted configuration change"
+        ),
+    }
+}
+
+/// What [`recover_launcher_node`] found, for [`LauncherRecovery::log`].
+#[derive(Debug)]
+#[must_use = "log it with `log` once the node list is read"]
+pub struct LauncherRecovery(Result<Option<Recovered>, ConfigError>);
+
+/// Rolls back an interrupted configuration change in the launcher's own node
+/// files ([`Paths::launcher_node`]), as [`prepare_files`] does for each node,
+/// but before the settings are read: migrating a single-node launcher's
+/// settings reads the P2P port from that `zebrad.toml`. The rollback clears
+/// its marker, so [`prepare_files`] finds nothing to log for that node later:
+/// log the result with [`LauncherRecovery::log`] once the node list is read.
+pub fn recover_launcher_node(paths: &Paths) -> LauncherRecovery {
+    LauncherRecovery(config::recover(&paths.launcher_node()))
+}
+
+impl LauncherRecovery {
+    /// Logs the result about the node of `nodes` in the launcher's own files
+    /// ([`NodeLayout::Launcher`]), so it reaches that node's log as the
+    /// rollback of any other node does, or about no node when none is there
+    /// (the list could not be read).
+    pub fn log(self, nodes: &[NodeSpec]) {
+        let node = nodes
+            .iter()
+            .find(|spec| spec.layout == NodeLayout::Launcher)
+            .map(|spec| &spec.id);
+        log_recovery(node, self.0);
+    }
+}
+
 /// Rolls back an interrupted configuration change of `spec`'s node, then
 /// creates its folders and brings the managed keys of its `zebrad.toml` up
 /// to date. What fails is logged.
 pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
     let files = spec.paths(paths);
-    match config::recover(&files) {
-        Ok(Some(recovered)) => tracing::warn!(node = %spec.id, "{recovered}"),
-        Ok(None) => {}
-        Err(err) => tracing::error!(
-            node = %spec.id,
-            %err,
-            "could not check for an interrupted configuration change"
-        ),
-    }
+    log_recovery(Some(&spec.id), config::recover(&files));
     // A broken zebrad.toml is not fatal: zebrad reports it, and the user can
     // fix it in the editor.
     if let Err(err) = files
@@ -169,7 +206,7 @@ mod tests {
     use launcher_types::{LogLevel, Network, NodeId, Phase, Status};
     use tokio::sync::mpsc;
     use tracing::{
-        Event, Subscriber,
+        Event, Level, Subscriber,
         field::{Field, Visit},
         span,
     };
@@ -180,7 +217,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::{monitor::Cadence, resources};
+    use crate::{
+        log_span::testing::{capture, received},
+        monitor::Cadence,
+        resources,
+    };
 
     /// An event: its message and the node of the span it is in, if any.
     #[derive(Debug)]
@@ -395,5 +436,58 @@ mod tests {
         for seen in wait_for(&mut events, &needles).await {
             assert_eq!(seen.node.as_deref(), Some("zebrad-testnet"), "{seen:?}");
         }
+    }
+
+    /// A configuration change of the node in the launcher's own files that a launcher exit
+    /// interrupted: the edit as `zebrad.toml`, the file before it as the backup, the marker.
+    fn interrupt_an_apply(paths: &Paths) {
+        let files = paths.launcher_node();
+        files.ensure_dirs().expect("dirs");
+        fs::write(files.zebrad_config(), "# the edit\n").expect("write the edit");
+        fs::write(files.zebrad_config_backup(), "# before\n").expect("write the backup");
+        fs::write(files.pending_apply_marker(), b"").expect("write the marker");
+    }
+
+    /// The rollback of the launcher's own files runs before the node list is read, and clears
+    /// the marker the runtime would log it from. Logged once the list is read, it names the
+    /// node in those files, so it reaches that node's log: a line about no node reaches none,
+    /// and this one is all that says where the edit went.
+    #[test]
+    fn the_rollback_of_the_launchers_own_files_names_the_node_in_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        let first = NodeSpec::first(Network::Testnet);
+        let other = NodeSpec {
+            id: NodeId::new("zebrad-mainnet-2").expect("a valid id"),
+            layout: NodeLayout::Folder,
+            ..NodeSpec::first(Network::Mainnet)
+        };
+        let (_guard, mut events) = capture();
+
+        interrupt_an_apply(&paths);
+        let recovered = recover_launcher_node(&paths);
+        let files = paths.launcher_node();
+        assert_eq!(
+            fs::read_to_string(files.zebrad_config()).expect("read"),
+            "# before\n"
+        );
+        assert!(!files.pending_apply_marker().exists());
+        recovered.log(&[other.clone(), first]);
+        let lines = received(&mut events, "restored the previous zebrad.toml");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].level, Level::WARN);
+        assert_eq!(lines[0].node.as_deref(), Some("zebrad-testnet"));
+        let abandoned = files.zebrad_config_abandoned();
+        assert!(
+            lines[0].message.contains(&abandoned.display().to_string()),
+            "{lines:?}"
+        );
+
+        // No node in the launcher's own files: the line is about none.
+        interrupt_an_apply(&paths);
+        recover_launcher_node(&paths).log(&[other]);
+        let lines = received(&mut events, "restored the previous zebrad.toml");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].node, None);
     }
 }
