@@ -2772,17 +2772,17 @@ mod tests {
         assert_eq!(scene.verdict().rule, 17);
 
         // A reading that stopped coming (its folder's read hangs, and the samples carry it on)
-        // says nothing once it is more than 90 s old.
+        // says nothing once it is more than 180 s old, three of the sampler's intervals.
         let mut scene = Scene::syncing(1200);
         scene.disk(1170, 1200, |_| 1_400_000_000);
         let stale = |_: u64, machine: &mut MachineResources| {
             machine.volumes = vec![volume(1200, 1_400_000_000)];
         };
-        scene.machine_with(1205, 1290, stale);
-        scene.until(1290);
-        assert_eq!(scene.verdict().rule, 19, "90 s old");
-        scene.machine_with(1295, 1295, stale);
-        scene.until(1295);
+        scene.machine_with(1205, 1380, stale);
+        scene.until(1380);
+        assert_eq!(scene.verdict().rule, 19, "180 s old");
+        scene.machine_with(1385, 1385, stale);
+        scene.until(1385);
         assert_eq!(scene.verdict().rule, 17);
 
         // The data folder moved from a nearly full disk to one with 2.5 GB free: the first
@@ -3062,18 +3062,23 @@ mod tests {
         scene.disk(1100, 1200, |_| 40_000_000_000);
         scene.info.network = launcher_types::Network::Testnet;
         assert_eq!(scene.verdict().rule, 17);
-        // Nor from a reading that stopped coming.
+        // Nor from a reading that stopped coming, once it is more than 180 s old.
         let mut scene = Scene::syncing(1200);
         scene.disk(1100, 1200, |_| 40_000_000_000);
-        scene.machine_with(1205, 1300, |_, machine| {
+        let stale = |_: u64, machine: &mut MachineResources| {
             machine.volumes = vec![volume(1200, 40_000_000_000)];
-        });
-        scene.until(1300);
-        scene.metrics = Some(metrics(1300, &[state]));
+        };
+        scene.machine_with(1205, 1380, stale);
+        scene.until(1380);
+        scene.metrics = Some(metrics(1380, &[state]));
+        assert_eq!(scene.verdict().rule, 21, "180 s old");
+        scene.machine_with(1385, 1385, stale);
+        scene.until(1385);
+        scene.metrics = Some(metrics(1385, &[state]));
         assert_eq!(scene.verdict().rule, 17);
-        scene.disk(1305, 1305, |_| 40_000_000_000);
-        scene.until(1305);
-        scene.metrics = Some(metrics(1305, &[state]));
+        scene.disk(1390, 1390, |_| 40_000_000_000);
+        scene.until(1390);
+        scene.metrics = Some(metrics(1390, &[state]));
         assert_eq!(scene.verdict().rule, 21, "a fresh reading again");
     }
 

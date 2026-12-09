@@ -160,7 +160,7 @@ pub struct MachineResources {
     /// macOS only.
     #[serde(default)]
     pub pressure: Option<MemoryPressure>,
-    /// The volumes that hold a node's data folder, read every 30 s; the newest reading of each
+    /// The volumes that hold a node's data folder, read every minute; the newest reading of each
     /// goes with every sample. Empty until the first reading.
     #[serde(default)]
     pub volumes: Vec<VolumeUsage>,

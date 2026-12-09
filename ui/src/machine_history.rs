@@ -13,8 +13,8 @@ use launcher_types::{MachineResources, MemoryPressure, NodeId, VolumeUsage};
 use crate::resource_history::GAP;
 
 /// More than this between two readings of a volume is a gap in them, and a newest reading
-/// older than this is stale: three of the sampler's 30 s intervals.
-pub const VOLUME_GAP: Duration = Duration::from_secs(90);
+/// older than this is stale: three of the sampler's 60 s intervals.
+pub const VOLUME_GAP: Duration = Duration::from_secs(180);
 
 /// A condition with a sustain time and a leave margin: it begins once the readings have stayed
 /// past an entry threshold for the sustain time, and ends only at a reading past a leave
@@ -1043,9 +1043,10 @@ mod tests {
         let readings = history.volume_readings(&node);
         let free: Vec<u64> = readings.iter().map(|volume| volume.free_bytes).collect();
         assert_eq!(free, vec![1000, 970]);
-        // The newest, read at 30 s, says how the volume is for 90 s.
-        assert!(volume_fresh(readings[1], at(120)));
-        assert!(!volume_fresh(readings[1], at(121)));
+        // The newest, read at 30 s, says how the volume is for three of the sampler's 60 s
+        // intervals.
+        assert!(volume_fresh(readings[1], at(210)));
+        assert!(!volume_fresh(readings[1], at(211)));
         assert!(history.volume_readings(&other).is_empty());
         assert_eq!(history.current_volume_readings(&node), readings);
         assert!(history.current_volume_readings(&other).is_empty());

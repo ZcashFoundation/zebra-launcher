@@ -294,7 +294,7 @@ every 30 s while it runs) and
 the run is finalized) and `ended` (`Option<NodeResources>`: the last sample of its newest run
 whose sample was withdrawn) that changed; then `machine` (`Option<MachineResources>`: the
 computer's CPU and memory every 5 s, with the volumes that hold the nodes' data folders,
-read every 30 s) and `zeal` (Zeal's own row, which the UI does not show yet). A value left
+read every 60 s) and `zeal` (Zeal's own row, which the UI does not show yet). A value left
 out is unchanged; on the wire it has no key, while a `None` is `null`. On Linux a run's final
 reading is followed within milliseconds by the run's `None`, so a tick usually finds only the
 `None` in `resources`: `ended` carries the final reading, and the UI files it in the node's
@@ -731,7 +731,7 @@ spec watch, so a node the first run renames logs under its new id. In the same c
 Zeal's own process, from the hub's start, into `HubHandle::zeal` (RESOURCES.md, "Zeal's own
 row"): without the nodes' trees and Zeal's rollup on every platform, and on Linux without
 the I/O of the nodes Zeal reaped; not measured on Windows. `MachineSampler` reads the computer's CPU and memory every 5 s into
-`watch<Option<MachineResources>>`, and every 30 s, and whenever the registry's data folders
+`watch<Option<MachineResources>>`, and every 60 s, and whenever the registry's data folders
 change (`RegistryHandle::watch_data_dirs`), the volumes that hold them (`firstrun::volume`:
 `statvfs` and the mount point on Unix, `GetDiskFreeSpaceExW` and `GetVolumePathNameW` of
 the folder with its links resolved on Windows), one read at a time for each folder, each on a task of its own, since a dead

@@ -962,10 +962,15 @@ mod tests {
         );
         let other = NodeId::new("zebrad-testnet").unwrap();
         assert!(!machine_text(&with_disk, None, &other, now).contains("data disk"));
-        // A reading that stopped coming, as from a folder whose read hangs, says nothing.
+        // A reading stands for three of the sampler's 60 s intervals; one that stopped coming,
+        // as from a folder whose read hangs, says nothing after that.
         assert!(
-            !machine_text(&with_disk, None, &node, at(91)).contains("data disk"),
-            "a reading 91 s old"
+            machine_text(&with_disk, None, &node, at(180)).contains("data disk"),
+            "a reading 180 s old"
+        );
+        assert!(
+            !machine_text(&with_disk, None, &node, at(181)).contains("data disk"),
+            "a reading 181 s old"
         );
         let first = MachineResources {
             cpu_busy_cores: None,

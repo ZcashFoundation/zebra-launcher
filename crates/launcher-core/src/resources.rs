@@ -69,8 +69,9 @@ pub use hub::{DESCRIPTORS_EVERY, FinalReadings, FinalReq, HubHandle, Registratio
 /// How often the hub and the machine sampler read: the RPC monitor's cadence.
 pub const INTERVAL: Duration = Duration::from_secs(5);
 
-/// How often the machine sampler reads the volumes that hold the nodes' data folders.
-pub const VOLUME_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the machine sampler reads the volumes that hold the nodes' data folders: free
+/// space moves slowly.
+pub const VOLUME_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The folder of a node's chain database, in its data folder, whose volume the machine
 /// sampler reads ([`crate::registry::RegistryHandle::watch_data_dirs`]).
@@ -492,7 +493,7 @@ impl VolumeReads {
                 tracing::debug!(%err, "reading a data folder's volume failed");
             } else {
                 self.warned = true;
-                tracing::warn!(%err, "reading a data folder's volume failed; trying again every 30 s");
+                tracing::warn!(%err, "reading a data folder's volume failed; trying again every minute");
             }
         }
     }
@@ -649,6 +650,12 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn volumes_are_read_every_minute_on_a_machine_tick() {
+        assert_eq!(VOLUME_INTERVAL, Duration::from_secs(60));
+        assert!(VOLUME_INTERVAL.as_secs().is_multiple_of(INTERVAL.as_secs()));
+    }
 
     fn probe(run: u64, spawned: Instant) -> TreeProbe {
         TreeProbe {

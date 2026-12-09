@@ -160,7 +160,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | Linux | `statvfs` through nix, as `firstrun::free_space` does today: `f_bavail × f_frsize` and `f_blocks × f_frsize`. Volumes are grouped by `MetadataExt::dev()`. A volume's label is the folder's topmost ancestor on the same device. |
 | macOS | The same as Linux. The label of the data volume can read `/Users`. |
 | Windows | `GetDiskFreeSpaceExW` with its total out-parameter, which `firstrun.rs` passes as null today. Volumes are grouped and labelled by `GetVolumePathNameW` (for example `D:\`). Both are given the folder with its links resolved (`dunce::canonicalize`): `GetVolumePathNameW` does not follow a symbolic link or a junction that `GetDiskFreeSpaceExW` follows, so a `state` linked to another disk would get that disk's numbers under the data folder's name. A folder that cannot be resolved is read as written. |
-| Cost | One call per volume every 30 s, on its own blocking task, because `statvfs` on a dead network mount can hang. |
+| Cost | One call per volume every 60 s, on its own blocking task, because `statvfs` on a dead network mount can hang. |
 | Caveats | Before the chain exists, the nearest existing folder above it is measured, but never a folder above the data folder: a data folder that cannot be read (its disk unplugged, its mount point gone, a network mount that dropped), or a link in it to such a disk, gives no reading rather than the space of the disk the folder above it is on. The first run still measures the nearest existing ancestor of a folder that does not exist yet. |
 
 ### Chain data size
@@ -357,7 +357,7 @@ Windows needs none of this: the job keeps the totals.
 
 | File | What it holds |
 | --- | --- |
-| `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `ExitIo`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
+| `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `ExitIo`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (60 s). |
 | `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub`, `HubHandle::register` and `Registration::track` (`HubHandle::track` for a node without final readings), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; the pure filter of Zeal's reading (`without_nodes`). |
 | `registry.rs` | `RegistryConfig.reader` (this platform's by default) and `RegistryConfig.hub`; `spawn` starts a hub when none is given; `RegistryHandle::hub`. |
 | `runtime.rs` | `spawn` registers the node on the hub with its spec watch, gives the registration's `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe. |
@@ -630,7 +630,7 @@ impl MachineSampler {
 
 - **One per app.** Each tick reads the CPU counters and memory in `spawn_blocking`. Busy
   cores are the growth of the counters over the interval.
-- **Volumes.** Every 30 s, and when the folders change, each folder's volume is read on a
+- **Volumes.** Every 60 s, and when the folders change, each folder's volume is read on a
   blocking task of its own. The actor keeps at most one read in flight per folder, so a hung
   network mount delays only the folders on it: they keep their last reading, with its time,
   while the others' readings go on. A folder that leaves the list is forgotten; its stuck
@@ -829,7 +829,7 @@ pub struct MachineResources {
     /// macOS only.
     #[serde(default)]
     pub pressure: Option<MemoryPressure>,
-    /// The volumes that hold a node's data folder, read every 30 s.
+    /// The volumes that hold a node's data folder, read every minute.
     #[serde(default)]
     pub volumes: Vec<VolumeUsage>,
 }
@@ -1318,7 +1318,7 @@ gains their rows.
   - Rule 21 is forward-looking, like the end-of-support warning, so it runs after rule 15
     and before rule 16.
 - **Staleness.** Rule 20 needs a computer sample younger than `STALE_AFTER` (45 s), and
-  rules 19 and 21 a volume reading younger than three of its 30 s intervals.
+  rules 19 and 21 a volume reading younger than three of its 60 s intervals.
 - **A moved data folder.** Rules 19 and 21 read only the volume the node's data is on now:
   the newest run of its readings with the newest one's label. After the data folder moves
   to another volume, their episodes start afresh there; the old volume's readings would
@@ -1937,7 +1937,7 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      at the load. The 40 minutes of samples reach each new listener before the live ones. With
      `?herd` the backfilled computer counts the main zebrad only.
 5. **Free space and verdicts.**
-   - `firstrun::volume`, and volumes in `MachineResources` every 30 s.
+   - `firstrun::volume`, and volumes in `MachineResources` every 60 s.
    - Rules 19–21, `DISK_RULES` and `MEMORY_RULES`, and `Action::OpenDataFolder`.
    - The sustain helpers (`available_below_for`, `pressure_at_least_for`,
      `commit_above_for`) and `Episode` in `machine_history.rs`.
@@ -2002,7 +2002,7 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      `GAP` (15 s). Rule 19's are `FreeBelow`s (under so many bytes, or a share of the volume
      where that is less, with a margin), on the readings of the volume a node's data is on
      now (`free_episode(node, condition)`, each reading against its own volume's size); they
-     and rule 21 pass `VOLUME_GAP` (90 s, three of the volume sampler's 30 s intervals), as
+     and rule 21 pass `VOLUME_GAP` (180 s, three of the volume sampler's 60 s intervals), as
      `VOLUME_INTERVAL` is in launcher-core. The app's history is
      `MachineHistory::following(memory, free)` with rules 19 and 20's conditions
      (`health::resources::machine_history`): each sample it lets go past `MAX_SAMPLES` goes
@@ -2012,7 +2012,7 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      and go once none of them is in a run or an episode, as the readings kept then say all
      there is.
      `MachineHistory` also gains `latest`, `volume_readings(node)` (one per reading, though
-     the samples carry each for 30 s), `current_volume_readings(node)` (the newest run of
+     the samples carry each for 60 s), `current_volume_readings(node)` (the newest run of
      them with one label, for rules 19 and 21) and `any_between` for the exit sentences.
    - Rule 20 checks the computer sample's age, as designed. Rules 19 and 21, the Disk tile,
      the card's footer (and Copy summary's computer line) and the exit's disk sentence leave
