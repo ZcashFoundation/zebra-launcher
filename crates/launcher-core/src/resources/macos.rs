@@ -309,19 +309,23 @@ fn list_pids(list: ListPids, of: u32) -> io::Result<Vec<u32>> {
 
 /// The root on the run's first reading: the process with the probe's pid, if it started
 /// within [`ROOT_START_TOLERANCE`] of the spawn. A pid already reused by then fails it.
-/// Zeal's own process (docs/RESOURCES.md, "Zeal's own row") was spawned by no run, and is the
-/// root as it is: the default `trees` passes `tree` no `own_process`, and no node has Zeal's
-/// pid.
 fn root_at_spawn(infos: &HashMap<u32, Info>, probe: &TreeProbe) -> Option<Identity> {
     let info = infos.get(&probe.pid)?;
-    if probe.pid == std::process::id() {
-        return Some(info.id());
-    }
     let skew = match info.started_at.duration_since(probe.spawned_at) {
         Ok(after) => after,
         Err(before) => before.duration(),
     };
     (skew <= ROOT_START_TOLERANCE).then(|| info.id())
+}
+
+/// The root when the probe names Zeal's own process (docs/RESOURCES.md, "Zeal's own row"),
+/// which no run spawned: the process as it is, without the spawn check. The default `trees`
+/// passes `tree` no `own_process`, and no node has Zeal's pid.
+fn own_root(infos: &HashMap<u32, Info>, probe: &TreeProbe) -> Option<Identity> {
+    if probe.pid != std::process::id() {
+        return None;
+    }
+    infos.get(&probe.pid).map(Info::id)
 }
 
 impl Reader for MacReader {
@@ -359,6 +363,7 @@ impl Reader for MacReader {
             .iter()
             .find(|id| id.pid == probe.pid)
             .copied()
+            .or_else(|| own_root(&infos, probe))
             .or_else(|| root_at_spawn(&infos, probe));
         let ids = fold::select(&entries, probe.pid, root, sticky);
         let at = SystemTime::now();
@@ -641,6 +646,36 @@ mod tests {
             root_at_spawn(&HashMap::new(), &probe(id.pid, started_at)),
             None
         );
+    }
+
+    #[test]
+    fn zeals_own_root_needs_no_spawn() {
+        // Zeal's own process was spawned by no run. A probe dated 1970 fails the spawn check,
+        // and still has this process as its root, first in tree order.
+        let me = me();
+        let id = me.id();
+        let mine = probe(id.pid, UNIX_EPOCH);
+        let infos = HashMap::from([(id.pid, me)]);
+        assert_eq!(root_at_spawn(&infos, &mine), None);
+        assert_eq!(own_root(&infos, &mine), Some(id));
+        let reading = MacReader::new().tree(&mine, &[]).expect("a reading");
+        assert_eq!(reading.members.first().map(|member| member.id), Some(id));
+
+        // Any other process, here a child, keeps the spawn check.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep starts");
+        let theirs = probe(child.id(), UNIX_EPOCH);
+        let infos: HashMap<u32, Info> = info(child.id())
+            .map(|info| (child.id(), info))
+            .into_iter()
+            .collect();
+        let roots = (own_root(&infos, &theirs), root_at_spawn(&infos, &theirs));
+        child.kill().expect("kill the child");
+        child.wait().expect("reap the child");
+        assert!(infos.contains_key(&child.id()), "the child was read");
+        assert_eq!(roots, (None, None));
     }
 
     #[test]
