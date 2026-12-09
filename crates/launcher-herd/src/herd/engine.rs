@@ -40,6 +40,11 @@ const WAKE_GAP: Duration = Duration::from_secs(60);
 /// A node not answering this long wants a look.
 const UNKNOWN_ATTENTION: Duration = Duration::from_secs(30);
 
+/// How long a catching-up node's check against the main branch holds while its tip moves up:
+/// each new tip would otherwise cost the main branch's top node a `getblockhash` every round,
+/// about six a minute for each node that syncs, on top of Zeal's own polls of it.
+pub const CATCHING_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+
 /// A node whose probes failed for two rounds is set aside this long, so the others are
 /// placed without it, and then asked again.
 const ASIDE_FOR: Duration = Duration::from_secs(30);
@@ -94,6 +99,9 @@ struct Memory {
     failed_rounds: u32,
     /// Not placed until then: its probes kept failing.
     aside_until: Option<Duration>,
+    /// While catching up: when its tip was last checked against the main branch, the tip's
+    /// height then, and whether it was on it ([`CATCHING_CHECK_EVERY`]).
+    checked: Option<(Duration, u32, bool)>,
     unknown_since: Option<Duration>,
     shown: Option<Relation>,
     /// A state waiting for the debounce: its kind, since when, and in how many rounds.
@@ -108,6 +116,7 @@ impl Memory {
         self.in_run = false;
         self.failed_rounds = 0;
         self.aside_until = None;
+        self.checked = None;
         self.seen_at = None;
         self.near_since = None;
         self.through = false;
@@ -160,6 +169,8 @@ struct Analysis {
     forks: Vec<Option<Fork>>,
     /// For each catching-up node, whether its tip is on the main branch.
     checks: BTreeMap<NodeId, Option<bool>>,
+    /// The checks this round made, by node, with the height checked: not those it kept.
+    checked: Vec<(NodeId, u32, bool)>,
     needs: Vec<Probe>,
 }
 
@@ -258,6 +269,7 @@ impl Engine {
                             memory.in_run = false;
                             memory.failed_rounds = 0;
                             memory.aside_until = None;
+                            memory.checked = None;
                         }
                         memory.seen_at = None;
                         memory.near_since = None;
@@ -405,13 +417,30 @@ impl Engine {
                 Outcome::Failed => analysis.forks.push(None),
             }
         }
+        let now = self.round.now.map(|now| now.mono);
         for member in &self.round.members {
             if let Lane::Catching(tip, _) = &member.lane {
+                // A check of a lower tip within CATCHING_CHECK_EVERY holds: the node climbs
+                // the chain it was on. A tip lower than the one checked is a new look.
+                let kept = self
+                    .memory
+                    .get(&member.id)
+                    .and_then(|memory| memory.checked)
+                    .filter(|&(at, height, _)| {
+                        tip.height >= height
+                            && now.is_some_and(|now| now.saturating_sub(at) < CATCHING_CHECK_EVERY)
+                    })
+                    .map(|(_, _, same)| same);
                 let same = if tip.height > main.top.height {
                     None
+                } else if kept.is_some() {
+                    kept
                 } else {
                     match self.answers.holds(&main.top_node, tip) {
-                        Outcome::Done(same) => Some(same),
+                        Outcome::Done(same) => {
+                            analysis.checked.push((member.id.clone(), tip.height, same));
+                            Some(same)
+                        }
                         Outcome::Need(probes) => {
                             analysis.needs.extend(probes);
                             None
@@ -431,6 +460,11 @@ impl Engine {
             return HerdView::off(self.network, SystemTime::UNIX_EPOCH);
         };
         let analysis = self.analyse();
+        for (id, height, same) in &analysis.checked {
+            if let Some(memory) = self.memory.get_mut(id) {
+                memory.checked = Some((now.mono, *height, *same));
+            }
+        }
         let branches = &analysis.placement.branches;
         let main = branches.first();
 

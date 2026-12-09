@@ -1543,3 +1543,95 @@ fn a_round_asks_at_most_its_budget_and_the_next_round_goes_on() {
             .all(|branch| branch.fork_at.is_some())
     );
 }
+
+/// M3 review: each new tip of a node catching up cost the main branch's top node a
+/// `getblockhash` in every round, so a synced node beside three syncing ones got about 18 of
+/// them a minute on top of Zeal's 10 polls. A catching-up node's check now holds while its tip
+/// climbs, for `CATCHING_CHECK_EVERY`, and is made again past it or when its tip falls.
+#[test]
+fn a_catching_up_nodes_chain_check_asks_the_top_node_once_every_five_minutes() {
+    use super::engine::CATCHING_CHECK_EVERY;
+
+    let mut herd = Harness::new(Network::Mainnet, 4, H);
+    for index in 1..4 {
+        herd.chain.put(&id(index), 0, H - 400_000);
+        herd.nodes[index].progress = 0.5;
+    }
+    // Ten minutes of rounds every 10 s; every syncing node's tip climbs in each, as at each of
+    // the monitor's polls.
+    let mut asked_top = 0u32;
+    let mut round = |herd: &mut Harness| {
+        for index in 1..4 {
+            let height = herd.height(index);
+            herd.chain.put(&id(index), 0, height + 300);
+        }
+        let facts = herd.facts();
+        let now = Now {
+            mono: herd.mono,
+            wall: herd.wall,
+        };
+        let chain = &herd.chain;
+        let view = herd.engine.round(facts, now, |probe| {
+            if probe.node == id(0) {
+                asked_top += 1;
+            }
+            chain.answer(probe)
+        });
+        herd.mono += Duration::from_secs(10);
+        herd.wall += Duration::from_secs(10);
+        view
+    };
+    let mut views = Vec::new();
+    for _ in 0..60 {
+        views.push(round(&mut herd));
+    }
+    for (index, view) in views.iter().enumerate().skip(1) {
+        for node in 1..4 {
+            assert!(
+                matches!(
+                    relation(view, node),
+                    Relation::CatchingUp {
+                        same_chain: Some(true),
+                        ..
+                    }
+                ),
+                "round {index}, node {node}: {:?}",
+                relation(view, node)
+            );
+        }
+    }
+    let checks_each = 600 / CATCHING_CHECK_EVERY.as_secs();
+    assert!(
+        u64::from(asked_top) <= 3 * (checks_each + 1),
+        "the top node got {asked_top} getblockhash in 10 minutes"
+    );
+
+    // A node whose tip falls (its state replaced) is checked again at once, on another chain.
+    let branch = herd.chain.branch(H - 500_000);
+    herd.chain.put(&id(1), branch, H - 450_000);
+    let before = asked_top;
+    let facts = herd.facts();
+    let now = Now {
+        mono: herd.mono,
+        wall: herd.wall,
+    };
+    let chain = &herd.chain;
+    let view = herd.engine.round(facts, now, |probe| {
+        if probe.node == id(0) {
+            asked_top += 1;
+        }
+        chain.answer(probe)
+    });
+    assert!(asked_top > before, "asked again");
+    assert!(
+        matches!(
+            relation(&view, 1),
+            Relation::CatchingUp {
+                same_chain: Some(false),
+                ..
+            }
+        ),
+        "{:?}",
+        relation(&view, 1)
+    );
+}

@@ -664,7 +664,10 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 Timing rules against false alarms:
 
 - A syncing node never raises herd lag or stall alarms; its own health rules cover it. Its
-  one placement read still answers "same chain or not".
+  one placement read still answers "same chain or not". The answer holds for 5 minutes while
+  its tip climbs (`CATCHING_CHECK_EVERY`): each new tip would otherwise cost the main
+  branch's top node a `getblockhash` every round, about six a minute for each syncing node.
+  A tip lower than the one checked, or a new run, is read again at once.
 - The top drops while the node holding it restarts or stops answering. When it comes back on
   the block it had, that block is not new: the herd's quiet time and S_eff count only blocks
   above the highest top seen, or a block a node at the top takes.
