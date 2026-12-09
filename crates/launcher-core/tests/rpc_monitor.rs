@@ -620,12 +620,14 @@ async fn monitor_follows_the_supervisor_status() {
 
     assert_eq!(*rpc_error.borrow(), None, "every call answered");
 
-    // RPC errors keep the last stats and record the problem: nothing listens any more.
+    // RPC errors keep the last stats and record the problem: nothing listens any more. A call
+    // in flight when the fake dies fails with a reset instead, so wait for a refused one.
     fake.child.kill().await.expect("kill fake-zebrad");
-    let problem = wait_for(&mut rpc_error, "the RPC problem", Option::is_some)
-        .await
-        .expect("some");
-    assert_eq!(problem.kind, RpcProblemKind::Refused, "{problem:?}");
+    wait_for(&mut rpc_error, "a refused call", |p| {
+        p.as_ref()
+            .is_some_and(|p| p.kind == RpcProblemKind::Refused)
+    })
+    .await;
     let kept = stats.borrow().clone().expect("stats are kept");
     assert_eq!(kept.height, 2_500_000);
 
