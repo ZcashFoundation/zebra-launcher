@@ -21,6 +21,7 @@ const COMMANDS: &[&str] = &[
     "remove_node",
     "get_status",
     "subscribe_logs",
+    "unsubscribe_logs",
     "log_history",
     "start_node",
     "start_node_killing_stale",

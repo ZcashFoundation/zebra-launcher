@@ -736,6 +736,101 @@ impl VisibilityReports {
     }
 }
 
+/// The node whose log the window streams: the selected one while its Dashboard or Logs page is
+/// shown (their cards and lines come from its log) and the window is `visible`; otherwise none
+/// (DESIGN-M3-M6 §2.4).
+pub fn log_target<N>(tab: Tab, selected: N, visible: bool) -> Option<N> {
+    (visible && matches!(tab, Tab::Dashboard | Tab::Logs)).then_some(selected)
+}
+
+/// Streams the log of the node [`log_target`] names, and of no other: `subscribe_logs` for a
+/// node, which ends the window's previous subscription, to whichever node, and
+/// `unsubscribe_logs` for none. One call at a time, so they reach the backend in order, and
+/// the asks made meanwhile make one call, for the last target. A node switched away from keeps
+/// its log and its analysis, and its badge then comes from the backend's counts
+/// ([`NodeState::streams_logs`]); its next subscription replays what the backend keeps, which
+/// the node takes in from where it left off.
+#[derive(Clone, Copy)]
+struct LogStreams {
+    /// The node whose log the window should stream.
+    wanted: StoredValue<Option<NodeState>>,
+    /// The node the last call asked the backend to stream.
+    streamed: StoredValue<Option<NodeState>>,
+    /// Whether a call is in flight.
+    sending: StoredValue<bool>,
+}
+
+impl LogStreams {
+    fn new() -> Self {
+        LogStreams {
+            wanted: StoredValue::new(None),
+            streamed: StoredValue::new(None),
+            sending: StoredValue::new(false),
+        }
+    }
+
+    /// Streams `target`'s log from now on, or none.
+    fn show(self, state: AppState, target: Option<NodeState>) {
+        if self.want(target) {
+            spawn_local(
+                self.run(async move |target: Option<NodeState>| match target {
+                    Some(node) => {
+                        let result = api::subscribe_logs(
+                            &node.id(),
+                            move |batch| state.record_logs(node, batch),
+                            state.payload_error(),
+                        )
+                        .await;
+                        let streams = result.is_ok();
+                        state.report("Subscribing to logs", result);
+                        streams
+                    }
+                    None => {
+                        let result = api::unsubscribe_logs().await;
+                        state.report("Ending the log subscription", result);
+                        false
+                    }
+                }),
+            );
+        }
+    }
+
+    /// Notes the target. `true`: no call is in flight, so the caller runs [`Self::run`] now;
+    /// `false`: the one in flight is followed by the calls the target needs when it returns.
+    fn want(self, target: Option<NodeState>) -> bool {
+        self.wanted.set_value(target);
+        if self.sending.get_value() {
+            return false;
+        }
+        self.sending.set_value(true);
+        true
+    }
+
+    /// Makes the calls [`Self::want`] asked for, one at a time, until the backend streams the
+    /// wanted node's log, or none: `call` subscribes the node it gets, or ends the subscription
+    /// for `None`, and says whether the node's log streams. The node streamed before stops
+    /// counting its badge from its log as its call starts.
+    async fn run(self, call: impl AsyncFn(Option<NodeState>) -> bool) {
+        loop {
+            let target = self.wanted.get_value();
+            let streamed = self.streamed.get_value();
+            if target == streamed {
+                break;
+            }
+            if let Some(node) = streamed {
+                // `try_set`: a node removed meanwhile may have been disposed of.
+                node.streams_logs.try_set(false);
+            }
+            let streams = call(target).await;
+            if let Some(node) = target {
+                node.streams_logs.try_set(streams);
+            }
+            self.streamed.set_value(target);
+        }
+        self.sending.set_value(false);
+    }
+}
+
 /// The network the window shows: the chosen scope with several nodes, the node's own with one.
 fn shown_network(state: AppState, herd: bool) -> Network {
     if herd {
@@ -747,46 +842,31 @@ fn shown_network(state: AppState, herd: bool) -> Network {
 
 /// Feeds a node's state: its snapshots (unless a newer value arrived meanwhile, see
 /// [`NodeState::apply_snapshot`]; the listeners for the `status` events and the ticks are
-/// already in place), its log, and the run events that a replaced config adds.
+/// already in place) and the run events that a replaced config adds. Its log streams while
+/// its page is shown ([`LogStreams`]).
 fn subscribe_node(state: AppState, node: NodeState) {
     let id = node.id();
-    {
-        let id = id.clone();
-        spawn_local(async move {
-            match api::get_status(&id).await {
-                Ok(status) => node.apply_snapshot(Snapshot::Status(status)),
-                Err(error) => state.report("Reading status", Err(error)),
-            }
-            match api::get_node_stats(&id).await {
-                Ok(stats) => node.apply_snapshot(Snapshot::Stats(stats)),
-                Err(error) => state.report("Reading node stats", Err(error)),
-            }
-            match api::get_node_details(&id).await {
-                Ok(details) => node.apply_snapshot(Snapshot::Details(details)),
-                Err(error) => state.report("Reading node details", Err(error)),
-            }
-            match api::get_metrics(&id).await {
-                Ok(metrics) => node.apply_snapshot(Snapshot::Metrics(metrics)),
-                Err(error) => state.report("Reading metrics", Err(error)),
-            }
-            match api::get_node_resources(&id).await {
-                Ok(sample) => node.apply_snapshot(Snapshot::Resources(sample)),
-                Err(error) => state.report("Reading node resources", Err(error)),
-            }
-        });
-    }
-    // The subscription streams the retained history before the live lines, so no separate
-    // history request is needed. Until it answers, and if it fails, the node's badges come from
-    // the backend's counts.
     spawn_local(async move {
-        let result = api::subscribe_logs(
-            &id,
-            move |batch| state.record_logs(node, batch),
-            state.payload_error(),
-        )
-        .await;
-        node.streams_logs.set(result.is_ok());
-        state.report("Subscribing to logs", result);
+        match api::get_status(&id).await {
+            Ok(status) => node.apply_snapshot(Snapshot::Status(status)),
+            Err(error) => state.report("Reading status", Err(error)),
+        }
+        match api::get_node_stats(&id).await {
+            Ok(stats) => node.apply_snapshot(Snapshot::Stats(stats)),
+            Err(error) => state.report("Reading node stats", Err(error)),
+        }
+        match api::get_node_details(&id).await {
+            Ok(details) => node.apply_snapshot(Snapshot::Details(details)),
+            Err(error) => state.report("Reading node details", Err(error)),
+        }
+        match api::get_metrics(&id).await {
+            Ok(metrics) => node.apply_snapshot(Snapshot::Metrics(metrics)),
+            Err(error) => state.report("Reading metrics", Err(error)),
+        }
+        match api::get_node_resources(&id).await {
+            Ok(sample) => node.apply_snapshot(Snapshot::Resources(sample)),
+            Err(error) => state.report("Reading node resources", Err(error)),
+        }
     });
     // A reset of the node's config from any page is an event of its run.
     Effect::new(move |previous: Option<u64>| {
@@ -1098,6 +1178,17 @@ pub fn App() -> impl IntoView {
         if state.tab.get() == Tab::Logs {
             node.mark_problems_seen();
         }
+    });
+
+    // The window streams the log of the node whose Dashboard or Logs page it shows, once the
+    // backend's list is in (the placeholder's id is a guess), and of none otherwise.
+    let log_streams = LogStreams::new();
+    Effect::new(move |_| {
+        let target = state
+            .nodes_loaded
+            .get()
+            .then(|| log_target(state.tab.get(), state.selected.get(), state.shown.get()));
+        log_streams.show(state, target.flatten());
     });
 
     // The shell shows the first node's network once the backend's list says which it is, and
@@ -1498,6 +1589,158 @@ mod tests {
 
             // Nothing in flight any more: the next ask runs the calls again.
             assert!(reports.ask());
+        });
+    }
+
+    #[test]
+    fn only_the_shown_nodes_log_is_subscribed() {
+        // The node's Dashboard and Logs pages show its log, as lines or as their analysis.
+        assert_eq!(log_target(Tab::Dashboard, "b", true), Some("b"));
+        assert_eq!(log_target(Tab::Logs, "a", true), Some("a"));
+        // No other page shows a node's log.
+        for tab in [
+            Tab::Overview,
+            Tab::Grafana,
+            Tab::Configure,
+            Tab::Docs,
+            Tab::NodeSettings,
+            Tab::Settings,
+        ] {
+            assert_eq!(log_target(tab, "a", true), None, "{tab:?}");
+        }
+        // Nor does a hidden window.
+        assert_eq!(log_target(Tab::Dashboard, "a", false), None);
+        assert_eq!(log_target(Tab::Logs, "a", false), None);
+    }
+
+    /// The calls of a [`LogStreams`]: the target of each one, and an answer for each that
+    /// `answer` let through.
+    struct Calls {
+        targets: std::rc::Rc<std::cell::RefCell<Vec<Option<NodeState>>>>,
+        answered: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Calls {
+        fn new() -> Self {
+            Calls {
+                targets: Default::default(),
+                answered: Default::default(),
+            }
+        }
+
+        /// A call that waits for its answer and says the subscription answered.
+        fn call(&self) -> impl AsyncFn(Option<NodeState>) -> bool {
+            let (targets, answered) = (self.targets.clone(), self.answered.clone());
+            async move |target| {
+                let index = {
+                    let mut targets = targets.borrow_mut();
+                    targets.push(target);
+                    targets.len() - 1
+                };
+                std::future::poll_fn(|_| {
+                    if answered.get() > index {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+                true
+            }
+        }
+    }
+
+    /// A node the window no longer shows keeps the log lines and the analysis it received; its
+    /// badge then counts from the backend's counts, and its next subscription only adds to
+    /// them. The calls go one at a time, the last target winning.
+    #[test]
+    fn a_node_switched_away_keeps_its_insights() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Waker},
+        };
+
+        use launcher_types::{LogCounts, LogLevel, LogStream};
+
+        let line = |seq, level| LogLine {
+            seq,
+            stream: LogStream::Stdout,
+            timestamp: None,
+            level: Some(level),
+            spans: None,
+            target: Some("zebrad::components::sync".into()),
+            message: format!("line {seq}"),
+            dropped: None,
+        };
+        let owner = Owner::new();
+        owner.with(|| {
+            let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+            let first = NodeState::new_at(node_state::placeholder(), at(0));
+            let second = NodeState::new_at(node_state::placeholder(), at(0));
+            let streams = LogStreams::new();
+            let calls = Calls::new();
+            let mut context = Context::from_waker(Waker::noop());
+
+            assert!(streams.want(Some(first)), "nothing in flight");
+            let mut run = pin!(streams.run(calls.call()));
+            assert!(run.as_mut().poll(&mut context).is_pending());
+            calls.answered.set(1);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert!(first.streams_logs.get_untracked());
+            first.record_logs_at(
+                vec![line(0, LogLevel::Info), line(1, LogLevel::Warn)],
+                false,
+                at(10),
+            );
+            let (logs, insights) = (first.logs.get_untracked(), first.insights.get_untracked());
+            assert_eq!(untrack(|| first.unseen_problems()), 1);
+
+            // The second node's page, then the overview, then the second node's page again,
+            // while the first call is out: one more call, for the second node.
+            assert!(streams.want(Some(second)));
+            let mut run = pin!(streams.run(calls.call()));
+            assert!(run.as_mut().poll(&mut context).is_pending());
+            assert!(!first.streams_logs.get_untracked(), "switched away");
+            assert!(!streams.want(None), "a call is out");
+            assert!(!streams.want(Some(second)));
+            calls.answered.set(2);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(*calls.targets.borrow(), [Some(first), Some(second)]);
+            assert!(second.streams_logs.get_untracked());
+
+            // The first node keeps what it received, and its badge comes from the backend's
+            // counts: its warning and the two problems it logged since.
+            assert_eq!(first.logs.get_untracked(), logs);
+            assert_eq!(first.insights.get_untracked(), insights);
+            first.log_counts.set(LogCounts {
+                run: 1,
+                warn: 2,
+                error: 1,
+                stderr: 0,
+                problems_total: 3,
+            });
+            assert_eq!(untrack(|| first.unseen_problems()), 3);
+
+            // Shown again: the replay repeats what it has and brings the rest.
+            assert!(streams.want(Some(first)));
+            let mut run = pin!(streams.run(calls.call()));
+            calls.answered.set(3);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert!(first.streams_logs.get_untracked());
+            assert!(!second.streams_logs.get_untracked());
+            first.record_logs_at(
+                vec![
+                    line(0, LogLevel::Info),
+                    line(1, LogLevel::Warn),
+                    line(2, LogLevel::Error),
+                    line(3, LogLevel::Warn),
+                ],
+                false,
+                at(20),
+            );
+            assert_eq!(untrack(|| first.unseen_problems()), 3);
+            assert_eq!(first.logs.with_untracked(|logs| logs.len()), 4);
         });
     }
 

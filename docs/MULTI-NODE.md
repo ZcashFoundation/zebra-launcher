@@ -294,8 +294,10 @@ commands manage the list: `list_nodes`, `add_node` (validates a draft spec: port
 binary, dependency), `update_node`, `remove_node`, `inspect_binary` (runs `--version` and
 guesses the kind) and `suggest_ports`. Events carry the node id (`status { node, status }`,
 and so on; a `tick` carries each node's id beside its changed values), and `nodes`
-publishes the summaries. The UI keeps one log subscription per node
-it shows and folds each node's log analysis separately.
+publishes the summaries. The window streams one node's log, the one whose Dashboard or Logs
+page it shows: a new subscription, to any node, ends the last, and `unsubscribe_logs` ends it
+when no node's page is shown. Each node keeps its own log and analysis while another is
+shown, and the backend's warning and error counts badge it meanwhile.
 
 ## User interface
 

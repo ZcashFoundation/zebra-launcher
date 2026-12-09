@@ -26,7 +26,9 @@ use launcher_core::{
     registry::{self, RegistryConfig, RegistryHandle, StartError},
     resources,
     settings::{SettingsHandle, SettingsStore},
+    stream::pump_logs,
     supervisor::{Note, StartOptions, SupervisorError},
+    tick::Visibility,
     updates::EosStats,
 };
 use launcher_types::{
@@ -2393,6 +2395,96 @@ async fn a_note_without_a_node_reaches_no_nodes_log() {
         assert!(file.contains("after it"), "{}: {file}", node.id);
         assert!(!file.contains("about no node"), "{}: {file}", node.id);
     }
+}
+
+/// The bridge's log forwarder for `node`, as `subscribe_logs` starts it in a new subscription
+/// of the registry's: the messages of the lines it sends go to the receiver, and the task ends
+/// with its pump. The window stays shown.
+fn forward_logs(
+    registry: &RegistryHandle,
+    node: &registry::NodeHandle,
+) -> (mpsc::UnboundedReceiver<String>, tokio::task::JoinHandle<()>) {
+    let turn = registry.new_log_subscription();
+    let supervisor = node.supervisor.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let subscription = supervisor.subscribe().await.expect("the supervisor runs");
+        let send =
+            |batch: Vec<LogLine>| batch.into_iter().all(|line| tx.send(line.message).is_ok());
+        let shown = Visibility::default().watch();
+        pump_logs(subscription, shown, send, move || turn.is_current(), || ()).await;
+    });
+    (rx, task)
+}
+
+/// Waits until a line whose message contains `needle` comes out of a forwarder.
+async fn received(lines: &mut mpsc::UnboundedReceiver<String>, needle: &str) {
+    support::within_limit(LIMIT, needle, async {
+        while let Some(message) = lines.recv().await {
+            if message.contains(needle) {
+                return;
+            }
+        }
+        panic!("the forwarder ended before {needle:?}");
+    })
+    .await;
+}
+
+/// One window streams one node's log at a time (DESIGN-M3-M6 §2.4): a subscription to
+/// another node ends the one before, which sends nothing more, and ending the subscriptions
+/// ends the last one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_subscription_ends_the_previous_one_for_another_node() {
+    let fx = fixture().await;
+    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let first = fx.registry.first().expect("first");
+    let second = fx.registry.node(&second.id).expect("lookup");
+
+    let (mut first_lines, first_task) = forward_logs(&fx.registry, &first);
+    fx.registry
+        .note(Some(&first.id), launcher_note("first, while shown"));
+    received(&mut first_lines, "first, while shown").await;
+
+    let (mut second_lines, second_task) = forward_logs(&fx.registry, &second);
+    fx.registry
+        .note(Some(&first.id), launcher_note("first, once switched away"));
+    fx.registry
+        .note(Some(&second.id), launcher_note("second, while shown"));
+    received(&mut second_lines, "second, while shown").await;
+    // The first node's next line finds its forwarder replaced: it ends without sending it.
+    support::within_limit(LIMIT, "the first node's forwarder", first_task)
+        .await
+        .expect("the forwarder did not panic");
+    let mut after = Vec::new();
+    while let Ok(message) = first_lines.try_recv() {
+        after.push(message);
+    }
+    assert!(
+        !after
+            .iter()
+            .any(|message| message.contains("once switched away")),
+        "{after:#?}"
+    );
+    assert!(
+        !second_task.is_finished(),
+        "the shown node's forwarder goes on"
+    );
+
+    // No node page is shown: the last subscription ends too.
+    fx.registry.end_log_subscription();
+    fx.registry.note(
+        Some(&second.id),
+        launcher_note("second, once no node is shown"),
+    );
+    support::within_limit(LIMIT, "the second node's forwarder", second_task)
+        .await
+        .expect("the forwarder did not panic");
+    while let Ok(message) = second_lines.try_recv() {
+        assert!(!message.contains("once no node is shown"), "{message}");
+    }
+    within(fx.registry.shutdown()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

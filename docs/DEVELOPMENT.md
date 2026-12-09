@@ -328,7 +328,8 @@ intervals, the computer's sampler, the herd, and a model of `src-tauri/src/bridg
 serializes every event and log batch the bridge would send to the UI (each node's status, a
 tick every 5 s with what changed of the nodes' statistics, details, metrics and resources, the
 computer's and Zeal's own row, the herd at most once a second per network, the node list, and
-each node's logs in batches, each sent 100 ms after its first line). The log batches, the
+the logs of the node the UI shows, the first node's Dashboard, in batches, each sent 100 ms
+after its first line). The log batches, the
 herd's throttle and the ticks run the app's own `pump_logs`, `throttle`
 (`crates/launcher-core/src/stream.rs`) and `emit_every` (`crates/launcher-core/src/tick.rs`),
 so a change to them shows in the figures. The test

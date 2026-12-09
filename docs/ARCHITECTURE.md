@@ -259,12 +259,18 @@ preceded by `[launcher] N lines dropped`. Before it
 answers a `Shutdown`, the actor closes the file
 (`LogFileWriter::close`): it waits, at most 2 s, until the writer thread has put the
 queued lines on disk and closed it, so Zeal can exit or delete the node's folder. The Tauri side
-(`src-tauri/src/bridge.rs`) sends the retained history, then live lines in batches into a
+(`src-tauri/src/bridge.rs`) streams one node's log, the one whose Dashboard or Logs page the
+window shows: `subscribe_logs {node}` takes a new turn of the registry's
+(`RegistryHandle::new_log_subscription`, one generation counter for the window, not one per
+node), which ends the previous subscription, to whichever node, and `unsubscribe_logs` ends
+it without another, when no node's page is shown or the window is hidden. A forwarder asks
+its turn (`LogTurn::is_current`) before each send and ends once it has been replaced, so a
+node switched away from, or a reloaded UI, leaves none behind. It sends the retained history
+(at most 2,000 lines, the ring), then live lines in batches into a
 `tauri::ipc::Channel<Vec<LogLine>>`: a line that finds no batch pending starts one and arms
 a one-shot deadline 100 ms away, and the batch goes out at that deadline, or at once at
 1,000 lines. With no batch pending no deadline is armed, so a quiet node's log wakes
-nothing (`stream::pump_logs`, which checks before each send that a newer subscription has
-not replaced it). When the
+nothing (`stream::pump_logs`). When the
 bridge lags behind the broadcast, the dropped lines are replaced by one synthetic line
 with `stream: Launcher`, level `WARN`, no timestamp and the message `N lines dropped`,
 which takes the `seq` of the last dropped line. The UI shows that marker, together with
@@ -281,7 +287,8 @@ about one node takes its id as `node`: `start_node`, `start_node_killing_stale`,
 commands `get_status`, `get_node_stats`, `get_node_details` and `get_metrics`,
 `subscribe_logs`, `log_history`, `get_node_peers` (the node's peer list, asked of zebrad
 now), `choose_data_dir`, `delete_node_data`, and `open_path` for a node's folders and
-metrics page. `list_nodes`, `add_node` (a `NodeDraft`),
+metrics page; `unsubscribe_logs` ends the window's log subscription, whichever node it
+streams. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list.
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
@@ -346,7 +353,9 @@ line while hidden: it drops and counts them, with the batch that waited for its 
 the page hid, and the replay of a subscription made while hidden. On show it sends at once
 one gap marker that stands for them all (the `seq` of the last, the count in `dropped`);
 the lines are in the node's ring, which `log_history` reads, as long as it keeps them. A
-show with nothing held back sends nothing. The UI's 1 Hz clock
+show with nothing held back sends nothing. The UI also ends its log subscription while the
+page is hidden and subscribes again once it is shown: a subscription that reaches the
+backend before the show does counts its replay in that marker. The UI's 1 Hz clock
 (`AppState::now`, `PageClock`) stands still while `document.hidden`. Shown again, it waits
 for the tick the show asks for and moves with it, or after 2 s without one (the mock, a
 failed call): moved first, it would read the values from before the hide as old as the hide
@@ -355,8 +364,13 @@ was long, and a node that is fine would read "RPC not answering" until the tick 
 At startup the UI listens first and then fetches the node list (`list_nodes`), then
 `get_machine_resources` and `get_update_info`, so no change falls between the two; each
 node, once the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
-`get_node_details`, `get_metrics`, `get_node_resources`) and subscribes to its log, which
-streams the retained history before live lines, so logs need no snapshot request. Once the
+`get_node_details`, `get_metrics`, `get_node_resources`). The UI subscribes to the log of the
+node whose Dashboard or Logs page is shown while the page is (`log_target`, `LogStreams` in
+`ui/src/app.rs`, one call at a time, the last target winning), and of no other; the
+subscription streams the retained history before live lines, so logs need no snapshot
+request. A node switched away from keeps the lines and the analysis it received, and its
+next subscription's replay adds to them: the analysis takes in only lines with a `seq` above
+the last one it took in (`Insights::ingest`), so none counts twice. Once the
 list is in, the UI calls `set_ui_visible` with the page's state, which, shown, brings a tick
 with every value. A status or a tick for a node the list has not brought yet is dropped;
 that node's snapshots cover it. A value that arrives while a snapshot request is in flight
@@ -898,8 +912,9 @@ collapsible analysis panel, with the stage card and the activity chart; the dash
 shows the recent problems and This run; picking a problem filters the Logs page to it. The
 Logs tab and the node's sidebar item carry a count of the problems that came since the node's
 Logs page was last looked at (`NodeState::unseen_problems`): while the UI streams the node's
-log, its WARN, ERROR and stderr lines as the insights count them; otherwise (before the
-subscription answers, or when it failed) the growth of `problems_total` in the backend's
+log, its WARN, ERROR and stderr lines as the insights count them; otherwise (another node or
+page shown, the window hidden, before the subscription answers, or when it failed) the
+growth of `problems_total` in the backend's
 `LogCounts`, which the ticks bring, since the counts taken when the page was looked at ("N
 warnings or errors since you looked"). That total counts the WARN and ERROR lines of every run
 and a new run carries it on, so a run that ended since the look keeps its problems on the badge,

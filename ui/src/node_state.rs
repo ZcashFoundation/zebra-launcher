@@ -56,12 +56,15 @@ pub struct NodeState {
     /// answers or the node stops. Only ticks bring it: the full tick the UI asks for as it
     /// starts (`set_ui_visible`) seeds it, and every failed call changes it.
     pub rpc_error: RwSignal<Option<RpcProblem>>,
+    /// The node's log lines the UI received: kept while another node is shown, and filled in
+    /// as its next subscription replays what the backend keeps.
     pub logs: RwSignal<LogBuffer>,
-    /// What the log stream says about the node, folded in as batches arrive.
+    /// What the log stream says about the node, folded in as batches arrive, and kept while
+    /// another node is shown.
     pub insights: RwSignal<Insights>,
-    /// Whether the UI streams the node's log (`api::subscribe_logs` answered): its badge then
-    /// counts the problems in the streamed lines, and otherwise the backend's counts
-    /// ([`NodeState::unseen_problems`]).
+    /// Whether the UI streams the node's log: its Dashboard or Logs page is shown and
+    /// `api::subscribe_logs` answered. Its badge then counts the problems in the streamed
+    /// lines, and otherwise the backend's counts ([`NodeState::unseen_problems`]).
     pub streams_logs: RwSignal<bool>,
     /// How many WARN, ERROR and stderr lines the node's current run logged, and the warnings and
     /// errors of all its runs, from the ticks: the backend counts every line, streamed or not.
@@ -294,11 +297,16 @@ impl NodeState {
         self.resources.set(sample);
     }
 
-    /// Folds a batch of log lines into the insights and the log buffer. Problems that arrive
-    /// while the user is looking at this node's Logs page (`on_logs_page`) are seen as they
-    /// come.
+    /// Folds a streamed batch of log lines into the insights and the log buffer. The insights
+    /// take in only the lines after the last one they took in ([`Insights::ingest`]), so the
+    /// replay of a new subscription counts no line twice. Problems that arrive while the user
+    /// is looking at this node's Logs page (`on_logs_page`) are seen as they come.
     pub fn record_logs(&self, batch: Vec<LogLine>, on_logs_page: bool) {
-        let now = clock::now();
+        self.record_logs_at(batch, on_logs_page, clock::now());
+    }
+
+    /// [`NodeState::record_logs`] at `now`, for native tests.
+    pub(crate) fn record_logs_at(&self, batch: Vec<LogLine>, on_logs_page: bool, now: SystemTime) {
         self.insights.update(|insights| {
             insights.ingest(&batch, now);
             if on_logs_page {
@@ -422,6 +430,10 @@ mod tests {
     use launcher_types::{LogLevel, LogStream, Platform};
 
     use super::*;
+    use crate::{
+        insights::MinuteBucket,
+        log_view::{LogEntry, LogFilter},
+    };
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -787,6 +799,74 @@ mod tests {
             // Looked at while streamed, the counts are seen too.
             node.streams_logs.set(false);
             assert_eq!(badge(), 0);
+        });
+    }
+
+    /// A zebrad line at `level`, stamped by the time it is folded in.
+    fn logged(seq: u64, level: LogLevel) -> LogLine {
+        LogLine {
+            seq,
+            stream: LogStream::Stdout,
+            timestamp: None,
+            level: Some(level),
+            spans: None,
+            target: Some("zebrad::components::sync".into()),
+            message: format!("line {seq}"),
+            dropped: None,
+        }
+    }
+
+    /// The seqs the node's Logs page lists, and the lines its gaps stand for.
+    fn listed(node: &NodeState) -> (Vec<u64>, u64) {
+        let entries = node
+            .logs
+            .with_untracked(|logs| logs.entries(&LogFilter::default()));
+        entries
+            .iter()
+            .fold((Vec::new(), 0), |(mut seqs, gaps), entry| match entry {
+                LogEntry::Line(line) => {
+                    seqs.push(line.seq);
+                    (seqs, gaps)
+                }
+                LogEntry::Gap { dropped, .. } => (seqs, gaps + dropped),
+            })
+    }
+
+    /// The window subscribes a node again each time its page is shown, and the subscription
+    /// replays the lines the backend keeps: the analysis takes in only the lines after the last
+    /// one it took in, so the replay counts no line twice, and the log lists each line once.
+    #[test]
+    fn replayed_lines_are_not_ingested_twice() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            let level = |seq| match seq {
+                2 | 6 => LogLevel::Warn,
+                7 => LogLevel::Error,
+                _ => LogLevel::Info,
+            };
+            let lines = |seqs: std::ops::Range<u64>| -> Vec<LogLine> {
+                seqs.map(|seq| logged(seq, level(seq))).collect()
+            };
+            node.record_logs_at(lines(0..5), false, at(60));
+            assert_eq!(node.insights.with_untracked(Insights::unseen_problems), 1);
+
+            // Switched away and back: the replay repeats lines 0 to 4 and brings 5 to 7.
+            node.record_logs_at(lines(0..8), false, at(70));
+            let counted: u32 = node.insights.with_untracked(|insights| {
+                insights
+                    .activity(at(70))
+                    .iter()
+                    .map(MinuteBucket::total)
+                    .sum()
+            });
+            assert_eq!(counted, 8, "each line once");
+            assert_eq!(
+                node.insights.with_untracked(Insights::unseen_problems),
+                3,
+                "the warning before the switch, and the two after it"
+            );
+            assert_eq!(listed(&node), ((0..8).collect(), 0));
         });
     }
 

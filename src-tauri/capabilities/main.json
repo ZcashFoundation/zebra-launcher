@@ -14,6 +14,7 @@
     "allow-remove-node",
     "allow-get-status",
     "allow-subscribe-logs",
+    "allow-unsubscribe-logs",
     "allow-log-history",
     "allow-start-node",
     "allow-start-node-killing-stale",

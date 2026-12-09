@@ -383,10 +383,13 @@ impl Run {
 }
 
 impl Insights {
-    /// Folds a batch of lines in. A line without a timestamp takes the time of the timestamped
-    /// line before it, in this batch or an earlier one, or else of the first timestamped line
-    /// in the batch; `now` stands in only when there is neither. A replayed history so keeps
-    /// its own times instead of the reload time, which would wipe the minute buckets.
+    /// Folds a batch of lines in: only the lines whose `seq` is above the last one folded in, so
+    /// a new subscription's replay of the lines the backend keeps, which the UI makes each time
+    /// the node is shown again, counts none twice. A line without a timestamp takes the time of
+    /// the timestamped line before it, in this batch or an earlier one, or else of the first
+    /// timestamped line in the batch; `now` stands in only when there is neither. A replayed
+    /// history so keeps its own times instead of the reload time, which would wipe the minute
+    /// buckets.
     pub fn ingest(&mut self, lines: &[LogLine], now: SystemTime) {
         let first_stamp = lines
             .iter()

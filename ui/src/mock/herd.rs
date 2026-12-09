@@ -68,8 +68,8 @@ struct HerdNode {
     config: ArcRwSignal<Option<ConfigDocument>>,
     status: ArcRwSignal<Status>,
     stats: ArcRwSignal<Option<NodeStats>>,
-    /// Lines waiting for the next log batch.
-    pending: ArcRwSignal<Vec<LogLine>>,
+    /// The lines the node logged, as its supervisor keeps them.
+    log: nodes::LogRing,
     /// The current run's counts of its lines, as the supervisor keeps them.
     log_counts: ArcRwSignal<LogCounts>,
     next_seq: Arc<AtomicU64>,
@@ -269,7 +269,7 @@ impl HerdNode {
             config: ArcRwSignal::new(None),
             status: ArcRwSignal::new(status),
             stats: ArcRwSignal::new(None),
-            pending: ArcRwSignal::new(Vec::new()),
+            log: nodes::LogRing::new(),
             log_counts: ArcRwSignal::new(LogCounts::new(run)),
             next_seq: Arc::new(AtomicU64::new(0)),
             height: Arc::new(AtomicU64::new(height)),
@@ -488,14 +488,14 @@ impl HerdNode {
         self.push(line);
     }
 
-    /// Queues `line` for the next log batch and counts it, as the supervisor counts every line
-    /// it records.
+    /// Keeps `line` in the node's log and counts it, as the supervisor counts every line it
+    /// records.
     fn push(&self, line: LogLine) {
         let mut counts = self.log_counts.get_untracked();
         if counts.count(&line) {
             self.log_counts.set(counts);
         }
-        self.pending.update(|pending| pending.push(line));
+        self.log.push(line);
     }
 
     async fn start(self) {
@@ -644,19 +644,9 @@ pub fn resources(node: &NodeId) -> Option<Option<NodeResources>> {
     find(node).map(|node| node.samples.resources.get_untracked())
 }
 
-/// Sends `node`'s log lines in batches, as the bridge does.
-pub fn subscribe_node_logs(node: &NodeId, on_batch: impl Fn(Vec<LogLine>) + 'static) {
-    if let Some(node) = find(node) {
-        set_interval(
-            move || {
-                let batch = node.pending.try_update(std::mem::take).unwrap_or_default();
-                if !batch.is_empty() {
-                    on_batch(batch);
-                }
-            },
-            Duration::from_millis(400),
-        );
-    }
+/// The kept lines of `node`, if it is one of the herd.
+pub(super) fn log_ring(node: &NodeId) -> Option<nodes::LogRing> {
+    find(node).map(|node| node.log)
 }
 
 pub async fn start_node(node: &NodeId) -> Option<()> {

@@ -95,6 +95,7 @@ pub fn run() {
             commands::remove_node,
             commands::get_status,
             commands::subscribe_logs,
+            commands::unsubscribe_logs,
             commands::log_history,
             commands::start_node,
             commands::start_node_killing_stale,

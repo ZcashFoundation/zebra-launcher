@@ -5,9 +5,14 @@
 //! UI registered, also those of nodes added later: a status at once, the other values in the
 //! next tick, which goes out every 5 s with what changed, as the backend's does. The main node
 //! can be removed too, as long as another node stays; its commands then find no node.
+//!
+//! Every node keeps its newest lines in a [`LogRing`], as the supervisor does, whether or not
+//! the page streams them: the window streams one node's log at a time, and a new subscription
+//! replays the ring.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::Rc,
     sync::atomic::Ordering,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -28,6 +33,43 @@ type Handlers<T> = RefCell<Vec<Rc<dyn Fn(T)>>>;
 
 /// How often a tick goes out, as the backend's (`launcher_core::tick::TICK_INTERVAL`).
 const TICK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many lines each node keeps, as the supervisor's ring does: what a subscription replays.
+const RING_LINES: usize = 2_000;
+
+/// How often a subscription sends the lines its node logged since the last batch.
+const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(400);
+
+/// A node's newest [`RING_LINES`] lines, oldest first, as its supervisor keeps them.
+#[derive(Clone)]
+pub(super) struct LogRing(ArcRwSignal<VecDeque<LogLine>>);
+
+impl LogRing {
+    pub(super) fn new() -> Self {
+        LogRing(ArcRwSignal::new(VecDeque::new()))
+    }
+
+    /// Keeps `line`, the oldest line going once the ring is full. No one tracks the ring, so
+    /// nothing is notified.
+    pub(super) fn push(&self, line: LogLine) {
+        self.0.update_untracked(|ring| {
+            ring.push_back(line);
+            if ring.len() > RING_LINES {
+                ring.pop_front();
+            }
+        });
+    }
+
+    /// The kept lines with `seq >= since`, oldest first.
+    fn since(&self, since: u64) -> Vec<LogLine> {
+        self.0.with_untracked(|ring| {
+            ring.iter()
+                .filter(|line| line.seq >= since)
+                .cloned()
+                .collect()
+        })
+    }
+}
 
 /// What changed since the last tick.
 #[derive(Default)]
@@ -50,6 +92,9 @@ thread_local! {
     static KEPT: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
     /// The main node was removed.
     static MAIN_REMOVED: RefCell<bool> = const { RefCell::new(false) };
+    /// Bumped by every `subscribe_logs` and `unsubscribe_logs`: as the backend's registry, the
+    /// window streams one node's log, and a subscription stops once it is not the newest.
+    static LOG_SUBSCRIPTION: Cell<u64> = const { Cell::new(0) };
 }
 
 fn main_removed() -> bool {
@@ -343,12 +388,51 @@ pub async fn get_node_resources(node: &NodeId) -> Result<Option<NodeResources>, 
     herd::resources(node).ok_or_else(|| not_found(node))
 }
 
-pub fn subscribe_logs(node: &NodeId, on_batch: impl Fn(Vec<LogLine>) + 'static) {
+/// The ring of `node`.
+fn log_ring(node: &NodeId) -> Option<LogRing> {
     if is_main(node) {
-        super::subscribe_logs(on_batch);
+        Some(mock().log.clone())
     } else {
-        herd::subscribe_node_logs(node, on_batch);
+        herd::log_ring(node)
     }
+}
+
+/// Streams `node`'s log to `on_batch`, as the bridge does: the ring first, then every 400 ms the
+/// lines logged since, until another subscription or `unsubscribe_logs` ends it.
+pub fn subscribe_logs(
+    node: &NodeId,
+    on_batch: impl Fn(Vec<LogLine>) + 'static,
+) -> Result<(), String> {
+    let ring = log_ring(node).ok_or_else(|| not_found(node))?;
+    let mine = LOG_SUBSCRIPTION.with(|generation| {
+        let mine = generation.get().wrapping_add(1);
+        generation.set(mine);
+        mine
+    });
+    let on_batch: Rc<dyn Fn(Vec<LogLine>)> = Rc::new(on_batch);
+    set_timeout(move || send_logs(ring, mine, 0, on_batch), Duration::ZERO);
+    Ok(())
+}
+
+/// One batch of the subscription `mine`: the ring's lines from `next` on, while it is the newest.
+fn send_logs(ring: LogRing, mine: u64, next: u64, on_batch: Rc<dyn Fn(Vec<LogLine>)>) {
+    if LOG_SUBSCRIPTION.with(Cell::get) != mine {
+        return;
+    }
+    let batch = ring.since(next);
+    let next = batch.last().map_or(next, |line| line.seq.saturating_add(1));
+    if !batch.is_empty() {
+        on_batch(batch);
+    }
+    set_timeout(
+        move || send_logs(ring, mine, next, on_batch),
+        LOG_BATCH_INTERVAL,
+    );
+}
+
+/// Ends the window's log subscription.
+pub fn unsubscribe_logs() {
+    LOG_SUBSCRIPTION.with(|generation| generation.set(generation.get().wrapping_add(1)));
 }
 
 pub async fn start_node(node: &NodeId) -> Result<(), String> {

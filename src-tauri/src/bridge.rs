@@ -6,24 +6,19 @@
 //! statistics, details, metrics and resources, the computer's resources and
 //! Zeal's own row go out together every 5 s, as one [`events::TICK`] of what
 //! changed. Logs can arrive by the thousand per second, so they go through a
-//! `tauri::ipc::Channel` in batches, one subscription per node.
+//! `tauri::ipc::Channel` in batches, for the one node whose log the UI shows: a new
+//! subscription ends the one before ([`RegistryHandle::new_log_subscription`]).
 //! Each network's herd is an event too ([`events::HERD`]), at most once a second per
 //! network. While the window is hidden ([`Visibility`]) no tick is built, the
 //! herd's changes wait and the log channels send nothing; once it is shown, a
 //! full tick, the latest herd of each network that changed and, on each log
 //! channel that held lines back, one gap marker for them go out at once.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::time::Duration;
 
 use launcher_core::{
     herd::{self, HerdHandle},
-    registry::{NodeHandle, NodeSummary, RegistryHandle},
+    registry::{LogTurn, NodeHandle, NodeSummary, RegistryHandle},
     stream::{pump_logs, throttle},
     supervisor::LogSubscription,
     tick::{TICK_INTERVAL, TickBuilder, Visibility, emit_every},
@@ -168,18 +163,17 @@ async fn forward_watch<R: Runtime, T: Clone + Serialize>(
 }
 
 /// Sends the subscription's history, then live lines in batches, to
-/// `channel` until the supervisor ends or `generation` moves past `mine`
-/// (a newer subscription replaced this one). While `visible` says the window
-/// is hidden it sends nothing, and once it is shown, one gap marker for what
-/// it held back ([`pump_logs`]).
+/// `channel` until the supervisor ends or `turn` is no longer current (a newer
+/// subscription replaced this one, or the UI shows no node's log). While
+/// `visible` says the window is hidden it sends nothing, and once it is shown,
+/// one gap marker for what it held back ([`pump_logs`]).
 pub fn forward_logs(
     subscription: LogSubscription,
     visible: watch::Receiver<bool>,
     channel: Channel<Vec<LogLine>>,
-    generation: Arc<AtomicU64>,
-    mine: u64,
+    turn: LogTurn,
 ) {
-    let current = move || generation.load(Ordering::SeqCst) == mine;
+    let current = move || turn.is_current();
     tauri::async_runtime::spawn(async move {
         let send = |batch: Vec<LogLine>| match channel.send(batch) {
             Ok(()) => true,

@@ -303,17 +303,19 @@ pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
     Ok(tauri::invoke("set_ui_visible", &VisibleArgs { visible }).await?)
 }
 
-/// Streams a node's log batches to `on_batch` for the rest of the page's life. When the
-/// backend fell behind, or held lines back while the page was hidden, a gap marker
-/// (`LogLine::gap_marker`, with `dropped` set) takes the place of those lines.
+/// Streams a node's log batches to `on_batch`: its retained lines (at most 2,000), then live
+/// ones, until the page subscribes again, to any node, or calls [`unsubscribe_logs`]: the
+/// window streams one node's log. When the backend fell behind, or held lines back while the
+/// page was hidden, a gap marker (`LogLine::gap_marker`, with `dropped` set) takes the place of
+/// those lines.
 pub async fn subscribe_logs(
     node: &NodeId,
     on_batch: impl Fn(Vec<LogLine>) + 'static,
     on_error: impl Fn(String) + 'static,
 ) -> ApiResult<()> {
     if !is_tauri() {
-        mock::nodes::subscribe_logs(node, mock_handler("log batch", on_batch, on_error));
-        return Ok(());
+        return mock::nodes::subscribe_logs(node, mock_handler("log batch", on_batch, on_error))
+            .map_err(ApiError);
     }
     let channel = tauri::channel("log batch", on_batch, on_error);
     let args = js_sys::Object::new();
@@ -321,6 +323,15 @@ pub async fn subscribe_logs(
     js_sys::Reflect::set(&args, &JsValue::from_str("channel"), &channel)?;
     tauri::invoke_js("subscribe_logs", &args).await?;
     Ok(())
+}
+
+/// Ends the page's log subscription: it shows no node's log.
+pub async fn unsubscribe_logs() -> ApiResult<()> {
+    if !is_tauri() {
+        mock::nodes::unsubscribe_logs();
+        return Ok(());
+    }
+    Ok(tauri::invoke0("unsubscribe_logs").await?)
 }
 
 /// The offline book, configuration reference and release notes for a node's fixed Zebra channel.

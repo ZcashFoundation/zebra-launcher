@@ -26,7 +26,7 @@ use launcher_core::{
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
     paths::Paths,
-    registry::{self, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
+    registry::{self, LogTurn, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
     rpc::RpcClient,
     settings::SettingsStore,
@@ -422,7 +422,7 @@ impl Ipc {
 }
 
 /// The model of the bridge `setup` starts: `forward_nodes`, `forward_ticks` and `forward_herd`,
-/// with the log subscription the UI makes for every node.
+/// with the log subscription the UI makes for the node it shows: the first node's Dashboard.
 fn bridge(
     ipc: &Arc<Ipc>,
     registry: &RegistryHandle,
@@ -431,6 +431,7 @@ fn bridge(
 ) {
     tokio::spawn(forward_list(ipc.clone(), registry.watch_summaries()));
     tokio::spawn(forward_nodes(ipc.clone(), registry.watch_nodes()));
+    tokio::spawn(forward_shown_logs(ipc.clone(), registry.clone()));
     // The window stays shown: the loops keep the visibility's last value once its sender is
     // gone with this function.
     let visibility = Visibility::default();
@@ -453,22 +454,26 @@ fn bridge(
     }
 }
 
-/// `forward_nodes`: each published handle's status forwarder, and the UI's log subscription,
-/// ended when it leaves the list.
+/// `forward_nodes`: each published handle's status forwarder, ended when it leaves the list.
 async fn forward_nodes(ipc: Arc<Ipc>, mut nodes: watch::Receiver<Arc<Vec<NodeHandle>>>) {
-    let mut running: Vec<(u64, Vec<JoinHandle<()>>)> = Vec::new();
+    let mut running: Vec<(u64, JoinHandle<()>)> = Vec::new();
     loop {
         let current = nodes.borrow_and_update().clone();
-        running.retain(|(serial, tasks)| {
+        running.retain(|(serial, task)| {
             let keep = current.iter().any(|node| node.serial == *serial);
             if !keep {
-                tasks.iter().for_each(JoinHandle::abort);
+                task.abort();
             }
             keep
         });
         for node in current.iter() {
             if !running.iter().any(|(serial, _)| *serial == node.serial) {
-                running.push((node.serial, forward_node(&ipc, node)));
+                let task = tokio::spawn(forward_status(
+                    ipc.clone(),
+                    node.id.clone(),
+                    node.supervisor.watch_status(),
+                ));
+                running.push((node.serial, task));
             }
         }
         if nodes.changed().await.is_err() {
@@ -477,15 +482,22 @@ async fn forward_nodes(ipc: Arc<Ipc>, mut nodes: watch::Receiver<Arc<Vec<NodeHan
     }
 }
 
-fn forward_node(ipc: &Arc<Ipc>, node: &NodeHandle) -> Vec<JoinHandle<()>> {
-    vec![
-        tokio::spawn(forward_status(
-            ipc.clone(),
-            node.id.clone(),
-            node.supervisor.watch_status(),
-        )),
-        tokio::spawn(forward_logs(ipc.clone(), node.clone())),
-    ]
+/// The UI's log subscription to the node it shows, the first node: subscribed again, as the UI
+/// does, whenever another node is first, which a new subscription of the registry's ends.
+async fn forward_shown_logs(ipc: Arc<Ipc>, registry: RegistryHandle) {
+    let mut nodes = registry.watch_nodes();
+    let mut shown = None;
+    loop {
+        let first = nodes.borrow_and_update().first().cloned();
+        if let Some(node) = first.filter(|node| shown != Some(node.serial)) {
+            shown = Some(node.serial);
+            let turn = registry.new_log_subscription();
+            tokio::spawn(forward_logs(ipc.clone(), turn, node));
+        }
+        if nodes.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// `forward_list`: the node list whenever the nodes' infos change.
@@ -530,12 +542,11 @@ async fn forward_status<T: Clone + Serialize>(
 
 /// The `subscribe_logs` command and the bridge's `forward_logs`, around the app's own
 /// `pump_logs`: the history, then live lines in batches, a gap marker for lines the feed dropped.
-async fn forward_logs(ipc: Arc<Ipc>, node: NodeHandle) {
-    let mine = node.log_generation.fetch_add(1, Ordering::SeqCst) + 1;
+async fn forward_logs(ipc: Arc<Ipc>, turn: LogTurn, node: NodeHandle) {
     let Ok(subscription) = node.supervisor.subscribe().await else {
         return;
     };
-    let active = || node.log_generation.load(Ordering::SeqCst) == mine;
+    let active = || turn.is_current();
     let send = |batch: Vec<LogLine>| {
         let lines = batch.iter().filter(|line| !line.is_gap_marker()).count();
         ipc.lines

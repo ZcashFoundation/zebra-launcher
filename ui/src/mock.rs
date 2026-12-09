@@ -373,9 +373,9 @@ struct Mock {
     run_first_seq: Arc<AtomicU64>,
     /// The height the current run started at: a run continues where the last one stopped.
     height_base: Arc<AtomicU64>,
-    /// Lines waiting for the next log batch: the launcher's notes and zebrad's shutdown and
-    /// panic lines, which happen between the generated lines.
-    notes: ArcRwSignal<Vec<LogLine>>,
+    /// The lines the main node logged, as its supervisor keeps them: the generated lines, and
+    /// the launcher's notes and zebrad's shutdown and panic lines between them.
+    log: nodes::LogRing,
     /// The current run's counts of the lines the mock logged, as the supervisor keeps them:
     /// every line counted as it is made, and 0 again under the next run's id at each start.
     log_counts: ArcRwSignal<LogCounts>,
@@ -454,7 +454,7 @@ impl Mock {
             next_seq: Arc::new(AtomicU64::new(0)),
             run_first_seq: Arc::new(AtomicU64::new(0)),
             height_base: Arc::new(AtomicU64::new(flags.tip.unwrap_or(FIRST_HEIGHT))),
-            notes: ArcRwSignal::new(Vec::new()),
+            log: nodes::LogRing::new(),
             log_counts: ArcRwSignal::new(LogCounts::default()),
             crashes: Arc::new(AtomicU32::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
@@ -507,6 +507,7 @@ impl Mock {
         }
         let ticker = mock.clone();
         set_interval(move || ticker.tick_stats(), Duration::from_secs(1));
+        log_lines(mock.clone());
         mock.tick_resources();
         let ticker = mock.clone();
         set_interval(move || ticker.tick_resources(), Duration::from_secs(1));
@@ -599,7 +600,7 @@ impl Mock {
             dropped: None,
         };
         self.count_line(&line);
-        self.notes.update(|notes| notes.push(line));
+        self.log.push(line);
     }
 
     /// Counts `line` in the run's counts, as the supervisor counts every line it records.
@@ -1034,44 +1035,42 @@ async fn restart_zebrad() {
     mock().stop(true);
 }
 
-/// Streams batches of sample lines while zebrad is "running", skipping a few sequence numbers
-/// now and then to show the dropped-lines marker. The launcher's notes and zebrad's shutdown
-/// and panic lines, queued by the commands, go out with the next batch, whatever the phase.
-fn subscribe_logs(on_batch: impl Fn(Vec<LogLine>) + 'static) {
-    let mock = mock();
-    let batches = AtomicU64::new(0);
+/// Logs sample lines every 400 ms while zebrad is "running", whether or not the page
+/// streams them, skipping a few sequence numbers now and then to show the dropped-lines
+/// marker. The launcher's notes and zebrad's shutdown and panic lines join the log as the
+/// commands make them, whatever the phase.
+fn log_lines(mock: Mock) {
+    let rounds = AtomicU64::new(0);
     set_interval(
         move || {
-            let mut batch = mock.notes.try_update(std::mem::take).unwrap_or_default();
             if !mock.zebrad_logs() {
-                if !batch.is_empty() {
-                    on_batch(batch);
-                }
                 return;
             }
-            let batch_number = batches.fetch_add(1, Ordering::Relaxed);
-            if batch_number % 60 == 59 {
+            let round = rounds.fetch_add(1, Ordering::Relaxed);
+            if round % 60 == 59 {
                 // Like the bridge after lagging: the lost lines are replaced by one gap marker
                 // that takes the seq of the last of them.
                 const DROPPED: u64 = 7;
                 let first_dropped = mock.next_seq.fetch_add(DROPPED, Ordering::Relaxed);
-                batch.push(LogLine::gap_marker(DROPPED, first_dropped + DROPPED - 1));
+                mock.log
+                    .push(LogLine::gap_marker(DROPPED, first_dropped + DROPPED - 1));
             }
-            // A backfilled run's startup happened before the page loaded: it goes in one batch.
+            // A backfilled run's startup happened before the page loaded: it is logged at
+            // once.
             let next = mock.next_seq.load(Ordering::Relaxed);
             let seq_in_run = next.saturating_sub(mock.run_first_seq.load(Ordering::Relaxed));
             let count = if mock.backfilled_at(seq_in_run).is_some() {
                 startup_left(seq_in_run)
             } else {
+                // `random()` is below 1, so this is 1 to 3.
                 1 + (js_sys::Math::random() * 3.0) as u64
             };
             let first = mock.next_seq.fetch_add(count, Ordering::Relaxed);
             for seq in first..first + count {
                 let line = mock.line(seq);
                 mock.count_line(&line);
-                batch.push(line);
+                mock.log.push(line);
             }
-            on_batch(batch);
         },
         Duration::from_millis(400),
     );

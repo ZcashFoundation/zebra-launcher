@@ -31,7 +31,10 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -304,9 +307,6 @@ pub struct NodeHandle {
     pub log_counts: watch::Receiver<LogCounts>,
     /// Keeps the node's starts, data changes and config writes apart.
     pub gates: NodeGates,
-    /// Bumped by every log subscription to the node; an older forwarder
-    /// stops when it changes, so a reloaded UI leaves none behind.
-    pub log_generation: Arc<AtomicU64>,
 }
 
 /// Why a node did not start.
@@ -487,6 +487,25 @@ pub struct RegistryHandle {
     links: LinkCheck,
     hub: HubHandle,
     spawner: Spawner,
+    /// Bumped by every log subscription, to any node, and when the window shows no node's
+    /// log ([`RegistryHandle::new_log_subscription`]).
+    log_generation: Arc<AtomicU64>,
+}
+
+/// One log subscription's place among the window's: the newest is the only one that sends
+/// ([`RegistryHandle::new_log_subscription`]).
+#[derive(Clone, Debug)]
+pub struct LogTurn {
+    generation: Arc<AtomicU64>,
+    mine: u64,
+}
+
+impl LogTurn {
+    /// Whether no newer subscription replaced this one and the window still shows its node's
+    /// log.
+    pub fn is_current(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) == self.mine
+    }
 }
 
 /// The check that a data folder the user chose is no other node's with links
@@ -598,6 +617,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         links: LinkCheck::new(&actor.config),
         hub: actor.hub.clone(),
         spawner: actor.spawner.clone(),
+        log_generation: Arc::new(AtomicU64::new(0)),
     };
     tokio::spawn(actor.run());
     Ok(handle)
@@ -673,6 +693,27 @@ impl RegistryHandle {
     /// The thread that spawns every node's zebrad.
     pub fn spawner(&self) -> &Spawner {
         &self.spawner
+    }
+
+    /// Starts the window's next log subscription, to any node, and ends the one before: the
+    /// window streams the log of the one node it shows (DESIGN-M3-M6 §2.4). The forwarder of
+    /// the subscription asks the turn before each send and ends once it is not current, so a
+    /// node switched away from, or a reloaded UI, leaves no stream behind.
+    pub fn new_log_subscription(&self) -> LogTurn {
+        // `fetch_add` wraps, and so does the turn it hands out.
+        let mine = self
+            .log_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        LogTurn {
+            generation: Arc::clone(&self.log_generation),
+            mine,
+        }
+    }
+
+    /// Ends the window's log subscription without starting another: it shows no node's log.
+    pub fn end_log_subscription(&self) {
+        self.log_generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// The folder each node's chain database is in, in the list's order,
@@ -1159,7 +1200,6 @@ impl Actor {
                 metrics,
                 resources,
                 ended,
-                log_generation: Arc::new(AtomicU64::new(0)),
             },
             spec: spec_tx,
             listeners: listeners_tx,
