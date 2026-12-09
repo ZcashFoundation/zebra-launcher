@@ -376,9 +376,12 @@ impl StatsHistory {
     }
 
     /// Whether the peer lists of the run that began at `from` (every list for `None`) show no
-    /// inbound peer for `span` up to `now`: a list of the run lies at or before `now - span`,
-    /// and neither it nor any list since has one. One list, or lists of a shorter time, say
-    /// nothing: inbound peers take minutes to find a node that just started.
+    /// inbound peer for `span` up to `now`. The lists must cover that time: the newest at most
+    /// [`PEER_LIST_REACH`] before `now`, each at most that long after the one before it, back
+    /// to one at or before `now - span`, and none of them with an inbound peer. One list, lists
+    /// of a shorter time, or lists with a gap between them (the Dashboard was not shown, an ask
+    /// failed) say nothing: inbound peers take minutes to find a node that just started, and
+    /// come and go meanwhile.
     pub fn no_inbound_over(
         &self,
         span: Duration,
@@ -389,12 +392,22 @@ impl StatsHistory {
             return false;
         };
         let start = from.map_or(0, |from| self.peer_lists.partition_point(|l| l.at < from));
-        let run = &self.peer_lists[start..];
-        let covering = run.partition_point(|list| list.at <= cutoff);
-        let Some(oldest) = covering.checked_sub(1) else {
+        let end = self.peer_lists.partition_point(|l| l.at <= now);
+        let Some(run) = self.peer_lists.get(start..end) else {
             return false;
         };
-        run[oldest..].iter().all(|list| list.inbound == 0)
+        let mut later = now;
+        for list in run.iter().rev() {
+            let gap = later.duration_since(list.at).unwrap_or(Duration::ZERO);
+            if gap > PEER_LIST_REACH || list.inbound > 0 {
+                return false;
+            }
+            if list.at <= cutoff {
+                return true;
+            }
+            later = list.at;
+        }
+        false
     }
 }
 
@@ -833,9 +846,40 @@ mod tests {
         }
         assert!(!history.no_inbound_over(NO_INBOUND, from, at(1814)));
         assert!(history.no_inbound_over(NO_INBOUND, from, at(1830)));
-        // Gaps between lists, while the Dashboard was not shown, are no inbound peer either.
+        // Lists that stopped (the Dashboard is not shown) say nothing of the time since.
+        assert!(history.no_inbound_over(NO_INBOUND, from, at(1845)));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1846)));
+        // A gap between lists is no evidence either: inbound peers may have come and gone.
         history.record_peers(at(3000), &outbound(8));
-        assert!(history.no_inbound_over(NO_INBOUND, from, at(3000)));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(3000)));
+        // One failed ask leaves two intervals between lists, which still count; two failed
+        // asks in a row do not.
+        let skipping = |missing: &[u64]| {
+            let mut history = StatsHistory::default();
+            for secs in (0..=900).step_by(15).filter(|secs| !missing.contains(secs)) {
+                history.record_peers(at(secs), &outbound(8));
+            }
+            history
+        };
+        assert!(skipping(&[450]).no_inbound_over(NO_INBOUND, from, at(900)));
+        assert!(!skipping(&[450, 465]).no_inbound_over(NO_INBOUND, from, at(900)));
+    }
+
+    /// Review of bugs-deferred row 19's fix: two snapshots 20 minutes apart, the Dashboard
+    /// shown for a minute each time, both without an inbound peer at that moment, are not 15
+    /// minutes without one. Before, the older one "covered" the span and the caption said the
+    /// P2P port was not reachable.
+    #[test]
+    fn two_snapshots_far_apart_are_not_fifteen_minutes_without_inbound() {
+        let from = Some(at(0));
+        let mut history = StatsHistory::default();
+        for secs in (1200..=1260).step_by(15) {
+            history.push(&stats(secs, 3_120_000));
+            history.record_peers(at(secs), &outbound(8));
+        }
+        history.record_peers(at(2400), &outbound(8));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(2400)));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(2410)));
     }
 
     /// Bugs-deferred row 19: a node started again has no inbound peers yet, so the lists of the
@@ -847,18 +891,18 @@ mod tests {
             history.record_peers(at(secs), &outbound(8));
         }
         assert!(history.no_inbound_over(NO_INBOUND, Some(at(0)), at(1200)));
-        // Restarted at 2000 s.
-        let run = Some(at(2000));
-        history.record_peers(at(2005), &outbound(8));
-        assert!(!history.no_inbound_over(NO_INBOUND, run, at(2010)));
+        // Restarted at 1210 s.
+        let run = Some(at(1210));
+        history.record_peers(at(1215), &outbound(8));
+        assert!(!history.no_inbound_over(NO_INBOUND, run, at(1220)));
         assert!(
-            history.no_inbound_over(NO_INBOUND, None, at(2010)),
+            history.no_inbound_over(NO_INBOUND, None, at(1220)),
             "every list counts without a run start"
         );
-        for secs in (2020..=2905).step_by(15) {
+        for secs in (1230..=2115).step_by(15) {
             history.record_peers(at(secs), &outbound(8));
         }
-        assert!(!history.no_inbound_over(NO_INBOUND, run, at(2904)));
-        assert!(history.no_inbound_over(NO_INBOUND, run, at(2905)));
+        assert!(!history.no_inbound_over(NO_INBOUND, run, at(2114)));
+        assert!(history.no_inbound_over(NO_INBOUND, run, at(2115)));
     }
 }

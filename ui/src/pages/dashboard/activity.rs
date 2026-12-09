@@ -36,9 +36,9 @@ pub const EVENTS_SHOWN: usize = 8;
 /// From this long without a peer, the caption counts the time.
 pub const NO_PEERS_COUNTED_FROM: Duration = Duration::from_secs(60);
 
-/// No inbound peer in the peer lists of the run for this long, at the tip, means the P2P port
-/// is not reachable from outside: the caption says so, as information, not as a warning
-/// ([`StatsHistory::no_inbound_over`]).
+/// No inbound peer in the peer lists of the run for this long, at the tip, with the lists
+/// covering the whole time ([`StatsHistory::no_inbound_over`]), means the P2P port is not
+/// reachable from outside: the caption says so, as information, not as a warning.
 pub const NO_INBOUND_OVER: Duration = Duration::from_secs(15 * 60);
 
 /// How long the samples have shown no peer: since the last sample with one, or since the first

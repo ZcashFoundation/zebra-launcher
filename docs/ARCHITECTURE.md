@@ -750,8 +750,9 @@ monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time
 was asked for (up to 4 h of the Dashboard's asks every 15 s; a sample takes the counts of the
 newest list at most 30 s before it). It answers, over a window, the block rate, the ETA to
 the tip, the last height change and how long the peer count has been low, and whether the
-lists of the current run cover the last 15 minutes without an inbound peer: one list of the
-run at or before that time, and no inbound peer in it or any list since. `ui/src/metrics_history.rs` holds every
+lists of the current run cover the last 15 minutes without an inbound peer: lists at most
+30 s apart from one at or before that time up to now, none with an inbound peer (two lists
+far apart, from two visits to the Dashboard, cover nothing between them). `ui/src/metrics_history.rs` holds every
 `MetricsSnapshot` reduced to the families the page derives series from (`KEPT_FAMILIES`:
 disk and memory bytes, the network byte counters, ready and unready peers, downloads in
 flight, the checkpoint height and so on; 4 h of 10 s snapshots), the newest kept whole for
