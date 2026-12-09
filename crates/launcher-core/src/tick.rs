@@ -394,7 +394,6 @@ mod tests {
 
     fn details(height: u64) -> NodeDetails {
         NodeDetails {
-            peers: Vec::new(),
             best_block_hash: None,
             headers: Some(height),
             difficulty: None,

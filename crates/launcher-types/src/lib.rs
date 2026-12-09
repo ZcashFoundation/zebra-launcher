@@ -693,13 +693,10 @@ pub enum RpcProblemKind {
 /// interface: [`NodeTick::details`] in the `tick` event
 /// ([`events::TICK`]) and `get_node_details`. `None` on the wire while zebrad
 /// is not running. Every field but `updated_at` is optional, so a field a
-/// zebrad release does not report cannot fail the poll.
+/// zebrad release does not report cannot fail the poll. The peer list is not
+/// among them: it is asked for on request ([`PeerInfo`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDetails {
-    /// The peers zebrad is connected to or knows, from `getpeerinfo` every
-    /// minute; empty until it first answers.
-    #[serde(default)]
-    pub peers: Vec<PeerInfo>,
     /// The hash of the best block, hex.
     #[serde(default)]
     pub best_block_hash: Option<String>,
@@ -738,7 +735,9 @@ pub struct NodeDetails {
     pub updated_at: SystemTime,
 }
 
-/// One peer, from `getpeerinfo`.
+/// One peer, from `getpeerinfo`: the `get_node_peers` command asks a running
+/// node for its list, which nothing polls. The UI asks while it shows the
+/// node's peer table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     /// The peer's address, `ip:port`.
@@ -1581,7 +1580,6 @@ mod tests {
         let details: NodeDetails =
             serde_json::from_str(r#"{"updated_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}"#)
                 .expect("details with the time only");
-        assert!(details.peers.is_empty());
         assert_eq!(details.best_block_hash, None);
         assert_eq!(details.chain_supply_zec, None);
         assert!(details.value_pools.is_empty());
@@ -1599,7 +1597,6 @@ mod tests {
         assert_eq!(peer.last_seen, None);
         assert_eq!(peer.ping_secs, None);
         let full = NodeDetails {
-            peers: vec![peer],
             value_pools: vec![ValuePool {
                 id: "sapling".into(),
                 zec: 0.5,
@@ -1613,6 +1610,9 @@ mod tests {
         let round_trip: NodeDetails =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
         assert_eq!(round_trip, full);
+        let round_trip: PeerInfo =
+            serde_json::from_value(serde_json::to_value(&peer).unwrap()).unwrap();
+        assert_eq!(round_trip, peer);
     }
 
     fn sample(name: &str, labels: &[(&str, &str)], value: f64) -> MetricSample {

@@ -4,7 +4,9 @@
 //! line, in the page specification's order. The cards live in the `dashboard/` modules; this
 //! file holds the signals they share, the chart data and the page order. Every slot but the
 //! Resources card renders in every state: loading, running, stopped and refetching replace
-//! values in place; the card appears with the node's first sample.
+//! values in place; the card appears with the node's first sample. While the page shows a
+//! running node in a visible window it asks for the node's peer list every
+//! [`PEERS_INTERVAL`]: nothing else asks for it.
 
 mod activity;
 mod details;
@@ -15,11 +17,13 @@ mod tiles;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, Phase, eos_within};
-use leptos::prelude::*;
+use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
+    api,
     app::{AppState, Tab},
     charts::{ChartData, Range, Series, line_chart::LineChart},
+    clock,
     components::{
         icons::{check_icon, clock_icon, cross_icon, info_icon, warning_icon},
         updates::CheckForUpdate,
@@ -35,6 +39,9 @@ use self::{
     activity::ActivityRow, details::Details, resources::ResourcesCard, status_card::StatusCard,
     tiles::RangeRow, tiles::Tiles,
 };
+
+/// How often the Dashboard asks for the shown node's peer list (`get_node_peers`).
+pub(crate) const PEERS_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The icons a state is carried by, beside its word; the status colour sits on the icon. The
 /// info mark explains (nothing to fix) and wears no status colour.
@@ -121,9 +128,9 @@ pub(crate) struct Dash {
     pub verdict: Memo<Verdict>,
     /// The facts from the newest metrics snapshot, kept while zebrad is stopped.
     pub metrics: Memo<Option<MetricsFacts>>,
-    /// The details behind the statistics (the peer list, the best block, the chain's supply
-    /// and pools): the published ones, or the last ones once zebrad stopped publishing, so
-    /// the Chain card keeps its last values. The peer table reads the live `state.node().details`.
+    /// The details behind the statistics (the best block, the chain's supply and pools): the
+    /// published ones, or the last ones once zebrad stopped publishing, so the Chain card keeps
+    /// its last values. The peer table reads the node's peer list, `state.node().peers`.
     pub details: Memo<Option<NodeDetails>>,
 }
 
@@ -140,6 +147,71 @@ impl Dash {
     pub fn span(self) -> Option<Duration> {
         self.range.get().span()
     }
+}
+
+/// Whether the Dashboard asks for the selected node's peers: the page is on screen, in a shown
+/// window, and the node runs and has answered (it has statistics). Before its first answer the
+/// ask would fail as the monitor's calls do, an unwritten cookie among the reasons.
+pub(crate) fn asks_for_peers(tab: Tab, shown: bool, phase: &Phase, answered: bool) -> bool {
+    tab == Tab::Dashboard && shown && *phase == Phase::Running && answered
+}
+
+/// Asks for the selected node's peer list at once, then every [`PEERS_INTERVAL`], while
+/// [`asks_for_peers`] holds; not again for a node whose ask is still out. An ask that fails
+/// keeps the node's last list, and the first failure of a streak shows in the error banner, not
+/// one every 15 s.
+fn ask_for_peers_while_shown(state: AppState) {
+    let in_flight = StoredValue::new(None::<NodeState>);
+    let failing = StoredValue::new(false);
+    let ask = move |node: NodeState| {
+        if in_flight.get_value() == Some(node) {
+            return;
+        }
+        in_flight.set_value(Some(node));
+        spawn_local(async move {
+            let result = api::get_node_peers(&node.id()).await;
+            if in_flight.get_value() == Some(node) {
+                in_flight.set_value(None);
+            }
+            match result {
+                Ok(peers) => {
+                    failing.set_value(false);
+                    node.record_peers(clock::now(), peers);
+                }
+                Err(error) if !failing.get_value() => {
+                    failing.set_value(true);
+                    let name = node.info.with_untracked(|info| info.name.clone());
+                    state
+                        .backend_error
+                        .set(Some(format!("Reading the peers of {name}: {error}")));
+                }
+                Err(_) => {}
+            }
+        });
+    };
+    let asked = Memo::new(move |_| {
+        let node = state.node();
+        let answered = node.stats.with(Option::is_some);
+        let asks = node.status.with(|status| {
+            asks_for_peers(state.tab.get(), state.shown.get(), &status.phase, answered)
+        });
+        asks.then_some(node)
+    });
+    let interval = StoredValue::new(None::<IntervalHandle>);
+    let stop = move || {
+        if let Some(handle) = interval.get_value() {
+            handle.clear();
+            interval.set_value(None);
+        }
+    };
+    Effect::new(move |_| {
+        stop();
+        if let Some(node) = asked.get() {
+            ask(node);
+            interval.set_value(set_interval_with_handle(move || ask(node), PEERS_INTERVAL).ok());
+        }
+    });
+    on_cleanup(stop);
 }
 
 /// Runs `f` with the verdict's input borrowed from the state. Inside a reactive context every
@@ -243,17 +315,37 @@ pub(crate) fn behind_table(window: &[Sample]) -> ChartData {
     data
 }
 
-/// The Peers chart: connected peers by direction, Outbound and Inbound, once a peer list has
-/// landed in the window (`split`); one series of the total until then.
+/// The Peers chart: connected peers by direction, Outbound and Inbound, once a peer list
+/// reaches a sample of the window (`split`); one series of the total until then. A sample no
+/// list reaches is a gap in both lines, not 0: the lists come only while the Dashboard shows
+/// the node.
 pub(crate) fn peers_chart(window: &[Sample], split: bool) -> ChartData {
     if split {
-        ChartData::from_samples(
-            window,
-            &[
-                ("Outbound", "chart-series-1", Field::PeersOutbound),
-                ("Inbound", "chart-series-2", Field::PeersInbound),
+        let direction = |field: Field| -> Vec<f64> {
+            window
+                .iter()
+                .map(|sample| match sample.peer_split() {
+                    // A count of peers, a `u32` widened to `u64`, is exact in an `f64`.
+                    Some(_) => sample.get(field) as f64,
+                    None => f64::NAN,
+                })
+                .collect()
+        };
+        ChartData {
+            times: window.iter().map(|sample| sample.at).collect(),
+            series: vec![
+                Series {
+                    name: "Outbound",
+                    class: "chart-series-1",
+                    values: direction(Field::PeersOutbound),
+                },
+                Series {
+                    name: "Inbound",
+                    class: "chart-series-2",
+                    values: direction(Field::PeersInbound),
+                },
             ],
-        )
+        }
     } else {
         ChartData::from_samples(window, &[("Peers", "chart-series-1", Field::Peers)])
     }
@@ -318,6 +410,7 @@ pub(crate) fn grafana_line_text(has_url: bool) -> &'static str {
 #[component]
 pub fn Dashboard() -> impl IntoView {
     let state = AppState::get();
+    ask_for_peers_while_shown(state);
 
     // The running version and its end of support. The sentence is rebuilt only when they
     // change; the relative time in it follows the clock on its own.
@@ -618,9 +711,12 @@ mod tests {
                 ("Inbound", "chart-series-2")
             ]
         );
-        // A sample without a list reads 0 for both, as `Sample::get` does.
-        assert_eq!(split.series[0].values, vec![0.0, 6.0]);
-        assert_eq!(split.series[1].values, vec![0.0, 3.0]);
+        // A sample no list reaches is a gap in both lines, not 0.
+        assert!(split.series[0].values[0].is_nan());
+        assert!(split.series[1].values[0].is_nan());
+        assert_eq!(split.series[0].values[1], 6.0);
+        assert_eq!(split.series[1].values[1], 3.0);
+        assert_eq!(split.times, vec![at(0), at(5)]);
         // The table adds the total and, with metrics, the peer set's readiness per sample:
         // the newest reading at or before the sample, none before the first.
         let plain = peers_table(&window, false, &MetricsHistory::default());
@@ -644,6 +740,29 @@ mod tests {
         assert!(table.series[3].values[0].is_nan());
         assert_eq!(table.series[3].values[1], 7.0);
         assert_eq!(table.series[4].values[1], 1.0);
+    }
+
+    #[test]
+    fn the_dashboard_asks_for_peers_only_while_it_shows_a_running_node() {
+        let running = Phase::Running;
+        assert!(asks_for_peers(Tab::Dashboard, true, &running, true));
+        assert!(
+            !asks_for_peers(Tab::Dashboard, false, &running, true),
+            "hidden"
+        );
+        assert!(!asks_for_peers(Tab::Logs, true, &running, true));
+        assert!(!asks_for_peers(Tab::Overview, true, &running, true));
+        assert!(
+            !asks_for_peers(Tab::Dashboard, true, &running, false),
+            "no answer yet in this run"
+        );
+        for phase in [Phase::Starting, Phase::Stopping, Phase::Stopped] {
+            assert!(
+                !asks_for_peers(Tab::Dashboard, true, &phase, true),
+                "{phase:?}"
+            );
+        }
+        assert_eq!(PEERS_INTERVAL, Duration::from_secs(15));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogLine,
     MAX_NODES, MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDraft,
     NodeEvent, NodeId, NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick,
-    NodeUpdate, STOP_GRACE_SECS, Status, Tick, node_ports,
+    NodeUpdate, PeerInfo, STOP_GRACE_SECS, Status, Tick, node_ports,
 };
 use leptos::prelude::*;
 
@@ -290,6 +290,26 @@ pub async fn get_node_details(node: &NodeId) -> Result<Option<NodeDetails>, Stri
         return Ok(super::get_node_details().await);
     }
     sleep(50).await;
+    herd::status(node)
+        .map(|_| None)
+        .ok_or_else(|| not_found(node))
+}
+
+/// The main node's peers as zebrad lists them now, built from its statistics: `None` while it
+/// has none (it does not run, or its RPC fails with `?rpcfail`). The herd's light nodes list
+/// none either.
+pub async fn get_node_peers(node: &NodeId) -> Result<Option<Vec<PeerInfo>>, String> {
+    sleep(50).await;
+    if is_main(node) {
+        let mock = mock();
+        let tick = mock.ticks.load(Ordering::Relaxed);
+        let scenario = mock.flags.scenario();
+        return Ok(mock.stats.with_untracked(|stats| {
+            stats
+                .as_ref()
+                .map(|stats| super::details::peers(stats, tick, scenario))
+        }));
+    }
     herd::status(node)
         .map(|_| None)
         .ok_or_else(|| not_found(node))

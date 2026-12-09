@@ -330,8 +330,8 @@ pub fn get_node_stats(
     Ok(state.node(&node)?.stats.borrow().clone())
 }
 
-/// The details behind the node's statistics (peers, chain supply, the active
-/// network upgrade, ...), from the same poll; `None` whenever
+/// The details behind the node's statistics (the best block, chain supply,
+/// the active network upgrade, ...), from the same polls; `None` whenever
 /// `get_node_stats` is. Every change also goes out in the next `tick`.
 #[tauri::command]
 pub fn get_node_details(

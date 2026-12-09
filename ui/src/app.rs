@@ -233,6 +233,9 @@ pub struct AppState {
     /// Ticks every second, for countdowns and "5 s ago" texts; stands still while the page is
     /// hidden, and shown again until the tick it asks for lands ([`PageClock`]).
     pub now: RwSignal<SystemTime>,
+    /// Whether the page is shown: `document.hidden` is false, so the window is neither
+    /// minimized nor hidden to the tray. What the UI asks for on a timer it asks only then.
+    pub shown: RwSignal<bool>,
     /// The last error from loading or subscribing, shown under the header.
     pub backend_error: RwSignal<Option<String>>,
     /// What the updater is doing, `None` until loaded.
@@ -849,6 +852,7 @@ pub fn App() -> impl IntoView {
         resolved_dark: RwSignal::new(true),
         preview_theme: RwSignal::new(None),
         now: RwSignal::new(clock::now()),
+        shown: RwSignal::new(!page_hidden()),
         backend_error: RwSignal::new(None),
         update: RwSignal::new(None),
         update_health: RwSignal::new(None),
@@ -873,6 +877,7 @@ pub fn App() -> impl IntoView {
     let reports = VisibilityReports::new();
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
         page_clock.changed(page_hidden(), clock::now());
+        state.shown.set(!page_hidden());
         reports.send(state);
     });
     on_cleanup(move || visibility.remove());

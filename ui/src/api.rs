@@ -6,8 +6,8 @@ use std::{cell::Cell, fmt};
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
     MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft,
-    NodeEvent, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, Settings,
-    StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, events,
+    NodeEvent, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo,
+    Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -431,6 +431,17 @@ pub async fn get_node_details(node: &NodeId) -> ApiResult<Option<NodeDetails>> {
         )?);
     }
     Ok(tauri::invoke("get_node_details", &NodeArgs { node }).await?)
+}
+
+/// A node's peers, asked of zebrad now: `None` while it does not run. Nothing else asks for
+/// them, and no event brings them.
+pub async fn get_node_peers(node: &NodeId) -> ApiResult<Option<Vec<PeerInfo>>> {
+    if !is_tauri() {
+        return Ok(wire(
+            mock::nodes::get_node_peers(node).await.map_err(ApiError)?,
+        )?);
+    }
+    Ok(tauri::invoke("get_node_peers", &NodeArgs { node }).await?)
 }
 
 /// The newest reading of a node's metrics page, if it runs and answered.

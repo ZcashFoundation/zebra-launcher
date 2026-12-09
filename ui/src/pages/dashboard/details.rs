@@ -701,7 +701,6 @@ mod tests {
 
     fn details() -> NodeDetails {
         NodeDetails {
-            peers: Vec::new(),
             best_block_hash: Some(
                 "00000000012d1f2a7b4e7a0d0ffb3a2b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0a3f1".into(),
             ),

@@ -449,10 +449,12 @@ loopback RPC to the user's own nodes, and asks no outside service:
   state reports genesis too, and is catching up.
 - **Static facts** from the spec: kind, family, vote, role, network, P2P port.
 - **From the runtime's watches**: the phase, whether the stats are fresh (younger than
-  `STALE_AFTER`, 45 s: three tips missed and 15 s to spare), `verification_progress`, the
-  peer count in `NodeStats.peers` (`getinfo.connections`, polled every minute) every round,
-  and the peer list in `NodeDetails.peers` (polled every minute) every 30 s for diversity.
+  `STALE_AFTER`, 45 s: three tips missed and 15 s to spare), `verification_progress` and the
+  peer count in `NodeStats.peers` (`getinfo.connections`, polled every minute) every round.
   The monitor already polls all of them.
+- **On request**: the peer list, every 30 s for diversity, through `NodeHandle::peers()`
+  (`getpeerinfo` on the run's client). The monitor does not poll it; besides the census,
+  only the UI asks, while it shows the node's peer table.
 - **Probes**: `getblockhash(h)`, one index read on the node's best chain
   (`ReadRequest::BestChainBlockHash`). Above the node's tip it fails with −32602 ("Provided
   index is greater than the current tip"); a missing block is −8 ("Block not found").
@@ -755,8 +757,9 @@ previous connection still counts. So:
 
 ### What Zeal measures
 
-Per witness, every 30 s, from `NodeDetails.peers`. That needs no new RPC: zebrad and Zakura
-return real addresses over RPC and redact them only in their logs.
+Per witness, every 30 s, from the peer list `NodeHandle::peers()` asks for (`getpeerinfo`,
+which the monitor does not poll). That needs no new RPC method: zebrad and Zakura return real
+addresses over RPC and redact them only in their logs.
 
 1. Set aside loopback, link-local, private (RFC 1918, ULA) and unspecified addresses. One that
    matches another herd node's P2P port raises PeeredWithHerd. `::ffff:a.b.c.d` counts as IPv4.
@@ -1112,7 +1115,7 @@ No locks: each actor owns its state, views travel on `watch`, slots are semaphor
 ```text
 registry ──── watch<Vec<NodeSummary>> ──────────┐
 node monitor ─ watch<Option<NodeStats>> (best) ─┼─▶ herd::Agreement[network] ─ watch<HerdView> ─▶ Tauri `herd`
-node monitor ─ watch<Option<NodeDetails>> ──────┘     │ probes through TipSource              ├─▶ registry: heavy-gate release,
+node monitor ─ NodeHandle::peers() every 30 s ──┘     │ probes through TipSource              ├─▶ registry: heavy-gate release,
 herd::Census[zeeder node] ─ watch<Option<Census>> ────┤ (a Semaphore(2) per node)             │   summaries, tray line
                                                       └─ broadcast<ChainEvent>(256) ─▶ Tauri `herd_event`
 HerdHandle ── mpsc<HerdCmd> ──▶ Events{since}, Report   (each with a oneshot reply)

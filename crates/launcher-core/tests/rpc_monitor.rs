@@ -360,8 +360,9 @@ async fn a_new_cookie_is_read_after_a_refusal() {
 }
 
 /// A node's counter counts every request Zeal sends it: its monitor's polls, its metrics
-/// poller's reads and a herd probe through the monitor's client. With a poll and a read only
-/// when the run starts, the counts settle, and the counter equals what fake-zebrad received.
+/// poller's reads, and a herd probe and an ask for the peer list through the monitor's client.
+/// With a poll and a read only when the run starts, the counts settle, and the counter equals
+/// what fake-zebrad received.
 #[tokio::test]
 async fn the_request_counter_matches_what_the_fake_received() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -406,6 +407,12 @@ async fn the_request_counter_matches_what_the_fake_received() {
             .expect("in time"),
         ProbeResult::Hash(chain::block_hash(1))
     );
+    let peers = timeout(T, monitor::peers(&supervisor.watch_status(), &rpc))
+        .await
+        .expect("in time")
+        .expect("getpeerinfo")
+        .expect("a running node's peers");
+    assert_eq!(peers.len(), 8);
 
     // Asked through a client of the test's own, on a counter of its own; the fake does not
     // count `fakegetcallcounts` either.
@@ -457,7 +464,6 @@ async fn the_request_counter_matches_what_the_fake_received() {
         "getblockchaininfo",
         "getinfo",
         "getmempoolinfo",
-        "getpeerinfo",
         "getdeprecationinfo",
         "metrics",
     ] {
@@ -467,6 +473,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
         );
     }
     assert_eq!(counts["getblockhash"], 1, "{counts}");
+    assert_eq!(counts["getpeerinfo"], 1, "the ask's alone: {counts}");
     timeout(T, supervisor.stop())
         .await
         .expect("in time")
@@ -556,9 +563,9 @@ async fn node_peers_are_fetched_on_request() {
             .expect("call counts");
         counts["getpeerinfo"].as_u64().expect("a count")
     };
-    let before = asked().await;
+    assert_eq!(asked().await, 1, "the monitor asks none of its own");
     ask().await.expect("getpeerinfo again");
-    assert_eq!(asked().await, before + 1);
+    assert_eq!(asked().await, 2);
 
     timeout(T, supervisor.stop())
         .await
@@ -646,28 +653,6 @@ async fn monitor_follows_the_supervisor_status() {
         .await
         .expect("some");
     assert!(detail.updated_at >= first.updated_at);
-    assert_eq!(detail.peers.len(), 8);
-    let peer = &detail.peers[0];
-    assert_eq!(peer.addr, "192.0.2.0:8233");
-    assert!(peer.inbound);
-    assert_eq!(peer.user_agent.as_deref(), Some("/Zebra:7.0.0/"));
-    assert_eq!(peer.protocol_version, Some(170_140));
-    assert_eq!(peer.state.as_deref(), Some("connected"));
-    assert_eq!(
-        peer.last_seen,
-        Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000))
-    );
-    assert_eq!(peer.ping_secs, Some(0.012));
-    assert!(!detail.peers[1].inbound);
-    assert_eq!(
-        detail.peers[1].user_agent.as_deref(),
-        Some("/MagicBean:6.2.0/")
-    );
-    assert_eq!(detail.peers[7].ping_secs, None);
-    assert_eq!(
-        detail.peers[7].last_seen,
-        Some(UNIX_EPOCH + Duration::from_secs(1_799_999_930))
-    );
     assert_eq!(detail.best_block_hash.as_deref().map(str::len), Some(64));
     // The statistics carry the same best block, with its height.
     let best = first.best.clone().expect("the best block");
@@ -867,14 +852,15 @@ async fn getinfo_errors_fill_the_warning() {
     assert_eq!(kept.warning.as_deref(), Some(WARNING));
 }
 
-/// A slow `getpeerinfo` and a failing `getmempoolinfo` hold up nothing: the tip is published at
-/// once and refreshed while the peer list is still on its way, and the failure is reported apart
-/// (bugs-deferred row 4). Before the tiers, one failing call threw the whole poll away.
+/// A slow call and a failing `getmempoolinfo` hold up nothing: the tip is published at once and
+/// refreshed while the end of support is still on its way, and the failure is reported apart
+/// (bugs-deferred row 4, whose slow call was `getpeerinfo`, which the monitor no longer makes).
+/// Before the tiers, one failing call threw the whole poll away.
 #[tokio::test]
-async fn a_slow_getpeerinfo_and_a_failing_getmempoolinfo_still_publish_the_tip() {
+async fn a_slow_call_and_a_failing_getmempoolinfo_still_publish_the_tip() {
     const SLOW: Duration = Duration::from_secs(8);
     let fake = spawn_fake_with(&[
-        ("FAKE_ZEBRAD_SLOW_METHOD", "getpeerinfo:8000"),
+        ("FAKE_ZEBRAD_SLOW_METHOD", "getdeprecationinfo:8000"),
         ("FAKE_ZEBRAD_FAIL_METHOD", "getmempoolinfo"),
     ])
     .await;
@@ -898,7 +884,7 @@ async fn a_slow_getpeerinfo_and_a_failing_getmempoolinfo_still_publish_the_tip()
         .expect("some");
     assert_eq!(first.height, 2_500_000);
     assert_eq!(first.mempool_transactions, 0, "the mempool never answers");
-    // Refreshed while the first getpeerinfo still waits for its answer.
+    // Refreshed while the first getdeprecationinfo still waits for its answer.
     let mut seen = first.updated_at;
     for _ in 0..3 {
         seen = wait_for(&mut stats, "a newer tip", |s| {
@@ -912,8 +898,8 @@ async fn a_slow_getpeerinfo_and_a_failing_getmempoolinfo_still_publish_the_tip()
     let latest = stats.borrow().clone().expect("some");
     assert_eq!(latest.peers, 8, "the peer count comes from getinfo");
     assert_eq!(latest.zebrad_version, "7.0.0");
+    assert_eq!(latest.eos, None, "the end of support has not come yet");
     let detail = details.borrow().clone().expect("details come with the tip");
-    assert!(detail.peers.is_empty(), "the peer list has not come yet");
     assert_eq!(detail.headers, Some(2_500_001));
     assert_eq!(detail.mempool_bytes, None);
 
@@ -924,9 +910,38 @@ async fn a_slow_getpeerinfo_and_a_failing_getmempoolinfo_still_publish_the_tip()
     .expect("some");
     assert_eq!(problem.kind, RpcProblemKind::Rpc(-32000), "{problem:?}");
     assert!(started.elapsed() < SLOW, "{:?}", started.elapsed());
-    // One getpeerinfo, still in flight: it is not asked again while it waits.
+    // One getdeprecationinfo, still in flight: it is not asked again while it waits.
     let counts = call_counts(&fake).await;
-    assert_eq!(counts["getpeerinfo"], 1, "{counts}");
+    assert_eq!(counts["getdeprecationinfo"], 1, "{counts}");
+}
+
+/// The monitor never asks for the peer list, however many polls it makes: `getpeerinfo` comes
+/// only on request, while the UI shows the node's peer table. Before, the monitor asked for it
+/// every minute (every 5 s before the tiers) and sent the whole list in every tick.
+#[tokio::test]
+async fn the_monitor_never_calls_getpeerinfo() {
+    let fake = spawn_fake().await;
+    let (_status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
+    let mut seen = wait_for(&mut stats, "stats", Option::is_some)
+        .await
+        .expect("some")
+        .updated_at;
+    for _ in 0..10 {
+        seen = wait_for(&mut stats, "a newer poll", |s| {
+            s.as_ref().is_some_and(|s| s.updated_at > seen)
+        })
+        .await
+        .expect("some")
+        .updated_at;
+    }
+    let counts = call_counts(&fake).await;
+    for method in ["getblockchaininfo", "getinfo", "getmempoolinfo"] {
+        assert!(
+            counts[method].as_u64().expect("a count") >= 5,
+            "every tier but end of support is asked every 100 ms: {counts}"
+        );
+    }
+    assert_eq!(counts["getpeerinfo"], 0, "{counts}");
 }
 
 /// zebrad has not written its cookie yet, or Zeal may not read it: the monitor says so from the
@@ -1037,9 +1052,9 @@ async fn a_tip_success_clears_the_rpc_error() {
 }
 
 /// At the production cadence, zebrad writes its cookie after the first calls failed: the first
-/// statistics wait for `getinfo` and `getmempoolinfo`, asked again as soon as the tip answers,
-/// and the peer list follows. Before, those early failures let the statistics out with 0 peers,
-/// no version and an empty mempool until the next minute's calls.
+/// statistics wait for `getinfo` and `getmempoolinfo`, asked again as soon as the tip answers.
+/// Before, those early failures let the statistics out with 0 peers, no version and an empty
+/// mempool until the next minute's calls.
 #[tokio::test]
 async fn a_cookie_written_late_gives_full_first_statistics() {
     let fake = spawn_fake().await;
@@ -1055,15 +1070,15 @@ async fn a_cookie_written_late_gives_full_first_statistics() {
         _status_tx,
         MonitorOutput {
             mut stats,
-            mut details,
+            details,
             mut rpc_error,
             ..
         },
     ) = monitor_with(&fake, cookie_file.clone(), cadence);
-    // The first calls of the tip, getinfo, getmempoolinfo and getpeerinfo all failed, and the
-    // tip failed again since.
+    // The first calls of the tip, getinfo and getmempoolinfo all failed, and the tip failed
+    // again since.
     wait_for(&mut rpc_error, "the first calls' failures", |p| {
-        p.as_ref().is_some_and(|p| p.failures >= 6)
+        p.as_ref().is_some_and(|p| p.failures >= 5)
     })
     .await;
 
@@ -1077,15 +1092,14 @@ async fn a_cookie_written_late_gives_full_first_statistics() {
     assert_eq!(first.peers, 8);
     assert_eq!(first.zebrad_version, "7.0.0");
     assert_eq!(first.mempool_transactions, 42);
-    // Well before getpeerinfo's next minute.
-    let detail = wait_for(&mut details, "the peer list", |d| {
-        d.as_ref().is_some_and(|d| d.peers.len() == 8)
-    })
-    .await
-    .expect("some");
+    let detail = details
+        .borrow()
+        .clone()
+        .expect("the details come with the statistics");
     assert_eq!(detail.mempool_bytes, Some(32_500));
+    assert_eq!(detail.subversion.as_deref(), Some("/Zebra:7.0.0/"));
     let counts = call_counts(&fake).await;
-    for method in ["getinfo", "getmempoolinfo", "getpeerinfo"] {
+    for method in ["getinfo", "getmempoolinfo"] {
         assert_eq!(
             counts[method], 1,
             "asked once the cookie was there: {counts}"
@@ -1097,12 +1111,7 @@ async fn a_cookie_written_late_gives_full_first_statistics() {
 /// tip fails too, the statistics keep their values and the time of its last answer.
 #[tokio::test]
 async fn each_tier_keeps_its_last_values_on_failure() {
-    const FAILING: [&str; 4] = [
-        "getinfo",
-        "getmempoolinfo",
-        "getpeerinfo",
-        "getdeprecationinfo",
-    ];
+    const FAILING: [&str; 3] = ["getinfo", "getmempoolinfo", "getdeprecationinfo"];
     let mut fake = spawn_fake().await;
     let cadence = Cadence {
         eos: Duration::from_millis(100),
@@ -1123,8 +1132,8 @@ async fn each_tier_keeps_its_last_values_on_failure() {
     })
     .await
     .expect("some");
-    let full_details = wait_for(&mut details, "the peer list", |d| {
-        d.as_ref().is_some_and(|d| d.peers.len() == 8)
+    let full_details = wait_for(&mut details, "the mempool's bytes", |d| {
+        d.as_ref().is_some_and(|d| d.mempool_bytes.is_some())
     })
     .await
     .expect("some");
@@ -1164,7 +1173,6 @@ async fn each_tier_keeps_its_last_values_on_failure() {
     assert_eq!(kept.zebrad_version, full.zebrad_version);
     assert_eq!(kept.eos, full.eos);
     let kept_details = details.borrow().clone().expect("kept");
-    assert_eq!(kept_details.peers, full_details.peers);
     assert_eq!(kept_details.mempool_bytes, Some(32_500));
     assert_eq!(kept_details.subversion.as_deref(), Some("/Zebra:7.0.0/"));
     assert_eq!(kept_details.protocol_version, Some(170_140));

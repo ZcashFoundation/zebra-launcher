@@ -16,6 +16,9 @@
 //! every call does before zebrad writes its cookie, is asked again as soon as the tip answers.
 //! The first failed call of any tier sets the RPC problem, which the next answer of the tip
 //! clears.
+//!
+//! The peer list is no tier: [`peers`] asks for it on request, while the UI shows the node's
+//! peer table.
 
 use std::{
     future::Future,
@@ -36,13 +39,16 @@ use tokio::sync::watch;
 use crate::{
     log_span::LogSpan,
     rpc::{
-        BlockchainInfo, DeprecationInfo, Info, MempoolInfo, Peer, RpcClient, RpcError,
-        active_upgrade, zat_to_zec,
+        BlockchainInfo, DeprecationInfo, Info, MempoolInfo, RpcClient, RpcError, active_upgrade,
+        zat_to_zec,
     },
 };
 
 /// The JSON-RPC error code for an unknown method.
 const METHOD_NOT_FOUND: i64 = -32601;
+
+/// How many tiers there are.
+const TIERS: usize = 4;
 
 /// The kinds of polls, each on its own schedule ([`Cadence`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,15 +59,13 @@ pub enum Tier {
     Info,
     /// `getmempoolinfo`.
     Mempool,
-    /// `getpeerinfo`: the peer list in [`NodeDetails`].
-    Peers,
     /// `getdeprecationinfo`, once the tip says the node is on Mainnet.
     Eos,
 }
 
 impl Tier {
     /// Every tier.
-    pub const ALL: [Tier; 5] = [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Peers, Tier::Eos];
+    pub const ALL: [Tier; TIERS] = [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Eos];
 
     /// Its place in [`Tier::ALL`].
     fn index(self) -> usize {
@@ -69,8 +73,7 @@ impl Tier {
             Tier::Tip => 0,
             Tier::Info => 1,
             Tier::Mempool => 2,
-            Tier::Peers => 3,
-            Tier::Eos => 4,
+            Tier::Eos => 3,
         }
     }
 }
@@ -92,8 +95,6 @@ pub struct Cadence {
     pub info: Duration,
     /// Between two `getmempoolinfo` calls.
     pub mempool: Duration,
-    /// Between two `getpeerinfo` calls.
-    pub peers: Duration,
     /// Between two end-of-support checks, on Mainnet only. A check that failed in a way that
     /// may pass next time is due again after [`Cadence::tip`].
     pub eos: Duration,
@@ -104,9 +105,9 @@ pub struct Cadence {
 }
 
 impl Default for Cadence {
-    /// The tip every 10 s (every 2 s for the first 2 minutes of a start), `getinfo`,
-    /// `getmempoolinfo` and `getpeerinfo` every minute, end of support hourly; 5 s for a call
-    /// of the tip and 10 s for the others.
+    /// The tip every 10 s (every 2 s for the first 2 minutes of a start), `getinfo` and
+    /// `getmempoolinfo` every minute, end of support hourly; 5 s for a call of the tip and 10 s
+    /// for the others.
     fn default() -> Self {
         Cadence {
             tip: Duration::from_secs(10),
@@ -114,7 +115,6 @@ impl Default for Cadence {
             starting_for: Duration::from_secs(2 * 60),
             info: Duration::from_secs(60),
             mempool: Duration::from_secs(60),
-            peers: Duration::from_secs(60),
             eos: Duration::from_secs(60 * 60),
             tip_timeout: Duration::from_secs(5),
             call_timeout: Duration::from_secs(10),
@@ -131,7 +131,6 @@ impl Cadence {
             starting: every,
             info: every,
             mempool: every,
-            peers: every,
             ..Self::default()
         }
     }
@@ -140,7 +139,7 @@ impl Cadence {
     pub fn timeout(&self, tier: Tier) -> Duration {
         match tier {
             Tier::Tip => self.tip_timeout,
-            Tier::Info | Tier::Mempool | Tier::Peers | Tier::Eos => self.call_timeout,
+            Tier::Info | Tier::Mempool | Tier::Eos => self.call_timeout,
         }
     }
 
@@ -152,7 +151,6 @@ impl Cadence {
             Tier::Tip => self.tip,
             Tier::Info => self.info,
             Tier::Mempool => self.mempool,
-            Tier::Peers => self.peers,
             Tier::Eos if polled.eos_retry => self.tip,
             Tier::Eos => self.eos,
         }
@@ -178,7 +176,7 @@ impl Cadence {
 /// When each tier of one run last started a call, for [`Cadence::due`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Polled {
-    started: [Option<Instant>; 5],
+    started: [Option<Instant>; TIERS],
     /// The last end-of-support check failed in a way that may pass next time.
     eos_retry: bool,
 }
@@ -360,7 +358,6 @@ enum Answer {
     Tip(Result<BlockchainInfo, RpcError>),
     Info(Result<Info, RpcError>),
     Mempool(Result<MempoolInfo, RpcError>),
-    Peers(Result<Vec<Peer>, RpcError>),
     Eos(Result<DeprecationInfo, RpcError>),
 }
 
@@ -371,7 +368,6 @@ impl Answer {
             Answer::Tip(_) => Tier::Tip,
             Answer::Info(_) => Tier::Info,
             Answer::Mempool(_) => Tier::Mempool,
-            Answer::Peers(_) => Tier::Peers,
             Answer::Eos(_) => Tier::Eos,
         }
     }
@@ -382,7 +378,6 @@ impl Answer {
             Answer::Tip(reply) => reply.is_ok(),
             Answer::Info(reply) => reply.is_ok(),
             Answer::Mempool(reply) => reply.is_ok(),
-            Answer::Peers(reply) => reply.is_ok(),
             Answer::Eos(reply) => reply.is_ok(),
         }
     }
@@ -397,19 +392,18 @@ struct Run {
     starting_since: Option<Instant>,
     polled: Polled,
     /// Each tier's call in flight, by [`Tier::index`].
-    calls: [Option<Flight>; 5],
+    calls: [Option<Flight>; TIERS],
     /// Whether each tier has answered in this run, by [`Tier::index`].
-    answered: [bool; 5],
+    answered: [bool; TIERS],
     /// When each tier's last call that came back, answered or failed, started, by
     /// [`Tier::index`].
-    came_back: [Option<Instant>; 5],
+    came_back: [Option<Instant>; TIERS],
     /// When the tip's first call that answered started: the node answers from then on.
     answering_since: Option<Instant>,
     /// The tip's last answer, and when it came.
     tip: Option<(BlockchainInfo, SystemTime)>,
     info: Option<Info>,
     mempool: Option<MempoolInfo>,
-    peers: Vec<PeerInfo>,
     eos: Option<EosInfo>,
 }
 
@@ -421,13 +415,12 @@ impl Run {
             starting_since: None,
             polled: Polled::default(),
             calls: Default::default(),
-            answered: [false; 5],
-            came_back: [None; 5],
+            answered: [false; TIERS],
+            came_back: [None; TIERS],
             answering_since: None,
             tip: None,
             info: None,
             mempool: None,
-            peers: Vec::new(),
             eos: None,
         }
     }
@@ -486,9 +479,6 @@ impl Run {
                         .await,
                 )
             }),
-            Tier::Peers => Box::pin(async move {
-                Answer::Peers(client.call_timeout("getpeerinfo", json!([]), timeout).await)
-            }),
             Tier::Eos => Box::pin(async move {
                 Answer::Eos(
                     client
@@ -517,8 +507,8 @@ impl Run {
     /// The statistics and details are first published once the tip has answered and
     /// `getinfo` and `getmempoolinfo` were [heard](Run::heard): so they do not show 0 peers
     /// for the moment before `getinfo` answers. Once the tip answers, a tier not heard and not
-    /// in flight is asked again at once, instead of after its interval. The peer list and end
-    /// of support come when they come.
+    /// in flight is asked again at once, instead of after its interval. End of support comes
+    /// when it comes.
     fn apply(
         &mut self,
         (started, answer): (Instant, Answer),
@@ -538,9 +528,6 @@ impl Run {
             }
             Answer::Info(Ok(info)) => self.info = Some(info),
             Answer::Mempool(Ok(mempool)) => self.mempool = Some(mempool),
-            Answer::Peers(Ok(peers)) => {
-                self.peers = peers.into_iter().map(PeerInfo::from).collect();
-            }
             Answer::Eos(Ok(info)) => {
                 self.polled.retry_eos(false);
                 self.eos = info.end_of_service.map(|eos| EosInfo {
@@ -567,7 +554,6 @@ impl Run {
             Answer::Tip(Err(err)) => out.failed(Tier::Tip, &err, problem),
             Answer::Info(Err(err)) => out.failed(Tier::Info, &err, problem),
             Answer::Mempool(Err(err)) => out.failed(Tier::Mempool, &err, problem),
-            Answer::Peers(Err(err)) => out.failed(Tier::Peers, &err, problem),
         }
         if self.answering_since.is_some() {
             for tier in self.tiers() {
@@ -616,7 +602,6 @@ impl Run {
         let info = self.info.as_ref();
         let mempool = self.mempool.as_ref();
         Some(NodeDetails {
-            peers: self.peers.clone(),
             best_block_hash: chain.best_block_hash.clone(),
             headers: chain.headers,
             difficulty: chain.difficulty,
@@ -659,7 +644,9 @@ fn replace<T: PartialEq>(current: &mut T, new: T) -> bool {
 
 /// The next answer of a call in flight, with when the call started, whose slot it empties.
 /// Never resolves while no call is in flight.
-fn next_answer(calls: &mut [Option<Flight>; 5]) -> impl Future<Output = (Instant, Answer)> + '_ {
+fn next_answer(
+    calls: &mut [Option<Flight>; TIERS],
+) -> impl Future<Output = (Instant, Answer)> + '_ {
     std::future::poll_fn(move |cx| {
         for slot in calls.iter_mut() {
             if let Some((started, call)) = slot
@@ -850,7 +837,6 @@ mod tests {
         assert_eq!(minute[&Tier::Tip], 6);
         assert_eq!(minute[&Tier::Info], 1);
         assert_eq!(minute[&Tier::Mempool], 1);
-        assert_eq!(minute[&Tier::Peers], 1);
         assert_eq!(minute[&Tier::Eos], 1);
         // The next minute of the same run: the same, but end of support, once an hour.
         let next = calls_over(
@@ -893,7 +879,7 @@ mod tests {
         );
 
         assert_eq!(cadence.timeout(Tier::Tip), Duration::from_secs(5));
-        for tier in [Tier::Info, Tier::Mempool, Tier::Peers, Tier::Eos] {
+        for tier in [Tier::Info, Tier::Mempool, Tier::Eos] {
             assert_eq!(cadence.timeout(tier), Duration::from_secs(10), "{tier:?}");
         }
     }
@@ -946,7 +932,6 @@ mod tests {
             Tier::Tip => Answer::Tip(Err(err())),
             Tier::Info => Answer::Info(Err(err())),
             Tier::Mempool => Answer::Mempool(Err(err())),
-            Tier::Peers => Answer::Peers(Err(err())),
             Tier::Eos => Answer::Eos(Err(err())),
         }
     }
@@ -988,14 +973,14 @@ mod tests {
         // Every call fails until zebrad writes its cookie; the tip answers 10 s later.
         let (mut run, out, stats) = run_and_outputs();
         run.start_due(&cadence, t0, false);
-        for tier in [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Peers] {
+        for tier in [Tier::Tip, Tier::Info, Tier::Mempool] {
             come_back(&mut run, failed(tier, false), p, &out);
         }
         assert!(!cadence.due(Tier::Info, &run.polled, later, false));
         run.start_due(&cadence, later, false);
         come_back(&mut run, tip(), p, &out);
         assert_eq!(*stats.borrow(), None, "getinfo has not answered the node");
-        for tier in [Tier::Info, Tier::Mempool, Tier::Peers] {
+        for tier in [Tier::Info, Tier::Mempool] {
             assert!(cadence.due(tier, &run.polled, later, false), "{tier:?}");
         }
         run.start_due(&cadence, later, false);

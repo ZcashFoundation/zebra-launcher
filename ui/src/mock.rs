@@ -336,7 +336,8 @@ struct Mock {
     info: ArcRwSignal<NodeInfo>,
     status: ArcRwSignal<Status>,
     stats: ArcRwSignal<Option<NodeStats>>,
-    /// The details behind the statistics, published with every stats tick.
+    /// The details behind the statistics, published with every stats tick. The peer list is
+    /// not among them: `get_node_peers` builds it from the statistics when asked.
     details: ArcRwSignal<Option<NodeDetails>>,
     /// Why Zeal's calls to the RPC fail, with `?rpcfail`.
     rpc_error: ArcRwSignal<Option<RpcProblem>>,
@@ -892,13 +893,8 @@ impl Mock {
                 at: clock::now(),
             })));
         }
-        self.details.set(Some(details::details(
-            &stats,
-            network,
-            tick,
-            state_bytes,
-            scenario,
-        )));
+        self.details
+            .set(Some(details::details(&stats, network, tick, state_bytes)));
         self.stats.set(Some(stats));
     }
 

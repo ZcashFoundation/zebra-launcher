@@ -640,18 +640,18 @@ included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's r
 `rpc.rs` and `monitor.rs` poll zebrad's cookie-authenticated RPC in tiers, each on its own
 `Cadence`: the tip (`getblockchaininfo`) every 10 s, or every 2 s for the first 2 minutes of
 `Starting` with an RPC address (dormant until readiness comes from RPC: the supervisor learns
-the address only once zebrad runs); `getinfo`, `getmempoolinfo` and `getpeerinfo` every
-minute; `getdeprecationinfo` hourly, on Mainnet only, and again with the next tip after a
-failure that may pass. A tier is due its interval after its last call started, and is not
-called again while a call is in flight. A call of the tip may take 5 s, the others 10 s, and
-each runs apart, so a slow or failing call holds up no other tier. That is about 9 requests a
-minute per node, where the 5 s poll of all four sent 48. The monitor publishes
+the address only once zebrad runs); `getinfo` and `getmempoolinfo` every minute;
+`getdeprecationinfo` hourly, on Mainnet only, and again with the next tip after a failure
+that may pass. A tier is due its interval after its last call started, and is not called
+again while a call is in flight. A call of the tip may take 5 s, the others 10 s, and each
+runs apart, so a slow or failing call holds up no other tier. `getpeerinfo` is no tier: the
+peer list comes only on request (below). That is about 8 requests a minute per node, where
+the 5 s poll of all four sent 48. The monitor publishes
 `watch<Option<NodeStats>>` (with `best`, the best block's height and hash from the same
 `getblockchaininfo` state read, which the herd compares; `peers` from `getinfo.connections`;
 `warning`, zebrad's own `getinfo.errors` when it reports one; and `ready`, which stays `None`
 since Zeal does not ask zebrad's `/ready` yet) and, from the same tiers,
-`watch<Option<NodeDetails>>`: the peer list (address, direction, user agent, protocol
-version, state, last seen, ping), the best block hash, headers, difficulty, size on disk, the
+`watch<Option<NodeDetails>>`: the best block hash, headers, difficulty, size on disk, the
 chain supply and value pools in ZEC, the active network upgrade, zebrad's user agent and
 protocol version, and the mempool's bytes and memory. Both appear once the tip has answered
 and `getinfo` and `getmempoolinfo` have each answered, or failed in a call that started once
@@ -667,9 +667,11 @@ the verdict's RPC rules (its kind: "Waiting for zebrad's RPC · cannot read the 
 diagnostics' "RPC problem" section read the problem, while zebrad's `warning` shows as
 "zebrad reports: …" in the Node card and the summary, never as an RPC error.
 `monitor::peers`, which `NodeHandle::peers` and the `get_node_peers` command call, asks a
-running node for its peer list now, through the run's client (so the call shares its cookie
-and its connections, and counts on `NodeHandle.requests`): `None` while the node is not
-`Running`, or once it stopped while the call was out.
+running node for its peer list (address, direction, user agent, protocol version, state, last
+seen, ping) now, through the run's client (so the call shares its cookie and its
+connections, and counts on `NodeHandle.requests`): `None` while the node is not `Running`, or
+once it stopped while the call was out. Nothing polls it, and no tick carries it: the
+Dashboard asks every 15 s while it shows a running node in a visible window (below).
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 10 s while it runs, publishing
 `watch<Option<MetricsSnapshot>>` with the families and samples as exported
@@ -736,9 +738,12 @@ Resources card stays hidden.
 
 **Dashboard.** The UI keeps three histories since the launcher opened; nothing is persisted.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
-monitor's 10 s tips; each peer list, every minute, adds the inbound and outbound counts)
-and answers, over a window, the block rate, the ETA to the tip, the last height change and
-how long the peer count has been low. `ui/src/metrics_history.rs` holds every
+monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
+was asked for (up to 4 h of the Dashboard's asks every 15 s; a sample takes the counts of the
+newest list at most 30 s before it). It answers, over a window, the block rate, the ETA to
+the tip, the last height change and how long the peer count has been low, and whether the
+lists of the current run cover the last 15 minutes without an inbound peer: one list of the
+run at or before that time, and no inbound peer in it or any list since. `ui/src/metrics_history.rs` holds every
 `MetricsSnapshot` reduced to the families the page derives series from (`KEPT_FAMILIES`:
 disk and memory bytes, the network byte counters, ready and unready peers, downloads in
 flight, the checkpoint height and so on; 4 h of 10 s snapshots), the newest kept whole for
@@ -797,7 +802,8 @@ from the statistics history, the metrics and the free space on the node's data v
 verdict's peer or disk rules hold. The page itself
 mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
 crosshair, keyboard navigation and a table view): "Blocks behind the tip" and "Peers" by
-direction, whose table adds the peer set's ready and unready counts from the metrics. A
+direction, whose table adds the peer set's ready and unready counts from the metrics; a
+sample no peer list reaches is a gap in the direction lines. A
 chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
 value is a gap in its line. `resources.rs` is the Resources card under the charts (see
@@ -811,8 +817,15 @@ values, and a running node whose sampling stopped after a reader panic says it i
 the next run; only its Memory tile takes a tone, the warning while the verdict's memory rule
 holds. `activity.rs` is the activity row: Recent problems and This run (views from
 `ui/src/components/log_insights.rs`) and the Peers card with its caption, the table of
-connected peers from `NodeDetails` and the handshake and obsolete-peer counters from the
-metrics. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
+connected peers and the handshake and obsolete-peer counters from the metrics. The table and
+the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
+page asks for it with `get_node_peers` at once and every 15 s (`PEERS_INTERVAL`) while it is
+the shown tab, the window is visible (`AppState.shown`, from `visibilitychange`) and the node
+is `Running` and has answered in this run (it has statistics), one ask at a time per node. A list that lands once the node no longer runs is
+dropped, and a node that stops loses its list. A failed ask keeps the last list, and the
+first failure of a streak shows in the error banner. The caption says the P2P port is not
+reachable only at the tip and when the lists of the run cover the last 15 minutes without
+an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
 statistics, the details, the settings, the metrics and the log facts. Every other slot
 renders in every state: loading, running, stopped and refetching replace values in place.
 

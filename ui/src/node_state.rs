@@ -7,8 +7,8 @@ use std::time::SystemTime;
 
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, LogLine, MetricsSnapshot, Network, NodeDetails, NodeId, NodeInfo,
-    NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, Phase, RpcProblem, StaleProcessInfo,
-    Status,
+    NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, PeerInfo, Phase, RpcProblem,
+    StaleProcessInfo, Status,
 };
 use leptos::prelude::*;
 
@@ -45,10 +45,13 @@ pub struct NodeState {
     /// (Stopped) and the dashboard is still connecting.
     pub status_loaded: RwSignal<bool>,
     pub stats: RwSignal<Option<NodeStats>>,
-    /// The details behind `stats` (the peer list, the best block, the chain's supply and
-    /// pools), from the same poll; `None` whenever `stats` is. The peer list's counts by
-    /// direction also go onto the sample of the same poll in `history`.
+    /// The details behind `stats` (the best block, the chain's supply and pools), from the same
+    /// polls; `None` whenever `stats` is.
     pub details: RwSignal<Option<NodeDetails>>,
+    /// The node's newest peer list, which the Dashboard asks for while it shows the node
+    /// ([`NodeState::record_peers`]); `None` before the first answer and while the node is not
+    /// running. Its counts by direction also go into `history`.
+    pub peers: RwSignal<Option<Vec<PeerInfo>>>,
     /// Why Zeal's calls to the node's RPC are failing, while they are; `None` once the tip
     /// answers or the node stops. Only ticks bring it: the full tick the UI asks for as it
     /// starts (`set_ui_visible`) seeds it, and every failed call changes it.
@@ -102,6 +105,7 @@ impl NodeState {
             status_loaded: RwSignal::new(false),
             stats: RwSignal::new(None),
             details: RwSignal::new(None),
+            peers: RwSignal::new(None),
             rpc_error: RwSignal::new(None),
             logs: RwSignal::new(LogBuffer::default()),
             insights: RwSignal::new(Insights::default()),
@@ -171,9 +175,14 @@ impl NodeState {
 
     /// Publishes a status, turning what changed since the last one into session events
     /// ([`status_events`]). The first status is the baseline: it says where the node is, not
-    /// that anything happened. Each status moves `phase_since` ([`next_phase_since`]).
+    /// that anything happened. Each status moves `phase_since` ([`next_phase_since`]). A node
+    /// that is not running has no peers: its list goes.
     pub fn record_status(&self, status: Status) {
-        let now = clock::now();
+        self.record_status_at(status, clock::now());
+    }
+
+    /// [`NodeState::record_status`] at `now`, for native tests.
+    pub(crate) fn record_status_at(&self, status: Status, now: SystemTime) {
         let previous = self.status.get_untracked();
         let loaded = self.status_loaded.get_untracked();
         if loaded {
@@ -187,6 +196,9 @@ impl NodeState {
         let next = next_phase_since(loaded.then_some(&previous), &status, since, now);
         if next != since {
             self.phase_since.set(next);
+        }
+        if status.phase != Phase::Running && self.peers.with_untracked(Option::is_some) {
+            self.peers.set(None);
         }
         self.status.set(status);
     }
@@ -215,13 +227,24 @@ impl NodeState {
         self.stats.set(stats);
     }
 
-    /// Publishes the details behind the statistics; the peer list's counts by direction go
-    /// onto the sample of the same poll.
+    /// Publishes the details behind the statistics.
     pub fn record_details(&self, details: Option<NodeDetails>) {
-        if let Some(details) = &details {
-            self.history.update(|history| history.record_peers(details));
-        }
         self.details.set(details);
+    }
+
+    /// Publishes the peer list asked for at `at` (`None`: the node does not run) and keeps its
+    /// counts by direction in the history. A list that lands once the node is no longer running
+    /// is dropped: the node has no peers then.
+    pub fn record_peers(&self, at: SystemTime, peers: Option<Vec<PeerInfo>>) {
+        let running = self
+            .status
+            .with_untracked(|status| status.phase == Phase::Running);
+        let peers = peers.filter(|_| running);
+        if let Some(peers) = &peers {
+            self.history
+                .update(|history| history.record_peers(at, peers));
+        }
+        self.peers.set(peers);
     }
 
     /// Publishes a metrics reading and keeps it in the history.
@@ -394,7 +417,6 @@ mod tests {
 
     fn details(secs: u64) -> NodeDetails {
         NodeDetails {
-            peers: Vec::new(),
             best_block_hash: None,
             headers: Some(3_000_000),
             difficulty: None,
@@ -629,6 +651,50 @@ mod tests {
             node.mark_seen(|seen| &mut seen.status);
             node.apply_snapshot(Snapshot::Status(status(Phase::Running, Some(0))));
             assert!(!node.status_loaded.get_untracked());
+        });
+    }
+
+    fn peer(inbound: bool) -> PeerInfo {
+        PeerInfo {
+            addr: "192.0.2.1:8233".into(),
+            inbound,
+            user_agent: None,
+            protocol_version: None,
+            state: None,
+            last_seen: None,
+            ping_secs: None,
+        }
+    }
+
+    /// The Dashboard's list is the node's while it runs: its counts go into the history, and it
+    /// goes when the node stops, as does one that lands after the stop.
+    #[test]
+    fn a_running_nodes_peer_list_is_kept_and_goes_with_the_run() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            let list = vec![peer(true), peer(false), peer(false)];
+            node.record_peers(at(5), Some(list.clone()));
+            assert_eq!(node.peers.get_untracked(), None, "not running yet");
+
+            node.record_status_at(status(Phase::Running, Some(0)), at(1));
+            node.record_peers(at(5), Some(list.clone()));
+            assert_eq!(node.peers.get_untracked(), Some(list.clone()));
+            node.record_stats(Some(stats(10, 100)));
+            assert_eq!(
+                node.history
+                    .with_untracked(|h| h.latest().and_then(|s| s.peer_split())),
+                Some((1, 2)),
+                "the sample after the list takes its counts"
+            );
+            node.record_peers(at(20), None);
+            assert_eq!(node.peers.get_untracked(), None);
+
+            node.record_peers(at(25), Some(list.clone()));
+            node.record_status_at(status(Phase::Stopping, Some(0)), at(26));
+            assert_eq!(node.peers.get_untracked(), None, "a stopping node has none");
+            node.record_peers(at(30), Some(list));
+            assert_eq!(node.peers.get_untracked(), None, "landed after the stop");
         });
     }
 

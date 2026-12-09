@@ -1,21 +1,22 @@
 //! The activity row (specification 3.8 to 3.10): Recent problems and This run, whose views are
 //! in [`crate::components::log_insights`], and the Peers card with its caption, its table of
-//! connected peers and its footer. The sentences and the table's rows are pure functions,
-//! tested natively.
+//! connected peers and its footer. The table and the caption's split read the node's peer
+//! list, which the Dashboard asks for while it shows the node ([`super::PEERS_INTERVAL`]). The
+//! sentences and the table's rows are pure functions, tested natively.
 
 use std::{
     cmp::Reverse,
     time::{Duration, SystemTime},
 };
 
-use launcher_types::NodeDetails;
+use launcher_types::PeerInfo;
 use leptos::prelude::*;
 
 use crate::{
     app::Tab,
     components::log_insights::{RecentProblems, ThisRun},
     format::{relative, rough_duration},
-    stats_history::{Sample, StatsHistory, is_connected},
+    stats_history::{Sample, StatsHistory, is_connected, peer_split},
 };
 
 use super::{Dash, Icon};
@@ -35,8 +36,9 @@ pub const EVENTS_SHOWN: usize = 8;
 /// From this long without a peer, the caption counts the time.
 pub const NO_PEERS_COUNTED_FROM: Duration = Duration::from_secs(60);
 
-/// No inbound peer in any list of this long, at the tip, means the P2P port is not reachable
-/// from outside: the caption says so, as information, not as a warning.
+/// No inbound peer in the peer lists of the run for this long, at the tip, means the P2P port
+/// is not reachable from outside: the caption says so, as information, not as a warning
+/// ([`StatsHistory::no_inbound_over`]).
 pub const NO_INBOUND_OVER: Duration = Duration::from_secs(15 * 60);
 
 /// How long the samples have shown no peer: since the last sample with one, or since the first
@@ -76,12 +78,13 @@ fn peer_count(peers: u32) -> String {
 pub struct PeersFacts {
     /// The newest count; `None` before the first RPC answer.
     pub peers: Option<u32>,
-    /// `(inbound, outbound)` from the peer list of the same poll.
+    /// `(inbound, outbound)` from the newest peer list.
     pub split: Option<(u32, u32)>,
     pub ready: Option<u64>,
     /// How long the samples have shown no peer ([`no_peers_for`]).
     pub no_peers_for: Option<Duration>,
-    /// At the tip with no inbound peer in any list of the last [`NO_INBOUND_OVER`].
+    /// At the tip with no inbound peer in the lists of this run that cover the last
+    /// [`NO_INBOUND_OVER`].
     pub no_inbound: bool,
     pub running: bool,
 }
@@ -205,9 +208,8 @@ impl PeerRow {
 
 /// The connected peers of the list, the most recently heard from first (those never heard
 /// from last), then by address.
-pub fn peer_rows(details: &NodeDetails) -> Vec<PeerRow> {
-    let mut rows: Vec<PeerRow> = details
-        .peers
+pub fn peer_rows(peers: &[PeerInfo]) -> Vec<PeerRow> {
+    let mut rows: Vec<PeerRow> = peers
         .iter()
         .filter(|peer| is_connected(peer))
         .map(|peer| PeerRow {
@@ -266,12 +268,16 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
             (
                 run_no_peers_for(history, started_at, now),
                 latest.is_some_and(|sample| sample.at_tip())
-                    && history.no_inbound_over(Some(NO_INBOUND_OVER), now),
+                    && history.no_inbound_over(NO_INBOUND_OVER, started_at, now),
             )
         });
+        let split = state
+            .node()
+            .peers
+            .with(|peers| peers.as_deref().map(peer_split));
         peers_caption(&PeersFacts {
             peers: latest.map(|sample| sample.peers),
-            split: latest.and_then(|sample| sample.peer_split()),
+            split,
             ready: metrics.and_then(|facts| facts.ready_peers),
             no_peers_for,
             no_inbound,
@@ -296,8 +302,8 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
     let rows = Memo::new(move |_| {
         state
             .node()
-            .details
-            .with(|details| details.as_ref().map(peer_rows).unwrap_or_default())
+            .peers
+            .with(|peers| peers.as_deref().map(peer_rows).unwrap_or_default())
     });
     let all = RwSignal::new(false);
     let open = RwSignal::new(false);
@@ -389,7 +395,7 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use launcher_types::{NodeStats, PeerInfo};
+    use launcher_types::NodeStats;
 
     use super::*;
 
@@ -643,28 +649,14 @@ mod tests {
             last_seen: seen.map(at),
             ping_secs: Some(0.05),
         };
-        let details = NodeDetails {
-            peers: vec![
-                peer("192.0.2.1:8233", false, Some("connected"), Some(10)),
-                peer("192.0.2.2:8233", true, None, Some(30)),
-                peer("192.0.2.3:8233", false, Some("failed"), Some(40)),
-                peer("192.0.2.4:8233", false, Some("Responded"), None),
-                peer("192.0.2.0:8233", true, None, Some(30)),
-            ],
-            best_block_hash: None,
-            headers: None,
-            difficulty: None,
-            size_on_disk: None,
-            chain_supply_zec: None,
-            value_pools: Vec::new(),
-            active_upgrade: None,
-            subversion: None,
-            protocol_version: None,
-            mempool_bytes: None,
-            mempool_usage: None,
-            updated_at: at(40),
-        };
-        let rows = peer_rows(&details);
+        let peers = [
+            peer("192.0.2.1:8233", false, Some("connected"), Some(10)),
+            peer("192.0.2.2:8233", true, None, Some(30)),
+            peer("192.0.2.3:8233", false, Some("failed"), Some(40)),
+            peer("192.0.2.4:8233", false, Some("Responded"), None),
+            peer("192.0.2.0:8233", true, None, Some(30)),
+        ];
+        let rows = peer_rows(&peers);
         let order: Vec<_> = rows.iter().map(|row| row.addr.as_str()).collect();
         // The failed peer is not connected; equal times go by address; never seen is last.
         assert_eq!(

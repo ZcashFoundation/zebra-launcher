@@ -1,6 +1,6 @@
-//! The mock's node details: the peer list and the best block from the node statistics, and
-//! the supply, the value pools and the active upgrade from a rough model of the chain at the
-//! node's height.
+//! The mock's node details: the best block from the node statistics, and the supply, the
+//! value pools and the active upgrade from a rough model of the chain at the node's height;
+//! and its peer list, which the UI asks for on its own.
 
 use std::time::Duration;
 
@@ -26,7 +26,8 @@ const POOLS: [&str; 6] = [
 const ZAT_PER_ZEC: u64 = 100_000_000;
 
 /// `(address, inbound, user agent, protocol version, ping in seconds)` of the peers the mock
-/// may be connected to, in the order they join; the node statistics' peer count says how many.
+/// may be connected to, in the order they join; the node statistics' peer count says how many
+/// ([`peers`]).
 const PEERS: [(&str, bool, &str, u32, f64); 12] = [
     ("203.0.113.17:8233", false, "/Zebra:7.0.0/", 170_120, 0.034),
     (
@@ -140,37 +141,43 @@ fn pools(network: Network, height: u64) -> [u64; 6] {
     ]
 }
 
+/// The peer list at `tick`, for `stats`: as many of [`PEERS`] as the statistics count, none
+/// with `?nopeers`.
+pub(super) fn peers(stats: &NodeStats, tick: u64, scenario: Scenario) -> Vec<PeerInfo> {
+    if scenario == Scenario::NoPeers {
+        return Vec::new();
+    }
+    PEERS
+        .iter()
+        // A `u32` fits in `usize` on wasm32 and on 64-bit hosts, so the cast is exact.
+        .take(stats.peers as usize)
+        .enumerate()
+        .map(
+            |(index, &(addr, inbound, agent, protocol, ping))| PeerInfo {
+                addr: addr.into(),
+                inbound,
+                user_agent: Some(agent.into()),
+                protocol_version: Some(protocol),
+                state: Some("connected".into()),
+                // Each peer was last heard from a few seconds ago, staggered. `index` is below
+                // 12, so the cast is exact.
+                last_seen: Some(
+                    stats.updated_at - Duration::from_secs((tick + index as u64 * 7) % 45),
+                ),
+                // `tick % 5` is below 5, so the cast is exact.
+                ping_secs: Some(ping + (tick % 5) as f64 * 0.004),
+            },
+        )
+        .collect()
+}
+
 /// The details at `tick`, for `stats` on `network`.
 pub(super) fn details(
     stats: &NodeStats,
     network: Network,
     tick: u64,
     state_bytes: u64,
-    scenario: Scenario,
 ) -> NodeDetails {
-    let peers = if scenario == Scenario::NoPeers {
-        Vec::new()
-    } else {
-        PEERS
-            .iter()
-            .take(stats.peers as usize)
-            .enumerate()
-            .map(
-                |(index, &(addr, inbound, agent, protocol, ping))| PeerInfo {
-                    addr: addr.into(),
-                    inbound,
-                    user_agent: Some(agent.into()),
-                    protocol_version: Some(protocol),
-                    state: Some("connected".into()),
-                    // Each peer was last heard from a few seconds ago, staggered.
-                    last_seen: Some(
-                        stats.updated_at - Duration::from_secs((tick + index as u64 * 7) % 45),
-                    ),
-                    ping_secs: Some(ping + (tick % 5) as f64 * 0.004),
-                },
-            )
-            .collect()
-    };
     let zec = |zat: u64| zat as f64 / ZAT_PER_ZEC as f64;
     let pools = pools(network, stats.height);
     let value_pools: Vec<ValuePool> = POOLS
@@ -183,7 +190,6 @@ pub(super) fn details(
         .collect();
     let supply = zec(pools.iter().sum());
     NodeDetails {
-        peers,
         best_block_hash: stats.best.as_ref().map(|best| best.hash.clone()),
         headers: Some(stats.height + tick % 2),
         difficulty: Some(match network {
@@ -233,34 +239,39 @@ mod tests {
     }
 
     fn details_at(height: u64) -> NodeDetails {
-        details(
-            &stats(10, height),
-            Network::Mainnet,
+        details(&stats(10, height), Network::Mainnet, 3, 1_000)
+    }
+
+    #[test]
+    fn peers_follow_the_stats() {
+        let stats = stats(10, 2_950_400);
+        let list = peers(&stats, 3, Scenario::Normal);
+        assert_eq!(list.len(), 10);
+        assert_eq!(
+            list.iter().filter(|peer| peer.inbound).count(),
             3,
-            1_000,
-            Scenario::Normal,
-        )
+            "a mix of directions"
+        );
+        assert!(
+            list.iter()
+                .any(|peer| peer.user_agent.as_deref() == Some("/MagicBean:6.2.0/"))
+        );
+        assert!(
+            list.iter()
+                .all(|peer| peer.last_seen.unwrap() <= stats.updated_at)
+        );
+        // Twelve peers at most, none without peers.
+        let many = NodeStats {
+            peers: 30,
+            ..stats.clone()
+        };
+        assert_eq!(peers(&many, 3, Scenario::Normal).len(), 12);
+        assert!(peers(&stats, 3, Scenario::NoPeers).is_empty());
     }
 
     #[test]
     fn details_follow_the_stats_and_the_chain() {
         let full = details_at(2_950_400);
-        assert_eq!(full.peers.len(), 10);
-        assert_eq!(
-            full.peers.iter().filter(|peer| peer.inbound).count(),
-            3,
-            "a mix of directions"
-        );
-        assert!(
-            full.peers
-                .iter()
-                .any(|peer| peer.user_agent.as_deref() == Some("/MagicBean:6.2.0/"))
-        );
-        assert!(
-            full.peers
-                .iter()
-                .all(|peer| peer.last_seen.unwrap() <= full.updated_at)
-        );
         // The best block is the statistics' own.
         assert_eq!(full.best_block_hash.as_deref(), Some(BEST));
         assert_eq!(full.headers, Some(2_950_401));
@@ -298,19 +309,6 @@ mod tests {
         assert_eq!(past_nu7.active_upgrade.as_deref(), Some("NU7"));
         assert!(past_nu7.value_pools[5].zec > 0.0, "Ironwood from NU6.3");
         assert!(past_nu7.chain_supply_zec > full.chain_supply_zec);
-        // Twelve peers at most, none without peers.
-        let net = Network::Mainnet;
-        assert_eq!(
-            details(&stats(30, 2_950_400), net, 3, 0, Scenario::Normal)
-                .peers
-                .len(),
-            12
-        );
-        assert!(
-            details(&stats(10, 2_950_400), net, 3, 0, Scenario::NoPeers)
-                .peers
-                .is_empty()
-        );
     }
 
     #[test]
