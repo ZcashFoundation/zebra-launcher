@@ -308,8 +308,14 @@ fn list_pids(list: ListPids, of: u32) -> io::Result<Vec<u32>> {
 
 /// The root on the run's first reading: the process with the probe's pid, if it started
 /// within [`ROOT_START_TOLERANCE`] of the spawn. A pid already reused by then fails it.
+/// Zeal's own process (docs/RESOURCES.md, "Zeal's own row") was spawned by no run, and is the
+/// root as it is: the default `trees` passes `tree` no `own_process`, and no node has Zeal's
+/// pid.
 fn root_at_spawn(infos: &HashMap<u32, Info>, probe: &TreeProbe) -> Option<Identity> {
     let info = infos.get(&probe.pid)?;
+    if probe.pid == std::process::id() {
+        return Some(info.id());
+    }
     let skew = match info.started_at.duration_since(probe.spawned_at) {
         Ok(after) => after,
         Err(before) => before.duration(),

@@ -13,7 +13,8 @@ pub const MAX_MEMBERS: usize = 32;
 /// A node's process tree, read every 5 s from the spawn until the supervisor finalizes the
 /// run, or until a reader panics: the `node_resources` event and `get_node_resources`.
 /// `None` on the wire while the node has no run, and after a reader panic until the next run.
-/// Counters are cumulative since the spawn.
+/// Counters are cumulative since the spawn. Zeal's own row has this type too: run 0, counters
+/// since Zeal started, and `run_secs` since the ResourceHub started.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeResources {
     /// The supervisor's run id: counters restart when it changes.
@@ -28,7 +29,8 @@ pub struct NodeResources {
     /// within a run. 0 while `cpu_cores` is `None` for the whole run.
     pub cpu_secs: f64,
     /// Over the last interval (the first sample: since the spawn); 1.0 is one logical CPU.
-    /// `None` when CPU cannot be read: an x86-64 build under Rosetta.
+    /// `None` when CPU cannot be read: an x86-64 build under Rosetta. Also `None` on the
+    /// first sample of Zeal's own row, whose CPU before the hub started is not one interval.
     #[serde(default)]
     pub cpu_cores: Option<f64>,
     /// The live processes' memory, summed (see [`Platform::memory_label`]).

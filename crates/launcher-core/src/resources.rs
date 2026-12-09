@@ -5,7 +5,8 @@
 //!   follows each tracked node's [`TreeProbe`] watch: from the spawn until the run is finalized
 //!   it reads the tree every [`INTERVAL`], with one [`Reader::trees`] call per tick for all the
 //!   nodes, and publishes the node's `watch<Option<NodeResources>>`; between runs it publishes
-//!   `None`.
+//!   `None`. In the same call it reads Zeal's own process, without the nodes' trees
+//!   ([`HubHandle::zeal`]).
 //! - [`MachineSampler`] reads the computer's CPU and memory every [`INTERVAL`], and the volumes
 //!   that hold the nodes' data folders every [`VOLUME_INTERVAL`], and publishes
 //!   `watch<Option<MachineResources>>`.
@@ -166,7 +167,10 @@ pub struct TreeRequest {
     /// Whether to count the open files. The Linux reader lists the `fd` folders only when it
     /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
-    /// Whether the tree is Zeal's own. No reader reads it apart from a node's yet.
+    /// Whether the tree is Zeal's own (docs/RESOURCES.md, "Zeal's own row"), which no run
+    /// spawned. The Linux reader then takes the root as it is, without the spawn check, and
+    /// reads the root's I/O without what Zeal's reaped children did. The macOS reader, through
+    /// the default `trees`, knows its own process by its pid; Windows does not read Zeal.
     pub own_process: bool,
 }
 

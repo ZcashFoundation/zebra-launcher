@@ -79,7 +79,9 @@ Non-goals:
   `smaps_rollup` is slow and takes the target's memory-map lock.
 - **Limits and priorities:** no job limits, cgroups or nice. This design never changes how
   a node is started or stopped.
-- **Zeal itself and its webviews.** They count under "Other programs" (open question 2).
+- **Zeal itself and its webviews in the UI.** The hub measures them as
+  [Zeal's own row](#zeals-own-row), but nothing shows it yet: they count under "Other
+  programs".
 - **History across launcher restarts.** Histories stay in the UI's memory for 4 h, like
   statistics and metrics (open question 1).
 
@@ -354,12 +356,12 @@ Windows needs none of this: the job keeps the totals.
 | File | What it holds |
 | --- | --- |
 | `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
-| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub`, `HubHandle::track`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node. |
+| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub`, `HubHandle::track`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process; the pure filter of Zeal's reading (`without_nodes`). |
 | `registry.rs` | `RegistryConfig.reader` (this platform's by default) and `RegistryConfig.hub`; `spawn` starts a hub when none is given; `RegistryHandle::hub`. |
 | `runtime.rs` | `spawn` tracks the node on the hub with the node's spec watch and its supervisor's probe. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks. Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask. |
+| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree (`own_process`) without the spawn check, and its I/O without its reaped children's. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
@@ -413,7 +415,7 @@ with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) ev
 returns.
 
 ```rust
-/// Starts the hub, which reads with `reader` every `every` (5 s).
+/// Starts the hub, which reads with `reader` every `every` (5 s), and Zeal's own process.
 pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle;
 
 impl HubHandle {
@@ -423,13 +425,15 @@ impl HubHandle {
         spec: watch::Receiver<NodeSpec>,
         probe: watch::Receiver<Option<TreeProbe>>,
     ) -> watch::Receiver<Option<NodeResources>>;
+    /// Zeal's own row (see below).
+    pub fn zeal(&self) -> watch::Receiver<Option<NodeResources>>;
 }
 ```
 
 1. **Track.** `track` sends the node to the actor and returns the receiver of its samples.
    The channel is unbounded, so `track` needs no await: each node's runtime tracks its node
    once and the actor takes each track as it comes, so at most `MAX_NODES` + 1 wait (the
-   nodes, and Zeal's own row once it comes).
+   nodes, and Zeal's own row, which `spawn_hub` tracks first).
 2. **A new run is read at once.** When a node's probe names a new run, at its track or on a
    probe change, the hub starts a new `Fold` and reads that tree alone, with its open files.
    A probe that becomes `None` publishes `None`.
@@ -467,8 +471,8 @@ impl HubHandle {
 8. **Logs.** What the hub logs about a node goes in `info_span!("node", node = %id)`, built
    when it logs from the node's spec watch as it is then. A node that the first run's
    network switch renames (bugs-deferred row 21) logs under its new id; the registry's
-   `a_renamed_first_nodes_resource_warnings_name_its_new_id` checks it. The hub logs in no
-   span of its caller.
+   `a_renamed_first_nodes_resource_warnings_name_its_new_id` checks it. Zeal's own lines go
+   in no span, so they reach the launcher's log. The hub logs in no span of its caller.
 
 **One task for all nodes.** The actor waits on each node's probe, and on the receivers of
 its samples, without a task per node. Each node keeps one boxed future that owns clones of
@@ -480,6 +484,63 @@ it wakes.
 - It is the RPC monitor's cadence, so the card moves with the statistics beside it.
 - A 10 ms CPU tick is 0.2 % of an interval.
 - The cost stays negligible.
+
+### Zeal's own row
+
+The hub also measures Zeal itself, so Zeal's cost can be set beside the nodes'.
+`HubHandle::zeal()` returns its `watch<Option<NodeResources>>`. Nothing reads it yet: the
+bridge's tick and the history recorder will.
+
+- **Probe.** `spawn_hub` tracks Zeal before any node, as run 0 of `std::process::id()`,
+  dated at the hub's start. Zeal is read at once, then on every tick in the same `trees`
+  call as the nodes, as a `TreeRequest` with `own_process` set. No run spawned it, so its
+  root is taken as it is: the Linux reader skips the spawn check for an `own_process`
+  request, and the macOS reader for its own pid, since the default `trees` passes `tree` no
+  request flags. The group passed to `fold::select` is Zeal's pid; the nodes lead groups of
+  their own, so none is selected by group.
+- **Without the nodes.** Before the fold, on every platform, the hub drops from Zeal's
+  reading each node's process, and that process's descendants. It knows a node's process by
+  the pid of its run, or of the run its probe names now. The reading is in tree order, so a
+  parent comes before its children. Then the hub sets the rollup of Zeal's own process to
+  0: Zeal reaps every node, and the kernel then adds the node's whole CPU time to Zeal's
+  `cutime` and `cstime` (`ri_child_*` on macOS). A descendant that is no node's, such as a
+  WebKitGTK helper, counts while it lives. When it exits, its departure finds no growth in
+  that rollup and settles as lost, as last seen, so only its last interval is missed.
+- **I/O on Linux.** The kernel also adds a reaped child's I/O to its parent's
+  `/proc/<pid>/io`, and the child's blocks to the parent's `getrusage(RUSAGE_CHILDREN)`.
+  For Zeal's own process the reader reads `/proc/self/io` first, then that `getrusage`, and
+  takes, saturating:
+  - read = `read_bytes` − `ru_inblock` × 512;
+  - written = `write_bytes` − `ru_oublock` × 512.
+
+  Both are gross, as the blocks are: unlike a node's, Zeal's written is not net of cancelled
+  writes, which are about 0 for its append-only logs. With that order, a child reaped
+  between the two reads only lowers that reading, which the fold's clamp hides, and never
+  raises the row. When either read fails, the reading carries no I/O for Zeal's process,
+  and the fold keeps its last figures. macOS does not add a reaped child's I/O to its
+  parent, so there is nothing to take out.
+- **First sample.** It has no `cpu_cores`: Zeal's CPU before the hub started is not one
+  interval. `cpu_secs` counts from Zeal's start, and `run_secs` from the hub's.
+- **Coverage.**
+
+  | OS | Zeal's row counts |
+  | --- | --- |
+  | Linux | Zeal and its descendants that belong to no node: its WebKitGTK processes |
+  | macOS | Zeal's main process only. WebKit's XPC services are launchd's children, so they are not counted |
+  | Windows | Nothing: "not measured". The reader reads a node's job, and Zeal is in none. The probe is compiled out, and `zeal()` holds `None` |
+
+- **Failures.** The same rules as a node's, except that a reader panic withdraws the row
+  for good, since Zeal has no next run.
+- **Lifetime.** The row is tracked while any receiver of it lives, and each `HubHandle`
+  holds one.
+- **Tests.**
+  - `zeals_row_drops_node_subtrees_and_their_rollup` runs the filter on a crafted reading.
+  - `zeals_row_is_read_with_the_nodes_and_its_first_sample_has_no_rate` checks the hub.
+  - `a_reaped_child_does_not_count_in_zeals_row` runs on Linux, in `tests/zeal_row.rs`. It is
+    alone in its test binary, so other tests' fakes are not this process's children. A
+    fake-zebrad that spins 1.5 s and writes 64 MiB is tracked as a node and reaped by the
+    test. Over its life, Zeal's row must gain less than 1 CPU-second and less than 16 MiB
+    written.
 
 ### The machine sampler
 
@@ -809,7 +870,8 @@ pub struct TreeRequest {
     /// Whether to count the open files: the Linux reader lists the `fd` folders only when it
     /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
-    /// Whether the tree is Zeal's own; no reader reads it apart from a node's yet.
+    /// Whether the tree is Zeal's own (Zeal's own row): no spawn check, and on Linux the
+    /// root's I/O without its reaped children's.
     pub own_process: bool,
 }
 
@@ -1958,8 +2020,8 @@ Through every phase:
 1. **Disk history.** Should Zeal persist a coarse disk history (say every 10 minutes for
    30 days) so a "disk fills in N days" projection can work? That breaks "nothing is
    persisted".
-2. **Zeal's own use.** Should Zeal and its webviews get a row of their own, or stay in
-   "Other programs"?
+2. **Zeal's own use.** Answered: Zeal gets a row of its own, which the hub measures
+   ([Zeal's own row](#zeals-own-row)); the UI does not show it yet.
 3. **Exit classes.** Add `ExitClass::DiskFull` (from "No space left on device" or "There is
    not enough space on the disk") and `ExitClass::OutOfMemory` (from "memory allocation of
    N bytes failed")? Should a full disk stop the restarts? This design adds only reason

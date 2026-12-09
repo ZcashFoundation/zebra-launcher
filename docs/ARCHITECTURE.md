@@ -625,7 +625,10 @@ then on its shared tick every 5 s, when one `Reader::trees` call reads every nod
 Linux from one `/proc` scan, listing the `fd` folders every 6th tick), and publishes each
 node's `watch<Option<NodeResources>>` (`None` between runs); unlike the RPC monitor and the
 metrics poller it does not wait for `Running`. It names the node in what it logs from the
-spec watch, so a node the first run renames logs under its new id. `MachineSampler` reads the computer's CPU and memory every 5 s into
+spec watch, so a node the first run renames logs under its new id. In the same call it reads
+Zeal's own process, from the hub's start, into `HubHandle::zeal` (RESOURCES.md, "Zeal's own
+row"): without the nodes' trees and Zeal's rollup on every platform, and on Linux without
+the I/O of the nodes Zeal reaped; not measured on Windows. `MachineSampler` reads the computer's CPU and memory every 5 s into
 `watch<Option<MachineResources>>`, and every 30 s, and whenever the registry's data folders
 change (`RegistryHandle::watch_data_dirs`), the volumes that hold them (`firstrun::volume`:
 `statvfs` and the mount point on Unix, `GetDiskFreeSpaceExW` and `GetVolumePathNameW` of

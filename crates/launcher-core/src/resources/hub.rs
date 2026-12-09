@@ -1,11 +1,12 @@
 //! The ResourceHub (docs/RESOURCES.md): one actor that samples the process trees of every node
-//! it tracks, in one pass per tick.
+//! it tracks, and Zeal's own, in one pass per tick.
 //!
 //! ```text
 //!   HubHandle::track(spec, probe) ──▶ hub actor ──spawn_blocking──▶ Reader::trees
-//!                                      │ a Fold per node run    (one call per tick)
-//!                                      ▼
-//!                       watch<Option<NodeResources>> per node
+//!   Zeal's own process, from the start ──▶ │ a Fold per node run    (one call per tick)
+//!                                          │ and Zeal's
+//!                                          ▼
+//!                       watch<Option<NodeResources>> per node, and HubHandle::zeal
 //! ```
 //!
 //! - A node's new run is read at once, alone. After that it is read on the shared tick, every
@@ -29,7 +30,14 @@
 //! - What the hub logs about a node goes in a `node` span built as it logs, from the node's
 //!   spec as it is then, so a renamed node's lines carry its new id. The hub logs in no span
 //!   of its caller.
+//! - Zeal's own row (docs/RESOURCES.md, "Zeal's own row") is read like a node's run that
+//!   starts with the hub and never ends: run 0 of Zeal's own process, read at once and then
+//!   on every tick with the nodes. Its reading leaves out the trees of the nodes, which have
+//!   rows of their own, and the CPU time of the children Zeal reaped ([`without_nodes`]). Its
+//!   first sample has no rate. On Windows it is not measured.
 
+#[cfg(not(windows))]
+use std::time::{Instant, SystemTime};
 use std::{
     future::{Future, poll_fn},
     io,
@@ -46,20 +54,55 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-use super::{Denied, Reader, TreeReading, TreeRequest, fold::Fold, log_denied, platform};
+use super::{Denied, Identity, Reader, TreeReading, TreeRequest, fold::Fold, log_denied, platform};
 use crate::{nodes::NodeSpec, process::TreeProbe};
 
 /// Every how many ticks the hub asks for the open files: every 30 s at the 5 s interval.
 /// Listing a member's `fd` folder reads an entry per open file, and the count moves slowly.
 pub const DESCRIPTORS_EVERY: u64 = 6;
 
-/// Starts the hub, which reads with `reader` every `every`, which must not be zero. Must be
-/// called inside a Tokio runtime. The hub runs until the platform proves unsupported, or until
-/// every handle and every tracked node is gone.
+/// Starts the hub, which reads with `reader` every `every`, which must not be zero, and reads
+/// Zeal's own process from the start ([`HubHandle::zeal`]). Must be called inside a Tokio
+/// runtime. The hub runs until the platform proves unsupported, or until every handle and
+/// every tracked node is gone, Zeal's row counting as tracked while a receiver of it lives.
 pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
+    start(reader, every, own_probe())
+}
+
+/// Zeal's own process as the hub reads it: this process, as run 0, from now. On Windows,
+/// where the reader reads a node's job and Zeal is in none, Zeal's row is not measured.
+fn own_probe() -> Option<TreeProbe> {
+    #[cfg(not(windows))]
+    {
+        Some(TreeProbe {
+            run: 0,
+            pid: std::process::id(),
+            spawned_at: SystemTime::now(),
+            spawned: Instant::now(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+/// Starts the hub, reading the process of `own` as Zeal's row when it is set.
+fn start(reader: Arc<dyn Reader>, every: Duration, own: Option<TreeProbe>) -> HubHandle {
     // Unbounded, so `track` needs no await: each node's runtime tracks its node once, and the
     // actor takes each track as it comes, so at most MAX_NODES + 1 (the nodes and Zeal) wait.
     let (cmds, rx) = mpsc::unbounded_channel();
+    // Without `own`, the sender goes at once: the row stays `None`, and its receiver closed.
+    let (tx, zeal) = watch::channel(None);
+    if let Some(probe) = own {
+        let (probe_tx, probe) = watch::channel(Some(probe));
+        // The first track the actor takes: Zeal is read at once, as a node's new run is.
+        let _ = cmds.send(Track {
+            who: Who::Zeal { _probe: probe_tx },
+            probe,
+            tx,
+        });
+    }
     let hub = Hub {
         reader,
         every,
@@ -67,13 +110,14 @@ pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
         ticks: 0,
     };
     tokio::spawn(hub.run(rx));
-    HubHandle { cmds }
+    HubHandle { cmds, zeal }
 }
 
-/// Tracks nodes on the hub. Cheap to clone.
+/// Tracks nodes on the hub, and gives Zeal's own row. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct HubHandle {
     cmds: mpsc::UnboundedSender<Track>,
+    zeal: watch::Receiver<Option<NodeResources>>,
 }
 
 impl HubHandle {
@@ -91,16 +135,64 @@ impl HubHandle {
     ) -> watch::Receiver<Option<NodeResources>> {
         let (tx, rx) = watch::channel(None);
         // A hub that has ended drops the track, and with it the sender.
-        let _ = self.cmds.send(Track { spec, probe, tx });
+        let _ = self.cmds.send(Track {
+            who: Who::Node(spec),
+            probe,
+            tx,
+        });
         rx
+    }
+
+    /// Zeal's own row (docs/RESOURCES.md, "Zeal's own row"): Zeal's process and those of its
+    /// descendants that are in no node's tree, read from the hub's start as run 0, at once
+    /// and then on every tick with the nodes. Its CPU and I/O leave out what the nodes Zeal
+    /// reaped used. Its first sample has no `cpu_cores`, since Zeal's CPU before the hub
+    /// started is not one interval. `None` before the first reading, on Windows, where it is
+    /// not measured, after a reader panic, and once the hub has ended.
+    pub fn zeal(&self) -> watch::Receiver<Option<NodeResources>> {
+        self.zeal.clone()
     }
 }
 
-/// A node to sample.
+/// A tree to sample.
 struct Track {
-    spec: watch::Receiver<NodeSpec>,
+    who: Who,
     probe: watch::Receiver<Option<TreeProbe>>,
     tx: watch::Sender<Option<NodeResources>>,
+}
+
+/// Whose tree a tracked entry is.
+enum Who {
+    /// A node, by its spec as it is now: what the hub logs about it names its current id.
+    Node(watch::Receiver<NodeSpec>),
+    /// Zeal's own process. Its probe never changes; its sender lives here, so the probe never
+    /// closes.
+    Zeal {
+        _probe: watch::Sender<Option<TreeProbe>>,
+    },
+}
+
+impl Who {
+    fn is_zeal(&self) -> bool {
+        matches!(self, Who::Zeal { .. })
+    }
+
+    /// The span of a line about it: a node's, built from its spec as it is now. Zeal's lines
+    /// go in none, so they reach the launcher's log.
+    fn span(&self) -> tracing::Span {
+        match self {
+            Who::Node(spec) => node_span(spec),
+            Who::Zeal { .. } => tracing::Span::none(),
+        }
+    }
+
+    /// Whose tree it is, in the hub's lines.
+    fn tree(&self) -> &'static str {
+        match self {
+            Who::Node(_) => "the node's",
+            Who::Zeal { .. } => "Zeal's own",
+        }
+    }
 }
 
 /// This platform has no reader: the hub stops.
@@ -115,9 +207,9 @@ struct Hub {
     ticks: u64,
 }
 
-/// A tracked node.
+/// A tracked node, or Zeal's own process.
 struct Node {
-    spec: watch::Receiver<NodeSpec>,
+    who: Who,
     probe: watch::Receiver<Option<TreeProbe>>,
     tx: watch::Sender<Option<NodeResources>>,
     /// Wakes the actor for this node; armed when it is polled, and spent when it wakes.
@@ -192,6 +284,47 @@ fn node_span(spec: &watch::Receiver<NodeSpec>) -> tracing::Span {
     tracing::info_span!("node", node = %id)
 }
 
+/// The pids of the processes Zeal started for the nodes: each node's run, and the run its
+/// probe names now, which the actor may not have followed yet.
+fn node_roots(nodes: &[Node]) -> Vec<u32> {
+    nodes
+        .iter()
+        .filter(|node| !node.who.is_zeal())
+        .flat_map(|node| {
+            [
+                node.run.as_ref().map(|run| run.probe.pid),
+                node.probe.borrow().as_ref().map(|probe| probe.pid),
+            ]
+        })
+        .flatten()
+        .collect()
+}
+
+/// Zeal's reading as its row counts it (docs/RESOURCES.md, "Zeal's own row"), before the fold.
+///
+/// - Each member whose pid is in `roots`, a node's process, is dropped with its descendants:
+///   the node's tree has a row of its own. The reading is in tree order, so a parent comes
+///   before its children.
+/// - Zeal's own process `own` loses its rollup, which holds the CPU time of every node Zeal
+///   reaped. A descendant of Zeal that is no node's, such as a webview helper, is counted
+///   while it lives; when it leaves, its departure finds no growth in that rollup and settles
+///   as lost, as last seen: only its last interval is missed.
+fn without_nodes(reading: &mut TreeReading, own: u32, roots: &[u32]) {
+    let mut dropped: Vec<Identity> = Vec::new();
+    reading.members.retain_mut(|member| {
+        let in_node = (member.id.pid != own && roots.contains(&member.id.pid))
+            || dropped
+                .iter()
+                .any(|parent| parent.pid == member.ppid && parent.start <= member.id.start);
+        if in_node {
+            dropped.push(member.id);
+        } else if member.id.pid == own {
+            member.cpu_rollup = 0.0;
+        }
+        !in_node
+    });
+}
+
 /// Whether `denied` holds a field whose refusal is not in `logged` yet.
 fn unlogged(denied: Denied, logged: Denied) -> bool {
     (denied.cpu && !logged.cpu)
@@ -217,7 +350,7 @@ impl Node {
             probe: run.probe.clone(),
             sticky: run.fold.sticky(),
             descriptors,
-            own_process: false,
+            own_process: self.who.is_zeal(),
         })
     }
 
@@ -241,10 +374,10 @@ impl Hub {
         loop {
             let next = tokio::select! {
                 track = cmds.recv(), if open => match track {
-                    Some(Track { spec, probe, tx }) => {
+                    Some(Track { who, probe, tx }) => {
                         let i = self.nodes.len();
                         self.nodes.push(Node {
-                            spec,
+                            who,
                             probe,
                             tx,
                             wake: None,
@@ -375,6 +508,11 @@ impl Hub {
         reading: Option<io::Result<TreeReading>>,
         started: tokio::time::Instant,
     ) -> Result<(), Unsupported> {
+        let roots = if self.nodes[i].who.is_zeal() {
+            node_roots(&self.nodes)
+        } else {
+            Vec::new()
+        };
         let node = &mut self.nodes[i];
         let Some(run) = node.run.as_mut() else {
             return Ok(());
@@ -384,13 +522,25 @@ impl Hub {
         if node.probe.borrow().as_ref().map(|probe| probe.run) != Some(run.probe.run) {
             return Ok(());
         }
+        let zeal = node.who.is_zeal();
         match reading {
-            Some(Ok(reading)) => {
+            Some(Ok(mut reading)) => {
+                if zeal {
+                    without_nodes(&mut reading, run.probe.pid, &roots);
+                }
                 if unlogged(reading.denied, node.logged) {
                     let denied = reading.denied;
-                    node_span(&node.spec).in_scope(|| log_denied(&mut node.logged, denied));
+                    node.who
+                        .span()
+                        .in_scope(|| log_denied(&mut node.logged, denied));
                 }
-                node.tx.send_replace(Some(run.fold.fold(reading)));
+                let mut sample = run.fold.fold(reading);
+                // No rate on Zeal's first sample: its CPU before the hub started is not one
+                // interval.
+                if zeal && run.read_at.is_none() {
+                    sample.cpu_cores = None;
+                }
+                node.tx.send_replace(Some(sample));
                 run.read_at = Some(started);
             }
             Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
@@ -398,27 +548,32 @@ impl Hub {
                 return Err(Unsupported);
             }
             Some(Err(err)) => {
-                let span = node_span(&node.spec);
+                let span = node.who.span();
                 let _entered = span.enter();
+                let tree = node.who.tree();
                 if run.warned {
-                    tracing::debug!(%err, run = run.probe.run, "reading the node's process tree failed");
+                    tracing::debug!(%err, run = run.probe.run, "reading {tree} process tree failed");
                 } else {
                     run.warned = true;
                     tracing::warn!(
                         %err,
                         run = run.probe.run,
-                        "reading the node's process tree failed; trying again every interval"
+                        "reading {tree} process tree failed; trying again every interval"
                     );
                 }
             }
             None => {
                 run.stopped = true;
                 node.tx.send_if_modified(|sample| sample.take().is_some());
-                node_span(&node.spec).in_scope(|| {
-                    tracing::warn!(
-                        run = run.probe.run,
-                        "the resource reader failed; the node's resources are not read until its next run"
-                    );
+                node.who.span().in_scope(|| {
+                    if zeal {
+                        tracing::warn!("the resource reader failed; Zeal's own resources are not read again");
+                    } else {
+                        tracing::warn!(
+                            run = run.probe.run,
+                            "the resource reader failed; the node's resources are not read until its next run"
+                        );
+                    }
                 });
             }
         }
@@ -569,6 +724,11 @@ mod tests {
         })
     }
 
+    /// A hub without Zeal's row: the fake answers only the nodes' requests.
+    fn nodes_only(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
+        start(reader, every, None)
+    }
+
     fn probe(pid: u32, run: u64) -> TreeProbe {
         TreeProbe {
             run,
@@ -627,7 +787,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn three_nodes_cost_one_trees_call_per_tick() {
         let (reader, mut calls) = Fake::new(steady);
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let mut nodes = [
             track(&hub, "zebrad-mainnet", 100, 1),
             track(&hub, "zebrad-testnet", 200, 1),
@@ -652,7 +812,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_node_without_a_run_has_no_sample_and_is_not_read() {
         let (reader, mut calls) = Fake::new(steady);
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let (_probe, probe_rx) = watch::channel(None);
         let mut rx = hub.track(spec("zebrad-mainnet"), probe_rx);
         tokio::time::sleep(EVERY * 3).await;
@@ -665,7 +825,7 @@ mod tests {
     async fn a_new_run_is_read_at_once_then_on_the_shared_tick() {
         let start = tokio::time::Instant::now();
         let (reader, mut calls) = Fake::new(steady);
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let mut a = track(&hub, "zebrad-mainnet", 100, 1);
         next(&mut a.rx).await.expect("a sample");
         assert_eq!(start.elapsed(), Duration::ZERO, "at once");
@@ -701,7 +861,7 @@ mod tests {
         // first: on Linux, CPU time moves in 10 ms steps, so its rate would read 0 or cores.
         let start = tokio::time::Instant::now();
         let (reader, mut calls) = Fake::new(steady);
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let mut a = track(&hub, "zebrad-mainnet", 100, 1);
         next(&mut a.rx).await.expect("a sample");
         tokio::time::sleep(EVERY - Duration::from_millis(1)).await;
@@ -737,7 +897,7 @@ mod tests {
             }
             Ok(reading)
         });
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let mut node = track(&hub, "zebrad-mainnet", 100, 1);
         let first = next(&mut node.rx).await.expect("run 1");
         assert!(first.cpu_secs > 10_000.0);
@@ -774,7 +934,7 @@ mod tests {
             }
         });
         // No tick in the test's time: only the reads of new runs.
-        let hub = spawn_hub(reader, Duration::from_secs(3600));
+        let hub = nodes_only(reader, Duration::from_secs(3600));
         let mut node = track(&hub, "zebrad-mainnet", 100, 1);
         tokio::time::timeout(LIMIT, async {
             while !reading.load(Ordering::SeqCst) {
@@ -802,7 +962,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(40));
             steady(n, request)
         });
-        let hub = spawn_hub(reader.clone(), Duration::from_millis(5));
+        let hub = nodes_only(reader.clone(), Duration::from_millis(5));
         let _nodes = [
             track(&hub, "zebrad-mainnet", 100, 1),
             track(&hub, "zebrad-testnet", 200, 1),
@@ -835,7 +995,7 @@ mod tests {
                 steady(n, request)
             }
         });
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let mut a = track(&hub, "zebrad-mainnet", 100, 1);
         let mut b = track(&hub, "zebrad-testnet", 200, 1);
         let sample = next(&mut a.rx).await.expect("a sample after the errors");
@@ -866,7 +1026,7 @@ mod tests {
     async fn an_unsupported_platform_stops_sampling() {
         let (reader, mut calls) =
             Fake::new(|_, _| Err(io::Error::from(io::ErrorKind::Unsupported)));
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let mut nodes = [
             track(&hub, "zebrad-mainnet", 100, 1),
             track(&hub, "zebrad-testnet", 200, 1),
@@ -886,7 +1046,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn descriptors_are_listed_every_sixth_tick_and_kept_between() {
         let (reader, mut calls) = Fake::new(steady);
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let mut node = track(&hub, "zebrad-mainnet", 100, 1);
         let mut counts = Vec::new();
         for _ in 0..=2 * DESCRIPTORS_EVERY {
@@ -919,7 +1079,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_node_whose_probe_closes_is_dropped() {
         let (reader, mut calls) = Fake::new(steady);
-        let hub = spawn_hub(reader, EVERY);
+        let hub = nodes_only(reader, EVERY);
         let a = track(&hub, "zebrad-mainnet", 100, 1);
         let mut b = track(&hub, "zebrad-testnet", 200, 1);
         next(&mut b.rx).await.expect("a sample");
@@ -941,6 +1101,133 @@ mod tests {
         drop(rx);
         tokio::time::sleep(EVERY * 4).await;
         assert!(drain(&mut calls).is_empty(), "no node is read");
+    }
+
+    /// A member of a crafted reading: `pid`, started at `start`, under `ppid`.
+    fn member(pid: u32, ppid: u32, start: u64, cpu_own: f64, cpu_rollup: f64) -> MemberReading {
+        MemberReading {
+            id: Identity { pid, start },
+            ppid,
+            name: format!("p{pid}"),
+            started_at: std::time::UNIX_EPOCH,
+            cpu_own,
+            cpu_rollup,
+            memory: Some(1 << 20),
+            peak: Some(1 << 20),
+            committed: None,
+            read: Some(0),
+            written: Some(0),
+            threads: Some(1),
+            descriptors: None,
+        }
+    }
+
+    #[test]
+    fn zeals_row_drops_node_subtrees_and_their_rollup() {
+        // Zeal (10) runs a webview helper (20, with a child of its own) and two nodes (100 and
+        // 300). Node 100 has a child and a grandchild; 300 has none. 50 names 100 as its
+        // parent but started before it: a link to a reused pid, not node 100's child.
+        let mut reading = TreeReading {
+            at: std::time::UNIX_EPOCH,
+            mono: Instant::now(),
+            members: vec![
+                // Its rollup holds the CPU time of the node runs Zeal reaped.
+                member(10, 1, 100, 5.0, 3000.0),
+                member(20, 10, 150, 1.0, 2.0),
+                member(21, 20, 160, 0.5, 0.0),
+                member(100, 10, 200, 40.0, 7.0),
+                member(101, 100, 210, 4.0, 0.0),
+                member(102, 101, 220, 0.4, 0.0),
+                member(300, 10, 400, 60.0, 0.0),
+                member(50, 100, 190, 0.1, 0.0),
+            ],
+            denied: Denied::default(),
+            job: None,
+        };
+        // 999 is a node whose process is not in Zeal's tree.
+        without_nodes(&mut reading, 10, &[100, 300, 999]);
+        let kept: Vec<(u32, f64)> = reading
+            .members
+            .iter()
+            .map(|member| (member.id.pid, member.cpu_rollup))
+            .collect();
+        assert_eq!(
+            kept,
+            [(10, 0.0), (20, 2.0), (21, 0.0), (50, 0.0)],
+            "the nodes' trees are gone, and only Zeal's own rollup is zeroed"
+        );
+        // A reading with no node in it loses only Zeal's rollup.
+        let mut alone = TreeReading {
+            members: vec![
+                member(10, 1, 100, 5.0, 3000.0),
+                member(20, 10, 150, 1.0, 2.0),
+            ],
+            ..reading
+        };
+        without_nodes(&mut alone, 10, &[]);
+        assert_eq!(alone.members[0].cpu_rollup, 0.0);
+        assert_eq!(alone.members[1].cpu_rollup, 2.0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zeals_row_is_read_with_the_nodes_and_its_first_sample_has_no_rate() {
+        // Zeal (pid 10) at half a core, with a webview helper (20), and a rollup that grows by
+        // 1,000 s a read: the node runs it reaped. From its second read on, node 100's process
+        // and its child are in its tree too: the node started after the hub.
+        let zeal_reads = Arc::new(AtomicU32::new(0));
+        let (reader, mut calls) = Fake::new({
+            let zeal_reads = Arc::clone(&zeal_reads);
+            move |n, request| {
+                if !request.own_process {
+                    return steady(n, request);
+                }
+                let k = zeal_reads.fetch_add(1, Ordering::SeqCst);
+                let secs = 5 * k;
+                let mut reading = steady(0, request)?;
+                reading.mono = request.probe.spawned + Duration::from_secs(u64::from(secs));
+                reading.members = vec![
+                    MemberReading {
+                        cpu_own: 100.0 + 0.5 * f64::from(secs),
+                        cpu_rollup: 1000.0 * f64::from(k + 1),
+                        ..member(10, 1, 7, 0.0, 0.0)
+                    },
+                    member(20, 10, 8, 1.0, 0.0),
+                ];
+                if k > 0 {
+                    reading
+                        .members
+                        .extend([member(100, 10, 9, 50.0, 0.0), member(101, 100, 9, 5.0, 0.0)]);
+                }
+                Ok(reading)
+            }
+        });
+        let hub = start(reader, EVERY, Some(probe(10, 0)));
+        let mut zeal = hub.zeal();
+        let first = next(&mut zeal).await.expect("Zeal's first sample");
+        assert_eq!(first.run, 0);
+        assert_eq!(first.cpu_cores, None, "no interval before the hub's start");
+        assert_eq!(
+            first.cpu_secs, 101.0,
+            "Zeal and its helper, no node, no rollup"
+        );
+        let members: Vec<u32> = first.members.iter().map(|member| member.pid).collect();
+        assert_eq!(members, [10, 20]);
+        let mut node = track(&hub, "zebrad-mainnet", 100, 1);
+        next(&mut node.rx).await.expect("the node's first sample");
+        let second = next(&mut zeal).await.expect("Zeal's second sample");
+        assert_eq!(second.cpu_secs, 103.5);
+        assert_eq!(second.cpu_cores, Some(0.5));
+        assert_eq!(second.processes, 2);
+        assert_eq!(
+            pids(&mut calls),
+            [vec![10], vec![100], vec![10, 100]],
+            "Zeal at once, then on the shared tick with the node"
+        );
+        // Without Zeal's row, as on Windows, the row is `None` and its receiver closed.
+        let (reader, _calls) = Fake::new(steady);
+        let blind = nodes_only(reader, EVERY);
+        assert!(blind.zeal().has_changed().is_err());
+        assert_eq!(*blind.zeal().borrow(), None);
     }
 
     /// Sends, for each warning, the `node` of the innermost span that has one.
@@ -990,7 +1277,7 @@ mod tests {
         let (reader, _calls) = Fake::new(|_, _| Err(io::Error::other("malformed /proc text")));
         // Started in another node's span: the hub's lines still name their own node.
         let hub = tracing::info_span!("node", node = "zakura-mainnet")
-            .in_scope(|| spawn_hub(reader, EVERY));
+            .in_scope(|| nodes_only(reader, EVERY));
         let (spec_tx, spec_rx) = watch::channel(spec_named("zebrad-mainnet"));
         let (probe_tx, probe_rx) = watch::channel(None);
         let _rx = hub.track(spec_rx, probe_rx);
