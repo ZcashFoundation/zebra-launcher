@@ -4,6 +4,9 @@
 //! - [`ResourceSampler`] follows the supervisor's [`TreeProbe`] watch: from the spawn until
 //!   the run is finalized it reads the tree every [`INTERVAL`] and publishes
 //!   `watch<Option<NodeResources>>`; between runs it publishes `None`.
+//! - [`spawn_hub`] starts the ResourceHub, which does the same for every node it tracks from
+//!   one actor, with one [`Reader::trees`] call per tick (`resources/hub.rs`). The nodes are
+//!   not tracked on it yet: each still has its own sampler.
 //! - [`MachineSampler`] reads the computer's CPU and memory every [`INTERVAL`], and the volumes
 //!   that hold the nodes' data folders every [`VOLUME_INTERVAL`], and publishes
 //!   `watch<Option<MachineResources>>`.
@@ -52,6 +55,7 @@ use crate::{
 };
 
 mod fold;
+mod hub;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -62,6 +66,7 @@ mod procfs;
 mod windows;
 
 use fold::Fold;
+pub use hub::{DESCRIPTORS_EVERY, HubHandle, spawn_hub};
 
 /// How often both samplers read: the RPC monitor's cadence.
 pub const INTERVAL: Duration = Duration::from_secs(5);

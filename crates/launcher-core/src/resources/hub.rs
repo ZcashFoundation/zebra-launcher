@@ -1,0 +1,971 @@
+//! The ResourceHub (docs/RESOURCES.md): one actor that samples the process trees of every node
+//! it tracks, in one pass per tick.
+//!
+//! ```text
+//!   HubHandle::track(spec, probe) ──▶ hub actor ──spawn_blocking──▶ Reader::trees
+//!                                      │ a Fold per node run    (one call per tick)
+//!                                      ▼
+//!                       watch<Option<NodeResources>> per node
+//! ```
+//!
+//! - A node's new run is read at once, alone. After that it is read on the shared tick, every
+//!   `every`, in one [`Reader::trees`] call with the runs of every other node.
+//! - Every [`DESCRIPTORS_EVERY`]th tick asks for the open files. Between those ticks the
+//!   Linux reader lists no `fd` folder, and the fold keeps the last count.
+//! - The actor awaits each read before it takes anything else, so a slow reader delays the
+//!   next tick instead of piling reads up.
+//! - A reading that spans a change of its node's probe belongs to a run that is over: it is
+//!   dropped.
+//! - A failed read logs one warning per run, then debug lines, and is tried again on the next
+//!   tick. A reader panic stops that node's reads until its next run: when a call for several
+//!   nodes panics, each node is read alone to find which. An unsupported platform ends the
+//!   hub, and every node's samples with it.
+//! - A node is dropped when its probe's sender closes or every receiver of its samples is
+//!   gone.
+//! - What the hub logs about a node goes in a `node` span built as it logs, from the node's
+//!   spec as it is then, so a renamed node's lines carry its new id. The hub logs in no span
+//!   of its caller.
+
+use std::{
+    future::{Future, poll_fn},
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::Poll,
+    time::{Duration, Instant},
+};
+
+use launcher_types::NodeResources;
+use tokio::{
+    sync::{mpsc, watch},
+    task::JoinError,
+    time::MissedTickBehavior,
+};
+
+use super::{Denied, Reader, TreeReading, TreeRequest, fold::Fold, log_denied, platform};
+use crate::{nodes::NodeSpec, process::TreeProbe};
+
+/// Every how many ticks the hub asks for the open files: every 30 s at the 5 s interval.
+/// Listing a member's `fd` folder reads an entry per open file, and the count moves slowly.
+pub const DESCRIPTORS_EVERY: u64 = 6;
+
+/// Starts the hub, which reads with `reader` every `every`, which must not be zero. Must be
+/// called inside a Tokio runtime. The hub runs until the platform proves unsupported, or until
+/// every handle and every tracked node is gone.
+pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
+    // Unbounded, so `track` needs no await: each node's runtime tracks its node once, and the
+    // actor takes each track as it comes, so at most MAX_NODES + 1 (the nodes and Zeal) wait.
+    let (cmds, rx) = mpsc::unbounded_channel();
+    let hub = Hub {
+        reader,
+        every,
+        nodes: Vec::new(),
+        ticks: 0,
+    };
+    tokio::spawn(hub.run(rx));
+    HubHandle { cmds }
+}
+
+/// Tracks nodes on the hub. Cheap to clone.
+#[derive(Clone, Debug)]
+pub struct HubHandle {
+    cmds: mpsc::UnboundedSender<Track>,
+}
+
+impl HubHandle {
+    /// Samples the tree of each run `probe` names, from its spawn until the probe is `None`,
+    /// and publishes the samples to the receiver it returns. That holds `None` between runs,
+    /// after a reader panic until the next run, and once the platform proved unsupported. What
+    /// the hub logs about the node carries `spec`'s id as it is then.
+    ///
+    /// The node is dropped when the probe's sender closes or every receiver of its samples is
+    /// gone. A hub that has ended returns a closed receiver holding `None`.
+    pub fn track(
+        &self,
+        spec: watch::Receiver<NodeSpec>,
+        probe: watch::Receiver<Option<TreeProbe>>,
+    ) -> watch::Receiver<Option<NodeResources>> {
+        let (tx, rx) = watch::channel(None);
+        // A hub that has ended drops the track, and with it the sender.
+        let _ = self.cmds.send(Track { spec, probe, tx });
+        rx
+    }
+}
+
+/// A node to sample.
+struct Track {
+    spec: watch::Receiver<NodeSpec>,
+    probe: watch::Receiver<Option<TreeProbe>>,
+    tx: watch::Sender<Option<NodeResources>>,
+}
+
+/// This platform has no reader: the hub stops.
+struct Unsupported;
+
+/// The actor's state.
+struct Hub {
+    reader: Arc<dyn Reader>,
+    every: Duration,
+    nodes: Vec<Node>,
+    /// The ticks so far, which pick the ones that count the open files.
+    ticks: u64,
+}
+
+/// A tracked node.
+struct Node {
+    spec: watch::Receiver<NodeSpec>,
+    probe: watch::Receiver<Option<TreeProbe>>,
+    tx: watch::Sender<Option<NodeResources>>,
+    /// Wakes the actor for this node; armed when it is polled, and spent when it wakes.
+    wake: Option<WakeFuture>,
+    /// The run the probe names, from the probe's `Some` until it changes.
+    run: Option<Run>,
+    /// The fields whose refusal was logged.
+    logged: Denied,
+}
+
+/// One run of a node.
+struct Run {
+    probe: TreeProbe,
+    fold: Fold,
+    /// A failed read was logged as a warning; later ones log at debug.
+    warned: bool,
+    /// The reader panicked on this run's tree: it is not read again.
+    stopped: bool,
+}
+
+/// What woke the actor for a node.
+enum Wake {
+    /// Its probe changed.
+    Probe,
+    /// Its probe's sender, or every receiver of its samples, is gone.
+    Gone,
+}
+
+type WakeFuture = Pin<Box<dyn Future<Output = Wake> + Send>>;
+
+/// Waits for a change of `probe`, or for it or `tx` to close. It owns clones, so the actor
+/// keeps it across loops; a clone of `probe` starts from what the actor has seen.
+fn arm(
+    probe: &watch::Receiver<Option<TreeProbe>>,
+    tx: &watch::Sender<Option<NodeResources>>,
+) -> WakeFuture {
+    let mut probe = probe.clone();
+    let tx = tx.clone();
+    Box::pin(async move {
+        tokio::select! {
+            changed = probe.changed() => match changed {
+                Ok(()) => Wake::Probe,
+                Err(_) => Wake::Gone,
+            },
+            () = tx.closed() => Wake::Gone,
+        }
+    })
+}
+
+/// The next node that wakes, by its index, and why.
+fn next_wake(nodes: &mut [Node]) -> impl Future<Output = (usize, Wake)> + '_ {
+    poll_fn(move |cx| {
+        for (i, node) in nodes.iter_mut().enumerate() {
+            let wake = match &mut node.wake {
+                Some(wake) => wake,
+                slot @ None => slot.insert(arm(&node.probe, &node.tx)),
+            };
+            if let Poll::Ready(why) = wake.as_mut().poll(cx) {
+                node.wake = None;
+                return Poll::Ready((i, why));
+            }
+        }
+        Poll::Pending
+    })
+}
+
+/// The span of a line about a node, built from its spec as it is now.
+fn node_span(spec: &watch::Receiver<NodeSpec>) -> tracing::Span {
+    let id = spec.borrow().id.clone();
+    tracing::info_span!("node", node = %id)
+}
+
+/// Whether `denied` holds a field whose refusal is not in `logged` yet.
+fn unlogged(denied: Denied, logged: Denied) -> bool {
+    (denied.cpu && !logged.cpu)
+        || (denied.memory && !logged.memory)
+        || (denied.io && !logged.io)
+        || (denied.descriptors && !logged.descriptors)
+}
+
+/// Runs one [`Reader::trees`] call on a blocking thread.
+async fn read_trees(
+    reader: &Arc<dyn Reader>,
+    requests: Vec<TreeRequest>,
+) -> Result<Vec<io::Result<TreeReading>>, JoinError> {
+    let reader = Arc::clone(reader);
+    tokio::task::spawn_blocking(move || reader.trees(&requests)).await
+}
+
+impl Node {
+    /// The request for its run, if it has one that is read.
+    fn request(&self, descriptors: bool) -> Option<TreeRequest> {
+        let run = self.run.as_ref().filter(|run| !run.stopped)?;
+        Some(TreeRequest {
+            probe: run.probe.clone(),
+            sticky: run.fold.sticky(),
+            descriptors,
+            own_process: false,
+        })
+    }
+}
+
+impl Hub {
+    async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Track>) {
+        // The first tick is one interval in: a node tracked at the start is read at once.
+        let mut ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + self.every, self.every);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // Cleared once every handle is gone: no node can be added then.
+        let mut open = true;
+        loop {
+            let next = tokio::select! {
+                track = cmds.recv(), if open => match track {
+                    Some(Track { spec, probe, tx }) => {
+                        let i = self.nodes.len();
+                        self.nodes.push(Node {
+                            spec,
+                            probe,
+                            tx,
+                            wake: None,
+                            run: None,
+                            logged: Denied::default(),
+                        });
+                        self.follow(i).await
+                    }
+                    None => {
+                        open = false;
+                        Ok(())
+                    }
+                },
+                _ = ticker.tick() => self.tick().await,
+                (i, why) = next_wake(&mut self.nodes) => match why {
+                    Wake::Probe => self.follow(i).await,
+                    Wake::Gone => {
+                        self.nodes.swap_remove(i);
+                        Ok(())
+                    }
+                },
+            };
+            if next.is_err() {
+                for node in &self.nodes {
+                    node.tx.send_if_modified(|sample| sample.take().is_some());
+                }
+                return;
+            }
+            if !open && self.nodes.is_empty() {
+                return;
+            }
+        }
+    }
+
+    /// Follows node `i`'s probe: `None` ends its run, and a new run gets a new fold and is
+    /// read at once.
+    async fn follow(&mut self, i: usize) -> Result<(), Unsupported> {
+        let node = &mut self.nodes[i];
+        let probe = node.probe.borrow_and_update().clone();
+        match probe {
+            None => {
+                node.run = None;
+                node.tx.send_if_modified(|sample| sample.take().is_some());
+                Ok(())
+            }
+            Some(probe) if node.run.as_ref().map(|run| run.probe.run) == Some(probe.run) => Ok(()),
+            Some(probe) => {
+                node.run = Some(Run {
+                    fold: Fold::new(&probe, platform()),
+                    probe,
+                    warned: false,
+                    stopped: false,
+                });
+                self.read(&[i], true).await
+            }
+        }
+    }
+
+    /// Reads every node's run on the shared tick.
+    async fn tick(&mut self) -> Result<(), Unsupported> {
+        self.ticks = self.ticks.wrapping_add(1);
+        let due: Vec<usize> = (0..self.nodes.len()).collect();
+        self.read(&due, self.ticks.is_multiple_of(DESCRIPTORS_EVERY))
+            .await
+    }
+
+    /// Reads the runs of the nodes `due` that have one in one call, then folds and publishes
+    /// each reading.
+    async fn read(&mut self, due: &[usize], descriptors: bool) -> Result<(), Unsupported> {
+        let (due, requests): (Vec<usize>, Vec<TreeRequest>) = due
+            .iter()
+            .filter_map(|&i| Some((i, self.nodes[i].request(descriptors)?)))
+            .unzip();
+        if requests.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let trees = requests.len();
+        match read_trees(&self.reader, requests).await {
+            Ok(readings) => {
+                tracing::debug!(
+                    trees,
+                    ms = started.elapsed().as_secs_f64() * 1000.0,
+                    "read the nodes' process trees"
+                );
+                for (&i, reading) in due.iter().zip(readings) {
+                    self.take(i, Some(reading))?;
+                }
+            }
+            // A panic in the reader is a bug, which the panic hook has logged. Each node is
+            // read alone, to stop only the one whose tree it was on.
+            Err(_) if due.len() > 1 => {
+                for &i in &due {
+                    let Some(request) = self.nodes[i].request(descriptors) else {
+                        continue;
+                    };
+                    match read_trees(&self.reader, vec![request]).await {
+                        Ok(readings) => {
+                            if let Some(reading) = readings.into_iter().next() {
+                                self.take(i, Some(reading))?;
+                            }
+                        }
+                        Err(_) => self.take(i, None)?,
+                    }
+                }
+            }
+            Err(_) => {
+                for &i in &due {
+                    self.take(i, None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes node `i`'s reading of its run: `None` when the reader panicked on its tree.
+    fn take(
+        &mut self,
+        i: usize,
+        reading: Option<io::Result<TreeReading>>,
+    ) -> Result<(), Unsupported> {
+        let node = &mut self.nodes[i];
+        let Some(run) = node.run.as_mut() else {
+            return Ok(());
+        };
+        // A read that spans a probe change belongs to a run that is over; the actor follows
+        // the change next.
+        if node.probe.borrow().as_ref().map(|probe| probe.run) != Some(run.probe.run) {
+            return Ok(());
+        }
+        match reading {
+            Some(Ok(reading)) => {
+                if unlogged(reading.denied, node.logged) {
+                    let denied = reading.denied;
+                    node_span(&node.spec).in_scope(|| log_denied(&mut node.logged, denied));
+                }
+                node.tx.send_replace(Some(run.fold.fold(reading)));
+            }
+            Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
+                tracing::debug!(%err, "the nodes' resources are not read on this platform");
+                return Err(Unsupported);
+            }
+            Some(Err(err)) => {
+                let span = node_span(&node.spec);
+                let _entered = span.enter();
+                if run.warned {
+                    tracing::debug!(%err, run = run.probe.run, "reading the node's process tree failed");
+                } else {
+                    run.warned = true;
+                    tracing::warn!(
+                        %err,
+                        run = run.probe.run,
+                        "reading the node's process tree failed; trying again every interval"
+                    );
+                }
+            }
+            None => {
+                run.stopped = true;
+                node.tx.send_if_modified(|sample| sample.take().is_some());
+                node_span(&node.spec).in_scope(|| {
+                    tracing::warn!(
+                        run = run.probe.run,
+                        "the resource reader failed; the node's resources are not read until its next run"
+                    );
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use launcher_types::{Network, NodeId};
+    use tracing::{
+        Event, Level, Subscriber,
+        field::{Field, Visit},
+        span,
+    };
+    use tracing_subscriber::{
+        Layer,
+        layer::{Context, SubscriberExt},
+        registry::LookupSpan,
+    };
+
+    use super::*;
+    use crate::resources::{Identity, JobTotals, MemberReading};
+
+    /// Long enough for any wait here; the paused clock skips it at once.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    /// The hub's interval in the tests on the paused clock.
+    const EVERY: Duration = Duration::from_secs(5);
+
+    /// One request of a `trees` call, as the reader saw it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Asked {
+        pid: u32,
+        run: u64,
+        descriptors: bool,
+    }
+
+    fn asked(pid: u32, run: u64, descriptors: bool) -> Asked {
+        Asked {
+            pid,
+            run,
+            descriptors,
+        }
+    }
+
+    type Script = dyn Fn(u32, &TreeRequest) -> io::Result<TreeReading> + Send + Sync;
+
+    /// A reader that answers each request from a script, given the number of requests it
+    /// answered before and the request. It sends each `trees` call's requests, and counts the
+    /// calls in flight.
+    struct Fake {
+        script: Box<Script>,
+        answered: AtomicU32,
+        calls: mpsc::UnboundedSender<Vec<Asked>>,
+        in_flight: AtomicU32,
+        most_in_flight: AtomicU32,
+    }
+
+    impl Fake {
+        fn new(
+            script: impl Fn(u32, &TreeRequest) -> io::Result<TreeReading> + Send + Sync + 'static,
+        ) -> (Arc<Self>, mpsc::UnboundedReceiver<Vec<Asked>>) {
+            let (calls, rx) = mpsc::unbounded_channel();
+            let fake = Arc::new(Fake {
+                script: Box::new(script),
+                answered: AtomicU32::new(0),
+                calls,
+                in_flight: AtomicU32::new(0),
+                most_in_flight: AtomicU32::new(0),
+            });
+            (fake, rx)
+        }
+    }
+
+    /// Counts a call out of flight, even when the script panics.
+    struct InFlight<'a>(&'a AtomicU32);
+
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Reader for Fake {
+        fn tree(&self, _probe: &TreeProbe, _sticky: &[Identity]) -> io::Result<TreeReading> {
+            unreachable!("the hub reads with `trees`")
+        }
+
+        fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>> {
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(now, Ordering::SeqCst);
+            let _flight = InFlight(&self.in_flight);
+            let _ = self.calls.send(
+                requests
+                    .iter()
+                    .map(|request| asked(request.probe.pid, request.probe.run, request.descriptors))
+                    .collect(),
+            );
+            requests
+                .iter()
+                .map(|request| {
+                    let n = self.answered.fetch_add(1, Ordering::SeqCst);
+                    (self.script)(n, request)
+                })
+                .collect()
+        }
+    }
+
+    /// The root alone, `5 × (n + 1)` seconds into the run with 2 cores' worth of CPU, 1 GiB
+    /// of memory, and `400 + n` open files when they are asked for.
+    fn steady(n: u32, request: &TreeRequest) -> io::Result<TreeReading> {
+        let probe = &request.probe;
+        let secs = 5 * (u64::from(n) + 1);
+        let cpu = 2.0 * secs as f64;
+        Ok(TreeReading {
+            at: probe.spawned_at + Duration::from_secs(secs),
+            mono: probe.spawned + Duration::from_secs(secs),
+            members: vec![MemberReading {
+                id: Identity {
+                    pid: probe.pid,
+                    start: 7,
+                },
+                ppid: 1,
+                name: "zebrad".into(),
+                started_at: probe.spawned_at,
+                cpu_own: cpu,
+                cpu_rollup: 0.0,
+                memory: Some(1 << 30),
+                peak: Some(1 << 30),
+                committed: None,
+                read: Some(0),
+                written: Some(0),
+                threads: Some(68),
+                descriptors: request.descriptors.then_some(400 + n),
+            }],
+            denied: Denied::default(),
+            job: Some(JobTotals {
+                cpu,
+                read: 0,
+                written: 0,
+            }),
+        })
+    }
+
+    fn probe(pid: u32, run: u64) -> TreeProbe {
+        TreeProbe {
+            run,
+            pid,
+            spawned_at: std::time::SystemTime::now(),
+            spawned: Instant::now(),
+            #[cfg(windows)]
+            job: std::sync::Weak::new(),
+        }
+    }
+
+    fn spec_named(id: &str) -> NodeSpec {
+        NodeSpec {
+            id: NodeId::new(id).expect("an id"),
+            ..NodeSpec::first(Network::Mainnet)
+        }
+    }
+
+    fn spec(id: &str) -> watch::Receiver<NodeSpec> {
+        watch::channel(spec_named(id)).1
+    }
+
+    /// A tracked node: its probe's sender and the receiver of its samples.
+    struct Tracked {
+        probe: watch::Sender<Option<TreeProbe>>,
+        rx: watch::Receiver<Option<NodeResources>>,
+    }
+
+    fn track(hub: &HubHandle, id: &str, pid: u32, run: u64) -> Tracked {
+        let (probe, probe_rx) = watch::channel(Some(self::probe(pid, run)));
+        let rx = hub.track(spec(id), probe_rx);
+        Tracked { probe, rx }
+    }
+
+    async fn next(rx: &mut watch::Receiver<Option<NodeResources>>) -> Option<NodeResources> {
+        tokio::time::timeout(LIMIT, rx.changed())
+            .await
+            .expect("a sample in time")
+            .expect("the hub is alive");
+        rx.borrow_and_update().clone()
+    }
+
+    /// The calls made so far.
+    fn drain(calls: &mut mpsc::UnboundedReceiver<Vec<Asked>>) -> Vec<Vec<Asked>> {
+        std::iter::from_fn(|| calls.try_recv().ok()).collect()
+    }
+
+    /// The pids each call so far read.
+    fn pids(calls: &mut mpsc::UnboundedReceiver<Vec<Asked>>) -> Vec<Vec<u32>> {
+        drain(calls)
+            .into_iter()
+            .map(|call| call.iter().map(|asked| asked.pid).collect())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_nodes_cost_one_trees_call_per_tick() {
+        let (reader, mut calls) = Fake::new(steady);
+        let hub = spawn_hub(reader, EVERY);
+        let mut nodes = [
+            track(&hub, "zebrad-mainnet", 100, 1),
+            track(&hub, "zebrad-testnet", 200, 1),
+            track(&hub, "zakura-mainnet", 300, 1),
+        ];
+        for node in &mut nodes {
+            assert_eq!(next(&mut node.rx).await.expect("a sample").run, 1);
+        }
+        assert_eq!(
+            pids(&mut calls),
+            [vec![100], vec![200], vec![300]],
+            "each new run is read at once"
+        );
+        for _ in 0..4 {
+            for node in &mut nodes {
+                next(&mut node.rx).await.expect("a sample");
+            }
+        }
+        assert_eq!(pids(&mut calls), vec![vec![100, 200, 300]; 4]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_run_is_read_at_once_then_on_the_shared_tick() {
+        let start = tokio::time::Instant::now();
+        let (reader, mut calls) = Fake::new(steady);
+        let hub = spawn_hub(reader, EVERY);
+        let mut a = track(&hub, "zebrad-mainnet", 100, 1);
+        next(&mut a.rx).await.expect("a sample");
+        assert_eq!(start.elapsed(), Duration::ZERO, "at once");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut b = track(&hub, "zebrad-testnet", 200, 1);
+        next(&mut b.rx).await.expect("a sample");
+        assert_eq!(start.elapsed(), Duration::from_secs(2), "at once");
+        // Both on the hub's tick, in one call.
+        next(&mut a.rx).await.expect("a sample");
+        next(&mut b.rx).await.expect("a sample");
+        assert_eq!(start.elapsed(), EVERY);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        a.probe.send_replace(Some(probe(100, 2)));
+        assert_eq!(next(&mut a.rx).await.expect("a sample").run, 2);
+        assert_eq!(start.elapsed(), Duration::from_secs(7), "at once");
+        next(&mut a.rx).await.expect("a sample");
+        assert_eq!(start.elapsed(), EVERY * 2);
+        assert_eq!(
+            drain(&mut calls),
+            [
+                vec![asked(100, 1, true)],
+                vec![asked(200, 1, true)],
+                vec![asked(100, 1, false), asked(200, 1, false)],
+                vec![asked(100, 2, true)],
+                vec![asked(100, 2, false), asked(200, 1, false)],
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_run_starts_a_new_fold() {
+        // Run 1 has used far more CPU and memory than run 2 will: a fold carried over would
+        // keep run 1's totals, which never fall within a fold.
+        let (reader, _calls) = Fake::new(|n, request| {
+            let mut reading = steady(n, request)?;
+            if request.probe.run == 1 {
+                let root = &mut reading.members[0];
+                root.cpu_own += 10_000.0;
+                root.memory = Some(4 << 30);
+                root.peak = Some(4 << 30);
+                // Windows takes the job's totals.
+                if let Some(job) = &mut reading.job {
+                    job.cpu += 10_000.0;
+                }
+            }
+            Ok(reading)
+        });
+        let hub = spawn_hub(reader, EVERY);
+        let mut node = track(&hub, "zebrad-mainnet", 100, 1);
+        let first = next(&mut node.rx).await.expect("run 1");
+        assert!(first.cpu_secs > 10_000.0);
+        next(&mut node.rx).await.expect("run 1 again");
+        // The run is over: `None`, then the next run from zero.
+        node.probe.send_replace(None);
+        assert_eq!(next(&mut node.rx).await, None);
+        node.probe.send_replace(Some(probe(100, 2)));
+        let second = next(&mut node.rx).await.expect("run 2");
+        assert_eq!(second.run, 2);
+        assert_eq!(second.cpu_secs, 30.0, "its third answer: 15 s at 2 cores");
+        assert_eq!(
+            second.cpu_cores,
+            Some(2.0),
+            "its first rate is the average since the spawn"
+        );
+        assert_eq!(second.peak_memory_bytes, 1 << 30);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_spans_a_probe_change_is_dropped() {
+        let reading = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(true));
+        let (reader, mut calls) = Fake::new({
+            let (reading, hold) = (Arc::clone(&reading), Arc::clone(&hold));
+            move |n, request| {
+                if request.probe.run == 1 {
+                    reading.store(true, Ordering::SeqCst);
+                    while hold.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                steady(n, request)
+            }
+        });
+        // No tick in the test's time: only the reads of new runs.
+        let hub = spawn_hub(reader, Duration::from_secs(3600));
+        let mut node = track(&hub, "zebrad-mainnet", 100, 1);
+        tokio::time::timeout(LIMIT, async {
+            while !reading.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("run 1 is being read");
+        node.probe.send_replace(Some(probe(100, 2)));
+        hold.store(false, Ordering::SeqCst);
+        let sample = next(&mut node.rx).await.expect("a sample");
+        assert_eq!(
+            sample.run, 2,
+            "run 1's reading finished after its run ended"
+        );
+        assert_eq!(
+            drain(&mut calls),
+            [vec![asked(100, 1, true)], vec![asked(100, 2, true)]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_does_not_pile_up_reads() {
+        let (reader, _calls) = Fake::new(|n, request| {
+            std::thread::sleep(Duration::from_millis(40));
+            steady(n, request)
+        });
+        let hub = spawn_hub(reader.clone(), Duration::from_millis(5));
+        let _nodes = [
+            track(&hub, "zebrad-mainnet", 100, 1),
+            track(&hub, "zebrad-testnet", 200, 1),
+        ];
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let answered = reader.answered.load(Ordering::SeqCst);
+        assert_eq!(
+            reader.most_in_flight.load(Ordering::SeqCst),
+            1,
+            "one read at a time"
+        );
+        // 40 ms per tree: at most 10 trees in 400 ms, whatever the 5 ms ticks asked.
+        assert!((3..=11).contains(&answered), "{answered} trees read");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn errors_do_not_end_sampling_and_a_panic_waits_for_the_next_run() {
+        // Node A's first run: 3 failed reads, one that succeeds, then a panic on every read.
+        let a_reads = Arc::new(AtomicU32::new(0));
+        let (reader, mut calls) = Fake::new({
+            let a_reads = Arc::clone(&a_reads);
+            move |n, request| {
+                if (request.probe.pid, request.probe.run) == (100, 1) {
+                    match a_reads.fetch_add(1, Ordering::SeqCst) {
+                        0..3 => return Err(io::Error::other("malformed /proc text")),
+                        3 => {}
+                        _ => panic!("a reader bug"),
+                    }
+                }
+                steady(n, request)
+            }
+        });
+        let hub = spawn_hub(reader, EVERY);
+        let mut a = track(&hub, "zebrad-mainnet", 100, 1);
+        let mut b = track(&hub, "zebrad-testnet", 200, 1);
+        let sample = next(&mut a.rx).await.expect("a sample after the errors");
+        assert_eq!(sample.run, 1);
+        // B was read in the same call.
+        b.rx.mark_unchanged();
+        // The panic withdraws A's sample, and A is not read again in this run. Each node is
+        // read alone to find whose tree the reader panicked on, so B keeps its sample.
+        assert_eq!(next(&mut a.rx).await, None);
+        let b_alone = next(&mut b.rx).await.expect("B, read alone");
+        assert_eq!(
+            pids(&mut calls)[5..],
+            [vec![100, 200], vec![100], vec![200]],
+            "the call that panicked, then each node alone"
+        );
+        for _ in 0..2 {
+            let later = next(&mut b.rx).await.expect("B is still read");
+            assert!(later.cpu_secs > b_alone.cpu_secs);
+        }
+        assert_eq!(pids(&mut calls), [vec![200], vec![200]]);
+        assert!(a.rx.borrow().is_none());
+        a.probe.send_replace(Some(probe(100, 2)));
+        let sample = next(&mut a.rx).await.expect("the next run is read");
+        assert_eq!(sample.run, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsupported_platform_stops_sampling() {
+        let (reader, mut calls) =
+            Fake::new(|_, _| Err(io::Error::from(io::ErrorKind::Unsupported)));
+        let hub = spawn_hub(reader, EVERY);
+        let mut nodes = [
+            track(&hub, "zebrad-mainnet", 100, 1),
+            track(&hub, "zebrad-testnet", 200, 1),
+        ];
+        for node in &mut nodes {
+            tokio::time::timeout(LIMIT, async { while node.rx.changed().await.is_ok() {} })
+                .await
+                .expect("the node's samples ended");
+            assert_eq!(*node.rx.borrow(), None);
+        }
+        assert_eq!(pids(&mut calls), [vec![100]], "one read, then none");
+        let late = track(&hub, "zakura-mainnet", 300, 1);
+        assert!(late.rx.has_changed().is_err(), "the hub has ended");
+        assert_eq!(*late.rx.borrow(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn descriptors_are_listed_every_sixth_tick_and_kept_between() {
+        let (reader, mut calls) = Fake::new(steady);
+        let hub = spawn_hub(reader, EVERY);
+        let mut node = track(&hub, "zebrad-mainnet", 100, 1);
+        let mut counts = Vec::new();
+        for _ in 0..=2 * DESCRIPTORS_EVERY {
+            counts.push(next(&mut node.rx).await.expect("a sample").descriptors);
+        }
+        let listed: Vec<bool> = drain(&mut calls)
+            .iter()
+            .map(|call| call[0].descriptors)
+            .collect();
+        // At once, then ticks 1 to 12: ticks 6 and 12 list the fd folders.
+        let mut expected = vec![true];
+        expected.extend(
+            (1..=2 * DESCRIPTORS_EVERY).map(|tick: u64| tick.is_multiple_of(DESCRIPTORS_EVERY)),
+        );
+        assert_eq!(listed, expected);
+        let kept = |count| vec![Some(count); 5];
+        assert_eq!(
+            counts,
+            [
+                vec![Some(400)],
+                kept(400),
+                vec![Some(406)],
+                kept(406),
+                vec![Some(412)]
+            ]
+            .concat()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_whose_probe_closes_is_dropped() {
+        let (reader, mut calls) = Fake::new(steady);
+        let hub = spawn_hub(reader, EVERY);
+        let a = track(&hub, "zebrad-mainnet", 100, 1);
+        let mut b = track(&hub, "zebrad-testnet", 200, 1);
+        next(&mut b.rx).await.expect("a sample");
+        let Tracked {
+            probe: a_probe,
+            rx: mut a_rx,
+        } = a;
+        drop(a_probe);
+        tokio::time::timeout(LIMIT, async { while a_rx.changed().await.is_ok() {} })
+            .await
+            .expect("A's samples end with its probe");
+        next(&mut b.rx).await.expect("B is still read");
+        assert_eq!(pids(&mut calls), [vec![100], vec![200], vec![200]]);
+        // Every receiver of B's samples is gone: B is dropped too, and nothing is read.
+        let Tracked {
+            probe: _b_probe,
+            rx,
+        } = b;
+        drop(rx);
+        tokio::time::sleep(EVERY * 4).await;
+        assert!(drain(&mut calls).is_empty(), "no node is read");
+    }
+
+    /// Sends, for each warning, the `node` of the innermost span that has one.
+    struct WarningNodes(mpsc::UnboundedSender<Option<String>>);
+
+    /// A span's `node` field.
+    struct NodeField(String);
+
+    #[derive(Default)]
+    struct NodeVisitor(Option<String>);
+
+    impl Visit for NodeVisitor {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "node" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for WarningNodes {
+        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+            let mut node = NodeVisitor::default();
+            attrs.record(&mut node);
+            if let (Some(node), Some(span)) = (node.0, ctx.span(id)) {
+                span.extensions_mut().insert(NodeField(node));
+            }
+        }
+
+        fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+            if *event.metadata().level() != Level::WARN {
+                return;
+            }
+            let node = ctx.event_scope(event).and_then(|mut scope| {
+                scope.find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
+            });
+            let _ = self.0.send(node);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_hubs_warnings_name_the_nodes_current_id() {
+        // A first run renames its node when it moves the network (bugs-deferred row 21): the
+        // hub's lines about the node must carry the id it has when they are logged.
+        let (tx, mut warnings) = mpsc::unbounded_channel();
+        let _default =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(WarningNodes(tx)));
+        let (reader, _calls) = Fake::new(|_, _| Err(io::Error::other("malformed /proc text")));
+        // Started in another node's span: the hub's lines still name their own node.
+        let hub = tracing::info_span!("node", node = "zakura-mainnet")
+            .in_scope(|| spawn_hub(reader, EVERY));
+        let (spec_tx, spec_rx) = watch::channel(spec_named("zebrad-mainnet"));
+        let (probe_tx, probe_rx) = watch::channel(None);
+        let _rx = hub.track(spec_rx, probe_rx);
+        let mut runs = 0;
+        assert_eq!(
+            warning_of_a_new_run(&probe_tx, &mut runs, &mut warnings).await,
+            Some("zebrad-mainnet".to_owned())
+        );
+        spec_tx.send_replace(spec_named("zebrad-testnet"));
+        assert_eq!(
+            warning_of_a_new_run(&probe_tx, &mut runs, &mut warnings).await,
+            Some("zebrad-testnet".to_owned())
+        );
+    }
+
+    /// Starts a new run, whose first read fails and warns, and returns the node that warning
+    /// names. Other tests log from the same callsites on other threads, and one that registers
+    /// a callsite while this test's subscriber is being set can leave the callsite's cached
+    /// interest without it: its line is lost, or comes outside any span. So the cache is
+    /// rebuilt and up to 3 runs are tried. A line logged outside the node's span fails all 3.
+    async fn warning_of_a_new_run(
+        probe: &watch::Sender<Option<TreeProbe>>,
+        runs: &mut u64,
+        warnings: &mut mpsc::UnboundedReceiver<Option<String>>,
+    ) -> Option<String> {
+        let mut node = None;
+        for _ in 0..3 {
+            tracing::callsite::rebuild_interest_cache();
+            *runs += 1;
+            probe.send_replace(Some(self::probe(100, *runs)));
+            // The paused clock moves only once the read has ended and the hub has logged.
+            if let Ok(seen) = tokio::time::timeout(Duration::from_secs(1), warnings.recv()).await {
+                node = seen.expect("the layer is alive");
+                if node.is_some() {
+                    break;
+                }
+            }
+        }
+        node
+    }
+}

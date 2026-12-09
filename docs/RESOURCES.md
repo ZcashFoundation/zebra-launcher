@@ -266,7 +266,8 @@ processes took 0.84 ms. A Rust scan of a few hundred should take under 5 ms (unc
 phase 2 logs each tick's time). If hosts with thousands of processes prove slow, the
 fallback is a full scan every 30 s and reads of known members in between. `Reader::trees`
 reads several trees from one scan, so a tick's cost does not grow with the number of nodes;
-the node samplers still call `tree`, one scan each.
+the node samplers still call `tree`, one scan each, and the
+[ResourceHub](#the-resourcehub), not wired yet, calls `trees` once per tick.
 
 `/proc/<pid>/task/<tid>/children` is not used: proc_tid_children(5) says it is reliable
 only when the children are frozen.
@@ -353,6 +354,7 @@ Windows needs none of this: the job keeps the totals.
 | File | What it holds |
 | --- | --- |
 | `resources.rs` | `ResourceSampler` (one per node), `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
+| `resources/hub.rs` | The ResourceHub: `spawn_hub`, `HubHandle::track`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks. Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
 | `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask. |
@@ -439,6 +441,68 @@ Its lifecycle follows the metrics poller (`metrics/poller.rs`):
 - A 10 ms CPU tick is 0.2 % of an interval.
 - The cost stays negligible.
 
+### The ResourceHub
+
+The ResourceHub (`resources/hub.rs`) samples the trees of every node it tracks from one
+actor, with one `Reader::trees` call per tick, so on Linux one `/proc` scan serves every
+node. It is not wired yet: each node still has its `ResourceSampler`, which the hub replaces
+next.
+
+```rust
+/// Starts the hub, which reads with `reader` every `every` (5 s).
+pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle;
+
+impl HubHandle {
+    /// Sync: one command over an unbounded channel.
+    pub fn track(
+        &self,
+        spec: watch::Receiver<NodeSpec>,
+        probe: watch::Receiver<Option<TreeProbe>>,
+    ) -> watch::Receiver<Option<NodeResources>>;
+}
+```
+
+1. **Track.** `track` sends the node to the actor and returns the receiver of its samples.
+   The channel is unbounded, so `track` needs no await: each node's runtime tracks its node
+   once and the actor takes each track as it comes, so at most `MAX_NODES` + 1 wait (the
+   nodes, and Zeal's own row once it comes).
+2. **A new run is read at once.** When a node's probe names a new run, at its track or on a
+   probe change, the hub starts a new `Fold` and reads that tree alone, with its open files.
+   A probe that becomes `None` publishes `None`.
+3. **The shared tick.** Every 5 s, starting one interval after the hub, the hub builds a
+   `TreeRequest` for each node whose run is read, runs one `spawn_blocking(reader.trees(..))`,
+   folds each reading into its run's `Fold` and publishes it. The actor awaits each read
+   before it takes anything else. A slow reader delays the next tick
+   (`MissedTickBehavior::Delay`) instead of piling reads up, and a track or a probe change
+   waits for the read in flight.
+4. **Open files.** Every 6th tick (`DESCRIPTORS_EVERY`, every 30 s) and the first read of
+   each run ask for the open files. The Linux reader lists the `fd` folders only then, and on
+   the other ticks the fold keeps the last count. A refusal is not hidden that way: it shows.
+   macOS and Windows count the open files on every read.
+5. **A probe change during a read.** A reading whose node's probe names another run, or
+   none, when the read ends belongs to a run that is over, and is dropped. The actor then
+   follows the change.
+6. **Failures.**
+   - A reader error logs one warning per run, then debug lines, and the node is read again
+     on the next tick.
+   - A reader panic is a bug, which the panic hook logs. It stops that node's reads, and
+     withdraws its sample, until its next run. A panic in a call for several nodes does not
+     say whose tree it was on, so each of those nodes is then read alone: only a node whose
+     own read panics stops, and the other readings are folded as usual.
+   - `io::ErrorKind::Unsupported` ends the hub. Every node's sample becomes `None` and its
+     receiver closes, and a later `track` returns a closed receiver.
+7. **Drop.** A node is dropped when its probe's sender (its supervisor) closes, or when
+   every receiver of its samples is gone. The hub ends when no handle and no node are left.
+8. **Logs.** What the hub logs about a node goes in `info_span!("node", node = %id)`, built
+   when it logs from the node's spec watch as it is then. A node that the first run's
+   network switch renames (bugs-deferred row 21) logs under its new id. The hub logs in no
+   span of its caller.
+
+**One task for all nodes.** The actor waits on each node's probe, and on the receivers of
+its samples, without a task per node. Each node keeps one boxed future that owns clones of
+its probe receiver and its sender; the actor arms it when it polls it, and it is spent when
+it wakes.
+
 ### The machine sampler
 
 ```rust
@@ -524,6 +588,8 @@ impl MachineSampler {
   The cost: on Linux, one `/proc` scan per node per tick, about a millisecond each, since
   each sampler calls `tree` on its own (`Reader::trees` can serve them all from one scan). The
   samplers' ticks are not aligned; the overview absorbs that by using one-minute averages.
+  The [ResourceHub](#the-resourcehub) answers both: one actor, one scan per tick, one tick
+  for every node.
 
 ## Types
 
@@ -1248,6 +1314,17 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - A hung volume read does not block the CPU and memory ticks, nor the other folders'
     volumes, also after its folder leaves the list.
   - Volumes are grouped by device and list their nodes.
+- **`resources/hub.rs`, the hub with a fake `Reader`.**
+  - Three nodes cost one `trees` call per tick.
+  - A new run is read at once, alone, then on the shared tick.
+  - A new run starts a new fold.
+  - A read that spans a probe change is dropped.
+  - A slow reader does not pile up reads.
+  - Errors do not end sampling; a panic stops only its node, until the node's next run.
+  - An unsupported platform ends the hub.
+  - The open files are listed every 6th tick and kept between.
+  - A node whose probe closes, or whose receivers are gone, is dropped.
+  - The hub's warnings name the node's current id.
 - **Supervisor** (`tests/supervisor.rs`).
   - `watch_probe()` is `Some`, with the same pid as `Status.pid`, from Starting until
     `finalize`, and then `None`.
@@ -1401,6 +1478,8 @@ libc 0.2.191 binds the first two but marks them deprecated
 ### No mutexes
 
 - Each sampler is an actor that owns its state; the fold never leaves it.
+- The ResourceHub is one actor that owns every tracked node's fold; tracks reach it over a
+  channel.
 - A blocking read takes its inputs by value and returns owned output.
 - Outputs are `watch` channels.
 - `Arc<Job>` and `Weak<Job>` (reference counts, not locks) are the only shared ownership,
