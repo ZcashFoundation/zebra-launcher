@@ -848,7 +848,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   node with a folder of its own, the folder's removal takes what the forget left.
 - **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
   tick; counters never fall across runs, closes and their races; the hub closes each run
-  once and before the next run's readings; `mx` is the highest of the hub's samples; the
+  once and before the next run's readings, also when the probe names the next run with no
+  final reading of the last, and when the final reading of a run comes before the hub
+  followed its probe; a close the hub sends between a tick's start and its borrow reaches
+  that tick, so the run closes exactly; `mx` is the highest of the hub's samples; the
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
   not recorded; a node forgotten within a tick gets no row and its files do not come back,
   then it counts from 0; `Latest`'s rows from a minute, 10 minutes and a day before after a

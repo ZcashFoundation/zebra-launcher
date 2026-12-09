@@ -13,7 +13,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -683,6 +683,83 @@ async fn mx_takes_every_sample_the_hub_reads() {
     assert_eq!((row.rss, row.rss_max), (GIB, 3 * GIB));
 }
 
+/// The node's run closes in `messages`, in order: each close's run, `exact`, and the run of
+/// its totals.
+fn closes(messages: &[RecMsg]) -> Vec<(u64, bool, Option<u64>)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            RecMsg::RunClosed {
+                node,
+                run,
+                totals,
+                exact,
+                ..
+            } => {
+                assert_eq!(node.as_str(), NODE);
+                Some((*run, *exact, totals.as_ref().map(|totals| totals.run)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `message` holds a memory reading of the node's run `run`.
+fn node_memory(message: &RecMsg, run: u64) -> bool {
+    match message {
+        RecMsg::Memory(readings) => readings.iter().any(|reading| {
+            matches!(&reading.whose, Whose::Node(id) if id.as_str() == NODE) && reading.run == run
+        }),
+        _ => false,
+    }
+}
+
+/// Asserts that run `run`'s close comes in `messages` before every memory reading of the run
+/// after it, of which there is one at least.
+fn closed_before_the_next_runs_readings(messages: &[RecMsg], run: u64) {
+    let close = messages
+        .iter()
+        .position(
+            |message| matches!(message, RecMsg::RunClosed { run: closed, .. } if *closed == run),
+        )
+        .unwrap_or_else(|| panic!("run {run}'s close"));
+    let first_of_next = messages
+        .iter()
+        .position(|message| node_memory(message, run + 1))
+        .unwrap_or_else(|| panic!("run {}'s memory", run + 1));
+    assert!(
+        close < first_of_next,
+        "run {run} closed at {close}, run {} read at {first_of_next}",
+        run + 1
+    );
+}
+
+/// Waits until `samples` hold a sample of run `run`, or `None` for no run.
+async fn run_shows(samples: &watch::Receiver<Option<NodeResources>>, run: Option<u64>) {
+    let mut samples = samples.clone();
+    within_limit(LIMIT, &format!("run {run:?} in the samples"), async {
+        samples
+            .wait_for(|sample| sample.as_ref().map(|sample| sample.run) == run)
+            .await
+            .expect("the hub runs");
+    })
+    .await;
+}
+
+/// Takes the messages from `rx` into `messages` until one holds a memory reading of run `run`.
+async fn until_memory_of(rx: &mpsc::Receiver<RecMsg>, messages: &mut Vec<RecMsg>, run: u64) {
+    within_limit(LIMIT, &format!("a memory reading of run {run}"), async {
+        loop {
+            messages.extend(rx.try_iter());
+            if messages.iter().any(|message| node_memory(message, run)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_is_closed_once_and_before_the_next_runs_readings() {
     let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
@@ -691,80 +768,27 @@ async fn a_run_is_closed_once_and_before_the_next_runs_readings() {
     let registration = hub.register(watch::channel(spec()).1);
     let finals = registration.final_readings();
     let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
-    let mut samples = registration.track(probe_rx);
-    let run_shows = |samples: &mut watch::Receiver<Option<NodeResources>>, run: Option<u64>| {
-        let mut samples = samples.clone();
-        async move {
-            within_limit(LIMIT, &format!("run {run:?} in the samples"), async {
-                samples
-                    .wait_for(|sample| sample.as_ref().map(|sample| sample.run) == run)
-                    .await
-                    .expect("the hub runs")
-                    .clone()
-            })
-            .await
-        }
-    };
-    run_shows(&mut samples, Some(1)).await;
+    let samples = registration.track(probe_rx);
+    run_shows(&samples, Some(1)).await;
 
     // Run 1 exits: its final reading closes it, exactly, before the answer.
     assert!(
         finals.read(1, None, LIMIT).await,
         "the final reading is taken"
     );
-    let closes = |messages: &[RecMsg]| -> Vec<(u64, bool, Option<u64>)> {
-        messages
-            .iter()
-            .filter_map(|message| match message {
-                RecMsg::RunClosed {
-                    node,
-                    run,
-                    totals,
-                    exact,
-                    ..
-                } => {
-                    assert_eq!(node.as_str(), NODE);
-                    Some((*run, *exact, totals.as_ref().map(|totals| totals.run)))
-                }
-                _ => None,
-            })
-            .collect()
-    };
     let mut messages: Vec<RecMsg> = rx.try_iter().collect();
     assert_eq!(closes(&messages), [(1, true, Some(1))]);
 
     // Run 2 starts: when its first sample shows, run 1's close is already in the channel, and
     // ahead of every memory reading of run 2.
     probe_tx.send_replace(Some(probe(2, now())));
-    run_shows(&mut samples, Some(2)).await;
-    messages.extend(rx.try_iter());
-    let node_memory = |message: &RecMsg, run: u64| match message {
-        RecMsg::Memory(readings) => readings.iter().any(|reading| {
-            matches!(&reading.whose, Whose::Node(id) if id.as_str() == NODE) && reading.run == run
-        }),
-        _ => false,
-    };
-    let close = messages
-        .iter()
-        .position(|message| matches!(message, RecMsg::RunClosed { run: 1, .. }))
-        .expect("run 1's close");
-    let first_of_2 = messages
-        .iter()
-        .position(|message| node_memory(message, 2))
-        .expect("run 2's memory");
-    assert!(
-        close < first_of_2,
-        "run 1 closed at {close}, run 2 read at {first_of_2}"
-    );
-    let readings = messages
-        .iter()
-        .filter(|message| node_memory(message, 2))
-        .count();
-    assert!(readings >= 1);
+    run_shows(&samples, Some(2)).await;
+    until_memory_of(&rx, &mut messages, 2).await;
+    closed_before_the_next_runs_readings(&messages, 1);
 
     // Run 2 ends without a final reading: closed once, not exactly, with its last sample.
     probe_tx.send_replace(None);
-    run_shows(&mut samples, None).await;
+    run_shows(&samples, None).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     messages.extend(rx.try_iter());
     assert_eq!(closes(&messages), [(1, true, Some(1)), (2, false, Some(2))]);
@@ -774,6 +798,119 @@ async fn a_run_is_closed_once_and_before_the_next_runs_readings() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     messages.extend(rx.try_iter());
     assert_eq!(closes(&messages).len(), 2, "each run closes once");
+}
+
+/// The probe names run 2 straight after run 1, with no final reading of run 1 (macOS and
+/// Windows take none, and on Linux it can fail or time out): the hub closes run 1, not
+/// exactly, before it reads run 2. Otherwise the Recorder would close run 1 itself on run 2's
+/// sample and drop the hub's close as late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_replaced_without_a_final_reading_closes_before_the_next_runs_readings() {
+    let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
+    let (tx, rx) = recorder::channel();
+    let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
+    let registration = hub.register(watch::channel(spec()).1);
+    let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
+    let samples = registration.track(probe_rx);
+    run_shows(&samples, Some(1)).await;
+    let mut messages: Vec<RecMsg> = rx.try_iter().collect();
+    assert_eq!(closes(&messages), []);
+
+    probe_tx.send_replace(Some(probe(2, now())));
+    run_shows(&samples, Some(2)).await;
+    until_memory_of(&rx, &mut messages, 2).await;
+    assert_eq!(closes(&messages), [(1, false, Some(1))]);
+    closed_before_the_next_runs_readings(&messages, 1);
+}
+
+/// Run 1 exits and run 2 starts, and run 2 exits too before the hub followed its probe: the
+/// final reading of run 2 comes while the hub still follows run 1. The hub closes run 1, not
+/// exactly, before it reads run 2, then closes run 2 exactly.
+///
+/// One thread, so the hub runs only when the test waits: it takes the request before it sees
+/// the probe change, as it does when both are pending (it looks at the requests first).
+#[tokio::test(flavor = "current_thread")]
+async fn a_final_reading_of_a_run_not_followed_yet_closes_the_run_before_it_first() {
+    let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
+    let (tx, rx) = recorder::channel();
+    let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
+    let registration = hub.register(watch::channel(spec()).1);
+    let finals = registration.final_readings();
+    let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
+    let samples = registration.track(probe_rx);
+    run_shows(&samples, Some(1)).await;
+    let mut messages: Vec<RecMsg> = rx.try_iter().collect();
+
+    probe_tx.send_replace(Some(probe(2, now())));
+    assert!(
+        finals.read(2, None, LIMIT).await,
+        "run 2's final reading is taken"
+    );
+    until_memory_of(&rx, &mut messages, 2).await;
+    assert_eq!(closes(&messages), [(1, false, Some(1)), (2, true, Some(2))]);
+    closed_before_the_next_runs_readings(&messages, 1);
+}
+
+/// The Recorder takes its channel after it borrows the watches. Here the hub acts inside the
+/// tick, between the start of the tick and the borrow (the node list is read there): it sends
+/// run 1's exact close and publishes run 2's first sample. The borrow sees run 2, and the
+/// close is in the channel when the tick takes it, so run 1 closes exactly. A tick that took
+/// its channel first would close run 1 on run 2's sample, not exactly, and drop the hub's close
+/// as late.
+#[test]
+fn a_close_sent_before_the_borrow_reaches_the_same_tick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = Arc::new(FakeNode::new(&paths));
+    let (tx, rx) = recorder::channel();
+    // Set before the tick in which the hub acts.
+    let switch = Arc::new(AtomicBool::new(false));
+    let nodes = {
+        let (node, tx, switch) = (Arc::clone(&node), tx.clone(), Arc::clone(&switch));
+        move || {
+            if switch.swap(false, Ordering::SeqCst) {
+                tx.send(RecMsg::RunClosed {
+                    node: NodeId::new(NODE).expect("an id"),
+                    run: 1,
+                    spawned_at: at(T0),
+                    totals: Some(Box::new(sample(1, T0, T0 + 15, 15.0, 150, GIB))),
+                    exact: true,
+                })
+                .expect("the recorder's channel");
+                node.probe.send_replace(Some(probe(2, T0 + 16)));
+                node.sample(sample(2, T0 + 16, T0 + 17, 1.0, 10, GIB));
+            }
+            vec![node.feed()]
+        }
+    };
+    let sources = Sources {
+        nodes: Box::new(nodes),
+        zeal: watch::Sender::new(None).subscribe(),
+        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
+    };
+    let config = RecorderConfig {
+        flush_ticks: 1,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let mut recorder = Recorder::new(config, rx, sources);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 10.0, 100, GIB));
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 10.0);
+
+    switch.store(true, Ordering::SeqCst);
+    recorder.tick_at(at(T0 + 20));
+    assert!(!switch.load(Ordering::SeqCst), "the hub acted in the tick");
+    assert_eq!(node_row(&recorder).now.cpu_secs, 15.0 + 1.0);
+    let lines = runs(&node.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.started, line.cpu, line.exact))
+            .collect::<Vec<_>>(),
+        [(T0, 15.0, true)]
+    );
 }
 
 #[test]
