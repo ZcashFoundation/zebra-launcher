@@ -5,8 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{NodeStats, PeerInfo};
 
-/// How many samples are kept: four hours of the monitor's 5-second polls.
-pub const MAX_SAMPLES: usize = 4 * 60 * 60 / 5;
+/// How many samples are kept: four hours of the monitor's tips, every 10 s. A sample is filed
+/// per tip answer (`NodeStats::updated_at`), so a shorter poll would hold less than 4 h.
+pub const MAX_SAMPLES: usize = 4 * 60 * 60 / 10;
 
 /// A block rate needs at least this much time between the first and last sample of a window.
 pub const MIN_RATE_SPAN: Duration = Duration::from_secs(30);
