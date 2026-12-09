@@ -427,7 +427,7 @@ fn RemoveNode() -> impl IntoView {
                         {move || {
                             // A node added later has a folder of its own, which goes too; the
                             // first node keeps its files in the launcher's own folders, which
-                            // stay.
+                            // stay but for its stored history.
                             match node().info.with(|info| info.own_folder.clone()) {
                                 Some(folder) => view! {
                                     ", then its folder "
@@ -435,7 +435,7 @@ fn RemoveNode() -> impl IntoView {
                                     ". The node leaves the list."
                                 }
                                 .into_any(),
-                                None => "; its data folder and the launcher's own files stay. The node leaves the list."
+                                None => "; its stored history goes too, and the rest of its data folder and the launcher's own files stay. The node leaves the list."
                                     .into_any(),
                             }
                         }}

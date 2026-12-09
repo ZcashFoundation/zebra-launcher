@@ -1320,6 +1320,70 @@ async fn removing_stops_the_node_and_keeps_or_deletes_its_data() {
     within(fx.registry.shutdown()).await;
 }
 
+/// The first node's data folder is the launcher's own, which stays when the
+/// node is removed with its data: its stored history goes on its own, so it
+/// neither stays there for good nor counts on in a first node made again
+/// later. Zeal's and the computer's histories, and the other node's, stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_the_first_node_with_its_data_deletes_its_history() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let other = within(fx.registry.add(draft(Network::Testnet, "Other")))
+        .await
+        .expect("add");
+    let other = fx.registry.node(&other.id).expect("lookup");
+    let write = |dir: &std::path::Path, files: [std::path::PathBuf; 2]| {
+        fs::create_dir_all(dir).expect("a history folder");
+        fs::write(dir.join("10s-2026-12-09.jsonl"), b"{}\n").expect("a tier file");
+        for file in files {
+            fs::write(file, b"{}\n").expect("node.json or runs.jsonl");
+        }
+    };
+    for node in [&first, &other] {
+        write(
+            &node.paths.history_dir(),
+            [node.paths.node_json(), node.paths.runs_jsonl()],
+        );
+    }
+    for dir in [fx.paths.zeal_history_dir(), fx.paths.machine_history_dir()] {
+        write(&dir, [dir.join("node.json"), dir.join("runs.jsonl")]);
+    }
+    let chain = first.state_dir().join("v29").join("mainnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+
+    within(fx.registry.remove(&first.id, true))
+        .await
+        .expect("remove and delete");
+
+    for gone in [
+        first.state_dir(),
+        first.paths.history_dir(),
+        first.paths.node_json(),
+        first.paths.runs_jsonl(),
+    ] {
+        assert!(fs::symlink_metadata(&gone).is_err(), "{gone:?} stays");
+    }
+    assert!(
+        first.paths.zebrad_config().exists(),
+        "its zebrad.toml stays"
+    );
+    assert!(
+        fx.paths.data_dir().is_dir(),
+        "and the launcher's data folder"
+    );
+    for kept in [
+        other.paths.history_dir().join("10s-2026-12-09.jsonl"),
+        other.paths.node_json(),
+        other.paths.runs_jsonl(),
+        fx.paths.zeal_history_dir().join("node.json"),
+        fx.paths.machine_history_dir().join("runs.jsonl"),
+    ] {
+        assert!(kept.is_file(), "{kept:?} is gone");
+    }
+    within(fx.registry.shutdown()).await;
+}
+
 /// A removal saves the list before it deletes anything, so what cannot be
 /// deleted leaves the node off the list, named in the error, with its
 /// folder keeping its id from a new node.

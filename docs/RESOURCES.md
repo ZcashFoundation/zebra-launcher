@@ -719,7 +719,7 @@ rows.
 
 | Series | Folder | `node.json` and `runs.jsonl` |
 | --- | --- | --- |
-| A node | `<node data>/history/` (`NodePaths::history_dir`) | beside the folder (`NodePaths::node_json`, `runs_jsonl`), so all of it goes when the node is removed with its data |
+| A node | `<node data>/history/` (`NodePaths::history_dir`) | beside the folder (`NodePaths::node_json`, `runs_jsonl`). A removal with the node's data deletes all of it: with the node's `nodes/<id>` folder, or on its own for the first node, whose data folder is the launcher's and stays |
 | Zeal | `<data>/zeal/history/` (`Paths::zeal_history_dir`) | in the folder |
 | The computer | `<data>/zeal/machine/` (`Paths::machine_history_dir`) | in the folder |
 

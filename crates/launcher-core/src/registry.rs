@@ -1830,8 +1830,10 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
 /// with [`firstrun::delete_node_data`]'s rules (only a `state` folder inside
 /// the launcher's data directory or the node's data folder), then, for a
 /// node in a folder of its own under `nodes_dir`, the rest of that folder.
-/// Returns the bytes freed as far as they are known; what could not be
-/// deleted is named in the error, and the rest stays.
+/// For the first node, whose data folder is the launcher's own and stays,
+/// its stored history goes on its own ([`remove_history`]). Returns the
+/// bytes freed as far as they are known; what could not be deleted is named
+/// in the error, and the rest stays.
 async fn delete_files(
     node: &NodeHandle,
     spec: &NodeSpec,
@@ -1874,8 +1876,30 @@ async fn delete_files(
         remove_folder(folder.to_path_buf())
             .await
             .map_err(|err| left_behind(folder, err))?;
+    } else {
+        remove_history(&node.paths)
+            .await
+            .map_err(|(path, err)| left_behind(&path, err))?;
     }
     Ok(freed)
+}
+
+/// Deletes a node's stored history ([`NodePaths::history_dir`],
+/// [`NodePaths::node_json`] and [`NodePaths::runs_jsonl`]) when its data
+/// folder stays, as the first node's does: it is the launcher's own data
+/// folder. Otherwise the history would stay there for good, outside any
+/// series the Recorder prunes, and a first node made again later would
+/// count on from the removed one's. Returns the path that could not be
+/// deleted with its error.
+async fn remove_history(paths: &NodePaths) -> Result<(), (PathBuf, io::Error)> {
+    for file in [paths.node_json(), paths.runs_jsonl()] {
+        let target = file.clone();
+        blocking(move || crate::fsutil::remove_if_exists(&target))
+            .await
+            .map_err(|err| (file, err))?;
+    }
+    let dir = paths.history_dir();
+    remove_folder(dir.clone()).await.map_err(|err| (dir, err))
 }
 
 /// Deletes, in a blocking task off the launch, what chain state deletions
@@ -1931,7 +1955,8 @@ fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
 }
 
 /// Removes a node's own folder, of a removed node or of one whose add failed,
-/// retrying for a moment while its log file is still being closed.
+/// or a removed first node's history folder, retrying for a moment while a
+/// file in it is still being closed.
 async fn remove_folder(folder: PathBuf) -> io::Result<()> {
     let mut attempt = 0;
     loop {

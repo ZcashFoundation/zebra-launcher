@@ -708,8 +708,9 @@ pub async fn remove_node(node: &NodeId, delete_data: bool) -> Result<u64, String
 
 /// Removes the main node, as the backend removes the first node: stopped first, refused while a
 /// zebrad from an earlier launcher run is still running (`?stale`), and with its data deleted
-/// its chain state goes while the launcher's own files stay. Its id is free again, as its files
-/// are not a folder of its own (`?leftover` leaves its chain state behind).
+/// its chain state (and, in the backend, its stored history) goes while the launcher's own files
+/// stay. Its id is free again, as its files are not a folder of its own (`?leftover` leaves its
+/// chain state behind).
 async fn remove_main(delete_data: bool) -> Result<u64, String> {
     let mock = mock();
     if let Some(stale) = mock.status.with_untracked(|status| status.stale.clone()) {

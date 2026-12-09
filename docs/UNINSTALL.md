@@ -49,7 +49,9 @@ yourself is never removed by an uninstaller; delete it by hand if you no longer 
 
 With several nodes, a node's **Node settings → Remove** asks whether to keep its data or
 delete it. Deleting removes its chain state with the same rules and then, for a node added
-later, the rest of its `nodes/<id>` folder; the first node's `zebrad.toml` and logs stay.
+later, the rest of its `nodes/<id>` folder. For the first node, whose files sit in the
+launcher's own folders, its stored history goes too (`history/`, `node.json` and `runs.jsonl`
+in the data dir); its `zebrad.toml` and logs stay.
 Kept data stays where it is; delete it by hand if you no longer want it.
 
 ## Linux

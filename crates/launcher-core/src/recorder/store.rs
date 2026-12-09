@@ -360,7 +360,8 @@ pub struct SeriesFiles {
 }
 
 impl SeriesFiles {
-    /// A node's: in its data folder, so they go when it is removed with its data.
+    /// A node's: in its data folder ([`NodePaths::history_dir`]), deleted when the node is
+    /// removed with its data.
     pub fn node(paths: &NodePaths) -> Self {
         Self {
             dir: paths.history_dir(),
