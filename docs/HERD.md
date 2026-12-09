@@ -352,10 +352,10 @@ Assumes 16 GB of memory, a 1 TB SSD, NAT (no inbound connections), and that it s
     node is right.
 - **macOS and Windows:** one archive zebrad, as today. Zeal can only run zebrad there, and
   zebrad 7.0.0 can't prune, so a second node means a second full copy of the same software.
-  No panel ("One node checks the chain"), and the setup flow says so: "On this Mac, a second
-  node means another 400 GB of the same software. Most people keep one node. Zeal will offer
-  pruned nodes when Zebra ships pruning." A zakurad the user built for macOS can be added by
-  hand (unconfirmed that it works).
+  No panel and no herd line (one node is Off), and the setup flow says so: "On this Mac, a
+  second node means another 400 GB of the same software. Most people keep one node. Zeal will
+  offer pruned nodes when Zebra ships pruning." A zakurad the user built for macOS can be
+  added by hand (unconfirmed that it works).
 
 ### Desktop
 
@@ -1282,9 +1282,11 @@ Serde defaults mean files written before it load unchanged:
 
 ### The overview panel
 
-The panel shows for a network with two or more voting nodes. With one witness and other
-nodes on the network, it shrinks to one line: "One node checks the chain · [Add a pruned
-node]".
+The panel shows for a network with two or more running nodes with a vote. With fewer, a
+second node that is stopped included, the herd is Off and the network shows no panel, line
+or herd word ([A round](#a-round)). With two or more running and only one witness at the
+tip (Single), it shrinks to one line: "One node checks the chain · [Add a pruned node]"; so
+that line too needs two running nodes.
 
 ```text
 MAINNET · Your 3 nodes agree                                                   [Open herd]

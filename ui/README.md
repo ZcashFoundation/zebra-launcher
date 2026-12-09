@@ -161,15 +161,16 @@ hidden.
   started (0.2 cores, 2.4 GiB); a zebrad the dialog adds uses what the mock's zebrad does at
   the tip. With `?herd` the computer has 16 CPUs and 32 GiB, and its figures count every
   node. The real backend has the same API and rules; there every node is a zebrad for now.
-- the herd's agreement (docs/HERD.md): with several nodes, the overview starts with one
-  sentence about the network shown ("Your 3 Mainnet nodes agree on block 3,551,204", or who is
-  behind, stuck or on another chain, with the fork's height), each counted node's card says
-  where it stands ("In the herd: agrees"), the network's tab in the sidebar has a check, a
-  warning mark or a cross for a problem, with the sentence in its tooltip, and a node's sidebar
-  item has its state in its title. The mock runs launcher-herd's real engine every 5 s over
-  its nodes' tips, answering the engine's `getblockhash` probes from a scripted chain
-  (`src/mock/agreement.rs`). With `?herd` alone the Testnet nodes agree and the Mainnet nodes
-  are still catching up.
+- the herd's agreement (docs/HERD.md): with two or more running nodes with a vote on the
+  network shown, the overview starts with one sentence about it ("Your 3 Mainnet nodes agree
+  on block 3,551,204", or who is behind, stuck or on another chain, with the fork's height),
+  each counted node's card says where it stands ("In the herd: agrees"), the network's tab in
+  the sidebar has a check, a warning mark or a cross for a problem, with the sentence in its
+  tooltip, and a node's sidebar item has its state in its title. With fewer, a second node
+  that is stopped included, the herd is off and none of these show. The mock runs
+  launcher-herd's real engine every 5 s over its nodes' tips, answering the engine's
+  `getblockhash` probes from a scripted chain (`src/mock/agreement.rs`). With `?herd` alone
+  the Testnet nodes agree and the Mainnet nodes are still catching up.
   `?herd&agree` adds Zebra · Mainnet 2, puts the mock's zebrad and Zakura · Mainnet at the tip
   (it implies `?attip`), and the three agree; ten minutes of rounds run before the first view,
   so each scenario shows its state at once. `&agree=` picks a scenario:
