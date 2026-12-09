@@ -119,8 +119,9 @@ pub fn get_status(state: State<'_, AppState>, node: NodeId) -> Result<Status, St
 }
 
 /// Streams the node's output to `channel`: first the retained history, then
-/// live lines in batches every 100 ms. A newer subscription to the same node
-/// ends this one.
+/// live lines in batches, each sent 100 ms after its first line or once it
+/// holds 1,000 ([`launcher_core::stream::pump_logs`]). A newer subscription
+/// to the same node ends this one.
 #[tauri::command]
 pub async fn subscribe_logs(
     state: State<'_, AppState>,

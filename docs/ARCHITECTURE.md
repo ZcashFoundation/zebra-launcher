@@ -259,8 +259,12 @@ preceded by `[launcher] N lines dropped`. Before it
 answers a `Shutdown`, the actor closes the file
 (`LogFileWriter::close`): it waits, at most 2 s, until the writer thread has put the
 queued lines on disk and closed it, so Zeal can exit or delete the node's folder. The Tauri side
-(`src-tauri/src/bridge.rs`) sends the retained history, then batches live lines every
-100 ms (or every 1 000 lines) into a `tauri::ipc::Channel<Vec<LogLine>>`. When the
+(`src-tauri/src/bridge.rs`) sends the retained history, then live lines in batches into a
+`tauri::ipc::Channel<Vec<LogLine>>`: a line that finds no batch pending starts one and arms
+a one-shot deadline 100 ms away, and the batch goes out at that deadline, or at once at
+1,000 lines. With no batch pending no deadline is armed, so a quiet node's log wakes
+nothing (`stream::pump_logs`, which checks before each send that a newer subscription has
+not replaced it). When the
 bridge lags behind the broadcast, the dropped lines are replaced by one synthetic line
 with `stream: Launcher`, level `WARN`, no timestamp and the message `N lines dropped`,
 which takes the `seq` of the last dropped line. The UI shows that marker, together with

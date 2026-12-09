@@ -6,12 +6,13 @@ use std::{sync::Arc, time::Duration};
 use launcher_types::LogLine;
 use tokio::{
     sync::{broadcast::error::RecvError, watch},
-    time::MissedTickBehavior,
+    time::Instant,
 };
 
 use crate::supervisor::LogSubscription;
 
-/// How long log lines are collected before a batch is sent.
+/// How long a batch waits for more lines after its first: a one-shot deadline, armed only
+/// while a batch is pending.
 pub const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// A batch is sent early once it holds this many lines.
 pub const MAX_LOG_BATCH: usize = 1000;
@@ -64,11 +65,18 @@ pub(crate) async fn sender_gone<T>(rx: &mut watch::Receiver<T>) {
 
 /// The batching loop behind the bridge's `forward_logs`, independent of Tauri.
 ///
-/// `send` returns false when the receiver is gone; `active` returns false
-/// when this forwarder has been replaced. When the live feed lags, a
-/// [`gap_marker`] takes the place of the dropped lines. `idle` is called each
-/// time the batch timer wakes the loop and finds no line to send: a wakeup
-/// for nothing, which the footprint test (`tests/footprint.rs`) counts.
+/// The history goes out first, in batches of at most [`MAX_LOG_BATCH`] lines. Then each live
+/// line that finds no batch pending starts one and arms a one-shot deadline
+/// [`LOG_BATCH_INTERVAL`] away; the lines that come before it join the batch, which goes out
+/// at the deadline, or at once when it holds [`MAX_LOG_BATCH`] lines. With no batch pending no
+/// deadline is armed, so an idle feed wakes nothing.
+///
+/// `send` returns false when the receiver is gone; `active` returns false when this forwarder
+/// has been replaced, and is asked before every send, so a replaced forwarder ends when it next
+/// has something to send, or when the feed closes. When the live feed lags, a [`gap_marker`]
+/// takes the place of the dropped lines. `idle` is called each time the deadline wakes the
+/// loop and finds no line to send: a wakeup for nothing, which the footprint test
+/// (`tests/footprint.rs`) counts, and which the deadline's arming leaves at none.
 pub async fn pump_logs(
     subscription: LogSubscription,
     mut send: impl FnMut(Vec<LogLine>) -> bool,
@@ -81,39 +89,47 @@ pub async fn pump_logs(
             return;
         }
     }
+    drop(history);
 
     let mut batch = Vec::new();
     let mut dropped = 0u64;
-    let mut tick = tokio::time::interval(LOG_BATCH_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // Armed while `batch` waits: one timer, reset for each batch, and polled only then.
+    let deadline = tokio::time::sleep(LOG_BATCH_INTERVAL);
+    tokio::pin!(deadline);
+    let mut armed = false;
     loop {
         tokio::select! {
             received = live.recv() => match received {
                 Ok(line) => {
+                    if batch.is_empty() {
+                        deadline.as_mut().reset(Instant::now() + LOG_BATCH_INTERVAL);
+                        armed = true;
+                    }
                     if dropped > 0 {
                         batch.push(gap_marker(dropped, line.seq));
                         dropped = 0;
                     }
                     batch.push(Arc::unwrap_or_clone(line));
-                    if batch.len() >= MAX_LOG_BATCH && !send(std::mem::take(&mut batch)) {
-                        return;
+                    if batch.len() >= MAX_LOG_BATCH {
+                        armed = false;
+                        if !active() || !send(std::mem::take(&mut batch)) {
+                            return;
+                        }
                     }
                 }
-                Err(RecvError::Lagged(n)) => dropped += n,
+                Err(RecvError::Lagged(n)) => dropped = dropped.saturating_add(n),
                 Err(RecvError::Closed) => {
-                    if !batch.is_empty() {
+                    if !batch.is_empty() && active() {
                         send(batch);
                     }
                     return;
                 }
             },
-            _ = tick.tick() => {
-                if !active() {
-                    return;
-                }
+            () = &mut deadline, if armed => {
+                armed = false;
                 if batch.is_empty() {
                     idle();
-                } else if !send(std::mem::take(&mut batch)) {
+                } else if !active() || !send(std::mem::take(&mut batch)) {
                     return;
                 }
             }
@@ -254,47 +270,115 @@ mod tests {
         assert!(lines.iter().filter(|line| line.is_gap_marker()).count() == 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn idle_counts_the_timer_wakeups_with_nothing_to_send() {
-        let (tx, live) = broadcast::channel(16);
+    /// Counts the calls a pump makes to its `active` and `idle`.
+    #[derive(Default)]
+    struct Calls {
+        active: Arc<AtomicU64>,
+        idle: Arc<AtomicU64>,
+    }
+
+    impl Calls {
+        fn active(&self) -> u64 {
+            self.active.load(Ordering::Relaxed)
+        }
+
+        fn idle(&self) -> u64 {
+            self.idle.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A pump of `live`, with no history, that counts its calls in `calls` and sends its
+    /// batches to the returned receiver.
+    fn spawn_pump(
+        live: broadcast::Receiver<Arc<LogLine>>,
+        calls: &Calls,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        mpsc::UnboundedReceiver<Vec<LogLine>>,
+    ) {
         let subscription = LogSubscription {
             history: Vec::new(),
             live,
         };
-        let idle = Arc::new(AtomicU64::new(0));
-        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let active = calls.active.clone();
+        let idle = calls.idle.clone();
         let pump = tokio::spawn(pump_logs(
             subscription,
             move |batch| sent_tx.send(batch).is_ok(),
-            || true,
-            {
-                let idle = idle.clone();
-                move || {
-                    idle.fetch_add(1, Ordering::Relaxed);
-                }
+            move || {
+                active.fetch_add(1, Ordering::Relaxed);
+                true
+            },
+            move || {
+                idle.fetch_add(1, Ordering::Relaxed);
             },
         ));
+        (pump, sent)
+    }
 
-        // A silent feed: the timer fires at once and then every interval, each time for nothing.
-        tokio::time::sleep(LOG_BATCH_INTERVAL * 3 + LOG_BATCH_INTERVAL / 2).await;
-        assert_eq!(
-            idle.load(Ordering::Relaxed),
-            4,
-            "wakeups at 0, 100, 200 and 300 ms"
-        );
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_pump_does_not_wake() {
+        let (tx, live) = broadcast::channel(16);
+        let calls = Calls::default();
+        let (pump, mut sent) = spawn_pump(live, &calls);
 
-        // A wakeup that finds a line sends it and is not idle.
-        tx.send(line(0)).expect("the pump still listens");
-        let batch = tokio::time::timeout(LOG_BATCH_INTERVAL * 2, sent.recv())
-            .await
-            .expect("the next wakeup sends the line")
-            .expect("the pump still runs");
-        assert_eq!(batch.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![0]);
-        assert_eq!(
-            idle.load(Ordering::Relaxed),
-            4,
-            "the wakeup at 400 ms had a line"
-        );
+        // A silent feed: no batch is pending, so no deadline is armed and nothing wakes.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(calls.active(), 0, "not checked once in 10 s");
+        assert_eq!(calls.idle(), 0, "no wakeup for nothing");
+        assert!(sent.try_recv().is_err());
+
+        // A line arms the deadline once: one check before its batch, and nothing after.
+        tx.send(line(0)).expect("the pump listens");
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(seqs(&batch), [0]);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(calls.active(), 1, "checked once, for the batch");
+        assert_eq!(calls.idle(), 0);
+
+        drop(tx);
+        pump.await.expect("the pump ends when the feed closes");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_goes_out_within_its_deadline() {
+        let (tx, live) = broadcast::channel(2 * MAX_LOG_BATCH);
+        let calls = Calls::default();
+        let (pump, mut sent) = spawn_pump(live, &calls);
+        let start = tokio::time::Instant::now();
+
+        // The deadline runs from a batch's first line, not on a grid that started earlier.
+        tokio::time::sleep(LOG_BATCH_INTERVAL * 5 / 2).await;
+        tx.send(line(0)).expect("the pump listens");
+        let first_at = start.elapsed();
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(seqs(&batch), [0]);
+        assert_eq!(start.elapsed(), first_at + LOG_BATCH_INTERVAL);
+
+        // A line that comes while a batch waits rides along and does not move its deadline,
+        // so a steady feed cannot hold a batch back.
+        tx.send(line(1)).expect("the pump listens");
+        let first_at = start.elapsed();
+        tokio::time::sleep(LOG_BATCH_INTERVAL * 3 / 5).await;
+        tx.send(line(2)).expect("the pump listens");
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(seqs(&batch), [1, 2]);
+        assert_eq!(start.elapsed(), first_at + LOG_BATCH_INTERVAL);
+
+        // A full batch goes out at once, and takes its deadline with it.
+        let full_at = start.elapsed();
+        let full = u64::try_from(MAX_LOG_BATCH).expect("1,000 fits");
+        for seq in 3..3 + full {
+            tx.send(line(seq)).expect("the pump listens");
+        }
+        let batch = sent.recv().await.expect("the pump runs");
+        assert_eq!(seqs(&batch), (3..3 + full).collect::<Vec<_>>());
+        assert_eq!(start.elapsed(), full_at, "at once");
+        tokio::time::sleep(LOG_BATCH_INTERVAL * 10).await;
+        assert!(sent.try_recv().is_err(), "nothing was left to send");
+        assert_eq!(calls.idle(), 0, "no deadline was left armed for nothing");
+        assert_eq!(calls.active(), 3, "checked once before each batch");
 
         drop(tx);
         pump.await.expect("the pump ends when the feed closes");

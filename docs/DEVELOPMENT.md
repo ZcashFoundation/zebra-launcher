@@ -328,9 +328,10 @@ intervals, the computer's sampler, the herd, and a model of `src-tauri/src/bridg
 serializes every event and log batch the bridge would send to the UI (each node's status, a
 tick every 5 s with what changed of the nodes' statistics, details, metrics and resources, the
 computer's and Zeal's own row, the herd at most once a second per network, the node list, and
-each node's logs in 100 ms batches). The log batches, the herd's throttle and the ticks run the
-app's own `pump_logs`, `throttle` (`crates/launcher-core/src/stream.rs`) and `emit_every`
-(`crates/launcher-core/src/tick.rs`), so a change to them shows in the figures. The test
+each node's logs in batches, each sent 100 ms after its first line). The log batches, the
+herd's throttle and the ticks run the app's own `pump_logs`, `throttle`
+(`crates/launcher-core/src/stream.rs`) and `emit_every` (`crates/launcher-core/src/tick.rs`),
+so a change to them shows in the figures. The test
 process stands in for Zeal: the figures are its own, and the fakes are its children. Linux
 only.
 
@@ -365,10 +366,10 @@ request in the window, a figure is not finite, a payload did not serialize, or n
 `zebrad-log-writer` thread ran through the whole window: its tables are printed but are not
 evidence.
 
-With the 50 ms heartbeat every 100 ms batch tick finds lines to send, so the idle wakeups stay
-near 0. A slow heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`, leaves the nodes
-nearly silent: then the idle wakeups show, and the write syscalls left are mostly the
-sockets' and the wakeups'.
+A log batcher arms its 100 ms deadline only while a batch waits, so its idle wakeups should
+stay at 0 with any heartbeat. A slow heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`,
+leaves the nodes nearly silent, which is where idle wakeups would show; the write syscalls
+left are then mostly the sockets' and the wakeups'.
 
 The nodes' folders are under `target/tmp`, on disk, so their log writes count as storage. The
 webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows. Compare
