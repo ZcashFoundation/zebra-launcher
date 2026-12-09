@@ -138,24 +138,21 @@ pub struct StatsHistory {
 
 impl StatsHistory {
     /// Records a published statistics value. A value with the newest sample's time is a repeat
-    /// and is ignored. An older time means the wall clock stepped back: the samples dated
-    /// after it go, with one at its time, so the value is the newest and the samples stay in
-    /// order. Past [`MAX_SAMPLES`] the oldest go. The sample takes the counts by direction of
-    /// the peer list that reaches it ([`StatsHistory::list_for`]).
+    /// and is ignored. An older time means the wall clock stepped back: every sample kept was
+    /// taken before it, however it is dated, and how long before is not known, so the history
+    /// starts again from it and no rate, delta or change spans the step. Past [`MAX_SAMPLES`]
+    /// the oldest go. The sample takes the counts by direction of the peer list that reaches
+    /// it ([`StatsHistory::list_for`]).
     pub fn push(&mut self, stats: &NodeStats) {
         let mut sample = Sample::from_stats(stats);
-        if self
-            .samples
-            .last()
-            .is_some_and(|newest| newest.at == sample.at)
-        {
-            return;
+        match self.samples.last() {
+            Some(newest) if newest.at == sample.at => return,
+            Some(newest) if newest.at > sample.at => self.samples.clear(),
+            _ => {}
         }
         if let Some(split) = self.list_for(sample.at) {
             split.apply(&mut sample);
         }
-        let older = self.samples.partition_point(|s| s.at < sample.at);
-        self.samples.truncate(older);
         self.samples.push(sample);
         if self.samples.len() > MAX_SAMPLES {
             let excess = self.samples.len() - MAX_SAMPLES;
@@ -165,7 +162,7 @@ impl StatsHistory {
 
     /// Records the counts by direction of a peer list asked for at `at`. A list for the newest
     /// list's time replaces it. The Dashboard has one ask out at a time, so an older time means
-    /// the wall clock stepped back: the lists asked for after it go, as in
+    /// the wall clock stepped back: the lists start again from it, as the samples do in
     /// [`StatsHistory::push`]. Past [`MAX_PEER_LISTS`] the oldest go. The samples it reaches,
     /// filed already or still to come, take its counts ([`StatsHistory::list_for`]).
     pub fn record_peers(&mut self, at: SystemTime, peers: &[PeerInfo]) {
@@ -175,8 +172,13 @@ impl StatsHistory {
             outbound,
             at,
         };
-        let older = self.peer_lists.partition_point(|list| list.at < at);
-        self.peer_lists.truncate(older);
+        match self.peer_lists.last() {
+            Some(newest) if newest.at == at => {
+                self.peer_lists.pop();
+            }
+            Some(newest) if newest.at > at => self.peer_lists.clear(),
+            _ => {}
+        }
         self.peer_lists.push(split);
         if self.peer_lists.len() > MAX_PEER_LISTS {
             let excess = self.peer_lists.len() - MAX_PEER_LISTS;
@@ -473,16 +475,15 @@ mod tests {
         history.push(&stats(10, 999));
         assert_eq!(history.window(None, at(10)).len(), 3);
         assert_eq!(history.latest().unwrap().height, 120);
-        // An older sample: the clock stepped back. The samples dated after it go, one at its
-        // time is replaced, and it is the newest.
+        // An older sample: the clock stepped back. The history starts again from it.
         history.push(&stats(5, 111));
         let heights: Vec<_> = history
             .window(None, at(10))
             .iter()
             .map(|s| (s.at, s.height))
             .collect();
-        assert_eq!(heights, vec![(at(0), 100), (at(5), 111)]);
-        assert_eq!(history.oldest_from(None).map(|s| s.height), Some(100));
+        assert_eq!(heights, vec![(at(5), 111)]);
+        assert_eq!(history.oldest_from(None).map(|s| s.height), Some(111));
         assert_eq!(
             history.oldest_from(Some(at(3))).map(|s| s.height),
             Some(111)
@@ -518,14 +519,16 @@ mod tests {
         assert_eq!(history.latest().map(|s| s.height), Some(114));
         assert_eq!(history.last_height_change_at(), Some(now));
         let heights: Vec<_> = history.window(None, now).iter().map(|s| s.height).collect();
-        assert_eq!(heights, [113, 114], "the samples dated after the step went");
+        assert_eq!(heights, [113, 114], "only the samples after the step");
         // The peer lists follow it too: the first list after the step drops the one before.
         assert_eq!(history.peer_split_at(at(18_060)), Some((0, 8)));
         history.record_peers(now, &[peer(true, None)]);
         assert_eq!(history.peer_split_at(at(18_060)), None);
         assert_eq!(history.peer_split_at(now), Some((1, 0)));
 
-        // A short step leaves the samples dated before the new one, in order.
+        // A short step: the sample dated 30 s was taken before the one dated 60 s, so more
+        // than 10 s before the new one. No rate spans the step, until the samples after it
+        // span MIN_RATE_SPAN.
         let mut short = self::history(&[(0, 100), (30, 130), (60, 190)]);
         short.push(&stats(40, 200));
         let now = at(40);
@@ -534,9 +537,81 @@ mod tests {
             .iter()
             .map(|s| (s.at, s.height))
             .collect();
-        assert_eq!(samples, [(at(0), 100), (at(30), 130), (at(40), 200)]);
-        let rate = short.block_rate(None, now).unwrap();
-        assert!((rate - 150.0).abs() < 1e-9, "100 blocks in 40 s: {rate}");
+        assert_eq!(samples, [(at(40), 200)]);
+        assert_eq!(short.block_rate(None, now), None);
+        short.push(&stats(70, 230));
+        let rate = short.block_rate(None, at(70)).unwrap();
+        assert!((rate - 60.0).abs() < 1e-9, "30 blocks in 30 s: {rate}");
+    }
+
+    /// Review of bugs-deferred row 18's fix: a node syncs at 100 blocks a minute and the wall
+    /// clock steps back 1 h. The samples kept that are dated before the new one were taken more
+    /// than an hour before it, so the sync hero's rate over its 15 min window counted 1 h 15 min
+    /// of blocks as 15 min, about 500 blocks a minute, and its ETA was 5 times too short; the
+    /// Height delta over a range was inflated the same way. No rate or delta spans the step.
+    #[test]
+    fn no_rate_or_delta_spans_a_backward_step() {
+        // Two hours at 100 blocks a minute: 10 blocks every 6 s.
+        let mut history = StatsHistory::default();
+        for (secs, height) in (0..=7200).step_by(6).zip((1_000_000..).step_by(10)) {
+            history.push(&stats(secs, height));
+        }
+        let rate = history
+            .block_rate(Some(HERO_RATE_WINDOW), at(7200))
+            .unwrap();
+        assert!((rate - 100.0).abs() < 1e-9, "{rate}");
+        let top = history.latest().unwrap().height;
+        let hour = Some(Duration::from_secs(3600));
+        // The clock steps back 1 h; the node goes on at the same pace.
+        let push_from = |history: &mut StatsHistory, from: u64, to: u64| {
+            for secs in (from..=to).step_by(6) {
+                history.push(&stats(secs, top + (secs - 3600) / 6 * 10));
+            }
+        };
+        push_from(&mut history, 3606, 3606);
+        let now = at(3606);
+        assert_eq!(history.block_rate(Some(HERO_RATE_WINDOW), now), None);
+        assert_eq!(
+            history.eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now),
+            None
+        );
+        assert_eq!(history.delta(Field::Height, hour, now), None);
+        // Until the samples after the step span MIN_RATE_SPAN.
+        push_from(&mut history, 3612, 3630);
+        assert_eq!(history.block_rate(Some(HERO_RATE_WINDOW), at(3630)), None);
+        push_from(&mut history, 3636, 3636);
+        let now = at(3636);
+        let rate = history.block_rate(Some(HERO_RATE_WINDOW), now).unwrap();
+        assert!((rate - 100.0).abs() < 1e-9, "{rate}");
+        assert_eq!(history.delta(Field::Height, hour, now), Some(50));
+        let remaining = history.latest().unwrap().remaining();
+        let eta = history
+            .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now)
+            .unwrap();
+        let expected = remaining as f64 * 60.0 / 100.0;
+        assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
+    }
+
+    /// Review of bugs-deferred row 18's fix: the lists kept that are dated before the first one
+    /// after a step back were asked for before the lists it dropped, so they joined the lists
+    /// after it with no gap. Here the dropped lists had an inbound peer: the lists said 15
+    /// minutes without one after only 10. The lists start again from the step.
+    #[test]
+    fn peer_lists_from_before_a_backward_step_do_not_count() {
+        let mut history = StatsHistory::default();
+        for secs in (0..=600).step_by(15) {
+            let inbound = (450..=600).contains(&secs);
+            history.record_peers(at(secs), &[peer(inbound, None)]);
+        }
+        // The clock steps back 5 min.
+        for secs in (300..=900).step_by(15) {
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(!history.no_inbound_over(NO_INBOUND, None, at(900)));
+        for secs in (915..=1200).step_by(15) {
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(history.no_inbound_over(NO_INBOUND, None, at(1200)));
     }
 
     #[test]

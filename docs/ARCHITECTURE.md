@@ -887,15 +887,18 @@ the samples it lets go. The tiles read them over the range the user picks up to 
 Mempool sparkline and the Mempool and Disk deltas over All too, which then say since their
 oldest sample); the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
 so they do not move with the range control.
-The four histories share one rule for the wall clock, which dates their samples: a sample
-dated before the newest one kept means the clock stepped back (an NTP step, a dual-boot
-computer whose clock keeps local time). The entries dated after it go and it is kept, so the
-newest pushed is the newest, and each history stays in the order of its dates, which its
-windows search by. The peer lists, which the Dashboard asks for one at a time, follow the same
-rule. The episodes take a reading dated before the one before it for a gap, as they take a
-sleep, and the resource rates take no interval, and the memory mean no sample, from more
-than their span of the run's own clock before the newest sample, so a minute after a step is
-still one minute.
+The four histories keep their samples in the order of their dates, which their windows
+search by, and a sample dated before the newest one kept means the wall clock stepped back
+(an NTP step, a dual-boot computer whose clock keeps local time). Every sample kept was then
+taken before the new one, however it is dated, and how long before is not known: the
+statistics, metrics and computer histories start again from the new sample, so no rate,
+delta or episode spans the step, as in the stored history, whose first row after a step
+starts with a gap. The peer lists, which the Dashboard asks for one at a time, start again
+from a list asked for before the newest. The computer's history first lets its samples go
+into the episodes it carries, which take a reading dated before the one before it for a gap,
+as they take a sleep. The resource history drops only the samples dated after the new one:
+its rates take no interval, and its memory mean no sample, from more than their span of the
+run's own clock before the newest sample, so a minute after a step is still one minute.
 
 **Health verdict.** `ui/src/health.rs` folds the status, the latest statistics, both
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a

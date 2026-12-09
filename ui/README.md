@@ -311,7 +311,7 @@ to the CSP when it serves the bundled assets.
 | `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
 | `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs` with several nodes, `settings.rs`) and the first-run wizard (`first_run.rs`) |
 
-Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back: the samples dated after it go, so the newest pushed is the newest, and the windows, which search by date, stay right.
+Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back, and every sample kept was taken before it by a time not known: the statistics, metrics and computer histories start again from it, so no rate, delta or episode spans the step. The resource history, whose rates measure the run's own clock, drops only the samples dated after it.
 
 The crate also compiles natively so `cargo clippy --workspace --all-targets` and
 `cargo test --workspace` cover it; the native binary only prints a hint. Check the wasm build with

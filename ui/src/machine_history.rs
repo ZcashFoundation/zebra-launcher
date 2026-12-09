@@ -315,13 +315,19 @@ impl MachineHistory {
 
     /// Records a published sample. One taken when the newest was replaces it (the sampler
     /// published the same reading again with more in it). An older one means the wall clock
-    /// stepped back: the samples dated after it go, with one at its time, so it is the newest
-    /// and the samples stay in order; the episodes take the step for a gap
-    /// ([`Episode::current`]). Past [`MAX_SAMPLES`] the oldest go, into the folds of the
-    /// conditions it follows.
+    /// stepped back: every sample kept was taken before it, however it is dated, and how long
+    /// before is not known. They all go, into the folds of the conditions it follows, and the
+    /// history starts again from it, so no figure spans the step and the episodes take it for
+    /// a gap ([`Episode::current`]). Past [`MAX_SAMPLES`] the oldest go, into the folds too.
     pub fn push(&mut self, sample: &MachineResources) {
-        let older = self.samples.partition_point(|kept| kept.at < sample.at);
-        self.samples.truncate(older);
+        let newest = self.samples.back().map(|newest| newest.at);
+        if newest == Some(sample.at) {
+            self.samples.pop_back();
+        } else if newest.is_some_and(|newest| newest > sample.at) {
+            while let Some(gone) = self.samples.pop_front() {
+                self.let_go(&gone);
+            }
+        }
         self.samples.push_back(sample.clone());
         while self.samples.len() > MAX_SAMPLES {
             if let Some(gone) = self.samples.pop_front() {
@@ -679,6 +685,47 @@ mod tests {
             history.free_episode(&node, full).map(|e| e.since),
             Some(at(low))
         );
+    }
+
+    /// Review of bugs-deferred row 12's fix: the memory runs low for a minute, recovers, and
+    /// the wall clock steps back 30 s as it runs low again. The samples kept that are dated
+    /// before the first one after the step were taken before the samples it dropped, which had
+    /// left the condition, so the run from before the step joined the one after it with no gap
+    /// and met rule 20's sustain time a minute early. The history starts again from the step,
+    /// which the conditions it follows take for a gap.
+    #[test]
+    fn a_run_from_before_a_backward_step_does_not_join_the_one_after() {
+        let out = MemoryCondition::AvailableBelow {
+            enter: 0.05,
+            sustain: Duration::from_secs(120),
+            leave: 0.07,
+        };
+        // Judged on the samples kept only.
+        let low = MemoryCondition::AvailableBelow {
+            enter: 0.06,
+            sustain: Duration::from_secs(120),
+            leave: 0.08,
+        };
+        let mut history = MachineHistory::following(&[out], &[]);
+        // Low from 500 s to 560 s, then memory to spare until 595 s.
+        for secs in (0..=595).step_by(5) {
+            let gib = if (500..=560).contains(&secs) {
+                0.6
+            } else {
+                4.0
+            };
+            history.push(&memory(secs, gib));
+        }
+        // The clock steps back 30 s, and the memory is low again.
+        for secs in (565..=680).step_by(5) {
+            history.push(&memory(secs, 0.6));
+        }
+        assert_eq!(history.latest().map(|m| m.at), Some(at(680)));
+        assert_eq!(history.episode(out), None, "115 s since the step");
+        assert_eq!(history.episode(low), None);
+        history.push(&memory(685, 0.6));
+        assert_eq!(history.episode(out).map(|e| e.since), Some(at(565)));
+        assert_eq!(history.episode(low).map(|e| e.since), Some(at(565)));
     }
 
     #[test]

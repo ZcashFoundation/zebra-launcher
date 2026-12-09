@@ -52,19 +52,15 @@ fn reduce(snapshot: &MetricsSnapshot) -> MetricsSnapshot {
 
 impl MetricsHistory {
     /// Records a published snapshot. One with the newest's time is a repeat and is ignored.
-    /// An older one means the wall clock stepped back: the snapshots dated after it go, with
-    /// one at its time, so it is the newest and the snapshots stay in order. Past
-    /// [`MAX_SNAPSHOTS`] the oldest go.
+    /// An older one means the wall clock stepped back: every snapshot kept was read before it,
+    /// however it is dated, and how long before is not known, so the history starts again from
+    /// it and no rate or delta spans the step. Past [`MAX_SNAPSHOTS`] the oldest go.
     pub fn push(&mut self, snapshot: &MetricsSnapshot) {
-        if self
-            .snapshots
-            .last()
-            .is_some_and(|last| snapshot.at == last.at)
-        {
-            return;
+        match self.snapshots.last() {
+            Some(last) if last.at == snapshot.at => return,
+            Some(last) if last.at > snapshot.at => self.snapshots.clear(),
+            _ => {}
         }
-        let older = self.snapshots.partition_point(|s| s.at < snapshot.at);
-        self.snapshots.truncate(older);
         self.snapshots.push(reduce(snapshot));
         let excess = self.snapshots.len().saturating_sub(MAX_SNAPSHOTS);
         self.snapshots.drain(..excess);
@@ -364,17 +360,49 @@ mod tests {
         history.push(&ready(snapshot(60, 2100.0, 6e6, 6e5, 60.0), 3.0));
         let now = at(60);
         let times: Vec<_> = history.window(None, now).iter().map(|s| s.at).collect();
-        assert_eq!(
-            times,
-            [at(30), at(60)],
-            "the snapshots dated after the step went"
-        );
+        assert_eq!(times, [at(30), at(60)], "only the snapshots after the step");
         assert_eq!(history.disk_bytes(), Some(2100));
         assert_eq!(history.disk_delta(None, now), Some(100));
         let (rate_in, rate_out) = history.net_rate(None, now).unwrap();
         assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
         assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
         assert_eq!(history.value_at(names::DISK_BYTES, at(45)), Some(2000.0));
+    }
+
+    /// Review of bugs-deferred row 16's fix: the wall clock steps back 1 h. The snapshots kept
+    /// that are dated before the first one after the step were read more than an hour before
+    /// it, so the pair across the join added an hour of network bytes and verified blocks in
+    /// 10 s of dates, and the disk delta an hour of growth, until the window moved past the
+    /// step. No rate or delta spans the step.
+    #[test]
+    fn no_rate_or_delta_spans_a_backward_step() {
+        // A snapshot every 30 s: 100 kB/s in, 10 kB/s out, a block and 1 kB of state each.
+        let read = |secs: u64, count: u32| {
+            let count = f64::from(count);
+            snapshot(secs, 1e3 * count, 3e6 * count, 3e5 * count, count)
+        };
+        let mut history = MetricsHistory::default();
+        for (secs, count) in (0..=7200).step_by(30).zip(0..) {
+            history.push(&read(secs, count));
+        }
+        let span = Some(Duration::from_secs(15 * 60));
+        let (rate_in, _) = history.net_rate(span, at(7200)).unwrap();
+        assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
+        // The clock steps back 1 h just before the next snapshot.
+        history.push(&read(3630, 241));
+        let now = at(3630);
+        assert_eq!(history.net_rate(span, now), None);
+        assert_eq!(history.disk_delta(span, now), None);
+        assert_eq!(history.verified_block_rate(span, now), None);
+        history.push(&read(3660, 242));
+        history.push(&read(3690, 243));
+        let now = at(3690);
+        let (rate_in, rate_out) = history.net_rate(span, now).unwrap();
+        assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
+        assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
+        assert_eq!(history.disk_delta(span, now), Some(2000));
+        let blocks = history.verified_block_rate(span, now).unwrap();
+        assert!((blocks - 2.0).abs() < 1e-9, "{blocks}");
     }
 
     #[test]
