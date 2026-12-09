@@ -795,7 +795,11 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      over the cap are pruned every 10 minutes.
   5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
      day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
-     writes, for an alert.
+     writes, for an alert. The rows from before are picked by their times, and only among
+     those taken since the clock last stepped back: after a step back the older rows'
+     times no longer tell their age, so each is empty until the rows since reach that far.
+     A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
+     it counts the jump.
 - **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the
   thread starts a walk of each node's state folder, each on its own task of Tokio's blocking
   pool (a thread of its own outside a runtime), and goes on ticking. A folder that hangs, on
@@ -855,7 +859,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
   not recorded; a node forgotten within a tick gets no row and its files do not come back,
   then it counts from 0; `Latest`'s rows from a minute, 10 minutes and a day before after a
-  restart; one warning per streak of failed writes; and a crash: the test binary runs
+  restart, and none from before a backward step of the clock; one warning per streak of failed writes; and a crash: the test binary runs
   itself as a child that records a running node, is killed with `SIGKILL` after two ticks,
   and a Recorder started on the same folder lowers no counter and writes one `exact: false`
   line to `runs.jsonl`. `tests/registry.rs` (`deleting_a_nodes_data_forgets_its_history`):

@@ -65,9 +65,24 @@ fn bytes(value: f64) -> Option<u64> {
     (value.is_finite() && value >= 0.0).then_some(value as u64)
 }
 
-/// The newest row of `rows` taken at `t` or before.
-fn at_or_before(rows: &VecDeque<Row>, t: u64) -> Option<Row> {
-    rows.iter().rev().find(|row| row.t <= t).copied()
+/// The newest row of `rows`, oldest first, taken at `t` or before, counting back from a row
+/// taken at `now` after them. The rows are in the order they were taken, so after the clock
+/// stepped back the rows from before the step have later times than those after it: their
+/// times no longer tell how long ago they were taken, and a rate over one would divide by the
+/// wrong seconds. The count stops at the first row whose time is past that of the row after
+/// it, and finds none.
+fn at_or_before(rows: &VecDeque<Row>, now: u64, t: u64) -> Option<Row> {
+    let mut after = now;
+    for row in rows.iter().rev() {
+        if row.t > after {
+            return None;
+        }
+        if row.t <= t {
+            return Some(*row);
+        }
+        after = row.t;
+    }
+    None
 }
 
 /// One series' files, rings and write failures.
@@ -180,13 +195,13 @@ impl Series {
     }
 
     /// Keeps `row`: in the rings, and buffered for the files. Returns it with the rows from
-    /// 1 minute, 10 minutes and a day before.
+    /// 1 minute, 10 minutes and a day before, none from before a backward step of the clock.
     pub fn push(&mut self, row: Row) -> Recent {
         let recent = Recent {
             now: row,
-            min1: at_or_before(&self.ring, row.t.saturating_sub(60)),
-            min10: at_or_before(&self.ring, row.t.saturating_sub(600)),
-            day: at_or_before(&self.day, row.t.saturating_sub(DAY_SECS)),
+            min1: at_or_before(&self.ring, row.t, row.t.saturating_sub(60)),
+            min10: at_or_before(&self.ring, row.t, row.t.saturating_sub(600)),
+            day: at_or_before(&self.day, row.t, row.t.saturating_sub(DAY_SECS)),
         };
         push_ring(&mut self.ring, row);
         push_day(&mut self.day, row);

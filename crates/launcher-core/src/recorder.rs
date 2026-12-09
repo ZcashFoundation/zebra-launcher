@@ -292,6 +292,13 @@ impl RecorderConfig {
 }
 
 /// A series' newest row and its rows from before, for rates and day figures with no query.
+///
+/// The rows from before are taken by their times, `t`, and only from after the clock last
+/// stepped back: the times of the rows before a backward step no longer tell how long ago
+/// they were taken. So after a step back each is `None` until the rows taken since reach that
+/// far back: a minute for `min1`, 10 minutes for `min10`, a day for `day`. A step forward is
+/// not seen, since it looks like a gap (Zeal closed, or the computer asleep): a rate across
+/// it counts the seconds the clock jumped.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recent {
     /// The row of the last tick.

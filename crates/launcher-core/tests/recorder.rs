@@ -972,6 +972,27 @@ fn latest_holds_the_rows_from_one_and_ten_minutes_and_a_day_ago() {
     assert_eq!(recent.min10.map(|row| row.t), Some(T0 + 60 - 600));
     let zeal = *recorder.latest().borrow().get(ZEAL).expect("Zeal's row");
     assert_eq!(zeal.min1.map(|row| row.t), Some(T0));
+
+    // The clock steps back an hour. The rows from before the step now have later times than
+    // those after it, and none is taken: the stored row a minute before the third tick by its
+    // time was taken about an hour before it, and a rate over it would be some 60 times too
+    // high.
+    let stepped = T0 + 70 - 3_600;
+    for i in 0..3 {
+        recorder.tick_at(at(stepped + 10 * i));
+    }
+    let recent = node_row(&recorder);
+    assert_eq!((recent.min1, recent.min10, recent.day), (None, None, None));
+    let zeal = *recorder.latest().borrow().get(ZEAL).expect("Zeal's row");
+    assert_eq!((zeal.min1, zeal.min10, zeal.day), (None, None, None));
+
+    // A minute after the step, the rows taken since are the ones from a minute ago.
+    for i in 3..=6 {
+        recorder.tick_at(at(stepped + 10 * i));
+    }
+    let recent = node_row(&recorder);
+    assert_eq!(recent.min1.map(|row| row.t), Some(stepped));
+    assert_eq!((recent.min10, recent.day), (None, None));
 }
 
 #[test]
