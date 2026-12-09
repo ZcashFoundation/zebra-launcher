@@ -29,6 +29,7 @@ use crate::{
     pidfile::{self, StaleProcess},
     policy::{Decision, RestartTracker},
     process::{ChildHandle, SpawnedChild, Spawner, StopMethod, TreeProbe},
+    resources::FinalReadings,
 };
 
 /// Longer lines are truncated; zebrad's are a few hundred bytes.
@@ -598,7 +599,12 @@ impl Actor {
         let tasks = vec![
             tokio::spawn(pump(stdout, id, LogStream::Stdout, self.child_tx.clone())),
             tokio::spawn(pump(stderr, id, LogStream::Stderr, self.child_tx.clone())),
-            tokio::spawn(wait_for_exit(child, id, self.child_tx.clone())),
+            tokio::spawn(wait_for_exit(
+                child,
+                id,
+                self.child_tx.clone(),
+                self.config.final_readings.clone(),
+            )),
         ];
 
         if let Some(path) = &self.config.pidfile
@@ -1107,9 +1113,89 @@ fn is_sigterm(_signal: i32) -> bool {
     false
 }
 
-async fn wait_for_exit(mut child: Child, run: u64, tx: mpsc::Sender<ChildEvent>) {
+/// Waits for run `run`'s zebrad to exit, reaps it and reports its exit. With `final_readings`
+/// on Linux it first waits for the exit without reaping, asks the ResourceHub for the run's
+/// final reading with what zebrad read and wrote, and reaps once the hub answers or
+/// [`super::FINAL_READING_WAIT`] has passed: until then the zombie keeps its final CPU
+/// times.
+async fn wait_for_exit(
+    mut child: Child,
+    run: u64,
+    tx: mpsc::Sender<ChildEvent>,
+    final_readings: Option<FinalReadings>,
+) {
+    #[cfg(target_os = "linux")]
+    if let Some(finals) = final_readings
+        && let Some(pid) = child.id()
+    {
+        let wait = super::FINAL_READING_WAIT;
+        match exited(pid).await {
+            Ok(io) => {
+                if !finals.read(run, Some(io), wait).await {
+                    tracing::debug!(run, "no final reading of the run within {wait:?}");
+                }
+            }
+            Err(err) => tracing::debug!(%err, run, "waiting for zebrad's exit failed"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(final_readings);
     let status = child.wait().await;
     let _ = tx.send(ChildEvent::Exited { run, status }).await;
+}
+
+/// Waits until the child `pid` has exited, without reaping it, and returns what it read and
+/// wrote ([`wait_exited`]). The wait runs on a thread of its own, not `spawn_blocking`: a
+/// runtime dropped while zebrad runs waits for its blocking tasks, and this one would wait for
+/// zebrad.
+#[cfg(target_os = "linux")]
+async fn exited(pid: u32) -> io::Result<crate::resources::ExitIo> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("zeal-exit-wait".into())
+        .spawn(move || {
+            let _ = tx.send(wait_exited(pid));
+        })?;
+    rx.await
+        .map_err(|_| io::Error::other("the exit waiter's thread ended without an answer"))?
+}
+
+/// Blocks until the child `pid` has exited, leaving it a zombie (`waitid` with `WNOWAIT`), and
+/// returns what it read from and wrote to storage, its reaped children included, from the
+/// rusage the raw syscall fills (the libc wrapper and nix take none). Blocks are 512 bytes.
+#[cfg(target_os = "linux")]
+fn wait_exited(pid: u32) -> io::Result<crate::resources::ExitIo> {
+    use nix::libc;
+    // SAFETY: both are plain C structs of integers, for which all zero bits are valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `waitid` writes at most one `siginfo_t` and one `rusage` through the two
+        // pointers, which point at live locals of those types. The arguments are passed as
+        // longs, as the kernel reads them.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::c_long::from(libc::P_PID),
+                libc::c_long::from(pid),
+                &raw mut info,
+                libc::c_long::from(libc::WEXITED | libc::WNOWAIT),
+                &raw mut usage,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    let bytes = |blocks: libc::c_long| u64::try_from(blocks).unwrap_or(0).saturating_mul(512);
+    Ok(crate::resources::ExitIo {
+        read: bytes(usage.ru_inblock),
+        written: bytes(usage.ru_oublock),
+    })
 }
 
 /// Forwards lines from one pipe until EOF, then reports EOF.

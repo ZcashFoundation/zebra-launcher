@@ -265,6 +265,7 @@ impl LinuxReader {
             // truncated, which may not be the writer, so this can fall or bottom out at 0; the
             // fold's published total never falls.
             written: io.map(|io| io.write_bytes.saturating_sub(io.cancelled_write_bytes)),
+            cancelled: io.map(|io| io.cancelled_write_bytes),
             threads: Some(stat.threads),
             descriptors,
         }))

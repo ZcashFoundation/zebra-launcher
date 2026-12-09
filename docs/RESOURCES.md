@@ -121,7 +121,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | Bytes the tree read from and wrote to storage since the spawn. On Linux, written is net of cancelled writes, subtracted process by process: bytes that never reached the disk because their file was deleted or truncated first come off the written count of the process that deleted or truncated it, down to 0 (see Caveats). |
 | Unit | Bytes. Rates are shown in decimal MB/s, like the other disk figures. |
-| Linux | `read_bytes`, and `write_bytes` less `cancelled_write_bytes` (never below 0), from `/proc/<pid>/io`; a kernel that prints no `cancelled_write_bytes` line counts as nothing cancelled. These count the storage layer. `rchar` and `wchar` are not used: they count every read and write call, sockets and pipes included. A process's counts include the children it waited for (`kernel/exit.c` adds a reaped child's counts to its parent). |
+| Linux | `read_bytes`, and `write_bytes` less `cancelled_write_bytes` (never below 0), from `/proc/<pid>/io`; a kernel that prints no `cancelled_write_bytes` line counts as nothing cancelled. These count the storage layer. `rchar` and `wchar` are not used: they count every read and write call, sockets and pipes included. A process's counts include the children it waited for (`kernel/exit.c` adds a reaped child's counts to its parent). An exited root's `io` file is root's to read (a zombie has no memory map, so `/proc` gives its files to root), so its run's final reading takes the root's bytes from the rusage `waitid` reports for it before it is reaped: blocks of 512 bytes, written gross, made net with the cancelled writes its last reading saw. |
 | macOS | `ri_diskio_bytesread` and `ri_diskio_byteswritten` from the same call. Reaped children are not rolled up: XNU's child rollup holds only times, wakeups and pageins. |
 | Windows | The job's `IoInfo.ReadTransferCount` and `WriteTransferCount`. They cover every process ever in the job, but they count all I/O (files, network and devices), so Zeal labels them "I/O", not "Disk". For each process: `GetProcessIoCounters`. |
 | Cost | Linux: one read per member. macOS and Windows: no extra call. |
@@ -318,7 +318,9 @@ total(t) = Σ over live members (own + rollup) + lost(t)
   `SIGCHLD`; a child reaped that way is never folded into its parent.
 - **A member with no live parent in the tree disappears.** This is the root, reaped by
   Zeal, or an orphan reaped by init. Its last-seen total moves to `lost`, and at most its
-  last 5 s are missed.
+  last 5 s are missed. The root's are not on Linux: its run's final reading, taken after it
+  exits and before Zeal reaps it, is its last-seen total ([The ResourceHub](#the-resourcehub),
+  "Final reading").
 - **macOS I/O.** macOS does not roll up I/O, so every departed member moves its last-seen
   bytes to `lost`.
 - **Never decreasing.** The published total is `max(previous, total(t))`, so it never falls
@@ -355,18 +357,18 @@ Windows needs none of this: the job keeps the totals.
 
 | File | What it holds |
 | --- | --- |
-| `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
-| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub`, `HubHandle::track`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process; the pure filter of Zeal's reading (`without_nodes`). |
+| `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `ExitIo`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
+| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub`, `HubHandle::register` and `Registration::track` (`HubHandle::track` for a node without final readings), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; the pure filter of Zeal's reading (`without_nodes`). |
 | `registry.rs` | `RegistryConfig.reader` (this platform's by default) and `RegistryConfig.hub`; `spawn` starts a hub when none is given; `RegistryHandle::hub`. |
-| `runtime.rs` | `spawn` tracks the node on the hub with the node's spec watch and its supervisor's probe. |
-| `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks. Tested on literal process tables. |
+| `runtime.rs` | `spawn` registers the node on the hub with its spec watch, gives the registration's `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe. |
+| `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
 | `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree (`own_process`) without the spawn check, and its I/O without its reaped children's. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
 | `process/windows.rs` | `Job::accounting`, `Job::process_ids` and `Job::contains`, next to `Job::terminate`. |
-| `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. |
+| `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
 
@@ -385,7 +387,8 @@ commit of its own.
   `Some(handle.probe(id, wall, mono))`.
 - `finalize` (`actor.rs:657`) sends `None` right after `self.run.take()`.
 
-**What is measured.** A node is measured from its spawn to the end of its exit drain:
+**What is measured.** A node is measured from its spawn to the end of its exit drain, and
+on Linux through its exit (the hub's "Final reading"):
 
 - Starting: the database open, and the start-up scan of an `indexer` build (zebra#11090).
 - Running and Stopping.
@@ -410,16 +413,20 @@ its own, on ticks that were not aligned.
 **Wiring.** `registry::spawn` takes `RegistryConfig::hub`, or when it is `None` starts a hub
 with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) every
 `RegistryConfig::resource_interval` (5 s); `RegistryHandle::hub` returns it. For each node,
-`Actor::new_runtime` makes the node's spec watch first, and `runtime::spawn` calls
-`hub.track(spec_rx, supervisor.watch_probe())`. `NodeHandle.resources` is the receiver that
-returns.
+`Actor::new_runtime` makes the node's spec watch first. `runtime::spawn` calls
+`hub.register(spec_rx)` before it starts the supervisor, sets
+`SupervisorConfig::final_readings` to the registration's `FinalReadings`, and once the
+supervisor exists calls `registration.track(supervisor.watch_probe())`.
+`NodeHandle.resources` is the receiver that returns.
 
 ```rust
 /// Starts the hub, which reads with `reader` every `every` (5 s), and Zeal's own process.
 pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle;
 
 impl HubHandle {
-    /// Sync: one command over an unbounded channel.
+    /// Before the supervisor exists: holds the node's final-reading channel.
+    pub fn register(&self, spec: watch::Receiver<NodeSpec>) -> Registration;
+    /// `register(spec).track(probe)`: a node whose runs get no final reading.
     pub fn track(
         &self,
         spec: watch::Receiver<NodeSpec>,
@@ -427,6 +434,21 @@ impl HubHandle {
     ) -> watch::Receiver<Option<NodeResources>>;
     /// Zeal's own row (see below).
     pub fn zeal(&self) -> watch::Receiver<Option<NodeResources>>;
+}
+
+impl Registration {
+    /// For `SupervisorConfig::final_readings`; cheap to clone.
+    pub fn final_readings(&self) -> FinalReadings;
+    /// Sync: one command over an unbounded channel.
+    pub fn track(
+        self,
+        probe: watch::Receiver<Option<TreeProbe>>,
+    ) -> watch::Receiver<Option<NodeResources>>;
+}
+
+impl FinalReadings {
+    /// Sends `FinalReq { run, io, ack }` and waits at most `limit` for the ack.
+    pub async fn read(&self, run: u64, io: Option<ExitIo>, limit: Duration) -> bool;
 }
 ```
 
@@ -466,9 +488,32 @@ impl HubHandle {
      own read panics stops, and the other readings are folded as usual.
    - `io::ErrorKind::Unsupported` ends the hub. Every node's sample becomes `None` and its
      receiver closes, and a later `track` returns a closed receiver.
-7. **Drop.** A node is dropped when its probe's sender (its supervisor) closes, or when
+7. **Final reading (Linux).** The last seconds of a run, after its last tick, used to go
+   unread (bugs-deferred row 8): a run that burned CPU or wrote a file in its last 5 s, or
+   lived less than 5 s, showed none of it. Now the supervisor's exit waiter waits for the
+   exit in `waitid(P_PID, pid, WEXITED | WNOWAIT)` on a thread of its own (not
+   `spawn_blocking`, so a runtime dropped while zebrad runs never waits for zebrad), which
+   leaves zebrad a zombie and reports its rusage. It sends `FinalReq { run, io, ack }` to the
+   hub over the node's `FinalReadings` and waits at most 2 s for the ack, then
+   `child.wait()` reaps.
+   - On a request the hub reads that node's tree at once, alone and without the open files.
+     The zombie root keeps its `stat`, so its final CPU times are read as usual, and its
+     memory reads 0. Its `io` is root's to read by then, so the hub gives the root the bytes
+     of `io` (`ExitIo`: the rusage's blocks × 512, written made net with the cancelled
+     writes last seen) before the fold. Members still alive come with the reading, and the
+     fold settles departures as on a tick. The hub publishes the reading, then acks.
+   - A final reading less than half an interval after the run's last reading keeps that
+     reading's rate, as a tick would not read it so soon.
+   - The hub closes each run at most once: a second request for it, or a request for a run
+     the probe no longer names, is acked without a read. A run that ends before the hub
+     followed its probe gets one read, its final one. The closed run is still read on the
+     ticks until its probe changes, for descendants that outlive the root.
+   - Without an ack within 2 s, when the read fails, or without a `FinalReadings`, the run
+     ends with its last published counters, as before. So do runs on macOS and Windows,
+     which still miss up to their last 5 s.
+8. **Drop.** A node is dropped when its probe's sender (its supervisor) closes, or when
    every receiver of its samples is gone. The hub ends when no handle and no node are left.
-8. **Logs.** What the hub logs about a node goes in the node's span
+9. **Logs.** What the hub logs about a node goes in the node's span
    (`log_span::node_span(id)`, `info_span!("node", node = %id)` with no parent), built when
    it logs from the node's spec watch as it is then. A node that the first run's network
    switch renames (bugs-deferred row 21) logs under its new id; the registry's
@@ -853,8 +898,15 @@ pub struct Identity {
 
 /// One member as a reader saw it: `id`, `ppid`, `name`, `started_at`, `cpu_own_secs`,
 /// `cpu_rollup_secs` (Linux cutime + cstime, macOS ri_child_*, 0 on Windows), and the
-/// optional memory, peak, committed, read, written, threads and descriptors.
+/// optional memory, peak, committed, read, written, cancelled (Linux: the cancelled writes
+/// already taken off written), threads and descriptors.
 pub struct MemberReading { /* the fields above */ }
+
+/// Linux: a run's root's bytes read and written (gross) until its exit, from `waitid`'s rusage.
+pub struct ExitIo {
+    pub read: u64,
+    pub written: u64,
+}
 
 /// One tick's reading of a tree, before the fold.
 pub struct TreeReading {
@@ -1370,7 +1422,9 @@ timebase path runs) and windows-2025 (`ci.yml`).
 ### Live tests (`crates/launcher-core/tests/resources.rs`)
 
 They use `support/helpers.rs`, a 200 ms interval and `watch::Receiver::wait_for`. Each test
-samples its fake-zebrad through a hub of its own (`spawn_hub` with `platform_reader()`).
+samples its fake-zebrad through a hub of its own (`spawn_hub` with `platform_reader()`),
+registered before the supervisor as a node's runtime does it, so the hub takes each run's
+final reading.
 
 New fake-zebrad modes, documented in its mode table:
 
@@ -1383,6 +1437,7 @@ New fake-zebrad modes, documented in its mode table:
 | `FAKE_ZEBRAD_CHILD=session` | The child calls `setsid()` first, like Zebend's services. | It is a member: by parent link on Unix, by the job on Windows. |
 | `FAKE_ZEBRAD_CHILD=short` | A child that spins 100 ms and exits; this test samples every 1 s, so the child falls between two samples. | Its CPU is still counted; it is never listed. |
 | `FAKE_ZEBRAD_CHILD=late` | A child that spins 500 ms and exits; fake-zebrad reaps it 15 s later. | `cpu_secs` counts the child's CPU once on every OS. |
+| `FAKE_ZEBRAD_EXIT_AFTER_MS=2500`, with `BURN_MS=1500` and `WRITE_MB=32` | Exits 0 that long after `Starting zebrad`, once the burn and the write are done: between the spawn's reading and the first tick at the real 5 s interval. | Linux (`the_final_interval_of_a_run_is_counted`, bugs-deferred row 8): the run's last sample, its final reading, has `cpu_secs` ≥ 1.4 and `written_bytes` ≥ 32 MiB. |
 
 The ignored real-zebrad contract job (`tests/real_zebrad.rs`) gains one check: on Regtest,
 the pinned zebrad's memory is at least its own state memory, it is one process (its Regtest

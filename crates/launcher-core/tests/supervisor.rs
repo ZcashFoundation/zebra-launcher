@@ -533,6 +533,65 @@ async fn zebrad_stopping_at_its_configured_height_leaves_the_node_stopped() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// The state letter of `/proc/<pid>/stat`, `None` once the process is gone.
+#[cfg(target_os = "linux")]
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// Linux: once zebrad exits, the exit waiter asks the ResourceHub for the run's final reading
+/// while zebrad is a zombie, with the I/O its exit reported, and reaps it once the hub answers.
+/// A hub that never answers holds the exit for at most 2 s.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
+    let mut fx = fixture("ok");
+    fx.config
+        .command
+        .env
+        .push(("FAKE_ZEBRAD_EXIT_AFTER_MS".into(), "300".into()));
+    let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
+    fx.config.final_readings = Some(finals);
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start()).await.expect("start");
+    let pid = handle.status().pid.expect("zebrad runs");
+    let run = handle
+        .watch_probe()
+        .borrow()
+        .as_ref()
+        .expect("the run's probe")
+        .run;
+
+    // Kept and never answered.
+    let request = within(requests.recv()).await.expect("the final request");
+    let asked = std::time::Instant::now();
+    assert_eq!(request.run, run);
+    assert!(request.io.is_some(), "waitid reported the I/O");
+    assert_eq!(proc_state(pid), Some('Z'), "held unreaped");
+    assert_eq!(
+        handle.status().last_exit,
+        None,
+        "the exit waits for the hub"
+    );
+
+    let status = wait_status(&handle, LIMIT, "the exit", |s| s.last_exit.is_some()).await;
+    let held = asked.elapsed();
+    assert!(
+        held >= Duration::from_millis(1800) && held < Duration::from_millis(3500),
+        "held {held:?}"
+    );
+    assert_eq!(proc_state(pid), None, "reaped");
+    let exit = status.last_exit.expect("exit recorded");
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    assert_eq!(exit.class, ExitClass::Clean);
+    assert!(
+        request.ack.is_closed(),
+        "the supervisor stopped waiting for the answer"
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 /// A `kill <pid>` from outside Zeal (or Activity Monitor's Quit) ends zebrad
 /// gracefully with exit code 0: Zeal does not start it again a second later.
 #[cfg(unix)]

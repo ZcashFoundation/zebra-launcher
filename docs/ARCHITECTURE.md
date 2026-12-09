@@ -237,6 +237,7 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`) |
 | `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `pid`, `started_at`, the `rpc_addr` and `metrics_addr` zebrad logged as opened, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
+| `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (the node's `FinalReadings` from the hub): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
 | `oneshot` | reply | each command's answer; `History{since}` returns lines from the 10 000-line `VecDeque` ring, for late subscribers |
 
@@ -627,7 +628,11 @@ probe watch. From a run's spawn until the run is finalized, the hub reads that t
 then on its shared tick every 5 s, when one `Reader::trees` call reads every node's tree (on
 Linux from one `/proc` scan, listing the `fd` folders every 6th tick), and publishes each
 node's `watch<Option<NodeResources>>` (`None` between runs); unlike the RPC monitor and the
-metrics poller it does not wait for `Running`. It names the node in what it logs from the
+metrics poller it does not wait for `Running`. On Linux it also takes each run's final
+reading, when the supervisor asks while it holds the exited zebrad unreaped: the zombie's
+CPU times and the I/O its exit reported, so a run's last seconds count (RESOURCES.md, "Final
+reading"); `runtime::spawn` registers the node on the hub before the supervisor exists, to
+give the supervisor that channel. It names the node in what it logs from the
 spec watch, so a node the first run renames logs under its new id. In the same call it reads
 Zeal's own process, from the hub's start, into `HubHandle::zeal` (RESOURCES.md, "Zeal's own
 row"): without the nodes' trees and Zeal's rollup on every platform, and on Linux without

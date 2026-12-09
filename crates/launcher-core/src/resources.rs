@@ -5,7 +5,9 @@
 //!   follows each tracked node's [`TreeProbe`] watch: from the spawn until the run is finalized
 //!   it reads the tree every [`INTERVAL`], with one [`Reader::trees`] call per tick for all the
 //!   nodes, and publishes the node's `watch<Option<NodeResources>>`; between runs it publishes
-//!   `None`. In the same call it reads Zeal's own process, without the nodes' trees
+//!   `None`. On Linux it also takes each run's final reading when the node's supervisor asks
+//!   ([`FinalReadings`]), after the run's process exits and before it is reaped. In the same
+//!   call as the nodes it reads Zeal's own process, without the nodes' trees
 //!   ([`HubHandle::zeal`]).
 //! - [`MachineSampler`] reads the computer's CPU and memory every [`INTERVAL`], and the volumes
 //!   that hold the nodes' data folders every [`VOLUME_INTERVAL`], and publishes
@@ -62,7 +64,7 @@ mod procfs;
 #[cfg(windows)]
 mod windows;
 
-pub use hub::{DESCRIPTORS_EVERY, HubHandle, spawn_hub};
+pub use hub::{DESCRIPTORS_EVERY, FinalReadings, FinalReq, HubHandle, Registration, spawn_hub};
 
 /// How often the hub and the machine sampler read: the RPC monitor's cadence.
 pub const INTERVAL: Duration = Duration::from_secs(5);
@@ -115,6 +117,10 @@ pub struct MemberReading {
     /// written net of cancelled writes; from storage on macOS; all I/O on Windows.
     pub read: Option<u64>,
     pub written: Option<u64>,
+    /// Linux: the bytes of the writes it cancelled, already taken off `written`. The fold keeps
+    /// the root's, to take them off the gross figure its exit gives ([`ExitIo`]). `None`
+    /// elsewhere.
+    pub cancelled: Option<u64>,
     /// `None` on Windows.
     pub threads: Option<u32>,
     /// Open files, or handles on Windows.
@@ -139,6 +145,16 @@ pub struct JobTotals {
     /// User plus kernel time, in seconds.
     pub cpu: f64,
     /// Bytes of all I/O: files, network and devices.
+    pub read: u64,
+    pub written: u64,
+}
+
+/// Linux: what a run's root, its reaped children included, read from and wrote to storage
+/// until it exited, from the rusage `waitid` gives for the exited process before it is
+/// reaped. Its `/proc/<pid>/io` is root's to read by then. Both are gross: blocks of 512 bytes,
+/// written with the cancelled writes in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExitIo {
     pub read: u64,
     pub written: u64,
 }
@@ -668,6 +684,7 @@ mod tests {
                 committed: None,
                 read: Some(0),
                 written: Some(0),
+                cancelled: Some(0),
                 threads: Some(68),
                 descriptors: Some(412),
             }],

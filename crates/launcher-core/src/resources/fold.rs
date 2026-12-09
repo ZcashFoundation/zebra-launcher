@@ -59,7 +59,7 @@ use std::{
 
 use launcher_types::{MAX_MEMBERS, NodeResources, Platform, ProcessUsage};
 
-use super::{Identity, JobTotals, MemberReading, TreeReading};
+use super::{ExitIo, Identity, JobTotals, MemberReading, TreeReading};
 use crate::process::TreeProbe;
 
 /// CPU seconds below which two figures count as equal: under one clock tick.
@@ -230,6 +230,8 @@ struct Seen {
     rollup: f64,
     read: Option<u64>,
     written: Option<u64>,
+    /// Linux: the writes it cancelled ([`MemberReading::cancelled`]).
+    cancelled: Option<u64>,
     memory: Option<u64>,
     committed: Option<u64>,
 }
@@ -358,6 +360,27 @@ impl Fold {
         sticky
     }
 
+    /// Gives the root of `reading`, a reading taken after the root exited and before it was
+    /// reaped, what it read and wrote until its exit ([`ExitIo`]), where the reading has no
+    /// figure for it: a zombie's `/proc/<pid>/io` is root's to read. Its written figure is
+    /// made net with the cancelled writes last seen, so only cancels in the last interval
+    /// stay in.
+    pub(crate) fn exit_io(&self, reading: &mut TreeReading, io: ExitIo) {
+        let is_root = |member: &MemberReading| match self.root {
+            Some(root) => member.id == root,
+            None => member.id.pid == self.root_pid,
+        };
+        let Some(root) = reading.members.iter_mut().find(|member| is_root(member)) else {
+            return;
+        };
+        let cancelled = root
+            .cancelled
+            .or_else(|| self.last.get(&root.id).and_then(|seen| seen.cancelled))
+            .unwrap_or(0);
+        root.read = root.read.or(Some(io.read));
+        root.written = root.written.or(Some(io.written.saturating_sub(cancelled)));
+    }
+
     /// Folds a reading into the run's totals and returns the sample to publish.
     pub(crate) fn fold(&mut self, reading: TreeReading) -> NodeResources {
         let TreeReading {
@@ -401,6 +424,9 @@ impl Fold {
             let written = member
                 .written
                 .or_else(|| before.and_then(|seen| seen.written));
+            let cancelled = member
+                .cancelled
+                .or_else(|| before.and_then(|seen| seen.cancelled));
             let member_memory = member
                 .memory
                 .or_else(|| before.and_then(|seen| seen.memory));
@@ -431,6 +457,7 @@ impl Fold {
                     rollup: member.cpu_rollup,
                     read,
                     written,
+                    cancelled,
                     memory: member_memory,
                     committed: member_committed,
                 },
@@ -933,6 +960,7 @@ mod tests {
             committed: None,
             read: Some(read),
             written: Some(read * 2),
+            cancelled: Some(0),
             threads: Some(2),
             descriptors: Some(10),
         }
@@ -956,6 +984,55 @@ mod tests {
             last = Some(fold.fold(clock.reading(tick, members)));
         }
         (last.expect("a reading"), fold)
+    }
+
+    #[test]
+    fn a_zombie_roots_exit_io_counts_net_of_the_cancels_last_seen() {
+        // By its last reading the root wrote 3 MB and cancelled 1 MB of it: 2 MB net. It then
+        // exits, and its exit gives 9 MB written, gross. Read as a zombie, its `io` is root's,
+        // so the reading has no I/O for it; its child's is read as usual.
+        let clock = clock();
+        let mut fold = Fold::new(&clock.probe(1), Platform::Linux);
+        let root = MemberReading {
+            written: Some(2_000_000),
+            cancelled: Some(1_000_000),
+            ..member(100, 1, 5.0, 0.0, 100)
+        };
+        let first = fold.fold(clock.reading(1, vec![root, member(101, 100, 1.0, 0.0, 50)]));
+        assert_eq!(first.written_bytes, Some(2_000_100));
+        let zombie = MemberReading {
+            read: None,
+            written: None,
+            cancelled: None,
+            memory: Some(0),
+            ..member(100, 1, 7.0, 0.0, 0)
+        };
+        let mut reading = clock.reading(2, vec![zombie, member(101, 100, 1.0, 0.0, 60)]);
+        fold.exit_io(
+            &mut reading,
+            ExitIo {
+                read: 4_000,
+                written: 9_000_000,
+            },
+        );
+        let last = fold.fold(reading);
+        assert_eq!(last.read_bytes, Some(4_060));
+        assert_eq!(
+            last.written_bytes,
+            Some(8_000_120),
+            "9 MB less the 1 MB cancelled, and the child's"
+        );
+        assert!(close(last.cpu_secs, 8.0));
+        // A root whose `io` was read (Zeal run by root) keeps its own figures.
+        let mut read = clock.reading(3, vec![member(100, 1, 7.0, 0.0, 300)]);
+        fold.exit_io(
+            &mut read,
+            ExitIo {
+                read: 1,
+                written: 1,
+            },
+        );
+        assert_eq!(read.members[0].written, Some(600));
     }
 
     #[test]

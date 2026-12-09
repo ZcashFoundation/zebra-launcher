@@ -15,7 +15,10 @@
 //! ```
 //!
 //! The probe watch tells the ResourceHub which process tree to read: `Some` from the spawn
-//! until the run is finalized, after its exit drain.
+//! until the run is finalized, after its exit drain. On Linux, with
+//! [`SupervisorConfig::final_readings`] set, the exit waiter holds an exited zebrad unreaped
+//! while the hub takes the run's final reading, for at most [`FINAL_READING_WAIT`]: the zombie
+//! keeps its final CPU times, and `waitid` reports its final I/O.
 //!
 //! The log stream also carries the launcher's own lines (`LogStream::Launcher`):
 //! the actor's notes about what it did (`zebrad started`, `restarting zebrad
@@ -41,6 +44,7 @@ use crate::{
     pidfile::StaleProcess,
     policy::RestartPolicy,
     process::{TreeProbe, ZebradCommand},
+    resources::FinalReadings,
 };
 
 mod actor;
@@ -50,6 +54,9 @@ mod actor;
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(10);
 /// The shutdown cap is never shorter than this.
 const MIN_SHUTDOWN_CAP: Duration = Duration::from_secs(70);
+/// How long the exit waiter holds an exited zebrad, unreaped, for the ResourceHub's final
+/// reading of its run ([`SupervisorConfig::final_readings`]).
+pub const FINAL_READING_WAIT: Duration = Duration::from_secs(2);
 
 /// How long to wait for zebrad to stop, given the stop grace period, before
 /// giving up on a clean shutdown. Callers of a running supervisor use
@@ -91,6 +98,14 @@ pub struct SupervisorConfig {
     /// current at [`spawn`]; a node's runtime gives the node's spec, so the
     /// lines of a renamed node name its new id.
     pub log_span: LogSpan,
+    /// Where to ask the ResourceHub for the final reading of each run, if
+    /// anywhere: on Linux, once zebrad has exited, the exit waiter asks with
+    /// what zebrad read and wrote, holds it unreaped until the hub answers or
+    /// [`FINAL_READING_WAIT`] has passed, then reaps it. A node's runtime
+    /// gives the node's registration on the hub. Without it, and on macOS and
+    /// Windows, zebrad is reaped at once, and its run's last sample is the last
+    /// one taken on the hub's tick.
+    pub final_readings: Option<FinalReadings>,
 }
 
 /// An address zebrad will listen on ([`SupervisorConfig::listeners`]).
@@ -130,8 +145,8 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), 10 000 lines of history, the default
-    /// restart policy, no pid file, no log file, no listeners to check, and
-    /// logs in the span current at [`spawn`].
+    /// restart policy, no pid file, no log file, no listeners to check, logs
+    /// in the span current at [`spawn`], and no final readings.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
@@ -144,6 +159,7 @@ impl SupervisorConfig {
             log_file: None,
             listeners: watch::channel(Vec::new()).1,
             log_span: LogSpan::Current,
+            final_readings: None,
         }
     }
 }

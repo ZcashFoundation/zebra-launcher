@@ -126,6 +126,7 @@ impl MacReader {
             committed: None,
             read: usage.map(|u| u.ri_diskio_bytesread),
             written: usage.map(|u| u.ri_diskio_byteswritten),
+            cancelled: None,
             threads: info.threads,
             descriptors,
         })

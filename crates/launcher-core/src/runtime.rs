@@ -1,6 +1,7 @@
 //! One node's runtime: its files brought up to date, then the zebrad
 //! supervisor, the RPC monitor and the metrics poller that run it, and its
-//! track on the ResourceHub, which samples its process tree.
+//! track on the ResourceHub, which samples its process tree and takes each
+//! run's final reading when the supervisor asks.
 
 use std::{io, time::Duration};
 
@@ -68,7 +69,9 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 /// before every start and kills zebrad when a stop takes longer than the
 /// node's stop grace, its RPC monitor and its metrics poller; and tracks the
 /// node on `hub`, which reads the process tree of each of the supervisor's
-/// runs. Fails only when the supervisor cannot start.
+/// runs. The node is registered on the hub before its supervisor exists, so
+/// the supervisor asks the hub for each run's final reading. Fails only when
+/// the supervisor cannot start.
 ///
 /// The actors log in the node's span, so what they log goes to this node's
 /// log only, not to every node's. Each of them, and the hub, builds that span
@@ -93,6 +96,8 @@ pub fn spawn(
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));
     supervisor_config.listeners = listeners;
     supervisor_config.log_span = log_span.clone();
+    let registration = hub.register(spec);
+    supervisor_config.final_readings = Some(registration.final_readings());
     if let Some(customize) = &config.customize {
         customize(&current, &mut supervisor_config);
     }
@@ -105,7 +110,7 @@ pub fn spawn(
     );
     let metrics =
         MetricsPoller::spawn_in(supervisor.watch_status(), config.metrics_interval, log_span);
-    let resources = hub.track(spec, supervisor.watch_probe());
+    let resources = registration.track(supervisor.watch_probe());
     Ok(NodeActors {
         supervisor,
         stats,

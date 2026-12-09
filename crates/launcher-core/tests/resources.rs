@@ -2,9 +2,10 @@
 //! Linux, macOS and Windows.
 //!
 //! On Unix a reaped child's CPU reaches its parent's rollup; on Windows the job keeps the CPU of
-//! every process ever in it, and members have no parent links. Every wait is bounded, so a hang
-//! fails fast instead of stalling the test run. Also the volume read of a data folder whose
-//! chain is linked to another folder.
+//! every process ever in it, and members have no parent links. On Linux the hub takes each
+//! run's final reading while the supervisor holds the exited fake unreaped. Every wait is
+//! bounded, so a hang fails fast instead of stalling the test run. Also the volume read of a
+//! data folder whose chain is linked to another folder.
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
@@ -50,7 +51,8 @@ struct Live {
 
 impl Live {
     /// fake-zebrad with `env`, on a config in a directory on the build's disk (a tmpfs `/tmp`
-    /// would not count written bytes), sampled by a hub of its own every `interval`.
+    /// would not count written bytes), sampled by a hub of its own every `interval`, which
+    /// takes each run's final reading as a node's runtime has it do.
     async fn start(env: &[(&str, &str)], interval: Duration) -> Live {
         Self::start_with(env, interval, |_| {}).await
     }
@@ -68,12 +70,14 @@ impl Live {
         command
             .env
             .extend(env.iter().map(|(key, value)| (key.into(), value.into())));
-        let mut config = fast_supervisor_config(command);
-        configure(&mut config);
-        let handle = supervisor::spawn(config).expect("supervisor");
         let hub = resources::spawn_hub(platform_reader(), interval);
         let spec = watch::channel(NodeSpec::first(Network::Mainnet)).1;
-        let samples = hub.track(spec, handle.watch_probe());
+        let registration = hub.register(spec);
+        let mut config = fast_supervisor_config(command);
+        config.final_readings = Some(registration.final_readings());
+        configure(&mut config);
+        let handle = supervisor::spawn(config).expect("supervisor");
+        let samples = registration.track(handle.watch_probe());
         within(handle.start()).await.expect("start");
         Live {
             _dir: dir,
@@ -321,6 +325,70 @@ async fn samples_stop_with_the_run_and_start_again_with_the_next() {
     assert!(
         second.cpu_secs < first.cpu_secs + 5.0,
         "counted from the new spawn"
+    );
+    live.stop().await;
+}
+
+/// The last ≤ 5 s of a run were never sampled (bugs-deferred row 8): here fake-zebrad burns
+/// 1.5 s of CPU and writes 32 MiB in its first seconds, and exits 2.5 s after start-up, between
+/// the run's first reading, at the spawn, and the first tick, 5 s in. The run's last sample is
+/// its final reading, which the hub takes while the supervisor holds the exited fake unreaped:
+/// the zombie's times, and the I/O its exit reported.
+///
+/// The test stands between the supervisor and the hub, and passes the final request on: the
+/// hub publishes the final reading before it answers, and the supervisor finalizes the run,
+/// which withdraws the sample, only after the answer, so the test reads it in between.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_final_interval_of_a_run_is_counted() {
+    let (finals, mut requests) = resources::FinalReadings::channel();
+    let mut to_hub = None;
+    let mut live = Live::start_with(
+        &[
+            ("FAKE_ZEBRAD_BURN_MS", "1500"),
+            ("FAKE_ZEBRAD_WRITE_MB", "32"),
+            ("FAKE_ZEBRAD_EXIT_AFTER_MS", "2500"),
+        ],
+        resources::INTERVAL,
+        |config| to_hub = config.final_readings.replace(finals),
+    )
+    .await;
+    let to_hub = to_hub.expect("the hub's final readings");
+    let first = live.until(LIMIT, "a sample", |_| {}, |_| true).await;
+    let request = within(requests.recv())
+        .await
+        .expect("the run's final request");
+    assert_eq!(request.run, first.run);
+    assert!(
+        to_hub.read(request.run, request.io, LIMIT).await,
+        "the hub answers"
+    );
+    let mut last = live
+        .samples
+        .borrow_and_update()
+        .clone()
+        .expect("the final reading");
+    let _ = request.ack.send(());
+    // Whatever the exit drain reads after it can only add.
+    within(async {
+        loop {
+            let sample = live.samples.borrow_and_update().clone();
+            let Some(sample) = sample else {
+                break;
+            };
+            last = sample;
+            live.samples
+                .changed()
+                .await
+                .expect("the hub runs while it tracks the node");
+        }
+    })
+    .await;
+    assert_eq!(last.run, first.run);
+    assert!(last.cpu_secs >= 1.4, "the burn is counted: {last:?}");
+    assert!(
+        last.written_bytes.unwrap_or(0) >= 32 << 20,
+        "the write is counted: {last:?}"
     );
     live.stop().await;
 }
