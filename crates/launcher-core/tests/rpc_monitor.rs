@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, atomic::Ordering},
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_core::{
@@ -29,6 +29,22 @@ use tokio::{
 };
 
 const T: Duration = Duration::from_secs(20);
+
+/// How long after it is first asked fake-zebrad dates its end of support, as zebrad does from
+/// its own tip: the target spacing of the blocks after its tip, 2,500,000, up to 3,706,000
+/// (1,043,404 blocks up to 3,543,404 at 75 s, then 162,596 from NU7 at 25 s), less a day.
+const TIP_TO_EOS: u64 = 1_043_404 * 75 + 162_596 * 25 - 86_400;
+
+/// Whether `date` is `secs` after a whole second from `before` to now: fake-zebrad dates its
+/// end of support from the whole second of its first ask.
+fn dated_from(date: SystemTime, before: SystemTime, secs: u64) -> bool {
+    let whole = |at: SystemTime| {
+        at.duration_since(UNIX_EPOCH)
+            .expect("the clock is past 1970")
+            .as_secs()
+    };
+    (whole(before) + secs..=whole(SystemTime::now()) + secs).contains(&whole(date))
+}
 
 /// A running fake-zebrad with its RPC server and metrics endpoint.
 struct Fake {
@@ -181,6 +197,7 @@ async fn rpc_client_calls_every_method() {
     assert_eq!(peers[0].pingtime, Some(0.012));
     assert_eq!(peers[7].pingtime, None);
 
+    let before = SystemTime::now();
     let eos = timeout(T, client.get_deprecation_info())
         .await
         .expect("in time")
@@ -188,7 +205,12 @@ async fn rpc_client_calls_every_method() {
         .end_of_service
         .expect("Mainnet reports end of service");
     assert_eq!(eos.block_height, 3_706_000);
-    assert_eq!(eos.estimated_time, 1_800_000_000);
+    let date = UNIX_EPOCH
+        + Duration::from_secs(u64::try_from(eos.estimated_time).expect("a time after 1970"));
+    assert!(
+        dated_from(date, before, TIP_TO_EOS),
+        "zebrad dates it from its own tip: {date:?}"
+    );
 
     let unknown = timeout(T, client.call::<Value>("nosuchmethod", json!([])))
         .await
@@ -621,6 +643,7 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(*details.borrow(), None);
 
     // Starting with an address is polled as Running is.
+    let before = SystemTime::now();
     status_tx.send_modify(|s| {
         s.phase = Phase::Starting;
         s.rpc_addr = Some(fake.addr);
@@ -643,9 +666,10 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(first.ready, None, "the monitor does not ask `/ready`");
     let eos = first.eos.clone().expect("end of service on Mainnet");
     assert_eq!(eos.block_height, 3_706_000);
-    assert_eq!(
-        eos.estimated_time,
-        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    assert!(
+        dated_from(eos.estimated_time, before, TIP_TO_EOS),
+        "zebrad's date: {:?}",
+        eos.estimated_time
     );
 
     // The details come from the same poll, in the wire's shapes.

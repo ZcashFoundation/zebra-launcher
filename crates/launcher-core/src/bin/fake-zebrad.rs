@@ -63,7 +63,8 @@
 //! without the matching Basic credentials. It answers `getblockchaininfo`,
 //! `getinfo`, `getmempoolinfo`, `getpeerinfo` and `getdeprecationinfo` with
 //! canned values in zebrad's shapes (see [`canned`]: supply and value pools,
-//! network upgrades, eight peers with user agents and ping times),
+//! network upgrades, eight peers with user agents and ping times, and an end
+//! of support dated from its tip as zebrad dates it, see [`end_of_service`]),
 //! `getblockhash` with a hash derived from the height up to its tip
 //! (`fake/chain.rs`) and zebrad's `-8` above it,
 //! `fakegetcallcounts` with what the fake counted so far (below), and
@@ -1079,6 +1080,33 @@ fn getinfo_errors() -> (String, u64) {
     }
 }
 
+/// When the fake was first asked its end of support, in Unix seconds; 0 before then.
+static EOS_ASKED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// `getdeprecationinfo`'s `end_of_service`, dated the way zebrad 7.0.0 dates it: from its own
+/// tip ([`chain::TIP`]), the time of the first ask plus the target spacing of the blocks after
+/// the tip up to the end of support, less a day (zebrad's
+/// `END_OF_SERVICE_ESTIMATE_SAFETY_MARGIN`). Later asks give the same date, as zebrad does while
+/// its tip keeps pace with the clock, so a test can compare two answers.
+fn end_of_service() -> Value {
+    const HEIGHT: u64 = 3_706_000;
+    // 1,043,404 blocks up to 3,543,404 at 75 s, then 162,596 blocks from NU7 at 25 s.
+    const TIP_TO_HEIGHT_SECS: u64 = 1_043_404 * 75 + 162_596 * 25;
+    const MARGIN_SECS: u64 = 24 * 60 * 60;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
+    let asked_at = match EOS_ASKED_AT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
+    {
+        Ok(_) => now,
+        Err(first) => first,
+    };
+    json!({
+        "block_height": HEIGHT,
+        "estimated_time": asked_at.saturating_add(TIP_TO_HEIGHT_SECS).saturating_sub(MARGIN_SECS),
+    })
+}
+
 /// zebrad-shaped responses, trimmed to a plausible subset of fields.
 fn canned(method: &str) -> Value {
     match method {
@@ -1156,9 +1184,7 @@ fn canned(method: &str) -> Value {
                 })
                 .collect(),
         ),
-        "getdeprecationinfo" => json!({
-            "end_of_service": { "block_height": 3_706_000, "estimated_time": 1_800_000_000 },
-        }),
+        "getdeprecationinfo" => json!({ "end_of_service": end_of_service() }),
         _ => Value::Null,
     }
 }
