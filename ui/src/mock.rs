@@ -654,7 +654,7 @@ impl Mock {
             status.metrics_addr = None;
         });
         self.log_counts
-            .update(|counts| *counts = LogCounts::new(counts.run.saturating_add(1)));
+            .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
         self.note_at(started_at, format!("zebrad started (pid {pid})"));
         // The run's own lines start after the note, from the startup sequence.
         self.run_first_seq

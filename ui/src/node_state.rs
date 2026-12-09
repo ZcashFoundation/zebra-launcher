@@ -63,8 +63,8 @@ pub struct NodeState {
     /// counts the problems in the streamed lines, and otherwise the backend's counts
     /// ([`NodeState::unseen_problems`]).
     pub streams_logs: RwSignal<bool>,
-    /// How many WARN, ERROR and stderr lines the node's current run logged, from the ticks: the
-    /// backend counts every line, streamed or not.
+    /// How many WARN, ERROR and stderr lines the node's current run logged, and the warnings and
+    /// errors of all its runs, from the ticks: the backend counts every line, streamed or not.
     pub log_counts: RwSignal<LogCounts>,
     /// [`NodeState::log_counts`] as they were when the node's Logs page was last looked at
     /// ([`NodeState::mark_problems_seen`]).
@@ -339,13 +339,15 @@ impl NodeState {
     }
 }
 
-/// The warnings and errors in `counts` that came after `seen` was taken: every one of a run that
-/// started since, and none when the counts went down. A count past `u32::MAX` shows as that.
+/// The warnings and errors in `counts` that came after `seen` was taken, whatever run logged
+/// them: the growth of [`LogCounts::problems_total`], which a new run carries on, so the
+/// problems of a run that ended since stay counted even when its last counts never arrived.
+/// Counts that went back (a run id or a total below the seen one: a new supervisor, whose runs
+/// count from 1 and its total from 0) are all unseen. A count past `u32::MAX` shows as that.
 pub fn unseen_since(counts: LogCounts, seen: LogCounts) -> u32 {
-    let unseen = if counts.run == seen.run {
-        counts.problems().saturating_sub(seen.problems())
-    } else {
-        counts.problems()
+    let unseen = match counts.problems_total.checked_sub(seen.problems_total) {
+        Some(new) if counts.run >= seen.run => new,
+        _ => counts.problems_total,
     };
     u32::try_from(unseen).unwrap_or(u32::MAX)
 }
@@ -705,12 +707,13 @@ mod tests {
         });
     }
 
-    fn counts(run: u64, warn: u64, error: u64, stderr: u64) -> LogCounts {
+    fn counts(run: u64, warn: u64, error: u64, stderr: u64, problems_total: u64) -> LogCounts {
         LogCounts {
             run,
             warn,
             error,
             stderr,
+            problems_total,
         }
     }
 
@@ -731,22 +734,30 @@ mod tests {
             assert!(!node.streams_logs.get_untracked());
             assert_eq!(badge(), 0);
 
-            tick(counts(1, 3, 1, 5));
-            assert_eq!(node.log_counts.get_untracked(), counts(1, 3, 1, 5));
+            tick(counts(1, 3, 1, 5, 4));
+            assert_eq!(node.log_counts.get_untracked(), counts(1, 3, 1, 5, 4));
             assert_eq!(badge(), 4, "warnings and errors, not stderr lines");
 
             // Looking at its Logs page sees them; what comes after is new.
             node.mark_problems_seen();
             assert_eq!(badge(), 0);
-            tick(counts(1, 5, 2, 9));
+            tick(counts(1, 5, 2, 9, 7));
             assert_eq!(badge(), 3);
             // A tick that leaves the counts out changes nothing.
             node.apply_tick(unchanged());
             assert_eq!(badge(), 3);
 
-            // A new run counts from 0, and all of its counts are new.
-            tick(counts(2, 1, 0, 0));
-            assert_eq!(badge(), 1);
+            // Run 1 logs 2 more errors, then crashes, while the window is hidden: its last
+            // counts never arrive. Run 2's counts start from 0 but carry the total on, so the
+            // badge keeps run 1's 5 unlooked-at problems and adds run 2's warning.
+            tick(counts(2, 1, 0, 0, 10));
+            assert_eq!(badge(), 6, "a new run adds to the unseen problems");
+            node.mark_problems_seen();
+            assert_eq!(badge(), 0);
+            // Ticks that do arrive at each run's end count the same way.
+            tick(counts(2, 2, 1, 0, 12));
+            tick(counts(3, 0, 1, 0, 13));
+            assert_eq!(badge(), 3);
             node.mark_problems_seen();
             assert_eq!(badge(), 0);
 
@@ -769,7 +780,7 @@ mod tests {
             // `record_logs` without its clock, which is JavaScript's.
             node.insights
                 .update(|insights| insights.ingest(&batch, at(10)));
-            tick(counts(2, 9, 9, 9));
+            tick(counts(3, 9, 9, 9, 31));
             assert_eq!(badge(), 2, "the streamed WARN and stderr lines");
             node.mark_problems_seen();
             assert_eq!(badge(), 0);
@@ -781,12 +792,27 @@ mod tests {
 
     #[test]
     fn unseen_counts_are_the_problems_since_the_seen_ones() {
-        assert_eq!(unseen_since(counts(1, 4, 2, 7), counts(1, 1, 1, 0)), 4);
-        assert_eq!(unseen_since(counts(2, 1, 1, 0), counts(1, 9, 9, 0)), 2);
-        // Never below 0, never past what a badge shows.
-        assert_eq!(unseen_since(counts(1, 1, 0, 0), counts(1, 3, 0, 0)), 0);
         assert_eq!(
-            unseen_since(counts(1, u64::MAX, 0, 0), LogCounts::default()),
+            unseen_since(counts(1, 4, 2, 7, 6), counts(1, 1, 1, 0, 2)),
+            4
+        );
+        // Across runs: run 1's last 3 problems after the look, and run 2's 2.
+        assert_eq!(
+            unseen_since(counts(2, 1, 1, 0, 23), counts(1, 9, 9, 0, 18)),
+            5
+        );
+        // Counts that went back come from a new supervisor: all of them are unseen.
+        assert_eq!(
+            unseen_since(counts(1, 2, 0, 0, 2), counts(3, 9, 9, 0, 18)),
+            2
+        );
+        assert_eq!(
+            unseen_since(counts(1, 30, 0, 0, 30), counts(3, 9, 9, 0, 18)),
+            30
+        );
+        // Never past what a badge shows.
+        assert_eq!(
+            unseen_since(counts(1, u64::MAX, 0, 0, u64::MAX), LogCounts::default()),
             u32::MAX
         );
     }

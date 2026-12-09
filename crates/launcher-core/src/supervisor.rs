@@ -16,8 +16,9 @@
 //! ```
 //!
 //! The actor counts the WARN, ERROR and stderr lines of the current run as it records them
-//! ([`LogCounts`]) and publishes the counts at most every [`SupervisorConfig::log_counts_every`],
-//! so a node whose log nobody streams still has its problems counted.
+//! ([`LogCounts`]), with a total of the warnings and errors of all its runs, and publishes the
+//! counts at most every [`SupervisorConfig::log_counts_every`], so a node whose log nobody
+//! streams still has its problems counted.
 //!
 //! The probe watch tells the ResourceHub which process tree to read: `Some` from the spawn
 //! until the run is finalized, after its exit drain. On Linux, with
@@ -347,8 +348,10 @@ impl SupervisorHandle {
     /// A receiver of the current run's [`LogCounts`]: its WARN, ERROR and stderr lines, the
     /// launcher's notes included, published at most every
     /// [`SupervisorConfig::log_counts_every`]. A new run counts from 0 under its own id, once
-    /// the run before it went out with its last counts; before the first, the counts are run
-    /// 0's. The sender closes when the actor ends, once it has published its last counts.
+    /// the run before it went out with its last counts, and carries on the total of every
+    /// run's warnings and errors ([`LogCounts::problems_total`]); before the first, the counts
+    /// are run 0's. The sender closes when the actor ends, once it has published its last
+    /// counts.
     pub fn watch_log_counts(&self) -> watch::Receiver<LogCounts> {
         self.log_counts.clone()
     }

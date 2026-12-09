@@ -510,7 +510,7 @@ impl HerdNode {
             status.started_at = Some(clock::now());
         });
         self.log_counts
-            .update(|counts| *counts = LogCounts::new(counts.run.saturating_add(1)));
+            .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
         self.note(&format!("{} started (pid {pid})", program(self.kind())));
         super::sleep(1500).await;
         if self.generation.load(Ordering::Relaxed) == generation {

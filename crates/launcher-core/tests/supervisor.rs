@@ -926,6 +926,11 @@ async fn log_counts_follow_a_run() {
     within(handle.restart()).await.expect("restart");
     let second = wait_counts(&mut counts, "run 2's counts", |c| c.run == 2).await;
     assert!(second.warn < first.warn, "{second:?} after {first:?}");
+    // The total of every run's warnings and errors carries on.
+    assert!(
+        second.problems_total >= first.problems_total.saturating_add(second.warn),
+        "{second:?} after {first:?}"
+    );
     wait_counts(&mut counts, "run 2's warnings", |c| {
         c.run == 2 && c.warn > 0
     })
@@ -974,6 +979,7 @@ async fn log_counts_are_published_at_most_every_five_seconds() {
         *counts.borrow_and_update(),
         LogCounts {
             warn: 1,
+            problems_total: 1,
             ..LogCounts::new(0)
         }
     );
@@ -993,6 +999,7 @@ async fn log_counts_are_published_at_most_every_five_seconds() {
         LogCounts {
             warn: 2,
             error: 1,
+            problems_total: 3,
             ..LogCounts::new(0)
         }
     );
@@ -1048,16 +1055,18 @@ async fn a_crashed_runs_last_counts_go_out_before_its_restart_counts_from_0() {
         LogCounts {
             warn: 1,
             stderr: 1,
+            problems_total: 1,
             ..LogCounts::new(1)
         }
     );
 
-    // Run 2's counts go out as the supervisor shuts down.
+    // Run 2's counts go out as the supervisor shuts down, with run 1's WARN in their total.
     within(handle.shutdown()).await.expect("shutdown");
     assert_eq!(
         *counts.borrow(),
         LogCounts {
             stderr: 1,
+            problems_total: 1,
             ..LogCounts::new(2)
         }
     );

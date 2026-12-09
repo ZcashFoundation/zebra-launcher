@@ -201,7 +201,8 @@ pub(super) struct Actor {
     logs: broadcast::Sender<Arc<LogLine>>,
     history: VecDeque<Arc<LogLine>>,
     next_seq: u64,
-    /// The current run's counts, moved by `record` and started again by `install_run`.
+    /// The current run's counts, moved by `record` and started again by `install_run`, which
+    /// carries their total of every run on.
     log_counts: LogCounts,
     /// Where `log_counts` go out, at most every [`SupervisorConfig::log_counts_every`].
     log_counts_tx: watch::Sender<LogCounts>,
@@ -684,7 +685,7 @@ impl Actor {
         if self.log_counts_due.is_some() {
             self.publish_log_counts(tokio::time::Instant::now());
         }
-        self.log_counts = LogCounts::new(id);
+        self.log_counts = self.log_counts.next_run(id);
         self.log_counts_moved();
         self.probe.send_replace(Some(probe));
         self.status.send_modify(|s| {

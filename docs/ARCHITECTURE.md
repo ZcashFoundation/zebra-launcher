@@ -242,7 +242,7 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
 | `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (the node's `FinalReadings` from the hub): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
-| `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream (`LogCounts{run, warn, error, stderr}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, started again from 0 under the new run's id in `install_run`, and published at most every 5 s (`SupervisorConfig::log_counts_every`): a count that moves goes out at once when the last publish is 5 s old, and otherwise when it is, a deadline of the actor's loop. `install_run` first publishes the ending run's counts that wait for that deadline, whatever the time, so a crash and restart within 5 s of a publish do not lose its last warnings; the new run's 0s then wait their turn. The UI badges a node whose log it does not stream from them (**Log analysis** under [Status and metrics](#status-and-metrics)) |
+| `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream, with the WARN and ERROR lines of every run (`LogCounts{run, warn, error, stderr, problems_total}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, the run's counts started again from 0 under the new run's id in `install_run` while `problems_total` carries on, and published at most every 5 s (`SupervisorConfig::log_counts_every`): a count that moves goes out at once when the last publish is 5 s old, and otherwise when it is, a deadline of the actor's loop. `install_run` first publishes the ending run's counts that wait for that deadline, whatever the time, so a crash and restart within 5 s of a publish do not lose its last warnings; the new run's 0s then wait their turn. The UI badges a node whose log it does not stream from them (**Log analysis** under [Status and metrics](#status-and-metrics)) |
 | `oneshot` | reply | each command's answer; `History{since}` returns lines from the 2,000-line `VecDeque` ring (`SupervisorConfig::history_capacity`), for late subscribers; a `Subscribe` replays the whole ring, so the replay is at most 2,000 lines too |
 
 The actor also writes a rotating `zebrad.log` for post-crash support
@@ -310,7 +310,8 @@ every 30 s while it runs) and
 `resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
 the run is finalized), `ended` (`Option<NodeResources>`: the last sample of its newest run
 whose sample was withdrawn) and `logs` (`LogCounts`, never `None`: its run's WARN, ERROR and
-stderr lines as its supervisor publishes them, at most every 5 s) that changed; then `machine` (`Option<MachineResources>`: the
+stderr lines and the WARN and ERROR lines of all its runs as its supervisor publishes them, at
+most every 5 s) that changed; then `machine` (`Option<MachineResources>`: the
 computer's CPU and memory every 5 s, with the volumes that hold the nodes' data folders,
 read every 60 s) and `zeal` (Zeal's own row, which the UI does not show yet). A value left
 out is unchanged; on the wire it has no key, while a `None` is `null`. On Linux a run's final
@@ -898,9 +899,12 @@ shows the recent problems and This run; picking a problem filters the Logs page 
 Logs tab and the node's sidebar item carry a count of the problems that came since the node's
 Logs page was last looked at (`NodeState::unseen_problems`): while the UI streams the node's
 log, its WARN, ERROR and stderr lines as the insights count them; otherwise (before the
-subscription answers, or when it failed) the WARN and ERROR lines of the backend's
-`LogCounts`, which the ticks bring, less those of the counts taken when the page was looked at,
-and every one of a run that started since ("N warnings or errors since you looked").
+subscription answers, or when it failed) the growth of `problems_total` in the backend's
+`LogCounts`, which the ticks bring, since the counts taken when the page was looked at ("N
+warnings or errors since you looked"). That total counts the WARN and ERROR lines of every run
+and a new run carries it on, so a run that ended since the look keeps its problems on the badge,
+even when its last counts never arrived (ticks coalesce, and none go out while the window is
+hidden); counts that went back, from a new supervisor, are all unseen.
 
 **Run events.** This run lists the newest events of the current run, newest first, from two
 sources (`Insights::events`, `ui/src/insights/events.rs`). The log gives the run's

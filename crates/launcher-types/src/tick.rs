@@ -62,8 +62,8 @@ pub struct NodeTick {
     /// sample was withdrawn.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
     pub ended: Option<Option<NodeResources>>,
-    /// How many WARN, ERROR and stderr lines its current run logged ([`LogCounts`]), which its
-    /// supervisor publishes at most every 5 s.
+    /// How many WARN, ERROR and stderr lines its current run logged, and WARN and ERROR lines
+    /// all its runs logged ([`LogCounts`]), which its supervisor publishes at most every 5 s.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<LogCounts>,
 }
@@ -166,6 +166,7 @@ mod tests {
                 ended: Some(Some(zeal())),
                 logs: Some(LogCounts {
                     warn: 2,
+                    problems_total: 9,
                     ..LogCounts::new(7)
                 }),
             }],
@@ -197,7 +198,7 @@ mod tests {
         assert_eq!(node["ended"]["cpu_secs"], 3.5);
         assert_eq!(
             node["logs"],
-            serde_json::json!({"run": 7, "warn": 2, "error": 0, "stderr": 0})
+            serde_json::json!({"run": 7, "warn": 2, "error": 0, "stderr": 0, "problems_total": 9})
         );
         let back: Tick = serde_json::from_value(json).expect("a tick deserializes");
         assert_eq!(back, tick);
