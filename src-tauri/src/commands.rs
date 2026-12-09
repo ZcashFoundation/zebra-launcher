@@ -27,8 +27,8 @@ use launcher_core::{
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
     MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft, NodeId,
-    NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, Settings, Status, ZebradChannel,
-    herd::HerdView,
+    NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo, Settings, Status,
+    ZebradChannel, herd::HerdView,
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -339,6 +339,18 @@ pub fn get_node_details(
     node: NodeId,
 ) -> Result<Option<NodeDetails>, String> {
     Ok(state.node(&node)?.details.borrow().clone())
+}
+
+/// The node's peers, asked of zebrad now (`getpeerinfo`) through its RPC
+/// client: nothing polls them, and the UI asks every 15 s while it shows the
+/// node's peer table. `None` while the node is not running.
+#[tauri::command]
+pub async fn get_node_peers(
+    state: State<'_, AppState>,
+    node: NodeId,
+) -> Result<Option<Vec<PeerInfo>>, String> {
+    let handle = state.node(&node)?;
+    on_node(&node, handle.peers()).await.map_err(message)
 }
 
 /// The offline book, configuration and changes pages for the node's fixed

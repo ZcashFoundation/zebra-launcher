@@ -107,6 +107,7 @@ pub fn run() {
             commands::set_settings,
             commands::get_node_stats,
             commands::get_node_details,
+            commands::get_node_peers,
             commands::get_node_docs,
             commands::get_metrics,
             commands::get_node_resources,

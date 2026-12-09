@@ -10,7 +10,7 @@ use std::{
 
 use launcher_core::{
     herd::tips::{RpcTipSource, TipSource},
-    monitor::{Cadence, Monitor, MonitorConfig, MonitorOutput},
+    monitor::{self, Cadence, Monitor, MonitorConfig, MonitorOutput},
     nodes::NodeSpec,
     paths::Paths,
     registry::RegistryConfig,
@@ -471,6 +471,100 @@ async fn the_request_counter_matches_what_the_fake_received() {
         .await
         .expect("in time")
         .expect("fake-zebrad stops");
+}
+
+/// The peer list comes when it is asked for, through the client the monitor made for the run:
+/// the fake's eight peers in the wire's shapes, each ask one `getpeerinfo`, counted on the
+/// node's counter. A node that does not run has no list, and nothing is asked then.
+#[tokio::test]
+async fn node_peers_are_fetched_on_request() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path().join("app"));
+    paths.ensure_dirs().expect("the launcher's folders");
+    let mut config = RegistryConfig::new(paths.clone(), env!("CARGO_BIN_EXE_fake-zebrad"));
+    config.monitor_cadence = Cadence::uniform(Duration::from_secs(3600));
+    config.metrics_interval = Duration::from_secs(3600);
+    config.customize = Some(Arc::new(|_, supervisor| {
+        supervisor.command.env = vec![("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into())];
+        supervisor.stop_grace = Duration::from_secs(3);
+    }));
+    let spec = NodeSpec {
+        ports: free_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    runtime::prepare_files(&paths, &spec);
+    let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+    let (_spec_tx, spec_rx) = watch::channel(spec.clone());
+    let (_listeners_tx, listeners) = watch::channel(Vec::new());
+    let NodeActors {
+        supervisor,
+        mut stats,
+        rpc,
+        requests,
+        ..
+    } = runtime::spawn(&config, &hub, spec_rx, listeners).expect("the node's actors");
+    let status = supervisor.watch_status();
+    let ask = || async {
+        timeout(T, monitor::peers(&status, &rpc))
+            .await
+            .expect("in time")
+    };
+    assert_eq!(ask().await.expect("nothing to call"), None, "not running");
+
+    timeout(T, supervisor.start())
+        .await
+        .expect("in time")
+        .expect("fake-zebrad starts");
+    wait_for(&mut stats, "stats", Option::is_some).await;
+    let counted = requests.load(Ordering::Relaxed);
+    let peers = ask()
+        .await
+        .expect("getpeerinfo")
+        .expect("a running node's peers");
+    assert!(requests.load(Ordering::Relaxed) > counted, "counted");
+    assert_eq!(peers.len(), 8);
+    let peer = &peers[0];
+    assert_eq!(peer.addr, "192.0.2.0:8233");
+    assert!(peer.inbound);
+    assert_eq!(peer.user_agent.as_deref(), Some("/Zebra:7.0.0/"));
+    assert_eq!(peer.protocol_version, Some(170_140));
+    assert_eq!(peer.state.as_deref(), Some("connected"));
+    assert_eq!(
+        peer.last_seen,
+        Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+    );
+    assert_eq!(peer.ping_secs, Some(0.012));
+    assert!(!peers[1].inbound);
+    assert_eq!(peers[1].user_agent.as_deref(), Some("/MagicBean:6.2.0/"));
+    assert_eq!(peers[7].ping_secs, None);
+    assert_eq!(
+        peers[7].last_seen,
+        Some(UNIX_EPOCH + Duration::from_secs(1_799_999_930))
+    );
+
+    // Each ask is one call. Asked through a client of the test's own, which the fake does not
+    // count either.
+    let addr = supervisor
+        .status()
+        .rpc_addr
+        .expect("a running node's address");
+    let counter = RpcClient::new(addr, spec.paths(&paths).rpc_cookie_file()).expect("client");
+    let asked = || async {
+        let counts: Value = timeout(T, counter.call("fakegetcallcounts", json!([])))
+            .await
+            .expect("in time")
+            .expect("call counts");
+        counts["getpeerinfo"].as_u64().expect("a count")
+    };
+    let before = asked().await;
+    ask().await.expect("getpeerinfo again");
+    assert_eq!(asked().await, before + 1);
+
+    timeout(T, supervisor.stop())
+        .await
+        .expect("in time")
+        .expect("fake-zebrad stops");
+    assert_eq!(ask().await.expect("nothing to call"), None, "stopped");
 }
 
 /// A node's P2P, RPC and metrics ports, free a moment ago.

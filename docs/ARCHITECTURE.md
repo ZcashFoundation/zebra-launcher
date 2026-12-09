@@ -262,8 +262,9 @@ except `apply_config`, which rejects with an `ApplyError {kind, message}`. Every
 about one node takes its id as `node`: `start_node`, `start_node_killing_stale`,
 `stop_node`, `restart_node`, `read_config`, `apply_config`, `reset_config`, the snapshot
 commands `get_status`, `get_node_stats`, `get_node_details` and `get_metrics`,
-`subscribe_logs`, `log_history`, `choose_data_dir`, `delete_node_data`, and `open_path`
-for a node's folders and metrics page. `list_nodes`, `add_node` (a `NodeDraft`),
+`subscribe_logs`, `log_history`, `get_node_peers` (the node's peer list, asked of zebrad
+now), `choose_data_dir`, `delete_node_data`, and `open_path` for a node's folders and
+metrics page. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list.
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
@@ -665,6 +666,10 @@ the verdict's RPC rules (its kind: "Waiting for zebrad's RPC · cannot read the 
 "Connection refused · no answer for 1 min"), the summary's "Last RPC error" line and the
 diagnostics' "RPC problem" section read the problem, while zebrad's `warning` shows as
 "zebrad reports: …" in the Node card and the summary, never as an RPC error.
+`monitor::peers`, which `NodeHandle::peers` and the `get_node_peers` command call, asks a
+running node for its peer list now, through the run's client (so the call shares its cookie
+and its connections, and counts on `NodeHandle.requests`): `None` while the node is not
+`Running`, or once it stopped while the call was out.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 10 s while it runs, publishing
 `watch<Option<MetricsSnapshot>>` with the families and samples as exported

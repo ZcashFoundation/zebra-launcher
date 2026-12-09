@@ -747,6 +747,31 @@ async fn run(
     }
 }
 
+/// The node's peers, asked of zebrad now (`getpeerinfo`) through the client the monitor made for
+/// the run (`rpc`), so the call shares its cookie, its connections and its request counter.
+/// Zeal never polls them: the UI asks while it shows the node's peer table. `None` while the
+/// node is not [`Phase::Running`], and when it stopped running while the call was out.
+pub async fn peers(
+    status: &watch::Receiver<Status>,
+    rpc: &watch::Receiver<Option<RpcClient>>,
+) -> Result<Option<Vec<PeerInfo>>, RpcError> {
+    let running = || status.borrow().phase == Phase::Running;
+    if !running() {
+        return Ok(None);
+    }
+    let Some(client) = rpc.borrow().clone() else {
+        return Ok(None);
+    };
+    match client.get_peer_info().await {
+        Ok(peers) => Ok(Some(peers.into_iter().map(PeerInfo::from).collect())),
+        Err(_) if !running() => Ok(None),
+        Err(err) => {
+            tracing::debug!(%err, "asking zebrad for its peers failed");
+            Err(err)
+        }
+    }
+}
+
 /// The best block of one `getblockchaininfo` answer: `blocks` and `bestblockhash` come from
 /// one state read, so they always belong together. `None` without a hash, or for a height
 /// that does not fit zebrad's own `u32`.
