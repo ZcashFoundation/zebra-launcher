@@ -632,6 +632,19 @@ fn data_change_open(state: AppState) -> impl Fn() -> bool + Copy {
     }
 }
 
+/// Shows the free space read at `dir`.
+fn take_free_space(
+    dir_in_use: Memo<Option<String>>,
+    free_in_use: RwSignal<Option<Option<u64>>>,
+    dir: &str,
+    free: Option<u64>,
+) {
+    // Unless the folder changed meanwhile.
+    if dir_in_use.with_untracked(|current| current.as_deref() == Some(dir)) {
+        free_in_use.set(Some(free));
+    }
+}
+
 /// The node's data folder, with "Change…" (folder picker, then `choose_data_dir`). It is saved
 /// right away, not by the form's Save.
 #[component]
@@ -656,10 +669,7 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         };
         spawn_local(async move {
             let free = api::free_space(dir.clone()).await.ok().flatten();
-            // Unless the folder changed meanwhile.
-            if dir_in_use.with_untracked(|current| current.as_ref() == Some(&dir)) {
-                free_in_use.set(Some(free));
-            }
+            take_free_space(dir_in_use, free_in_use, &dir, free);
         });
     });
 
