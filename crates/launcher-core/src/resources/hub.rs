@@ -1515,6 +1515,10 @@ mod tests {
             [vec![10], vec![100], vec![10, 100]],
             "Zeal at once, then on the shared tick with the node"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hub_without_zeals_row_closes_it() {
         // Without Zeal's row, as on Windows, the row is `None` and its receiver closed.
         let (reader, _calls) = Fake::new(steady);
         let blind = nodes_only(reader, EVERY);
