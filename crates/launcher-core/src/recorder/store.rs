@@ -409,8 +409,8 @@ pub struct SeriesStore {
     /// The tier files the newest flush appended to, which it did not sync: the close syncs
     /// them with its own. They hold the current file of each tier that the close may not
     /// append to (the 10 s file, when the last flush took every row), and the file a tier
-    /// left in that flush for a new one. Rows appended before that flush had a minute or more
-    /// for the system to write them, and syncing every file of the session at each exit would
+    /// left in that flush for a new one. Rows appended before that flush had a flush interval
+    /// (5 minutes) or more for the system to write them, and syncing every file of the session at each exit would
     /// cost a flush of the disk's cache for each.
     unsynced: BTreeSet<PathBuf>,
     /// The newest row of the current minute and of the current 10 minutes, carrying the

@@ -219,7 +219,7 @@ async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>, install_cap
     if !state.recorder.flush().await {
         tracing::warn!(
             wait_secs = recorder::FLUSH_WAIT.as_secs(),
-            "the history recorder did not write its files in time; up to a minute of history may be lost"
+            "the history recorder did not write its files in time; up to 5 minutes of history may be lost"
         );
     }
 }

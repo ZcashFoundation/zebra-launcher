@@ -30,7 +30,7 @@
 //!    `mx` is the most memory of every sample the hub sent ([`RecMsg::Memory`]) since the
 //!    last row;
 //! 4. keeps each row in the series' 6 h ring and buffers it for its tier files, which are
-//!    appended to every [`FLUSH_TICKS`] ticks (60 s) and pruned every [`PRUNE_TICKS`];
+//!    appended to every [`FLUSH_TICKS`] ticks (5 minutes) and pruned every [`PRUNE_TICKS`];
 //! 5. publishes [`Latest`]: each series' row and its rows from 1 minute, 10 minutes and a day
 //!    before, and since when a write has been failing.
 //!
@@ -55,7 +55,7 @@
 //!
 //! [`RecMsg::Flush`], sent by the exit path once the nodes stopped, takes a last row of every
 //! series, closes the runs that ended and Zeal's own, writes every file and syncs those the
-//! rows of the last minute went to ([`store::SeriesStore::close`]), answers and ends the
+//! rows of the last flush interval went to ([`store::SeriesStore::close`]), answers and ends the
 //! thread. A write that fails is logged once per streak, for each series. A
 //! series whose files cannot be opened records nothing, and is tried again every tick.
 //!
@@ -103,8 +103,13 @@ use store::SeriesFiles;
 /// How often the Recorder takes a row of every series.
 pub const EVERY: Duration = Duration::from_secs(10);
 
-/// Every how many ticks the buffered rows are appended to the files: every 60 s at 10 s.
-pub const FLUSH_TICKS: u32 = 6;
+/// Every how many ticks the buffered rows are appended to the files: every 5 minutes at 10 s,
+/// which a crash of Zeal loses at most. The system writes a file a page (4 KiB) at a time, and
+/// each append dirties again the page the last one left, which was written already: appended
+/// every minute, the 10 s and 1 minute tiers of six series cost the disk about 12 times the
+/// bytes of their rows (work/m3-footprint.md). Charts and [`Latest`] read the rows not
+/// appended yet too.
+pub const FLUSH_TICKS: u32 = 30;
 
 /// Every how many ticks the tier files past their retention or over the cap are deleted:
 /// every 10 minutes at 10 s, the first tick included.
@@ -183,7 +188,7 @@ pub enum RecMsg {
         done: oneshot::Sender<Result<(), (PathBuf, io::Error)>>,
     },
     /// Zeal is exiting: take a last row, close what ended, write every file and sync those of
-    /// the last minute, answer, and stop.
+    /// the last flush interval, answer, and stop.
     Flush(oneshot::Sender<()>),
     /// Chart series asked for ([`RecorderHandle::series`]), answered as soon as it comes.
     Series(SeriesQuery),
@@ -657,7 +662,7 @@ impl Recorder {
     }
 
     /// The flush at a clean exit: a last tick, then the runs that ended and Zeal's own are
-    /// closed, and every file is written, those of the last minute synced. The flushes asked
+    /// closed, and every file is written, those of the last flush interval synced. The flushes asked
     /// for are answered.
     pub fn finish(&mut self, now: SystemTime) {
         self.tick_at(now);

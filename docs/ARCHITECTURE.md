@@ -864,9 +864,10 @@ series. `start` makes its std `mpsc` channel before the registry, whose hub
 `exact` after the run's final reading, and before any sample of the next run) and the memory
 of every sample (`RecMsg::Memory`). The thread publishes `watch<Arc<Latest>>`: each series'
 row and its rows from 1 minute, 10 minutes and a day before, and since when a write has
-been failing. It appends its buffered rows every 60 s; the exit flow flushes it once the
-nodes stopped (`RecorderHandle::flush`: a last row, the closed runs, every file written,
-those of the last minute synced). It answers chart series as they are asked for
+been failing. It appends its buffered rows every 5 minutes (each append dirties a page of
+each tier file again, so appending every minute cost the disk about 12 times the rows' bytes);
+the exit flow flushes it once the nodes stopped (`RecorderHandle::flush`: a last row, the
+closed runs, every file written, those of the last 5 minutes synced). It answers chart series as they are asked for
 (`RecorderHandle::series` sends `RecMsg::Series`, the answer comes on a oneshot): a node's,
 Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hours, the
 1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by

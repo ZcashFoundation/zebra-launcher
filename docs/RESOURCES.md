@@ -763,8 +763,8 @@ rows.
   `close` also writes the coarse rows of the minute and the 10 minutes still open, and
   syncs the files it appends to and those the last `flush` appended to. So the current file
   of each tier is synced even when the last flush took every 10 s row, and so is a file a
-  tier left for a new one in that flush. Files appended to before had a minute or more for
-  the system to write them, and a sync of each at every exit would cost a flush of the
+  tier left for a new one in that flush. Files appended to before had 5 minutes or more
+  for the system to write them, and a sync of each at every exit would cost a flush of the
   disk's cache apiece. A file deleted since needs no sync. A file whose write fails loses
   its buffered rows, and the error goes to the caller.
 - **Bounds.** A file goes once every row it can hold is older than its tier keeps
@@ -795,7 +795,8 @@ rows.
   `node.json`'s and the newest stored row's. That row already counts the run that was live,
   so no counter goes back. A run `node.json` still holds open is closed with a line built
   from that row and marked `exact: false`, unless its line was written before the crash.
-  The crash loses the rows not flushed yet and the coarse rows still open.
+  The crash loses the rows not flushed yet, at most 5 minutes of them, and the coarse rows
+  still open.
 
 #### The Recorder thread
 
@@ -828,7 +829,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The
-     buffers are appended every 6 ticks (60 s), and the tier files past their retention or
+     buffers are appended every 30 ticks (5 minutes: the system writes a file a 4 KiB page at
+     a time, and every append dirties again the page the last one left, which was written
+     already, so appending every minute cost the disk about 12 times the rows' bytes), and
+     the tier files past their retention or
      over the cap are pruned every 10 minutes.
   5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
      day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
