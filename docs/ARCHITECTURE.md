@@ -245,7 +245,9 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 
 The actor also writes a rotating `zebrad.log` for post-crash support. When the file's
 writer falls behind, lines are dropped and the next line written is preceded by
-`[launcher] N lines dropped`. The Tauri side
+`[launcher] N lines dropped`. Before it answers a `Shutdown`, the actor closes the file
+(`LogFileWriter::close`): it waits, at most 2 s, until the writer thread has put the
+queued lines on disk and closed it, so Zeal can exit or delete the node's folder. The Tauri side
 (`src-tauri/src/bridge.rs`) sends the retained history, then batches live lines every
 100 ms (or every 1 000 lines) into a `tauri::ipc::Channel<Vec<LogLine>>`. When the
 bridge lags behind the broadcast, the dropped lines are replaced by one synthetic line

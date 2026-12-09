@@ -304,6 +304,11 @@ impl Actor {
                 _ = sleep_until_or_never(deadline) => self.on_timer().await,
             }
         }
+        // zebrad's last lines are on disk, and the file closed, before the
+        // shutdown is answered: Zeal may exit, or delete the node's folder.
+        if let Some(log_file) = self.log_file.take() {
+            log_file.close().await;
+        }
         for reply in self.shutdown_replies.take().into_iter().flatten() {
             let _ = reply.send(());
         }

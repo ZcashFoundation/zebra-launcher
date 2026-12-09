@@ -1367,8 +1367,8 @@ impl Actor {
         let mut next = specs;
         next.push(spec);
         if let Err(err) = self.save(next).await {
-            // The node's log file is closed by its writer thread a moment after
-            // the supervisor has ended, and Windows (or a virus scan of the new
+            // The supervisor closes the node's log file before it answers,
+            // unless the disk stalls, and Windows (or a virus scan of the new
             // files) keeps a folder with an open file: `remove_folder` retries
             // meanwhile.
             let _ = runtime.handle.supervisor.shutdown().await;
@@ -1662,9 +1662,9 @@ impl Actor {
         let span = tracing::info_span!("node", node = %spec.id);
         tokio::spawn(
             async move {
-                // The supervisor closes the node's log file when it ends; only
-                // then can the rest of its own folder go (Windows keeps open
-                // files).
+                // The supervisor closes the node's log file before it answers
+                // the shutdown; only then can the rest of its own folder go
+                // (Windows keeps open files).
                 let _ = runtime.handle.supervisor.shutdown().await;
                 if delete_data {
                     let result = delete_files(&runtime.handle, &spec, &nodes_dir, &sizes).await;

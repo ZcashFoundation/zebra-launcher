@@ -132,9 +132,12 @@ async fn starts_streams_logs_and_stops_cleanly() {
     );
 
     within(handle.shutdown()).await.expect("shutdown");
+    // Read once, without waiting: the shutdown is answered once the last
+    // line, the exit note, is on disk.
     let log = std::fs::read_to_string(fx.config.log_file.as_ref().unwrap().path.clone())
         .unwrap_or_default();
     assert!(log.contains("Starting zebrad"), "log file: {log:?}");
+    assert!(log.contains("zebrad exited"), "log file: {log:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

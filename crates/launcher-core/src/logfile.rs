@@ -4,7 +4,8 @@
 //! when the channel to the writer is full, lines are dropped and counted, and
 //! the next line that fits carries a `[launcher] N lines dropped` marker. A
 //! write that fails is reported to the log once per streak of failures
-//! ([`FailureStreak`]), not once per line.
+//! ([`FailureStreak`]), not once per line. [`LogFileWriter::close`] waits
+//! until the queued lines are on disk.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -16,9 +17,11 @@ use std::{
         mpsc::{self, SyncSender, TrySendError},
     },
     thread,
+    time::Duration,
 };
 
 use launcher_types::LogStream;
+use tokio::sync::oneshot;
 
 use crate::log_span::LogSpan;
 
@@ -44,11 +47,17 @@ impl RotatingLogConfig {
     }
 }
 
+/// How long [`LogFileWriter::close`] waits for the writer thread.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 /// Sends lines to the writer thread.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct LogFileWriter {
     tx: SyncSender<Vec<u8>>,
     dropped: Arc<AtomicU64>,
+    /// Closed by the writer thread when it ends, after its last write and
+    /// with the file closed.
+    ended: oneshot::Receiver<()>,
 }
 
 impl LogFileWriter {
@@ -69,6 +78,7 @@ impl LogFileWriter {
     ) -> io::Result<Self> {
         let mut file = RotatingFile::open(config)?;
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
+        let (end, ended) = oneshot::channel();
         let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
         let mut span = span.here();
         thread::Builder::new()
@@ -85,11 +95,26 @@ impl LogFileWriter {
                     failures.observe(written);
                 }
                 let _ = file.flush();
+                // The file is closed before `close` returns: Windows keeps a
+                // folder with an open file in it. A panic drops `end` too.
+                drop(file);
+                drop(end);
             })?;
         Ok(Self {
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
+            ended,
         })
+    }
+
+    /// Stops taking lines and waits until the writer thread has put every
+    /// queued line on disk, closed the file and ended, at most
+    /// [`CLOSE_WAIT`]: a disk that stalls keeps those lines, not the caller.
+    pub async fn close(self) {
+        let Self { tx, ended, .. } = self;
+        drop(tx);
+        // The thread ending closes `ended`: there is no value to read.
+        let _ = tokio::time::timeout(CLOSE_WAIT, ended).await;
     }
 
     /// Queues one line. stderr lines are marked, launcher notes bracketed.
@@ -803,6 +828,48 @@ mod tests {
         assert_eq!(writer.dropped(), 0, "the marker went out with the line");
         drop(writer);
         read_until("line 0\n[launcher] 9 lines dropped\nafter\n");
+    }
+
+    /// Closing waits for the writer thread: once it returns, every line
+    /// queued before it is on disk, so a Zeal that exits right after loses
+    /// none of zebrad's last lines.
+    #[tokio::test]
+    async fn closing_waits_until_the_queued_lines_are_on_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
+        let (open_gate, gate) = mpsc::channel::<()>();
+        let writer = LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 4096, move || {
+            let _ = gate.recv();
+        })
+        .expect("spawn");
+        for i in 0..100 {
+            writer.write_line(LogStream::Stdout, &format!("line {i}"));
+        }
+        // The writer takes its first line only after the close has begun.
+        let opener = thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(100));
+            let _ = open_gate.send(());
+        });
+        writer.close().await;
+        let expected: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        assert_eq!(fs::read_to_string(&config.path).expect("read"), expected);
+        opener.join().expect("the opener ends");
+    }
+
+    /// A writer stuck on a stalled disk does not hold up the shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn closing_gives_up_on_a_stuck_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
+        let (_gate_open, gate) = mpsc::channel::<()>();
+        let writer = LogFileWriter::spawn_with(config, LogSpan::Current, 4096, move || {
+            let _ = gate.recv();
+        })
+        .expect("spawn");
+        writer.write_line(LogStream::Stdout, "never written while the test runs");
+        let started = tokio::time::Instant::now();
+        writer.close().await;
+        assert_eq!(started.elapsed(), CLOSE_WAIT);
     }
 
     #[test]
