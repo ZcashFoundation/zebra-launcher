@@ -641,9 +641,10 @@ pub struct EosInfo {
 }
 
 /// The details behind [`NodeStats`], polled from zebrad's JSON-RPC interface
-/// by the same poll: the `node_details` event and `get_node_details`. `None`
-/// on the wire while zebrad is not running. Every field but `updated_at` is
-/// optional, so a field a zebrad release does not report cannot fail the poll.
+/// by the same poll: [`NodeTick::details`] in the `tick` event
+/// ([`events::TICK`]) and `get_node_details`. `None` on the wire while zebrad
+/// is not running. Every field but `updated_at` is optional, so a field a
+/// zebrad release does not report cannot fail the poll.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDetails {
     /// The peers zebrad is connected to or knows, from `getpeerinfo`.
@@ -734,8 +735,9 @@ pub fn eos_within(estimated_time: SystemTime, now: SystemTime, window: Duration)
 }
 
 /// One read of zebrad's Prometheus metrics endpoint (`/metrics`), parsed from
-/// the text exposition format: the `metrics` event and `get_metrics`. `None`
-/// on the wire while zebrad is not running or its endpoint stopped answering.
+/// the text exposition format: [`NodeTick::metrics`] in the `tick` event
+/// ([`events::TICK`]) and `get_metrics`. `None` on the wire while zebrad is
+/// not running or its endpoint stopped answering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
     /// When the page was read.

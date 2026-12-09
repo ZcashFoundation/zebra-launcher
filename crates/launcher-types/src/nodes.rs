@@ -524,7 +524,9 @@ pub struct NodeUpdate {
 }
 
 /// An event about one node: which node, and what changed. Every node-scoped event (`status`,
-/// `node_stats`, `node_details`, `metrics`, `stale_process`) carries one.
+/// `stale_process`) carries one. A node's statistics, details, metrics and resources go out in
+/// the `tick` event ([`events::TICK`](crate::events::TICK)) instead, each node's in a
+/// [`NodeTick`](crate::NodeTick) that names it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeEvent<T> {
     pub node: NodeId,
