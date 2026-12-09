@@ -30,8 +30,8 @@ use launcher_core::{
     updates::EosStats,
 };
 use launcher_types::{
-    ExitClass, LogLevel, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram,
-    NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
+    ExitClass, LogLevel, LogLine, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort,
+    NodeProgram, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{
@@ -2268,40 +2268,95 @@ async fn an_update_stops_the_running_nodes_and_remembers_them_once() {
     within(fx.registry.shutdown()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_note_goes_to_the_node_it_names_or_to_every_node() {
-    let fx = fixture().await;
-    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
-        .await
-        .expect("add");
-    let note = |message: &str| Note {
+/// A launcher line, as the app's notes layer hands it to the registry.
+fn launcher_note(message: &str) -> Note {
+    Note {
         at: SystemTime::now(),
         level: LogLevel::Info,
         target: "zeal::test".into(),
         message: message.into(),
-    };
-    fx.registry
-        .note(Some(&second.id), note("about the second node"));
-    fx.registry.note(None, note("about every node"));
-    let first = fx.registry.first().expect("first");
-    let second = fx.registry.node(&second.id).expect("lookup");
-    let history_a = support::within_limit(LIMIT, "first history", async {
+    }
+}
+
+/// `node`'s ring once it holds `needle`. A supervisor takes notes in the
+/// order they were sent, so one sent before `needle` and missing by then
+/// never comes.
+async fn ring_once_noted(node: &registry::NodeHandle, needle: &str) -> Vec<Arc<LogLine>> {
+    support::within_limit(LIMIT, needle, async {
         loop {
-            let lines = first.supervisor.history_since(0).await.expect("history");
-            if contains(&lines, "about every node") {
+            let lines = node.supervisor.history_since(0).await.expect("history");
+            if contains(&lines, needle) {
                 return lines;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await;
-    assert!(!contains(&history_a, "about the second node"));
-    let history_b = within(second.supervisor.history_since(0))
+    .await
+}
+
+/// `node`'s zebrad.log, once the registry's shutdown closed it.
+fn log_file(node: &registry::NodeHandle) -> String {
+    fs::read_to_string(node.paths.zebrad_log()).expect("the supervisor wrote its notes there")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_for_a_node_reaches_only_its_log() {
+    let fx = fixture().await;
+    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
         .await
-        .expect("history");
-    assert!(contains(&history_b, "about the second node"));
-    assert!(contains(&history_b, "about every node"));
+        .expect("add");
+    let first = fx.registry.first().expect("first");
+    let second = fx.registry.node(&second.id).expect("lookup");
+    fx.registry
+        .note(Some(&second.id), launcher_note("about the second node"));
+    fx.registry
+        .note(Some(&first.id), launcher_note("about the first node"));
+    let ring = ring_once_noted(&first, "about the first node").await;
+    assert!(
+        !contains(&ring, "about the second node"),
+        "{:#?}",
+        messages(&ring)
+    );
+    ring_once_noted(&second, "about the second node").await;
+    // The shutdown follows the notes, so the files hold every note they get.
     within(fx.registry.shutdown()).await;
+    let (file_a, file_b) = (log_file(&first), log_file(&second));
+    assert!(file_a.contains("about the first node"), "{file_a}");
+    assert!(!file_a.contains("about the second node"), "{file_a}");
+    assert!(file_b.contains("about the second node"), "{file_b}");
+    assert!(!file_b.contains("about the first node"), "{file_b}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_without_a_node_reaches_no_nodes_log() {
+    let fx = fixture().await;
+    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let nodes = [
+        fx.registry.first().expect("first"),
+        fx.registry.node(&second.id).expect("lookup"),
+    ];
+    // About Zeal, not a node: the launcher log has it.
+    fx.registry.note(None, launcher_note("about no node"));
+    for node in &nodes {
+        fx.registry.note(Some(&node.id), launcher_note("after it"));
+    }
+    for node in &nodes {
+        let ring = ring_once_noted(node, "after it").await;
+        assert!(
+            !contains(&ring, "about no node"),
+            "{}: {:#?}",
+            node.id,
+            messages(&ring)
+        );
+    }
+    within(fx.registry.shutdown()).await;
+    for node in &nodes {
+        let file = log_file(node);
+        assert!(file.contains("after it"), "{}: {file}", node.id);
+        assert!(!file.contains("about no node"), "{}: {file}", node.id);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

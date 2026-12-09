@@ -1010,13 +1010,16 @@ impl RegistryHandle {
         rx
     }
 
-    /// Adds a launcher line to the log of `node`, or of every node: what the
-    /// launcher did or decided. Never waits ([`supervisor::SupervisorHandle::note_at`]).
+    /// Adds a launcher line to the log of `node`: what the launcher did or
+    /// decided about it. A line about no node goes to no node's log, ring or
+    /// file: it is about Zeal, and the launcher log has it. Never waits
+    /// ([`supervisor::SupervisorHandle::note_at`]).
     pub fn note(&self, node: Option<&NodeId>, note: Note) {
-        for handle in self.nodes.borrow().iter() {
-            if node.is_none_or(|id| &handle.id == id) {
-                handle.supervisor.note_at(note.clone());
-            }
+        let Some(node) = node else {
+            return;
+        };
+        if let Some(handle) = self.nodes.borrow().iter().find(|handle| &handle.id == node) {
+            handle.supervisor.note_at(note);
         }
     }
 

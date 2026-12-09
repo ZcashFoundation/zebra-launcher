@@ -92,7 +92,7 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 /// the supervisor cannot start.
 ///
 /// The actors log in the node's span, so what they log goes to this node's
-/// log only, not to every node's. Each of them, and the hub, builds that span
+/// log, not only to the launcher's. Each of them, and the hub, builds that span
 /// from `spec` when the node's id changed, so its lines name the node's id
 /// as it is then: the first run renames the first node and keeps its runtime.
 pub fn spawn(

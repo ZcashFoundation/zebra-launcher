@@ -163,7 +163,8 @@ files are brought up to date and its actors started in
 - **Launcher lines** go to the node they are about: an event with a `node` field, or
   inside a tracing span that has one (each node command that changes something runs in
   one, blocking work and a removal's task included), goes to that node's log; any other
-  to every node's. The node's long-lived actors (its supervisor, the supervisor's
+  is about Zeal (an update check, startup) and stays in the launcher log, out of every
+  node's ring and file. The node's long-lived actors (its supervisor, the supervisor's
   log-file writer and the exit waiter of each run, its RPC monitor and metrics poller, and
   the ResourceHub for its tree)
   outlive a rename by the first run, and the app reads a span's `node` once, when the
@@ -361,11 +362,14 @@ stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `LogLine`s with `stream: launcher`: the supervisor's notes
 (`zebrad started (pid N)`, `stop requested (stdin closed)`, `restarting zebrad in 4s`,
 `not restarting zebrad (ConfigError)`) and every `tracing` event at INFO or louder from
-the rest of the launcher (a configuration applied or rolled back, an update check, a
-stale process handled, startup), which the layer in `src-tauri/src/logging.rs` forwards
-through `RegistryHandle::note` to the node's `SupervisorHandle::note`. Such a line has a `timestamp` from the launcher's clock
+the rest of the launcher about the node (a configuration applied or rolled back, a
+stale process handled), which the layer in `src-tauri/src/logging.rs` forwards
+through `RegistryHandle::note` to the node's `SupervisorHandle::note`. An event about no
+node (an update check, startup) is left out by `RegistryHandle::note`: the launcher log
+has it, and a copy in every node's ring and file would only crowd out the nodes' own
+lines. Such a line has a `timestamp` from the launcher's clock
 in zebrad's RFC 3339 UTC format, a `level`, the `tracing` `target`
-(`launcher_core::supervisor` for the supervisor's notes, `zeal::updater` and so
+(`launcher_core::supervisor` for the supervisor's notes, `launcher_core::apply` and so
 on for the rest) and the `message` with the event's fields appended as `key=value`;
 `spans` is empty. Forwarding never blocks a logging call: the layer puts the event on a
 bounded queue with `try_send` and the queue feeds the actor the same way, so a flood

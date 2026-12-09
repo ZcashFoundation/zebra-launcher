@@ -102,7 +102,7 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   heavy-job gate or the local counts of conditions. Both networks' actors start at launch and
   follow the registry's node list as a `watch<Vec<MemberInput>>`, not `MemberAdded`,
   `MemberChanged` and `MemberRemoved` on an mpsc. A panicked actor is started again with a
-  fresh engine, and the launcher line "herd checks restarted", by a task beside it that holds
+  fresh engine, and the launcher log line "herd checks restarted", by a task beside it that holds
   the view's sender, not by the registry. The view is published when more than its time
   changed; the `herd` event is throttled to once a second per network. The tests drive the
   actors with a scripted `TipSource` over the simulated chain; fake-zebrad has no
@@ -1145,7 +1145,7 @@ HeavyGate: an Arc<Semaphore> in the registry; each NodeRuntime holds its OwnedSe
   servable peer; let it crawl until 15 min after the start; read `/metrics`; stop), and keeps
   the last result's counts and time in `<app data>/herd/census.json`. "Count the network now"
   uses the same 15-min run.
-- A panicked actor is started again by the registry, with the launcher line "herd checks
+- A panicked actor is started again by the registry, with the launcher log line "herd checks
   restarted".
 
 ### Types

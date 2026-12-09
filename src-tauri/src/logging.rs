@@ -1,6 +1,6 @@
 //! The launcher's own log: `launcher.<date>.log` in the log directory, rotated
 //! daily, plus stderr in debug builds, and a copy of its INFO and louder
-//! events for the Logs tab, through the nodes' log rings.
+//! events about a node for that node's Logs tab, through its log ring.
 //!
 //! The filter for the file comes from `RUST_LOG` and defaults to `info`.
 //! Writes are synchronous, so nothing is lost when the process exits right
@@ -11,7 +11,8 @@
 //! returns the queue and [`forward_notes`] drains it into the registry once
 //! that exists, so the events logged during startup are kept. An event about
 //! one node (a `node` field, on the event or on a span it is in) goes to
-//! that node's log; any other goes to every node's. Targets that
+//! that node's log; any other is about Zeal and stays in the launcher log,
+//! out of every node's ring and file. Targets that
 //! log per batch forwarded to the UI ([`EXCLUDED_TARGETS`]) are left out, or
 //! each line would log another one.
 
@@ -99,7 +100,8 @@ pub enum LoggingError {
     Init(#[from] tracing_subscriber::util::TryInitError),
 }
 
-/// A launcher event for the log rings: the node it is about, if any.
+/// A launcher event for a node's log ring: the node it is about, if any
+/// (an event about none reaches no ring).
 pub type RoutedNote = (Option<NodeId>, Note);
 
 /// Installs the global subscriber writing to `log_file`, whose stem and
@@ -144,10 +146,11 @@ pub fn init(log_file: &Path) -> Result<mpsc::Receiver<RoutedNote>, LoggingError>
 }
 
 /// Moves the queued launcher events into the nodes' log rings, for the rest
-/// of the process: an event about one node into that node's, any other into
-/// every node's. Each one is handed over with [`RegistryHandle::note`], which
-/// never waits: when a supervisor is behind or gone the event is dropped, as
-/// a log line is not worth stalling for.
+/// of the process: an event about one node into that node's. Each one is
+/// handed over with [`RegistryHandle::note`], which leaves an event about no
+/// node out (the launcher log has it) and never waits: when a supervisor is
+/// behind or gone the event is dropped, as a log line is not worth stalling
+/// for.
 pub fn forward_notes(mut notes: mpsc::Receiver<RoutedNote>, registry: RegistryHandle) {
     tauri::async_runtime::spawn(async move {
         while let Some((node, note)) = notes.recv().await {
@@ -318,7 +321,7 @@ mod tests {
                 // The event's own field wins over its span's.
                 tracing::info!(target: "zeal::x", node = "zebrad-testnet", "named twice");
             });
-            tracing::info!(target: "zeal::x", "about every node");
+            tracing::info!(target: "zeal::x", "about Zeal");
             // A `node` field that is no node's id stays a field.
             tracing::info!(target: "zeal::x", node = "Not an id", "odd");
         });
@@ -332,7 +335,7 @@ mod tests {
                 (Some("zebrad-testnet"), "about one node"),
                 (Some("zebrad-mainnet"), "inside a node's span"),
                 (Some("zebrad-testnet"), "named twice"),
-                (None, "about every node"),
+                (None, "about Zeal"),
                 (None, "odd node=\"Not an id\""),
             ]
         );
