@@ -74,10 +74,10 @@ use std::{
 
 use launcher_types::{
     ConfigDocument, EosInfo, ExitClass, ExitInfo, FirstRunInfo, ImportOutcome, LegacyInstall,
-    LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network, NodeDataDirChoice,
-    NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, RpcProblem,
-    RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateMode, UpdateState, metrics::METRICS_INTERVAL,
+    LogCounts, LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network,
+    NodeDataDirChoice, NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase,
+    RpcProblem, RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure,
+    UpdateInfo, UpdateMode, UpdateState, metrics::METRICS_INTERVAL,
 };
 use leptos::prelude::*;
 
@@ -376,6 +376,9 @@ struct Mock {
     /// Lines waiting for the next log batch: the launcher's notes and zebrad's shutdown and
     /// panic lines, which happen between the generated lines.
     notes: ArcRwSignal<Vec<LogLine>>,
+    /// The current run's counts of the lines the mock logged, as the supervisor keeps them:
+    /// every line counted as it is made, and 0 again under the next run's id at each start.
+    log_counts: ArcRwSignal<LogCounts>,
     /// Crashes so far, for `?crashloop`'s backoff and `Phase::Backoff::crashes`.
     crashes: Arc<AtomicU32>,
     /// Bumped by every command, so a delayed transition from an older command is skipped.
@@ -452,6 +455,7 @@ impl Mock {
             run_first_seq: Arc::new(AtomicU64::new(0)),
             height_base: Arc::new(AtomicU64::new(flags.tip.unwrap_or(FIRST_HEIGHT))),
             notes: ArcRwSignal::new(Vec::new()),
+            log_counts: ArcRwSignal::new(LogCounts::default()),
             crashes: Arc::new(AtomicU32::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
             next_pid: Arc::new(AtomicU32::new(4242)),
@@ -594,7 +598,16 @@ impl Mock {
             message,
             dropped: None,
         };
+        self.count_line(&line);
         self.notes.update(|notes| notes.push(line));
+    }
+
+    /// Counts `line` in the run's counts, as the supervisor counts every line it records.
+    fn count_line(&self, line: &LogLine) {
+        let mut counts = self.log_counts.get_untracked();
+        if counts.count(line) {
+            self.log_counts.set(counts);
+        }
     }
 
     /// Adds a launcher note to the log stream, as the supervisor's `note` does: stamped now,
@@ -640,6 +653,8 @@ impl Mock {
             status.rpc_addr = None;
             status.metrics_addr = None;
         });
+        self.log_counts
+            .update(|counts| *counts = LogCounts::new(counts.run.saturating_add(1)));
         self.note_at(started_at, format!("zebrad started (pid {pid})"));
         // The run's own lines start after the note, from the startup sequence.
         self.run_first_seq
@@ -1051,7 +1066,11 @@ fn subscribe_logs(on_batch: impl Fn(Vec<LogLine>) + 'static) {
                 1 + (js_sys::Math::random() * 3.0) as u64
             };
             let first = mock.next_seq.fetch_add(count, Ordering::Relaxed);
-            batch.extend((first..first + count).map(|seq| mock.line(seq)));
+            for seq in first..first + count {
+                let line = mock.line(seq);
+                mock.count_line(&line);
+                batch.push(line);
+            }
             on_batch(batch);
         },
         Duration::from_millis(400),

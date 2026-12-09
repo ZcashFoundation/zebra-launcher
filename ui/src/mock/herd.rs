@@ -28,9 +28,9 @@ use std::{
 };
 
 use launcher_types::{
-    ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass, ExitInfo, LogLevel, LogLine,
-    LogStream, Network, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources,
-    NodeStats, Phase, PortRole, Status,
+    ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass, ExitInfo, LogCounts,
+    LogLevel, LogLine, LogStream, Network, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
+    NodeResources, NodeStats, Phase, PortRole, Status,
 };
 use leptos::prelude::*;
 
@@ -70,6 +70,8 @@ struct HerdNode {
     stats: ArcRwSignal<Option<NodeStats>>,
     /// Lines waiting for the next log batch.
     pending: ArcRwSignal<Vec<LogLine>>,
+    /// The current run's counts of its lines, as the supervisor keeps them.
+    log_counts: ArcRwSignal<LogCounts>,
     next_seq: Arc<AtomicU64>,
     height: Arc<AtomicU64>,
     next_pid: Arc<AtomicU32>,
@@ -260,12 +262,15 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
 
 impl HerdNode {
     fn new(info: NodeInfo, height: u64, status: Status, pid: u32) -> Self {
+        // A node that runs as the page loads is on its first run.
+        let run = u64::from(status.pid.is_some());
         HerdNode {
             info: ArcRwSignal::new(info),
             config: ArcRwSignal::new(None),
             status: ArcRwSignal::new(status),
             stats: ArcRwSignal::new(None),
             pending: ArcRwSignal::new(Vec::new()),
+            log_counts: ArcRwSignal::new(LogCounts::new(run)),
             next_seq: Arc::new(AtomicU64::new(0)),
             height: Arc::new(AtomicU64::new(height)),
             next_pid: Arc::new(AtomicU32::new(pid)),
@@ -317,12 +322,14 @@ impl HerdNode {
     }
 
     /// Sends every change of the node's status to the UI's handlers, and queues every change of
-    /// its statistics and resources for the next tick.
+    /// its statistics, log counts and resources for the next tick.
     fn report(&self) {
         let (node, status) = (self.clone(), self.status.clone());
         Effect::new(move |_| nodes::emit_status(&node.id(), status.get()));
         let (node, stats) = (self.clone(), self.stats.clone());
         Effect::new(move |_| nodes::queue_stats(&node.id(), stats.get()));
+        let (node, logs) = (self.clone(), self.log_counts.clone());
+        Effect::new(move |_| nodes::queue_logs(&node.id(), logs.get()));
         let (node, resources) = (self.clone(), self.samples.resources.clone());
         Effect::new(move |replaced: Option<Option<NodeResources>>| {
             let sample = resources.get();
@@ -464,7 +471,7 @@ impl HerdNode {
             message: message.to_owned(),
             dropped: None,
         };
-        self.pending.update(|pending| pending.push(line));
+        self.push(line);
     }
 
     fn note(&self, message: &str) {
@@ -478,6 +485,16 @@ impl HerdNode {
             message: message.to_owned(),
             dropped: None,
         };
+        self.push(line);
+    }
+
+    /// Queues `line` for the next log batch and counts it, as the supervisor counts every line
+    /// it records.
+    fn push(&self, line: LogLine) {
+        let mut counts = self.log_counts.get_untracked();
+        if counts.count(&line) {
+            self.log_counts.set(counts);
+        }
         self.pending.update(|pending| pending.push(line));
     }
 
@@ -492,6 +509,8 @@ impl HerdNode {
             status.pid = Some(pid);
             status.started_at = Some(clock::now());
         });
+        self.log_counts
+            .update(|counts| *counts = LogCounts::new(counts.run.saturating_add(1)));
         self.note(&format!("{} started (pid {pid})", program(self.kind())));
         super::sleep(1500).await;
         if self.generation.load(Ordering::Relaxed) == generation {

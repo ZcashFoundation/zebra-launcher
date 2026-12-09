@@ -14,10 +14,10 @@ use std::{
 };
 
 use launcher_types::{
-    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogLine,
-    MAX_NODES, MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDraft,
-    NodeEvent, NodeId, NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick,
-    NodeUpdate, PeerInfo, STOP_GRACE_SECS, Status, Tick, node_ports,
+    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogCounts,
+    LogLine, MAX_NODES, MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails,
+    NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats,
+    NodeTick, NodeUpdate, PeerInfo, STOP_GRACE_SECS, Status, Tick, node_ports,
 };
 use leptos::prelude::*;
 
@@ -71,8 +71,8 @@ fn register<T>(list: &'static std::thread::LocalKey<Handlers<T>>, handler: impl 
 }
 
 /// Feeds the main node's status to the handlers, queues its statistics, details, RPC problem,
-/// metrics and resources and the computer's resources for the ticks, and sends a tick every
-/// [`TICK_INTERVAL`]; once.
+/// metrics, resources and log counts and the computer's resources for the ticks, and sends a
+/// tick every [`TICK_INTERVAL`]; once.
 fn watch_main() {
     if WATCHING_MAIN.with_borrow_mut(|watching| std::mem::replace(watching, true)) {
         return;
@@ -104,6 +104,9 @@ fn watch_main() {
         let metrics = metrics.get();
         queue(&main(), |tick| tick.metrics = Some(metrics));
     });
+    let log_counts = mock.log_counts.clone();
+    let main = id.clone();
+    Effect::new(move |_| queue_logs(&main(), log_counts.get()));
     let resources = mock.resources.clone();
     Effect::new(move |replaced: Option<Option<NodeResources>>| {
         let sample = resources.get();
@@ -154,6 +157,12 @@ fn queue(node: &NodeId, set: impl FnOnce(&mut NodeTick)) {
 
 pub(super) fn queue_stats(node: &NodeId, stats: Option<NodeStats>) {
     queue(node, |tick| tick.stats = Some(stats));
+}
+
+/// Notes `node`'s new log counts for the next tick, which carries the newest: the backend's
+/// supervisor publishes them at most every 5 s, as often as the ticks go out.
+pub(super) fn queue_logs(node: &NodeId, counts: LogCounts) {
+    queue(node, |tick| tick.logs = Some(counts));
 }
 
 /// Notes `node`'s new sample for the next tick. A sample of another run that it replaces

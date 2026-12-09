@@ -242,7 +242,7 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
 | `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (the node's `FinalReadings` from the hub): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
-| `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream (`LogCounts{run, warn, error, stderr}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, started again from 0 under the new run's id in `install_run`, and published at most every 5 s (`SupervisorConfig::log_counts_every`): a count that moves goes out at once when the last publish is 5 s old, and otherwise when it is, a deadline of the actor's loop |
+| `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream (`LogCounts{run, warn, error, stderr}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, started again from 0 under the new run's id in `install_run`, and published at most every 5 s (`SupervisorConfig::log_counts_every`): a count that moves goes out at once when the last publish is 5 s old, and otherwise when it is, a deadline of the actor's loop. The UI badges a node whose log it does not stream from them (**Log analysis** under [Status and metrics](#status-and-metrics)) |
 | `oneshot` | reply | each command's answer; `History{since}` returns lines from the 10 000-line `VecDeque` ring, for late subscribers |
 
 The actor also writes a rotating `zebrad.log` for post-crash support
@@ -883,7 +883,12 @@ startup milestones of the current run (state opened, peers, RPC, first progress 
 with the peer, checkpoint and mempool facts. The Logs page shows these cards in a
 collapsible analysis panel, with the stage card and the activity chart; the dashboard
 shows the recent problems and This run; picking a problem filters the Logs page to it. The
-Logs tab carries a count of problems that arrived while the page was not shown.
+Logs tab and the node's sidebar item carry a count of the problems that came since the node's
+Logs page was last looked at (`NodeState::unseen_problems`): while the UI streams the node's
+log, its WARN, ERROR and stderr lines as the insights count them; otherwise (before the
+subscription answers, or when it failed) the WARN and ERROR lines of the backend's
+`LogCounts`, which the ticks bring, less those of the counts taken when the page was looked at,
+and every one of a run that started since ("N warnings or errors since you looked").
 
 **Run events.** This run lists the newest events of the current run, newest first, from two
 sources (`Insights::events`, `ui/src/insights/events.rs`). The log gives the run's

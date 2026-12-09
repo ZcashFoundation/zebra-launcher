@@ -6,9 +6,9 @@
 use std::time::SystemTime;
 
 use launcher_types::{
-    DEFAULT_STOP_GRACE_SECS, LogLine, MetricsSnapshot, Network, NodeDetails, NodeId, NodeInfo,
-    NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, PeerInfo, Phase, RpcProblem,
-    StaleProcessInfo, Status,
+    DEFAULT_STOP_GRACE_SECS, LogCounts, LogLine, MetricsSnapshot, Network, NodeDetails, NodeId,
+    NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, PeerInfo, Phase,
+    RpcProblem, StaleProcessInfo, Status,
 };
 use leptos::prelude::*;
 
@@ -59,6 +59,16 @@ pub struct NodeState {
     pub logs: RwSignal<LogBuffer>,
     /// What the log stream says about the node, folded in as batches arrive.
     pub insights: RwSignal<Insights>,
+    /// Whether the UI streams the node's log (`api::subscribe_logs` answered): its badge then
+    /// counts the problems in the streamed lines, and otherwise the backend's counts
+    /// ([`NodeState::unseen_problems`]).
+    pub streams_logs: RwSignal<bool>,
+    /// How many WARN, ERROR and stderr lines the node's current run logged, from the ticks: the
+    /// backend counts every line, streamed or not.
+    pub log_counts: RwSignal<LogCounts>,
+    /// [`NodeState::log_counts`] as they were when the node's Logs page was last looked at
+    /// ([`NodeState::mark_problems_seen`]).
+    pub log_counts_seen: RwSignal<LogCounts>,
     /// The node statistics published since the launcher opened, for charts and rates.
     pub history: RwSignal<StatsHistory>,
     /// The newest reading of the node's metrics page, `None` while it does not run.
@@ -109,6 +119,9 @@ impl NodeState {
             rpc_error: RwSignal::new(None),
             logs: RwSignal::new(LogBuffer::default()),
             insights: RwSignal::new(Insights::default()),
+            streams_logs: RwSignal::new(false),
+            log_counts: RwSignal::new(LogCounts::default()),
+            log_counts_seen: RwSignal::new(LogCounts::default()),
             history: RwSignal::new(StatsHistory::default()),
             metrics: RwSignal::new(None),
             metrics_history: RwSignal::new(MetricsHistory::default()),
@@ -133,7 +146,7 @@ impl NodeState {
             metrics,
             resources,
             ended,
-            logs: _,
+            logs,
         } = tick;
         if let Some(Some(last)) = ended {
             self.resource_history
@@ -157,6 +170,11 @@ impl NodeState {
         if let Some(resources) = resources {
             self.mark_seen(|seen| &mut seen.resources);
             self.record_resources(resources);
+        }
+        if let Some(counts) = logs
+            && self.log_counts.get_untracked() != counts
+        {
+            self.log_counts.set(counts);
         }
     }
 
@@ -290,8 +308,28 @@ impl NodeState {
         self.logs.update(|logs| logs.merge(batch));
     }
 
-    /// Clears the node's count of unseen problems: the user is looking at its Logs page.
+    /// The count on the node's log badges, tracked: the problems that came since its Logs page
+    /// was looked at. While the UI streams the node's log, its WARN, ERROR and stderr lines as
+    /// the insights count them; otherwise the warnings and errors of the backend's counts
+    /// ([`unseen_since`]).
+    pub fn unseen_problems(&self) -> u32 {
+        if self.streams_logs.get() {
+            self.insights.with(Insights::unseen_problems)
+        } else {
+            let counts = self.log_counts.get();
+            self.log_counts_seen
+                .with(|seen| unseen_since(counts, *seen))
+        }
+    }
+
+    /// Clears the node's count of unseen problems, the backend's counts included: the user is
+    /// looking at its Logs page. Reads the counts tracked, so an effect that calls it while the
+    /// page is shown runs again as they move, and what comes meanwhile is seen as it comes.
     pub fn mark_problems_seen(&self) {
+        let counts = self.log_counts.get();
+        if self.log_counts_seen.get_untracked() != counts {
+            self.log_counts_seen.set(counts);
+        }
         if self
             .insights
             .with_untracked(|insights| insights.unseen_problems() > 0)
@@ -299,6 +337,17 @@ impl NodeState {
             self.insights.update(Insights::mark_seen);
         }
     }
+}
+
+/// The warnings and errors in `counts` that came after `seen` was taken: every one of a run that
+/// started since, and none when the counts went down. A count past `u32::MAX` shows as that.
+pub fn unseen_since(counts: LogCounts, seen: LogCounts) -> u32 {
+    let unseen = if counts.run == seen.run {
+        counts.problems().saturating_sub(seen.problems())
+    } else {
+        counts.problems()
+    };
+    u32::try_from(unseen).unwrap_or(u32::MAX)
 }
 
 /// A node's `phase_since` once `next` arrives after `previous` (`None` for the first status),
@@ -368,7 +417,7 @@ impl NodeState {
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
-    use launcher_types::Platform;
+    use launcher_types::{LogLevel, LogStream, Platform};
 
     use super::*;
 
@@ -654,6 +703,92 @@ mod tests {
             node.apply_snapshot(Snapshot::Status(status(Phase::Running, Some(0))));
             assert!(!node.status_loaded.get_untracked());
         });
+    }
+
+    fn counts(run: u64, warn: u64, error: u64, stderr: u64) -> LogCounts {
+        LogCounts {
+            run,
+            warn,
+            error,
+            stderr,
+        }
+    }
+
+    /// A node whose log the UI does not stream takes its badge from the backend's counts: the
+    /// warnings and errors that came since its Logs page was looked at.
+    #[test]
+    fn an_unshown_nodes_badge_counts_what_came_since_it_was_looked_at() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            let badge = || untrack(|| node.unseen_problems());
+            let tick = |logs| {
+                node.apply_tick(NodeTick {
+                    logs: Some(logs),
+                    ..unchanged()
+                })
+            };
+            assert!(!node.streams_logs.get_untracked());
+            assert_eq!(badge(), 0);
+
+            tick(counts(1, 3, 1, 5));
+            assert_eq!(node.log_counts.get_untracked(), counts(1, 3, 1, 5));
+            assert_eq!(badge(), 4, "warnings and errors, not stderr lines");
+
+            // Looking at its Logs page sees them; what comes after is new.
+            node.mark_problems_seen();
+            assert_eq!(badge(), 0);
+            tick(counts(1, 5, 2, 9));
+            assert_eq!(badge(), 3);
+            // A tick that leaves the counts out changes nothing.
+            node.apply_tick(unchanged());
+            assert_eq!(badge(), 3);
+
+            // A new run counts from 0, and all of its counts are new.
+            tick(counts(2, 1, 0, 0));
+            assert_eq!(badge(), 1);
+            node.mark_problems_seen();
+            assert_eq!(badge(), 0);
+
+            // While its log is streamed, the badge counts the streamed problems instead.
+            let line = |seq, stream, level| LogLine {
+                seq,
+                stream,
+                timestamp: None,
+                level,
+                spans: None,
+                target: None,
+                message: "something happened".into(),
+                dropped: None,
+            };
+            node.streams_logs.set(true);
+            let batch = vec![
+                line(1, LogStream::Stdout, Some(LogLevel::Warn)),
+                line(2, LogStream::Stderr, None),
+            ];
+            // `record_logs` without its clock, which is JavaScript's.
+            node.insights
+                .update(|insights| insights.ingest(&batch, at(10)));
+            tick(counts(2, 9, 9, 9));
+            assert_eq!(badge(), 2, "the streamed WARN and stderr lines");
+            node.mark_problems_seen();
+            assert_eq!(badge(), 0);
+            // Looked at while streamed, the counts are seen too.
+            node.streams_logs.set(false);
+            assert_eq!(badge(), 0);
+        });
+    }
+
+    #[test]
+    fn unseen_counts_are_the_problems_since_the_seen_ones() {
+        assert_eq!(unseen_since(counts(1, 4, 2, 7), counts(1, 1, 1, 0)), 4);
+        assert_eq!(unseen_since(counts(2, 1, 1, 0), counts(1, 9, 9, 0)), 2);
+        // Never below 0, never past what a badge shows.
+        assert_eq!(unseen_since(counts(1, 1, 0, 0), counts(1, 3, 0, 0)), 0);
+        assert_eq!(
+            unseen_since(counts(1, u64::MAX, 0, 0), LogCounts::default()),
+            u32::MAX
+        );
     }
 
     fn peer(inbound: bool) -> PeerInfo {

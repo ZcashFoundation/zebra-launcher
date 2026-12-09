@@ -184,12 +184,10 @@ impl Tab {
                         .is_some_and(|info| update_needs_attention(&info.state))
                 })
                 .then_some(Badge::Dot),
-            // Warnings, errors and stderr lines that arrived while the Logs page was not shown.
+            // The problems that came while the Logs page was not shown
+            // (`NodeState::unseen_problems`).
             Tab::Logs => {
-                let unseen = state
-                    .node()
-                    .insights
-                    .with(|insights| insights.unseen_problems());
+                let unseen = state.node().unseen_problems();
                 (unseen > 0).then_some(Badge::Count(unseen))
             }
             Tab::Overview
@@ -778,7 +776,8 @@ fn subscribe_node(state: AppState, node: NodeState) {
         });
     }
     // The subscription streams the retained history before the live lines, so no separate
-    // history request is needed.
+    // history request is needed. Until it answers, and if it fails, the node's badges come from
+    // the backend's counts.
     spawn_local(async move {
         let result = api::subscribe_logs(
             &id,
@@ -786,6 +785,7 @@ fn subscribe_node(state: AppState, node: NodeState) {
             state.payload_error(),
         )
         .await;
+        node.streams_logs.set(result.is_ok());
         state.report("Subscribing to logs", result);
     });
     // A reset of the node's config from any page is an event of its run.
@@ -1090,8 +1090,9 @@ pub fn App() -> impl IntoView {
     on_cleanup(move || shortcuts.remove());
 
     // Opening the Logs page clears its badge, and so does picking another node while it is
-    // open; `AppState::record_logs` covers the batches that arrive while it is shown. The Logs
-    // page itself has no part in the rule.
+    // open; `AppState::record_logs` covers the batches that arrive while it is shown, and the
+    // effect runs again as the backend's counts move (`NodeState::mark_problems_seen` reads
+    // them). The Logs page itself has no part in the rule.
     Effect::new(move |_| {
         let node = state.node();
         if state.tab.get() == Tab::Logs {
