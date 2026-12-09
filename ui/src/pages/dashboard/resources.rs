@@ -26,7 +26,7 @@ use crate::{
     insights::SyncStage,
     machine_history::volume_fresh,
     resource_history::{ProcessRate, RATE_WINDOW, RunSummary},
-    series::{self, Line, Of},
+    series::{self, DashSeries, Line, Of},
 };
 
 use super::{Dash, tiles::MEMORY_RULES};
@@ -326,11 +326,17 @@ pub fn chart_empty_text(has_history: bool, window_empty: bool, range: Range) -> 
 
 /// What one of the card's charts says while it has fewer than two points to draw: that the
 /// system does not report what it plots (the newest sample has no CPU figure and the chart no
-/// computer line either, or no I/O counters at all), and otherwise [`chart_empty_text`].
+/// computer line either, or no I/O counters at all), and otherwise [`chart_empty_text`] of the
+/// chart's node lines in the stored `series`. They have no samples in the range only once an
+/// answer brought them and none has a drawn point there, while the node has no `live` run:
+/// a live run's rows are on their way (its first rate is a gap, and the Dashboard asks again
+/// every 30 s), so it is still measuring.
 pub fn resource_chart_empty_text(
     kind: ChartKind,
     latest: Option<&NodeResources>,
+    live: bool,
     data: &ChartData,
+    series: &DashSeries,
     range: Range,
 ) -> String {
     match (kind, latest) {
@@ -347,7 +353,17 @@ pub fn resource_chart_empty_text(
                 Platform::Windows => "The system does not report I/O".to_owned(),
             }
         }
-        _ => chart_empty_text(latest.is_some(), data.len() == 0, range),
+        _ => {
+            let node = || {
+                kind.lines()
+                    .into_iter()
+                    .filter(|line| line.of == Of::Node)
+                    .map(|line| line.kind)
+            };
+            let has_history = !live && node().any(|kind| series.has_points(kind));
+            let window_empty = !node().any(|kind| series.drawn_in(kind, range));
+            chart_empty_text(has_history, window_empty, range)
+        }
     }
 }
 
@@ -609,12 +625,18 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
         chart(ChartKind::Memory),
         chart(ChartKind::Io),
     );
-    // Each chart says why it is empty: CPU or I/O the system does not report, or no samples.
+    // Each chart says why it is empty: CPU or I/O the system does not report, no samples in
+    // the stored history, or still measuring.
     let chart_empty = move |kind: ChartKind, data: Memo<ChartData>| {
         Signal::derive(move || {
             let range = dash.range.get();
+            let live = live.get();
             latest.with(|sample| {
-                data.with(|data| resource_chart_empty_text(kind, sample.as_ref(), data, range))
+                data.with(|data| {
+                    dash.series.with(|series| {
+                        resource_chart_empty_text(kind, sample.as_ref(), live, data, series, range)
+                    })
+                })
             })
         })
     };
@@ -797,7 +819,10 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
-    use launcher_types::{MemoryPressure, ProcessUsage};
+    use launcher_types::{
+        MemoryPressure, ProcessUsage,
+        history::{SeriesReply, Span},
+    };
 
     use super::*;
 
@@ -1176,8 +1201,10 @@ mod tests {
             members: vec![member(4242, None, "zebrad")],
         };
         let empty = ChartData::default();
+        // A node stopped for the whole hour: its rows have no value.
+        let stopped = stored(&[(1500.0, None), (4600.0, None)]);
         let text = |kind, sample: &NodeResources, data: &ChartData| {
-            resource_chart_empty_text(kind, Some(sample), data, Range::Hour1)
+            resource_chart_empty_text(kind, Some(sample), false, data, &stopped, Range::Hour1)
         };
         assert_eq!(
             text(ChartKind::Io, &sample, &empty),
@@ -1203,7 +1230,14 @@ mod tests {
             }],
         };
         assert_eq!(
-            text(ChartKind::Cpu, &sample, &computer),
+            resource_chart_empty_text(
+                ChartKind::Cpu,
+                Some(&sample),
+                true,
+                &computer,
+                &stopped,
+                Range::Hour1
+            ),
             "Measuring… updates every 30 s"
         );
         // Memory is always read.
@@ -1225,10 +1259,84 @@ mod tests {
             text(ChartKind::Cpu, &read, &empty),
             "No samples in the last hour"
         );
+        // No sample and no answer yet.
+        let unanswered = DashSeries::new("zebrad-mainnet", Span::H1);
         assert_eq!(
-            resource_chart_empty_text(ChartKind::Io, None, &empty, Range::Hour1),
+            resource_chart_empty_text(
+                ChartKind::Io,
+                None,
+                false,
+                &empty,
+                &unanswered,
+                Range::Hour1
+            ),
             "Measuring… updates every 30 s"
         );
+    }
+
+    /// The node's stored series of every kind the Dashboard asks for, each with `points`, the
+    /// newest row taken at 4600 s.
+    fn stored(points: &[crate::series::Point]) -> DashSeries {
+        let mut series = DashSeries::new("zebrad-mainnet", Span::H1);
+        series.apply(crate::series::KINDS.map(|kind| {
+            let reply = SeriesReply {
+                at: 4600,
+                since: None,
+                series: vec![launcher_types::history::Series {
+                    node: "zebrad-mainnet".to_owned(),
+                    name: "zebrad-mainnet".to_owned(),
+                    x_is_height: false,
+                    points: points.to_vec(),
+                }],
+            };
+            (kind, reply)
+        }));
+        series
+    }
+
+    /// A running node's charts measure until the stored history has a point to draw: before
+    /// the Dashboard's first answer, and while a new run has only its first row, whose rates
+    /// are a gap. Only a node with no live run has no samples in the range.
+    #[test]
+    fn a_resource_chart_measures_until_the_stored_rows_come() {
+        let sample = NodeResources {
+            run: 1,
+            at: at(4600),
+            spawned_at: at(4595),
+            run_secs: 5.0,
+            platform: Platform::Linux,
+            cpu_secs: 1.0,
+            cpu_cores: Some(1.0),
+            memory_bytes: GIB,
+            peak_memory_bytes: GIB,
+            committed_bytes: None,
+            read_bytes: Some(0),
+            written_bytes: Some(0),
+            processes: 1,
+            threads: None,
+            descriptors: None,
+            members: vec![member(4242, None, "zebrad")],
+        };
+        let empty = ChartData::default();
+        let measuring = "Measuring… updates every 30 s";
+        let text = |kind, live, series: &DashSeries| {
+            resource_chart_empty_text(kind, Some(&sample), live, &empty, series, Range::Hour1)
+        };
+        let unanswered = DashSeries::new("zebrad-mainnet", Span::H1);
+        // Stopped before the run, then its first row.
+        let first_row = stored(&[(1500.0, None), (4600.0, None)]);
+        let one_point = stored(&[(4590.0, None), (4600.0, Some(1.0))]);
+        for kind in [ChartKind::Cpu, ChartKind::Memory, ChartKind::Io] {
+            assert_eq!(text(kind, true, &unanswered), measuring, "{kind:?}");
+            assert_eq!(text(kind, false, &unanswered), measuring, "{kind:?}");
+            assert_eq!(text(kind, true, &first_row), measuring, "{kind:?}");
+            assert_eq!(
+                text(kind, false, &first_row),
+                "No samples in the last hour",
+                "{kind:?}"
+            );
+            assert_eq!(text(kind, false, &one_point), measuring, "{kind:?}");
+        }
     }
 
     #[test]

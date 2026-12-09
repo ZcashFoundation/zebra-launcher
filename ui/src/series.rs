@@ -305,6 +305,13 @@ impl DashSeries {
             .is_some_and(|known| !known.points(&self.node).is_empty())
     }
 
+    /// Whether the node's series of `kind` has a drawn point in `range`.
+    pub fn drawn_in(&self, kind: SeriesKind, range: Range) -> bool {
+        self.window(kind, &self.node, range)
+            .iter()
+            .any(|(_, y)| y.is_some())
+    }
+
     /// A chart of `lines` over `range`: one time axis, the times of every line's points from
     /// its first drawn one, each line's value at each time its own point's, or where its line
     /// passes between two drawn points, or a gap. A line with fewer than two drawn points in

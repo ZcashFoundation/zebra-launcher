@@ -810,9 +810,11 @@ pub fn Dashboard() -> impl IntoView {
         Signal::derive(move || {
             let range = range.get();
             series.with(|series| {
-                let window = series.window(kind, series.node(), range);
-                let window_empty = window.iter().all(|(_, y)| y.is_none());
-                chart_empty_text(series.has_points(kind), window_empty, range)
+                chart_empty_text(
+                    series.has_points(kind),
+                    !series.drawn_in(kind, range),
+                    range,
+                )
             })
         })
     };

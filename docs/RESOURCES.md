@@ -1320,7 +1320,10 @@ keeps working while a node's RPC is silent.
   lines of a chart share one time axis, from the first drawn point; a line with no point at
   a time the other has is drawn through it, and a line with fewer than two drawn points is
   left out. A chart is built again only when the Dashboard's answers bring new
-  points or the range changes. The empty text reads "Measuring… updates every 30 s".
+  points or the range changes. The empty text reads "Measuring… updates every 30 s" until
+  the Dashboard's first answer and while the node runs (a run's first rate is a gap, so its
+  rows take 20 s or more to draw); a node with no live run whose lines have no point in the
+  range reads "No samples in the last hour" (`resource_chart_empty_text`).
 - **Process table** (`chart-table`, captioned "Processes of this node").
   - Columns: Process (indented under its parent), PID, CPU (cores over the last minute),
     Memory, Read and Written (over the last minute), Threads, Started.
