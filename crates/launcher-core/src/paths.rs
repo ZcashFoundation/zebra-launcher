@@ -147,6 +147,12 @@ impl Paths {
         }
     }
 
+    /// The folder "Open logs folder" opens: the one with `node`'s
+    /// `zebrad.log`, or the launcher's log directory without a node.
+    pub fn log_folder<'a>(&'a self, node: Option<&'a NodePaths>) -> &'a Path {
+        node.map_or(self.log_dir(), NodePaths::log_dir)
+    }
+
     /// The launcher's own log.
     pub fn launcher_log(&self) -> PathBuf {
         self.log_dir.join("launcher.log")
@@ -243,6 +249,11 @@ impl NodePaths {
         self.data_dir.join("state")
     }
 
+    /// The directory of the node's `zebrad.log` and its rotated files.
+    pub fn log_dir(&self) -> &Path {
+        &self.log_dir
+    }
+
     /// zebrad's output, rotated by the supervisor.
     pub fn zebrad_log(&self) -> PathBuf {
         self.log_dir.join("zebrad.log")
@@ -327,6 +338,24 @@ mod tests {
                 .default_state_dir()
                 .starts_with(first.default_state_dir())
         );
+    }
+
+    #[test]
+    fn the_log_folder_of_a_node_holds_its_zebrad_log() {
+        let paths = Paths::under("/root");
+        let id = NodeId::new("zebrad-testnet").expect("valid id");
+        let later = paths.node_folder(&id);
+        let folder = paths.log_folder(Some(&later));
+        assert_eq!(folder, paths.nodes_dir().join("zebrad-testnet"));
+        assert_eq!(later.zebrad_log().parent(), Some(folder));
+        assert_ne!(folder, paths.log_dir());
+
+        // The first node's log is beside the launcher's, and without a node
+        // the launcher's log folder opens.
+        let first = paths.launcher_node();
+        assert_eq!(paths.log_folder(Some(&first)), paths.log_dir());
+        assert_eq!(paths.log_folder(None), paths.log_dir());
+        assert_eq!(paths.launcher_log().parent(), Some(paths.log_dir()));
     }
 
     #[test]

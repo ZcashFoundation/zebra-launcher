@@ -90,7 +90,9 @@ pub enum OpenTarget {
     /// The chosen chain data directory, or the launcher's data directory
     /// when none was chosen.
     DataDir,
-    /// The directory with the launcher and zebrad logs.
+    /// The directory with the node's `zebrad.log`; without a node, the
+    /// launcher's log directory, which also holds the `zebrad.log` of the
+    /// node set up at first run.
     LogDir,
     /// The launcher's releases page, in the browser.
     ReleasesPage,
