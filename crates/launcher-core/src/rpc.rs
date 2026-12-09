@@ -26,7 +26,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use launcher_types::PeerInfo;
+use launcher_types::{PeerInfo, RpcProblemKind};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
@@ -68,6 +68,24 @@ pub enum RpcError {
     /// The response was not the expected JSON.
     #[error("unexpected RPC response: {0}")]
     InvalidResponse(String),
+}
+
+impl RpcError {
+    /// What kind of failure this is, for an [`RpcProblem`](launcher_types::RpcProblem). A
+    /// connection error is a timeout when reqwest says so, which a connect that timed out is
+    /// too, and else a refusal when the connect failed.
+    pub fn kind(&self) -> RpcProblemKind {
+        match self {
+            RpcError::Cookie { .. } => RpcProblemKind::Cookie,
+            RpcError::Http(err) if err.is_timeout() => RpcProblemKind::Timeout,
+            RpcError::Http(err) if err.is_connect() => RpcProblemKind::Refused,
+            RpcError::Http(_) => RpcProblemKind::Http,
+            RpcError::Status(status) => RpcProblemKind::Status(*status),
+            RpcError::EmptyResponse => RpcProblemKind::Empty,
+            RpcError::Rpc { code, .. } => RpcProblemKind::Rpc(*code),
+            RpcError::InvalidResponse(_) => RpcProblemKind::Invalid,
+        }
+    }
 }
 
 /// The parts of `getblockchaininfo` the launcher uses.
@@ -719,6 +737,68 @@ mod tests {
         assert!(!may_be_stale_cookie(&RpcError::InvalidResponse(
             String::new()
         )));
+    }
+
+    /// Each variant gives its kind; a connection error is a refusal, a timeout or another
+    /// failure, as reqwest reports it.
+    #[tokio::test]
+    async fn rpc_errors_map_to_their_kind() {
+        // Nothing listens on the port of a listener that is gone.
+        let refused = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.local_addr().expect("address")
+        };
+        let (client, _dir) = client_of(refused);
+        let err = client
+            .call::<Value>("getinfo", json!([]))
+            .await
+            .expect_err("nothing listens");
+        assert_eq!(err.kind(), RpcProblemKind::Refused, "{err:?}");
+
+        let (addr, server) = silent_server(true).await;
+        let (client, _dir) = client_of(addr);
+        let err = client
+            .call_timeout::<Value>("getinfo", json!([]), Duration::from_millis(200))
+            .await
+            .expect_err("no answer");
+        assert_eq!(err.kind(), RpcProblemKind::Timeout, "{err:?}");
+        server.abort();
+
+        // Accepted, then closed without an answer.
+        let (addr, server) = silent_server(false).await;
+        let (client, _dir) = client_of(addr);
+        let err = client
+            .call::<Value>("getinfo", json!([]))
+            .await
+            .expect_err("closed without an answer");
+        assert_eq!(err.kind(), RpcProblemKind::Http, "{err:?}");
+        server.abort();
+
+        let client =
+            RpcClient::new(refused, PathBuf::from("/nonexistent/.cookie")).expect("client");
+        let err = client
+            .call::<Value>("getinfo", json!([]))
+            .await
+            .expect_err("no cookie");
+        assert_eq!(err.kind(), RpcProblemKind::Cookie, "{err:?}");
+
+        for (err, kind) in [
+            (RpcError::Status(401), RpcProblemKind::Status(401)),
+            (RpcError::EmptyResponse, RpcProblemKind::Empty),
+            (
+                RpcError::Rpc {
+                    code: -32601,
+                    message: "Method not found".into(),
+                },
+                RpcProblemKind::Rpc(-32601),
+            ),
+            (
+                RpcError::InvalidResponse("no result".into()),
+                RpcProblemKind::Invalid,
+            ),
+        ] {
+            assert_eq!(err.kind(), kind, "{err:?}");
+        }
     }
 
     #[test]

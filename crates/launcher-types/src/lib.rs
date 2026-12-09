@@ -649,6 +649,46 @@ pub struct EosInfo {
     pub estimated_time: SystemTime,
 }
 
+/// Zeal's calls to a node's RPC interface are failing: set by the first call that fails, of
+/// any kind of poll, and cleared by the next answer to the poll of the tip. Apart from
+/// [`NodeStats::warning`], which is the node's own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcProblem {
+    /// The newest failure's text, Zeal's own words around what the node or the system said.
+    /// Free text: it may name the cookie file's path.
+    pub message: String,
+    /// When the first of these failures happened.
+    pub since: SystemTime,
+    /// The calls that failed since then, the first included.
+    pub failures: u32,
+    /// What kind of failure the newest one was.
+    pub kind: RpcProblemKind,
+}
+
+/// What kind of failure an [`RpcProblem`] is. On the wire it is the snake_case name, with its
+/// number for `status` and `rpc`: `"refused"`, `{"status":401}`, `{"rpc":-32601}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcProblemKind {
+    /// The node's RPC cookie could not be read: the node has not written it yet, or Zeal may
+    /// not read it.
+    Cookie,
+    /// The connection was refused: nothing listens on the RPC port.
+    Refused,
+    /// No answer within the call's time limit.
+    Timeout,
+    /// Another failure of the connection, such as one closed without an answer.
+    Http,
+    /// The node answered with this HTTP error status; 401 refuses the cookie.
+    Status(u16),
+    /// The node answered with an empty body, as it does to a cookie it no longer accepts.
+    Empty,
+    /// The node answered with this JSON-RPC error code, such as -32601 for an unknown method.
+    Rpc(i64),
+    /// The answer was not the JSON expected.
+    Invalid,
+}
+
 /// The details behind [`NodeStats`], polled from zebrad's JSON-RPC interface
 /// by the same poll: [`NodeTick::details`] in the `tick` event
 /// ([`events::TICK`]) and `get_node_details`. `None` on the wire while zebrad
@@ -1380,6 +1420,37 @@ mod tests {
                 ..stats
             }
         );
+    }
+
+    #[test]
+    fn rpc_problem_kinds_travel_by_name_with_their_number() {
+        use serde_json::json;
+        for (kind, wire) in [
+            (RpcProblemKind::Cookie, json!("cookie")),
+            (RpcProblemKind::Refused, json!("refused")),
+            (RpcProblemKind::Timeout, json!("timeout")),
+            (RpcProblemKind::Http, json!("http")),
+            (RpcProblemKind::Status(401), json!({ "status": 401 })),
+            (RpcProblemKind::Empty, json!("empty")),
+            (RpcProblemKind::Rpc(-32601), json!({ "rpc": -32601 })),
+            (RpcProblemKind::Invalid, json!("invalid")),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<RpcProblemKind>(wire).unwrap(),
+                kind
+            );
+        }
+        let problem = RpcProblem {
+            message: "RPC request failed: connection refused".into(),
+            since: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            failures: 3,
+            kind: RpcProblemKind::Refused,
+        };
+        let json = serde_json::to_value(&problem).unwrap();
+        assert_eq!(json["failures"], 3);
+        assert_eq!(json["kind"], "refused");
+        assert_eq!(serde_json::from_value::<RpcProblem>(json).unwrap(), problem);
     }
 
     #[test]
