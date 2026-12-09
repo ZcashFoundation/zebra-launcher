@@ -755,6 +755,9 @@ rows.
 | 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute; `mx` is the most memory of the minute's rows | 31 days |
 | 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
 
+- **Rows.** One JSON line each. A field with no value (Zeal's and the computer's rows have
+  no height, peers, network or data size) is left out rather than written as `null`, and
+  reads back as none; `c` is written to the hundredth of a CPU-second.
 - **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
   write, opening and closing the file, so no handle stays open on a node's folder.
   `close` also writes the coarse rows of the minute and the 10 minutes still open, and

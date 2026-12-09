@@ -19,7 +19,10 @@ pub const GAP_STEPS: u64 = 3;
 /// One point of a node's history, of Zeal's or of the computer's, stored as one JSON line.
 ///
 /// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`) are lifetime totals. The other
-/// fields are values as they stood when the row was taken.
+/// fields are values as they stood when the row was taken. A field with no value is left out
+/// of the line, not written as `null`, and reads as `None`: Zeal's and the computer's rows
+/// have no height, peers or network, and every row of a stored series is written, so each
+/// byte counts (docs/RESOURCES.md, "History on disk").
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// When the row was taken, in seconds since the Unix epoch on the backend's clock. Rows
@@ -31,16 +34,17 @@ pub struct Row {
     #[serde(rename = "up")]
     pub up: bool,
     /// The node's best verified block; `None` while it does not answer.
-    #[serde(rename = "h")]
+    #[serde(rename = "h", default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     /// The node's best header.
-    #[serde(rename = "hd")]
+    #[serde(rename = "hd", default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<u32>,
     /// The node's connected peers.
-    #[serde(rename = "p")]
+    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<u16>,
-    /// CPU-seconds of the node's processes. The computer's row: its busy CPU-seconds.
-    #[serde(rename = "c")]
+    /// CPU-seconds of the node's processes. The computer's row: its busy CPU-seconds. Stored
+    /// to the hundredth of a second ([`hundredths`]).
+    #[serde(rename = "c", serialize_with = "hundredths")]
     pub cpu_secs: f64,
     /// Memory in use. The computer's row: the computer's memory in use.
     #[serde(rename = "m")]
@@ -55,31 +59,43 @@ pub struct Row {
     #[serde(rename = "w")]
     pub written: u64,
     /// Bytes the node received from peers (P2P over TCP, and Zakura's QUIC), from its metrics.
-    #[serde(rename = "ni")]
+    #[serde(rename = "ni", default, skip_serializing_if = "Option::is_none")]
     pub net_in: Option<u64>,
     /// Bytes the node sent to peers, like `net_in`.
-    #[serde(rename = "no")]
+    #[serde(rename = "no", default, skip_serializing_if = "Option::is_none")]
     pub net_out: Option<u64>,
     /// Seconds a run of the node was live.
     #[serde(rename = "us")]
     pub up_secs: u64,
     /// Bytes the node's state folder takes on disk. It is measured every 10 minutes, and
     /// each row repeats the newest measurement.
-    #[serde(rename = "d")]
+    #[serde(rename = "d", default, skip_serializing_if = "Option::is_none")]
     pub data: Option<u64>,
     /// Open files (handles on Windows).
-    #[serde(rename = "f")]
+    #[serde(rename = "f", default, skip_serializing_if = "Option::is_none")]
     pub fds: Option<u32>,
     /// Threads.
-    #[serde(rename = "th")]
+    #[serde(rename = "th", default, skip_serializing_if = "Option::is_none")]
     pub threads: Option<u32>,
     /// Requests Zeal sent to the node.
     #[serde(rename = "rq")]
     pub zeal_requests: u64,
     /// zebrad's estimate of the network's tip height, which "blocks behind" counts from.
     /// `None` from a node that does not report it, and in rows stored without it.
-    #[serde(rename = "eh", default)]
+    #[serde(rename = "eh", default, skip_serializing_if = "Option::is_none")]
     pub estimated_height: Option<u32>,
+}
+
+/// Writes CPU-seconds to the hundredth of a second, which is finer than any rate a chart draws
+/// from them (a row every 10 s) and keeps a line free of a float's noise digits
+/// (`3.7900000000000005`). Rounding to the nearest keeps a growing counter from falling.
+/// A value that is not finite is written as it is.
+fn hundredths<S: serde::Serializer>(secs: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if secs.is_finite() {
+        serializer.serialize_f64((secs * 100.0).round() / 100.0)
+    } else {
+        serializer.serialize_f64(*secs)
+    }
 }
 
 /// What a series shows. On the wire it is the snake_case name (`cpu_cores`, ...).
@@ -511,6 +527,78 @@ mod tests {
             threads: None,
             zeal_requests: 0,
             estimated_height: None,
+        }
+    }
+
+    /// M3 review: a stored row was 181-195 B where the design sized it at 170 B, because every
+    /// empty field was written as `"x":null` (seven of them in Zeal's and the computer's rows)
+    /// and the CPU-seconds with a float's noise digits. Empty fields are now left out and read
+    /// back as `None`, and the CPU-seconds go to the hundredth.
+    #[test]
+    fn a_stored_row_leaves_out_its_empty_fields_and_the_cpus_noise() {
+        // Zeal's row after a day: no height, peers, network or data size.
+        let zeal = Row {
+            t: T0,
+            rss: 13_600_000,
+            rss_max: 14_200_000,
+            read: 1_250_000,
+            written: 210_000_000,
+            up_secs: 86_400,
+            fds: Some(48),
+            threads: Some(47),
+            ..row(T0, 3.0 * 0.1 + 3.49, 0)
+        };
+        let line = serde_json::to_string(&zeal).expect("a row serializes");
+        assert!(!line.contains("null"), "{line}");
+        assert!(line.contains(r#""c":3.79,"#), "{line}");
+        assert!(line.len() <= 130, "{} B: {line}", line.len());
+        let back: Row = serde_json::from_str(&line).expect("a row reads back");
+        assert_eq!(
+            back,
+            Row {
+                cpu_secs: 3.79,
+                ..zeal
+            }
+        );
+
+        // A node's row has every field, and reads back as it was written.
+        let node = Row {
+            height: Some(3_150_000),
+            headers: Some(3_150_002),
+            peers: Some(12),
+            net_in: Some(9_876_543_210),
+            net_out: Some(1_234_567_890),
+            data: Some(271_000_000_000),
+            estimated_height: Some(3_150_010),
+            ..zeal
+        };
+        let line = serde_json::to_string(&node).expect("a row serializes");
+        let back: Row = serde_json::from_str(&line).expect("a row reads back");
+        assert_eq!(
+            back,
+            Row {
+                cpu_secs: 3.79,
+                ..node
+            }
+        );
+        // A row stored with nulls, before this change, still reads.
+        let old = line.replace(r#""h":3150000"#, r#""h":null"#);
+        let back: Row = serde_json::from_str(&old).expect("an old row reads");
+        assert_eq!(back.height, None);
+
+        // Rounding never makes a growing counter fall.
+        let mut last = 0.0;
+        for i in 0..10_000u32 {
+            let secs = f64::from(i) * 0.003_7;
+            let line = serde_json::to_string(&row(T0, secs, 0)).expect("a row serializes");
+            let back: Row = serde_json::from_str(&line).expect("a row reads back");
+            assert!(
+                back.cpu_secs >= last,
+                "{secs} read back as {}",
+                back.cpu_secs
+            );
+            assert!((back.cpu_secs - secs).abs() <= 0.005 + 1e-9);
+            last = back.cpu_secs;
         }
     }
 
