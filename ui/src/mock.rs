@@ -3,8 +3,8 @@
 //!
 //! The fake state lives in reference-counted signals; commands change it after short delays to
 //! mimic zebrad starting and stopping. The log corpus is in [`log_lines`], the updater in
-//! [`updates`], the `zebrad.toml` simulation in [`config`] and the resource samples in
-//! [`resources`].
+//! [`updates`], the `zebrad.toml` simulation in [`config`], and the resource samples and the
+//! stored history `get_series` reads in [`resources`].
 //!
 //! # URL flags
 //!
@@ -86,8 +86,8 @@ use crate::{clock, format};
 use config::SAMPLE_CONFIG;
 use log_lines::{sample_line, startup_left};
 use metrics::MetricsInput;
-pub use resources::get_machine_resources;
 use resources::{LowDisk, LowMemory, MockTree, OsFlag};
+pub use resources::{get_machine_resources, get_series};
 use updates::{MOCK_RELEASES_URL, MOCK_VERSION, UpdateFlag, health_failure};
 pub use updates::{
     cancel_update, check_for_update, get_update_info, install_update, on_update_health_failed,
@@ -511,6 +511,7 @@ impl Mock {
         mock.tick_resources();
         let ticker = mock.clone();
         set_interval(move || ticker.tick_resources(), Duration::from_secs(1));
+        set_interval(resources::record_rows, resources::ROW_INTERVAL);
         match flags.update {
             Some(UpdateFlag::Downloading) => mock.download(),
             Some(UpdateFlag::Countdown) => mock.count_down(),

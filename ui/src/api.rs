@@ -9,6 +9,7 @@ use launcher_types::{
     NodeEvent, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo,
     Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
+    history::{Series, SeriesKind, Span},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -516,6 +517,40 @@ pub async fn get_machine_resources() -> ApiResult<Option<MachineResources>> {
         return Ok(wire(mock::get_machine_resources().await)?);
     }
     Ok(tauri::invoke0("get_machine_resources").await?)
+}
+
+#[derive(Serialize)]
+struct SeriesArgs<'a> {
+    nodes: &'a [String],
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+}
+
+/// The chart series of `nodes` from the backend's stored history: each a node's id, `zeal`
+/// for Zeal's own processes or `machine` for the computer; a name with no history gets none.
+/// Each has at most 720 points, a gap where nothing was recorded. With `since` (Unix seconds),
+/// only the points of rows taken after it, so a chart that refreshes gets a few.
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "no chart reads the stored history yet")
+)]
+pub async fn get_series(
+    nodes: &[String],
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+) -> ApiResult<Vec<Series>> {
+    if !is_tauri() {
+        return Ok(wire(mock::get_series(nodes, kind, span, since).await)?);
+    }
+    let args = SeriesArgs {
+        nodes,
+        kind,
+        span,
+        since,
+    };
+    Ok(tauri::invoke("get_series", &args).await?)
 }
 
 /// What the first-run flow shows: the default data directory, its free space and any alpha.4

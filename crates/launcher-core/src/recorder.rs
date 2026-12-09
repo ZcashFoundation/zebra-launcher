@@ -43,9 +43,9 @@
 //! files go ([`store::forget`]). A node still listed gets new files at the next tick, its
 //! counters from 0.
 //!
-//! [`RecMsg::Series`], from [`RecorderHandle::series`], is answered as soon as it comes,
-//! between ticks or within one: the chart series of the named nodes, of Zeal or of the
-//! computer, from the 6 h ring or a tier's files ([`Recorder::series`]).
+//! [`RecMsg::Series`], from [`RecorderHandle::series`] (the app's `get_series`), is answered
+//! as soon as it comes, between ticks or within one: the chart series of the named nodes, of
+//! Zeal or of the computer, from the 6 h ring or a tier's files ([`Recorder::series`]).
 //!
 //! [`RecMsg::Flush`], sent by the exit path once the nodes stopped, takes a last row of every
 //! series, closes the runs that ended and Zeal's own, writes every file and syncs those the

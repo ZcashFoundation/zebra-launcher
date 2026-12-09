@@ -112,8 +112,10 @@ hidden.
   starts. The card's three charts (CPU, memory and disk I/O, beside the computer's CPU and
   memory in use) follow the range control; `?backfill` starts zebrad's run 45 minutes before
   the page loaded and hands the page its resource samples and the computer's of the 40
-  minutes before the load at once, so the charts have history from the start. The
-  computer's samples list the volumes of the nodes' data folders: `/` with the launcher's
+  minutes before the load at once, so the charts have history from the start. Every 10 s
+  the mock also stores a row of every node and of the computer from those samples, which
+  `get_series` reads as the backend's stored history (the last 6 h, `?backfill`'s samples
+  among them). The computer's samples list the volumes of the nodes' data folders: `/` with the launcher's
   data folder has 212.4 GB free, which the Disk tile and the card's last line show. Three
   flags put the dashboard's verdict into its resource rules: `?lowdisk` leaves 1.4 GB free on
   the main node's volume ("Disk almost full", with the Disk tile in the warning tone), and
@@ -282,7 +284,7 @@ to the CSP when it serves the bundled assets.
 | `src/main.rs` | Entry point: mounts the app in the browser; the native build only prints a hint |
 | `src/tauri.rs` | `#[wasm_bindgen]` externs to `window.__TAURI__`, JSON-compatible (de)serialization |
 | `src/api.rs` | One typed function per backend command or event, Tauri or mock; the node commands and events carry the node's id, and the `tick` event (`on_tick`), every 5 s, each changed node's statistics, details, metrics and resources under its id, and the computer's resources |
-| `src/mock.rs`, `src/mock/` | The fake backend for `trunk serve`; its values go through the same JSON round trip as Tauri payloads. `nodes.rs` is the node-scoped API, the node list's rules and the ticks (every 5 s, what changed, like the backend's), `herd.rs` the light simulation of every node but the first, and `resources.rs` the resource samples, pure and tested natively |
+| `src/mock.rs`, `src/mock/` | The fake backend for `trunk serve`; its values go through the same JSON round trip as Tauri payloads. `nodes.rs` is the node-scoped API, the node list's rules and the ticks (every 5 s, what changed, like the backend's), `herd.rs` the light simulation of every node but the first, and `resources.rs` the resource samples and the rows `get_series` reads, pure and tested natively |
 | `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions (each tick's node values go to the node with their id, dropped before the list arrives), `set_ui_visible` from `visibilitychange` and once the list is in, `shown` from `visibilitychange` and Zeal's own `window_shown`, the log subscription of the one node whose Dashboard or Logs page is shown while the page is (`log_target`, `LogStreams`), with a gap marker's lines asked of `log_history`, the 1 Hz clock (`now`, still while the page is hidden, and shown again until the tick it asks for lands), the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, and the first-run wizard |
 | `src/node_state.rs` | One node's state: what the backend reports about it and the histories and log analysis the UI keeps for it. A tick's values and the first load's snapshots go through it: a snapshot is not applied over a value of its kind that a tick or a `status` event brought meanwhile. It keeps its log and analysis while another node is shown, and its next subscription's replay adds to them, counting no line twice. Its log badge counts the problems in its streamed log (or the backend's count, when larger, once the analysis left lines out since the look: a gap marker, or a replay past lines the backend no longer kept, the first replay of a node shown after its ring moved on included), or, while its log is not streamed, the warnings and errors of the backend's counts since its Logs page was looked at, whatever run logged them (the counts' total of every run, which a new run carries on) |
 | `src/node_summary.rs` | A node's state in a few words, for the sidebar and the overview. Pure, tested natively |

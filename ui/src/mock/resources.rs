@@ -50,25 +50,32 @@
 //! macOS and the commit charge at 96 % of its limit on Windows, `?lowmem=low` 8 %,
 //! `?lowmem=commit` only the commit charge at 96 %, and `?lowmem=restart` 4 % of an 8 GiB
 //! computer ([`LowMemory`], [`short_of_memory`]).
+//!
+//! Every 10 s the mock also takes a row of every node and of the computer from these samples
+//! and the nodes' statistics, with lifetime counters, as the backend's Recorder does, and
+//! `get_series` answers from them through `launcher_types::history`, as the backend does: the
+//! last 6 h, in the page's memory only, with `?backfill`'s samples among them ([`MockHistory`]).
 
 use std::{
     cell::RefCell,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_types::{
     MAX_MEMBERS, MachineResources, MemoryPressure, Network, NodeId, NodeKind, NodeResources,
-    NodeTick, Phase, Platform, ProcessUsage, Status, Tick, VolumeUsage,
+    NodeStats, NodeTick, Phase, Platform, ProcessUsage, Status, Tick, VolumeUsage,
+    history::{Row, Series, SeriesKind, Span, series_from_rows},
 };
 use leptos::prelude::*;
 
 use super::{
     DEFAULT_DATA_DIR, FREE_AT_DEFAULT, FREE_AT_PICKED, FREE_ELSEWHERE, Flags, PICKED_DATA_DIR,
-    Scenario, mock, nodes, sleep,
+    Scenario, herd, mock, nodes, sleep,
 };
 use crate::clock;
 
@@ -611,6 +618,8 @@ thread_local! {
     /// oldest first.
     static BACKFILLED: RefCell<(Vec<NodeResources>, Vec<MachineResources>)> =
         const { RefCell::new((Vec::new(), Vec::new())) };
+    /// The rows `get_series` reads ([`MockHistory`]).
+    static HISTORY: RefCell<MockHistory> = RefCell::new(MockHistory::default());
 }
 
 /// What `?backfill` hands each new listener first: zebrad's run, `pid` since `started_at`,
@@ -941,6 +950,13 @@ impl super::Mock {
             Ordering::Relaxed,
         );
         self.tree.set(Some(tree));
+        // The stored history has them too, as the Recorder would have.
+        let id = self.info.with_untracked(|info| info.id.clone());
+        let published: Vec<MachineResources> = machines
+            .iter()
+            .map(|machine| short_if_asked(machine.clone(), self.flags))
+            .collect();
+        HISTORY.with_borrow_mut(|history| history.backfill(id.as_str(), &nodes, &published));
         BACKFILLED.with_borrow_mut(|backfilled| *backfilled = (nodes, machines));
         // The RPC answers at once, as it would have for 45 minutes: as soon as the mock is set
         // up, since the statistics read the mock's other parts.
@@ -1049,6 +1065,256 @@ pub(super) fn report_machine() {
 pub async fn get_machine_resources() -> Option<MachineResources> {
     sleep(50).await;
     mock().machine.get_untracked().map(as_published)
+}
+
+/// How often the mock takes a row of every node and of the computer for `get_series`, as the
+/// backend's Recorder does.
+pub(super) const ROW_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The rows the mock keeps of each series: 6 h of them, the backend's ring.
+const HISTORY_ROWS: usize = 2_160;
+
+/// The computer's series, by the backend's name and label.
+const MACHINE: &str = "machine";
+const MACHINE_LABEL: &str = "Whole computer";
+
+/// `at` in Unix seconds; 0 before the epoch.
+fn unix_secs(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// The lifetime counters of a series, as its rows hold them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counts {
+    cpu_secs: f64,
+    read: u64,
+    written: u64,
+    up_secs: u64,
+}
+
+impl Counts {
+    fn plus(self, other: Self) -> Self {
+        Counts {
+            cpu_secs: self.cpu_secs + other.cpu_secs,
+            read: self.read.saturating_add(other.read),
+            written: self.written.saturating_add(other.written),
+            up_secs: self.up_secs.saturating_add(other.up_secs),
+        }
+    }
+
+    /// A row at `t` with these counters and `memory` in use, the rest unknown.
+    fn row(self, t: u64, up: bool, memory: u64) -> Row {
+        Row {
+            t,
+            up,
+            height: None,
+            headers: None,
+            peers: None,
+            cpu_secs: self.cpu_secs,
+            rss: memory,
+            rss_max: memory,
+            read: self.read,
+            written: self.written,
+            net_in: None,
+            net_out: None,
+            up_secs: self.up_secs,
+            data: None,
+            fds: None,
+            threads: None,
+            zeal_requests: 0,
+            estimated_height: None,
+        }
+    }
+}
+
+/// One series the mock records: its newest rows, and the counters they count from.
+#[derive(Debug, Default)]
+struct Recorded {
+    /// Oldest first, at most [`HISTORY_ROWS`].
+    rows: VecDeque<Row>,
+    /// The counters of the runs before the one counted now, or the computer's.
+    before: Counts,
+    /// The run counted now, by its id, and its newest counters.
+    run: Option<(u64, Counts)>,
+}
+
+impl Recorded {
+    fn push(&mut self, row: Row) {
+        self.rows.push_back(row);
+        while self.rows.len() > HISTORY_ROWS {
+            self.rows.pop_front();
+        }
+    }
+}
+
+/// What `get_series` reads in the mock: a row of every node and of the computer every
+/// [`ROW_INTERVAL`], with lifetime counters, as the backend's Recorder stores them, kept in
+/// the page's memory only. The mock has no row of Zeal's own.
+#[derive(Debug, Default)]
+pub(super) struct MockHistory {
+    series: BTreeMap<String, Recorded>,
+}
+
+impl MockHistory {
+    /// A row of node `id` at `t`: `up` while it has a pid, with its statistics and its run's
+    /// newest sample, whose counters add to those of the runs before.
+    fn record_node(
+        &mut self,
+        id: &str,
+        t: u64,
+        up: bool,
+        stats: Option<&NodeStats>,
+        sample: Option<&NodeResources>,
+    ) {
+        let recorded = self.series.entry(id.to_owned()).or_default();
+        if let Some(sample) = sample {
+            let counts = Counts {
+                cpu_secs: sample.cpu_secs,
+                read: sample.read_bytes.unwrap_or(0),
+                written: sample.written_bytes.unwrap_or(0),
+                // A mock run's seconds are finite and not negative: `as` rounds them down.
+                up_secs: sample.run_secs as u64,
+            };
+            match &mut recorded.run {
+                Some((run, newest)) if *run == sample.run => *newest = counts,
+                run => {
+                    if let Some((_, last)) = run.replace((sample.run, counts)) {
+                        recorded.before = recorded.before.plus(last);
+                    }
+                }
+            }
+        }
+        let total = recorded.before.plus(
+            recorded
+                .run
+                .map_or_else(Counts::default, |(_, counts)| counts),
+        );
+        let (stats, sample) = (stats.filter(|_| up), sample.filter(|_| up));
+        let height = |height: u64| u32::try_from(height).unwrap_or(u32::MAX);
+        recorded.push(Row {
+            height: stats.map(|stats| height(stats.height)),
+            estimated_height: stats.map(|stats| height(stats.estimated_height)),
+            peers: stats.map(|stats| u16::try_from(stats.peers).unwrap_or(u16::MAX)),
+            fds: sample.and_then(|sample| sample.descriptors),
+            threads: sample.and_then(|sample| sample.threads),
+            ..total.row(t, up, sample.map_or(0, |sample| sample.memory_bytes))
+        });
+    }
+
+    /// A row of the computer at `t`: its busy cores add up over the [`ROW_INTERVAL`] before.
+    fn record_machine(&mut self, t: u64, machine: Option<&MachineResources>) {
+        let recorded = self.series.entry(MACHINE.to_owned()).or_default();
+        if let Some(busy) = machine
+            .and_then(|machine| machine.cpu_busy_cores)
+            .filter(|busy| busy.is_finite() && *busy >= 0.0)
+        {
+            recorded.before.cpu_secs += busy * ROW_INTERVAL.as_secs_f64();
+            recorded.before.up_secs += ROW_INTERVAL.as_secs();
+        }
+        let memory = machine.map_or(0, |machine| {
+            machine.memory_available_bytes.map_or(0, |available| {
+                machine.memory_total_bytes.saturating_sub(available)
+            })
+        });
+        let row = recorded.before.row(t, true, memory);
+        recorded.push(row);
+    }
+
+    /// Rows from `?backfill`'s samples of node `id` and of the computer: every other one, as
+    /// the samples are 5 s apart.
+    fn backfill(&mut self, id: &str, samples: &[NodeResources], machines: &[MachineResources]) {
+        for (sample, machine) in samples.iter().zip(machines).step_by(2) {
+            let t = unix_secs(sample.at);
+            self.record_node(id, t, true, None, Some(sample));
+            self.record_machine(t, Some(machine));
+        }
+    }
+
+    /// The series of `names` over `span` at `now`, as the backend's `get_series` gives them:
+    /// the last row of each of the span's steps, as its tier keeps them, through
+    /// [`series_from_rows`]. A name without rows, or that `label` does not name, gets none.
+    fn series(
+        &self,
+        names: &[String],
+        kind: SeriesKind,
+        span: Span,
+        since: Option<u64>,
+        now: u64,
+        label: impl Fn(&str) -> Option<String>,
+    ) -> Vec<Series> {
+        let step = span.step_secs();
+        let after = since.max(span.secs().map(|secs| now.saturating_sub(secs)));
+        names
+            .iter()
+            .filter_map(|name| {
+                let rows: Vec<Row> = self.series.get(name)?.rows.iter().copied().collect();
+                let tier: Vec<Row> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, row)| {
+                        rows.get(index + 1)
+                            .is_none_or(|next| next.t / step != row.t / step)
+                    })
+                    .map(|(_, row)| *row)
+                    .collect();
+                Some(Series {
+                    node: name.clone(),
+                    name: label(name)?,
+                    x_is_height: kind.x_is_height(),
+                    points: series_from_rows(&tier, kind, step, after),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The computer as `?lowmem` leaves it, without the volumes the page gets.
+fn short_if_asked(machine: MachineResources, flags: Flags) -> MachineResources {
+    match flags.low_memory {
+        Some(low) => short_of_memory(machine, low),
+        None => machine,
+    }
+}
+
+/// Takes a row of every node and of the computer: every [`ROW_INTERVAL`] from the load.
+pub(super) fn record_rows() {
+    let t = unix_secs(clock::now());
+    let mock = mock();
+    let machine = mock
+        .machine
+        .get_untracked()
+        .map(|machine| short_if_asked(machine, mock.flags));
+    HISTORY.with_borrow_mut(|history| {
+        for (info, status, stats) in nodes::snapshot() {
+            let sample =
+                herd::resources(&info.id).unwrap_or_else(|| mock.resources.get_untracked());
+            let up = status.pid.is_some();
+            history.record_node(info.id.as_str(), t, up, stats.as_ref(), sample.as_ref());
+        }
+        history.record_machine(t, machine.as_ref());
+    });
+}
+
+/// The chart series of `names` (a node's id, or `machine` for the computer) from the rows the
+/// mock recorded, as the backend's `get_series` gives them.
+pub async fn get_series(
+    names: &[String],
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+) -> Vec<Series> {
+    sleep(50).await;
+    let infos = nodes::list();
+    let label = |name: &str| match name {
+        MACHINE => Some(MACHINE_LABEL.to_owned()),
+        id => infos
+            .iter()
+            .find(|info| info.id.as_str() == id)
+            .map(|info| info.name.clone()),
+    };
+    let now = unix_secs(clock::now());
+    HISTORY.with_borrow(|history| history.series(names, kind, span, since, now, label))
 }
 
 #[cfg(test)]
@@ -1464,6 +1730,78 @@ mod tests {
         assert_eq!(machines[10].at, nodes[10].at);
         // The live sampler goes on with the same run.
         assert_eq!((tree.run, tree.pid, tree.count), (1, 4242, 540));
+    }
+
+    /// The mock's history counts a node's runs one after another, as the Recorder does, so
+    /// its series give the samples' rates through the backend's own builder, across a stop;
+    /// a day's span reads the last row of each minute, and the computer's busy cores add up.
+    #[test]
+    fn the_history_counts_the_samples_runs_one_after_another() {
+        let t0: u64 = 1_800_000_000;
+        let at = |t: u64| UNIX_EPOCH + Duration::from_secs(t);
+        let load = Load {
+            cores: 2.0,
+            read_per_sec: 0.0,
+            written_per_sec: MB,
+            memory: 3 << 30,
+        };
+        let mut history = MockHistory::default();
+        let busy = |t: u64| MachineResources {
+            cpu_busy_cores: Some(3.0),
+            ..machine(at(t), 1, OsFlag::Linux, ONE_NODE, &[])
+        };
+        // Two runs of 10 minutes at 2 cores, each followed by a row of the stopped node, and
+        // the computer 3 cores busy.
+        let mut t = t0;
+        for run in 1..=2 {
+            let spawned = t;
+            let mut tree = MockTree::new(run, 7, at(spawned));
+            for _ in 0..60 {
+                t += 10;
+                let run_secs = f64::from(u32::try_from(t - spawned).expect("10 minutes"));
+                let sample = tree.sample(at(t), run_secs, &load, Flags::default());
+                history.record_node("zebrad-mainnet", t, true, None, Some(&sample));
+                history.record_machine(t, Some(&busy(t)));
+            }
+            t += 10;
+            history.record_node("zebrad-mainnet", t, false, None, None);
+            history.record_machine(t, Some(&busy(t)));
+        }
+
+        let names = ["zebrad-mainnet", MACHINE, "zakura-mainnet"].map(String::from);
+        let label = |name: &str| Some(name.to_uppercase());
+        let gaps = |series: &Series| series.points.iter().filter(|(_, y)| y.is_none()).count();
+        let values = |series: &Series| -> Vec<f64> {
+            series.points.iter().filter_map(|&(_, y)| y).collect()
+        };
+        let cpu = history.series(&names, SeriesKind::CpuCores, Span::H1, None, t, label);
+        assert_eq!(
+            cpu.iter()
+                .map(|series| series.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ZEBRAD-MAINNET", "MACHINE"]
+        );
+        // The first row has none before it, and the stop is one gap: its row and the next
+        // run's first.
+        assert_eq!(gaps(&cpu[0]), 3, "{:?}", cpu[0].points);
+        assert_eq!(values(&cpu[0]).len(), 118);
+        assert!(values(&cpu[0]).iter().all(|&cores| cores == 2.0));
+        assert!(values(&cpu[1]).iter().all(|&cores| cores == 3.0));
+        let written = history.series(&names[..1], SeriesKind::WriteRate, Span::H1, None, t, label);
+        assert!(values(&written[0]).iter().all(|&rate| rate == MB));
+        let memory = history.series(&names[..1], SeriesKind::Memory, Span::H1, None, t, label);
+        assert!(
+            values(&memory[0])
+                .iter()
+                .all(|&bytes| bytes == f64::from(3u32 << 30))
+        );
+
+        // A day reads a row a minute: the last of each.
+        let day = history.series(&names[1..2], SeriesKind::CpuCores, Span::D1, None, t, label);
+        let xs: Vec<f64> = day[0].points.iter().map(|&(x, _)| x).collect();
+        assert_eq!(xs.len(), 21, "{xs:?}");
+        assert_eq!(xs[1] - xs[0], 60.0);
+        assert!(values(&day[0]).iter().all(|&cores| cores == 3.0));
     }
 
     #[test]

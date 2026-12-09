@@ -83,8 +83,8 @@ Non-goals:
   [Zeal's own row](#zeals-own-row), but nothing shows it yet: they count under "Other
   programs".
 - **History across launcher restarts.** Histories stay in the UI's memory for 4 h, like
-  statistics and metrics. The [history on disk](#history-on-disk) is built, but nothing
-  records into it yet.
+  statistics and metrics. The [history on disk](#history-on-disk) is recorded and
+  `get_series` serves it, but no chart reads it yet.
 
 ## What is measured
 
@@ -838,9 +838,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   beside the exit flow's, finds the flush done even though the thread ended and dropped
   its message. It is false only when the Recorder did not answer in time, or ended without
   a flush (its thread panicked): the exit flow then warns that history may be lost.
-- **Chart series.** `RecorderHandle::series(nodes, kind, span, since)` sends
-  `RecMsg::Series` and waits at most 10 s (`SERIES_WAIT`) for the answer on a oneshot; the thread answers as the message comes, between ticks or within
-  one, and skips a request whose asker stopped waiting. A name is a node's id, `zeal` or
+- **Chart series.** `RecorderHandle::series(nodes, kind, span, since)`, for the app's
+  `get_series` command (`src-tauri/src/commands.rs`), sends `RecMsg::Series` and waits at
+  most 10 s (`SERIES_WAIT`) for the answer on a oneshot; the thread answers as the message
+  comes, between ticks or within one, and skips a request whose asker stopped waiting. A name is a node's id, `zeal` or
   `machine`; a name with no series gets none. Each series is
   `launcher_types::history::series_from_rows` over the rows its span reads
   (`Series::rows`): the 6 h ring for 1 and 6 hours; the 1-minute tier for 1 and 7 days and

@@ -39,6 +39,7 @@ const COMMANDS: &[&str] = &[
     "get_metrics",
     "get_node_resources",
     "get_machine_resources",
+    "get_series",
     "get_herd",
     "set_ui_visible",
     "open_path",

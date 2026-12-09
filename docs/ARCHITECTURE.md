@@ -301,6 +301,10 @@ streams. `list_nodes`, `add_node` (a `NodeDraft`),
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
+`get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
+Zeal (`zeal`) or of the computer (`machine`) from the stored history (`history::Series`,
+at most 720 points each; see "History" in [Status and metrics](#status-and-metrics)), only the points of rows newer
+than `since` when it is set; the mock answers from rows it keeps of its own samples.
 
 Events carry changes the UI did not ask for:
 
@@ -830,8 +834,8 @@ those of the last minute synced). It answers chart series as they are asked for
 (`RecorderHandle::series` sends `RecMsg::Series`, the answer comes on a oneshot): a node's,
 Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hours, the
 1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
-`history::series_from_rows`. `AppState::recorder` keeps its handle. Nothing in the UI reads
-the stored history yet.
+`history::series_from_rows`, for the `get_series` command. `AppState::recorder` keeps its
+handle. No chart reads the stored history yet.
 
 **Dashboard.** The UI keeps three histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the

@@ -27,7 +27,9 @@ use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
     MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft, NodeId,
     NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo, Settings, Status,
-    ZebradChannel, herd::HerdView,
+    ZebradChannel,
+    herd::HerdView,
+    history::{Series, SeriesKind, Span},
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -412,6 +414,27 @@ pub fn get_node_resources(
 #[tauri::command]
 pub fn get_machine_resources(state: State<'_, AppState>) -> Option<MachineResources> {
     state.machine.borrow().clone()
+}
+
+/// The chart series of `nodes` from the stored history: each a node's id,
+/// `zeal` for Zeal's own processes or `machine` for the computer; a name
+/// with no history gets none. `span` reads the last 6 h of 10 s rows (1 h,
+/// 6 h), the minute rows (1 and 7 days) or the 10-minute rows (30 days,
+/// all), back from the newest row. With `since` (Unix seconds), only the
+/// points of rows taken after it, so a chart that refreshes gets a few.
+#[tauri::command]
+pub async fn get_series(
+    state: State<'_, AppState>,
+    nodes: Vec<String>,
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+) -> Result<Vec<Series>, String> {
+    state
+        .recorder
+        .series(nodes, kind, span, since)
+        .await
+        .ok_or_else(|| "the history recorder did not answer".to_owned())
 }
 
 /// Each network's herd now, Mainnet first. Every change is also sent as the

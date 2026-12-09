@@ -117,6 +117,7 @@ pub fn run() {
             commands::get_metrics,
             commands::get_node_resources,
             commands::get_machine_resources,
+            commands::get_series,
             commands::get_herd,
             commands::set_ui_visible,
             commands::open_path,
