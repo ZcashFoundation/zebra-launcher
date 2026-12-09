@@ -346,7 +346,7 @@ impl MachineHistory {
                     .let_go
                     .entry(node.clone())
                     .or_insert_with(|| LetGo::new(&volume.label, free.len()));
-                // The samples carry a reading for 30 s.
+                // The samples carry a reading for 60 s.
                 if gone.measured_at.is_some_and(|at| volume.measured_at <= at) {
                     continue;
                 }
@@ -427,7 +427,7 @@ impl MachineHistory {
     }
 
     /// The readings of the volume that holds `node`'s data folder, oldest first: one per
-    /// reading, though the samples carry each for 30 s.
+    /// reading, though the samples carry each for 60 s.
     pub fn volume_readings(&self, node: &NodeId) -> Vec<&VolumeUsage> {
         let mut readings: Vec<&VolumeUsage> = Vec::new();
         for volume in self

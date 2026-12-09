@@ -1136,7 +1136,7 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
   - **Size.** `MAX_SAMPLES = 2880`, which is 4 h of 5 s samples, like
     `stats_history::MAX_SAMPLES`. The last 12 samples (one minute) keep their member
     lists. Older ones shrink to `Point { at, run, run_secs, cpu_secs, memory, peak, read,
-    written, processes }`, as `MetricsHistory` keeps only its newest snapshot whole.
+    written, processes }`, as `MetricsHistory` reduces every snapshot to `KEPT_FAMILIES`.
   - **Rates.** `cpu_cores(span, now)` is ΣΔcpu ÷ ΣΔrun_secs within runs, and
     `io_rates(span, now)` gives bytes per second. An interval longer than `GAP` (15 s) of
     the run's time is left out (`spans_gap`): the UI missed the samples in it, as a hidden
