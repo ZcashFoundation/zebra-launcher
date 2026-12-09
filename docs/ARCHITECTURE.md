@@ -1039,7 +1039,8 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   statistics, not counted), catching up (syncing, or in its probation of 2 minutes, 10 s for
   one already at the tip), in agreement (within 2 blocks), racing, lagging, stalled, forked
   or unknown (probes failed twice; it is set aside for 30 s so it holds up no one), with a
-  10 s debounce across two rounds. The herd is off (fewer than two witnesses), checking,
+  10 s debounce across two rounds. The herd is off (fewer than two witnesses, or fewer than
+  two running nodes with a vote, when the actor runs no rounds at all), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
   NU7, 25 s from it, from zebrad 7.0.0's activation heights in `herd/upgrades.rs`),
@@ -1049,8 +1050,11 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   (zebrad's channels count as families) reads as implementations that disagree. A round asks
   at most 64 probes; answers more than 1,000 blocks below a tip outlive it.
 - **The actors** (`crates/launcher-core/src/herd/agreement.rs`), one per network, own their
-  engine. A small task per node says when its tip, phase or spec changed; a round runs then
-  (changes within 250 ms make one) and every 5 s, and once more if the tips moved while it ran.
+  engine. A small task per node says when its tip, phase or spec changed. While two or more of
+  the network's nodes with a vote are Running, a round runs then (changes within 250 ms make
+  one) and every 10 s, and once more if the tips moved while it ran. With fewer, the actor
+  publishes Off, drops its engine and sources, and waits with no timer until a member or a
+  phase changes; the engine starts afresh when the rounds resume.
   Probes run on the node's own cookie-authenticated RPC (`tips::RpcTipSource`, over a clone of
   the client its monitor made for the run, `MemberInput.rpc`, rebuilt when the monitor makes
   a new one), at most two in flight per node, each within 3 s, and reach the engine

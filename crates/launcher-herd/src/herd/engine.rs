@@ -33,7 +33,7 @@ pub const MAX_PROBES: usize = 64;
 /// A round this much later by the wall clock than by the monotonic one followed a sleep.
 const WAKE_SLACK: Duration = Duration::from_secs(30);
 
-/// Rounds come every 5 s: one this long after the last by the monotonic clock followed a
+/// Rounds come every 10 s: one this long after the last by the monotonic clock followed a
 /// time nobody looked, such as a sleep where that clock counts it (Windows).
 const WAKE_GAP: Duration = Duration::from_secs(60);
 

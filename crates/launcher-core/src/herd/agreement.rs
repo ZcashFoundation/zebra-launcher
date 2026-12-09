@@ -9,23 +9,28 @@
 //!                                               │ (a Semaphore per node, a timeout each)
 //! ```
 //!
-//! A round runs when a node's tip or phase changes (changes within 250 ms make one round)
-//! and every 5 s for the engine's timers. Probes run concurrently, at most two per node, each
-//! with a 3 s timeout, and their answers reach the engine as they arrive, so a slow node does
-//! not hold up the others. A round whose tips moved while it ran runs once more before it is
-//! published. No locks: the actor owns the engine and the sources. A task beside each actor
-//! holds the view's sender and starts a new actor, with a fresh engine, when one panics.
+//! Rounds run only while two or more of the network's nodes with a vote are Running: then a
+//! round runs when a node's tip or phase changes (changes within 250 ms make one round) and
+//! every 10 s for the engine's timers. With fewer, there is nothing to compare: the actor
+//! publishes [`HerdView::off`], forgets what its engine learned, and sleeps until a member or
+//! a phase changes, so a single node costs no probes and no timer. Probes run concurrently,
+//! at most two per node, each with a 3 s timeout, and their answers reach the engine as they
+//! arrive, so a slow node does not hold up the others. A round whose tips moved while it ran
+//! runs once more before it is published. No locks: the actor owns the engine and the
+//! sources. A task beside each actor holds the view's sender and starts a new actor, with a
+//! fresh engine, when one panics.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult};
+use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
 use launcher_types::{
     Network, NodeId, NodeStats, Phase, Status,
-    herd::{BlockRef, HerdView},
+    herd::{BlockRef, HerdView, Vote},
 };
 use tokio::{
     sync::{Semaphore, mpsc, watch},
@@ -46,7 +51,8 @@ pub const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
 /// How the actors run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HerdConfig {
-    /// A round at least this often, for the timers: the monitor's poll.
+    /// A round at least this often while the herd compares, for the timers: the monitor's
+    /// tip poll.
     pub every: Duration,
     /// Tip changes this close together make one round.
     pub coalesce: Duration,
@@ -59,7 +65,7 @@ pub struct HerdConfig {
 impl Default for HerdConfig {
     fn default() -> Self {
         HerdConfig {
-            every: Duration::from_secs(5),
+            every: Duration::from_secs(10),
             coalesce: Duration::from_millis(250),
             probe_timeout: Duration::from_secs(3),
             per_node: 2,
@@ -95,6 +101,11 @@ impl MemberInput {
 
     fn network(&self) -> Network {
         self.spec.borrow().network
+    }
+
+    /// Whether it is Running and holds a chain the herd compares: not a service with no vote.
+    fn runs(&self) -> bool {
+        self.status.borrow().phase == Phase::Running && vote(self.spec.borrow().kind) != Vote::None
     }
 
     fn tip(&self) -> Option<BlockRef> {
@@ -279,14 +290,40 @@ where
     F: Fn(&RpcClient) -> S + Send + Sync + 'static,
 {
     async fn run(mut self) {
+        self.follow();
+        loop {
+            let flow = if self.comparing() {
+                self.compare().await
+            } else {
+                self.idle().await
+            };
+            if flow.is_break() {
+                return;
+            }
+        }
+    }
+
+    /// Whether two or more of the network's members with a vote run: only then is there
+    /// something to compare.
+    fn comparing(&self) -> bool {
+        self.members
+            .borrow()
+            .iter()
+            .filter(|member| member.network() == self.network && member.runs())
+            .nth(1)
+            .is_some()
+    }
+
+    /// Runs a round at once, then when a tip or phase changes and every `every`, until fewer
+    /// than two members run. Breaks when the actor is to stop.
+    async fn compare(&mut self) -> ControlFlow<()> {
         let mut every = tokio::time::interval(self.config.every);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        self.follow();
         loop {
             tokio::select! {
                 changed = self.members.changed() => {
                     if changed.is_err() {
-                        return;
+                        return ControlFlow::Break(());
                     }
                     self.follow();
                 }
@@ -295,9 +332,36 @@ where
                     while self.ticks_rx.try_recv().is_ok() {}
                 }
                 _ = every.tick() => {}
-                () = self.out.closed() => return,
+                () = self.out.closed() => return ControlFlow::Break(()),
+            }
+            if !self.comparing() {
+                return ControlFlow::Continue(());
             }
             self.round().await;
+        }
+    }
+
+    /// Publishes Off and waits, with no timer, until two members run. The engine starts
+    /// afresh when they do, as at launch: its timers and each node's probation never count
+    /// time the herd did not watch. Breaks when the actor is to stop.
+    async fn idle(&mut self) -> ControlFlow<()> {
+        self.engine = Engine::new(self.network);
+        self.sources.clear();
+        self.publish(HerdView::off(self.network, SystemTime::now()));
+        loop {
+            tokio::select! {
+                changed = self.members.changed() => {
+                    if changed.is_err() {
+                        return ControlFlow::Break(());
+                    }
+                    self.follow();
+                }
+                Some(()) = self.ticks_rx.recv() => {}
+                () = self.out.closed() => return ControlFlow::Break(()),
+            }
+            if self.comparing() {
+                return ControlFlow::Continue(());
+            }
         }
     }
 

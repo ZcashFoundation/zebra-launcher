@@ -1,5 +1,5 @@
 //! The engine's cases as scripted rounds over a simulated chain, with a fake clock: rounds
-//! every 5 s, as the actor runs them.
+//! every 5 s. The actor runs one on every tip change and every 10 s.
 
 use std::time::{Duration, SystemTime};
 
@@ -294,8 +294,8 @@ fn past_probation_a_falling_progress_changes_no_state() {
 
 #[test]
 fn a_node_far_behind_whose_tip_moves_between_rounds_is_catching_up() {
-    // The actor runs a round on every tip change and every 5 s: a syncing node's tip changes
-    // only when the monitor polls it, so it is unchanged in every other round.
+    // The actor runs a round on every tip change and every 10 s: a syncing node's tip changes
+    // only when the monitor polls it, so it is unchanged in some rounds.
     let grow_far = |herd: &mut Harness, elapsed: u64| {
         if (elapsed / 5).is_multiple_of(2) {
             let height = herd.height(2);

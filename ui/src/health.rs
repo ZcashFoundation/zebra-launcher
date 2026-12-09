@@ -2397,6 +2397,36 @@ mod tests {
     }
 
     #[test]
+    fn a_node_alone_on_its_network_gets_its_stall_verdicts_without_the_herd() {
+        // With one running node the network's herd runs no rounds and is Off (docs/HERD.md, A
+        // round): no herd words on the node's card or on its network's tab.
+        let off = launcher_types::herd::HerdView::off(launcher_types::Network::Mainnet, t(1200));
+        let id = NodeId::new("zebrad-mainnet").unwrap();
+        assert_eq!(crate::herd_view::node_state(Some(&off), &id), None);
+        assert_eq!(crate::herd_view::glyph(Some(&off)), None);
+        // The node's own samples still find a stalled sync (rule 9) ...
+        let mut syncing = Scene::syncing(600);
+        syncing.frozen_from(470);
+        let verdict = syncing.verdict();
+        assert_eq!((verdict.rule, verdict.level), (9, Level::Attention));
+        // ... and a tip with no new block for ten minutes (rule 10).
+        let mut quiet = Scene::at_tip(600);
+        let still = |secs: u64| NodeStats {
+            estimated_height: 3_120_008,
+            verification_progress: 1.0,
+            ..stats(secs, 3_120_008, 12)
+        };
+        for secs in (605..=1200).step_by(5) {
+            quiet.history.push(&still(secs));
+        }
+        quiet.stats = Some(still(1200));
+        quiet.now = t(1200);
+        let verdict = quiet.verdict();
+        assert_eq!((verdict.rule, verdict.level), (10, Level::Attention));
+        assert_eq!(verdict.headline, "No new block for 10 min");
+    }
+
+    #[test]
     fn rule_11_urgent_end_of_support_and_install_countdown() {
         let mut scene = Scene::syncing(600);
         let eos = |days: u64| EosInfo {

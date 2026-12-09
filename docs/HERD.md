@@ -104,9 +104,14 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   `MemberChanged` and `MemberRemoved` on an mpsc. A panicked actor is started again with a
   fresh engine, and the launcher log line "herd checks restarted", by a task beside it that holds
   the view's sender, not by the registry. The view is published when more than its time
-  changed; the `herd` event is throttled to once a second per network. The tests drive the
-  actors with a scripted `TipSource` over the simulated chain; fake-zebrad has no
-  `getblockhash` yet, and the Regtest contract test is not written.
+  changed; the `herd` event is throttled to once a second per network. Rounds run only while
+  two or more of the network's nodes with a vote are Running, every 10 s (the monitor's tip
+  poll) and when a tip or phase changes; with fewer the actor publishes Off, drops its
+  engine and its sources, and waits with no timer for a member or phase change ([A
+  round](#a-round)). The tests drive the actors with a scripted `TipSource` over the
+  simulated chain under a paused clock, and pin that one running node gets no probes and an
+  Off view, that a second one starts the rounds, and that they come every 10 s; fake-zebrad
+  has no `getblockhash` yet, and the Regtest contract test is not written.
 - The UI shows, for the network the window is scoped to, the herd's sentence at the top of the
   overview, each witness's word on its card ("In the herd: agrees"), a check, warning or cross
   mark on the network's tab with the sentence in its tooltip, and a node's state in its sidebar
@@ -468,8 +473,14 @@ loopback RPC to the user's own nodes, and asks no outside service:
 
 ### A round
 
-One actor per network. A round runs when a witness's tip changes (changes within 250 ms are
-taken together), and every 5 s for the timers.
+One actor per network. It runs rounds only while two or more of the network's nodes with a
+vote are Running: a round when a witness's tip or a phase changes (changes within 250 ms are
+taken together), and every 10 s for the timers. With fewer there is nothing to compare: the
+actor publishes Off and waits, with no timer and no probes, until a member or a phase
+changes. Its engine starts afresh when the rounds resume, as at launch, so its timers and
+each node's probation never count time the herd did not watch. A node alone on its network
+still has the dashboard's stall rules (rules 9 and 10 of the health verdict, from its own
+samples), which never read the herd.
 
 1. **Take this round's tips.** Equal hashes need no probe. If no tip changed and no fork is
    open, only the timers advance.
@@ -581,7 +592,7 @@ One per network:
 
 | State | When | Headline |
 | --- | --- | --- |
-| Off | fewer than 2 nodes with a vote | no panel |
+| Off | fewer than 2 running nodes with a vote, or fewer than 2 witnesses | no panel |
 | Checking | no witness through probation | "Checking your nodes…" |
 | Single | one witness at the tip | "One node checks the chain" |
 | Agreed | every running witness is InAgreement or Racing | "Your 3 nodes agree" |
@@ -628,7 +639,7 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 
 | Rule | Value | At S = 25 s | At S = 75 s | Basis |
 | --- | --- | --- | --- | --- |
-| Round | when a tip changes, and every 5 s | | | the monitor's tip poll, every 10 s |
+| Round | when a tip or phase changes, and every 10 s, while 2 nodes with a vote run | | | the monitor's tip poll, every 10 s |
 | Debounce | 10 s across 2 rounds | | | a reading taken while a block arrives must not flip a state |
 | Agreement tolerance | 2 blocks | | | zebrad's `ready_max_blocks_behind = 2` (fixture `zebrad-7.0.0-generate.toml`) |
 | Race | the longer side 1 block past the fork at any age; 2 blocks for less than 3 S | 75 s | 225 s | ZIP 218 puts the stale rate at 25 s at about 3.26 % in theory and 4.86 % on a 99-node devnet: a competing block every 20 to 30 blocks, settled by the next one. About 5 % of next blocks take longer than 3 S, so a single competing block never times out |
@@ -1125,10 +1136,11 @@ HeavyGate: an Arc<Semaphore> in the registry; each NodeRuntime holds its OwnedSe
 
 - The registry starts an agreement actor for each network as nodes arrive (MULTI-NODE phase
   2) and sends it `MemberAdded { id, vote, family, p2p_port, status, stats, details, tips }`,
-  `MemberChanged` and `MemberRemoved` on a bounded mpsc. A network with fewer than two voting
-  nodes publishes `Off`.
+  `MemberChanged` and `MemberRemoved` on a bounded mpsc. A network with fewer than two running
+  voting nodes publishes `Off` and runs no rounds.
 - The actor `select!`s over the coalesced "a tip changed" (`watch::Receiver::changed` on each
-  node's stats), a 5 s interval, its commands and the registry's messages. Probes run
+  node's stats), a 10 s interval while it compares, its commands and the registry's messages.
+  Probes run
   concurrently in a `JoinSet`, each taking its node's permit, each with a 3 s timeout.
 - `TipSource` is a trait with three calls (`hash_at`, answering a hash, not found or above
   the tip; `chain_tips`, `None` where the kind has no `getchaintips`; `header_time`), so tests
