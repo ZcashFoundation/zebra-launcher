@@ -31,10 +31,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
 
@@ -488,15 +485,16 @@ pub struct RegistryHandle {
     hub: HubHandle,
     spawner: Spawner,
     /// Bumped by every log subscription, to any node, and when the window shows no node's
-    /// log ([`RegistryHandle::new_log_subscription`]).
-    log_generation: Arc<AtomicU64>,
+    /// log ([`RegistryHandle::new_log_subscription`]); a watch, so a replaced forwarder hears
+    /// of it at once ([`LogTurn::replaced`]).
+    log_generation: Arc<watch::Sender<u64>>,
 }
 
 /// One log subscription's place among the window's: the newest is the only one that sends
 /// ([`RegistryHandle::new_log_subscription`]).
 #[derive(Clone, Debug)]
 pub struct LogTurn {
-    generation: Arc<AtomicU64>,
+    generation: watch::Receiver<u64>,
     mine: u64,
 }
 
@@ -504,7 +502,22 @@ impl LogTurn {
     /// Whether no newer subscription replaced this one and the window still shows its node's
     /// log.
     pub fn is_current(&self) -> bool {
-        self.generation.load(Ordering::SeqCst) == self.mine
+        *self.generation.borrow() == self.mine
+    }
+
+    /// Returns once the turn is no longer current, at once if it is not now: a forwarder that
+    /// waits for it ends as it is replaced, with no line to send too. Never returns once every
+    /// [`RegistryHandle`] is gone, since no newer turn can come then.
+    pub async fn replaced(mut self) {
+        let mine = self.mine;
+        if self
+            .generation
+            .wait_for(|generation| *generation != mine)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -617,7 +630,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         links: LinkCheck::new(&actor.config),
         hub: actor.hub.clone(),
         spawner: actor.spawner.clone(),
-        log_generation: Arc::new(AtomicU64::new(0)),
+        log_generation: Arc::new(watch::Sender::new(0)),
     };
     tokio::spawn(actor.run());
     Ok(handle)
@@ -697,24 +710,28 @@ impl RegistryHandle {
 
     /// Starts the window's next log subscription, to any node, and ends the one before: the
     /// window streams the log of the one node it shows (DESIGN-M3-M6 §2.4). The forwarder of
-    /// the subscription asks the turn before each send and ends once it is not current, so a
-    /// node switched away from leaves no stream behind, nor does a reloaded UI, whose first
-    /// call (`unsubscribe_logs` when it shows no node's log) ends the earlier page's.
+    /// the subscription ends as soon as the turn is not current ([`LogTurn::replaced`]), and
+    /// asks it before each send, so a node switched away from leaves no stream behind, quiet or
+    /// not, nor does a reloaded UI, whose first call (`unsubscribe_logs` when it shows no
+    /// node's log) ends the earlier page's.
     pub fn new_log_subscription(&self) -> LogTurn {
-        // `fetch_add` wraps, and so does the turn it hands out.
-        let mine = self
-            .log_generation
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
+        let mut mine = 0;
+        // One modification, so no other subscription can take the same turn.
+        self.log_generation.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+            mine = *generation;
+        });
+        // A subscription made since then replaced this one already: the turn is not current.
         LogTurn {
-            generation: Arc::clone(&self.log_generation),
+            generation: self.log_generation.subscribe(),
             mine,
         }
     }
 
     /// Ends the window's log subscription without starting another: it shows no node's log.
     pub fn end_log_subscription(&self) {
-        self.log_generation.fetch_add(1, Ordering::SeqCst);
+        self.log_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// The folder each node's chain database is in, in the list's order,

@@ -546,6 +546,7 @@ async fn forward_logs(ipc: Arc<Ipc>, turn: LogTurn, node: NodeHandle) {
     let Ok(subscription) = node.supervisor.subscribe().await else {
         return;
     };
+    let replaced = turn.clone().replaced();
     let active = || turn.is_current();
     let send = |batch: Vec<LogLine>| {
         let lines = batch.iter().filter(|line| !line.is_gap_marker()).count();
@@ -564,7 +565,7 @@ async fn forward_logs(ipc: Arc<Ipc>, turn: LogTurn, node: NodeHandle) {
         let supervisor = node.supervisor.clone();
         async move { supervisor.history_since(since).await.unwrap_or_default() }
     };
-    pump_logs(subscription, shown, history, send, active, idle).await;
+    pump_logs(subscription, shown, history, send, active, replaced, idle).await;
 }
 
 /// Adds up the hub's tree reads from the debug event each `Reader::trees` call logs ("read the

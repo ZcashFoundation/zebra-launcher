@@ -261,11 +261,13 @@ answers a `Shutdown`, the actor closes the file
 queued lines on disk and closed it, so Zeal can exit or delete the node's folder. The Tauri side
 (`src-tauri/src/bridge.rs`) streams one node's log, the one whose Dashboard or Logs page the
 window shows: `subscribe_logs {node}` takes a new turn of the registry's
-(`RegistryHandle::new_log_subscription`, one generation counter for the window, not one per
-node), which ends the previous subscription, to whichever node, and `unsubscribe_logs` ends
-it without another, when no node's page is shown or the window is hidden. A forwarder asks
-its turn (`LogTurn::is_current`) before each send and ends once it has been replaced, so a
-node switched away from leaves none behind. A reloaded page's forwarder would go on, since a
+(`RegistryHandle::new_log_subscription`, one generation counter for the window in a `watch`,
+not one per node), which ends the previous subscription, to whichever node, and
+`unsubscribe_logs` ends it without another, when no node's page is shown or the window is
+hidden. A forwarder ends as soon as it has been replaced (`LogTurn::replaced`), also when its
+node logs nothing, and lets go of its feed and its channel; it asks its turn
+(`LogTurn::is_current`) before each send too, so nothing goes out after. A node switched away
+from so leaves none behind. A reloaded page's forwarder would go on, since a
 send to its channel still succeeds while the webview lives, but the new page's first call
 replaces it: the UI makes one even when its first page shows no node's log
 (`unsubscribe_logs`, `LogStreams` in `ui/src/app.rs`). It sends the retained history

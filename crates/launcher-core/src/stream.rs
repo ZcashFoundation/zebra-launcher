@@ -81,22 +81,26 @@ pub(crate) async fn sender_gone<T>(rx: &mut watch::Receiver<T>) {
 /// as the jump in `seq` before the first it does. Once `visible`'s sender is gone, its last
 /// value holds.
 ///
-/// `send` returns false when the receiver is gone; `active` returns false when this forwarder
-/// has been replaced, and is asked before every send and before `history` is read, so a
-/// replaced forwarder ends when it next has something to send, or when the feed closes. When
-/// the live feed lags while the UI is shown, a [`gap_marker`] takes the place of the dropped
-/// lines. `idle` is called each time the deadline wakes the loop and finds no line to send: a
-/// wakeup for nothing, which the footprint test (`tests/footprint.rs`) counts, and which the
-/// deadline's arming leaves at none.
+/// `send` returns false when the receiver is gone. `active` returns false once this forwarder
+/// has been replaced, and `replaced` completes then ([`LogTurn::replaced`]): the pump ends at
+/// once, with nothing to send too, so a quiet node's forwarder does not keep its feed and its
+/// channel until the node's next line. `active` is still asked before every send and before
+/// `history` is read, so nothing goes out once it was replaced, whichever wakeup the pump
+/// takes first. When the live feed lags while the UI is shown, a [`gap_marker`] takes the
+/// place of the dropped lines. `idle` is called each time the deadline wakes the loop and
+/// finds no line to send: a wakeup for nothing, which the footprint test
+/// (`tests/footprint.rs`) counts, and which the deadline's arming leaves at none.
 ///
 /// [`Visibility::watch`]: crate::tick::Visibility::watch
 /// [`SupervisorHandle::history_since`]: crate::supervisor::SupervisorHandle::history_since
+/// [`LogTurn::replaced`]: crate::registry::LogTurn::replaced
 pub async fn pump_logs<F: Future<Output = Vec<Arc<LogLine>>>>(
     subscription: LogSubscription,
     mut visible: watch::Receiver<bool>,
     history: impl Fn(u64) -> F,
     mut send: impl FnMut(Vec<LogLine>) -> bool,
     active: impl Fn() -> bool,
+    replaced: impl Future<Output = ()>,
     mut idle: impl FnMut(),
 ) {
     let LogSubscription {
@@ -133,8 +137,11 @@ pub async fn pump_logs<F: Future<Output = Vec<Arc<LogLine>>>>(
     let mut armed = false;
     // False once `visible`'s sender is gone: its last value holds.
     let mut following = true;
+    tokio::pin!(replaced);
     loop {
         tokio::select! {
+            // A newer subscription, or none, took over: whatever waits is not sent.
+            () = &mut replaced => return,
             received = live.recv() => match received {
                 Ok(line) => {
                     next_seq = line.seq.saturating_add(1);
@@ -246,7 +253,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use launcher_types::{LogLevel, LogStream};
-    use tokio::sync::{broadcast, mpsc};
+    use tokio::sync::{Notify, broadcast, mpsc};
 
     use super::*;
     use crate::{
@@ -304,6 +311,7 @@ mod tests {
             no_ring,
             move |batch| sent_tx.send(batch).is_ok(),
             || true,
+            std::future::pending(),
             || (),
         ));
         let mut lines: Vec<LogLine> = Vec::new();
@@ -361,6 +369,7 @@ mod tests {
                     true
                 },
                 || true,
+                std::future::pending(),
                 || (),
             ),
         )
@@ -387,9 +396,18 @@ mod tests {
         since: Arc<AtomicU64>,
         /// What `active` answers, the other way round.
         replaced: Arc<AtomicBool>,
+        /// Completes the pump's `replaced` future.
+        replace: Arc<Notify>,
     }
 
     impl Calls {
+        /// Replaces the pump, as a newer turn does: `active` says so, and its `replaced`
+        /// completes.
+        fn replace(&self) {
+            self.replaced.store(true, Ordering::Relaxed);
+            self.replace.notify_one();
+        }
+
         fn active(&self) -> u64 {
             self.active.load(Ordering::Relaxed)
         }
@@ -437,6 +455,7 @@ mod tests {
         let (sent_tx, sent) = mpsc::unbounded_channel();
         let active = calls.active.clone();
         let replaced = calls.replaced.clone();
+        let replace = calls.replace.clone();
         let idle = calls.idle.clone();
         let asked = calls.history.clone();
         let since_asked = calls.since.clone();
@@ -456,6 +475,7 @@ mod tests {
                 active.fetch_add(1, Ordering::Relaxed);
                 !replaced.load(Ordering::Relaxed)
             },
+            async move { replace.notified().await },
             move || {
                 idle.fetch_add(1, Ordering::Relaxed);
             },
@@ -684,7 +704,8 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        // The UI unsubscribed as the window hid, so a newer turn replaced this forwarder.
+        // The UI unsubscribed as the window hid, so a newer turn replaced this forwarder; the
+        // show is the wakeup the pump takes first.
         calls.replaced.store(true, Ordering::Relaxed);
         visibility.set(true);
         tokio::time::timeout(Duration::from_secs(1), pump)
@@ -694,6 +715,38 @@ mod tests {
         assert!(sent.recv().await.is_none(), "it sent nothing");
         assert_eq!(calls.history(), (0, 0), "and did not read the ring");
         drop(tx);
+    }
+
+    /// A replaced pump of a quiet node ends at once, shown or hidden, without waiting for the
+    /// node's next line: it lets go of its feed, and the bridge's of its channel.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_pump_ends_at_once_with_nothing_to_send() {
+        for shown in [true, false] {
+            let (tx, live) = broadcast::channel(16);
+            let visibility = Visibility::default();
+            visibility.set(shown);
+            let calls = Calls::default();
+            let ring: Vec<_> = (0..3).map(line).collect();
+            let subscription = LogSubscription {
+                history: ring.clone(),
+                live,
+            };
+            let (pump, mut sent) = spawn_pump_with(subscription, visibility.watch(), ring, &calls);
+            if shown {
+                let replay = sent.recv().await.expect("the pump runs");
+                assert_eq!(seqs(&replay), [0, 1, 2]);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+
+            calls.replace();
+            tokio::time::timeout(Duration::from_secs(1), pump)
+                .await
+                .expect("the replaced pump ends, its feed still open and silent")
+                .expect("no panic");
+            assert!(sent.recv().await.is_none(), "shown: {shown}");
+            assert_eq!(calls.history(), (0, 0), "shown: {shown}");
+            assert_eq!(tx.receiver_count(), 0, "the feed is let go of");
+        }
     }
 
     /// A window hidden while its node logs gets every line the supervisor still keeps on show,
@@ -722,6 +775,7 @@ mod tests {
             history,
             move |batch| sent_tx.send(batch).is_ok(),
             || true,
+            std::future::pending(),
             || (),
         ));
         for n in 0..10 {

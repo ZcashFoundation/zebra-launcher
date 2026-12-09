@@ -2416,10 +2416,21 @@ fn forward_logs(
             let supervisor = supervisor.clone();
             async move { supervisor.history_since(since).await.unwrap_or_default() }
         };
+        let replaced = turn.clone().replaced();
         let current = move || turn.is_current();
-        pump_logs(subscription, shown, history, send, current, || ()).await;
+        pump_logs(subscription, shown, history, send, current, replaced, || ()).await;
     });
     (rx, task)
+}
+
+/// The messages a forwarder that ended sent and were not received yet.
+async fn rest(lines: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    let mut rest = Vec::new();
+    // The forwarder's sender went with its task, so this ends once the queue is empty.
+    while let Some(message) = lines.recv().await {
+        rest.push(message);
+    }
+    rest
 }
 
 /// Waits until a line whose message contains `needle` comes out of a forwarder.
@@ -2437,7 +2448,7 @@ async fn received(lines: &mut mpsc::UnboundedReceiver<String>, needle: &str) {
 
 /// One window streams one node's log at a time (DESIGN-M3-M6 §2.4): a subscription to
 /// another node ends the one before, which sends nothing more, and ending the subscriptions
-/// ends the last one.
+/// ends the last one, each at once, though its node logs nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_subscription_ends_the_previous_one_for_another_node() {
     let fx = fixture().await;
@@ -2453,42 +2464,26 @@ async fn a_new_subscription_ends_the_previous_one_for_another_node() {
     received(&mut first_lines, "first, while shown").await;
 
     let (mut second_lines, second_task) = forward_logs(&fx.registry, &second);
-    fx.registry
-        .note(Some(&first.id), launcher_note("first, once switched away"));
-    fx.registry
-        .note(Some(&second.id), launcher_note("second, while shown"));
-    received(&mut second_lines, "second, while shown").await;
-    // The first node's next line finds its forwarder replaced: it ends without sending it.
+    // The first node logs nothing more: its forwarder ends anyway, and lets go of its channel
+    // with nothing more sent.
     support::within_limit(LIMIT, "the first node's forwarder", first_task)
         .await
         .expect("the forwarder did not panic");
-    let mut after = Vec::new();
-    while let Ok(message) = first_lines.try_recv() {
-        after.push(message);
-    }
-    assert!(
-        !after
-            .iter()
-            .any(|message| message.contains("once switched away")),
-        "{after:#?}"
-    );
+    assert_eq!(rest(&mut first_lines).await, Vec::<String>::new());
+    fx.registry
+        .note(Some(&second.id), launcher_note("second, while shown"));
+    received(&mut second_lines, "second, while shown").await;
     assert!(
         !second_task.is_finished(),
         "the shown node's forwarder goes on"
     );
 
-    // No node page is shown: the last subscription ends too.
+    // No node page is shown: the last subscription ends too, with no line from its node.
     fx.registry.end_log_subscription();
-    fx.registry.note(
-        Some(&second.id),
-        launcher_note("second, once no node is shown"),
-    );
     support::within_limit(LIMIT, "the second node's forwarder", second_task)
         .await
         .expect("the forwarder did not panic");
-    while let Ok(message) = second_lines.try_recv() {
-        assert!(!message.contains("once no node is shown"), "{message}");
-    }
+    assert_eq!(rest(&mut second_lines).await, Vec::<String>::new());
     within(fx.registry.shutdown()).await;
 }
 

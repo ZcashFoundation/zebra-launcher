@@ -166,7 +166,8 @@ async fn forward_watch<R: Runtime, T: Clone + Serialize>(
 /// Sends the subscription's history, then live lines in batches, to
 /// `channel` until the supervisor ends. Once `turn` is no longer current (a
 /// newer subscription replaced this one, or the UI shows no node's log), it
-/// ends at its next send or when its feed closes, as [`pump_logs`] does. While
+/// ends at once, with no line to send too ([`LogTurn::replaced`]), and lets go
+/// of `channel` and its JavaScript callback, as [`pump_logs`] does. While
 /// `visible` says the window is hidden it sends nothing, and once it is shown,
 /// the lines it held back that `supervisor`'s ring still keeps
 /// ([`SupervisorHandle::history_since`]).
@@ -177,6 +178,7 @@ pub fn forward_logs(
     channel: Channel<Vec<LogLine>>,
     turn: LogTurn,
 ) {
+    let replaced = turn.clone().replaced();
     let current = move || turn.is_current();
     // Its only error is a supervisor that is gone, whose feed closes too.
     let history = move |since| {
@@ -191,6 +193,15 @@ pub fn forward_logs(
                 false
             }
         };
-        pump_logs(subscription, visible, history, send, current, || ()).await;
+        pump_logs(
+            subscription,
+            visible,
+            history,
+            send,
+            current,
+            replaced,
+            || (),
+        )
+        .await;
     });
 }
