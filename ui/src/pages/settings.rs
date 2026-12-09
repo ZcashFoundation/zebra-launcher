@@ -639,9 +639,10 @@ fn take_free_space(
     dir: &str,
     free: Option<u64>,
 ) {
-    // Unless the folder changed meanwhile.
-    if dir_in_use.with_untracked(|current| current.as_deref() == Some(dir)) {
-        free_in_use.set(Some(free));
+    // Unless the folder changed meanwhile, or the row went away: the task outlives it, and a
+    // second node unmounts it while a read on a slow volume is still out.
+    if dir_in_use.try_with_untracked(|current| current.as_deref() == Some(dir)) == Some(true) {
+        free_in_use.try_set(Some(free));
     }
 }
 
@@ -1010,6 +1011,27 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_free_space_reading_returning_after_the_row_went_away_is_dropped() {
+        let owner = Owner::new();
+        let (dir_in_use, free_in_use) = owner.with(|| {
+            (
+                Memo::new(|_| Some("/data".to_owned())),
+                RwSignal::new(None::<Option<u64>>),
+            )
+        });
+        // A reading for a folder no longer in use is dropped; one for the folder is shown.
+        take_free_space(dir_in_use, free_in_use, "/old", Some(1));
+        assert_eq!(free_in_use.get_untracked(), None);
+        take_free_space(dir_in_use, free_in_use, "/data", Some(1));
+        assert_eq!(free_in_use.get_untracked(), Some(Some(1)));
+        // A second node unmounts the row, whose Show disposes what it owns, while a read on
+        // a slow volume is still out.
+        owner.cleanup();
+        take_free_space(dir_in_use, free_in_use, "/data", Some(2));
+        assert!(free_in_use.is_disposed());
+    }
 
     #[test]
     fn stop_grace_must_be_in_range() {
