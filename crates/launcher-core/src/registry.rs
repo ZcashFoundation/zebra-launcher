@@ -934,7 +934,10 @@ impl RegistryHandle {
     /// rules (its config, logs and RPC cookie stay), then has the history
     /// Recorder forget the node's history ([`forget_history`]), and returns
     /// the bytes freed. Only while the node is stopped. A history that cannot
-    /// be deleted fails the call, after the chain state went.
+    /// be deleted fails the call, after the chain state went. A deletion that
+    /// fails once it moved the state aside (the rest of it waits in the
+    /// trash) forgets the history all the same, then fails
+    /// ([`forget_if_moved_aside`]).
     ///
     /// The state is not walked just to count it: the bytes come from a size
     /// measured earlier this session ([`RegistryConfig::sizes`]), and are 0
@@ -946,14 +949,21 @@ impl RegistryHandle {
             .data_change_permit()
             .map_err(NodeError::Failed)?;
         let roots = handle.data_roots();
-        let dir = handle.state_dir();
+        let state = handle.state_dir();
+        let dir = state.clone();
         let sizes = self.sizes.clone();
-        let freed = blocking(move || {
+        let deleted = blocking(move || {
             let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
             firstrun::delete_node_data(&dir, &roots, &sizes)
         })
-        .await
-        .map_err(|err| NodeError::Failed(err.to_string()))?;
+        .await;
+        let freed = match deleted {
+            Ok(freed) => freed,
+            Err(err) => {
+                forget_if_moved_aside(&state, self.recorder.as_ref(), &handle.paths).await;
+                return Err(NodeError::Failed(err.to_string()));
+            }
+        };
         forget_history(self.recorder.as_ref(), &handle.paths)
             .await
             .map_err(|(path, err)| {
@@ -1883,7 +1893,9 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
 /// the rest of that folder. For the first node, whose data folder is the
 /// launcher's own and stays, the history goes on its own
 /// ([`forget_history`]). Returns the bytes freed as far as they are known;
-/// what could not be deleted is named in the error, and the rest stays.
+/// what could not be deleted is named in the error, and the rest stays. A
+/// deletion of the state that fails once it moved the state aside still
+/// forgets the history ([`forget_if_moved_aside`]).
 async fn delete_files(
     node: &NodeHandle,
     spec: &NodeSpec,
@@ -1903,25 +1915,28 @@ async fn delete_files(
     let roots = node.data_roots();
     let sizes = sizes.clone();
     let target = state.clone();
-    let freed = blocking(move || {
+    let deleted = blocking(move || {
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         firstrun::delete_node_data(&target, &roots, &sizes)
     })
-    .await
-    .map_err(|err| {
-        // Once the state was moved aside, the rest is in the trash. Until
-        // then (a leftover of an earlier deletion that cannot be removed
-        // stops it before the state is touched) the whole state stays.
-        let trash = firstrun::trash_dir(&state);
-        let left = if std::fs::symlink_metadata(&state).is_err()
-            && std::fs::symlink_metadata(&trash).is_ok()
-        {
-            trash
-        } else {
-            state.clone()
-        };
-        left_behind(&left, err)
-    })?;
+    .await;
+    let freed = match deleted {
+        Ok(freed) => freed,
+        Err(err) => {
+            // Once the state was moved aside, the rest is in the trash. Until
+            // then (a leftover of an earlier deletion that cannot be removed
+            // stops it before the state is touched) the whole state stays.
+            let trash = firstrun::trash_dir(&state);
+            let left = if forget_if_moved_aside(&state, recorder, &node.paths).await
+                && std::fs::symlink_metadata(&trash).is_ok()
+            {
+                trash
+            } else {
+                state.clone()
+            };
+            return Err(left_behind(&left, err));
+        }
+    };
     let folder = node.paths.data_dir();
     if spec.layout == NodeLayout::Folder && folder.starts_with(nodes_dir) {
         // What the Recorder could not delete goes with the folder.
@@ -1937,6 +1952,37 @@ async fn delete_files(
             .map_err(|(path, err)| left_behind(&path, err))?;
     }
     Ok(freed)
+}
+
+/// After a deletion of the chain state `state` failed: whether it had moved
+/// the state aside ([`firstrun::trash_dir`]) first. The chain is gone then,
+/// though the rest of it waits in the trash, and zebrad makes a new one at its
+/// next start, so the node's history is forgotten all the same
+/// ([`forget_history`]), as after a deletion that ended. What of the history
+/// cannot be deleted is logged: the deletion's own error is the one reported.
+async fn forget_if_moved_aside(
+    state: &Path,
+    recorder: Option<&RecorderSender>,
+    paths: &NodePaths,
+) -> bool {
+    let target = state.to_path_buf();
+    let moved = blocking(move || {
+        Ok(matches!(
+            std::fs::symlink_metadata(&target),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        ))
+    })
+    .await
+    // The check panicked: the state may still be there.
+    .unwrap_or(false);
+    if moved && let Err((path, err)) = forget_history(recorder, paths).await {
+        tracing::warn!(
+            %err,
+            path = %path.display(),
+            "the chain state was moved aside to be deleted, but its history could not be deleted"
+        );
+    }
+    moved
 }
 
 /// Has the history Recorder on `recorder` forget a node's history: it deletes

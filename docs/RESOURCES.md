@@ -874,7 +874,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   0. Without a Recorder, or when it does not answer or cannot delete them, the registry
   deletes the files itself, retrying for a moment. A history that cannot be deleted fails
   Delete node data (after the state went) and names its path in a removal's error. For a
-  node with a folder of its own, the folder's removal takes what the forget left.
+  node with a folder of its own, the folder's removal takes what the forget left. A
+  deletion cut short once the state was moved aside to `state.deleting` (a file there that
+  cannot be removed) still forgets the history, since the chain is gone, and then fails.
 - **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
   tick, and a second flush finds the first done, while a Recorder whose thread ended
   without one reports no flush; counters never fall across runs, closes and their races; the hub closes each run
@@ -894,7 +896,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   and a Recorder started on the same folder lowers no counter and writes one `exact: false`
   line to `runs.jsonl`. `tests/registry.rs` (`deleting_a_nodes_data_forgets_its_history`):
   Delete node data has a running Recorder forget the node's earlier history, which counts
-  from 0 again, and removing the first node with its data leaves none of it behind.
+  from 0 again, and removing the first node with its data leaves none of it behind;
+  (`a_chain_state_deletion_cut_short_still_forgets_the_history`) both do so too when a
+  locked folder in the moved-aside state makes them fail.
 
 ## Types
 

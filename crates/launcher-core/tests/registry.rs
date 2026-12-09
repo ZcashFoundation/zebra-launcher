@@ -1595,6 +1595,133 @@ async fn deleting_a_nodes_data_forgets_its_history() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A deletion of the chain state cut short after the state was moved aside (a
+/// folder in it whose files cannot be removed) fails, but the chain is gone:
+/// zebrad makes a new one at its next start, so the node's history is
+/// forgotten all the same and its rows count from 0. A removal of the first
+/// node with its data, cut short the same way, leaves none of its history.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    use launcher_core::firstrun;
+
+    /// The folder of the chain in `state` that [`lock_a_chain`] locks.
+    fn chain(state: &Path) -> std::path::PathBuf {
+        state.join("v29").join("mainnet")
+    }
+    /// Writes a chain into `state` whose folder's files cannot be removed.
+    /// False when permissions do not bind this user (root).
+    fn lock_a_chain(state: &Path) -> bool {
+        let locked = chain(state);
+        fs::create_dir_all(&locked).expect("a chain");
+        fs::write(locked.join("000001.sst"), b"blocks").expect("a block file");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("lock it");
+        let binds = fs::write(locked.join("probe"), b"").is_err();
+        if !binds {
+            unlock(state);
+        }
+        binds
+    }
+    /// Unlocks the chain [`lock_a_chain`] wrote, now in `state`.
+    fn unlock(state: &Path) {
+        fs::set_permissions(chain(state), fs::Permissions::from_mode(0o700)).expect("unlock");
+    }
+
+    let (tx, rx) = recorder::channel();
+    let sender = tx.clone();
+    let fx = fixture_from(true, move |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.recorder = Some(sender);
+        config
+    })
+    .await;
+    let first = fx.registry.first().expect("first");
+    // The first node is not the last, so it can be removed.
+    within(fx.registry.add(draft(Network::Testnet, "Other")))
+        .await
+        .expect("add");
+    earlier_history(SeriesFiles::node(&first.paths));
+    let state = first.state_dir();
+    let trash = firstrun::trash_dir(&state);
+    if !lock_a_chain(&state) {
+        within(fx.registry.shutdown()).await;
+        return;
+    }
+
+    let config = RecorderConfig {
+        every: Duration::from_millis(50),
+        flush_ticks: 1,
+        ..RecorderConfig::new(fx.paths.clone())
+    };
+    let machine = watch::Sender::new(None);
+    let recorder = recorder::spawn(
+        config,
+        (tx, rx),
+        Sources::of(&fx.registry, machine.subscribe()),
+    )
+    .expect("the recorder's thread");
+    let mut latest = recorder.latest();
+    recorded(
+        &mut latest,
+        &first.id,
+        "a row from the earlier history",
+        |row| row.cpu_secs == EARLIER_CPU,
+    )
+    .await;
+
+    let err = within(fx.registry.delete_data(&first.id))
+        .await
+        .expect_err("the locked folder stays");
+    unlock(&trash);
+    assert!(matches!(&err, NodeError::Failed(_)), "{err}");
+    assert!(
+        fs::symlink_metadata(&state).is_err(),
+        "the chain state was moved aside"
+    );
+    assert!(trash.is_dir(), "the rest of it waits in the trash");
+    recorded(&mut latest, &first.id, "a row that counts from 0", |row| {
+        row.cpu_secs == 0.0 && row.up_secs == 0 && row.zeal_requests == 0
+    })
+    .await;
+    let files = SeriesFiles::node(&first.paths);
+    let runs: Vec<store::RunRecord> = store::read_jsonl(&files.runs_jsonl).expect("runs.jsonl");
+    assert_eq!(runs, Vec::new(), "no run of the earlier history stays");
+
+    // The node's removal with its data stops at a locked folder too, once the
+    // chain state is in the trash.
+    assert!(lock_a_chain(&state), "permissions bind this user");
+    support::within_limit(LIMIT, "the new history on disk", async {
+        while stored_rows(&files).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let err = within(fx.registry.remove(&first.id, true))
+        .await
+        .expect_err("the locked folder stays");
+    unlock(&trash);
+    assert!(
+        matches!(
+            &err,
+            NodeError::LeftBehind { path, .. } if *path == trash.display().to_string()
+        ),
+        "{err}"
+    );
+    support::within_limit(LIMIT, "two more ticks", async {
+        for _ in 0..2 {
+            latest.changed().await.expect("the recorder publishes");
+        }
+    })
+    .await;
+    for gone in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{gone:?} stays");
+    }
+    assert!(recorder.flush().await, "the recorder writes its files");
+    within(fx.registry.shutdown()).await;
+}
+
 /// A removal saves the list before it deletes anything, so what cannot be
 /// deleted leaves the node off the list, named in the error, with its
 /// folder keeping its id from a new node.
