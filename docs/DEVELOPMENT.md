@@ -369,7 +369,7 @@ host:
 | Ticks while shown | ≤12 a minute (one per 5 s), plus one for the edge and one per phase change |
 | Ticks, herd events and log batches while hidden | none; statuses and the node list still go out |
 | Write syscalls to each node's log file | ≤1 a second, plus one per 64 KiB written and one for the edge |
-| Zeal's row (`HubHandle::zeal`): CPU and bytes written over the window | within 10 % of `getrusage(RUSAGE_SELF)` read right after the row: `ru_utime + ru_stime`, `ru_oublock × 512`. Not memory: `ru_maxrss` keeps the peak of the image the test replaced at `exec` (cargo's) |
+| Zeal's row (`HubHandle::zeal`): CPU and bytes written over the window | within 10 % of `getrusage(RUSAGE_SELF)` read right after the row: `ru_utime + ru_stime`, `ru_oublock × 512`; plus two clock ticks of CPU, as the row's `utime` and `stime` are each cut to a whole tick, and 64 KiB written, a log file's buffer whose pages may be dirtied between the two reads. Not memory: `ru_maxrss` keeps the peak of the image the test replaced at `exec` (cargo's) |
 
 CPU and memory are reported, not checked: they depend on the host, and they are the launcher
 core's part of Zeal only, since the test process loads no Tauri runtime, GTK, tray, updater or

@@ -110,8 +110,18 @@ const REQUEST_KINDS: f64 = 5.0;
 /// How many of a node's requests may be in flight as a snapshot reads them, counted by Zeal as
 /// they leave and by the fake as they arrive: one of each kind.
 const IN_FLIGHT: u64 = 5;
-/// How far Zeal's own row may be from `getrusage(RUSAGE_SELF)`, as a share of the latter.
+/// How far Zeal's own row may be from `getrusage(RUSAGE_SELF)`, as a share of the latter, on
+/// top of what the two readings' rounding and timing allow ([`CPU_SLACK_TICKS`],
+/// [`WRITTEN_SLACK`]), which a short or quiet window would otherwise fail on.
 const ROW_TOLERANCE: f64 = 0.10;
+/// The clock ticks the row's CPU may be off `getrusage`'s besides [`ROW_TOLERANCE`]: the row
+/// adds `utime` and `stime` from `/proc/self/stat`, each cut to a whole tick, so at each end of
+/// the window it reads up to two ticks low, where `getrusage` counts microseconds.
+const CPU_SLACK_TICKS: f64 = 2.0;
+/// The bytes the row's written count may be off `getrusage`'s besides [`ROW_TOLERANCE`]: one
+/// log-file buffer whose pages are dirtied between the hub's read of `/proc/self/io` and
+/// `getrusage`, at either end of the window.
+const WRITTEN_SLACK: u64 = LOG_BUFFER;
 /// The rows a history series stores a day: 8,640 of 10 s, 1,440 of 1 min and 144 of 10 min.
 const ROWS_A_DAY: f64 = 10_224.0;
 /// The history's tier files (`crates/launcher-core/src/recorder/store.rs`) start with one of
@@ -1047,9 +1057,19 @@ fn within_rate(count: u64, secs: f64, per_min: f64, edge: f64) -> bool {
     float(count) <= per_min * secs / 60.0 + edge
 }
 
-/// Whether Zeal's row's `row` is within [`ROW_TOLERANCE`] of `getrusage`'s `usage`.
-fn agrees(row: f64, usage: f64) -> bool {
-    (row - usage).abs() <= ROW_TOLERANCE * usage
+/// Whether Zeal's row's `row` is within [`ROW_TOLERANCE`] of `getrusage`'s `usage`, plus
+/// `slack` for the readings' rounding and timing.
+fn agrees(row: f64, usage: f64, slack: f64) -> bool {
+    (row - usage).abs() <= ROW_TOLERANCE * usage + slack
+}
+
+/// The kernel's clock ticks a second (`USER_HZ`), the unit of `/proc/<pid>/stat`'s CPU times.
+fn clock_ticks() -> u64 {
+    nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
+        .ok()
+        .flatten()
+        .and_then(|ticks| u64::try_from(ticks).ok())
+        .expect("Linux reports its clock ticks per second")
 }
 
 /// One checked target.
@@ -1155,19 +1175,34 @@ fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
         float(z1.row_written.saturating_sub(z0.row_written)),
         float(z1.usage_written.saturating_sub(z0.usage_written)),
     );
-    for (what, (row, usage), unit, scale) in [
-        ("CPU", cpu, "s", 1.0),
-        ("bytes written", written, "KB", 1e3),
+    let cpu_slack = CPU_SLACK_TICKS / float(clock_ticks());
+    for (what, (row, usage), unit, scale, slack, allowed) in [
+        (
+            "CPU",
+            cpu,
+            "s",
+            1.0,
+            cpu_slack,
+            format!("{CPU_SLACK_TICKS:.0} clock ticks"),
+        ),
+        (
+            "bytes written",
+            written,
+            "KB",
+            1e3,
+            float(WRITTEN_SLACK),
+            format!("{} KiB", WRITTEN_SLACK / 1024),
+        ),
     ] {
         targets.push(Target {
             what: format!("Zeal's row: {what}, against `getrusage`"),
-            limit: format!("within {:.0} %", ROW_TOLERANCE * 100.0),
+            limit: format!("within {:.0} %, plus {allowed}", ROW_TOLERANCE * 100.0),
             measured: format!(
                 "{:.2} {unit} against {:.2} {unit}",
                 row / scale,
                 usage / scale
             ),
-            met: agrees(row, usage),
+            met: agrees(row, usage, slack),
         });
     }
     targets
@@ -1198,11 +1233,7 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     let (shown_secs, hidden_secs) = (fig(secs_between(t0, tm)), fig(secs_between(tm, t1)));
     let minutes = secs / 60.0;
     let per_min = |a: u64, b: u64| float(b.saturating_sub(a)) / minutes;
-    let ticks = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
-        .ok()
-        .flatten()
-        .and_then(|ticks| u64::try_from(ticks).ok())
-        .expect("Linux reports its clock ticks per second");
+    let ticks = clock_ticks();
     let seconds_of = |a: u64, b: u64| float(b.saturating_sub(a)) / float(ticks);
     let cpu = fig(seconds_of(t0.own.cpu_ticks, t1.own.cpu_ticks));
     let cpu_pct = fig(cpu / secs * 100.0);
@@ -1692,9 +1723,48 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     );
     assert!(writes(600 * LOG_BUFFER).is_empty());
 
-    // Zeal's row 11 % off getrusage, in each figure.
-    let cpu = missed(|_, _, t1| t1.zeal.row_cpu = 13.34);
+    // Zeal's row 12 % off getrusage, in each figure.
+    let cpu = missed(|_, _, t1| t1.zeal.row_cpu = 13.36);
     assert_eq!(cpu, ["Zeal's row: CPU, against `getrusage`"]);
-    let written = missed(|_, _, t1| t1.zeal.row_written = 9_880_000);
+    let written = missed(|_, _, t1| t1.zeal.row_written = 9_960_000);
     assert_eq!(written, ["Zeal's row: bytes written, against `getrusage`"]);
+}
+
+#[test]
+fn a_quiet_windows_row_may_be_two_clock_ticks_and_a_log_buffer_off_getrusage() {
+    let tick = 1.0 / float(clock_ticks());
+    // A quiet window: 5 ticks of CPU and 40 KB written, by getrusage. The row reads
+    // `row_ticks` of them, and `row_written` bytes.
+    let quiet = |row_ticks: f64, row_written: u64| {
+        missed(move |t0, _, t1| {
+            t0.zeal = RowCheck {
+                row_cpu: 1.0,
+                row_written: 1_000_000,
+                usage_cpu: 1.0,
+                usage_written: 1_000_000,
+            };
+            t1.zeal = RowCheck {
+                row_cpu: 1.0 + row_ticks * tick,
+                row_written,
+                usage_cpu: 1.0 + 5.0 * tick,
+                usage_written: 1_040_000,
+            };
+        })
+    };
+    // Two ticks low, the most the cut to whole ticks takes, and 32 KB more: a log buffer
+    // dirtied between the hub's read and getrusage.
+    assert!(
+        quiet(3.0, 1_072_000).is_empty(),
+        "{:?}",
+        quiet(3.0, 1_072_000)
+    );
+    // Three ticks, or 70 KB, is more than the readings explain.
+    assert_eq!(
+        quiet(2.0, 1_040_000),
+        ["Zeal's row: CPU, against `getrusage`"]
+    );
+    assert_eq!(
+        quiet(5.0, 1_110_000),
+        ["Zeal's row: bytes written, against `getrusage`"]
+    );
 }
