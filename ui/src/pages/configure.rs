@@ -201,8 +201,8 @@ pub fn Configure() -> impl IntoView {
                 }
             }
         };
-        // The page is mounted once for the app's lifetime (tabs are hidden, not dropped), so the
-        // observer lives as long as its targets and the closure is deliberately leaked, as the
+        // The page is mounted once for the app's lifetime (it holds a draft, so it is hidden, not
+        // dropped: `Tab::stays_mounted`), so the observer lives as long as its targets and the closure is deliberately leaked, as the
         // theme's media-query listener is.
         let callback = Closure::<dyn FnMut()>::new(measure);
         let Ok(observer) = web_sys::ResizeObserver::new(callback.as_ref().unchecked_ref()) else {

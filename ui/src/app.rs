@@ -138,6 +138,24 @@ impl Tab {
         Tab::ALL[index as usize]
     }
 
+    /// Whether the tab's page stays mounted while another page is on screen: the pages that
+    /// hold an unsaved draft do, Configure (the config editor's draft), Node settings and
+    /// Settings (their forms), so the draft survives a switch of tabs. Every other page exists
+    /// only while it is shown, so a hidden one reads no signal and runs no clock, chart or
+    /// frame (M3 §2.7).
+    pub fn stays_mounted(self) -> bool {
+        match self {
+            Tab::Configure | Tab::NodeSettings | Tab::Settings => true,
+            Tab::Overview | Tab::Dashboard | Tab::Logs | Tab::Grafana | Tab::Docs => false,
+        }
+    }
+
+    /// Whether the tab's page is mounted while `shown` is the tab on screen
+    /// ([`Tab::stays_mounted`]).
+    pub fn mounted(self, shown: Tab) -> bool {
+        self == shown || self.stays_mounted()
+    }
+
     /// The tab's name in element ids.
     pub fn slug(self) -> &'static str {
         match self {
@@ -1263,8 +1281,10 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Pages stay mounted while hidden, so a half-edited config or the log scroll position
-    // survive switching tabs. Each page is the tab panel of its tab button in the header.
+    // Only the page on screen is mounted, and the pages with an unsaved draft
+    // ([`Tab::stays_mounted`]), which are hidden instead so the draft survives a switch of
+    // tabs. Each page is the tab panel of its tab button in the header.
+    let mounted = move |tab: Tab| move || tab.mounted(state.tab.get());
     let hidden = move |tab: Tab| move || state.tab.get() != tab;
     // While the first-run wizard is open, the app behind it takes no input.
     let first_run_open = RwSignal::new(false);
@@ -1315,80 +1335,96 @@ pub fn App() -> impl IntoView {
                 }}
             </header>
             <main class="app-main">
-                <section
-                    class="page page-overview"
-                    role="region"
-                    id=Tab::Overview.page_id()
-                    aria-label="Overview"
-                    hidden=hidden(Tab::Overview)
-                >
-                    <Overview on_add=open_add />
-                </section>
-                <section
-                    class="page"
-                    role="tabpanel"
-                    id=Tab::Dashboard.page_id()
-                    aria-labelledby=Tab::Dashboard.button_id()
-                    hidden=hidden(Tab::Dashboard)
-                >
-                    <Dashboard />
-                </section>
-                <section
-                    class="page page-logs"
-                    role="tabpanel"
-                    id=Tab::Logs.page_id()
-                    aria-labelledby=Tab::Logs.button_id()
-                    hidden=hidden(Tab::Logs)
-                >
-                    <Logs />
-                </section>
-                <section
-                    class="page page-grafana"
-                    role=panel_role
-                    id=Tab::Grafana.page_id()
-                    aria-labelledby=labelled_by(Tab::Grafana)
-                    aria-label=labelled(Tab::Grafana)
-                    hidden=hidden(Tab::Grafana)
-                >
-                    <Grafana />
-                </section>
-                <section
-                    class="page"
-                    role="tabpanel"
-                    id=Tab::Configure.page_id()
-                    aria-labelledby=Tab::Configure.button_id()
-                    hidden=hidden(Tab::Configure)
-                >
-                    <Configure />
-                </section>
-                <section
-                    class="page page-docs"
-                    role="tabpanel"
-                    id=Tab::Docs.page_id()
-                    aria-labelledby=Tab::Docs.button_id()
-                    hidden=hidden(Tab::Docs)
-                >
-                    <Docs />
-                </section>
-                <section
-                    class="page"
-                    role="tabpanel"
-                    id=Tab::NodeSettings.page_id()
-                    aria-labelledby=Tab::NodeSettings.button_id()
-                    hidden=hidden(Tab::NodeSettings)
-                >
-                    <NodeSettings />
-                </section>
-                <section
-                    class="page"
-                    role=panel_role
-                    id=Tab::Settings.page_id()
-                    aria-labelledby=labelled_by(Tab::Settings)
-                    aria-label=labelled(Tab::Settings)
-                    hidden=hidden(Tab::Settings)
-                >
-                    <SettingsPage />
-                </section>
+                <Show when=mounted(Tab::Overview)>
+                    <section
+                        class="page page-overview"
+                        role="region"
+                        id=Tab::Overview.page_id()
+                        aria-label="Overview"
+                        hidden=hidden(Tab::Overview)
+                    >
+                        <Overview on_add=open_add />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Dashboard)>
+                    <section
+                        class="page"
+                        role="tabpanel"
+                        id=Tab::Dashboard.page_id()
+                        aria-labelledby=Tab::Dashboard.button_id()
+                        hidden=hidden(Tab::Dashboard)
+                    >
+                        <Dashboard />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Logs)>
+                    <section
+                        class="page page-logs"
+                        role="tabpanel"
+                        id=Tab::Logs.page_id()
+                        aria-labelledby=Tab::Logs.button_id()
+                        hidden=hidden(Tab::Logs)
+                    >
+                        <Logs />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Grafana)>
+                    <section
+                        class="page page-grafana"
+                        role=panel_role
+                        id=Tab::Grafana.page_id()
+                        aria-labelledby=labelled_by(Tab::Grafana)
+                        aria-label=labelled(Tab::Grafana)
+                        hidden=hidden(Tab::Grafana)
+                    >
+                        <Grafana />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Configure)>
+                    <section
+                        class="page"
+                        role="tabpanel"
+                        id=Tab::Configure.page_id()
+                        aria-labelledby=Tab::Configure.button_id()
+                        hidden=hidden(Tab::Configure)
+                    >
+                        <Configure />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Docs)>
+                    <section
+                        class="page page-docs"
+                        role="tabpanel"
+                        id=Tab::Docs.page_id()
+                        aria-labelledby=Tab::Docs.button_id()
+                        hidden=hidden(Tab::Docs)
+                    >
+                        <Docs />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::NodeSettings)>
+                    <section
+                        class="page"
+                        role="tabpanel"
+                        id=Tab::NodeSettings.page_id()
+                        aria-labelledby=Tab::NodeSettings.button_id()
+                        hidden=hidden(Tab::NodeSettings)
+                    >
+                        <NodeSettings />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Settings)>
+                    <section
+                        class="page"
+                        role=panel_role
+                        id=Tab::Settings.page_id()
+                        aria-labelledby=labelled_by(Tab::Settings)
+                        aria-label=labelled(Tab::Settings)
+                        hidden=hidden(Tab::Settings)
+                    >
+                        <SettingsPage />
+                    </section>
+                </Show>
             </main>
             </div>
         </div>
@@ -2006,6 +2042,42 @@ mod tests {
         assert_eq!(Tab::Grafana.page_id(), "page-grafana");
         assert_eq!(Tab::Docs.button_id(), "tab-docs");
         assert_eq!(Tab::Docs.page_id(), "page-docs");
+    }
+
+    /// M3 §2.7: a page with an unsaved draft (Configure's config, the Settings and Node
+    /// settings forms) stays mounted, so its draft survives a switch of tabs; every other page
+    /// exists only while it is the one on screen.
+    #[test]
+    fn pages_with_drafts_stay_mounted_and_others_only_when_shown() {
+        let every = [
+            Tab::Overview,
+            Tab::Dashboard,
+            Tab::Logs,
+            Tab::Grafana,
+            Tab::Configure,
+            Tab::Docs,
+            Tab::NodeSettings,
+            Tab::Settings,
+        ];
+        let kept: Vec<Tab> = every
+            .into_iter()
+            .filter(|tab| tab.stays_mounted())
+            .collect();
+        assert_eq!(kept, [Tab::Configure, Tab::NodeSettings, Tab::Settings]);
+        for shown in every {
+            for tab in every {
+                assert_eq!(
+                    tab.mounted(shown),
+                    tab == shown || kept.contains(&tab),
+                    "{tab:?} while {shown:?} is on screen"
+                );
+            }
+        }
+        assert!(
+            !Tab::Grafana.mounted(Tab::Dashboard),
+            "its frame goes with it"
+        );
+        assert!(Tab::Configure.mounted(Tab::Logs), "its draft stays");
     }
 
     #[test]

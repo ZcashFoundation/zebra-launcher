@@ -57,9 +57,9 @@ storage. The embedded dashboard runs in kiosk mode (`kiosk`: no Grafana menus), 
 theme follows the launcher's appearance (`theme=dark` or `theme=light`). Under the toolbar
 a hint names the URL to check when the frame stays blank.
 
-The dashboard loads when the Grafana tab is first opened, not when the launcher starts,
-and stays loaded while other tabs are shown, so Grafana does not run (or refresh) for a
-user who never opens the tab.
+The dashboard loads when the Grafana tab is opened, not when the launcher starts, and
+goes when another tab is shown, so Grafana runs (and refreshes) only while it is on
+screen; opening the tab again loads it again.
 
 ### The URL
 
