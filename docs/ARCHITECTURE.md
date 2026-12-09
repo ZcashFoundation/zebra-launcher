@@ -844,7 +844,10 @@ which preselects Notify.
 - **Off** makes zero network requests: nothing is scheduled and no plugin `Updater` is
   built. Only an explicit "Check for updates" (`check_for_update`) reaches the network.
 - **Notify** checks 30 s after launch, then every 6 h ± 10 % (seeded jitter), and shows
-  what it found. Installing is always a user click.
+  what it found. Installing is always a user click. The time the computer sleeps counts:
+  a check is due when either the monotonic clock (which stops during a suspend on Linux
+  and macOS) or the wall clock says so, and the updater reads the wall clock at least
+  once a minute while a check is scheduled.
 - **Auto** also downloads a found update in the background. It installs only on a user
   click, or by itself when zebrad's end-of-support warning is on (the estimated halt is
   within 14 days, the earliest of the running Mainnet zebrad nodes', or a node's zebrad

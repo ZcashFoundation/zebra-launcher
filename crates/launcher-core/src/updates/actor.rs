@@ -28,6 +28,10 @@ use super::{
 
 /// Download progress is published at most this often.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+/// While an automatic check is scheduled, the actor reads the wall clock at
+/// least this often, so a check that came due while the computer slept runs
+/// soon after it wakes.
+const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 
 /// How the updater runs.
 #[derive(Clone, Debug)]
@@ -167,6 +171,10 @@ impl UpdaterHandle {
     }
 }
 
+/// The wall clock the check schedule reads besides the monotonic one; tests
+/// move it.
+type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
 /// Starts the updater actor. Must be called inside a Tokio runtime.
 ///
 /// `settings` provides the update mode, `stats` the end-of-support estimate,
@@ -179,6 +187,24 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
     settings: watch::Receiver<Settings>,
     stats: watch::Receiver<EosStats>,
     config: UpdaterConfig,
+) -> UpdaterHandle {
+    spawn_with_wall_clock(
+        backend,
+        node,
+        settings,
+        stats,
+        config,
+        Arc::new(SystemTime::now),
+    )
+}
+
+fn spawn_with_wall_clock<B: UpdateBackend, N: NodeControl>(
+    backend: B,
+    node: N,
+    settings: watch::Receiver<Settings>,
+    stats: watch::Receiver<EosStats>,
+    config: UpdaterConfig,
+    wall: WallClock,
 ) -> UpdaterHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let (events_tx, events_rx) = mpsc::unbounded_channel();
@@ -214,8 +240,12 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
         .0,
         mode,
         launched: Instant::now(),
+        launched_wall: wall(),
+        wall,
         last_attempt: None,
+        last_attempt_wall: None,
         next_check: None,
+        next_check_wall: None,
         jitter: Jitter::new(config.seed),
         last_success: config.record.last_successful_check,
         eos: None,
@@ -315,9 +345,17 @@ struct Actor<B: UpdateBackend, N: NodeControl> {
     info: watch::Sender<UpdateInfo>,
 
     mode: UpdateMode,
+    wall: WallClock,
     launched: Instant,
+    launched_wall: SystemTime,
     last_attempt: Option<Instant>,
+    /// When `last_attempt` was, by the wall clock.
+    last_attempt_wall: Option<SystemTime>,
     next_check: Option<Instant>,
+    /// When `next_check` is due by the wall clock, which also counts the
+    /// time the computer sleeps: the monotonic clock does not on Linux and
+    /// macOS. A check is due when either clock says so.
+    next_check_wall: Option<SystemTime>,
     jitter: Jitter,
     last_success: Option<SystemTime>,
     /// The last end-of-support estimate seen; kept while zebrad is stopped,
@@ -424,7 +462,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             Some(JobKind::Check) | None => {
                 if self.job.is_some() {
                     self.abort_job();
-                    self.last_attempt = Some(Instant::now());
+                    self.note_attempt();
                     self.reschedule();
                 }
                 if self.bytes.is_some() {
@@ -444,7 +482,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
         match self.job_kind() {
             Some(JobKind::Check) => {
                 self.abort_job();
-                self.last_attempt = Some(Instant::now());
+                self.note_attempt();
                 self.reschedule();
                 // Back to what was shown before the check (up to date, or
                 // the last error), not to Idle.
@@ -490,7 +528,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 self.install_after_download = false;
                 self.countdown_until = None;
                 self.dismissed = None;
-                self.next_check = None;
+                self.unschedule();
                 self.state = UpdateState::Idle;
                 self.reply_waiters();
             }
@@ -554,12 +592,15 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             tracing::info!("starting the automatic update install");
             self.start_install();
         }
-        if self.next_check.is_some_and(|at| now >= at) {
+        let wall_now = (self.wall)();
+        if self.next_check.is_some_and(|at| now >= at)
+            || self.next_check_wall.is_some_and(|at| wall_now >= at)
+        {
             if self.mode == UpdateMode::Off {
-                self.next_check = None;
+                self.unschedule();
             } else if self.job.is_some() || self.installed || self.countdown_until.is_some() {
                 // Busy: skip this round.
-                self.last_attempt = Some(now);
+                self.note_attempt();
                 self.reschedule();
             } else {
                 self.start_check();
@@ -609,7 +650,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
 
     fn on_checked(&mut self, result: Result<Option<FoundUpdate<B::Release>>, String>) {
         self.job = None;
-        self.last_attempt = Some(Instant::now());
+        self.note_attempt();
         self.reschedule();
         match result {
             Ok(found) => {
@@ -709,7 +750,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             kind: JobKind::Check,
             handle,
         });
-        self.next_check = None;
+        self.unschedule();
         self.before_check = Some(self.current_state());
         self.state = UpdateState::Checking;
     }
@@ -809,6 +850,16 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
 
     // --- State ----------------------------------------------------------------
 
+    fn unschedule(&mut self) {
+        self.next_check = None;
+        self.next_check_wall = None;
+    }
+
+    fn note_attempt(&mut self) {
+        self.last_attempt = Some(Instant::now());
+        self.last_attempt_wall = Some((self.wall)());
+    }
+
     fn reschedule(&mut self) {
         self.next_check = next_check(
             self.mode,
@@ -816,10 +867,20 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             self.last_attempt,
             &mut self.jitter,
         );
+        let (since, since_wall) = match (self.last_attempt, self.last_attempt_wall) {
+            (Some(at), Some(at_wall)) => (at, at_wall),
+            _ => (self.launched, self.launched_wall),
+        };
+        self.next_check_wall = self
+            .next_check
+            .and_then(|at| since_wall.checked_add(at.saturating_duration_since(since)));
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        let check = self.next_check.filter(|_| self.mode != UpdateMode::Off);
+        let check = self
+            .next_check
+            .filter(|_| self.mode != UpdateMode::Off)
+            .map(|at| at.min(Instant::now() + WALL_CLOCK_LOOK));
         // Wake every second during a countdown so the UI sees it tick.
         let countdown = self
             .countdown_until
@@ -1098,7 +1159,7 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
     use launcher_types::{NodeId, NodeStats};
@@ -1320,6 +1381,11 @@ mod tests {
     }
 
     fn harness(mode: UpdateMode, backend: FakeBackend) -> Harness {
+        harness_with_wall_clock(mode, backend, Arc::new(SystemTime::now))
+    }
+
+    /// [`harness`] whose updater reads the wall clock from `wall`.
+    fn harness_with_wall_clock(mode: UpdateMode, backend: FakeBackend, wall: WallClock) -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("pending_update_check");
         let record = dir.path().join("updater.json");
@@ -1330,7 +1396,7 @@ mod tests {
         });
         // A Mainnet node that reports nothing yet.
         let (stats, stats_rx) = watch::channel(EosStats::Mainnet(None));
-        let handle = spawn(
+        let handle = spawn_with_wall_clock(
             backend.clone(),
             node.clone(),
             settings_rx,
@@ -1344,6 +1410,7 @@ mod tests {
                 seed: 1,
                 countdown: AUTO_INSTALL_COUNTDOWN,
             },
+            wall,
         );
         Harness {
             handle,
@@ -1477,6 +1544,34 @@ mod tests {
         .await;
         assert_eq!(h.backend.count(|i| &i.downloads), 0);
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
+    }
+
+    /// A laptop asleep most of the day: "every 6 h" counts the time asleep,
+    /// which the monotonic clock does not on Linux and macOS.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_comes_due_while_the_computer_sleeps() {
+        let asleep = Arc::new(AtomicU64::new(0));
+        let wall: WallClock = {
+            let asleep = asleep.clone();
+            Arc::new(move || SystemTime::now() + Duration::from_secs(asleep.load(Ordering::SeqCst)))
+        };
+        let h = harness_with_wall_clock(UpdateMode::Notify, FakeBackend::with_latest(None), wall);
+        idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
+        assert_eq!(h.backend.count(|i| &i.checks), 1);
+
+        // Asleep for a day: the wall clock moves on, the monotonic one does not.
+        asleep.fetch_add(DAY.as_secs(), Ordering::SeqCst);
+        idle(Duration::from_secs(2 * 60)).await;
+        assert_eq!(
+            h.backend.count(|i| &i.checks),
+            2,
+            "checked within minutes of waking"
+        );
+        // And then every 6 h again.
+        idle(CHECK_INTERVAL.mul_f64(0.9) - Duration::from_secs(5 * 60)).await;
+        assert_eq!(h.backend.count(|i| &i.checks), 2);
+        idle(CHECK_INTERVAL.mul_f64(0.2)).await;
+        assert_eq!(h.backend.count(|i| &i.checks), 3);
     }
 
     #[tokio::test(start_paused = true)]
