@@ -1,17 +1,20 @@
 //! One coalesced update of what changed: each node's statistics, details, RPC problem,
-//! metrics and resources, and the last sample of its newest run that ended, the computer's resources and
-//! Zeal's own row, carried only when they changed since the previous tick. The backend builds it every 5 s
+//! metrics and resources, the last sample of its newest run that ended and its log counts, the
+//! computer's resources and Zeal's own row, carried only when they changed since the previous
+//! tick. The backend builds it every 5 s
 //! (`launcher_core::tick::TickBuilder`) and sends it as the `tick` event
 //! ([`events::TICK`](crate::events::TICK)).
 //!
 //! Every value can be unchanged, `None` (no node is running, say) or a new value, so each is
 //! an `Option<Option<T>>`: the outer `None` means unchanged. On the wire an unchanged value
-//! has no key at all and a `None` is `null`, which plain serde could not tell apart.
+//! has no key at all and a `None` is `null`, which plain serde could not tell apart. A node's log
+//! counts are never `None`, so they are an `Option<LogCounts>`, `None` when unchanged.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, RpcProblem,
+    LogCounts, MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats,
+    RpcProblem,
 };
 
 /// What changed since the previous tick. A value left out (`None`) is unchanged; a node left
@@ -59,6 +62,10 @@ pub struct NodeTick {
     /// sample was withdrawn.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
     pub ended: Option<Option<NodeResources>>,
+    /// How many WARN, ERROR and stderr lines its current run logged ([`LogCounts`]), which its
+    /// supervisor publishes at most every 5 s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<LogCounts>,
 }
 
 /// Serde for a value that may be unchanged: `None` has no key, so the field needs
@@ -157,6 +164,10 @@ mod tests {
                 metrics: Some(Some(metrics())),
                 resources: None,
                 ended: Some(Some(zeal())),
+                logs: Some(LogCounts {
+                    warn: 2,
+                    ..LogCounts::new(7)
+                }),
             }],
             machine: None,
             zeal: Some(Some(zeal())),
@@ -184,6 +195,10 @@ mod tests {
         assert_eq!(node["rpc_error"]["kind"], "cookie");
         assert_eq!(node["rpc_error"]["failures"], 4);
         assert_eq!(node["ended"]["cpu_secs"], 3.5);
+        assert_eq!(
+            node["logs"],
+            serde_json::json!({"run": 7, "warn": 2, "error": 0, "stderr": 0})
+        );
         let back: Tick = serde_json::from_value(json).expect("a tick deserializes");
         assert_eq!(back, tick);
 
@@ -212,6 +227,7 @@ mod tests {
                 metrics: None,
                 resources: None,
                 ended: None,
+                logs: None,
             }]
         );
         assert_eq!((back.machine, back.zeal), (None, None));

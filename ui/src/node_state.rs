@@ -133,6 +133,7 @@ impl NodeState {
             metrics,
             resources,
             ended,
+            logs: _,
         } = tick;
         if let Some(Some(last)) = ended {
             self.resource_history
@@ -395,6 +396,7 @@ mod tests {
             metrics: None,
             resources: None,
             ended: None,
+            logs: None,
         }
     }
 

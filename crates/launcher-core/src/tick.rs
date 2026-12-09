@@ -1,5 +1,5 @@
-//! Builds one coalesced [`Tick`] of what changed in the nodes' values, the computer's
-//! resources and Zeal's own row, from the watches that publish them. Each consumer (the
+//! Builds one coalesced [`Tick`] of what changed in the nodes' values (their log counts among
+//! them), the computer's resources and Zeal's own row, from the watches that publish them. Each consumer (the
 //! desktop bridge, and later the web feed) owns a [`TickBuilder`], so each sees every change
 //! once, and sends what [`emit_every`] builds every [`TICK_INTERVAL`] while the desktop UI is
 //! shown ([`Visibility`]).
@@ -10,8 +10,8 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, NodeTick,
-    RpcProblem, Tick,
+    LogCounts, MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats,
+    NodeTick, RpcProblem, Tick,
 };
 use tokio::{sync::watch, time::MissedTickBehavior};
 
@@ -74,6 +74,8 @@ pub struct NodeWatches {
     pub resources: watch::Receiver<Option<NodeResources>>,
     /// [`NodeHandle::ended`].
     pub ended: watch::Receiver<Option<NodeResources>>,
+    /// [`NodeHandle::log_counts`].
+    pub logs: watch::Receiver<LogCounts>,
 }
 
 impl From<&NodeHandle> for NodeWatches {
@@ -87,6 +89,7 @@ impl From<&NodeHandle> for NodeWatches {
             metrics: node.metrics.clone(),
             resources: node.resources.clone(),
             ended: node.ended.clone(),
+            logs: node.log_counts.clone(),
         }
     }
 }
@@ -100,6 +103,7 @@ impl NodeWatches {
         self.metrics.mark_changed();
         self.resources.mark_changed();
         self.ended.mark_changed();
+        self.logs.mark_changed();
         self
     }
 
@@ -116,12 +120,14 @@ impl NodeWatches {
         let metrics = take(&mut self.metrics, full);
         let resources = take(&mut self.resources, full);
         let ended = take(&mut self.ended, full);
+        let logs = take(&mut self.logs, full);
         if stats.is_none()
             && details.is_none()
             && rpc_error.is_none()
             && metrics.is_none()
             && resources.is_none()
             && ended.is_none()
+            && logs.is_none()
         {
             return None;
         }
@@ -133,6 +139,7 @@ impl NodeWatches {
             metrics,
             resources,
             ended,
+            logs,
         })
     }
 }
@@ -318,6 +325,7 @@ mod tests {
         metrics: watch::Sender<Option<MetricsSnapshot>>,
         resources: watch::Sender<Option<NodeResources>>,
         ended: watch::Sender<Option<NodeResources>>,
+        logs: watch::Sender<LogCounts>,
         watches: NodeWatches,
     }
 
@@ -346,6 +354,7 @@ mod tests {
         let (metrics, metrics_rx) = watch::channel(Some(metrics(height)));
         let (resources, resources_rx) = watch::channel(Some(resources(height)));
         let (ended, ended_rx) = watch::channel(None);
+        let (logs, logs_rx) = watch::channel(LogCounts::new(1));
         Node {
             stats,
             details,
@@ -353,6 +362,7 @@ mod tests {
             metrics,
             resources,
             ended,
+            logs,
             watches: NodeWatches {
                 id: id(name),
                 serial,
@@ -362,6 +372,7 @@ mod tests {
                 metrics: metrics_rx,
                 resources: resources_rx,
                 ended: ended_rx,
+                logs: logs_rx,
             },
         }
     }
@@ -472,6 +483,7 @@ mod tests {
             metrics: Some(node.metrics.borrow().clone()),
             resources: Some(node.resources.borrow().clone()),
             ended: Some(node.ended.borrow().clone()),
+            logs: Some(*node.logs.borrow()),
         }
     }
 
@@ -485,6 +497,7 @@ mod tests {
             metrics: None,
             resources: None,
             ended: None,
+            logs: None,
         }
     }
 
@@ -589,6 +602,59 @@ mod tests {
         assert_eq!(builder.build(false), None);
         let tick = builder.build(true).expect("a full tick is never empty");
         assert_eq!(tick.nodes[0].ended, Some(Some(last)));
+    }
+
+    /// The supervisor publishes a run's counts at most every 5 s: each publish rides on the next
+    /// tick, a new run's counts from 0 included, and a full tick carries them again.
+    #[test]
+    fn log_counts_ride_on_the_tick() {
+        let a = node("zebrad-mainnet", 1, 100);
+        let b = node("zakura", 2, 200);
+        let (_list, nodes) = watch::channel(list(&[&a, &b]));
+        let (_machine, _zeal, mut builder) = with_nodes(nodes);
+        let first = builder
+            .build(false)
+            .expect("the first tick carries everything");
+        assert_eq!(first.nodes[0].logs, Some(LogCounts::new(1)));
+
+        let counts = LogCounts {
+            warn: 3,
+            error: 1,
+            stderr: 2,
+            ..LogCounts::new(1)
+        };
+        a.logs.send_replace(counts);
+        let tick = builder.build(false).expect("the counts moved");
+        assert_eq!(
+            tick.nodes,
+            vec![NodeTick {
+                logs: Some(counts),
+                ..unchanged(&a)
+            }],
+            "only `a`'s counts"
+        );
+        let json = serde_json::to_value(&tick).expect("a tick serializes");
+        assert_eq!(json["nodes"][0]["logs"]["warn"], 3);
+        assert!(
+            json["nodes"][0].get("stats").is_none(),
+            "unchanged has no key: {json}"
+        );
+        assert_eq!(builder.build(false), None, "carried once");
+
+        // A new run counts from 0 again.
+        b.logs.send_replace(LogCounts::new(2));
+        let tick = builder.build(false).expect("a new run");
+        assert_eq!(
+            tick.nodes,
+            vec![NodeTick {
+                logs: Some(LogCounts::new(2)),
+                ..unchanged(&b)
+            }]
+        );
+
+        let full = builder.build(true).expect("a full tick is never empty");
+        assert_eq!(full.nodes[0].logs, Some(counts));
+        assert_eq!(full.nodes[1].logs, Some(LogCounts::new(2)));
     }
 
     #[test]

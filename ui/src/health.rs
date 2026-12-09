@@ -3654,6 +3654,7 @@ This run:
                 metrics: None,
                 resources: None,
                 ended: None,
+                logs: None,
             });
             assert_eq!(node.stats.get_untracked(), None);
             node.rpc_error.get_untracked()

@@ -134,6 +134,7 @@ pub(super) fn unchanged(node: &NodeId) -> NodeTick {
         metrics: None,
         resources: None,
         ended: None,
+        logs: None,
     }
 }
 

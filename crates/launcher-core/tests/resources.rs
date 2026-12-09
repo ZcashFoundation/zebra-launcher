@@ -439,6 +439,7 @@ async fn the_tick_after_a_run_ended_carries_its_final_reading() {
         metrics: watch::channel(None).1,
         resources: live.samples.clone(),
         ended: live.ended.clone(),
+        logs: watch::channel(launcher_types::LogCounts::default()).1,
     };
     let (_list, nodes) = watch::channel(Arc::new(vec![Listed(node)]));
     let mut builder = TickBuilder::new(nodes, watch::channel(None).1, watch::channel(None).1);

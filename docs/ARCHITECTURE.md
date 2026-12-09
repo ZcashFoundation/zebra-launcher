@@ -304,8 +304,9 @@ has it only from ticks, seeded by the full tick its `set_ui_visible(true)` bring
 (`Option<MetricsSnapshot>`: the families in `KEPT_FAMILIES` of zebrad's Prometheus page, read
 every 30 s while it runs) and
 `resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
-the run is finalized) and `ended` (`Option<NodeResources>`: the last sample of its newest run
-whose sample was withdrawn) that changed; then `machine` (`Option<MachineResources>`: the
+the run is finalized), `ended` (`Option<NodeResources>`: the last sample of its newest run
+whose sample was withdrawn) and `logs` (`LogCounts`, never `None`: its run's WARN, ERROR and
+stderr lines as its supervisor publishes them, at most every 5 s) that changed; then `machine` (`Option<MachineResources>`: the
 computer's CPU and memory every 5 s, with the volumes that hold the nodes' data folders,
 read every 60 s) and `zeal` (Zeal's own row, which the UI does not show yet). A value left
 out is unchanged; on the wire it has no key, while a `None` is `null`. On Linux a run's final
