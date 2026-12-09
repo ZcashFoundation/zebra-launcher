@@ -5,7 +5,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{ExitInfo, Phase};
+use launcher_types::{ExitInfo, Phase, metrics::METRICS_INTERVAL};
 use leptos::prelude::*;
 
 use crate::{
@@ -130,12 +130,16 @@ pub fn mempool_detail(size: Option<u64>, delta: Option<i64>, range: Range) -> St
     }
 }
 
-/// `+1.1 GB in the last hour`; without a delta yet, how the number arrives. Then the free
-/// space on the node's data volume, when it is read: `· 212.4 GB free`.
+/// `+1.1 GB in the last hour`; without a delta yet, how the number arrives, every
+/// [`METRICS_INTERVAL`]. Then the free space on the node's data volume, when it is read:
+/// `· 212.4 GB free`.
 pub fn disk_detail(delta: Option<i64>, range: Range, free: Option<u64>) -> String {
     let growth = match delta {
         Some(delta) => format!("{} {}", signed_bytes(delta), range.phrase()),
-        None => "from zebrad's metrics, every 10 s".to_owned(),
+        None => format!(
+            "from zebrad's metrics, every {} s",
+            METRICS_INTERVAL.as_secs()
+        ),
     };
     match free {
         Some(free) => format!("{growth} · {} free", bytes(free)),
@@ -585,9 +589,10 @@ mod tests {
             disk_detail(Some(-200_000_000), Range::Min15, None),
             "-200.0 MB in the last 15 min"
         );
+        // Without two readings in the range: how often the backend reads them.
         assert_eq!(
             disk_detail(None, Range::Hour1, None),
-            "from zebrad's metrics, every 10 s"
+            "from zebrad's metrics, every 30 s"
         );
         assert_eq!(
             disk_detail(Some(0), Range::Hour1, None),

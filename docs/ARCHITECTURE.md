@@ -698,7 +698,8 @@ connections, and counts on `NodeHandle.requests`): `None` while the node is not 
 once it stopped while the call was out. Nothing polls it, and no tick carries it: the
 Dashboard asks every 15 s while it shows a running node in a visible window (below).
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
-zebrad's `/metrics` page every 30 s while it runs, publishing
+zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
+`launcher_types::metrics`, which the Disk tile's "every 30 s" is built from), publishing
 `watch<Option<MetricsSnapshot>>` with the families in `KEPT_FAMILIES`
 (`launcher_types::metrics`), the ones the UI reads, and their samples as exported
 (`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores): about

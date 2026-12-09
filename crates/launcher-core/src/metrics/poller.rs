@@ -20,16 +20,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES};
+use launcher_types::{
+    MetricsSnapshot, Phase, Status,
+    metrics::{KEPT_FAMILIES, METRICS_INTERVAL},
+};
 use tokio::sync::watch;
 
 use super::{ParseError, parse};
 use crate::log_span::LogSpan;
 
-/// The default polling interval. The page's gauges move slowly (zebrad
-/// refreshes its database sizes every 30 s), and the UI derives its rates over
-/// a minute or more.
-pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
+/// The default polling interval, [`METRICS_INTERVAL`], which the UI's words
+/// follow. The page's gauges move slowly (zebrad refreshes its database sizes
+/// every 30 s), and the UI derives its rates over a minute or more.
+pub const DEFAULT_INTERVAL: Duration = METRICS_INTERVAL;
 /// How long one read may take. zebrad answers from memory, on loopback.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Consecutive failed reads after which the snapshot is withdrawn.

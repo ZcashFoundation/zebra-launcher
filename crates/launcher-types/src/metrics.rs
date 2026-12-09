@@ -1,5 +1,11 @@
 //! The metric families Zeal keeps from a node's metrics page: their wire names and the list
-//! of them. The backend and the UI both read them.
+//! of them, and how often the page is read. The backend and the UI both read them.
+
+use std::time::Duration;
+
+/// How often the backend reads a running node's metrics page. The UI's words about when a
+/// metric arrives are built from it.
+pub const METRICS_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The wire names (underscores) of the series the dashboard derives from the history.
 pub mod names {
