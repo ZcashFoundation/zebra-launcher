@@ -232,7 +232,7 @@ fn eos_of(sources: &[watch::Receiver<Option<NodeStats>>]) -> EosStats {
     if sources.is_empty() {
         EosStats::NoMainnetNode
     } else {
-        EosStats::Mainnet(earliest_eos(sources))
+        EosStats::Mainnet(earliest_eos(sources).map(Box::new))
     }
 }
 
@@ -1891,6 +1891,8 @@ mod tests {
             chain: "main".into(),
             zebrad_version: version.into(),
             last_error: None,
+            warning: None,
+            ready: None,
             eos: eos_in_days.map(|days| launcher_types::EosInfo {
                 block_height: 9,
                 estimated_time: now + Duration::from_secs(days * 86_400),

@@ -306,6 +306,8 @@ async fn poll(run: &mut Run, eos_interval: Duration) -> Result<(NodeStats, NodeD
         chain: chain.chain,
         zebrad_version: info.release(),
         last_error: info.last_error().map(str::to_string),
+        warning: info.last_error().map(str::to_string),
+        ready: None,
         eos: run.eos.clone(),
         updated_at: now,
     };

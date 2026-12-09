@@ -762,6 +762,8 @@ mod tests {
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
             last_error: None,
+            warning: None,
+            ready: None,
             eos: Some(EosInfo {
                 block_height: 3_706_000,
                 estimated_time: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),

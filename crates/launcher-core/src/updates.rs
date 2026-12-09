@@ -160,8 +160,9 @@ pub enum EosStats {
     NoMainnetNode,
     /// The statistics of the running Mainnet zebrad node whose end of
     /// support comes first; `None` while none of them runs, when the last
-    /// estimate seen still holds.
-    Mainnet(Option<NodeStats>),
+    /// estimate seen still holds. Boxed: the statistics are large next to the
+    /// other variant.
+    Mainnet(Option<Box<NodeStats>>),
 }
 
 /// Auto mode downloads a found update in the background.
@@ -1100,6 +1101,8 @@ mod tests {
             chain: "main".into(),
             zebrad_version: version.into(),
             last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: SystemTime::UNIX_EPOCH,
         }

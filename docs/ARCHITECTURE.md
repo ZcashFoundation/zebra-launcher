@@ -637,7 +637,9 @@ included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's r
 (`getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`; hourly
 `getdeprecationinfo` on Mainnet only) and publish `watch<Option<NodeStats>>` (with
 `best`, the best block's height and hash from the same `getblockchaininfo` state read,
-which the herd compares) and, from
+which the herd compares; `warning`, zebrad's own `getinfo.errors` when it reports one,
+kept while a poll fails; and `ready`, which stays `None` since Zeal does not ask zebrad's
+`/ready` yet) and, from
 the same calls, `watch<Option<NodeDetails>>`: the peer list (address, direction, user
 agent, protocol version, state, last seen, ping), the best block hash, headers,
 difficulty, size on disk, the chain supply and value pools in ZEC, the active network

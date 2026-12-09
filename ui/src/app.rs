@@ -1259,6 +1259,8 @@ mod tests {
             chain: "main".into(),
             zebrad_version: "7.3.0".into(),
             last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at,
         };
@@ -1535,6 +1537,8 @@ mod tests {
             chain: "main".into(),
             zebrad_version: "7.3.0".into(),
             last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: std::time::UNIX_EPOCH + Duration::from_secs(height),
         };

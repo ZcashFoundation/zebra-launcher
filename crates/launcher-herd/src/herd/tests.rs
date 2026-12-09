@@ -97,6 +97,8 @@ impl Harness {
                         chain: node.chain.into(),
                         zebrad_version: "7.0.0".into(),
                         last_error: None,
+                        warning: None,
+                        ready: None,
                         eos: None,
                         updated_at: node.stats_at.unwrap_or(self.wall),
                     });

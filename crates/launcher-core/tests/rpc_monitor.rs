@@ -535,6 +535,8 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(first.chain, "main");
     assert_eq!(first.zebrad_version, "7.0.0");
     assert_eq!(first.last_error, None);
+    assert_eq!(first.warning, None, "zebrad reports `no errors`");
+    assert_eq!(first.ready, None, "the monitor does not ask `/ready`");
     let eos = first.eos.clone().expect("end of service on Mainnet");
     assert_eq!(eos.block_height, 3_706_000);
     assert_eq!(
@@ -704,6 +706,49 @@ async fn a_zebrad_without_getdeprecationinfo_is_asked_once_per_interval() {
         seen = next.updated_at;
     }
     assert_eq!(deprecation_calls(&fake).await, 1);
+}
+
+/// zebrad's `getinfo.errors` is its own warning: the monitor carries it in `warning`, and a
+/// poll that fails keeps it.
+#[tokio::test]
+async fn getinfo_errors_fill_the_warning() {
+    const WARNING: &str = "Zebra could not find the peer list in its cache";
+    let mut fake = spawn_fake_with(&[("FAKE_ZEBRAD_GETINFO_ERRORS", WARNING)]).await;
+
+    // The fake answers in zebrad's shape, with the warning 3 hours old.
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    let info: Value = timeout(T, client.call("getinfo", json!([])))
+        .await
+        .expect("in time")
+        .expect("getinfo");
+    assert_eq!(info["errors"], WARNING);
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs();
+    let at = info["errorstimestamp"]
+        .as_u64()
+        .expect("unix seconds, as zebrad");
+    let age = now.saturating_sub(at);
+    assert!((3 * 3600..3 * 3600 + 60).contains(&age), "{age} s old");
+
+    let (_status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
+    let first = wait_for(&mut stats, "stats", Option::is_some)
+        .await
+        .expect("some");
+    assert_eq!(first.warning.as_deref(), Some(WARNING));
+    assert_eq!(first.ready, None);
+    assert_eq!(first.height, 2_500_000, "a warning does not fail the poll");
+
+    // zebrad stops answering: the RPC error does not replace zebrad's warning.
+    fake.child.kill().await.expect("kill fake-zebrad");
+    let failed = wait_for(&mut stats, "an RPC error", |s| {
+        s.as_ref()
+            .is_some_and(|s| s.last_error.as_deref().is_some_and(|e| e != WARNING))
+    })
+    .await
+    .expect("stats are kept");
+    assert_eq!(failed.warning.as_deref(), Some(WARNING));
 }
 
 #[path = "../src/bin/fake/chain.rs"]

@@ -120,6 +120,9 @@ const FIRST_HEIGHT: u64 = 2_950_000;
 /// zebrad's estimate of the chain tip when the mock starts.
 const FIRST_TIP: u64 = 3_120_000;
 
+/// The warning the mock's zebrad reports in `getinfo.errors`.
+const MOCK_WARNING: &str = "(mock) no initial peers in the network config";
+
 /// Where `?attip` puts zebrad: past NU7 (3,543,405), so Ironwood, the burn and the shielded
 /// budget show.
 const AT_TIP_HEIGHT: u64 = 3_551_000;
@@ -779,7 +782,10 @@ impl Mock {
                 Network::Testnet => "test".into(),
             },
             zebrad_version: "7.0.0".into(),
-            last_error: Some("(mock) no initial peers in the network config".into()),
+            // zebrad's own warning, which the monitor reports in both fields.
+            last_error: Some(MOCK_WARNING.into()),
+            warning: Some(MOCK_WARNING.into()),
+            ready: None,
             eos: Some(EosInfo {
                 // At the tip, the end of support keeps its distance: that many days of
                 // blocks above it.

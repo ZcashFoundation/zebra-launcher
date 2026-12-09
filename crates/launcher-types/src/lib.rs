@@ -620,6 +620,15 @@ pub struct NodeStats {
     /// The last warning or error: the RPC error that prevented the last poll,
     /// or else zebrad's own `getinfo.errors` when it is not empty.
     pub last_error: Option<String>,
+    /// zebrad's own warning: `getinfo.errors` when it is neither empty nor
+    /// `no errors`. Never an error of Zeal's own RPC calls; a failed poll
+    /// keeps it.
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// Whether zebrad's `/ready` endpoint answered 200. `None` while Zeal
+    /// does not ask it, which it does not yet.
+    #[serde(default)]
+    pub ready: Option<bool>,
     /// When this release stops running, on Mainnet.
     pub eos: Option<EosInfo>,
     /// When these stats were last refreshed.
@@ -1332,6 +1341,45 @@ mod tests {
         assert_eq!(json["last_stop"]["forced"], true);
         let round_trip: Status = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, hard);
+    }
+
+    #[test]
+    fn stats_without_the_new_fields_still_parse() {
+        let stats = NodeStats {
+            height: 2_500_000,
+            estimated_height: 3_000_000,
+            best: None,
+            verification_progress: 0.8333,
+            peers: 8,
+            mempool_transactions: 42,
+            chain: "main".into(),
+            zebrad_version: "7.0.0".into(),
+            last_error: None,
+            warning: Some("disk almost full".into()),
+            ready: Some(true),
+            eos: None,
+            updated_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        };
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["warning"], "disk almost full");
+        assert_eq!(json["ready"], true);
+        let round_trip: NodeStats = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(round_trip, stats);
+
+        // A payload from a backend without the fields.
+        let mut old = json;
+        let fields = old.as_object_mut().expect("stats serialize as an object");
+        fields.remove("warning").expect("the field is serialized");
+        fields.remove("ready").expect("the field is serialized");
+        let old: NodeStats = serde_json::from_value(old).expect("old stats parse");
+        assert_eq!(
+            old,
+            NodeStats {
+                warning: None,
+                ready: None,
+                ..stats
+            }
+        );
     }
 
     #[test]

@@ -1330,6 +1330,8 @@ mod tests {
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
             last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: t(secs),
         }

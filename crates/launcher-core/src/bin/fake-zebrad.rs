@@ -71,6 +71,9 @@
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
 //! calls fail with the JSON-RPC error code in
 //! `FAKE_ZEBRAD_DEPRECATION_ERROR_CODE` (default `-32000`).
+//! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
+//! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
+//! warning reports `no errors`.
 //!
 //! When the config sets `metrics.endpoint_addr`, the fake binds a metrics
 //! listener there too (port 0 picks a free port; the bound address is printed
@@ -1030,6 +1033,22 @@ fn block_hash_answer(id: Value, params: Option<&Value>) -> Value {
     }
 }
 
+/// `getinfo`'s `errors` and `errorstimestamp` (unix seconds): the warning in
+/// `FAKE_ZEBRAD_GETINFO_ERRORS`, logged 3 hours ago, or zebrad's `no errors`.
+fn getinfo_errors() -> (String, u64) {
+    const AGE: Duration = Duration::from_secs(3 * 60 * 60);
+    match std::env::var("FAKE_ZEBRAD_GETINFO_ERRORS") {
+        Ok(warning) => {
+            let at = SystemTime::now()
+                .checked_sub(AGE)
+                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |at| at.as_secs());
+            (warning, at)
+        }
+        Err(_) => ("no errors".to_string(), 0),
+    }
+}
+
 /// zebrad-shaped responses, trimmed to a plausible subset of fields.
 fn canned(method: &str) -> Value {
     match method {
@@ -1067,20 +1086,23 @@ fn canned(method: &str) -> Value {
             },
             "consensus": { "chaintip": "c8e71055", "nextblock": "c8e71055" },
         }),
-        "getinfo" => json!({
-            "version": 7_000_050,
-            "build": format!("v{}", reported_version()),
-            "subversion": format!("/Zebra:{}/", reported_version()),
-            "protocolversion": 170_140,
-            "blocks": 2_500_000,
-            "connections": 8,
-            "difficulty": 1.0,
-            "testnet": false,
-            "paytxfee": 0.0,
-            "relayfee": 0.000001,
-            "errors": "no errors",
-            "errorstimestamp": 0,
-        }),
+        "getinfo" => {
+            let (errors, errors_at) = getinfo_errors();
+            json!({
+                "version": 7_000_050,
+                "build": format!("v{}", reported_version()),
+                "subversion": format!("/Zebra:{}/", reported_version()),
+                "protocolversion": 170_140,
+                "blocks": 2_500_000,
+                "connections": 8,
+                "difficulty": 1.0,
+                "testnet": false,
+                "paytxfee": 0.0,
+                "relayfee": 0.000001,
+                "errors": errors,
+                "errorstimestamp": errors_at,
+            })
+        }
         "getmempoolinfo" => json!({ "size": 42, "bytes": 32_500, "usage": 41_000 }),
         "getpeerinfo" => Value::Array(
             (0..8)

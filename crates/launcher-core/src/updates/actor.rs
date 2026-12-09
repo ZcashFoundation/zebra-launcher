@@ -1424,8 +1424,8 @@ mod tests {
         }
     }
 
-    fn stats_with_eos(days: u64) -> NodeStats {
-        NodeStats {
+    fn stats_with_eos(days: u64) -> Box<NodeStats> {
+        Box::new(NodeStats {
             best: None,
             height: 1,
             estimated_height: 1,
@@ -1435,12 +1435,14 @@ mod tests {
             chain: "main".into(),
             zebrad_version: "4.0.0".into(),
             last_error: None,
+            warning: None,
+            ready: None,
             eos: Some(EosInfo {
                 block_height: 9,
                 estimated_time: SystemTime::now() + DAY * days as u32,
             }),
             updated_at: SystemTime::now(),
-        }
+        })
     }
 
     async fn wait_for(
