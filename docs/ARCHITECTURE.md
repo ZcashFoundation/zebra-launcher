@@ -280,6 +280,7 @@ Events carry changes the UI did not ask for:
 | `tick` | `Tick {at_ms, nodes, machine, zeal}` | every 5 s while the page is shown, with what changed since the previous tick, and none when nothing did; with every value at once each time the page is said to be shown |
 | `herd` | one network's `HerdView` | whenever it changes, at most once a second per network; a change while the page is hidden waits, and the latest goes out at once on show |
 | `update_info`, `update_state`, `update_health_failed` | `UpdateInfo`, its `UpdateState`, an `UpdateHealthFailure` | every `UpdateInfo` change; its state when that changed; an update that did not come back healthy |
+| `window_shown` | a `bool` | Zeal itself hid (`false`) or showed (`true`) its window, which a webview may not report to the page (below) |
 
 A tick (`launcher_core::tick`) carries, for each node whose values changed, a `NodeTick`
 with its id and each of `stats` (`Option<NodeStats>`, the RPC polls), `details`
@@ -312,7 +313,9 @@ A hidden page shows nothing, so the ticks and the herd events wait while it is h
 with `set_ui_visible` on each `visibilitychange` and once at startup, one call at a time so
 two cannot arrive out of order. Zeal sets it too when it hides its window (to the tray, or
 for the startup error) and shows it (`show_main_window`: the tray's Show, a second launch,
-the macOS dock), since a webview may not report that. While hidden, `tick::emit_every`
+the macOS dock), since a webview may not report that, and tells the UI with the
+`window_shown` event: `AppState.shown`, which gates what the UI asks for on a timer, is false
+while either the page or Zeal says hidden. While hidden, `tick::emit_every`
 builds nothing. Each time the page is said to be shown, even when it already was, a tick
 with every current value goes out at once and the 5 s interval starts again from it, so the
 UI's call at startup brings every value, Zeal's row included, which has no snapshot
@@ -830,7 +833,8 @@ holds. `activity.rs` is the activity row: Recent problems and This run (views fr
 connected peers and the handshake and obsolete-peer counters from the metrics. The table and
 the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
 page asks for it with `get_node_peers` at once and every 15 s (`PEERS_INTERVAL`) while it is
-the shown tab, the window is visible (`AppState.shown`, from `visibilitychange`) and the node
+the shown tab, the window is visible (`AppState.shown`, from `visibilitychange` and
+`window_shown`) and the node
 is `Running` and has answered in this run (it has statistics), one ask at a time per node
 (a node selected again while its ask is out gets no second one), each list filed as of the
 time it was asked for. A list that lands once the node no longer runs is

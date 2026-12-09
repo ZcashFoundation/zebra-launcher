@@ -66,6 +66,11 @@ pub mod events {
     /// One network's [`HerdView`](crate::herd::HerdView), whenever it changes and at most
     /// once a second per network. Not about one node: the value alone.
     pub const HERD: &str = "herd";
+    /// Zeal itself hid (`false`) or showed (`true`) its window: to the tray, for the startup
+    /// error, or from the tray, a second launch or the macOS dock. A webview may not report
+    /// that to the page as a `visibilitychange`, so the UI stops what it asks for on a timer
+    /// on this too. Not about one node: a `bool`.
+    pub const WINDOW_SHOWN: &str = "window_shown";
 }
 
 /// A location the `open_path` command opens with the system's default

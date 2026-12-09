@@ -266,6 +266,19 @@ pub async fn on_herd(
     Ok(tauri::listen(events::HERD, on_view, on_error).await?)
 }
 
+/// Calls `on_shown` with every `window_shown` event: Zeal itself hid (`false`) or showed
+/// (`true`) its window, which a webview may not report to the page. The mock's window is the
+/// browser tab, whose `visibilitychange` says it all, so it sends none.
+pub async fn on_window_shown(
+    on_shown: impl Fn(bool) + 'static,
+    on_error: impl Fn(String) + 'static,
+) -> ApiResult<()> {
+    if !is_tauri() {
+        return Ok(());
+    }
+    Ok(tauri::listen(events::WINDOW_SHOWN, on_shown, on_error).await?)
+}
+
 /// Each network's herd now, Mainnet first.
 pub async fn get_herd() -> ApiResult<Vec<HerdView>> {
     if !is_tauri() {

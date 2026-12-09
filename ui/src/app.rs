@@ -233,8 +233,9 @@ pub struct AppState {
     /// Ticks every second, for countdowns and "5 s ago" texts; stands still while the page is
     /// hidden, and shown again until the tick it asks for lands ([`PageClock`]).
     pub now: RwSignal<SystemTime>,
-    /// Whether the page is shown: `document.hidden` is false, so the window is neither
-    /// minimized nor hidden to the tray. What the UI asks for on a timer it asks only then.
+    /// Whether the page is shown: `document.hidden` is false and Zeal has not hidden its window
+    /// itself, so the window is neither minimized nor hidden to the tray ([`ShownReports`]).
+    /// What the UI asks for on a timer it asks only then.
     pub shown: RwSignal<bool>,
     /// The last error from loading or subscribing, shown under the header.
     pub backend_error: RwSignal<Option<String>>,
@@ -647,6 +648,45 @@ fn page_hidden() -> bool {
         .is_some_and(|document| document.hidden())
 }
 
+/// Keeps [`AppState::shown`] from the two reports of whether the page is shown: its
+/// `visibilitychange` (`document.hidden`), and Zeal's own hides and shows of its window (the
+/// `window_shown` event), which a webview may not report to the page. Hidden by either, the
+/// page is hidden.
+#[derive(Clone, Copy)]
+struct ShownReports {
+    shown: RwSignal<bool>,
+    /// Zeal hid its window and has not shown it since.
+    hidden_by_zeal: StoredValue<bool>,
+}
+
+impl ShownReports {
+    fn new(shown: RwSignal<bool>) -> Self {
+        ShownReports {
+            shown,
+            hidden_by_zeal: StoredValue::new(false),
+        }
+    }
+
+    /// A `visibilitychange`: the page's `document.hidden` is `page_hidden`.
+    fn page(self, page_hidden: bool) {
+        self.set(page_hidden, self.hidden_by_zeal.get_value());
+    }
+
+    /// A `window_shown` event: Zeal showed (`true`) or hid its window; the page's
+    /// `document.hidden` is `page_hidden`.
+    fn window(self, shown: bool, page_hidden: bool) {
+        self.hidden_by_zeal.set_value(!shown);
+        self.set(page_hidden, !shown);
+    }
+
+    fn set(self, page_hidden: bool, hidden_by_zeal: bool) {
+        let shown = !page_hidden && !hidden_by_zeal;
+        if self.shown.get_untracked() != shown {
+            self.shown.set(shown);
+        }
+    }
+}
+
 /// Tells the backend whether the page is shown (`set_ui_visible`), one call at a time, so two
 /// calls cannot reach it out of order and leave it thinking a shown page is hidden.
 #[derive(Clone, Copy)]
@@ -875,12 +915,21 @@ pub fn App() -> impl IntoView {
         Duration::from_secs(1),
     );
     let reports = VisibilityReports::new();
+    let shown = ShownReports::new(state.shown);
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
         page_clock.changed(page_hidden(), clock::now());
-        state.shown.set(!page_hidden());
+        shown.page(page_hidden());
         reports.send(state);
     });
     on_cleanup(move || visibility.remove());
+    spawn_local(async move {
+        let result = api::on_window_shown(
+            move |window_shown| shown.window(window_shown, page_hidden()),
+            state.payload_error(),
+        )
+        .await;
+        state.report("Listening for the window's hides and shows", result);
+    });
 
     // Every node's events and the ticks are listened to before any snapshot is read: the node
     // list (with its own snapshot, see `subscribe_then_fetch`), each node's status, and the
@@ -1336,6 +1385,41 @@ mod tests {
             clock.changed(true, at(500_400));
             clock.ticked(true, at(505_000));
             assert_eq!(now.get_untracked(), at(500_000));
+        });
+    }
+
+    /// Review of 592be95: with `close_to_tray`, closing the window hides it, and a webview
+    /// that sends no `visibilitychange` for that left `AppState.shown` true, so the Dashboard
+    /// kept asking for peers every 15 s while Zeal sat in the tray. Zeal's own hide now hides
+    /// the page too.
+    #[test]
+    fn a_window_zeal_hid_is_hidden_whatever_the_page_says() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let shown = RwSignal::new(true);
+            let reports = ShownReports::new(shown);
+            // Hidden to the tray, with no `visibilitychange`; shown again from the tray.
+            reports.window(false, false);
+            assert!(!shown.get_untracked());
+            reports.window(true, false);
+            assert!(shown.get_untracked());
+            // Minimized: the page's report alone.
+            reports.page(true);
+            assert!(!shown.get_untracked());
+            reports.page(false);
+            assert!(shown.get_untracked());
+            // A webview that reports the hide too, and the show after Zeal's event or before.
+            reports.page(true);
+            reports.window(false, true);
+            reports.window(true, true);
+            assert!(!shown.get_untracked(), "the page is still hidden");
+            reports.page(false);
+            assert!(shown.get_untracked());
+            reports.window(false, false);
+            reports.page(false);
+            assert!(!shown.get_untracked(), "Zeal has not shown it yet");
+            reports.window(true, false);
+            assert!(shown.get_untracked());
         });
     }
 

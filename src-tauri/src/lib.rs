@@ -158,10 +158,15 @@ pub(crate) fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
 }
 
 /// Notes that Zeal itself showed or hid the main window, for the ticks and
-/// the herd events ([`Visibility`]): a webview may not report it to the UI.
+/// the herd events ([`Visibility`]), and tells the UI ([`events::WINDOW_SHOWN`]),
+/// whose own asks on a timer (the Dashboard's peer lists) wait while it is
+/// hidden: a webview may not report it to the page.
 pub(crate) fn window_shown<R: tauri::Runtime>(app: &AppHandle<R>, shown: bool) {
     if let Some(visibility) = app.try_state::<Visibility>() {
         visibility.set(shown);
+    }
+    if let Err(err) = app.emit(events::WINDOW_SHOWN, shown) {
+        tracing::warn!(%err, "could not emit window_shown");
     }
 }
 
