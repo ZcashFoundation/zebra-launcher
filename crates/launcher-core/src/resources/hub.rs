@@ -55,7 +55,7 @@ use tokio::{
 };
 
 use super::{Denied, Identity, Reader, TreeReading, TreeRequest, fold::Fold, log_denied, platform};
-use crate::{nodes::NodeSpec, process::TreeProbe};
+use crate::{log_span, nodes::NodeSpec, process::TreeProbe};
 
 /// Every how many ticks the hub asks for the open files: every 30 s at the 5 s interval.
 /// Listing a member's `fd` folder reads an entry per open file, and the count moves slowly.
@@ -281,7 +281,7 @@ fn next_wake(nodes: &mut [Node]) -> impl Future<Output = (usize, Wake)> + '_ {
 /// The span of a line about a node, built from its spec as it is now.
 fn node_span(spec: &watch::Receiver<NodeSpec>) -> tracing::Span {
     let id = spec.borrow().id.clone();
-    tracing::info_span!("node", node = %id)
+    log_span::node_span(&id)
 }
 
 /// The pids of the processes Zeal started for the nodes: each node's run, and the run its

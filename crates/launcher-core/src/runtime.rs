@@ -9,9 +9,10 @@ use tokio::sync::watch;
 
 use crate::{
     config,
+    log_span::{self, LogSpan},
     logfile::RotatingLogConfig,
     metrics::poller::MetricsPoller,
-    monitor::{Monitor, MonitorOutput},
+    monitor::{Monitor, MonitorConfig, MonitorOutput},
     nodes::NodeSpec,
     paths::Paths,
     process::ZebradCommand,
@@ -69,9 +70,10 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 /// node on `hub`, which reads the process tree of each of the supervisor's
 /// runs. Fails only when the supervisor cannot start.
 ///
-/// The actors run in the node's span, so what they log goes to this node's
-/// log only, not to every node's. The hub builds that span from `spec` each
-/// time it logs, so its lines name the node's id as it is then.
+/// The actors log in the node's span, so what they log goes to this node's
+/// log only, not to every node's. Each of them, and the hub, builds that span
+/// from `spec` when the node's id changed, so its lines name the node's id
+/// as it is then: the first run renames the first node and keeps its runtime.
 pub fn spawn(
     config: &RegistryConfig,
     hub: &HubHandle,
@@ -79,8 +81,9 @@ pub fn spawn(
     listeners: watch::Receiver<Vec<Listener>>,
 ) -> io::Result<NodeActors> {
     let current = spec.borrow().clone();
-    let span = tracing::info_span!("node", node = %current.id);
-    let _entered = span.enter();
+    // What is logged before this returns is about the node as it is now.
+    let _entered = log_span::node_span(&current.id).entered();
+    let log_span = LogSpan::Node(spec.clone());
     let node = current.paths(&config.paths);
     let zebrad = config.zebrad_for(&current.program)?;
     let command = ZebradCommand::new(zebrad, node.zebrad_config());
@@ -89,17 +92,19 @@ pub fn spawn(
     supervisor_config.pidfile = Some(node.pidfile());
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));
     supervisor_config.listeners = listeners;
+    supervisor_config.log_span = log_span.clone();
     if let Some(customize) = &config.customize {
         customize(&current, &mut supervisor_config);
     }
     let supervisor = supervisor::spawn(supervisor_config)?;
 
-    let MonitorOutput { stats, details } = Monitor::spawn(
+    let MonitorOutput { stats, details } = Monitor::spawn_in(
         supervisor.watch_status(),
-        node.rpc_cookie_file(),
-        config.monitor_interval,
+        MonitorConfig::new(node.rpc_cookie_file(), config.monitor_interval),
+        log_span.clone(),
     );
-    let metrics = MetricsPoller::spawn_with(supervisor.watch_status(), config.metrics_interval);
+    let metrics =
+        MetricsPoller::spawn_in(supervisor.watch_status(), config.metrics_interval, log_span);
     let resources = hub.track(spec, supervisor.watch_probe());
     Ok(NodeActors {
         supervisor,
@@ -118,7 +123,7 @@ mod tests {
         sync::Arc,
     };
 
-    use launcher_types::{LogLevel, Network, Phase, Status};
+    use launcher_types::{LogLevel, Network, NodeId, Phase, Status};
     use tokio::sync::mpsc;
     use tracing::{
         Event, Subscriber,
@@ -132,7 +137,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{monitor::MonitorConfig, resources};
+    use crate::resources;
 
     /// An event: its message and the node of the span it is in, if any.
     #[derive(Debug)]
@@ -217,9 +222,11 @@ mod tests {
     }
 
     /// With several nodes, a warning that is not in its node's span goes to
-    /// every node's log, and none of these warnings names the node.
+    /// every node's log, and none of these warnings names the node. The
+    /// span names the node's id as it is when they log: the first run renames
+    /// the first node and keeps its runtime (bugs-deferred row 22).
     #[tokio::test]
-    async fn the_supervisor_and_its_log_writer_log_in_the_node_span() {
+    async fn the_supervisor_and_its_log_writer_log_in_the_span_of_the_nodes_id_now() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = Paths::under(dir.path().join("app"));
         let mut config = RegistryConfig::new(paths, dir.path().join("no-zebrad"));
@@ -246,13 +253,16 @@ mod tests {
             tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
         let (_listeners, listeners) = watch::channel(Vec::new());
         let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
-        let actors =
-            spawn(&config, &hub, watch::channel(spec.clone()).1, listeners).expect("spawn");
+        let (spec_tx, spec_rx) = watch::channel(spec.clone());
+        let actors = spawn(&config, &hub, spec_rx, listeners).expect("spawn");
+        spec_tx.send_replace(NodeSpec {
+            id: NodeId::new("zebrad-testnet").expect("a valid id"),
+            ..spec
+        });
         let _ = actors.supervisor.start().await;
         actors.supervisor.note(LogLevel::Info, "test", "one");
         actors.supervisor.note(LogLevel::Info, "test", "two");
 
-        let id = spec.id.to_string();
         for seen in wait_for(
             &mut events,
             &[
@@ -262,7 +272,7 @@ mod tests {
         )
         .await
         {
-            assert_eq!(seen.node.as_deref(), Some(id.as_str()), "{seen:?}");
+            assert_eq!(seen.node.as_deref(), Some("zebrad-testnet"), "{seen:?}");
         }
     }
 
@@ -297,6 +307,48 @@ mod tests {
         .await
         {
             assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
+        }
+    }
+
+    /// Given the node's spec, as [`spawn`] gives it, the RPC monitor and the
+    /// metrics poller log in the span of the node's id as it is when they
+    /// log: the first run renames the first node and keeps its runtime
+    /// (bugs-deferred row 22).
+    #[tokio::test]
+    async fn the_monitor_and_the_metrics_poller_log_under_a_renamed_nodes_new_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let _default =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
+        let (_status, status) = watch::channel(Status {
+            phase: Phase::Running,
+            rpc_addr: Some(closed_port()),
+            metrics_addr: Some(closed_port()),
+            ..Status::default()
+        });
+        let first = NodeSpec::first(Network::Mainnet);
+        let (spec_tx, spec) = watch::channel(first.clone());
+        let interval = Duration::from_millis(10);
+        let _stats = Monitor::spawn_in(
+            status.clone(),
+            MonitorConfig::new(dir.path().join(".cookie"), interval),
+            LogSpan::Node(spec.clone()),
+        );
+        let _metrics = MetricsPoller::spawn_in(status, interval, LogSpan::Node(spec));
+        let needles = ["polling zebrad failed", "reading zebrad's metrics failed"];
+        for seen in wait_for(&mut events, &needles).await {
+            assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
+        }
+
+        spec_tx.send_replace(NodeSpec {
+            id: NodeId::new("zebrad-testnet").expect("a valid id"),
+            ..first
+        });
+        // The runtime has one thread, and nothing ran since the last await:
+        // every queued event is from before the rename.
+        while events.try_recv().is_ok() {}
+        for seen in wait_for(&mut events, &needles).await {
+            assert_eq!(seen.node.as_deref(), Some("zebrad-testnet"), "{seen:?}");
         }
     }
 }

@@ -20,6 +20,8 @@ use std::{
 
 use launcher_types::LogStream;
 
+use crate::log_span::LogSpan;
+
 /// Where and how large the log file may grow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotatingLogConfig {
@@ -51,9 +53,9 @@ pub struct LogFileWriter {
 
 impl LogFileWriter {
     /// Opens (or creates) the log file and starts the writer thread, which
-    /// logs to the current subscriber inside the span that is current here.
-    pub fn spawn(config: RotatingLogConfig) -> io::Result<Self> {
-        Self::spawn_with(config, 4096, || {})
+    /// logs to the current subscriber in `span`, resolved here.
+    pub fn spawn(config: RotatingLogConfig, span: LogSpan) -> io::Result<Self> {
+        Self::spawn_with(config, span, 4096, || {})
     }
 
     /// [`Self::spawn`] with a queue of `capacity` lines, running `before`
@@ -61,23 +63,26 @@ impl LogFileWriter {
     /// writer there).
     fn spawn_with(
         config: RotatingLogConfig,
+        span: LogSpan,
         capacity: usize,
         before: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         let mut file = RotatingFile::open(config)?;
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
         let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
-        let span = tracing::Span::current();
+        let mut span = span.here();
         thread::Builder::new()
             .name("zebrad-log-writer".into())
             .spawn(move || {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
-                let _span = span.entered();
                 before();
                 let mut failures = FailureStreak::default();
                 // The loop ends when every sender is dropped.
                 while let Ok(line) = rx.recv() {
-                    failures.observe(file.write_line(&line));
+                    let written = file.write_line(&line);
+                    // The span as it is now: a renamed node's lines name its new id.
+                    let _span = span.get().enter();
+                    failures.observe(written);
                 }
                 let _ = file.flush();
             })?;
@@ -769,7 +774,7 @@ mod tests {
         let (open_gate, gate) = mpsc::channel::<()>();
         // Room for one line, and the writer waits for the gate: the first
         // line is queued and the other nine are dropped.
-        let writer = LogFileWriter::spawn_with(config.clone(), 1, move || {
+        let writer = LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 1, move || {
             let _ = gate.recv();
         })
         .expect("spawn");
@@ -804,7 +809,7 @@ mod tests {
     fn writer_thread_persists_lines_and_marks_streams() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = RotatingLogConfig::new(dir.path().join("logs").join("zebrad.log"));
-        let writer = LogFileWriter::spawn(config.clone()).expect("spawn");
+        let writer = LogFileWriter::spawn(config.clone(), LogSpan::Current).expect("spawn");
         writer.write_line(LogStream::Stdout, "hello");
         writer.write_line(LogStream::Stderr, "oops");
         writer.write_line(LogStream::Launcher, "note");

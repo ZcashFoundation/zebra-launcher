@@ -14,6 +14,7 @@ mod fsutil;
 pub mod gates;
 pub mod herd;
 pub mod instance;
+pub mod log_span;
 pub mod logfile;
 pub mod logs;
 pub mod metrics;

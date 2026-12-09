@@ -222,7 +222,7 @@ impl Actor {
         // lines stay in memory, and the first one says why.
         let (log_file, unopened) = match &config.log_file {
             None => (None, None),
-            Some(log) => match LogFileWriter::spawn(log.clone()) {
+            Some(log) => match LogFileWriter::spawn(log.clone(), config.log_span.clone()) {
                 Ok(writer) => (Some(writer), None),
                 Err(err) => {
                     tracing::warn!(%err, path = %log.path.display(), "could not open the zebrad log file");

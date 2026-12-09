@@ -17,9 +17,11 @@ use launcher_types::{
     EosInfo, NodeDetails, NodeStats, PeerInfo, Phase, Status, ValuePool, herd::BlockRef,
 };
 use tokio::sync::watch;
-use tracing::Instrument;
 
-use crate::rpc::{RpcClient, RpcError, active_upgrade, zat_to_zec};
+use crate::{
+    log_span::LogSpan,
+    rpc::{RpcClient, RpcError, active_upgrade, zat_to_zec},
+};
 
 /// The default polling interval.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
@@ -100,13 +102,26 @@ impl Monitor {
     /// Like [`Monitor::spawn`], with every parameter configurable. The task
     /// logs inside the span that is current here.
     pub fn spawn_with(status: watch::Receiver<Status>, config: MonitorConfig) -> MonitorOutput {
+        Self::spawn_in(status, config, LogSpan::Current)
+    }
+
+    /// Like [`Monitor::spawn_with`], logging in `span`: a node's runtime
+    /// gives the node's spec, so the lines of a renamed node name its new id.
+    pub fn spawn_in(
+        status: watch::Receiver<Status>,
+        config: MonitorConfig,
+        span: LogSpan,
+    ) -> MonitorOutput {
         let (stats_tx, stats) = watch::channel(None);
         let (details_tx, details) = watch::channel(None);
         let outputs = Outputs {
             stats: stats_tx,
             details: details_tx,
         };
-        tokio::spawn(run(status, config, outputs, RpcClient::new).in_current_span());
+        tokio::spawn(
+            span.here()
+                .instrument(run(status, config, outputs, RpcClient::new)),
+        );
         MonitorOutput { stats, details }
     }
 }

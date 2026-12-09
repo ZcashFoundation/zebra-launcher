@@ -468,10 +468,12 @@ impl HubHandle {
      receiver closes, and a later `track` returns a closed receiver.
 7. **Drop.** A node is dropped when its probe's sender (its supervisor) closes, or when
    every receiver of its samples is gone. The hub ends when no handle and no node are left.
-8. **Logs.** What the hub logs about a node goes in `info_span!("node", node = %id)`, built
-   when it logs from the node's spec watch as it is then. A node that the first run's
-   network switch renames (bugs-deferred row 21) logs under its new id; the registry's
-   `a_renamed_first_nodes_resource_warnings_name_its_new_id` checks it. Zeal's own lines go
+8. **Logs.** What the hub logs about a node goes in the node's span
+   (`log_span::node_span(id)`, `info_span!("node", node = %id)` with no parent), built when
+   it logs from the node's spec watch as it is then. A node that the first run's network
+   switch renames (bugs-deferred row 21) logs under its new id; the registry's
+   `a_renamed_first_nodes_resource_warnings_name_its_new_id` checks it. The node's other
+   actors follow its spec the same way (docs/ARCHITECTURE.md, "Launcher lines"). Zeal's own lines go
    in no span, so they reach the launcher's log. The hub logs in no span of its caller.
 
 **One task for all nodes.** The actor waits on each node's probe, and on the receivers of

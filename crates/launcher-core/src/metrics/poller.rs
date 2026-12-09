@@ -16,9 +16,9 @@ use std::{
 
 use launcher_types::{MetricsSnapshot, Phase, Status};
 use tokio::sync::watch;
-use tracing::Instrument;
 
 use super::{ParseError, parse};
+use crate::log_span::LogSpan;
 
 /// The default polling interval.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
@@ -57,8 +57,19 @@ impl MetricsPoller {
         status: watch::Receiver<Status>,
         interval: Duration,
     ) -> watch::Receiver<Option<MetricsSnapshot>> {
+        Self::spawn_in(status, interval, LogSpan::Current)
+    }
+
+    /// Like [`MetricsPoller::spawn_with`], logging in `span`: a node's
+    /// runtime gives the node's spec, so the lines of a renamed node name its
+    /// new id.
+    pub fn spawn_in(
+        status: watch::Receiver<Status>,
+        interval: Duration,
+        span: LogSpan,
+    ) -> watch::Receiver<Option<MetricsSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        tokio::spawn(run(status, interval, tx).in_current_span());
+        tokio::spawn(span.here().instrument(run(status, interval, tx)));
         rx
     }
 }

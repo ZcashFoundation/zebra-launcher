@@ -1758,43 +1758,64 @@ impl resources::Reader for Unreadable {
     }
 }
 
-/// Sends, for each warning from `launcher_core::resources`, the `node` field of the innermost
-/// span in its scope that has one: how the app's log routing (`src-tauri/src/logging.rs`) finds
-/// the node a line is about.
-struct ResourceWarnings(mpsc::UnboundedSender<Option<String>>);
+/// A warning: its message, and the `node` field of the innermost span in its scope that has
+/// one.
+#[derive(Debug)]
+struct Warning {
+    message: String,
+    node: Option<String>,
+}
+
+/// Sends each warning from a target under `target`, with its node found the way the app's log
+/// routing (`src-tauri/src/logging.rs`) finds the node a line is about.
+struct Warnings {
+    target: &'static str,
+    tx: mpsc::UnboundedSender<Warning>,
+}
 
 /// A span's `node` field.
 struct NodeField(String);
 
+/// The `node` and `message` fields of a span or an event.
 #[derive(Default)]
-struct NodeVisitor(Option<String>);
+struct FieldVisitor {
+    node: Option<String>,
+    message: Option<String>,
+}
 
-impl Visit for NodeVisitor {
+impl Visit for FieldVisitor {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "node" {
-            self.0 = Some(format!("{value:?}"));
+        match field.name() {
+            "node" => self.node = Some(format!("{value:?}")),
+            "message" => self.message = Some(format!("{value:?}")),
+            _ => {}
         }
     }
 }
 
-impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for ResourceWarnings {
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Warnings {
     fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-        let mut node = NodeVisitor::default();
-        attrs.record(&mut node);
-        if let (Some(node), Some(span)) = (node.0, ctx.span(id)) {
+        let mut fields = FieldVisitor::default();
+        attrs.record(&mut fields);
+        if let (Some(node), Some(span)) = (fields.node, ctx.span(id)) {
             span.extensions_mut().insert(NodeField(node));
         }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
-        if *meta.level() != Level::WARN || !meta.target().starts_with("launcher_core::resources") {
+        if *meta.level() != Level::WARN || !meta.target().starts_with(self.target) {
             return;
         }
+        let mut fields = FieldVisitor::default();
+        event.record(&mut fields);
         let node = ctx.event_scope(event).and_then(|mut scope| {
             scope.find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
         });
-        let _ = self.0.send(node);
+        let _ = self.tx.send(Warning {
+            message: fields.message.unwrap_or_default(),
+            node,
+        });
     }
 }
 
@@ -1807,7 +1828,10 @@ async fn a_renamed_first_nodes_resource_warnings_name_its_new_id() {
     // The runtime has one thread, so this subscriber sees what every task logs.
     let (tx, mut warnings) = mpsc::unbounded_channel();
     let _default =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(ResourceWarnings(tx)));
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings {
+            target: "launcher_core::resources",
+            tx,
+        }));
     let fx = fixture_from(false, |paths| {
         let mut config = config(paths, nothing_in_use);
         config.reader = Arc::new(Unreadable);
@@ -1851,10 +1875,12 @@ async fn a_renamed_first_nodes_resource_warnings_name_its_new_id() {
                 .expect("the start is sent"),
         );
         if let Ok(warning) = tokio::time::timeout(Duration::from_secs(10), warnings.recv()).await {
-            seen.push(warning.expect("the layer is alive"));
+            seen.push(warning.expect("the layer is alive").node);
         }
         within(node.supervisor.stop()).await.expect("stop");
-        seen.extend(std::iter::from_fn(|| warnings.try_recv().ok()));
+        seen.extend(std::iter::from_fn(|| {
+            warnings.try_recv().ok().map(|w| w.node)
+        }));
         if seen.iter().any(Option::is_some) {
             break;
         }
@@ -1865,6 +1891,88 @@ async fn a_renamed_first_nodes_resource_warnings_name_its_new_id() {
         !seen.contains(&Some("zebrad-mainnet".to_owned())),
         "a warning names the node's old id: {seen:?}"
     );
+    within(fx.registry.shutdown()).await;
+}
+
+/// bugs-deferred row 22: the rename of row 21 keeps the node's supervisor, the supervisor's
+/// log-file writer, its RPC monitor and its metrics poller too. What they log then names
+/// zebrad-testnet: the app routes a line naming zebrad-mainnet to no node, so it never
+/// reaches the renamed node's log, and once a Mainnet node is added under that id it lands in
+/// that node's log and counts as its problem.
+#[tokio::test]
+async fn a_renamed_first_nodes_supervisor_warnings_name_its_new_id() {
+    // The runtime has one thread, so this subscriber sees what every task logs.
+    let (tx, mut warnings) = mpsc::unbounded_channel();
+    let _default =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(Warnings {
+            target: "launcher_core::supervisor",
+            tx,
+        }));
+    // A pid file that is a directory can be neither read nor written nor removed: each start
+    // and stop warns.
+    let files = tempfile::tempdir().expect("tempdir");
+    let pidfile = files.path().join("pid");
+    fs::create_dir(&pidfile).expect("mkdir");
+    let fx = fixture_from(false, move |paths| {
+        let mut config = config(paths, nothing_in_use);
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            // Testnet's default ports may be another program's: the fake waits before it binds
+            // any, and the supervisor checks none.
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "60000".into()));
+            supervisor.listeners = watch::channel(Vec::new()).1;
+            supervisor.pidfile = Some(pidfile.clone());
+        }));
+        config
+    })
+    .await;
+    let first = fx.registry.first().expect("the first node");
+    assert_eq!(first.id.as_str(), "zebrad-mainnet");
+    let to_testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    let info = within(fx.registry.update(&first.id, to_testnet))
+        .await
+        .expect("the first run picks Testnet");
+    assert_eq!(info.id.as_str(), "zebrad-testnet");
+    let node = fx.registry.node(&info.id).expect("the new id");
+
+    // As in the test above: the interest cache is rebuilt, and up to 3 runs are tried.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        tracing::callsite::rebuild_interest_cache();
+        // The fake waits, so the run never reaches Running: the start is sent, not awaited.
+        drop(
+            within(node.supervisor.send_start(StartOptions::default()))
+                .await
+                .expect("the start is sent"),
+        );
+        if let Ok(warning) = tokio::time::timeout(Duration::from_secs(10), warnings.recv()).await {
+            seen.push(warning.expect("the layer is alive"));
+        }
+        within(node.supervisor.stop()).await.expect("stop");
+        seen.extend(std::iter::from_fn(|| warnings.try_recv().ok()));
+        if seen.iter().any(|w| w.message.contains("pid file")) {
+            break;
+        }
+    }
+    assert!(
+        seen.iter()
+            .any(|w| w.message.contains("could not read the zebrad pid file")),
+        "{seen:?}"
+    );
+    for warning in &seen {
+        assert_eq!(
+            warning.node.as_deref(),
+            Some("zebrad-testnet"),
+            "a warning names the node's old id, or none: {seen:?}"
+        );
+    }
     within(fx.registry.shutdown()).await;
 }
 

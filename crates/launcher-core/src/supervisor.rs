@@ -34,9 +34,9 @@ use std::{
 
 use launcher_types::{ExitInfo, LogLevel, LogLine, PortRole, Status};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tracing::Instrument;
 
 use crate::{
+    log_span::LogSpan,
     logfile::RotatingLogConfig,
     pidfile::StaleProcess,
     policy::RestartPolicy,
@@ -87,6 +87,10 @@ pub struct SupervisorConfig {
     /// backstop: the check binds each address briefly ([`addr_in_use`]),
     /// which some systems allow even while another program listens there.
     pub listeners: watch::Receiver<Vec<Listener>>,
+    /// Where the actor and its log-file writer log. By default the span
+    /// current at [`spawn`]; a node's runtime gives the node's spec, so the
+    /// lines of a renamed node name its new id.
+    pub log_span: LogSpan,
 }
 
 /// An address zebrad will listen on ([`SupervisorConfig::listeners`]).
@@ -126,7 +130,8 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), 10 000 lines of history, the default
-    /// restart policy, no pid file, no log file and no listeners to check.
+    /// restart policy, no pid file, no log file, no listeners to check, and
+    /// logs in the span current at [`spawn`].
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
@@ -138,6 +143,7 @@ impl SupervisorConfig {
             pidfile: None,
             log_file: None,
             listeners: watch::channel(Vec::new()).1,
+            log_span: LogSpan::Current,
         }
     }
 }
@@ -240,8 +246,8 @@ pub struct SupervisorHandle {
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
-/// The actor and its log-file writer log inside the span that is current
-/// here, so a node's supervisor started in the node's span logs to that node.
+/// The actor and its log-file writer log in [`SupervisorConfig::log_span`],
+/// so a node's supervisor logs to that node.
 ///
 /// zebrad is not started until [`SupervisorHandle::start`] is called.
 pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
@@ -252,8 +258,11 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
     });
     let (probe_tx, probe_rx) = watch::channel(None);
     let stop_grace = config.stop_grace;
-    let actor = actor::Actor::new(config, cmd_rx, status_tx, probe_tx)?;
-    tokio::spawn(actor.run().in_current_span());
+    let mut span = config.log_span.clone().here();
+    let actor = span
+        .get()
+        .in_scope(|| actor::Actor::new(config, cmd_rx, status_tx, probe_tx))?;
+    tokio::spawn(span.instrument(actor.run()));
     Ok(SupervisorHandle {
         cmd: cmd_tx,
         status: status_rx,
