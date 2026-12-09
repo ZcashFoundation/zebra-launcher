@@ -1,10 +1,13 @@
-//! The mock's metrics page: a snapshot every 10 s with plausible, moving values for every
-//! series the dashboard reads, derived from the node statistics so the two agree. Names are
-//! the wire names (underscores); zebrad labels the `zcash_*` gauges with the network.
+//! The mock's metrics page: a snapshot every [`METRICS_INTERVAL`], as the backend reads it,
+//! with plausible, moving values for every series the dashboard reads, derived from the node
+//! statistics so the two agree. Names are the wire names (underscores); zebrad labels the
+//! `zcash_*` gauges with the network.
 
 use std::time::SystemTime;
 
-use launcher_types::{MetricFamily, MetricKind, MetricSample, MetricsSnapshot, NodeStats};
+use launcher_types::{
+    MetricFamily, MetricKind, MetricSample, MetricsSnapshot, NodeStats, metrics::METRICS_INTERVAL,
+};
 use leptos::prelude::*;
 
 use super::{Scenario, mock};
@@ -18,7 +21,8 @@ const REFUSED_PEER_VERSION: f64 = 170_100.0;
 /// What the snapshot is built from.
 pub(super) struct MetricsInput<'a> {
     pub stats: &'a NodeStats,
-    /// Metrics ticks since the launcher opened (one per 10 s), for the moving values.
+    /// Metrics ticks since the launcher opened (one per [`METRICS_INTERVAL`]), for the moving
+    /// values.
     pub tick: u64,
     /// The height the current run started at: zebrad's counters begin at zero with each run.
     pub run_height_base: u64,
@@ -71,7 +75,11 @@ fn labelled_counter(name: &str, samples: &[(&[(&str, &str)], f64)]) -> MetricFam
 /// A snapshot derived from the mock's node statistics.
 pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
     let stats = input.stats;
+    // A tick count stays far below 2^53, so the cast is exact.
     let tick = input.tick as f64;
+    // Seconds since the launcher opened: the counters grow by the second, whatever the
+    // interval.
+    let secs = tick * METRICS_INTERVAL.as_secs_f64();
     let height = stats.height as f64;
     let behind = stats.estimated_height.saturating_sub(stats.height) as f64;
     let verified_this_run = stats.height.saturating_sub(input.run_height_base) as f64;
@@ -112,11 +120,11 @@ pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
             gauge("state_memory_chain_count", 1.0),
             gauge(
                 "zebra_state_rocksdb_total_disk_size_bytes",
-                input.state_bytes as f64 + tick * 25_000_000.0,
+                input.state_bytes as f64 + secs * 2_500_000.0,
             ),
             gauge(
                 "zebra_state_rocksdb_live_data_size_bytes",
-                input.state_bytes as f64 + tick * 24_500_000.0,
+                input.state_bytes as f64 + secs * 2_450_000.0,
             ),
             gauge(
                 "zebra_state_rocksdb_total_memory_size_bytes",
@@ -148,22 +156,22 @@ pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
             // About 1.2 MB/s in and 0.3 MB/s out while syncing, with some unevenness.
             counter(
                 "zcash_net_in_bytes_total",
-                tick * 12_000_000.0 + (tick % 4.0) * 900_000.0,
+                secs * 1_200_000.0 + (tick % 4.0) * 900_000.0,
             ),
             counter(
                 "zcash_net_out_bytes_total",
-                tick * 3_000_000.0 + (tick % 3.0) * 200_000.0,
+                secs * 300_000.0 + (tick % 3.0) * 200_000.0,
             ),
-            counter("zcash_net_in_messages", tick * 2_400.0),
-            counter("zcash_net_out_messages", tick * 1_900.0),
+            counter("zcash_net_in_messages", secs * 240.0),
+            counter("zcash_net_out_messages", secs * 190.0),
             labelled_counter(
                 "zcash_net_peer_handshake_failures_total",
                 &[
-                    (&[("reason", "timeout")], 2.0 + (tick / 50.0).floor()),
+                    (&[("reason", "timeout")], 2.0 + (secs / 500.0).floor()),
                     (&[("reason", "connection_closed")], 1.0),
                 ],
             ),
-            counter("rpc_requests_total", tick * 4.0 + 4.0),
+            counter("rpc_requests_total", secs * 0.4 + 4.0),
             counter("rpc_errors_total", 0.0),
         ],
     };
@@ -220,7 +228,7 @@ mod tests {
             run_height_base: 2_950_000,
             state_bytes: 248_300_000_000,
             scenario,
-            at: UNIX_EPOCH + Duration::from_secs(tick * 10),
+            at: UNIX_EPOCH + METRICS_INTERVAL * u32::try_from(tick).expect("a test's tick fits"),
         }
     }
 
@@ -266,9 +274,10 @@ mod tests {
             "labelled by reason, as zebrad's"
         );
         assert_eq!(
-            snapshot(&input(&early, 100, Scenario::Normal))
+            snapshot(&input(&early, 40, Scenario::Normal))
                 .total("zcash_net_peer_handshake_failures_total"),
-            Some(5.0)
+            Some(5.0),
+            "one more every 500 s: two more after 20 min"
         );
         assert_eq!(first.total("zcash_net_peers_obsolete"), Some(1.0));
         assert_eq!(first.gauge("zcash_net_peers"), Some(10.0));
@@ -305,7 +314,12 @@ mod tests {
             vec![("network".to_string(), "main".to_string())]
         );
         assert_eq!(first.at, UNIX_EPOCH);
-        assert_eq!(later.at, UNIX_EPOCH + Duration::from_secs(60));
+        assert_eq!(later.at, UNIX_EPOCH + Duration::from_secs(180));
+        // The counters grow by the second, as they did at 10 s reads.
+        let in_rate = (later.counter("zcash_net_in_bytes_total").unwrap()
+            - first.counter("zcash_net_in_bytes_total").unwrap())
+            / 180.0;
+        assert!((1_150_000.0..1_250_000.0).contains(&in_rate), "{in_rate}");
     }
 
     #[test]

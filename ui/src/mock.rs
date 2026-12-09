@@ -77,7 +77,7 @@ use launcher_types::{
     LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network, NodeDataDirChoice,
     NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, RpcProblem,
     RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateMode, UpdateState,
+    UpdateMode, UpdateState, metrics::METRICS_INTERVAL,
 };
 use leptos::prelude::*;
 
@@ -135,6 +135,17 @@ const AT_TIP_HEIGHT: u64 = 3_551_000;
 
 /// How long a `?crashloop` run lives before it panics.
 const CRASH_AFTER: Duration = Duration::from_secs(15);
+
+/// Stats ticks, one a second, from one metrics snapshot to the next: the backend reads the
+/// page every [`METRICS_INTERVAL`], and the UI's metrics history is sized for that.
+const METRICS_TICKS: u64 = METRICS_INTERVAL.as_secs();
+
+/// The metrics snapshot stats tick `tick` publishes, counted from the first: one every
+/// [`METRICS_TICKS`].
+fn metrics_tick(tick: u64) -> Option<u64> {
+    tick.is_multiple_of(METRICS_TICKS)
+        .then_some(tick / METRICS_TICKS)
+}
 
 /// The first restart delay of `?crashloop`; it doubles with every crash up to [`MAX_BACKOFF`].
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
@@ -883,10 +894,10 @@ impl Mock {
             .with_untracked(|info| agreement::best(&info.id, info.network, stats.height));
         stats.updated_at = clock::now();
         let state_bytes = self.state_bytes.load(Ordering::Relaxed);
-        if tick.is_multiple_of(10) {
+        if let Some(metrics_tick) = metrics_tick(tick) {
             self.metrics.set(Some(metrics::snapshot(&MetricsInput {
                 stats: &stats,
-                tick: tick / 10,
+                tick: metrics_tick,
                 run_height_base: height_base,
                 state_bytes,
                 scenario,
@@ -1241,6 +1252,18 @@ pub fn set_ui_visible(_visible: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics_history::MAX_SNAPSHOTS;
+
+    #[test]
+    fn metrics_come_as_often_as_the_backend_reads_them() {
+        assert_eq!(metrics_tick(0), Some(0));
+        assert_eq!(metrics_tick(29), None);
+        assert_eq!(metrics_tick(30), Some(1));
+        assert_eq!(metrics_tick(31), None);
+        // So the metrics history's cap holds the 4 h range of the mock's snapshots too.
+        let ticks = usize::try_from(METRICS_TICKS).expect("30 fits a usize");
+        assert_eq!(MAX_SNAPSHOTS * ticks, 4 * 60 * 60);
+    }
 
     #[test]
     fn flags_are_read_from_the_query() {
