@@ -116,13 +116,13 @@ Gauges (memory, counts, free space) are the value at the sample.
 
 | | |
 | --- | --- |
-| Meaning | Bytes the tree read from and wrote to storage since the spawn. |
+| Meaning | Bytes the tree read from and wrote to storage since the spawn. On Linux, written is net of cancelled writes: bytes that never reached the disk because their file was deleted or truncated first do not count. |
 | Unit | Bytes. Rates are shown in decimal MB/s, like the other disk figures. |
-| Linux | `read_bytes` and `write_bytes` from `/proc/<pid>/io`. These count the storage layer. `rchar` and `wchar` are not used: they count every read and write call, sockets and pipes included. A process's counts include the children it waited for (`kernel/exit.c` adds a reaped child's counts to its parent). |
+| Linux | `read_bytes`, and `write_bytes` less `cancelled_write_bytes` (never below 0), from `/proc/<pid>/io`; a kernel that prints no `cancelled_write_bytes` line counts as nothing cancelled. These count the storage layer. `rchar` and `wchar` are not used: they count every read and write call, sockets and pipes included. A process's counts include the children it waited for (`kernel/exit.c` adds a reaped child's counts to its parent). |
 | macOS | `ri_diskio_bytesread` and `ri_diskio_byteswritten` from the same call. Reaped children are not rolled up: XNU's child rollup holds only times, wakeups and pageins. |
 | Windows | The job's `IoInfo.ReadTransferCount` and `WriteTransferCount`. They cover every process ever in the job, but they count all I/O (files, network and devices), so Zeal labels them "I/O", not "Disk". For each process: `GetProcessIoCounters`. |
 | Cost | Linux: one read per member. macOS and Windows: no extra call. |
-| Caveats | Linux allows the read only for the same user's dumpable processes (`PTRACE_MODE_READ_FSCREDS`); otherwise the field is absent. A Linux kernel built without `CONFIG_TASK_IO_ACCOUNTING` has no `io` file: a member whose `stat` still reads with the same start time keeps its other fields, and the I/O is absent. Linux counts a write when the page is dirtied, so a file written and then deleted still counts. On macOS an exiting member keeps the bytes last seen, so a child that lives less than one interval is missed. Windows figures cannot be compared with the other two. |
+| Caveats | Linux allows the read only for the same user's dumpable processes (`PTRACE_MODE_READ_FSCREDS`); otherwise the field is absent. A Linux kernel built without `CONFIG_TASK_IO_ACCOUNTING` has no `io` file: a member whose `stat` still reads with the same start time keeps its other fields, and the I/O is absent. Linux counts a write when the page is dirtied, and a dirty page that a delete or truncate drops before writeback as cancelled; a file written back before its delete still counts. The kernel charges a cancel to the process that deleted or truncated, which may not be the one that wrote, so one member's written figure can fall, or read 0 where its cancels pass its own writes. The tree's total never falls: it keeps the highest value it has published this run. On macOS an exiting member keeps the bytes last seen, so a child that lives less than one interval is missed. Windows figures cannot be compared with the other two. |
 
 ### Processes, threads and open files
 

@@ -150,7 +150,10 @@ impl LinuxReader {
             peak,
             committed: None,
             read: io.map(|io| io.read_bytes),
-            written: io.map(|io| io.write_bytes),
+            // Net of the writes it cancelled. The kernel charges a cancel to the process that
+            // truncated, which may not be the writer, so this can fall or bottom out at 0; the
+            // fold's published total never falls.
+            written: io.map(|io| io.write_bytes.saturating_sub(io.cancelled_write_bytes)),
             threads: Some(stat.threads),
             descriptors,
         }))
@@ -385,6 +388,44 @@ mod tests {
             .read_member(&dir, me, btime, &mut Vec::new(), &mut Denied::default())
             .expect("a reading");
         assert_eq!(gone, None);
+    }
+
+    #[test]
+    fn written_is_net_of_cancelled_writes() {
+        // Bytes dirtied in a file that is then deleted or truncated before writeback count in
+        // `write_bytes` and again in `cancelled_write_bytes`: they never reached the disk. The
+        // truncating process is the one charged, so a member's cancelled bytes may exceed its
+        // own writes, which must read as nothing written rather than wrap.
+        let tmp = tempfile::tempdir().expect("temp folder");
+        let me = me();
+        let dir = tmp.path().join(me.pid.to_string());
+        fs::create_dir_all(dir.join("fd")).expect("fd folder");
+        for file in ["stat", "status"] {
+            let copy = fs::read(Path::new("/proc/self").join(file)).expect("our own file");
+            fs::write(dir.join(file), copy).expect("copy");
+        }
+        let reader = LinuxReader::new();
+        let btime = btime(&mut Vec::new()).expect("btime");
+        let read_and_written = |io: &[u8]| {
+            fs::write(dir.join("io"), io).expect("io");
+            let member = reader
+                .read_member(&dir, me, btime, &mut Vec::new(), &mut Denied::default())
+                .expect("a reading")
+                .expect("the member is alive");
+            (member.read, member.written)
+        };
+        assert_eq!(
+            read_and_written(b"read_bytes: 7\nwrite_bytes: 40960\ncancelled_write_bytes: 12288\n"),
+            (Some(7), Some(40_960 - 12_288))
+        );
+        assert_eq!(
+            read_and_written(b"read_bytes: 7\nwrite_bytes: 4096\ncancelled_write_bytes: 12288\n"),
+            (Some(7), Some(0))
+        );
+        assert_eq!(
+            read_and_written(b"read_bytes: 7\nwrite_bytes: 4096\n"),
+            (Some(7), Some(4096))
+        );
     }
 
     #[test]

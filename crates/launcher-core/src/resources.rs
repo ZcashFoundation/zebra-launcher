@@ -109,8 +109,8 @@ pub struct MemberReading {
     pub peak: Option<u64>,
     /// Windows only: its commit charge (`PrivateUsage`).
     pub committed: Option<u64>,
-    /// Bytes read and written: from storage on Linux, the children it reaped included; from
-    /// storage on macOS; all I/O on Windows.
+    /// Bytes read and written: from storage on Linux, the children it reaped included, and
+    /// written net of cancelled writes; from storage on macOS; all I/O on Windows.
     pub read: Option<u64>,
     pub written: Option<u64>,
     /// `None` on Windows.
