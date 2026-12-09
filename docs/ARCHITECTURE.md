@@ -251,6 +251,7 @@ with `stream: Launcher`, level `WARN`, no timestamp and the message `N lines dro
 which takes the `seq` of the last dropped line. The UI shows that marker, together with
 any `seq` jump before it, as one "… N lines dropped" row; a real line with the same
 `seq` arriving later (the `log_history` command exists for that) replaces the marker.
+The bridge's batching loop and its marker are in `crates/launcher-core/src/stream.rs`.
 
 ## UI and backend IPC
 

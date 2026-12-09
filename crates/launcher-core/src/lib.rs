@@ -30,5 +30,6 @@ pub mod resources;
 pub mod rpc;
 pub mod runtime;
 pub mod settings;
+pub mod stream;
 pub mod supervisor;
 pub mod updates;
