@@ -340,7 +340,7 @@ Once every node runs and has answered a poll, it waits 15 s, measures for
 | Figure | Source |
 |---|---|
 | CPU seconds and % of a core, peak and final RSS, threads | `/proc/self/stat`, `/proc/self/status` |
-| Storage written (net of cancelled writes), `wchar` and write syscalls per minute | `/proc/self/io` |
+| Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
 | Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown | each fake's `fakegetcallcounts` |
 | Events and KB per minute sent to the UI, by kind, and log lines delivered per minute | the bridge model |
 | `/proc` read time per 5 s | the resource samplers' "read the node's process tree" debug events |
@@ -354,8 +354,9 @@ Once every node runs and has answered a poll, it waits 15 s, measures for
 | `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. |
 
 The run fails, and appends nothing, when a fake got no `getblockchaininfo` or no `/metrics`
-request in the window, a figure is not finite, or a payload did not serialize: its tables
-are printed but are not evidence.
+request in the window, a figure is not finite, a payload did not serialize, or no
+`zebrad-log-writer` thread ran through the whole window: its tables are printed but are not
+evidence.
 
 The nodes' folders are under `target/tmp`, on disk, so their log writes count as storage. The
 webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows. Compare

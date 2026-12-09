@@ -69,6 +69,11 @@ const REAL_ID: &str = "real-zebrad";
 const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_LOG_BATCH: usize = 1000;
 const HERD_INTERVAL: Duration = Duration::from_secs(1);
+/// The name of each node's log-file writer thread (`crates/launcher-core/src/logfile.rs`):
+/// its write syscalls are the log files', counted apart from the sockets' and the wakeups'.
+const LOG_WRITER: &str = "zebrad-log-writer";
+/// How much of a thread's name `/proc/<pid>/task/<tid>/comm` shows: 16 bytes with the NUL.
+const COMM_LEN: usize = 15;
 /// The keys of `fakegetcallcounts`, in the report's order.
 const REQUEST_KEYS: [&str; 9] = [
     "getblockchaininfo",
@@ -234,8 +239,9 @@ async fn measure(reads: TreeReads) {
 }
 
 /// Why the window from `t0` to `t1` is not a fair measurement, empty when it is: each fake
-/// was polled for its status and its metrics, every figure is finite, and every payload
-/// serialized (`failures` counts the ones that did not).
+/// was polled for its status and its metrics, every figure is finite, every payload
+/// serialized (`failures` counts the ones that did not), and the same log-file writer threads
+/// ran at both ends.
 fn problems(t0: &Snapshot, t1: &Snapshot, figures: &[f64], failures: u64) -> Vec<String> {
     let mut problems = Vec::new();
     for ((id, before), (_, after)) in t0.requests.iter().zip(&t1.requests) {
@@ -252,6 +258,13 @@ fn problems(t0: &Snapshot, t1: &Snapshot, figures: &[f64], failures: u64) -> Vec
     }
     if failures > 0 {
         problems.push(format!("payloads that did not serialize: {failures}"));
+    }
+    if t0.writers.is_empty() {
+        problems.push(format!(
+            "no `{LOG_WRITER}` thread was found, so the log files' writes are not counted"
+        ));
+    } else if t0.writers.keys().ne(t1.writers.keys()) {
+        problems.push("a log-file writer thread started or ended in the window".to_string());
     }
     problems
 }
@@ -705,13 +718,7 @@ fn own() -> Own {
     };
     let status = read("/proc/self/status");
     let io = read("/proc/self/io");
-    let key = |text: &str, key: &str| -> u64 {
-        text.lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| *name == key)
-            .and_then(|(_, value)| value.split_whitespace().next()?.parse().ok())
-            .unwrap_or_else(|| panic!("{key} is a count"))
-    };
+    let key = count_of;
     Own {
         cpu_ticks: field(14).saturating_add(field(15)),
         reaped_ticks: field(16).saturating_add(field(17)),
@@ -723,6 +730,48 @@ fn own() -> Own {
         wchar: key(&io, "wchar"),
         syscw: key(&io, "syscw"),
     }
+}
+
+/// The count after `key:` in a `/proc` file such as `status` or `io`.
+fn count_of(text: &str, key: &str) -> u64 {
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| *name == key)
+        .and_then(|(_, value)| value.split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("{key} is a count"))
+}
+
+/// Whether a thread with this `comm` is a log-file writer.
+fn is_log_writer(comm: &str) -> bool {
+    let shown = LOG_WRITER.get(..COMM_LEN).unwrap_or(LOG_WRITER);
+    comm == shown
+}
+
+/// The write syscalls of each log-file writer thread of this process, by thread id, from
+/// `/proc/self/task/<tid>/io`, which counts that thread alone. `/proc/self/io` adds up every
+/// thread's, the sockets' writes and the runtime's wakeups (an eventfd write each) included.
+fn log_writers() -> BTreeMap<u32, u64> {
+    let tasks = std::fs::read_dir("/proc/self/task").expect("Linux lists this process's threads");
+    let mut writers = BTreeMap::new();
+    for task in tasks {
+        let task = task.expect("an entry of /proc/self/task");
+        let Some(tid) = task.file_name().to_str().and_then(|tid| tid.parse().ok()) else {
+            continue;
+        };
+        // A thread that ends between the listing and the reads is skipped: `problems` reports
+        // a writer that is not there at both ends of the window.
+        let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) else {
+            continue;
+        };
+        if !is_log_writer(comm.trim_end_matches('\n')) {
+            continue;
+        }
+        let Ok(io) = std::fs::read_to_string(task.path().join("io")) else {
+            continue;
+        };
+        writers.insert(tid, count_of(&io, "syscw"));
+    }
+    writers
 }
 
 /// Everything counted, at one moment.
@@ -737,12 +786,15 @@ struct Snapshot {
     loadavg: String,
     /// Each fake's `fakegetcallcounts`.
     requests: Vec<(NodeId, BTreeMap<String, u64>)>,
+    /// Each log-file writer thread's write syscalls, by thread id.
+    writers: BTreeMap<u32, u64>,
 }
 
 async fn snapshot(ipc: &Ipc, reads: &TreeReads, fakes: &[NodeHandle]) -> Snapshot {
     let load = |counters: &[AtomicU64; 9]| counters.each_ref().map(|c| c.load(Ordering::Relaxed));
     let at = Instant::now();
     let own = own();
+    let writers = log_writers();
     let events = load(&ipc.events);
     let bytes = load(&ipc.bytes);
     let lines = ipc.lines.load(Ordering::Relaxed);
@@ -783,6 +835,7 @@ async fn snapshot(ipc: &Ipc, reads: &TreeReads, fakes: &[NodeHandle]) -> Snapsho
         reads: read_count,
         loadavg,
         requests,
+        writers,
     }
 }
 
@@ -822,7 +875,17 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
     let net = |own: &Own| own.write_bytes.saturating_sub(own.cancelled_write_bytes);
     let storage = fig(per_min(net(&t0.own), net(&t1.own)) / 1000.0);
     let wchar = fig(per_min(t0.own.wchar, t1.own.wchar) / 1000.0);
-    let syscw = fig(per_min(t0.own.syscw, t1.own.syscw));
+    // The log files' writes are their writer threads', each counted when it ran at both ends of
+    // the window; the rest are the sockets', the pipes' and the runtime's eventfd wakeups.
+    let all_writes = t1.own.syscw.saturating_sub(t0.own.syscw);
+    let log_writes: u64 = t1
+        .writers
+        .iter()
+        .filter_map(|(tid, after)| Some(after.saturating_sub(*t0.writers.get(tid)?)))
+        .sum();
+    let syscw = fig(float(all_writes) / minutes);
+    let log_syscw = fig(float(log_writes) / minutes);
+    let other_syscw = fig(float(all_writes.saturating_sub(log_writes)) / minutes);
     let lines = fig(per_min(t0.lines, t1.lines));
     let five_s = secs / 5.0;
     let read_ms = fig(float(t1.read_micros.saturating_sub(t0.read_micros)) / 1000.0 / five_s);
@@ -900,7 +963,18 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
             "Bytes passed to write calls (wchar)",
             format!("{wchar:.1} KB/min"),
         ),
-        ("Write syscalls", format!("{syscw:.1}/min")),
+        (
+            "Write syscalls, all: log files, sockets, wakeups",
+            format!("{syscw:.1}/min"),
+        ),
+        (
+            "Write syscalls to the node log files",
+            format!("{log_syscw:.1}/min, by {} writer threads", t1.writers.len()),
+        ),
+        (
+            "Other write syscalls: sockets, pipes, eventfd wakeups",
+            format!("{other_syscw:.1}/min"),
+        ),
         (
             "Requests to each fake",
             format!("{mean_requests:.1}/min (mean)"),
@@ -990,6 +1064,7 @@ fn counted(requests: &[(&str, u64)]) -> Snapshot {
                 .map(|(key, count)| (key.to_string(), *count))
                 .collect(),
         )],
+        writers: BTreeMap::from([(1, 0)]),
     }
 }
 
@@ -1021,5 +1096,55 @@ fn a_run_that_fails_its_checks_appends_nothing() {
     assert_eq!(
         std::fs::read_to_string(&out).expect("the report"),
         "a table\n"
+    );
+}
+
+#[test]
+fn the_log_files_write_syscalls_are_counted_apart() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a folder");
+    let path = dir.path().join("zebrad.log");
+    let (to_writer, from_test) = std::sync::mpsc::channel::<()>();
+    let (to_test, from_writer) = std::sync::mpsc::channel::<u32>();
+    let writer = std::thread::Builder::new()
+        .name(LOG_WRITER.into())
+        .spawn(move || {
+            let tid = u32::try_from(nix::unistd::gettid().as_raw())
+                .expect("Linux thread ids are positive");
+            let mut file = std::fs::File::create(&path).expect("a log file");
+            to_test.send(tid).expect("the test waits for the thread id");
+            from_test.recv().expect("the test lets the thread write");
+            // An unbuffered file: one write(2) per line.
+            for _ in 0..10 {
+                file.write_all(b"a line\n")
+                    .expect("a write to a temporary file");
+            }
+            to_test.send(tid).expect("the test waits for the writes");
+            // Alive until the test has read its count; the channel closes when it has.
+            let _ = from_test.recv();
+        })
+        .expect("a thread");
+    let tid = from_writer.recv().expect("the writer started");
+    let before = log_writers();
+    to_writer.send(()).expect("the writer waits");
+    from_writer.recv().expect("the writer wrote");
+    let after = log_writers();
+    drop(to_writer);
+    writer.join().expect("the writer ends");
+    assert!(before.contains_key(&tid), "{before:?} has the writer {tid}");
+    assert_eq!(after[&tid].saturating_sub(before[&tid]), 10, "one per line");
+
+    // A window without the writers, or with others at its end, is not a fair measurement.
+    let t0 = counted(&[("getblockchaininfo", 3), ("metrics", 2)]);
+    let mut t1 = counted(&[("getblockchaininfo", 5), ("metrics", 3)]);
+    t1.writers = BTreeMap::from([(2, 0)]);
+    assert_eq!(
+        problems(&t0, &t1, &[], 0),
+        ["a log-file writer thread started or ended in the window"],
+    );
+    let mut t0 = t0;
+    t0.writers.clear();
+    assert_eq!(
+        problems(&t0, &t1, &[], 0),
+        ["no `zebrad-log-writer` thread was found, so the log files' writes are not counted"],
     );
 }
