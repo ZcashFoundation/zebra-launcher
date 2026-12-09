@@ -2412,7 +2412,12 @@ fn forward_logs(
         let send =
             |batch: Vec<LogLine>| batch.into_iter().all(|line| tx.send(line.message).is_ok());
         let shown = Visibility::default().watch();
-        pump_logs(subscription, shown, send, move || turn.is_current(), || ()).await;
+        let history = |since| {
+            let supervisor = supervisor.clone();
+            async move { supervisor.history_since(since).await.unwrap_or_default() }
+        };
+        let current = move || turn.is_current();
+        pump_logs(subscription, shown, history, send, current, || ()).await;
     });
     (rx, task)
 }

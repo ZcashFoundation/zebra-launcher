@@ -850,9 +850,9 @@ mod tests {
             })
     }
 
-    /// Seed 30: the bridge fell behind, or held lines back while the window was hidden, and
-    /// sent a gap marker. The UI asks `log_history` for the lines from the first one it stands
-    /// for, and the lines the backend still keeps take their places.
+    /// Seed 30: the bridge fell behind and sent a gap marker. The UI asks `log_history` for the
+    /// lines from the first one it stands for, and the lines the backend still keeps take their
+    /// places.
     #[test]
     fn a_gap_marker_asks_log_history_for_its_lines() {
         let owner = Owner::new();

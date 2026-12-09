@@ -305,9 +305,10 @@ pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
 
 /// Streams a node's log batches to `on_batch`: its retained lines (at most 2,000), then live
 /// ones, until the page subscribes again, to any node, or calls [`unsubscribe_logs`]: the
-/// window streams one node's log. When the backend fell behind, or held lines back while the
-/// page was hidden, a gap marker (`LogLine::gap_marker`, with `dropped` set) takes the place of
-/// those lines, which [`log_history`] returns while the backend keeps them.
+/// window streams one node's log. When the backend fell behind, a gap marker
+/// (`LogLine::gap_marker`, with `dropped` set) takes the place of those lines, which
+/// [`log_history`] returns while the backend keeps them. The lines it held back while the page
+/// was hidden come on show instead, those it still keeps, in order.
 pub async fn subscribe_logs(
     node: &NodeId,
     on_batch: impl Fn(Vec<LogLine>) + 'static,

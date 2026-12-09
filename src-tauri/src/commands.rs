@@ -121,8 +121,8 @@ pub fn get_status(state: State<'_, AppState>, node: NodeId) -> Result<Status, St
 /// most 2,000 lines, the supervisor's ring), then live lines in batches, each
 /// sent 100 ms after its first line or once it holds 1,000
 /// ([`launcher_core::stream::pump_logs`]). While the window is hidden
-/// ([`Visibility`]) nothing is sent, and once it is shown, one gap marker for
-/// the lines held back, which `log_history` returns. The window streams one
+/// ([`Visibility`]) nothing is sent, and once it is shown, the lines held back
+/// that the ring still keeps, in order, as a replay. The window streams one
 /// node's log: a newer subscription, to any node, ends this one, and so does
 /// `unsubscribe_logs`. The subscription before this one ends even when this
 /// one fails: the UI no longer shows that node.
@@ -136,7 +136,13 @@ pub async fn subscribe_logs(
     let turn = state.registry.new_log_subscription();
     let node = state.node(&node)?;
     let subscription = node.supervisor.subscribe().await.map_err(message)?;
-    bridge::forward_logs(subscription, visibility.watch(), channel, turn);
+    bridge::forward_logs(
+        subscription,
+        node.supervisor.clone(),
+        visibility.watch(),
+        channel,
+        turn,
+    );
     Ok(())
 }
 
@@ -420,7 +426,7 @@ pub fn get_herd(state: State<'_, AppState>) -> Vec<HerdView> {
 /// the `herd` events wait and the log channels send nothing; each call that
 /// says shown brings a `tick` with every current value at once, the latest
 /// `herd` of a network that changed while hidden, and on each log channel
-/// that held lines back one gap marker for them.
+/// that held lines back those its node's ring still keeps.
 #[tauri::command]
 pub fn set_ui_visible(visibility: State<'_, Visibility>, visible: bool) {
     visibility.set(visible);

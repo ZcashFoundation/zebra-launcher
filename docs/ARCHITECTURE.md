@@ -351,13 +351,15 @@ with every current value goes out at once and the 5 s interval starts again from
 UI's call at startup brings every value, Zeal's row included, which has no snapshot
 command. `stream::throttle` holds a network's herd change while hidden and sends the latest
 at once on show; a show with nothing changed sends nothing. `stream::pump_logs` sends no log
-line while hidden: it drops and counts them, with the batch that waited for its deadline as
-the page hid, and the replay of a subscription made while hidden. On show it sends at once
-one gap marker that stands for them all (the `seq` of the last, the count in `dropped`);
-the lines are in the node's ring, which `log_history` reads, as long as it keeps them. A
-show with nothing held back sends nothing. The UI also ends its log subscription while the
-page is hidden and subscribes again once it is shown: a subscription that reaches the
-backend before the show does counts its replay in that marker, which the UI then fills. The UI's 1 Hz clock
+line while hidden: it holds them back, with the batch that waited for its deadline as the
+page hid, and the replay of a subscription made while hidden. On show it reads the node's
+ring from the first line held back (`SupervisorHandle::history_since`) and sends at once
+what it keeps, oldest first, as a new subscription's replay: the UI takes those lines in
+like any other, its log analysis included, and the lines the ring no longer keeps show as
+the jump in `seq` before them. A live line the ring already sent is not sent again, and a
+show with nothing held back sends and reads nothing. The UI also ends its log subscription
+while the page is hidden and subscribes again once it is shown; a subscription that reaches
+the backend before the show does sends its replay that way on show. The UI's 1 Hz clock
 (`AppState::now`, `PageClock`) stands still while `document.hidden`. Shown again, it waits
 for the tick the show asks for and moves with it, or after 2 s without one (the mock, a
 failed call): moved first, it would read the values from before the hide as old as the hide
