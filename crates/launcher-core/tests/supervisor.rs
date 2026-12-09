@@ -1115,8 +1115,11 @@ async fn a_stop_after_send_start_stops_what_it_launched() {
 /// has returned, instead of being launched again right after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_cancels_a_start_waiting_for_an_earlier_stop() {
-    // zebrad ignores the stop until the grace period ends, so the stop stays under way.
-    let fx = fixture("hang-on-signal");
+    // zebrad ignores the stop until the grace period ends, so the stop stays under way. The
+    // stdin-close mode makes the stop a request zebrad can ignore on every platform: without it,
+    // a stop on Windows ends zebrad's job at once.
+    let mut fx = fixture("hang-on-signal");
+    fx.config.command.shutdown_on_stdin_close = true;
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
     within(handle.start()).await.expect("start");
     let first_stop = {
