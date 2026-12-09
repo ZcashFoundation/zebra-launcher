@@ -923,8 +923,9 @@ Logs tab and the node's sidebar item carry a count of the problems that came sin
 Logs page was last looked at (`NodeState::unseen_problems`): while the UI streams the node's
 log, its WARN, ERROR and stderr lines as the insights count them, or, once the insights left
 lines out since the look (a gap marker, or a replay that starts past the line after the last
-one they took in: the ring no longer kept those when the window came back or the node was
-shown again; `Insights::missed_unseen`), the larger of that and the backend's count below;
+one they took in, or past the supervisor's first line for the first replay: the ring no
+longer kept those when the window came back or the node was shown; `Insights::missed_unseen`),
+the larger of that and the backend's count below;
 otherwise (another node or
 page shown, the window hidden, before the subscription answers, or when it failed) the
 growth of `problems_total` in the backend's

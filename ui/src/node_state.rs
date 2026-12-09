@@ -817,8 +817,8 @@ mod tests {
             };
             node.streams_logs.set(true);
             let batch = vec![
-                line(1, LogStream::Stdout, Some(LogLevel::Warn)),
-                line(2, LogStream::Stderr, None),
+                line(0, LogStream::Stdout, Some(LogLevel::Warn)),
+                line(1, LogStream::Stderr, None),
             ];
             // `record_logs` without its clock, which is JavaScript's.
             node.insights
@@ -830,6 +830,44 @@ mod tests {
             // Looked at while streamed, the counts are seen too.
             node.streams_logs.set(false);
             assert_eq!(badge(), 0);
+        });
+    }
+
+    /// A node first shown after it logged more than the backend keeps keeps the backend's count
+    /// on its badge: the replay is the ring's newest lines, which may hold none of the
+    /// problems, and the analysis took in nothing before it.
+    #[test]
+    fn a_node_first_shown_after_its_ring_moved_on_keeps_its_badge() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            let badge = || untrack(|| node.unseen_problems());
+            // Another node's page is shown while this one logs 5 warnings, then 3,000 lines.
+            node.apply_tick(NodeTick {
+                logs: Some(counts(1, 5, 0, 0, 5)),
+                ..unchanged()
+            });
+            assert_eq!(badge(), 5, "the backend's count");
+
+            // Its Dashboard subscribes it: the replay is the ring's 2,000 lines, past the
+            // warnings, lines 0 to 4.
+            node.streams_logs.set(true);
+            let replay = (1005..3005)
+                .map(|seq| logged(seq, LogLevel::Info))
+                .collect();
+            node.record_logs_at(replay, false, at(20));
+            assert_eq!(node.insights.with_untracked(Insights::unseen_problems), 0);
+            assert_eq!(badge(), 5, "the warnings stay on the badge");
+            // The badge reads the same on whichever page.
+            node.streams_logs.set(false);
+            assert_eq!(badge(), 5);
+            node.streams_logs.set(true);
+
+            // Looked at: both counts are seen.
+            node.mark_problems_seen();
+            assert_eq!(badge(), 0);
+            node.record_logs_at(vec![logged(3005, LogLevel::Warn)], false, at(30));
+            assert_eq!(badge(), 1);
         });
     }
 

@@ -63,7 +63,8 @@ pub struct Insights {
     last_at: Option<SystemTime>,
     unseen_problems: u32,
     /// Lines were left out since [`Insights::mark_seen`]: a gap marker, or a `seq` that jumps
-    /// past the line after the last one taken in. So `unseen_problems` may miss some.
+    /// past the line after the last one taken in, or, for the first line taken in, past the
+    /// supervisor's first. So `unseen_problems` may miss some.
     missed_unseen: bool,
     /// Oldest first, consecutive minutes, at most [`BUCKETS_KEPT`].
     buckets: VecDeque<MinuteBucket>,
@@ -402,11 +403,11 @@ impl Insights {
             if self.last_seq.is_some_and(|seen| line.seq <= seen) {
                 continue;
             }
-            // The first line ever taken in may start anywhere: the backend keeps the newest.
+            // The supervisor numbers its lines from 0 and its ring keeps the newest, so a first
+            // line past 0 (a node first shown after it logged more than the ring keeps) left
+            // the ones before it out too.
             if line.is_gap_marker()
-                || self
-                    .last_seq
-                    .is_some_and(|seen| line.seq > seen.saturating_add(1))
+                || line.seq > self.last_seq.map_or(0, |seen| seen.saturating_add(1))
             {
                 self.missed_unseen = true;
             }
@@ -721,8 +722,8 @@ impl Insights {
     }
 
     /// Whether lines were left out since [`Insights::mark_seen`] (a gap marker, or lines the
-    /// backend no longer kept when a replay came), so that [`Insights::unseen_problems`] may
-    /// miss some of the problems that came meanwhile.
+    /// backend no longer kept when a replay came, the first one included), so that
+    /// [`Insights::unseen_problems`] may miss some of the problems that came meanwhile.
     pub fn missed_unseen(&self) -> bool {
         self.missed_unseen
     }
@@ -1171,9 +1172,16 @@ mod tests {
     #[test]
     fn lines_left_out_since_the_look_are_noted() {
         let now = at(T0);
+        // The supervisor's first line leaves nothing out.
         let mut insights = Insights::default();
-        // The first lines may start anywhere: the backend keeps its newest.
+        insights.ingest(&[line(0, LogLevel::Warn, "t", "a")], now);
+        assert!(!insights.missed_unseen());
+        // A first line past it: the ring no longer kept the lines before, logged before the
+        // node was first shown.
+        let mut insights = Insights::default();
         insights.ingest(&[line(40, LogLevel::Info, "t", "a")], now);
+        assert!(insights.missed_unseen());
+        insights.mark_seen();
         insights.ingest(&[line(41, LogLevel::Warn, "t", "b")], now);
         assert!(!insights.missed_unseen());
         // A replay that starts past the next line: the lines between were not taken in.
