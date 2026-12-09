@@ -32,10 +32,10 @@ use crate::{
         updates::CheckForUpdate,
     },
     format::{local_date_short, relative, thousands},
-    health::{HealthInput, ResourceInput, Verdict, health_verdict},
+    health::{HealthInput, ResourceInput, Verdict, checkpoint_at_work, health_verdict},
     metrics_history::MetricsHistory,
     node_state::NodeState,
-    stats_history::{Field, Sample},
+    stats_history::{Field, Sample, StatsHistory},
 };
 
 use self::{
@@ -112,6 +112,12 @@ impl MetricsFacts {
             checkpoint_height: history.checkpoint_height(),
             chain_count: history.chain_count(),
         })
+    }
+
+    /// The checkpoint verifier's height while it is at work, compared with the verified height
+    /// in `history` when these facts were read ([`checkpoint_at_work`]); `height` is the newest.
+    pub fn checkpoint_at_work(&self, history: &StatsHistory, height: u64) -> Option<u64> {
+        checkpoint_at_work(self.checkpoint_height?, self.at, history, height)
     }
 }
 

@@ -18,7 +18,7 @@ use crate::{
         updates::CheckForUpdate,
     },
     format::thousands,
-    health::{Action, CHECKPOINT_NEAR_BLOCKS, Level, last_block_text, summary_text},
+    health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
     stats_history::{HERO_RATE_WINDOW, StatsHistory},
 };
@@ -138,18 +138,15 @@ pub fn hero_line(
 }
 
 /// The hero's muted second line: `Checkpoints · verified to 2,500,000` while the checkpoint
-/// verifier is within [`CHECKPOINT_NEAR_BLOCKS`] of the height, else `Full validation since
-/// 14:02` when the log said so, else nothing.
-pub fn verification_note(
-    checkpoint_height: Option<u64>,
-    height: u64,
-    full_since: Option<&str>,
-) -> Option<String> {
-    match checkpoint_height {
-        Some(checkpoint) if height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS => Some(
-            format!("Checkpoints · verified to {}", thousands(checkpoint)),
-        ),
-        _ => full_since.map(|since| format!("Full validation since {since}")),
+/// verifier is at work (`checkpoint`, from [`super::MetricsFacts::checkpoint_at_work`]), else
+/// `Full validation since 14:02` when the log said so, else nothing.
+pub fn verification_note(checkpoint: Option<u64>, full_since: Option<&str>) -> Option<String> {
+    match checkpoint {
+        Some(checkpoint) => Some(format!(
+            "Checkpoints · verified to {}",
+            thousands(checkpoint)
+        )),
+        None => full_since.map(|since| format!("Full validation since {since}")),
     }
 }
 
@@ -302,12 +299,17 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
     });
     let note = Memo::new(move |_| {
         let height = dash.latest.get()?.height;
-        let checkpoint = dash.metrics.get().and_then(|facts| facts.checkpoint_height);
+        let checkpoint = dash.metrics.get().and_then(|facts| {
+            state
+                .node()
+                .history
+                .with(|history| facts.checkpoint_at_work(history, height))
+        });
         let full_since = state
             .node()
             .insights
             .with(|insights| insights.checkpoints().final_reached.map(local_hhmm));
-        verification_note(checkpoint, height, full_since.as_deref())
+        verification_note(checkpoint, full_since.as_deref())
     });
     let muted_hero = move || hero.with(|hero| hero.waiting) || !dash.running();
 
@@ -548,28 +550,15 @@ mod tests {
 
     #[test]
     fn verification_notes() {
+        // The verifier at work: its height, whatever the log said.
         assert_eq!(
-            verification_note(Some(2_500_000), 2_501_000, Some("14:02")),
+            verification_note(Some(2_500_000), Some("14:02")),
             Some("Checkpoints · verified to 2,500,000".into())
         );
         assert_eq!(
-            verification_note(Some(2_500_000), 2_500_000 + CHECKPOINT_NEAR_BLOCKS, None),
-            Some("Checkpoints · verified to 2,500,000".into())
-        );
-        assert_eq!(
-            verification_note(Some(2_500_000), 2_952_680, Some("14:02")),
+            verification_note(None, Some("14:02")),
             Some("Full validation since 14:02".into())
         );
-        assert_eq!(verification_note(Some(2_500_000), 2_952_680, None), None);
-        assert_eq!(
-            verification_note(None, 2_952_680, Some("14:02")),
-            Some("Full validation since 14:02".into())
-        );
-        assert_eq!(verification_note(None, 10, None), None);
-        // A checkpoint height ahead of the verified height is still the verifier at work.
-        assert_eq!(
-            verification_note(Some(2_500_400), 2_500_000, None),
-            Some("Checkpoints · verified to 2,500,400".into())
-        );
+        assert_eq!(verification_note(None, None), None);
     }
 }

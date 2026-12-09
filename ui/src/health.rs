@@ -59,6 +59,24 @@ pub const EOS_URGENT: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// the verified height; further behind, it has finished and full validation runs.
 pub const CHECKPOINT_NEAR_BLOCKS: u64 = 5_000;
 
+/// The checkpoint verifier's height `checkpoint`, from the metrics read at `read_at`, while the
+/// verifier is at work: within [`CHECKPOINT_NEAR_BLOCKS`] of the verified height at that read.
+/// `None` once it is further behind, as full validation has taken over.
+///
+/// The tip is read every 10 s and the metrics every 30 s, and a checkpoint sync can verify
+/// more than the margin between two metrics reads (7,500 blocks at 250 blocks/s), so the
+/// height compared is the one at the read ([`StatsHistory::height_at`]), not the newest.
+/// `height`, the newest, stands in only for a history without a sample.
+pub fn checkpoint_at_work(
+    checkpoint: u64,
+    read_at: SystemTime,
+    history: &StatsHistory,
+    height: u64,
+) -> Option<u64> {
+    let height = history.height_at(read_at).unwrap_or(height);
+    (height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS).then_some(checkpoint)
+}
+
 /// A log timestamp may run a little ahead of the supervisor's spawn time; a line this close
 /// to the start still belongs to the run.
 const RUN_SLACK: Duration = Duration::from_secs(2);
@@ -385,29 +403,39 @@ impl<'a> Facts<'a> {
         }
     }
 
-    /// A metric from the newest snapshot: the published one, or the history's newest when it
-    /// is this run's. A snapshot withdrawn from an earlier process says nothing about this one.
-    /// Both hold only the families in [`KEPT_FAMILIES`], so `name` must be one of them.
-    fn metric(&self, name: &str) -> Option<f64> {
+    /// A metric from the newest snapshot, with when that snapshot was read: the published one,
+    /// or the history's newest when it is this run's. A snapshot withdrawn from an earlier
+    /// process says nothing about this one. Both hold only the families in [`KEPT_FAMILIES`],
+    /// so `name` must be one of them.
+    fn metric_read(&self, name: &str) -> Option<(f64, SystemTime)> {
         debug_assert!(
             KEPT_FAMILIES.contains(&name),
             "{name} is not kept: the backend drops it"
         );
         self.input
             .metrics
-            .and_then(|snapshot| snapshot.family(name)?.single())
-            .filter(|value| value.is_finite())
+            .and_then(|snapshot| {
+                let value = snapshot.family(name)?.single()?;
+                value.is_finite().then_some((value, snapshot.at))
+            })
             .or_else(|| {
                 let history = self.input.metrics_history;
-                history
-                    .latest()
-                    .filter(|newest| self.this_run(newest.at))
-                    .and_then(|_| history.newest_value(name))
+                let newest = history.latest().filter(|newest| self.this_run(newest.at))?;
+                Some((history.newest_value(name)?, newest.at))
             })
     }
 
+    /// [`Facts::metric_count_read`] without the time.
     fn metric_count(&self, name: &str) -> Option<u64> {
-        self.metric(name).map(|value| value.round().max(0.0) as u64)
+        self.metric_count_read(name).map(|(count, _)| count)
+    }
+
+    /// [`Facts::metric_read`] as a count.
+    fn metric_count_read(&self, name: &str) -> Option<(u64, SystemTime)> {
+        // The value is finite, rounded and not negative, and a float's `as` saturates at
+        // `u64::MAX`, so the cast is the count.
+        self.metric_read(name)
+            .map(|(value, at)| (value.round().max(0.0) as u64, at))
     }
 
     fn downloads_in_flight(&self) -> Option<u64> {
@@ -1210,13 +1238,16 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
             }
             // The page's rule: the checkpoint verifier is at work while its height is near
             // the verified height; further behind, full validation has taken over.
-            match facts.metric_count(names::CHECKPOINT_HEIGHT) {
-                Some(checkpoint)
-                    if sample.height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS =>
-                {
+            let checkpoint = facts.metric_count_read(names::CHECKPOINT_HEIGHT).and_then(
+                |(checkpoint, read_at)| {
+                    checkpoint_at_work(checkpoint, read_at, input.history, sample.height)
+                },
+            );
+            match checkpoint {
+                Some(checkpoint) => {
                     parts.push(format!("checkpoints verified to {}", thousands(checkpoint)));
                 }
-                _ => {
+                None => {
                     if let Some(since) = input.insights.checkpoints().final_reached {
                         parts.push(format!(
                             "full validation since {}",
@@ -3519,6 +3550,61 @@ This run:
         assert_eq!(
             sync_line,
             "Sync: 2,950,024 of 3,120,000 · 94.5 % · last block 23 Oct, 19:00 · RPC answered 23 Oct, 19:00"
+        );
+    }
+
+    /// The height of a checkpoint sync at 250 blocks/s, `secs` after the start.
+    fn checkpoint_sync_height(secs: u64) -> u64 {
+        2_000_000 + 250 * secs
+    }
+
+    /// That sync's tip, read every 10 s from 900 s to 1,230 s after the start.
+    fn checkpoint_sync() -> StatsHistory {
+        let mut history = StatsHistory::default();
+        for secs in (900..=1_230).step_by(10) {
+            history.push(&stats(secs, checkpoint_sync_height(secs), 12));
+        }
+        history
+    }
+
+    /// The metrics are read every 30 s and the tip every 10 s: a checkpoint height is judged
+    /// against the height when it was read, not against a tip up to 30 s newer, which a fast
+    /// checkpoint sync puts more than [`CHECKPOINT_NEAR_BLOCKS`] ahead.
+    #[test]
+    fn checkpoints_are_compared_with_the_height_at_their_read() {
+        let history = checkpoint_sync();
+        let (read, newest) = (checkpoint_sync_height(1_200), checkpoint_sync_height(1_230));
+        assert!(newest - (read - 1_000) > CHECKPOINT_NEAR_BLOCKS);
+        let at_work = |checkpoint, history: &StatsHistory| {
+            checkpoint_at_work(checkpoint, t(1_200), history, newest)
+        };
+        assert_eq!(at_work(read - 1_000, &history), Some(read - 1_000));
+        assert_eq!(
+            at_work(read - CHECKPOINT_NEAR_BLOCKS, &history),
+            Some(read - CHECKPOINT_NEAR_BLOCKS)
+        );
+        // Further behind at its read: the verifier has finished.
+        assert_eq!(at_work(read - CHECKPOINT_NEAR_BLOCKS - 1, &history), None);
+        // A checkpoint height ahead of the verified height is still the verifier at work.
+        assert_eq!(at_work(read + 400, &history), Some(read + 400));
+        // Without a sample, the newest height stands in.
+        let empty = StatsHistory::default();
+        assert_eq!(at_work(read - 1_000, &empty), None);
+        assert_eq!(at_work(newest - 1_000, &empty), Some(newest - 1_000));
+    }
+
+    #[test]
+    fn the_summary_names_the_checkpoints_of_a_metrics_read_30_s_old() {
+        let mut scene = Scene::syncing(1_230);
+        scene.stats = Some(stats(1_230, checkpoint_sync_height(1_230), 12));
+        scene.history = checkpoint_sync();
+        // Read at 1,200 s, 1,000 blocks behind the height then, and 8,500 behind the newest.
+        assert_eq!(checkpoint_sync_height(1_200), 2_300_000);
+        scene.metrics = Some(metrics(1_200, &[(names::CHECKPOINT_HEIGHT, 2_299_000.0)]));
+        let summary = scene.summary();
+        assert!(
+            summary.contains(" · checkpoints verified to 2,299,000 · "),
+            "{summary}"
         );
     }
 

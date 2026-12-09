@@ -22,8 +22,8 @@ use crate::{
         bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, pools_text,
         relative, rough_duration, short_hash, thousands, zec_text,
     },
-    health::{CHECKPOINT_NEAR_BLOCKS, warning_text},
-    stats_history::Sample,
+    health::warning_text,
+    stats_history::{Sample, StatsHistory},
 };
 
 /// How long "Copied" stays beside the best block's Copy button.
@@ -152,30 +152,29 @@ fn chain_row(label: &'static str, text: String) -> ChainRow {
 }
 
 /// The Verification row: `checkpoints to 2,500,000, then full` while the checkpoint verifier
-/// is within [`CHECKPOINT_NEAR_BLOCKS`] of the height, else `full validation since 14:02`
-/// when the log said so.
-pub fn verification_text(
-    checkpoint_height: Option<u64>,
-    height: u64,
-    full_since: Option<&str>,
-) -> Option<String> {
-    match checkpoint_height {
-        Some(checkpoint) if height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS => Some(
-            format!("checkpoints to {}, then full", thousands(checkpoint)),
-        ),
-        _ => full_since.map(|since| format!("full validation since {since}")),
+/// is at work (`checkpoint`, from [`MetricsFacts::checkpoint_at_work`]), else `full
+/// validation since 14:02` when the log said so.
+pub fn verification_text(checkpoint: Option<u64>, full_since: Option<&str>) -> Option<String> {
+    match checkpoint {
+        Some(checkpoint) => Some(format!(
+            "checkpoints to {}, then full",
+            thousands(checkpoint)
+        )),
+        None => full_since.map(|since| format!("full validation since {since}")),
     }
 }
 
 /// The Chain card's rows from the published stats, or from the last sample once zebrad
 /// stopped (no chain name then); empty without either. The details behind the stats add the
 /// headers, the best block, the difficulty, the size on disk, the mempool's bytes, the
-/// supply and the pools, each left out while absent.
+/// supply and the pools, each left out while absent. `history` holds the verified heights
+/// the metrics' checkpoint height is compared with.
 pub fn chain_rows(
     stats: Option<&NodeStats>,
     latest: Option<&Sample>,
     details: Option<&NodeDetails>,
     facts: Option<&MetricsFacts>,
+    history: &StatsHistory,
     full_since: Option<&str>,
 ) -> Vec<ChainRow> {
     let mut rows = Vec::new();
@@ -211,8 +210,8 @@ pub fn chain_rows(
     if let Some(difficulty) = details.and_then(|details| details.difficulty) {
         rows.push(chain_row("Difficulty", difficulty_text(difficulty)));
     }
-    let checkpoint = facts.and_then(|facts| facts.checkpoint_height);
-    if let Some(text) = verification_text(checkpoint, height, full_since) {
+    let checkpoint = facts.and_then(|facts| facts.checkpoint_at_work(history, height));
+    if let Some(text) = verification_text(checkpoint, full_since) {
         rows.push(chain_row("Verification", text));
     }
     if let Some(count) = facts.and_then(|facts| facts.chain_count) {
@@ -433,15 +432,19 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             .insights
             .with(|insights| insights.checkpoints().final_reached.map(local_hhmm));
         let facts = dash.metrics.get();
-        state.node().stats.with(|stats| {
+        let node = state.node();
+        node.stats.with(|stats| {
             dash.details.with(|details| {
-                chain_rows(
-                    stats.as_ref(),
-                    dash.latest.get().as_ref(),
-                    details.as_ref(),
-                    facts.as_ref(),
-                    full_since.as_deref(),
-                )
+                node.history.with(|history| {
+                    chain_rows(
+                        stats.as_ref(),
+                        dash.latest.get().as_ref(),
+                        details.as_ref(),
+                        facts.as_ref(),
+                        history,
+                        full_since.as_deref(),
+                    )
+                })
             })
         })
     });
@@ -727,15 +730,14 @@ mod tests {
     #[test]
     fn verification_rows() {
         assert_eq!(
-            verification_text(Some(2_500_000), 2_502_000, Some("14:02")),
+            verification_text(Some(2_500_000), Some("14:02")),
             Some("checkpoints to 2,500,000, then full".into())
         );
         assert_eq!(
-            verification_text(Some(2_500_000), 2_952_680, Some("14:02")),
+            verification_text(None, Some("14:02")),
             Some("full validation since 14:02".into())
         );
-        assert_eq!(verification_text(Some(2_500_000), 2_952_680, None), None);
-        assert_eq!(verification_text(None, 10, None), None);
+        assert_eq!(verification_text(None, None), None);
     }
 
     fn details() -> NodeDetails {
@@ -798,11 +800,13 @@ mod tests {
 
     #[test]
     fn chain_rows_from_stats_or_the_last_sample() {
+        let none = StatsHistory::default();
         let rows = chain_rows(
             Some(&stats(2_952_680)),
             None,
             None,
             Some(&facts(Some(2_500_000), Some(1))),
+            &none,
             Some("14:02"),
         );
         let texts: Vec<_> = rows.iter().map(|r| (r.label, r.text.as_str())).collect();
@@ -823,6 +827,7 @@ mod tests {
             None,
             None,
             Some(&facts(None, Some(2))),
+            &none,
             None,
         );
         let forked = fork.iter().find(|r| r.label == "Chains in memory").unwrap();
@@ -830,7 +835,14 @@ mod tests {
         assert!(forked.warning);
         // With the details: the whole card, in the specification's order.
         let details = details();
-        let rows = chain_rows(Some(&stats(2_952_680)), None, Some(&details), None, None);
+        let rows = chain_rows(
+            Some(&stats(2_952_680)),
+            None,
+            Some(&details),
+            None,
+            &none,
+            None,
+        );
         let texts: Vec<_> = rows.iter().map(|r| (r.label, r.text.as_str())).collect();
         assert_eq!(
             texts,
@@ -854,9 +866,48 @@ mod tests {
         assert_eq!(best.full.as_deref(), details.best_block_hash.as_deref());
         // Stopped: the last sample, without a chain name.
         let sample = Sample::from_stats(&stats(2_952_680));
-        let rows = chain_rows(None, Some(&sample), None, None, None);
+        let rows = chain_rows(None, Some(&sample), None, None, &none, None);
         let labels: Vec<_> = rows.iter().map(|r| r.label).collect();
         assert_eq!(labels, vec!["Height", "Estimated tip", "Mempool"]);
-        assert!(chain_rows(None, None, None, None, None).is_empty());
+        assert!(chain_rows(None, None, None, None, &none, None).is_empty());
+    }
+
+    #[test]
+    fn the_verification_row_compares_the_checkpoint_with_the_height_at_its_read() {
+        // A checkpoint sync at 250 blocks/s, the tip read every 10 s. The metrics were read
+        // at 1,200 s, 1,000 blocks behind the height then; the newest tip, 30 s later, is
+        // 8,500 blocks ahead of the checkpoint height, as the next metrics read is not in yet.
+        let height = |secs: u64| 2_000_000 + 250 * secs;
+        let mut history = StatsHistory::default();
+        for secs in (900..=1_230).step_by(10) {
+            history.push(&NodeStats {
+                updated_at: at(secs),
+                ..stats(height(secs))
+            });
+        }
+        let checkpoint = height(1_200) - 1_000;
+        let read = MetricsFacts {
+            at: at(1_200),
+            ..facts(Some(checkpoint), None)
+        };
+        let row = |history: &StatsHistory| {
+            chain_rows(
+                Some(&stats(height(1_230))),
+                None,
+                None,
+                Some(&read),
+                history,
+                None,
+            )
+            .into_iter()
+            .find(|row| row.label == "Verification")
+            .map(|row| row.text)
+        };
+        assert_eq!(
+            row(&history),
+            Some("checkpoints to 2,299,000, then full".into())
+        );
+        // Without the heights, the newest stands in.
+        assert_eq!(row(&StatsHistory::default()), None);
     }
 }

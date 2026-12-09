@@ -249,6 +249,16 @@ impl StatsHistory {
         self.samples.get(start)
     }
 
+    /// The verified height at `at`, for a reading taken then: the newest sample's at or before
+    /// it, else the oldest sample's, the nearest after it. `None` without a sample.
+    pub fn height_at(&self, at: SystemTime) -> Option<u64> {
+        let newer = self.samples.partition_point(|s| s.at <= at);
+        self.samples[..newer]
+            .last()
+            .or_else(|| self.samples.first())
+            .map(|sample| sample.height)
+    }
+
     /// The samples from `now - span` on, oldest first; all of them for `None`.
     pub fn window(&self, span: Option<Duration>, now: SystemTime) -> &[Sample] {
         let Some(span) = span else {
@@ -500,6 +510,17 @@ mod tests {
             Some(115)
         );
         assert_eq!(history.oldest_from(Some(at(11))), None);
+    }
+
+    #[test]
+    fn height_at_is_the_newest_sample_up_to_the_time() {
+        let history = history(&[(10, 100), (20, 110), (30, 120)]);
+        assert_eq!(history.height_at(at(20)), Some(110), "a sample at the time");
+        assert_eq!(history.height_at(at(29)), Some(110), "the one before");
+        assert_eq!(history.height_at(at(90)), Some(120), "after the newest");
+        // Before every sample, the nearest is the oldest.
+        assert_eq!(history.height_at(at(0)), Some(100));
+        assert_eq!(StatsHistory::default().height_at(at(20)), None);
     }
 
     #[test]
