@@ -61,8 +61,8 @@ use std::{
 };
 
 use launcher_types::{
-    MAX_MEMBERS, MachineResources, MemoryPressure, Network, NodeId, NodeKind, NodeResources, Phase,
-    Platform, ProcessUsage, Status, VolumeUsage,
+    MAX_MEMBERS, MachineResources, MemoryPressure, Network, NodeId, NodeKind, NodeResources,
+    NodeTick, Phase, Platform, ProcessUsage, Status, Tick, VolumeUsage,
 };
 use leptos::prelude::*;
 
@@ -658,9 +658,23 @@ pub(super) fn backfill(
     (tree, nodes, machines)
 }
 
-/// The main zebrad's samples from before the page loaded (`?backfill`), oldest first.
-pub(super) fn backfilled_nodes() -> Vec<NodeResources> {
-    BACKFILLED.with_borrow(|(nodes, _)| nodes.clone())
+/// The main zebrad's samples and the computer's from before the page loaded (`?backfill`),
+/// oldest first: one tick for each 5 s, which a new `tick` listener gets first.
+pub(super) fn backfilled_ticks(main: &NodeId) -> Vec<Tick> {
+    let (nodes, machines) = BACKFILLED.with_borrow(Clone::clone);
+    nodes
+        .into_iter()
+        .zip(machines)
+        .map(|(sample, machine)| Tick {
+            at_ms: nodes::unix_ms(sample.at),
+            nodes: vec![NodeTick {
+                resources: Some(Some(sample)),
+                ..nodes::unchanged(main)
+            }],
+            machine: Some(Some(as_published(machine))),
+            zeal: None,
+        })
+        .collect()
 }
 
 /// A herd node's resource samples: its runs and its newest sample.
@@ -1025,14 +1039,11 @@ pub async fn get_node_resources() -> Option<NodeResources> {
     mock().resources.get_untracked()
 }
 
-/// Calls `handler` with every change of the computer's resources, starting with the current
-/// value; with `?backfill`, its samples from before the page loaded come first.
-pub fn on_machine_resources(handler: impl Fn(Option<MachineResources>) + 'static) {
+/// Queues every change of the computer's resources for the next tick, starting with the
+/// current value.
+pub(super) fn report_machine() {
     let machine = mock().machine;
-    for sample in BACKFILLED.with_borrow(|(_, machines)| machines.clone()) {
-        handler(Some(as_published(sample)));
-    }
-    Effect::new(move |_| handler(machine.get().map(as_published)));
+    Effect::new(move |_| nodes::queue_machine(machine.get().map(as_published)));
 }
 
 pub async fn get_machine_resources() -> Option<MachineResources> {

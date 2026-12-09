@@ -7,8 +7,10 @@
 //! (each node's supervisor, RPC monitor and metrics poller, with its managed
 //! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
 //! every node's process tree) and the computer's
-//! sampler, forward their state to the UI, and start the nodes that start at
-//! launch. Quitting stops every node first; see [`exit`].
+//! sampler, forward their state to the UI (each change of the node list and
+//! of a node's status at once, the other values in a tick every 5 s; see
+//! [`bridge`]), and start the nodes that start at launch. Quitting stops
+//! every node first; see [`exit`].
 
 pub mod app_state;
 pub mod bridge;
@@ -164,7 +166,7 @@ fn setup(app: &AppHandle) {
             let plan = launch_plan(&state.settings.current(), &state.registry.infos());
             app.manage(updater::start(app, &state, &plan));
             bridge::forward_nodes(app.clone(), state.registry.clone());
-            bridge::forward_machine_resources(app.clone(), state.machine.clone());
+            bridge::forward_ticks(app.clone(), &state);
             bridge::forward_herd(app.clone(), &state.herd);
             tray::install(app, &state);
             for id in &plan.start_now {

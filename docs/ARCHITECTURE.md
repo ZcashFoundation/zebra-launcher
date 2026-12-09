@@ -268,36 +268,46 @@ The herd adds the `herd` event (one network's `HerdView`, at most once a second 
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd).
 
-Events carry changes the UI did not ask for: `nodes` (the list, a `Vec<NodeInfo>`,
-whenever a node's info changes), and for each node, as a `NodeEvent {node, value}`,
-`status` (every `Status` change), `node_stats` (every `Option<NodeStats>` change),
-`node_details` (every `Option<NodeDetails>` change: the details behind the stats, from
-the same RPC poll), `metrics` (every `Option<MetricsSnapshot>` change: zebrad's
-Prometheus page, read every 10 s while it runs) and `stale_process` (a zebrad from an
-earlier launcher run blocked the start at launch). The bridge starts a node's forwarders
-when it appears and stops them when it leaves (by handle serial, so a node that gets a
-new id during the first run gets new ones). `node_resources` carries each node's `Option<NodeResources>` the same way (its process
-tree, read every 5 s from the spawn until the run is finalized), with the snapshot
-`get_node_resources {node}`; `machine_resources` carries no node id (every
-`Option<MachineResources>` change: the computer's CPU and memory every 5 s, with the volumes
-that hold the nodes' data folders, read every 30 s), with the
-snapshot `get_machine_resources`. For the updater there are
-`update_info` (every `UpdateInfo` change), `update_state` (its `UpdateState`, when that
-changed) and `update_health_failed` (an `UpdateHealthFailure` after an update that did not
-come back healthy), with the snapshot `get_update_info`.
+Events carry changes the UI did not ask for:
 
-At startup the UI subscribes to every event first and then fetches the node list
-(`list_nodes`), `get_machine_resources` and `get_update_info`, so no
-change falls between the two; each node, once
-the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
-`get_node_details`, `get_metrics`, `get_node_resources`) and subscribes to its log, which streams the retained
-history before live lines, so logs need no snapshot request. An event for a node the list
-has not brought yet is dropped; that node's snapshots cover it.
-An event that arrives while a snapshot request is in flight is newer than the snapshot,
-so the UI drops a node's snapshot once an event of the same kind has arrived for that
-node, the list snapshot once a `nodes` event has, and the resource snapshots once an event
-of their kind has (for the updater: `update_info`; an `update_state` that arrives before
-any `update_info` replaces the snapshot's state).
+| Event | Payload | When |
+|---|---|---|
+| `nodes` | the list, a `Vec<NodeInfo>` | whenever a node's info changes |
+| `status` | `NodeEvent {node, value: Status}` | every `Status` change of a node, at once: phase changes drive the buttons |
+| `stale_process` | `NodeEvent {node, value: StaleProcessInfo}` | a zebrad from an earlier launcher run blocked the start at launch |
+| `tick` | `Tick {at_ms, nodes, machine, zeal}` | every 5 s, with what changed since the previous tick; none when nothing did |
+| `herd` | one network's `HerdView` | whenever it changes, at most once a second per network |
+| `update_info`, `update_state`, `update_health_failed` | `UpdateInfo`, its `UpdateState`, an `UpdateHealthFailure` | every `UpdateInfo` change; its state when that changed; an update that did not come back healthy |
+
+A tick (`launcher_core::tick`) carries, for each node whose values changed, a `NodeTick`
+with its id and each of `stats` (`Option<NodeStats>`, the RPC poll), `details`
+(`Option<NodeDetails>`, the details behind the stats from the same poll), `metrics`
+(`Option<MetricsSnapshot>`: zebrad's Prometheus page, read every 10 s while it runs) and
+`resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
+the run is finalized) that changed; then `machine` (`Option<MachineResources>`: the
+computer's CPU and memory every 5 s, with the volumes that hold the nodes' data folders,
+read every 30 s) and `zeal` (Zeal's own row, which the UI does not show yet). A value left
+out is unchanged; on the wire it has no key, while a `None` is `null`. The bridge
+(`src-tauri/src/bridge.rs`) runs one status forwarder per node, started when the node
+appears and stopped when it leaves (by handle serial, so a node that gets a new id during
+the first run gets a new one), and one task that builds a tick every 5 s with a
+`TickBuilder` over the registry's node list, the computer's sampler and the hub's Zeal row
+(`emit_every`). A node new to the builder is carried whole, and a node that left is
+dropped. Each value has a snapshot command: `get_status`, `get_node_stats`,
+`get_node_details`, `get_metrics` and `get_node_resources {node}`, `get_machine_resources`,
+`get_herd` and `get_update_info`.
+
+At startup the UI listens first and then fetches the node list (`list_nodes`), then
+`get_machine_resources` and `get_update_info`, so no change falls between the two; each
+node, once the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
+`get_node_details`, `get_metrics`, `get_node_resources`) and subscribes to its log, which
+streams the retained history before live lines, so logs need no snapshot request. A status
+or a tick for a node the list has not brought yet is dropped; that node's snapshots cover
+it. A value that arrives while a snapshot request is in flight is newer than the snapshot,
+so the UI drops a node's snapshot once a `status` event or a tick has brought a value of
+the same kind for that node, the list snapshot once a `nodes` event has, and the computer's
+snapshot once a tick has brought the computer's resources (for the updater: `update_info`;
+an `update_state` that arrives before any `update_info` replaces the snapshot's state).
 Log batches are merged by `seq`, so their order does not matter.
 `stale_process` may be emitted before the UI listens, so the stale-process banner is
 driven by `status.stale`, which the snapshot carries; likewise `update_health_failed`

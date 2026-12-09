@@ -1,7 +1,7 @@
 //! Zeal's own footprint while it runs four fake zebrads, wired the way the app's `start`
 //! (`src-tauri/src/lib.rs`) wires them: the registry with production intervals, the
 //! computer's sampler and the herd, plus a model of `src-tauri/src/bridge.rs` that serializes
-//! every event and log batch the bridge would send and counts them. This test process stands
+//! every event, tick and log batch the bridge would send and counts them. This test process stands
 //! in for Zeal's backend: its CPU, memory, threads and I/O are the figures, and the nodes are
 //! its children.
 //!
@@ -32,6 +32,7 @@ use launcher_core::{
     settings::SettingsStore,
     stream::{pump_logs, throttle},
     supervisor::StartOptions,
+    tick::{TICK_INTERVAL, TickBuilder, emit_every},
 };
 use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
@@ -62,8 +63,9 @@ const STOP_LIMIT: Duration = Duration::from_secs(90);
 const CALL_LIMIT: Duration = Duration::from_secs(10);
 /// The id of the real zebrad that `ZEAL_FOOTPRINT_ZEBRAD` adds.
 const REAL_ID: &str = "real-zebrad";
-/// The bridge's herd throttle (`HERD_INTERVAL` in `src-tauri/src/bridge.rs`). The log batching
-/// and the throttle itself are the app's own, from `launcher_core::stream`.
+/// The bridge's herd throttle (`HERD_INTERVAL` in `src-tauri/src/bridge.rs`). The log batching,
+/// the throttle itself and the tick loop are the app's own, from `launcher_core::stream` and
+/// `launcher_core::tick`.
 const HERD_INTERVAL: Duration = Duration::from_secs(1);
 /// The name of each node's log-file writer thread (`crates/launcher-core/src/logfile.rs`):
 /// its write syscalls are the log files', counted apart from the sockets' and the wakeups'.
@@ -357,24 +359,19 @@ fn from_root(value: OsString) -> PathBuf {
 enum Kind {
     Nodes,
     Status,
-    NodeStats,
-    NodeDetails,
-    Metrics,
-    NodeResources,
-    MachineResources,
+    Tick,
     Herd,
     Logs,
 }
 
+/// How many kinds there are: the length of [`Kind::ALL`].
+const KINDS: usize = 5;
+
 impl Kind {
-    const ALL: [Kind; 9] = [
+    const ALL: [Kind; KINDS] = [
         Kind::Nodes,
         Kind::Status,
-        Kind::NodeStats,
-        Kind::NodeDetails,
-        Kind::Metrics,
-        Kind::NodeResources,
-        Kind::MachineResources,
+        Kind::Tick,
         Kind::Herd,
         Kind::Logs,
     ];
@@ -383,18 +380,14 @@ impl Kind {
         match self {
             Kind::Nodes => events::NODES,
             Kind::Status => events::STATUS,
-            Kind::NodeStats => events::NODE_STATS,
-            Kind::NodeDetails => events::NODE_DETAILS,
-            Kind::Metrics => events::METRICS,
-            Kind::NodeResources => events::NODE_RESOURCES,
-            Kind::MachineResources => events::MACHINE_RESOURCES,
+            Kind::Tick => events::TICK,
             Kind::Herd => events::HERD,
             Kind::Logs => "log batches (channel)",
         }
     }
 
     fn index(self) -> usize {
-        // A fieldless enum's discriminant: 0 to 8, its place in `ALL`.
+        // A fieldless enum's discriminant: 0 to 4, its place in `ALL`.
         self as usize
     }
 }
@@ -402,8 +395,8 @@ impl Kind {
 /// The bridge model's counters, shared by its tasks.
 #[derive(Default)]
 struct Ipc {
-    events: [AtomicU64; 9],
-    bytes: [AtomicU64; 9],
+    events: [AtomicU64; KINDS],
+    bytes: [AtomicU64; KINDS],
     /// Log lines in the batches, gap markers left out.
     lines: AtomicU64,
     /// Timer wakeups of the log batchers that found no line to send (`pump_logs`' `idle`).
@@ -428,8 +421,8 @@ impl Ipc {
     }
 }
 
-/// The model of the bridge `setup` starts: `forward_nodes`, `forward_machine_resources` and
-/// `forward_herd`, with the log subscription the UI makes for every node.
+/// The model of the bridge `setup` starts: `forward_nodes`, `forward_ticks` and `forward_herd`,
+/// with the log subscription the UI makes for every node.
 fn bridge(
     ipc: &Arc<Ipc>,
     registry: &RegistryHandle,
@@ -438,12 +431,11 @@ fn bridge(
 ) {
     tokio::spawn(forward_list(ipc.clone(), registry.watch_summaries()));
     tokio::spawn(forward_nodes(ipc.clone(), registry.watch_nodes()));
-    tokio::spawn(forward_watch(
-        ipc.clone(),
-        Kind::MachineResources,
-        None,
-        machine,
-    ));
+    let builder = TickBuilder::new(registry.watch_nodes(), machine, registry.hub().zeal());
+    let ticks = ipc.clone();
+    tokio::spawn(emit_every(builder, TICK_INTERVAL, move |tick| {
+        ticks.send(Kind::Tick, &tick)
+    }));
     for network in herd::NETWORKS {
         let ipc = ipc.clone();
         tokio::spawn(throttle(herd.watch(network), HERD_INTERVAL, move |view| {
@@ -452,7 +444,8 @@ fn bridge(
     }
 }
 
-/// `forward_nodes`: each published handle's forwarders, ended when it leaves the list.
+/// `forward_nodes`: each published handle's status forwarder, and the UI's log subscription,
+/// ended when it leaves the list.
 async fn forward_nodes(ipc: Arc<Ipc>, mut nodes: watch::Receiver<Arc<Vec<NodeHandle>>>) {
     let mut running: Vec<(u64, Vec<JoinHandle<()>>)> = Vec::new();
     loop {
@@ -476,37 +469,11 @@ async fn forward_nodes(ipc: Arc<Ipc>, mut nodes: watch::Receiver<Arc<Vec<NodeHan
 }
 
 fn forward_node(ipc: &Arc<Ipc>, node: &NodeHandle) -> Vec<JoinHandle<()>> {
-    let id = || Some(node.id.clone());
     vec![
-        tokio::spawn(forward_watch(
+        tokio::spawn(forward_status(
             ipc.clone(),
-            Kind::Status,
-            id(),
+            node.id.clone(),
             node.supervisor.watch_status(),
-        )),
-        tokio::spawn(forward_watch(
-            ipc.clone(),
-            Kind::NodeStats,
-            id(),
-            node.stats.clone(),
-        )),
-        tokio::spawn(forward_watch(
-            ipc.clone(),
-            Kind::NodeDetails,
-            id(),
-            node.details.clone(),
-        )),
-        tokio::spawn(forward_watch(
-            ipc.clone(),
-            Kind::Metrics,
-            id(),
-            node.metrics.clone(),
-        )),
-        tokio::spawn(forward_watch(
-            ipc.clone(),
-            Kind::NodeResources,
-            id(),
-            node.resources.clone(),
         )),
         tokio::spawn(forward_logs(ipc.clone(), node.clone())),
     ]
@@ -531,25 +498,21 @@ async fn forward_list(ipc: Arc<Ipc>, mut summaries: watch::Receiver<Vec<NodeSumm
     }
 }
 
-/// `forward_watch`, or `forward_value` without a node: the value now and on every change.
-async fn forward_watch<T: Clone + Serialize>(
+/// `forward_watch` for a node's status: the value now and on every change.
+async fn forward_status<T: Clone + Serialize>(
     ipc: Arc<Ipc>,
-    kind: Kind,
-    node: Option<NodeId>,
+    node: NodeId,
     mut rx: watch::Receiver<T>,
 ) {
     loop {
         let value = rx.borrow_and_update().clone();
-        match &node {
-            Some(node) => ipc.send(
-                kind,
-                &NodeEvent {
-                    node: node.clone(),
-                    value,
-                },
-            ),
-            None => ipc.send(kind, &value),
-        }
+        ipc.send(
+            Kind::Status,
+            &NodeEvent {
+                node: node.clone(),
+                value,
+            },
+        );
         if rx.changed().await.is_err() {
             return;
         }
@@ -725,8 +688,8 @@ fn log_writers() -> BTreeMap<u32, u64> {
 struct Snapshot {
     at: Instant,
     own: Own,
-    events: [u64; 9],
-    bytes: [u64; 9],
+    events: [u64; KINDS],
+    bytes: [u64; KINDS],
     lines: u64,
     idle_ticks: u64,
     read_micros: u64,
@@ -739,7 +702,8 @@ struct Snapshot {
 }
 
 async fn snapshot(ipc: &Ipc, reads: &TreeReads, fakes: &[NodeHandle]) -> Snapshot {
-    let load = |counters: &[AtomicU64; 9]| counters.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let load =
+        |counters: &[AtomicU64; KINDS]| counters.each_ref().map(|c| c.load(Ordering::Relaxed));
     let at = Instant::now();
     let own = own();
     let writers = log_writers();
@@ -1006,8 +970,8 @@ fn counted(requests: &[(&str, u64)]) -> Snapshot {
     Snapshot {
         at: Instant::now(),
         own: Own::default(),
-        events: [0; 9],
-        bytes: [0; 9],
+        events: [0; KINDS],
+        bytes: [0; KINDS],
         lines: 0,
         idle_ticks: 0,
         read_micros: 0,

@@ -47,12 +47,11 @@ pub mod events {
     pub const NODES: &str = "nodes";
     /// Every [`Status`](crate::Status) change of a node.
     pub const STATUS: &str = "status";
-    /// Every `Option<NodeStats>` change of a node ([`NodeStats`](crate::NodeStats)).
-    pub const NODE_STATS: &str = "node_stats";
-    /// Every `Option<NodeDetails>` change of a node
-    /// ([`NodeDetails`](crate::NodeDetails)): the details behind the node
-    /// statistics, from the same RPC poll.
-    pub const NODE_DETAILS: &str = "node_details";
+    /// Every 5 s, what changed since the previous tick: each node's statistics, details,
+    /// metrics and resources, the computer's resources and Zeal's own row, a
+    /// [`Tick`](crate::Tick). Not sent when nothing changed. Not about one node: each
+    /// [`NodeTick`](crate::NodeTick) carries its node's id.
+    pub const TICK: &str = "tick";
     /// A node was to start at launch, but a zebrad from an earlier launcher
     /// run is still alive: a [`StaleProcessInfo`](crate::StaleProcessInfo).
     /// The UI offers `start_node_killing_stale`.
@@ -64,19 +63,6 @@ pub mod events {
     /// The launcher did not come back healthy after an update: an
     /// [`UpdateHealthFailure`](crate::UpdateHealthFailure).
     pub const UPDATE_HEALTH_FAILED: &str = "update_health_failed";
-    /// Every `Option<MetricsSnapshot>` change of a node
-    /// ([`MetricsSnapshot`](crate::MetricsSnapshot)): zebrad's Prometheus
-    /// metrics, read every 10 s while it runs.
-    pub const METRICS: &str = "metrics";
-    /// Every `Option<NodeResources>` change of a node
-    /// ([`NodeResources`](crate::NodeResources)): what its processes use, read
-    /// every 5 s from the spawn until the run ends.
-    pub const NODE_RESOURCES: &str = "node_resources";
-    /// Every `Option<MachineResources>` change
-    /// ([`MachineResources`](crate::MachineResources)): the computer's CPU and
-    /// memory, read every 5 s. Not about one node: the value alone, without a
-    /// `NodeEvent`.
-    pub const MACHINE_RESOURCES: &str = "machine_resources";
     /// One network's [`HerdView`](crate::herd::HerdView), whenever it changes and at most
     /// once a second per network. Not about one node: the value alone.
     pub const HERD: &str = "herd";

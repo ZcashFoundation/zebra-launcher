@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, LogLine, MetricsSnapshot, Network, NodeDetails, NodeId, NodeInfo,
-    NodeKind, NodeProgram, NodeResources, NodeStats, Phase, StaleProcessInfo, Status,
+    NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, Phase, StaleProcessInfo, Status,
 };
 use leptos::prelude::*;
 
@@ -20,8 +20,9 @@ use crate::{
     stats_history::StatsHistory,
 };
 
-/// Which of a node's events have arrived: a snapshot fetched while one was on its way is older
-/// than the event, so it is not applied over it.
+/// Which of a node's values have arrived in a `status` event or a tick: a snapshot fetched
+/// while one was on its way is older than it, so it is not applied over it
+/// ([`NodeState::apply_snapshot`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
     pub status: bool,
@@ -36,7 +37,7 @@ pub struct Seen {
 pub struct NodeState {
     /// Who the node is: id, name, kind, network, folder, ports.
     pub info: RwSignal<NodeInfo>,
-    /// The events that have arrived for the node, for its snapshots.
+    /// The values that have arrived for the node in events and ticks, for its snapshots.
     pub seen: StoredValue<Seen>,
     pub status: RwSignal<Status>,
     /// Whether a status has arrived from the backend: until then `status` is the default
@@ -70,9 +71,25 @@ pub struct NodeState {
     pub config_changed: RwSignal<u64>,
 }
 
+/// One of the snapshots a node new to the UI reads: what the backend holds now, for each value
+/// that otherwise comes only when it changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Snapshot {
+    Status(Status),
+    Stats(Option<NodeStats>),
+    Details(Option<NodeDetails>),
+    Metrics(Option<MetricsSnapshot>),
+    Resources(Option<NodeResources>),
+}
+
 impl NodeState {
     /// A node nothing has been heard about yet.
     pub fn new(info: NodeInfo) -> Self {
+        Self::new_at(info, clock::now())
+    }
+
+    /// [`NodeState::new`] at `now`: the clock reads JavaScript's, which a native test has not.
+    pub(crate) fn new_at(info: NodeInfo, now: SystemTime) -> Self {
         NodeState {
             info: RwSignal::new(info),
             seen: StoredValue::new(Seen::default()),
@@ -87,8 +104,50 @@ impl NodeState {
             metrics_history: RwSignal::new(MetricsHistory::default()),
             resources: RwSignal::new(None),
             resource_history: RwSignal::new(ResourceHistory::default()),
-            phase_since: RwSignal::new(clock::now()),
+            phase_since: RwSignal::new(now),
             config_changed: RwSignal::new(0),
+        }
+    }
+
+    /// Applies the node's part of a tick: each value it carries is marked seen, so a snapshot
+    /// read before it is not applied over it, and recorded. A value it leaves out is unchanged.
+    pub fn apply_tick(&self, tick: NodeTick) {
+        let NodeTick {
+            id: _,
+            stats,
+            details,
+            metrics,
+            resources,
+        } = tick;
+        if let Some(stats) = stats {
+            self.mark_seen(|seen| &mut seen.stats);
+            self.record_stats(stats);
+        }
+        if let Some(details) = details {
+            self.mark_seen(|seen| &mut seen.details);
+            self.record_details(details);
+        }
+        if let Some(metrics) = metrics {
+            self.mark_seen(|seen| &mut seen.metrics);
+            self.record_metrics(metrics);
+        }
+        if let Some(resources) = resources {
+            self.mark_seen(|seen| &mut seen.resources);
+            self.record_resources(resources);
+        }
+    }
+
+    /// Applies a snapshot, unless a value of its kind arrived since its read was sent (a
+    /// `status` event, or a tick): that value is newer.
+    pub fn apply_snapshot(&self, snapshot: Snapshot) {
+        let seen = self.seen.get_value();
+        match snapshot {
+            Snapshot::Status(status) if !seen.status => self.record_status(status),
+            Snapshot::Stats(stats) if !seen.stats => self.record_stats(stats),
+            Snapshot::Details(details) if !seen.details => self.record_details(details),
+            Snapshot::Metrics(metrics) if !seen.metrics => self.record_metrics(metrics),
+            Snapshot::Resources(sample) if !seen.resources => self.record_resources(sample),
+            _ => {}
         }
     }
 
@@ -257,14 +316,9 @@ impl NodeState {
         api::restart_node(&self.id()).await
     }
 
-    /// Notes that an event of the kind `pick` names arrived.
+    /// Notes that a value of the kind `pick` names arrived in an event or a tick.
     pub fn mark_seen(&self, pick: fn(&mut Seen) -> &mut bool) {
         self.seen.update_value(|seen| *pick(seen) = true);
-    }
-
-    /// Whether an event of the kind `pick` names has arrived.
-    pub fn has_seen(&self, pick: fn(&Seen) -> bool) -> bool {
-        self.seen.with_value(pick)
     }
 }
 
@@ -272,10 +326,195 @@ impl NodeState {
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
+    use launcher_types::Platform;
+
     use super::*;
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    const ID: &str = "zebrad-mainnet";
+
+    fn node() -> NodeState {
+        let info = NodeInfo {
+            id: NodeId::new(ID).expect("a valid id"),
+            ..placeholder()
+        };
+        NodeState::new_at(info, at(0))
+    }
+
+    /// A tick for the node that carries nothing.
+    fn unchanged() -> NodeTick {
+        NodeTick {
+            id: NodeId::new(ID).expect("a valid id"),
+            stats: None,
+            details: None,
+            metrics: None,
+            resources: None,
+        }
+    }
+
+    fn stats(secs: u64, height: u64) -> NodeStats {
+        NodeStats {
+            height,
+            estimated_height: 3_000_000,
+            best: None,
+            verification_progress: 0.5,
+            peers: 8,
+            mempool_transactions: 3,
+            chain: "main".into(),
+            zebrad_version: "7.3.0".into(),
+            last_error: None,
+            eos: None,
+            updated_at: at(secs),
+        }
+    }
+
+    fn details(secs: u64) -> NodeDetails {
+        NodeDetails {
+            peers: Vec::new(),
+            best_block_hash: None,
+            headers: Some(3_000_000),
+            difficulty: None,
+            size_on_disk: None,
+            chain_supply_zec: None,
+            value_pools: Vec::new(),
+            active_upgrade: None,
+            subversion: None,
+            protocol_version: None,
+            mempool_bytes: None,
+            mempool_usage: None,
+            updated_at: at(secs),
+        }
+    }
+
+    fn metrics(secs: u64) -> MetricsSnapshot {
+        MetricsSnapshot {
+            at: at(secs),
+            families: Vec::new(),
+        }
+    }
+
+    fn resources(run_secs: u64) -> NodeResources {
+        NodeResources {
+            run: 1,
+            at: at(1000 + run_secs),
+            spawned_at: at(1000),
+            run_secs: run_secs as f64,
+            platform: Platform::Linux,
+            cpu_secs: run_secs as f64,
+            cpu_cores: Some(1.0),
+            memory_bytes: 1_000_000,
+            peak_memory_bytes: 2_000_000,
+            committed_bytes: None,
+            read_bytes: Some(1),
+            written_bytes: Some(2),
+            processes: 1,
+            threads: Some(4),
+            descriptors: Some(9),
+            members: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_tick_updates_only_the_fields_it_carries() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            node.apply_tick(NodeTick {
+                stats: Some(Some(stats(10, 100))),
+                ..unchanged()
+            });
+            assert_eq!(node.stats.get_untracked(), Some(stats(10, 100)));
+            assert_eq!(
+                node.history
+                    .with_untracked(|h| h.latest().map(|s| s.height)),
+                Some(100)
+            );
+            assert_eq!(node.details.get_untracked(), None);
+            assert_eq!(node.metrics.get_untracked(), None);
+            assert_eq!(node.resources.get_untracked(), None);
+            assert_eq!(
+                node.seen.get_value(),
+                Seen {
+                    stats: true,
+                    ..Seen::default()
+                },
+                "only what the tick carried is seen"
+            );
+
+            node.apply_tick(NodeTick {
+                details: Some(Some(details(10))),
+                metrics: Some(Some(metrics(10))),
+                resources: Some(Some(resources(10))),
+                ..unchanged()
+            });
+            assert_eq!(node.stats.get_untracked(), Some(stats(10, 100)));
+            assert_eq!(node.details.get_untracked(), Some(details(10)));
+            assert_eq!(node.metrics.get_untracked(), Some(metrics(10)));
+            assert_eq!(node.resources.get_untracked(), Some(resources(10)));
+            assert!(
+                node.metrics_history
+                    .with_untracked(|h| h.latest().is_some())
+            );
+            assert!(
+                node.resource_history
+                    .with_untracked(|h| h.latest().is_some())
+            );
+
+            // A `None` is a change: the node stopped publishing them.
+            node.apply_tick(NodeTick {
+                metrics: Some(None),
+                resources: Some(None),
+                ..unchanged()
+            });
+            assert_eq!(node.metrics.get_untracked(), None);
+            assert_eq!(node.resources.get_untracked(), None);
+            assert_eq!(node.stats.get_untracked(), Some(stats(10, 100)));
+            assert_eq!(node.details.get_untracked(), Some(details(10)));
+
+            // A tick that carries nothing for the node changes nothing.
+            node.apply_tick(unchanged());
+            assert_eq!(node.stats.get_untracked(), Some(stats(10, 100)));
+            assert_eq!(node.details.get_untracked(), Some(details(10)));
+        });
+    }
+
+    #[test]
+    fn a_snapshot_fetched_after_a_tick_is_not_applied_over_it() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            // The snapshot reads are on their way when a tick brings newer values.
+            node.apply_tick(NodeTick {
+                stats: Some(Some(stats(20, 200))),
+                resources: Some(Some(resources(20))),
+                ..unchanged()
+            });
+            // They answer with what the backend held before the tick: not applied.
+            node.apply_snapshot(Snapshot::Stats(Some(stats(15, 150))));
+            node.apply_snapshot(Snapshot::Resources(None));
+            assert_eq!(node.stats.get_untracked(), Some(stats(20, 200)));
+            assert_eq!(
+                node.history
+                    .with_untracked(|h| h.latest().map(|s| s.height)),
+                Some(200),
+                "the older statistics are not filed either"
+            );
+            assert_eq!(node.resources.get_untracked(), Some(resources(20)));
+
+            // The kinds the tick did not carry take their snapshots.
+            node.apply_snapshot(Snapshot::Details(Some(details(15))));
+            node.apply_snapshot(Snapshot::Metrics(Some(metrics(15))));
+            assert_eq!(node.details.get_untracked(), Some(details(15)));
+            assert_eq!(node.metrics.get_untracked(), Some(metrics(15)));
+
+            // A status event counts the same way for the status snapshot.
+            node.mark_seen(|seen| &mut seen.status);
+            node.apply_snapshot(Snapshot::Status(status(Phase::Running, Some(0))));
+            assert!(!node.status_loaded.get_untracked());
+        });
     }
 
     fn status(phase: Phase, started_at: Option<u64>) -> Status {

@@ -84,8 +84,8 @@ use crate::{clock, format};
 use config::SAMPLE_CONFIG;
 use log_lines::{sample_line, startup_left};
 use metrics::MetricsInput;
+pub use resources::get_machine_resources;
 use resources::{LowDisk, LowMemory, MockTree, OsFlag};
-pub use resources::{get_machine_resources, on_machine_resources};
 use updates::{MOCK_RELEASES_URL, MOCK_VERSION, UpdateFlag, health_failure};
 pub use updates::{
     cancel_update, check_for_update, get_update_info, install_update, on_update_health_failed,

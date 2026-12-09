@@ -293,7 +293,8 @@ with absolute local HTML paths in Tauri and illustrative paths in the browser mo
 commands manage the list: `list_nodes`, `add_node` (validates a draft spec: ports, folder,
 binary, dependency), `update_node`, `remove_node`, `inspect_binary` (runs `--version` and
 guesses the kind) and `suggest_ports`. Events carry the node id (`status { node, status }`,
-and so on), and `nodes` publishes the summaries. The UI keeps one log subscription per node
+and so on; a `tick` carries each node's id beside its changed values), and `nodes`
+publishes the summaries. The UI keeps one log subscription per node
 it shows and folds each node's log analysis separately.
 
 ## User interface
@@ -474,9 +475,11 @@ Where phase 2a's code differs from the design above:
 - **The node summary is the node's info and phase.** `NodeSummary` carries no height, tip,
   peers or disk: the UI has those from each node's own events, and the tray needs only the
   phase.
-- **Events are `{node, value}`.** Every node-scoped event carries a `NodeEvent { node,
-  value }` (`status`, `node_stats`, `node_details`, `metrics`, `stale_process`), and `nodes`
-  carries the list as `NodeInfo`s.
+- **Events are `{node, value}`, or a tick.** A node-scoped event carries a `NodeEvent { node,
+  value }` (`status`, `stale_process`), and `nodes` carries the list as `NodeInfo`s. Each
+  node's statistics, details, metrics and resources go out every 5 s in one `tick` with
+  every node's changes, each `NodeTick` with its node's id (see
+  [ARCHITECTURE.md](ARCHITECTURE.md#ui-and-backend-ipc)).
 - **No kind adapter or `LaunchSpec` yet.** With zebrad the only kind, the supervisor still
   takes zebrad's command line; the adapter comes with the second kind.
 - **`add_node` fills in the draft.** A draft may leave out the id (the first free one for the

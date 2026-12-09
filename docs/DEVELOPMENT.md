@@ -322,11 +322,12 @@ so plain `cargo test` still needs no zebrad.
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
 four fake zebrads on Mainnet, wired the way the app wires them: the registry with production
 intervals, the computer's sampler, the herd, and a model of `src-tauri/src/bridge.rs` that
-serializes every event and log batch the bridge would send to the UI (each node's status,
-statistics, details, metrics and resources, the computer, the herd at most once a second per
-network, the node list, and each node's logs in 100 ms batches). The log batches and the
-herd's throttle run the app's own `pump_logs` and `throttle`
-(`crates/launcher-core/src/stream.rs`), so a change to them shows in the figures. The test
+serializes every event and log batch the bridge would send to the UI (each node's status, a
+tick every 5 s with what changed of the nodes' statistics, details, metrics and resources, the
+computer's and Zeal's own row, the herd at most once a second per network, the node list, and
+each node's logs in 100 ms batches). The log batches, the herd's throttle and the ticks run the
+app's own `pump_logs`, `throttle` (`crates/launcher-core/src/stream.rs`) and `emit_every`
+(`crates/launcher-core/src/tick.rs`), so a change to them shows in the figures. The test
 process stands in for Zeal: the figures are its own, and the fakes are its children. Linux
 only.
 

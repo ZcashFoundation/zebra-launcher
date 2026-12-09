@@ -1,12 +1,11 @@
 //! Forwards launcher-core's channels to the webview.
 //!
-//! The node list and each node's status, statistics, details, metrics and
-//! resources change rarely, so every change is emitted as a Tauri event
-//! ([`events::NODES`], and for each node [`events::STATUS`],
-//! [`events::NODE_STATS`], [`events::NODE_DETAILS`], [`events::METRICS`],
-//! [`events::NODE_RESOURCES`] with the node's id in a [`NodeEvent`]); so are
-//! the computer's resources, without an id ([`events::MACHINE_RESOURCES`]).
-//! Logs can arrive by the thousand per second, so they go through a
+//! The node list and each node's status drive the buttons, so every change
+//! is emitted at once as a Tauri event ([`events::NODES`], and for each node
+//! [`events::STATUS`] with the node's id in a [`NodeEvent`]). Each node's
+//! statistics, details, metrics and resources, the computer's resources and
+//! Zeal's own row go out together every 5 s, as one [`events::TICK`] of what
+//! changed. Logs can arrive by the thousand per second, so they go through a
 //! `tauri::ipc::Channel` in batches, one subscription per node.
 //! Each network's herd is an event too ([`events::HERD`]), at most once a second per
 //! network.
@@ -24,36 +23,37 @@ use launcher_core::{
     registry::{NodeHandle, NodeSummary, RegistryHandle},
     stream::{pump_logs, throttle},
     supervisor::LogSubscription,
+    tick::{TICK_INTERVAL, TickBuilder, emit_every},
 };
-use launcher_types::{LogLine, MachineResources, NodeEvent, NodeId, NodeInfo, events};
+use launcher_types::{LogLine, NodeEvent, NodeId, NodeInfo, events};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime, async_runtime::JoinHandle, ipc::Channel};
 use tokio::sync::watch;
 
+use crate::app_state::AppState;
+
 /// Emits [`events::NODES`] now and whenever the nodes' infos change, and
-/// each node's events now and on every change, for as long as the node is in
-/// the list. A node that leaves, or gets a new id during the first run,
-/// takes its forwarders with it.
+/// each node's [`events::STATUS`] now and on every change, for as long as the
+/// node is in the list. A node that leaves, or gets a new id during the first
+/// run, takes its forwarder with it.
 pub fn forward_nodes<R: Runtime>(app: AppHandle<R>, registry: RegistryHandle) {
     tauri::async_runtime::spawn(forward_list(app.clone(), registry.watch_summaries()));
     tauri::async_runtime::spawn(async move {
         let mut nodes = registry.watch_nodes();
-        // The forwarders of each published handle, by its serial.
-        let mut running: Vec<(u64, Vec<JoinHandle<()>>)> = Vec::new();
+        // The status forwarder of each published handle, by its serial.
+        let mut running: Vec<(u64, JoinHandle<()>)> = Vec::new();
         loop {
             let current = nodes.borrow_and_update().clone();
-            running.retain(|(serial, tasks)| {
+            running.retain(|(serial, task)| {
                 let keep = current.iter().any(|node| node.serial == *serial);
                 if !keep {
-                    for task in tasks {
-                        task.abort();
-                    }
+                    task.abort();
                 }
                 keep
             });
             for node in current.iter() {
                 if !running.iter().any(|(serial, _)| *serial == node.serial) {
-                    running.push((node.serial, forward_node(&app, node)));
+                    running.push((node.serial, forward_status(&app, node)));
                 }
             }
             if nodes.changed().await.is_err() {
@@ -63,42 +63,30 @@ pub fn forward_nodes<R: Runtime>(app: AppHandle<R>, registry: RegistryHandle) {
     });
 }
 
-/// Starts the forwarders of one node's events.
-fn forward_node<R: Runtime>(app: &AppHandle<R>, node: &NodeHandle) -> Vec<JoinHandle<()>> {
-    use tauri::async_runtime::spawn;
-    let id = || node.id.clone();
-    vec![
-        spawn(forward_watch(
-            app.clone(),
-            events::STATUS,
-            id(),
-            node.supervisor.watch_status(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::NODE_STATS,
-            id(),
-            node.stats.clone(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::NODE_DETAILS,
-            id(),
-            node.details.clone(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::METRICS,
-            id(),
-            node.metrics.clone(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::NODE_RESOURCES,
-            id(),
-            node.resources.clone(),
-        )),
-    ]
+/// Starts the forwarder of one node's status.
+fn forward_status<R: Runtime>(app: &AppHandle<R>, node: &NodeHandle) -> JoinHandle<()> {
+    tauri::async_runtime::spawn(forward_watch(
+        app.clone(),
+        events::STATUS,
+        node.id.clone(),
+        node.supervisor.watch_status(),
+    ))
+}
+
+/// Emits [`events::TICK`] every [`TICK_INTERVAL`] with what changed since
+/// the previous one, the first at once with everything, and nothing when
+/// nothing changed; until the registry ends.
+pub fn forward_ticks<R: Runtime>(app: AppHandle<R>, state: &AppState) {
+    let builder = TickBuilder::new(
+        state.registry.watch_nodes(),
+        state.machine.clone(),
+        state.zeal.clone(),
+    );
+    tauri::async_runtime::spawn(emit_every(builder, TICK_INTERVAL, move |tick| {
+        if let Err(err) = app.emit(events::TICK, tick) {
+            tracing::warn!(%err, "could not emit a tick to the UI");
+        }
+    }));
 }
 
 /// Emits the list whenever the nodes' infos change; a change of a phase
@@ -139,32 +127,6 @@ pub fn forward_herd<R: Runtime>(app: AppHandle<R>, herd: &HerdHandle) {
                 tracing::warn!(%err, "could not emit herd to the UI");
             }
         }));
-    }
-}
-
-/// Emits [`events::MACHINE_RESOURCES`] now and on every change (a sample every
-/// 5 s), until the sampler ends.
-pub fn forward_machine_resources<R: Runtime>(
-    app: AppHandle<R>,
-    rx: watch::Receiver<Option<MachineResources>>,
-) {
-    tauri::async_runtime::spawn(forward_value(app, events::MACHINE_RESOURCES, rx));
-}
-
-/// Like [`forward_watch`], for a value that carries no node's id.
-async fn forward_value<R: Runtime, T: Clone + Serialize>(
-    app: AppHandle<R>,
-    event: &'static str,
-    mut rx: watch::Receiver<T>,
-) {
-    loop {
-        let value = rx.borrow_and_update().clone();
-        if let Err(err) = app.emit(event, value) {
-            tracing::warn!(%err, event, "could not emit an event to the UI");
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
     }
 }
 

@@ -2,31 +2,47 @@
 //! node's id, routed to the mock's main zebrad (the full simulation, the first node) or to a
 //! node of `?herd` or one the add-node dialog added. Adding, changing and removing nodes keep
 //! the backend's rules (`launcher_core::nodes`), and every node's changes go to the handlers the
-//! UI registered, also those of nodes added later. The main node can be removed too, as long as
-//! another node stays; its commands then find no node.
+//! UI registered, also those of nodes added later: a status at once, the other values in the
+//! next tick, which goes out every 5 s with what changed, as the backend's does. The main node
+//! can be removed too, as long as another node stays; its commands then find no node.
 
-use std::{cell::RefCell, rc::Rc, sync::atomic::Ordering};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::atomic::Ordering,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogLine,
-    MAX_NODES, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDraft, NodeEvent, NodeId,
-    NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeUpdate, STOP_GRACE_SECS, Status,
-    node_ports,
+    MAX_NODES, MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDraft,
+    NodeEvent, NodeId, NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick,
+    NodeUpdate, STOP_GRACE_SECS, Status, Tick, node_ports,
 };
 use leptos::prelude::*;
 
-use super::{DEFAULT_DATA_DIR, herd, mock, sleep};
-use crate::{components::zebrad_channel::channel_available, format};
+use super::{DEFAULT_DATA_DIR, herd, mock, resources, sleep};
+use crate::{clock, components::zebrad_channel::channel_available, format};
 
 type Handlers<T> = RefCell<Vec<Rc<dyn Fn(T)>>>;
+
+/// How often a tick goes out, as the backend's (`launcher_core::tick::TICK_INTERVAL`).
+const TICK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What changed since the last tick.
+#[derive(Default)]
+struct Pending {
+    /// Each node's changed values, in the order they first changed.
+    nodes: Vec<NodeTick>,
+    /// The computer's resources, when they changed.
+    machine: Option<Option<MachineResources>>,
+}
 
 thread_local! {
     static NODES: Handlers<Vec<NodeInfo>> = RefCell::new(Vec::new());
     static STATUS: Handlers<NodeEvent<Status>> = RefCell::new(Vec::new());
-    static STATS: Handlers<NodeEvent<Option<NodeStats>>> = RefCell::new(Vec::new());
-    static DETAILS: Handlers<NodeEvent<Option<NodeDetails>>> = RefCell::new(Vec::new());
-    static METRICS: Handlers<NodeEvent<Option<MetricsSnapshot>>> = RefCell::new(Vec::new());
-    static RESOURCES: Handlers<NodeEvent<Option<NodeResources>>> = RefCell::new(Vec::new());
+    static TICKS: Handlers<Tick> = RefCell::new(Vec::new());
+    static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
     /// Whether the main node's signals already feed the handlers.
     static WATCHING_MAIN: RefCell<bool> = const { RefCell::new(false) };
     /// The ids of removed nodes whose data was kept: like the backend, a new node does not get
@@ -54,8 +70,9 @@ fn register<T>(list: &'static std::thread::LocalKey<Handlers<T>>, handler: impl 
     watch_main();
 }
 
-/// Feeds the main node's status, statistics, details, metrics and resources to the handlers,
-/// once.
+/// Feeds the main node's status to the handlers, queues its statistics, details, metrics and
+/// resources and the computer's resources for the ticks, and sends a tick every
+/// [`TICK_INTERVAL`]; once.
 fn watch_main() {
     if WATCHING_MAIN.with_borrow_mut(|watching| std::mem::replace(watching, true)) {
         return;
@@ -68,31 +85,23 @@ fn watch_main() {
     Effect::new(move |_| emit_status(&main(), status.get()));
     let stats = mock.stats.clone();
     let main = id.clone();
-    Effect::new(move |_| emit_stats(&main(), stats.get()));
+    Effect::new(move |_| queue_stats(&main(), stats.get()));
     let details = mock.details.clone();
     let main = id.clone();
     Effect::new(move |_| {
-        emit(
-            &DETAILS,
-            NodeEvent {
-                node: main(),
-                value: details.get(),
-            },
-        )
+        let details = details.get();
+        queue(&main(), |tick| tick.details = Some(details));
     });
     let metrics = mock.metrics.clone();
     let main = id.clone();
     Effect::new(move |_| {
-        emit(
-            &METRICS,
-            NodeEvent {
-                node: main(),
-                value: metrics.get(),
-            },
-        )
+        let metrics = metrics.get();
+        queue(&main(), |tick| tick.metrics = Some(metrics));
     });
     let resources = mock.resources.clone();
-    Effect::new(move |_| emit_resources(&id(), resources.get()));
+    Effect::new(move |_| queue_resources(&id(), resources.get()));
+    resources::report_machine();
+    set_interval(send_tick, TICK_INTERVAL);
 }
 
 pub(super) fn emit_status(node: &NodeId, status: Status) {
@@ -105,24 +114,69 @@ pub(super) fn emit_status(node: &NodeId, status: Status) {
     );
 }
 
-pub(super) fn emit_stats(node: &NodeId, stats: Option<NodeStats>) {
+/// A tick for `node` that carries nothing yet.
+pub(super) fn unchanged(node: &NodeId) -> NodeTick {
+    NodeTick {
+        id: node.clone(),
+        stats: None,
+        details: None,
+        metrics: None,
+        resources: None,
+    }
+}
+
+/// Notes a change of `node`'s values for the next tick: `set` fills in what changed.
+fn queue(node: &NodeId, set: impl FnOnce(&mut NodeTick)) {
+    PENDING.with_borrow_mut(|pending| {
+        let index = match pending.nodes.iter().position(|tick| tick.id == *node) {
+            Some(index) => index,
+            None => {
+                pending.nodes.push(unchanged(node));
+                pending.nodes.len() - 1
+            }
+        };
+        set(&mut pending.nodes[index]);
+    });
+}
+
+pub(super) fn queue_stats(node: &NodeId, stats: Option<NodeStats>) {
+    queue(node, |tick| tick.stats = Some(stats));
+}
+
+pub(super) fn queue_resources(node: &NodeId, sample: Option<NodeResources>) {
+    queue(node, |tick| tick.resources = Some(sample));
+}
+
+pub(super) fn queue_machine(machine: Option<MachineResources>) {
+    PENDING.with_borrow_mut(|pending| pending.machine = Some(machine));
+}
+
+/// Sends what changed since the last tick to the `tick` handlers, as the backend does: only
+/// the nodes in the list, in its order, and nothing when nothing changed.
+fn send_tick() {
+    let Pending { mut nodes, machine } = PENDING.take();
+    let order: Vec<NodeId> = list().into_iter().map(|info| info.id).collect();
+    nodes.retain(|tick| order.contains(&tick.id));
+    nodes.sort_by_key(|tick| order.iter().position(|id| *id == tick.id));
+    if nodes.is_empty() && machine.is_none() {
+        return;
+    }
     emit(
-        &STATS,
-        NodeEvent {
-            node: node.clone(),
-            value: stats,
+        &TICKS,
+        Tick {
+            at_ms: unix_ms(clock::now()),
+            nodes,
+            machine,
+            zeal: None,
         },
     );
 }
 
-pub(super) fn emit_resources(node: &NodeId, sample: Option<NodeResources>) {
-    emit(
-        &RESOURCES,
-        NodeEvent {
-            node: node.clone(),
-            value: sample,
-        },
-    );
+/// `at` in milliseconds since the Unix epoch, as a tick's `at_ms`; 0 before it.
+pub(super) fn unix_ms(at: SystemTime) -> u64 {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    // u64 milliseconds reach 584 million years past the epoch.
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Sends the node list to the `nodes` handlers, as the backend does after every change.
@@ -179,29 +233,14 @@ pub fn on_status(handler: impl Fn(NodeEvent<Status>) + 'static) {
     register(&STATUS, handler);
 }
 
-pub fn on_node_stats(handler: impl Fn(NodeEvent<Option<NodeStats>>) + 'static) {
-    register(&STATS, handler);
-}
-
-pub fn on_node_details(handler: impl Fn(NodeEvent<Option<NodeDetails>>) + 'static) {
-    register(&DETAILS, handler);
-}
-
-pub fn on_metrics(handler: impl Fn(NodeEvent<Option<MetricsSnapshot>>) + 'static) {
-    register(&METRICS, handler);
-}
-
-/// Calls `handler` with every node's resource samples: first, with `?backfill`, the main
-/// node's from before the page loaded, then the live ones.
-pub fn on_node_resources(handler: impl Fn(NodeEvent<Option<NodeResources>>) + 'static) {
+/// Calls `handler` with every tick: first, with `?backfill`, one for each 5 s of the main node's
+/// resources and the computer's from before the page loaded, then every 5 s what changed.
+pub fn on_tick(handler: impl Fn(Tick) + 'static) {
     let main = mock().info.with_untracked(|info| info.id.clone());
-    for sample in super::resources::backfilled_nodes() {
-        handler(NodeEvent {
-            node: main.clone(),
-            value: Some(sample),
-        });
+    for tick in resources::backfilled_ticks(&main) {
+        handler(tick);
     }
-    register(&RESOURCES, handler);
+    register(&TICKS, handler);
 }
 
 pub async fn get_status(node: &NodeId) -> Result<Status, String> {

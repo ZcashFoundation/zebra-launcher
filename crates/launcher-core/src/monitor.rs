@@ -57,11 +57,11 @@ impl MonitorConfig {
 /// refreshed by every poll.
 #[derive(Clone, Debug)]
 pub struct MonitorOutput {
-    /// The statistics for the status strip and the dashboard: the
-    /// `node_stats` event.
+    /// The statistics for the status strip and the dashboard, sent to the UI
+    /// in its ticks.
     pub stats: watch::Receiver<Option<NodeStats>>,
-    /// The details behind them, from the same RPC calls: the `node_details`
-    /// event.
+    /// The details behind them, from the same RPC calls, sent to the UI in its
+    /// ticks.
     pub details: watch::Receiver<Option<NodeDetails>>,
 }
 

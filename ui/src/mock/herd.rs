@@ -316,14 +316,15 @@ impl HerdNode {
         self.info.with_untracked(|info| info.network)
     }
 
-    /// Sends every change of the node's status, statistics and resources to the UI's handlers.
+    /// Sends every change of the node's status to the UI's handlers, and queues every change of
+    /// its statistics and resources for the next tick.
     fn report(&self) {
         let (node, status) = (self.clone(), self.status.clone());
         Effect::new(move |_| nodes::emit_status(&node.id(), status.get()));
         let (node, stats) = (self.clone(), self.stats.clone());
-        Effect::new(move |_| nodes::emit_stats(&node.id(), stats.get()));
+        Effect::new(move |_| nodes::queue_stats(&node.id(), stats.get()));
         let (node, resources) = (self.clone(), self.samples.resources.clone());
-        Effect::new(move |_| nodes::emit_resources(&node.id(), resources.get()));
+        Effect::new(move |_| nodes::queue_resources(&node.id(), resources.get()));
     }
 
     /// The tip this node's network is at: the mock's Mainnet tip moves with the main node.

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     ApplyError, ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo,
-    Settings, Theme, UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
+    NodeTick, Settings, Theme, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
 };
 use leptos::{ev, prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
@@ -29,7 +29,7 @@ use crate::{
         },
     },
     machine_history::MachineHistory,
-    node_state::{self, NodeState},
+    node_state::{self, NodeState, Snapshot},
     pages::{
         configure::Configure,
         dashboard::Dashboard,
@@ -339,6 +339,18 @@ impl AppState {
         self.machine.set(machine);
     }
 
+    /// Applies a tick: each node's values go to the node with its id ([`apply_node_ticks`]),
+    /// the computer's to [`AppState::machine`]. Zeal's own row is not shown yet.
+    fn apply_tick(&self, tick: Tick) {
+        let loaded = self.nodes_loaded.get_untracked();
+        // A copy of the list, so recording holds no borrow of it.
+        let nodes = self.nodes.get_untracked();
+        apply_node_ticks(loaded, &nodes, tick.nodes);
+        if let Some(machine) = tick.machine {
+            self.record_machine(machine);
+        }
+    }
+
     /// Keeps a network's newest herd.
     fn record_herd(&self, view: HerdView) {
         self.herds.update(|views| {
@@ -504,6 +516,16 @@ fn event_target(loaded: bool, mut ids: impl Iterator<Item = NodeId>, id: &NodeId
     ids.position(|known| known == *id)
 }
 
+/// Hands each node's part of a tick to the node with its id among `nodes`; one for a node the
+/// list has not brought, yet (`loaded` is false) or any more, is dropped ([`event_target`]).
+fn apply_node_ticks(loaded: bool, nodes: &[NodeState], ticks: Vec<NodeTick>) {
+    for tick in ticks {
+        if let Some(index) = event_target(loaded, nodes.iter().map(NodeState::id), &tick.id) {
+            nodes[index].apply_tick(tick);
+        }
+    }
+}
+
 /// For each node of the backend's list (`new`, its ids in order), the index in `current` of
 /// the state it keeps: the one with its id, or, for a node whose id the first run changed, the
 /// one in its place whose id left the list (on the first list, the placeholder in the first
@@ -563,39 +585,32 @@ fn shown_network(state: AppState, herd: bool) -> Network {
     }
 }
 
-/// Feeds a node's state: its snapshots (unless an event newer than them arrived meanwhile, see
-/// [`subscribe_then_fetch`]; the listeners for every node's events are already in place), its
-/// log, and the run events that a replaced config adds.
+/// Feeds a node's state: its snapshots (unless a newer value arrived meanwhile, see
+/// [`NodeState::apply_snapshot`]; the listeners for the `status` events and the ticks are
+/// already in place), its log, and the run events that a replaced config adds.
 fn subscribe_node(state: AppState, node: NodeState) {
     let id = node.id();
     {
         let id = id.clone();
         spawn_local(async move {
             match api::get_status(&id).await {
-                Ok(status) if !node.has_seen(|seen| seen.status) => node.record_status(status),
-                Ok(_) => {}
+                Ok(status) => node.apply_snapshot(Snapshot::Status(status)),
                 Err(error) => state.report("Reading status", Err(error)),
             }
             match api::get_node_stats(&id).await {
-                Ok(stats) if !node.has_seen(|seen| seen.stats) => node.record_stats(stats),
-                Ok(_) => {}
+                Ok(stats) => node.apply_snapshot(Snapshot::Stats(stats)),
                 Err(error) => state.report("Reading node stats", Err(error)),
             }
             match api::get_node_details(&id).await {
-                Ok(details) if !node.has_seen(|seen| seen.details) => node.record_details(details),
-                Ok(_) => {}
+                Ok(details) => node.apply_snapshot(Snapshot::Details(details)),
                 Err(error) => state.report("Reading node details", Err(error)),
             }
             match api::get_metrics(&id).await {
-                Ok(metrics) if !node.has_seen(|seen| seen.metrics) => node.record_metrics(metrics),
-                Ok(_) => {}
+                Ok(metrics) => node.apply_snapshot(Snapshot::Metrics(metrics)),
                 Err(error) => state.report("Reading metrics", Err(error)),
             }
             match api::get_node_resources(&id).await {
-                Ok(sample) if !node.has_seen(|seen| seen.resources) => {
-                    node.record_resources(sample)
-                }
-                Ok(_) => {}
+                Ok(sample) => node.apply_snapshot(Snapshot::Resources(sample)),
                 Err(error) => state.report("Reading node resources", Err(error)),
             }
         });
@@ -626,6 +641,10 @@ fn subscribe_node(state: AppState, node: NodeState) {
 struct EventSeen(StoredValue<bool>);
 
 impl EventSeen {
+    fn new() -> Self {
+        EventSeen(StoredValue::new(false))
+    }
+
     fn mark(self) {
         self.0.set_value(true);
     }
@@ -646,8 +665,21 @@ async fn subscribe_then_fetch<T, F>(
 ) where
     F: Future<Output = api::ApiResult<T>>,
 {
-    let seen = EventSeen(StoredValue::new(false));
+    let seen = EventSeen::new();
     subscribe(seen).await;
+    fetch_unless_seen(state, seen, fetch, reading, apply).await;
+}
+
+/// The fetch of [`subscribe_then_fetch`], once the listener that marks `seen` is in place.
+async fn fetch_unless_seen<T, F>(
+    state: AppState,
+    seen: EventSeen,
+    fetch: impl FnOnce() -> F,
+    reading: &'static str,
+    apply: impl FnOnce(T),
+) where
+    F: Future<Output = api::ApiResult<T>>,
+{
     match fetch().await {
         Ok(snapshot) if !seen.0.get_value() => apply(snapshot),
         Ok(_) => {}
@@ -713,112 +745,75 @@ pub fn App() -> impl IntoView {
 
     set_interval(move || state.now.set(clock::now()), Duration::from_secs(1));
 
-    // Every node's events are listened to before any snapshot is read: the node list (with its
-    // own snapshot, see `subscribe_then_fetch`), then each node's status, statistics, details,
-    // metrics and resources, which go to the node they name. An event for a node the list has
-    // not brought yet is dropped: that node's snapshots are read once it appears.
-    spawn_local(subscribe_then_fetch(
-        state,
-        async move |seen| {
-            let result = api::on_nodes(
-                move |list| {
-                    seen.mark();
-                    state.apply_nodes(list);
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for nodes", result);
-            let result = api::on_status(
-                move |event| {
-                    if let Some(node) = state.find(&event.node) {
-                        node.mark_seen(|seen| &mut seen.status);
-                        node.record_status(event.value);
-                    }
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for status", result);
-            // `stale_process` may have been emitted before this listener existed; the
-            // status snapshot's `stale` covers that case.
-            let result = api::on_stale_process(
-                move |event| {
-                    if let Some(node) = state.find(&event.node) {
-                        node.record_stale(event.value);
-                    }
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for stale processes", result);
-            let result = api::on_node_stats(
-                move |event| {
-                    if let Some(node) = state.find(&event.node) {
-                        node.mark_seen(|seen| &mut seen.stats);
-                        node.record_stats(event.value);
-                    }
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for node stats", result);
-            let result = api::on_node_details(
-                move |event| {
-                    if let Some(node) = state.find(&event.node) {
-                        node.mark_seen(|seen| &mut seen.details);
-                        node.record_details(event.value);
-                    }
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for node details", result);
-            let result = api::on_metrics(
-                move |event| {
-                    if let Some(node) = state.find(&event.node) {
-                        node.mark_seen(|seen| &mut seen.metrics);
-                        node.record_metrics(event.value);
-                    }
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for metrics", result);
-            let result = api::on_node_resources(
-                move |event| {
-                    if let Some(node) = state.find(&event.node) {
-                        node.mark_seen(|seen| &mut seen.resources);
-                        node.record_resources(event.value);
-                    }
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for node resources", result);
-        },
-        api::list_nodes,
-        "Reading the nodes",
-        move |list| state.apply_nodes(list),
-    ));
-    // The computer's resources, which are about no node, come as a stream plus a snapshot too.
-    spawn_local(subscribe_then_fetch(
-        state,
-        async move |seen| {
-            let result = api::on_machine_resources(
-                move |machine| {
-                    seen.mark();
-                    state.record_machine(machine);
-                },
-                state.payload_error(),
-            )
-            .await;
-            state.report("Listening for the computer's resources", result);
-        },
-        api::get_machine_resources,
-        "Reading the computer's resources",
-        move |machine| state.record_machine(machine),
-    ));
+    // Every node's events and the ticks are listened to before any snapshot is read: the node
+    // list (with its own snapshot, see `subscribe_then_fetch`), each node's status, and the
+    // ticks, which carry each node's statistics, details, metrics and resources to the node
+    // they name, and the computer's resources. A value for a node the list has not brought
+    // yet is dropped: that node's snapshots are read once it appears. The computer's own
+    // snapshot is read once the tick listener is in place.
+    spawn_local(async move {
+        let machine_seen = EventSeen::new();
+        subscribe_then_fetch(
+            state,
+            async move |seen| {
+                let result = api::on_nodes(
+                    move |list| {
+                        seen.mark();
+                        state.apply_nodes(list);
+                    },
+                    state.payload_error(),
+                )
+                .await;
+                state.report("Listening for nodes", result);
+                let result = api::on_status(
+                    move |event| {
+                        if let Some(node) = state.find(&event.node) {
+                            node.mark_seen(|seen| &mut seen.status);
+                            node.record_status(event.value);
+                        }
+                    },
+                    state.payload_error(),
+                )
+                .await;
+                state.report("Listening for status", result);
+                // `stale_process` may have been emitted before this listener existed; the
+                // status snapshot's `stale` covers that case.
+                let result = api::on_stale_process(
+                    move |event| {
+                        if let Some(node) = state.find(&event.node) {
+                            node.record_stale(event.value);
+                        }
+                    },
+                    state.payload_error(),
+                )
+                .await;
+                state.report("Listening for stale processes", result);
+                let result = api::on_tick(
+                    move |tick| {
+                        if tick.machine.is_some() {
+                            machine_seen.mark();
+                        }
+                        state.apply_tick(tick);
+                    },
+                    state.payload_error(),
+                )
+                .await;
+                state.report("Listening for ticks", result);
+            },
+            api::list_nodes,
+            "Reading the nodes",
+            move |list| state.apply_nodes(list),
+        )
+        .await;
+        fetch_unless_seen(
+            state,
+            machine_seen,
+            api::get_machine_resources,
+            "Reading the computer's resources",
+            move |machine| state.record_machine(machine),
+        )
+        .await;
+    });
     // `update_info` carries the state too, and the backend sends it right after each
     // `update_state`, so the info event and the snapshot are enough. An `update_state` only
     // moves a loaded info along a little earlier.
@@ -1107,6 +1102,8 @@ pub fn App() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
+    use launcher_types::NodeStats;
+
     use super::*;
 
     #[test]
@@ -1219,6 +1216,58 @@ mod tests {
             Some(1)
         );
         assert_eq!(event_target(true, [test].into_iter(), &main), None);
+    }
+
+    #[test]
+    fn a_tick_for_an_unknown_node_is_dropped() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let stats = |height| NodeStats {
+            height,
+            estimated_height: 3_000_000,
+            best: None,
+            verification_progress: 0.5,
+            peers: 8,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "7.3.0".into(),
+            last_error: None,
+            eos: None,
+            updated_at: std::time::UNIX_EPOCH + Duration::from_secs(height),
+        };
+        let tick = |node: &str, height| NodeTick {
+            id: id(node),
+            stats: Some(Some(stats(height))),
+            details: None,
+            metrics: None,
+            resources: None,
+        };
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = |node: &str| {
+                let info = NodeInfo {
+                    id: id(node),
+                    ..node_state::placeholder()
+                };
+                NodeState::new_at(info, std::time::UNIX_EPOCH)
+            };
+            let (main, test) = (state("zebrad-mainnet"), state("zebrad-testnet"));
+
+            // Before the list, even the placeholder's id gets nothing: the first list may hand
+            // it to another node.
+            apply_node_ticks(false, &[main], vec![tick("zebrad-mainnet", 100)]);
+            assert_eq!(main.stats.get_untracked(), None);
+            assert_eq!(main.seen.get_value(), node_state::Seen::default());
+
+            // Then each node gets its own, and a node not in the list nothing, nor anyone else.
+            apply_node_ticks(
+                true,
+                &[main, test],
+                vec![tick("zakura-mainnet", 300), tick("zebrad-mainnet", 101)],
+            );
+            assert_eq!(main.stats.get_untracked(), Some(stats(101)));
+            assert_eq!(test.stats.get_untracked(), None);
+            assert_eq!(test.seen.get_value(), node_state::Seen::default());
+        });
     }
 
     #[test]

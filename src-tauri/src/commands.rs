@@ -320,7 +320,7 @@ pub async fn set_settings(
 }
 
 /// The node's latest statistics, `None` while it is not running or has not
-/// answered yet.
+/// answered yet. Every change also goes out in the next `tick`.
 #[tauri::command]
 pub fn get_node_stats(
     state: State<'_, AppState>,
@@ -331,8 +331,7 @@ pub fn get_node_stats(
 
 /// The details behind the node's statistics (peers, chain supply, the active
 /// network upgrade, ...), from the same poll; `None` whenever
-/// `get_node_stats` is. Every change is also sent as the `node_details`
-/// event.
+/// `get_node_stats` is. Every change also goes out in the next `tick`.
 #[tauri::command]
 pub fn get_node_details(
     state: State<'_, AppState>,
@@ -354,8 +353,8 @@ pub async fn get_node_docs<R: Runtime>(
 }
 
 /// The latest read of the node's Prometheus metrics page, `None` while it is
-/// not running, has not answered yet, or stopped answering. Every change is
-/// also sent as the `metrics` event.
+/// not running, has not answered yet, or stopped answering. Every change
+/// also goes out in the next `tick`.
 #[tauri::command]
 pub fn get_metrics(
     state: State<'_, AppState>,
@@ -366,7 +365,7 @@ pub fn get_metrics(
 
 /// The newest sample of the node's process tree (CPU, memory, disk I/O and
 /// processes), `None` while it has no run or on a platform that is not
-/// measured yet. Every change is also sent as the `node_resources` event.
+/// measured yet. Every change also goes out in the next `tick`.
 #[tauri::command]
 pub fn get_node_resources(
     state: State<'_, AppState>,
@@ -376,8 +375,8 @@ pub fn get_node_resources(
 }
 
 /// The newest sample of the computer's CPU and memory, `None` before the
-/// first reading and on a platform that is not measured yet. Every change is
-/// also sent as the `machine_resources` event.
+/// first reading and on a platform that is not measured yet. Every change
+/// also goes out in the next `tick`.
 #[tauri::command]
 pub fn get_machine_resources(state: State<'_, AppState>) -> Option<MachineResources> {
     state.machine.borrow().clone()

@@ -18,7 +18,7 @@ use launcher_core::{
     registry::{NodeHandle, RegistryHandle},
     settings::SettingsHandle,
 };
-use launcher_types::{MachineResources, NodeId};
+use launcher_types::{MachineResources, NodeId, NodeResources};
 use tokio::sync::watch;
 
 /// Managed with `app.manage` once startup succeeds.
@@ -34,6 +34,10 @@ pub struct AppState {
     /// first reading and on a platform that is not measured yet. Each node's
     /// process tree is in the registry, with its other handles.
     pub machine: watch::Receiver<Option<MachineResources>>,
+    /// Zeal's own row from the ResourceHub
+    /// ([`HubHandle::zeal`](launcher_core::resources::HubHandle::zeal)), for
+    /// the bridge's ticks.
+    pub zeal: watch::Receiver<Option<NodeResources>>,
     /// Each network's herd: whether the nodes agree on one chain.
     pub herd: HerdHandle,
     /// Makes the exit flow run once.
@@ -51,7 +55,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Bundles the handles.
+    /// Bundles the handles. Zeal's row comes from the registry's hub.
     pub fn new(
         paths: Paths,
         registry: RegistryHandle,
@@ -61,11 +65,13 @@ impl AppState {
         herd: HerdHandle,
         instance: Option<InstanceLock>,
     ) -> Self {
+        let zeal = registry.hub().zeal();
         Self {
             paths,
             registry,
             settings,
             machine,
+            zeal,
             herd,
             exit: Arc::new(ExitGuard::default()),
             tray_ready: Arc::new(AtomicBool::new(false)),

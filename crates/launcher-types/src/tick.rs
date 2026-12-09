@@ -1,7 +1,8 @@
 //! One coalesced update of what changed: each node's statistics, details, metrics and
 //! resources, the computer's resources and Zeal's own row, carried only when they changed
-//! since the previous tick. The backend builds it every few seconds
-//! (`launcher_core::tick::TickBuilder`).
+//! since the previous tick. The backend builds it every 5 s
+//! (`launcher_core::tick::TickBuilder`) and sends it as the `tick` event
+//! ([`events::TICK`](crate::events::TICK)).
 //!
 //! Every value can be unchanged, `None` (no node is running, say) or a new value, so each is
 //! an `Option<Option<T>>`: the outer `None` means unchanged. On the wire an unchanged value

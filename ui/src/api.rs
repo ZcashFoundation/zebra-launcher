@@ -7,7 +7,8 @@ use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
     MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft,
     NodeEvent, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, Settings,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateState, events, herd::HerdView,
+    StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, events,
+    herd::HerdView,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -239,78 +240,18 @@ pub async fn on_stale_process(
     Ok(tauri::listen(events::STALE_PROCESS, on_stale, on_error).await?)
 }
 
-/// Calls `on_stats` with every `node_stats` event for the rest of the page's life.
-pub async fn on_node_stats(
-    on_stats: impl Fn(NodeEvent<Option<NodeStats>>) + 'static,
+/// Calls `on_tick` with every `tick` event for the rest of the page's life: every 5 s, what
+/// changed of each node's statistics, details, metrics and resources, and of the computer's
+/// resources, when anything did.
+pub async fn on_tick(
+    on_tick: impl Fn(Tick) + 'static,
     on_error: impl Fn(String) + 'static,
 ) -> ApiResult<()> {
     if !is_tauri() {
-        mock::nodes::on_node_stats(mock_handler("`node_stats` event", on_stats, on_error));
+        mock::nodes::on_tick(mock_handler("`tick` event", on_tick, on_error));
         return Ok(());
     }
-    Ok(tauri::listen(events::NODE_STATS, on_stats, on_error).await?)
-}
-
-/// Calls `on_details` with every `node_details` event: the details behind a node's statistics
-/// (the peer list, the chain's supply, the best block), from the same RPC poll, `None` while it
-/// does not run.
-pub async fn on_node_details(
-    on_details: impl Fn(NodeEvent<Option<NodeDetails>>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::nodes::on_node_details(mock_handler("`node_details` event", on_details, on_error));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::NODE_DETAILS, on_details, on_error).await?)
-}
-
-/// Calls `on_metrics` with every `metrics` event: a node's metrics page, read every 10 s while
-/// it runs, `None` while it does not.
-pub async fn on_metrics(
-    on_metrics: impl Fn(NodeEvent<Option<MetricsSnapshot>>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::nodes::on_metrics(mock_handler("`metrics` event", on_metrics, on_error));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::METRICS, on_metrics, on_error).await?)
-}
-
-/// Calls `on_resources` with every `node_resources` event: what a node's processes use, read
-/// every 5 s from the spawn until the run ends, `None` while the node has no run and on a
-/// platform the backend does not measure yet.
-pub async fn on_node_resources(
-    on_resources: impl Fn(NodeEvent<Option<NodeResources>>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::nodes::on_node_resources(mock_handler(
-            "`node_resources` event",
-            on_resources,
-            on_error,
-        ));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::NODE_RESOURCES, on_resources, on_error).await?)
-}
-
-/// Calls `on_machine` with every `machine_resources` event: the computer's CPU and memory, read
-/// every 5 s. The event is about no node, so it carries no id.
-pub async fn on_machine_resources(
-    on_machine: impl Fn(Option<MachineResources>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::on_machine_resources(mock_handler(
-            "`machine_resources` event",
-            on_machine,
-            on_error,
-        ));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::MACHINE_RESOURCES, on_machine, on_error).await?)
+    Ok(tauri::listen(events::TICK, on_tick, on_error).await?)
 }
 
 /// Calls `on_view` with every `herd` event: one network's herd, whenever it changes.
