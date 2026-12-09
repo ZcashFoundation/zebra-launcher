@@ -5,11 +5,12 @@
 //! so this module never touches platform directory APIs itself.
 
 use std::{
+    ffi::OsStr,
     io,
     path::{Path, PathBuf},
 };
 
-use launcher_types::NodeId;
+use launcher_types::{NodeId, ZebradChannel};
 
 /// A directory of the launcher's layout could not be created.
 #[derive(Debug, thiserror::Error)]
@@ -115,7 +116,9 @@ impl Paths {
     /// [`Paths::sidecar_dir`] (`<channel>/<version>/`), in every channel's
     /// folder: a channel no node uses any more is never resolved again, so
     /// its old copy would stay for good. `keep`, the copy being resolved,
-    /// and every channel's copy for the same launcher version stay. Best
+    /// and every channel's copy for the same launcher version stay. Only the
+    /// copies' own files go, and a folder only once that leaves it empty, so
+    /// a node's data folder chosen in there keeps its chain state. Best
     /// effort: a failure is logged.
     pub fn remove_old_sidecar_copies(&self, keep: &Path) {
         let Some(version) = keep.file_name() else {
@@ -129,20 +132,10 @@ impl Paths {
                 continue;
             };
             for copy in copies.flatten() {
-                let path = copy.path();
-                if copy.file_name() == version || !path.is_dir() {
+                if copy.file_name() == version || !copy.file_type().is_ok_and(|t| t.is_dir()) {
                     continue;
                 }
-                match std::fs::remove_dir_all(&path) {
-                    // Another resolve removed it first.
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => tracing::warn!(
-                        %err,
-                        path = %path.display(),
-                        "could not remove an old sidecar copy"
-                    ),
-                    Ok(()) => {}
-                }
+                remove_sidecar_copy(&copy.path());
             }
         }
     }
@@ -176,6 +169,59 @@ impl Paths {
         }
         Ok(())
     }
+}
+
+/// Removes the zebrad copy in `dir`: its binary and the temporary file a
+/// crashed copy left, then `dir` if nothing else is in it.
+fn remove_sidecar_copy(dir: &Path) {
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for file in files.flatten() {
+        if !is_sidecar_file(&file.file_name()) || !file.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        match std::fs::remove_file(file.path()) {
+            // Another resolve removed it first.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => tracing::warn!(
+                %err,
+                path = %file.path().display(),
+                "could not remove an old sidecar copy"
+            ),
+            Ok(()) => {}
+        }
+    }
+    match std::fs::remove_dir(dir) {
+        // Another resolve removed it first, or it holds something that is
+        // not a zebrad copy, such as a node's chain state.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(err) => tracing::warn!(
+            %err,
+            path = %dir.display(),
+            "could not remove an old sidecar copy"
+        ),
+        Ok(()) => {}
+    }
+}
+
+/// Whether `name` is a bundled zebrad as the AppImage copies it out
+/// (`zeal-zebrad*`), or the temporary `.<name>.tmp` it is written to first.
+fn is_sidecar_file(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let name = name
+        .strip_prefix('.')
+        .and_then(|tmp| tmp.strip_suffix(".tmp"))
+        .unwrap_or(name);
+    ZebradChannel::ALL.into_iter().any(|channel| {
+        name.strip_suffix(std::env::consts::EXE_SUFFIX) == Some(channel.sidecar_name())
+    })
 }
 
 /// Where one node keeps its files: its `zebrad.toml` with the backup and the
@@ -393,6 +439,42 @@ mod tests {
         paths.remove_old_sidecar_copies(&stable);
         let empty = Paths::under(root.path().join("none"));
         empty.remove_old_sidecar_copies(&empty.sidecar_dir().join("stable").join(current));
+    }
+
+    #[test]
+    fn a_data_folder_inside_the_sidecar_folder_keeps_its_chain_state() {
+        let root = tempfile::tempdir().expect("tempdir is writable");
+        let paths = Paths::under(root.path());
+        let current = paths.sidecar_dir().join("stable").join("0.2.0");
+        std::fs::create_dir_all(&current).expect("a copy");
+        std::fs::write(current.join("zeal-zebrad"), b"zebrad").expect("its binary");
+        let old = paths.sidecar_dir().join("beta").join("0.1.0");
+        std::fs::create_dir_all(&old).expect("an old copy");
+        std::fs::write(old.join("zeal-zebrad-beta"), b"zebrad").expect("its binary");
+        std::fs::write(old.join(".zeal-zebrad-beta.tmp"), b"zeb").expect("a crashed copy");
+        // Data folders chosen as `sidecar/stable`, `sidecar/beta/mine`
+        // and `sidecar` itself: zebrad's state goes in `<data>/state`.
+        let states = [
+            paths.sidecar_dir().join("stable").join("state"),
+            paths.sidecar_dir().join("beta").join("mine").join("state"),
+            paths.sidecar_dir().join("state"),
+        ];
+        for state in &states {
+            let db = state.join("v27").join("mainnet");
+            std::fs::create_dir_all(&db).expect("a chain state");
+            std::fs::write(db.join("CURRENT"), b"MANIFEST").expect("its database");
+        }
+
+        paths.remove_old_sidecar_copies(&current);
+
+        assert!(current.join("zeal-zebrad").is_file());
+        assert!(!old.exists(), "the old copy is left behind");
+        for state in &states {
+            assert!(
+                state.join("v27").join("mainnet").join("CURRENT").is_file(),
+                "{state:?} lost its chain state"
+            );
+        }
     }
 
     #[test]

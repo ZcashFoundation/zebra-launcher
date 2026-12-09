@@ -58,7 +58,8 @@ Kept data stays where it is; delete it by hand if you no longer want it.
   outside the AppImage mount, one for each channel a node ran:
   `~/.local/share/org.zfnd.zeal/sidecar/<stable|beta|nightly>/<launcher version>/zeal-zebrad[-beta|-nightly]`
   (whenever it copies one, the launcher deletes the copies older launcher versions left in
-  every channel's folder, never the current version's). Deleting
+  every channel's folder, never the current version's, and leaves a folder that holds
+  anything else, such as a node's chain state). Deleting
   `~/.local/share/org.zfnd.zeal/sidecar/` removes them all.
 - **deb:** `sudo apt remove zeal-app` (the package installs `/usr/bin/zeal-app`,
   `/usr/bin/zeal-zebrad`, `/usr/bin/zeal-zebrad-beta` and `/usr/bin/zeal-zebrad-nightly`).
