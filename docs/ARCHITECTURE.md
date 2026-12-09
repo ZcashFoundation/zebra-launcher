@@ -1342,8 +1342,8 @@ one every 10 s:
 
 | Cost | Before | Now | Target |
 | --- | --- | --- | --- |
-| Backend CPU, quiet nodes | 0.32 % of a core | 0.08 % | ≤0.3 % |
-| Backend CPU, busy nodes | 0.93 % | 0.62 % (0.64 % shown, 0.60 % hidden) | — |
+| Backend CPU, quiet nodes | 0.32 % of a core | 0.08 % | ≤0.3 %: met |
+| Backend CPU, busy nodes | 0.93 % | 0.62 % (0.64 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
 | Backend RSS, busy nodes | 28.6 MB | 12.1 MB | ≤60 MB |
 | Requests to each node | 53.7 a minute | 10.0, all counted on `NodeHandle.requests` | ≤16 syncing, ≤11 synced |
 | `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
@@ -1355,8 +1355,14 @@ one every 10 s:
 | Write syscalls in all, quiet nodes | 384 a minute | 104 a minute | — |
 | History files | none | 1.84 to 1.86 MB a day per series, 2.0 MB for the largest | ≤1.8 MB a day per series |
 
-The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while its page is
-shown. The history's rows came out larger than the 170 B its target assumed
+The busy nodes are the fakes of the workload the target is set for (a 50 ms heartbeat), and
+there the backend takes twice the ≤0.3 % target. Hiding the window barely lowers it, and the
+quiet run, whose nodes differ only in how much they log, takes 0.08 %: the cost is in each log
+line's way through the backend, from the node's pipe to its ring and its file, about 65 µs a
+line at 80 lines a second, not in what reaches the UI. The hour beside a real zebrad adds to
+that load, so the target is likely missed there too. The busy nodes' log, at 20 lines a
+second, adds 0.36 MB a minute to the UI while its page is shown. The history's rows came out
+larger than the 170 B its target assumed
 ([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)). Not measured here: the
 webview (no WebKitGTK on the host; its target is ≤1 % of a core on the Overview and ≤0.1 %
 hidden), the backend over an hour beside a real zebrad, and the scan on a host with
