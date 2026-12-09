@@ -9,7 +9,7 @@ use launcher_types::{
     NodeEvent, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo,
     Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
-    history::{Series, SeriesKind, Span},
+    history::{SeriesKind, SeriesReply, Span},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -529,8 +529,11 @@ struct SeriesArgs<'a> {
 
 /// The chart series of `nodes` from the backend's stored history: each a node's id, `zeal`
 /// for Zeal's own processes or `machine` for the computer; a name with no history gets none.
-/// Each has at most 720 points, a gap where nothing was recorded. With `since` (Unix seconds),
-/// only the points of rows taken after it, so a chart that refreshes gets a few.
+/// Each has at most 720 points, a gap where nothing was recorded. The answer's `at` is the
+/// time of the newest row: a chart that refreshes passes it as the next `since` (Unix
+/// seconds) and gets only the points of rows taken after it, which it adds to its own, or,
+/// when the answer's `since` is empty (the clock stepped back), the whole span, which
+/// replaces them ([`SeriesReply`]).
 #[cfg_attr(
     target_arch = "wasm32",
     expect(dead_code, reason = "no chart reads the stored history yet")
@@ -540,7 +543,7 @@ pub async fn get_series(
     kind: SeriesKind,
     span: Span,
     since: Option<u64>,
-) -> ApiResult<Vec<Series>> {
+) -> ApiResult<SeriesReply> {
     if !is_tauri() {
         return Ok(wire(mock::get_series(nodes, kind, span, since).await)?);
     }

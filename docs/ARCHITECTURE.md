@@ -303,9 +303,13 @@ The herd adds the `herd` event (one network's `HerdView`, at most once a second 
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
 `get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
-Zeal (`zeal`) or of the computer (`machine`) from the stored history (`history::Series`,
-at most 720 points each; see "History" in [Status and metrics](#status-and-metrics)), only the points of rows newer
-than `since` when it is set; the mock answers from rows it keeps of its own samples.
+Zeal (`zeal`) or of the computer (`machine`) from the stored history
+(`history::SeriesReply`: `series`, at most 720 points each, and `at`, the time of the last
+tick's rows; see "History" in [Status and metrics](#status-and-metrics)). A chart that
+refreshes passes the last answer's `at` as `since` and gets only the points of rows taken
+after it, which it adds to its own; a `since` past `at` (the clock stepped back) gets the
+whole span, which replaces them, and the answer's `since` is then empty. The mock answers
+from rows it keeps of its own samples.
 
 Events carry changes the UI did not ask for:
 

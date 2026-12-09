@@ -850,8 +850,15 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   the 10-minute tier for 30 days and all, from the tier's files (`store::rows_from`) and
   then its rows not written yet, those buffered and the minute or 10 minutes still open
   (`SeriesStore::unwritten`), so a chart has the last tick's row. A span reaches back from
-  the last tick. With `since`, only the points of rows taken after it; the rows read start
-  3 steps before the first point (`GAP_STEPS`), so its rate counts from the row before it.
+  the last tick, whose time the answer carries (`SeriesReply::at`): asked within a tick, the
+  thread answers after the tick's borrow and before its rows, so `at` is the tick before,
+  whose rows are the newest the answer reads. With `since`, only the points of rows taken
+  after it; the rows read start 3 steps before the first point (`GAP_STEPS`), so its rate
+  counts from the row before it. A chart passes the last answer's `at` as `since`, which
+  loses no row, for the by-height kinds too, whose x is no time. A `since` later than `at`
+  comes from before a backward step of the clock: it gets the whole span, and the answer's
+  `since` is `None`, so the chart replaces its points instead of waiting, empty, until the
+  clock passes it again.
   `rows_from` reads only the files of periods from the first row's, and passes over an
   older line by the time it starts with (`{"t":…`, the key a row is written with first),
   unparsed. A series carries the node's name for a legend, "Zeal" or "Whole computer",

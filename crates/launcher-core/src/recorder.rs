@@ -46,7 +46,8 @@
 //!
 //! [`RecMsg::Series`], from [`RecorderHandle::series`] (the app's `get_series`), is answered
 //! as soon as it comes, between ticks or within one: the chart series of the named nodes, of
-//! Zeal or of the computer, from the 6 h ring or a tier's files ([`Recorder::series`]).
+//! Zeal or of the computer, from the 6 h ring or a tier's files, with the time of the last
+//! tick's rows, which a chart passes back as its next `since` ([`Recorder::series`]).
 //!
 //! [`RecMsg::Flush`], sent by the exit path once the nodes stopped, takes a last row of every
 //! series, closes the runs that ended and Zeal's own, writes every file and syncs those the
@@ -77,7 +78,7 @@ use std::{
 
 use launcher_types::{
     MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, Status,
-    history::{self, GAP_STEPS, Row, SeriesKind, Span, series_from_rows},
+    history::{self, GAP_STEPS, Row, SeriesKind, SeriesReply, Span, series_from_rows},
 };
 use tokio::sync::{oneshot, watch};
 
@@ -191,7 +192,7 @@ pub struct SeriesQuery {
     pub kind: SeriesKind,
     pub span: Span,
     pub since: Option<u64>,
-    pub reply: oneshot::Sender<Vec<history::Series>>,
+    pub reply: oneshot::Sender<SeriesReply>,
 }
 
 /// The sending half of the Recorder's channel. Cheap to clone; sending never blocks.
@@ -409,7 +410,7 @@ impl RecorderHandle {
         kind: SeriesKind,
         span: Span,
         since: Option<u64>,
-    ) -> Option<Vec<history::Series>> {
+    ) -> Option<SeriesReply> {
         let (reply, answer) = oneshot::channel();
         let query = SeriesQuery {
             names: nodes,
@@ -793,27 +794,32 @@ impl Recorder {
     /// series gets none. [`series_from_rows`] builds each from the rows `span` reads: the 6 h
     /// ring for 1 and 6 hours, the 1-minute tier for 1 and 7 days, and the 10-minute tier for
     /// 30 days and all, with the tier's rows not written yet. The span reaches back from the
-    /// last tick. With `since`, only the points of rows taken after it, the first rate counted
-    /// from the row before them.
+    /// last tick, whose time the answer carries ([`SeriesReply::at`]): asked within a tick,
+    /// that is the tick before, whose rows are the newest stored. With `since`, only the
+    /// points of rows taken after it, the first rate counted from the row before them; a
+    /// `since` later than the last tick's time, from before a backward step of the clock,
+    /// gets the whole span, and the answer says so ([`SeriesReply::since`]).
     pub fn series(
         &self,
         names: &[String],
         kind: SeriesKind,
         span: Span,
         since: Option<u64>,
-    ) -> Vec<history::Series> {
-        let now = match self.latest.borrow().at {
+    ) -> SeriesReply {
+        let at = self.latest.borrow().at;
+        let now = match at {
             // Before the first tick.
             0 => unix(SystemTime::now()),
             at => at,
         };
+        let since = SeriesReply::follows(since, at);
         let step = span.step_secs();
         let after = since.max(span.secs().map(|secs| now.saturating_sub(secs)));
         // From the row before the first point, as far back as it can still be joined to it.
         let from = after.map_or(0, |after| {
             after.saturating_sub(step.saturating_mul(GAP_STEPS))
         });
-        names
+        let series = names
             .iter()
             .filter_map(|name| {
                 let (series, label) = match name.as_str() {
@@ -832,7 +838,8 @@ impl Recorder {
                     points: series_from_rows(&series.rows(span, from), kind, step, after),
                 })
             })
-            .collect()
+            .collect();
+        SeriesReply { at, since, series }
     }
 
     /// Answers a request for series, unless its asker stopped waiting.

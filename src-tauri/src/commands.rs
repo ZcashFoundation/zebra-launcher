@@ -29,7 +29,7 @@ use launcher_types::{
     NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo, Settings, Status,
     ZebradChannel,
     herd::HerdView,
-    history::{Series, SeriesKind, Span},
+    history::{SeriesKind, SeriesReply, Span},
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -420,8 +420,11 @@ pub fn get_machine_resources(state: State<'_, AppState>) -> Option<MachineResour
 /// `zeal` for Zeal's own processes or `machine` for the computer; a name
 /// with no history gets none. `span` reads the last 6 h of 10 s rows (1 h,
 /// 6 h), the minute rows (1 and 7 days) or the 10-minute rows (30 days,
-/// all), back from the newest row. With `since` (Unix seconds), only the
-/// points of rows taken after it, so a chart that refreshes gets a few.
+/// all), back from the newest row, whose time the answer carries (`at`).
+/// With `since` (Unix seconds), the `at` of the answer before, only the
+/// points of rows taken after it, so a chart that refreshes gets a few; a
+/// `since` past `at` (the clock stepped back) gets the whole span, and the
+/// answer's `since` is then empty.
 #[tauri::command]
 pub async fn get_series(
     state: State<'_, AppState>,
@@ -429,7 +432,7 @@ pub async fn get_series(
     kind: SeriesKind,
     span: Span,
     since: Option<u64>,
-) -> Result<Vec<Series>, String> {
+) -> Result<SeriesReply, String> {
     state
         .recorder
         .series(nodes, kind, span, since)

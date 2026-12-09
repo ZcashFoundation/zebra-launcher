@@ -69,7 +69,7 @@ use std::{
 use launcher_types::{
     MAX_MEMBERS, MachineResources, MemoryPressure, Network, NodeId, NodeKind, NodeResources,
     NodeStats, NodeTick, Phase, Platform, ProcessUsage, Status, Tick, VolumeUsage,
-    history::{Row, Series, SeriesKind, Span, series_from_rows},
+    history::{Row, Series, SeriesKind, SeriesReply, Span, series_from_rows},
 };
 use leptos::prelude::*;
 
@@ -1154,6 +1154,8 @@ impl Recorded {
 #[derive(Debug, Default)]
 pub(super) struct MockHistory {
     series: BTreeMap<String, Recorded>,
+    /// When the newest rows were taken, the backend's last tick; 0 before the first.
+    at: u64,
 }
 
 impl MockHistory {
@@ -1167,6 +1169,7 @@ impl MockHistory {
         stats: Option<&NodeStats>,
         sample: Option<&NodeResources>,
     ) {
+        self.at = t;
         let recorded = self.series.entry(id.to_owned()).or_default();
         if let Some(sample) = sample {
             let counts = Counts {
@@ -1204,6 +1207,7 @@ impl MockHistory {
 
     /// A row of the computer at `t`: its busy cores add up over the [`ROW_INTERVAL`] before.
     fn record_machine(&mut self, t: u64, machine: Option<&MachineResources>) {
+        self.at = t;
         let recorded = self.series.entry(MACHINE.to_owned()).or_default();
         if let Some(busy) = machine
             .and_then(|machine| machine.cpu_busy_cores)
@@ -1231,9 +1235,11 @@ impl MockHistory {
         }
     }
 
-    /// The series of `names` over `span` at `now`, as the backend's `get_series` gives them:
-    /// the last row of each of the span's steps, as its tier keeps them, through
-    /// [`series_from_rows`]. A name without rows, or that `label` does not name, gets none.
+    /// The series of `names` over `span`, as the backend's `get_series` gives them: back from
+    /// the newest rows, or from `now` before the first, the last row of each of the span's
+    /// steps, as its tier keeps them, through [`series_from_rows`]. A name without rows, or
+    /// that `label` does not name, gets none. A `since` later than the newest rows gets the
+    /// whole span.
     fn series(
         &self,
         names: &[String],
@@ -1242,10 +1248,13 @@ impl MockHistory {
         since: Option<u64>,
         now: u64,
         label: impl Fn(&str) -> Option<String>,
-    ) -> Vec<Series> {
+    ) -> SeriesReply {
+        let at = self.at;
+        let now = if at == 0 { now } else { at };
+        let since = SeriesReply::follows(since, at);
         let step = span.step_secs();
         let after = since.max(span.secs().map(|secs| now.saturating_sub(secs)));
-        names
+        let series = names
             .iter()
             .filter_map(|name| {
                 let rows: Vec<Row> = self.series.get(name)?.rows.iter().copied().collect();
@@ -1265,7 +1274,8 @@ impl MockHistory {
                     points: series_from_rows(&tier, kind, step, after),
                 })
             })
-            .collect()
+            .collect();
+        SeriesReply { at, since, series }
     }
 }
 
@@ -1297,13 +1307,13 @@ pub(super) fn record_rows() {
 }
 
 /// The chart series of `names` (a node's id, or `machine` for the computer) from the rows the
-/// mock recorded, as the backend's `get_series` gives them.
+/// mock recorded, as the backend's `get_series` gives them, with the time of the newest rows.
 pub async fn get_series(
     names: &[String],
     kind: SeriesKind,
     span: Span,
     since: Option<u64>,
-) -> Vec<Series> {
+) -> SeriesReply {
     sleep(50).await;
     let infos = nodes::list();
     let label = |name: &str| match name {
@@ -1774,7 +1784,9 @@ mod tests {
         let values = |series: &Series| -> Vec<f64> {
             series.points.iter().filter_map(|&(_, y)| y).collect()
         };
-        let cpu = history.series(&names, SeriesKind::CpuCores, Span::H1, None, t, label);
+        let reply = history.series(&names, SeriesKind::CpuCores, Span::H1, None, t, label);
+        assert_eq!((reply.at, reply.since), (t, None));
+        let cpu = reply.series;
         assert_eq!(
             cpu.iter()
                 .map(|series| series.name.as_str())
@@ -1787,9 +1799,13 @@ mod tests {
         assert_eq!(values(&cpu[0]).len(), 118);
         assert!(values(&cpu[0]).iter().all(|&cores| cores == 2.0));
         assert!(values(&cpu[1]).iter().all(|&cores| cores == 3.0));
-        let written = history.series(&names[..1], SeriesKind::WriteRate, Span::H1, None, t, label);
+        let written = history
+            .series(&names[..1], SeriesKind::WriteRate, Span::H1, None, t, label)
+            .series;
         assert!(values(&written[0]).iter().all(|&rate| rate == MB));
-        let memory = history.series(&names[..1], SeriesKind::Memory, Span::H1, None, t, label);
+        let memory = history
+            .series(&names[..1], SeriesKind::Memory, Span::H1, None, t, label)
+            .series;
         assert!(
             values(&memory[0])
                 .iter()
@@ -1797,11 +1813,41 @@ mod tests {
         );
 
         // A day reads a row a minute: the last of each.
-        let day = history.series(&names[1..2], SeriesKind::CpuCores, Span::D1, None, t, label);
+        let day = history
+            .series(&names[1..2], SeriesKind::CpuCores, Span::D1, None, t, label)
+            .series;
         let xs: Vec<f64> = day[0].points.iter().map(|&(x, _)| x).collect();
         assert_eq!(xs.len(), 21, "{xs:?}");
         assert_eq!(xs[1] - xs[0], 60.0);
         assert!(values(&day[0]).iter().all(|&cores| cores == 3.0));
+
+        // Refreshed with the answer's time, a chart gets only the rows after it; a time past
+        // the newest rows, from before the clock stepped back, gets the whole span.
+        let newer = history.series(
+            &names[..1],
+            SeriesKind::CpuCores,
+            Span::H1,
+            Some(t - 30),
+            t,
+            label,
+        );
+        assert_eq!(newer.since, Some(t - 30));
+        assert_eq!(
+            newer.series[0].points.len(),
+            3,
+            "{:?}",
+            newer.series[0].points
+        );
+        let ahead = history.series(
+            &names[..1],
+            SeriesKind::CpuCores,
+            Span::H1,
+            Some(t + 3_600),
+            t,
+            label,
+        );
+        assert_eq!((ahead.at, ahead.since), (t, None));
+        assert_eq!(ahead.series, cpu[..1]);
     }
 
     #[test]

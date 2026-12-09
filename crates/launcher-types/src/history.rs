@@ -176,6 +176,38 @@ pub struct Series {
     pub points: Vec<(f64, Option<f64>)>,
 }
 
+/// The answer to a request for chart series: the series, and how far they reach, so a chart
+/// that refreshes asks only for the points it lacks.
+///
+/// A chart keeps `at` and passes it back as the next request's `since`. It then adds the
+/// points after its own when `since` is set in the answer, and replaces its points with
+/// them when it is not.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeriesReply {
+    /// When the newest row the answer reads was taken, in Unix seconds: the last tick's, 0
+    /// before the first. An answer given while a tick is being taken has none of that tick's
+    /// rows, whose time is later, so the answer to `since = at` has them all. A point's x
+    /// cannot stand in for it: by height x is no time, and a clock on the caller's side can
+    /// be past a row that is not stored yet.
+    pub at: u64,
+    /// The `since` the points follow: `Some` when they are only those of rows taken after it,
+    /// which go after the chart's own; `None` when they are the whole span, which replace the
+    /// chart's. A `since` later than `at` gets the whole span: the clock stepped back after
+    /// the answer that gave it, and the chart's points from before the step lie after the
+    /// new ones.
+    pub since: Option<u64>,
+    /// The series of each name asked for that has one, in the order asked.
+    pub series: Vec<Series>,
+}
+
+impl SeriesReply {
+    /// The `since` an answer that reaches to `at` follows when `since` is asked for: that one,
+    /// unless it is later than `at`.
+    pub fn follows(since: Option<u64>, at: u64) -> Option<u64> {
+        since.filter(|since| *since <= at)
+    }
+}
+
 /// The points of one series from stored `rows` (in the order they were taken) of a tier whose
 /// rows are `step_secs` apart. Only rows newer than `since` give points; a row at or before it
 /// can still start the first point's interval.

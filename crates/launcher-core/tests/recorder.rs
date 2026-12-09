@@ -27,7 +27,7 @@ use launcher_core::{
     process::TreeProbe,
     recorder::{
         self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
-        RecorderSender, SIZE_TICKS, Sources, Whose, ZEAL,
+        RecorderSender, SIZE_TICKS, SeriesQuery, Sources, Whose, ZEAL,
         store::{self, RunRecord, SeriesFiles, SeriesStore, Tier},
     },
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
@@ -38,7 +38,7 @@ use launcher_types::{
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::{Event, Subscriber, field::Visit};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
@@ -1105,7 +1105,9 @@ fn node_series(
     span: Span,
     since: Option<u64>,
 ) -> history::Series {
-    let mut found = recorder.series(&[NODE.to_owned()], kind, span, since);
+    let mut found = recorder
+        .series(&[NODE.to_owned()], kind, span, since)
+        .series;
     assert_eq!(found.len(), 1, "{kind:?} {span:?}: {found:?}");
     found.remove(0)
 }
@@ -1330,6 +1332,99 @@ fn a_backward_clock_step_leaves_no_point_after_the_newest_row() {
     }
 }
 
+/// A chart refreshed with a `since` from before the clock stepped back gets the whole span, and
+/// the answer says to replace its points, rather than nothing until the clock passes `since`
+/// again (bugs-deferred row 18, "freeze until wall time catches up"). A `since` from after
+/// the step gets only the newer points.
+#[test]
+fn a_since_from_before_a_backward_step_gets_the_whole_span() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (recorder, newest) = stepped_back(dir.path(), &node);
+    let names = [NODE.to_owned()];
+    // The time of a chart's last answer before the step.
+    let before_step = T0 + 7_200;
+    for span in [Span::H1, Span::D1] {
+        let whole = recorder.series(&names, SeriesKind::CpuCores, span, None);
+        assert_eq!((whole.at, whole.since), (newest, None), "{span:?}");
+        let stale = recorder.series(&names, SeriesKind::CpuCores, span, Some(before_step));
+        assert_eq!((stale.at, stale.since), (newest, None), "{span:?}");
+        assert_eq!(stale.series, whole.series, "{span:?}");
+        assert_forward(&stale.series[0], newest, &format!("{span:?}"));
+
+        let since = newest - 60;
+        let newer = recorder.series(&names, SeriesKind::CpuCores, span, Some(since));
+        assert_eq!((newer.at, newer.since), (newest, Some(since)), "{span:?}");
+        let expected: Vec<(f64, Option<f64>)> = whole.series[0]
+            .points
+            .iter()
+            .copied()
+            .filter(|&(x, _)| x > x_of(since))
+            .collect();
+        assert!(!expected.is_empty(), "{span:?}");
+        assert_eq!(newer.series[0].points, expected, "{span:?}");
+    }
+}
+
+/// A chart that refreshes with the answer's `at` as its `since` loses no row, even when it
+/// asked while a tick was being taken: that answer reaches to the tick before, whose rows are
+/// the newest stored, and the next has the tick's own. By height x is no time, so only `at`
+/// says where an answer ends, and the caller's clock, already past the tick, would skip it.
+#[test]
+fn a_refresh_from_the_answers_time_loses_no_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    // A block and 10 CPU-seconds a tick.
+    let tick = |recorder: &mut Recorder, i: u32| {
+        let t = T0 + 10 * u64::from(i);
+        node.sample(sample(1, T0, t, 10.0 * f64::from(i), 0, GIB));
+        node.stats.send_replace(Some(stats(100 + u64::from(i), 8)));
+        recorder.tick_at(at(t));
+    };
+    for i in 1..=10 {
+        tick(&mut recorder, i);
+    }
+    let names = [NODE.to_owned()];
+    let kind = SeriesKind::CpuByHeight;
+
+    // Asked as tick 11 starts: the Recorder takes the message after the tick's borrow, before
+    // its rows.
+    let (reply, mut answer) = oneshot::channel();
+    tx.send(RecMsg::Series(SeriesQuery {
+        names: names.to_vec(),
+        kind,
+        span: Span::H1,
+        since: None,
+        reply,
+    }))
+    .expect("the recorder listens");
+    tick(&mut recorder, 11);
+    let first = answer.try_recv().expect("answered within the tick");
+    assert_eq!((first.at, first.since), (T0 + 100, None));
+    let mut chart = first.series[0].points.clone();
+    assert_eq!(chart.last().map(|&(x, _)| x), Some(110.0));
+
+    // Refreshed with its time after the next tick: tick 11's row is there.
+    tick(&mut recorder, 12);
+    let next = recorder.series(&names, kind, Span::H1, Some(first.at));
+    assert_eq!((next.at, next.since), (T0 + 120, Some(first.at)));
+    chart.extend_from_slice(&next.series[0].points);
+    let whole = node_series(&recorder, kind, Span::H1, None);
+    assert_eq!(chart, whole.points);
+    assert_eq!(
+        chart.iter().map(|&(x, _)| x).collect::<Vec<_>>(),
+        (101..=112).map(f64::from).collect::<Vec<_>>()
+    );
+
+    // The time the first answer came, by a clock that had passed tick 11's, skips its row.
+    let skipped = node_series(&recorder, kind, Span::H1, Some(T0 + 110));
+    assert_eq!(skipped.points, [(112.0, Some(120.0))]);
+}
+
 /// However many rows a span holds, a series has at most 720 points, each still the run's
 /// rate: 6 h of 10 s rows, a week of minute rows, and 30 days of 10-minute rows.
 #[test]
@@ -1418,13 +1513,15 @@ async fn machine_and_zeal_series_come_from_their_folders() {
     let names = [ZEAL, recorder::MACHINE, NODE, "zebrad-testnet"]
         .map(String::from)
         .to_vec();
-    let found = within_limit(
+    let reply = within_limit(
         LIMIT,
         "the series",
         handle.series(names, SeriesKind::CpuCores, Span::H1, None),
     )
     .await
     .expect("the recorder answers");
+    assert_eq!(reply.at, latest.borrow().at);
+    let found = reply.series;
     assert_eq!(
         found
             .iter()
