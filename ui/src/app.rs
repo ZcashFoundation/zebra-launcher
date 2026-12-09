@@ -877,6 +877,13 @@ fn shown_network(state: AppState, herd: bool) -> Network {
 /// already in place) and the run events that a replaced config adds. Its log streams while
 /// its page is shown ([`LogStreams`]).
 fn subscribe_node(state: AppState, node: NodeState) {
+    fetch_snapshots(state, node);
+    record_config_resets(node);
+}
+
+/// Reads a node's snapshots, each applied unless a newer value arrived meanwhile
+/// ([`NodeState::apply_snapshot`]).
+fn fetch_snapshots(state: AppState, node: NodeState) {
     let id = node.id();
     spawn_local(async move {
         match api::get_status(&id).await {
@@ -900,7 +907,10 @@ fn subscribe_node(state: AppState, node: NodeState) {
             Err(error) => state.report("Reading node resources", Err(error)),
         }
     });
-    // A reset of the node's config from any page is an event of its run.
+}
+
+/// A reset of the node's config from any page is an event of its run.
+fn record_config_resets(node: NodeState) {
     Effect::new(move |previous: Option<u64>| {
         let changed = node.config_changed.get();
         if previous.is_some_and(|previous| previous != changed) {
