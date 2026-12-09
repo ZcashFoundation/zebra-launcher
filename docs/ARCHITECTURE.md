@@ -831,9 +831,11 @@ connected peers and the handshake and obsolete-peer counters from the metrics. T
 the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
 page asks for it with `get_node_peers` at once and every 15 s (`PEERS_INTERVAL`) while it is
 the shown tab, the window is visible (`AppState.shown`, from `visibilitychange`) and the node
-is `Running` and has answered in this run (it has statistics), one ask at a time per node. A list that lands once the node no longer runs is
+is `Running` and has answered in this run (it has statistics), one ask at a time per node
+(a node selected again while its ask is out gets no second one), each list filed as of the
+time it was asked for. A list that lands once the node no longer runs is
 dropped, and a node that stops loses its list. A failed ask keeps the last list, and the
-first failure of a streak shows in the error banner. The caption says the P2P port is not
+first failure of each node's streak shows in the error banner. The caption says the P2P port is not
 reachable only at the tip and when the lists of the run cover the last 15 minutes without
 an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
 statistics, the details, the settings, the metrics and the log facts. Every other slot
