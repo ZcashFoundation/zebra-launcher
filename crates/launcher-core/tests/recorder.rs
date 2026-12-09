@@ -1071,6 +1071,94 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     );
 }
 
+/// M3 review: the supervisor withdrew a run's probe before it published the run's exit, with
+/// a pid file to delete in between. A tick that fell in that window found the probe gone, the
+/// hub's close come and the previous run's exit, closed the run at once, and wrote its
+/// `runs.jsonl` line for good with no class or code. The supervisor now publishes the exit
+/// first; and a run whose close came waits for its exit, at most `CLOSE_AFTER` ticks.
+#[test]
+fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let exit = |at_secs: u64, class: ExitClass, code: i32| Status {
+        last_exit: Some(ExitInfo {
+            code: Some(code),
+            class,
+            detail: None,
+            at: at(at_secs),
+            requested: false,
+        }),
+        ..Status::default()
+    };
+    let close = |run: u64, spawned: u64, totals: NodeResources| RecMsg::RunClosed {
+        node: NodeId::new(NODE).expect("an id"),
+        run,
+        spawned_at: at(spawned),
+        totals: Some(Box::new(totals)),
+        exact: true,
+    };
+
+    // Run 1 ended clean; run 2 runs.
+    node.status
+        .send_replace(exit(T0 - 100, ExitClass::Clean, 0));
+    node.probe.send_replace(Some(probe(2, T0)));
+    node.sample(sample(2, T0, T0 + 10, 10.0, 100, GIB));
+    recorder.tick_at(at(T0 + 10));
+
+    // Run 2 crashes. The hub's final reading closed it and its probe is gone, but the status
+    // still holds run 1's exit.
+    tx.send(close(2, T0, sample(2, T0, T0 + 12, 12.0, 120, GIB)))
+        .expect("the recorder's channel");
+    node.stop();
+    recorder.tick_at(at(T0 + 20));
+    assert!(
+        runs(&node.files).is_empty(),
+        "closed without its exit: {:?}",
+        runs(&node.files)
+    );
+    assert_eq!(node_row(&recorder).now.cpu_secs, 12.0);
+
+    // Its exit lands: the run closes with it, its counters once.
+    node.status
+        .send_replace(exit(T0 + 13, ExitClass::Crash, 101));
+    recorder.tick_at(at(T0 + 30));
+    let lines = runs(&node.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.cpu, line.class, line.code, line.exact))
+            .collect::<Vec<_>>(),
+        [(12.0, Some(ExitClass::Crash), Some(101), true)]
+    );
+    assert_eq!(node_row(&recorder).now.cpu_secs, 12.0);
+
+    // An exit that never comes holds a run at most CLOSE_AFTER ticks.
+    node.probe.send_replace(Some(probe(3, T0 + 40)));
+    node.sample(sample(3, T0 + 40, T0 + 45, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 50));
+    tx.send(close(3, T0 + 40, sample(3, T0 + 40, T0 + 52, 2.0, 20, GIB)))
+        .expect("the recorder's channel");
+    node.stop();
+    let mut t = T0 + 50;
+    for _ in 1..recorder::CLOSE_AFTER {
+        t += 10;
+        recorder.tick_at(at(t));
+        assert_eq!(runs(&node.files).len(), 1);
+    }
+    recorder.tick_at(at(t + 10));
+    let lines = runs(&node.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.cpu, line.class, line.exact))
+            .collect::<Vec<_>>(),
+        [(12.0, Some(ExitClass::Crash), true), (2.0, None, true)]
+    );
+    assert_eq!(node_row(&recorder).now.cpu_secs, 14.0);
+}
+
 #[test]
 fn latest_holds_the_rows_from_one_and_ten_minutes_and_a_day_ago() {
     let dir = tempfile::tempdir().expect("tempdir");

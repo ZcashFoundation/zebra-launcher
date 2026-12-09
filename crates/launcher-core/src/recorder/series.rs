@@ -633,16 +633,20 @@ impl NodeSeries {
             self.last_height = view.height;
         }
 
-        // The open run ends once its probe moved on: at once when its close came or a newer
-        // run's sample shows, else after CLOSE_AFTER ticks.
+        // The open run ends once its probe moved on: at once when a newer run's sample shows,
+        // or when its close came and the status tells how it ended, else after CLOSE_AFTER
+        // ticks. The supervisor publishes the exit before it withdraws the probe, and the
+        // probe is borrowed first, so the exit shows by then; a run closed without it would
+        // keep no class or code in `runs.jsonl`.
         if let Some(live) = &mut self.live {
             let newer = view
                 .resources
                 .as_ref()
                 .is_some_and(|sample| sample.run > live.run);
+            let exited = view.exit.is_some_and(|exit| exit.0 >= live.spawned_at);
             if newer || !view.live(live.run) {
                 live.over = live.over.saturating_add(1);
-                if newer || live.closing.is_some() || live.over >= CLOSE_AFTER {
+                if newer || (live.closing.is_some() && exited) || live.over >= CLOSE_AFTER {
                     live.closing.get_or_insert(false);
                     self.finish(t);
                 }

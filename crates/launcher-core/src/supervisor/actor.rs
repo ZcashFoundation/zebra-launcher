@@ -886,13 +886,6 @@ impl Actor {
         let Some(run) = self.run.take() else {
             return;
         };
-        self.probe.send_replace(None);
-        // Before the callers are answered and a next run is spawned: on Windows the drop ends
-        // the run's job, and with it what zebrad left running.
-        drop(run.handle);
-        for task in &run.tasks {
-            task.abort();
-        }
         let no_outcome = || ExitOutcome {
             code: None,
             signal: None,
@@ -948,6 +941,27 @@ impl Actor {
             forced: stop.forced,
         });
 
+        // How the run ended is published before its probe is withdrawn: a reader of both (the
+        // Recorder reads the probe, then the status) that finds the probe gone finds the exit
+        // too, and does not close the run without its class.
+        self.status.send_modify(|s| {
+            s.pid = None;
+            s.started_at = None;
+            s.rpc_addr = None;
+            s.metrics_addr = None;
+            s.last_exit = Some(info.clone());
+            if let Some(report) = last_stop {
+                s.last_stop = Some(report);
+            }
+        });
+        self.probe.send_replace(None);
+        // Before the callers are answered and a next run is spawned: on Windows the drop ends
+        // the run's job, and with it what zebrad left running.
+        drop(run.handle);
+        for task in &run.tasks {
+            task.abort();
+        }
+
         if let Some(path) = &self.config.pidfile
             && let Err(err) = pidfile::remove(path)
         {
@@ -969,19 +983,8 @@ impl Actor {
         let replies = RunReplies {
             start: run.start_replies,
             stop: stop_replies,
-            info: info.clone(),
+            info,
         };
-
-        self.status.send_modify(|s| {
-            s.pid = None;
-            s.started_at = None;
-            s.rpc_addr = None;
-            s.metrics_addr = None;
-            s.last_exit = Some(info);
-            if let Some(report) = last_stop {
-                s.last_stop = Some(report);
-            }
-        });
 
         // zebrad also exits 0 by itself: at its `state.debug_stop_at_height`, which it exits
         // at again on every start, or on a `SIGTERM` from outside the launcher. It chose to

@@ -389,7 +389,9 @@ commit of its own.
 - `install_run` (`actor.rs:448`) reads `SystemTime::now()` and `Instant::now()` once. It
   uses them for `Status.started_at` (l.491) and `Run.started_at` (l.485), and sends
   `Some(handle.probe(id, wall, mono))`.
-- `finalize` (`actor.rs:657`) sends `None` right after `self.run.take()`.
+- `finalize` (`actor.rs`) sends `None` once it has published the run's exit in the status
+  (`last_exit`, with `pid` and the addresses cleared): a reader of the probe and then the
+  status, as the Recorder is, that finds the probe gone finds the exit too.
 
 **What is measured.** A node is measured from its spawn to the end of its exit drain, and
 on Linux through its exit (the hub's "Final reading"):
@@ -848,9 +850,11 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   wait for a walk.
 - **A node's runs.** A run opens with the first sample the hub publishes of it:
   `node.json` notes it, with the height the node last had. It closes when the hub's
-  `RunClosed` came and the probe moved on (at once when a newer run's sample shows): its
+  `RunClosed` came, the probe moved on and the status shows the run's exit (at once when a
+  newer run's sample shows): its
   totals, which never fall below what its samples showed, join the base, and its line,
-  with the exit class and code of the supervisor's status, goes to `runs.jsonl`. From the
+  with the exit class and code of the supervisor's status, goes to `runs.jsonl`. A run whose
+  close came and whose exit does not show within 3 ticks closes without them. From the
   `RunClosed` on, the run's counters stay as they are, so the row does not move when they
   join the base. A close of a run no sample of reached the Recorder counts that run at once;
   a duplicate, or a close of a run older than the one counted, is ignored. A run whose
