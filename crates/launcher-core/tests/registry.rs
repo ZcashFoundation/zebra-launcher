@@ -1335,6 +1335,33 @@ async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A `state` link whose folder was deleted by hand does not keep its node's
+/// folder, and so its id, from going with the node.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_deletes_a_state_link_that_leads_nowhere() {
+    let fx = fixture().await;
+    let added = within(fx.registry.add(draft(Network::Testnet, "Linked")))
+        .await
+        .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let state = node.state_dir();
+    let _ = fs::remove_dir_all(&state);
+    std::os::unix::fs::symlink(node.paths.data_dir().join("chains/testnet"), &state)
+        .expect("a link to a folder that is gone");
+
+    assert_eq!(within(fx.registry.remove(&added.id, true)).await, Ok(0));
+    assert!(
+        !node.paths.data_dir().exists(),
+        "the node's folder goes with the link"
+    );
+    let next = within(fx.registry.add(draft(Network::Testnet, "Next")))
+        .await
+        .expect("add");
+    assert_eq!(next.id, added.id, "and frees its id");
+    within(fx.registry.shutdown()).await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_data_folder_stays_out_of_reach_while_a_removal_deletes_it() {

@@ -559,8 +559,9 @@ fn is_cross_device(err: &io::Error) -> bool {
 /// Refuses unless `state_dir` is named `state` and lies strictly inside one
 /// of `allowed_roots` (the launcher's data directory and the data directory
 /// chosen in the settings), after resolving symbolic links. A `state` that is
-/// a link goes with the folder it leads to. A missing directory frees 0
-/// bytes. The caller makes sure zebrad is stopped.
+/// a link goes with the folder it leads to, or alone, freeing 0 bytes, when
+/// that folder is gone. A missing directory frees 0 bytes. The caller makes
+/// sure zebrad is stopped.
 pub fn delete_node_data(
     state_dir: &Path,
     allowed_roots: &[&Path],
@@ -668,7 +669,22 @@ fn delete_state_dir(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(err) => return Err(err),
     };
-    let resolved = state_dir.canonicalize()?;
+    let resolved = match state_dir.canonicalize() {
+        Ok(resolved) => resolved,
+        // A link to a folder already gone (deleted by hand, or by an earlier
+        // build that kept the link) goes itself, as zebrad cannot make its
+        // state through it, but only where the link itself lies inside.
+        Err(err) if is_link && err.kind() == io::ErrorKind::NotFound => {
+            let parent = state_dir.parent().ok_or_else(refuse)?.canonicalize()?;
+            if !strictly_inside(&parent.join(STATE_DIR_NAME), allowed_roots) {
+                return Err(refuse());
+            }
+            remove_link(state_dir)?;
+            tracing::info!(link = %state_dir.display(), "deleted a chain state link that led nowhere");
+            return Ok(0);
+        }
+        Err(err) => return Err(err),
+    };
     if !strictly_inside(&resolved, allowed_roots) {
         return Err(refuse());
     }
@@ -1209,6 +1225,40 @@ mod tests {
         );
         // So zebrad can make its state again where the node keeps it.
         fs::create_dir_all(state.join("v27/testnet")).expect("zebrad makes its state again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_a_state_link_that_leads_nowhere() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        // The folder the link led to was deleted by hand.
+        fs::create_dir_all(&root).expect("mkdir");
+        let state = root.join("state");
+        std::os::unix::fs::symlink(root.join("chains/testnet"), &state).expect("symlink");
+        let not_found = |path: &Path| fs::symlink_metadata(path).map_err(|err| err.kind()).err();
+
+        assert_eq!(
+            delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete"),
+            0
+        );
+        assert_eq!(
+            not_found(&state),
+            Some(io::ErrorKind::NotFound),
+            "no link to nothing is left"
+        );
+        // So zebrad can make its state again where the node keeps it.
+        fs::create_dir_all(state.join("v27/testnet")).expect("zebrad makes its state again");
+
+        // Such a link outside the allowed roots stays.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("mkdir");
+        let outside = elsewhere.join("state");
+        std::os::unix::fs::symlink(elsewhere.join("gone"), &outside).expect("symlink");
+        let err = delete_node_data(&outside, &[root.as_path()], &SizeCache::default())
+            .expect_err("outside");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(not_found(&outside), None, "the link outside stays");
     }
 
     #[cfg(unix)]
