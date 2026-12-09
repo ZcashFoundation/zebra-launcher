@@ -303,12 +303,15 @@ to the CSP when it serves the bundled assets.
 | `src/stats_history.rs` | The `NodeStats` samples since the launcher opened (4 h), for the dashboard's rates, its tile deltas over up to 4 h, the Mempool sparkline and the verdict. Pure, tested natively |
 | `src/metrics_history.rs` | The metrics snapshots since the launcher opened, each reduced to `KEPT_FAMILIES` (4 h of the backend's 30 s reads), for the dashboard's derived series and the gauges it shows. Pure, tested natively |
 | `src/resource_history.rs` | The newest 15 minutes of samples of the node's process tree (180, counted, so a stopped node keeps its last run's), for the Resources card's one-minute rates, process table and last-run line, and the resource rules. Pure, tested natively |
+| `src/machine_history.rs` | The computer's samples (4 h), for the Resources card's CPU busy over the last minute and the episodes of the disk and memory rules, carried past the samples it lets go. Pure, tested natively |
 | `src/charts.rs`, `src/charts/line_chart.rs`, `src/charts/widgets.rs` | Inline SVG line charts (crosshair, keyboard navigation, table view), stat tiles with sparklines, the sync meter and the range control; the geometry is pure and tested natively |
 | `src/grafana_url.rs` | Builds the URL the Grafana tab embeds from the saved Grafana URL, the picked dashboard, time range, refresh and theme. Pure, tested natively |
 | `src/config_form.rs`, `src/config_form/schema.rs` | zebrad's configuration as a form: the schema of every key the bundled zebrad accepts, values read from `zebrad.toml` with `toml_edit`, validation, and edits written back into the same document. Pure, tested natively; a test pins the schema to the `zebrad generate` fixture |
 | `src/config_view.rs` | Helpers for the Configure page's file pane: changed lines, where a key is written, how far to scroll. Pure, tested natively |
 | `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
 | `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs` with several nodes, `settings.rs`) and the first-run wizard (`first_run.rs`) |
+
+Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back: the samples dated after it go, so the newest pushed is the newest, and the windows, which search by date, stay right.
 
 The crate also compiles natively so `cargo clippy --workspace --all-targets` and
 `cargo test --workspace` cover it; the native binary only prints a hint. Check the wasm build with

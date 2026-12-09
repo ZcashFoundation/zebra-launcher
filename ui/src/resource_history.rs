@@ -111,7 +111,9 @@ fn spans_gap(earlier: &Point, later: &Point) -> bool {
 
 impl ResourceHistory {
     /// Records a published sample. A sample of the newest sample's run that is not newer
-    /// than it is a repeat and is ignored; past [`MAX_SAMPLES`] the oldest go.
+    /// than it is a repeat and is ignored. One dated before the newest means the wall clock
+    /// stepped back: the samples dated after it go, so it is the newest and the samples stay
+    /// in the order of their dates. Past [`MAX_SAMPLES`] the oldest go.
     pub fn push(&mut self, sample: &NodeResources) {
         if self
             .points
@@ -119,6 +121,11 @@ impl ResourceHistory {
             .is_some_and(|last| last.run == sample.run && sample.run_secs <= last.run_secs)
         {
             return;
+        }
+        let older = self.points.partition_point(|p| p.at <= sample.at);
+        self.points.truncate(older);
+        while self.whole.back().is_some_and(|newer| newer.at > sample.at) {
+            self.whole.pop_back();
         }
         self.points.push(Point::of(sample));
         if self.points.len() > MAX_SAMPLES {
@@ -175,19 +182,26 @@ impl ResourceHistory {
 
     /// The intervals of the window within the newest run, as `(earlier, later)` pairs: after a
     /// restart, the previous run's last minute is not this run's. One that spans a gap
-    /// ([`spans_gap`]) is left out: its earlier end may lie long before the window.
+    /// ([`spans_gap`]) is left out: its earlier end may lie long before the window. So is one
+    /// that ends more than `span` of the run's time before its newest sample: after the wall
+    /// clock stepped back, samples from before the step can be dated within the window.
     fn intervals(
         &self,
         span: Duration,
         now: SystemTime,
     ) -> impl Iterator<Item = (&Point, &Point)> + '_ {
         let newest = self.points.last().map(|point| point.run);
+        let from = self
+            .points
+            .last()
+            .map_or(0.0, |point| point.run_secs - span.as_secs_f64());
         self.window(Some(span), now)
             .windows(2)
             .filter(move |pair| {
                 Some(pair[1].run) == newest
                     && pair[0].run == pair[1].run
                     && pair[1].run_secs > pair[0].run_secs
+                    && pair[1].run_secs >= from
                     && !spans_gap(&pair[0], &pair[1])
             })
             .map(|pair| (&pair[0], &pair[1]))
@@ -306,17 +320,21 @@ impl ResourceHistory {
     }
 
     /// The tree's mean memory over the `span` up to its newest sample, within the newest run:
-    /// steadier than one sample, for choosing the node that carries the memory verdict. `None`
-    /// without a sample.
+    /// steadier than one sample, for choosing the node that carries the memory verdict. A
+    /// sample more than `span` of the run's time before the newest is left out too, as in
+    /// [`Self::intervals`]. `None` without a sample.
     pub fn memory_mean(&self, span: Duration) -> Option<u64> {
         let newest = self.points.last()?;
         let cutoff = newest.at.checked_sub(span);
+        let from = newest.run_secs - span.as_secs_f64();
         let (sum, count) = self
             .points
             .iter()
             .rev()
             .take_while(|point| {
-                point.run == newest.run && cutoff.is_none_or(|cutoff| point.at >= cutoff)
+                point.run == newest.run
+                    && cutoff.is_none_or(|cutoff| point.at >= cutoff)
+                    && point.run_secs >= from
             })
             .fold((0u128, 0u128), |(sum, count), point| {
                 (sum + u128::from(point.memory), count + 1)
@@ -405,8 +423,13 @@ mod tests {
     fn repeats_are_ignored_and_the_history_is_bounded() {
         let mut history = ResourceHistory::default();
         assert_eq!(history.latest(), None);
-        history.push(&sample(1, 5, 1.0, 0));
-        history.push(&sample(1, 5, 1.0, 0));
+        // Dated before run 2's samples, which are dated from 1000 s.
+        let first = NodeResources {
+            at: at(900),
+            ..sample(1, 5, 1.0, 0)
+        };
+        history.push(&first);
+        history.push(&first);
         assert_eq!(history.points.len(), 1, "the same sample twice");
         // A new run starts its own counters.
         history.push(&sample(2, 0, 0.0, 0));
@@ -678,6 +701,62 @@ mod tests {
         assert!(text.ends_with("9 h 0 min"), "{text}");
         // The average is over the time the run was awake: 2 cores, not a third of that.
         assert!(close(summary.avg_cores.unwrap(), 2.0));
+    }
+
+    /// Bugs-deferred row 13: after the wall clock steps back, the newest samples are dated
+    /// before older ones. The points were kept in the order they came and the window found by
+    /// their dates, so the card's last minute went back as far as the step: here 10 minutes at
+    /// 1 core, shown as the last minute's while the node burns 4.
+    #[test]
+    fn the_last_minute_after_a_backward_step_is_one_minute() {
+        let t0 = 1_800_000_000;
+        // A sample of the run spawned at t0, `run_secs` into it, dated `secs` after t0.
+        let read = |run_secs: u64, secs: u64, cpu: f64, written: u64| NodeResources {
+            at: at(t0 + secs),
+            spawned_at: at(t0),
+            ..sample(1, run_secs, cpu, written)
+        };
+        let mut history = ResourceHistory::default();
+        // 15 minutes at 1 core, writing 1 MB/s.
+        for run_secs in (5..=900).step_by(5) {
+            history.push(&read(
+                run_secs,
+                run_secs,
+                run_secs as f64,
+                1_000_000 * run_secs,
+            ));
+        }
+        // The clock steps back 10 minutes. The node goes on, at 4 cores and 3 MB/s.
+        for run_secs in (905..=930).step_by(5) {
+            let since = run_secs - 900;
+            history.push(&read(
+                run_secs,
+                run_secs - 600,
+                900.0 + 4.0 * since as f64,
+                900_000_000 + 3_000_000 * since,
+            ));
+        }
+        let now = at(t0 + 330);
+        assert_eq!(
+            history.latest().map(|s| s.at),
+            Some(now),
+            "the newest pushed"
+        );
+        assert!(
+            history
+                .points
+                .windows(2)
+                .all(|pair| pair[0].at <= pair[1].at),
+            "in the order of their dates"
+        );
+        let cores = history.cpu_cores(RATE_WINDOW, now).unwrap();
+        assert!(close(cores, 4.0), "{cores}");
+        let (_, written) = history.io_rates(RATE_WINDOW, now);
+        assert!(close(written.unwrap(), 3_000_000.0), "{written:?}");
+        // The memory is 1000 + run_secs: the mean of the six samples since the step.
+        assert_eq!(history.memory_mean(RATE_WINDOW), Some(1917));
+        let summary = history.last_run().unwrap();
+        assert_eq!((summary.ended_at, summary.run), (now, 1));
     }
 
     #[test]

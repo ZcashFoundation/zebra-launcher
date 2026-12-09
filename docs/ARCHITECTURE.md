@@ -856,7 +856,7 @@ say since when they count (`since 23 Oct, 21:13`). The points' times are the bac
 so a chart is built again only when an answer brings new points (the series' version) or
 the range changes, never on the page's 1 s clock: a chart's data holds NaN at its
 gaps, and a memo compared by value would tell its readers it changed every time it ran.
-Besides, the UI keeps three histories since the launcher opened, in its memory.
+Besides, the UI keeps four histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
 monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
 was asked for (up to 4 h of the Dashboard's asks every 15 s; a sample takes the counts of the
@@ -879,6 +879,15 @@ the samples it lets go. The tiles read them over the range the user picks up to 
 Mempool sparkline and the Mempool and Disk deltas over All too, which then say since their
 oldest sample); the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
 so they do not move with the range control.
+The four histories share one rule for the wall clock, which dates their samples: a sample
+dated before the newest one kept means the clock stepped back (an NTP step, a dual-boot
+computer whose clock keeps local time). The entries dated after it go and it is kept, so the
+newest pushed is the newest, and each history stays in the order of its dates, which its
+windows search by. The peer lists, which the Dashboard asks for one at a time, follow the same
+rule. The episodes take a reading dated before the one before it for a gap, as they take a
+sleep, and the resource rates take no interval, and the memory mean no sample, from more
+than their span of the run's own clock before the newest sample, so a minute after a step is
+still one minute.
 
 **Health verdict.** `ui/src/health.rs` folds the status, the latest statistics, both
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a

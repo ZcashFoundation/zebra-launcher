@@ -51,16 +51,20 @@ fn reduce(snapshot: &MetricsSnapshot) -> MetricsSnapshot {
 }
 
 impl MetricsHistory {
-    /// Records a published snapshot. One not newer than the newest kept (a repeat, or a
-    /// late one) is ignored; past [`MAX_SNAPSHOTS`] the oldest go.
+    /// Records a published snapshot. One with the newest's time is a repeat and is ignored.
+    /// An older one means the wall clock stepped back: the snapshots dated after it go, with
+    /// one at its time, so it is the newest and the snapshots stay in order. Past
+    /// [`MAX_SNAPSHOTS`] the oldest go.
     pub fn push(&mut self, snapshot: &MetricsSnapshot) {
         if self
             .snapshots
             .last()
-            .is_some_and(|last| snapshot.at <= last.at)
+            .is_some_and(|last| snapshot.at == last.at)
         {
             return;
         }
+        let older = self.snapshots.partition_point(|s| s.at < snapshot.at);
+        self.snapshots.truncate(older);
         self.snapshots.push(reduce(snapshot));
         let excess = self.snapshots.len().saturating_sub(MAX_SNAPSHOTS);
         self.snapshots.drain(..excess);
@@ -306,9 +310,8 @@ mod tests {
     #[test]
     fn push_keeps_order_reduces_and_caps() {
         let mut history = history(&[(0, 1.0, 0.0, 0.0, 0.0), (10, 2.0, 0.0, 0.0, 0.0)]);
-        // A repeat and a late snapshot are ignored.
+        // A repeat is ignored.
         history.push(&snapshot(10, 99.0, 0.0, 0.0, 0.0));
-        history.push(&snapshot(5, 99.0, 0.0, 0.0, 0.0));
         let all = history.window(None, at(10));
         assert_eq!(all.len(), 2);
         assert_eq!(value_of(&all[1], names::DISK_BYTES), Some(2.0));
@@ -333,6 +336,45 @@ mod tests {
         assert_eq!(all.len(), MAX_SNAPSHOTS);
         assert_eq!(value_of(&all[0], names::DISK_BYTES), Some(5.0));
         assert_eq!(long.latest().map(|s| s.at), Some(at((cap + 4) * 30)));
+    }
+
+    /// Bugs-deferred row 16: the wall clock steps back 2 h. Every snapshot after the step was
+    /// dated before the newest kept and ignored, so the Disk tile, the ready peers and every
+    /// other figure read from the history stayed those from before the step, for 2 h.
+    #[test]
+    fn a_backward_step_does_not_freeze_the_metrics() {
+        let ready = |mut snapshot: MetricsSnapshot, peers: f64| {
+            for family in &mut snapshot.families {
+                if family.name == names::READY_PEERS {
+                    family.samples[0].value = peers;
+                }
+            }
+            snapshot
+        };
+        let mut history = history(&[
+            (7200, 1000.0, 1e6, 1e5, 10.0),
+            (7230, 1000.0, 2e6, 2e5, 20.0),
+        ]);
+        assert_eq!(history.ready_peers(), Some(11));
+        // The clock steps back 2 h; the state grew and fewer peers are ready.
+        history.push(&ready(snapshot(30, 2000.0, 3e6, 3e5, 30.0), 3.0));
+        assert_eq!(history.latest().map(|s| s.at), Some(at(30)));
+        assert_eq!(history.disk_bytes(), Some(2000));
+        assert_eq!(history.ready_peers(), Some(3));
+        history.push(&ready(snapshot(60, 2100.0, 6e6, 6e5, 60.0), 3.0));
+        let now = at(60);
+        let times: Vec<_> = history.window(None, now).iter().map(|s| s.at).collect();
+        assert_eq!(
+            times,
+            [at(30), at(60)],
+            "the snapshots dated after the step went"
+        );
+        assert_eq!(history.disk_bytes(), Some(2100));
+        assert_eq!(history.disk_delta(None, now), Some(100));
+        let (rate_in, rate_out) = history.net_rate(None, now).unwrap();
+        assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
+        assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
+        assert_eq!(history.value_at(names::DISK_BYTES, at(45)), Some(2000.0));
     }
 
     #[test]
