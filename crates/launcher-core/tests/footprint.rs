@@ -225,30 +225,59 @@ async fn measure(reads: TreeReads) {
 
     let (text, figures) = report(&t0, &t1, real.as_deref());
     println!("{text}");
-    if let Some(out) = std::env::var_os("ZEAL_FOOTPRINT_OUT").map(from_root) {
+    let problems = problems(&t0, &t1, &figures, ipc.failures.load(Ordering::Relaxed));
+    within_limit(STOP_LIMIT, "stopping the nodes", registry.shutdown()).await;
+    let out = std::env::var_os("ZEAL_FOOTPRINT_OUT").map(from_root);
+    if let Err(err) = append_report(&text, &problems, out.as_deref()) {
+        panic!("{err}");
+    }
+}
+
+/// Why the window from `t0` to `t1` is not a fair measurement, empty when it is: each fake
+/// was polled for its status and its metrics, every figure is finite, and every payload
+/// serialized (`failures` counts the ones that did not).
+fn problems(t0: &Snapshot, t1: &Snapshot, figures: &[f64], failures: u64) -> Vec<String> {
+    let mut problems = Vec::new();
+    for ((id, before), (_, after)) in t0.requests.iter().zip(&t1.requests) {
+        for key in ["getblockchaininfo", "metrics"] {
+            let count = |counts: &BTreeMap<String, u64>| counts.get(key).copied().unwrap_or(0);
+            if count(after).saturating_sub(count(before)) == 0 {
+                problems.push(format!("{id} got no {key} request in the window"));
+            }
+        }
+    }
+    let infinite = figures.iter().filter(|figure| !figure.is_finite()).count();
+    if infinite > 0 {
+        problems.push(format!("figures that are not finite: {infinite}"));
+    }
+    if failures > 0 {
+        problems.push(format!("payloads that did not serialize: {failures}"));
+    }
+    problems
+}
+
+/// Appends the report `text` to `out`, but only for a run without `problems`: a run that
+/// failed its checks leaves the file as it was, so no table in it looks like evidence
+/// without being it.
+fn append_report(text: &str, problems: &[String], out: Option<&Path>) -> Result<(), String> {
+    if !problems.is_empty() {
+        let kept = out.map_or(String::new(), |out| {
+            format!(", so nothing was appended to {}", out.display())
+        });
+        return Err(format!(
+            "the run failed its checks{kept}:\n{}",
+            problems.join("\n")
+        ));
+    }
+    if let Some(out) = out {
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&out)
+            .open(out)
             .and_then(|mut file| file.write_all(format!("{text}\n").as_bytes()))
-            .unwrap_or_else(|err| panic!("could not append to {}: {err}", out.display()));
+            .map_err(|err| format!("could not append to {}: {err}", out.display()))?;
     }
-    within_limit(STOP_LIMIT, "stopping the nodes", registry.shutdown()).await;
-
-    for ((id, before), (_, after)) in t0.requests.iter().zip(&t1.requests) {
-        for key in ["getblockchaininfo", "metrics"] {
-            let delta = after[key].saturating_sub(before[key]);
-            assert!(delta > 0, "{id} got no {key} request in the window");
-        }
-    }
-    for figure in figures {
-        assert!(figure.is_finite(), "every figure is finite:\n{text}");
-    }
-    assert_eq!(
-        ipc.failures.load(Ordering::Relaxed),
-        0,
-        "every payload serialized"
-    );
+    Ok(())
 }
 
 /// Adds a zebrad node with `ports` to `registry`.
@@ -641,7 +670,7 @@ impl<S: Subscriber> Layer<S> for TreeReads {
 }
 
 /// This process's own figures: Zeal's backend.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Own {
     /// utime + stime of every thread, in clock ticks; reaped children not included.
     cpu_ticks: u64,
@@ -941,4 +970,56 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
     out.push('\n');
     out.push_str(&kinds);
     (out, figures)
+}
+
+/// A snapshot with these request counts for one fake, and nothing else counted.
+fn counted(requests: &[(&str, u64)]) -> Snapshot {
+    Snapshot {
+        at: Instant::now(),
+        own: Own::default(),
+        events: [0; 9],
+        bytes: [0; 9],
+        lines: 0,
+        read_micros: 0,
+        reads: 0,
+        loadavg: String::new(),
+        requests: vec![(
+            NodeId::new("zebrad-mainnet").expect("a valid id"),
+            requests
+                .iter()
+                .map(|(key, count)| (key.to_string(), *count))
+                .collect(),
+        )],
+    }
+}
+
+#[test]
+fn a_run_that_fails_its_checks_appends_nothing() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a folder");
+    let out = dir.path().join("evidence.md");
+    let t0 = counted(&[("getblockchaininfo", 3), ("metrics", 2)]);
+
+    // The metrics poll stopped, a figure came out NaN and a payload did not serialize.
+    let stalled = counted(&[("getblockchaininfo", 5), ("metrics", 2)]);
+    let found = problems(&t0, &stalled, &[1.0, f64::NAN], 1);
+    assert_eq!(
+        found,
+        [
+            "zebrad-mainnet got no metrics request in the window",
+            "figures that are not finite: 1",
+            "payloads that did not serialize: 1",
+        ],
+    );
+    let err = append_report("a table", &found, Some(&out)).expect_err("the run is not valid");
+    assert!(err.contains("no metrics request"), "{err}");
+    assert!(!out.exists(), "nothing was written");
+
+    let polled = counted(&[("getblockchaininfo", 5), ("metrics", 3)]);
+    let found = problems(&t0, &polled, &[1.0, 2.5], 0);
+    assert!(found.is_empty(), "{found:?}");
+    append_report("a table", &found, Some(&out)).expect("a valid run is appended");
+    assert_eq!(
+        std::fs::read_to_string(&out).expect("the report"),
+        "a table\n"
+    );
 }

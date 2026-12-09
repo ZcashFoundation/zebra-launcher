@@ -349,9 +349,13 @@ Once every node runs and has answered a poll, it waits 15 s, measures for
 | Variable | Effect |
 |---|---|
 | `ZEAL_FOOTPRINT_SECS` | The measured window in seconds (default 180). |
-| `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file. A relative path is taken from the workspace root. |
+| `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file, once the run has passed its checks. A relative path is taken from the workspace root. |
 | `ZEAL_FOOTPRINT_ZEBRAD` | Adds a real zebrad, the binary at this path, on Testnet; it syncs into the test's folder. Its requests are not counted. |
 | `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. |
+
+The run fails, and appends nothing, when a fake got no `getblockchaininfo` or no `/metrics`
+request in the window, a figure is not finite, or a payload did not serialize: its tables
+are printed but are not evidence.
 
 The nodes' folders are under `target/tmp`, on disk, so their log writes count as storage. The
 webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows. Compare
