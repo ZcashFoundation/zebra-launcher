@@ -301,6 +301,8 @@ struct SeriesAsks {
     series: RwSignal<DashSeries>,
     /// An ask is out: one at a time, so answers land in the order they were asked for.
     out: StoredValue<bool>,
+    /// [`SeriesAsks::follow`] ran while an ask was out: it asks again as soon as it lands.
+    again: StoredValue<bool>,
     /// The last ask failed: only the first failure of a streak goes to the banner.
     failing: StoredValue<bool>,
 }
@@ -324,22 +326,32 @@ impl SeriesAsks {
             wanted,
             series,
             out: StoredValue::new(false),
+            again: StoredValue::new(false),
             failing: StoredValue::new(false),
         }
     }
 
     /// Starts the series over for the `wanted` node and span, when they are not theirs: another
-    /// node's or span's points are not these.
+    /// node's or span's points are not these. The effect runs it, then asks, whenever the
+    /// wanted node or span changes and when the page is shown again. An ask out then is for
+    /// the old ones, or from before, and the effect's own ask is not made while it is out: the
+    /// one out asks again as soon as it lands.
     fn follow(self, wanted: &(String, Span)) {
         let (node, span) = wanted;
         self.series
             .maybe_update(|series| series.follow(node, *span));
+        if self.out.get_value() {
+            self.again.set_value(true);
+        }
     }
 
     /// Asks with `call` for what the series lack ([`DashSeries::asks`]), kind after kind, and
     /// takes the answers together, unless the series started over meanwhile, or an ask
     /// failed: the next ask asks for the same again. Nothing is asked while an ask is out, nor
-    /// once the page went. The text for the banner, for the first failure of a streak only.
+    /// once the page went. Answers dropped, or [`SeriesAsks::follow`] run while they were out,
+    /// ask again at once while the page is on screen: the node, span or refresh the effect
+    /// wanted meanwhile would otherwise wait for the next interval. The text for the banner,
+    /// for the first failure of a streak only.
     async fn ask(
         self,
         call: impl AsyncFn(SeriesKind, Vec<String>, Span, Option<u64>) -> api::ApiResult<SeriesReply>,
@@ -347,40 +359,55 @@ impl SeriesAsks {
         if self.out.try_get_value() != Some(false) {
             return None;
         }
+        self.out.set_value(true);
+        let mut banner = None;
         // The series as the asks leave it: only `follow` and `apply` move its version, and
         // only this ask applies while it is out, so a version moved meanwhile is a series
         // started over, perhaps for the same node and span again, which the answers, from
         // where the old one reached, do not fit.
-        let (version, span, asks) = self
+        while let Some((version, span, asks)) = self
             .series
-            .try_with_untracked(|series| (series.version(), series.span(), series.asks()))?;
-        self.out.set_value(true);
-        let mut answers = Vec::with_capacity(asks.len());
-        let mut failure = None;
-        for (kind, names, since) in asks {
-            match call(kind, names, span, since).await {
-                Ok(reply) => answers.push((kind, reply)),
-                Err(error) => {
-                    failure = Some(error);
-                    break;
+            .try_with_untracked(|series| (series.version(), series.span(), series.asks()))
+        {
+            self.again.try_set_value(false);
+            let mut answers = Vec::with_capacity(asks.len());
+            let mut failure = None;
+            for (kind, names, since) in asks {
+                match call(kind, names, span, since).await {
+                    Ok(reply) => answers.push((kind, reply)),
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
                 }
             }
-        }
-        // The page may have gone meanwhile (it is mounted only while shown), and these values
-        // with it: a failure still reaches the banner.
-        self.out.try_set_value(false);
-        let was_failing = self.failing.try_get_value().unwrap_or(false);
-        self.failing.try_set_value(failure.is_some());
-        match failure {
-            None => {
-                self.series.try_maybe_update(|series| {
-                    (series.version() == version && series.apply(answers), ())
-                });
-                None
+            // The page may have gone meanwhile (it is mounted only while shown), and these
+            // values with it: a failure still reaches the banner.
+            let was_failing = self.failing.try_get_value().unwrap_or(false);
+            self.failing.try_set_value(failure.is_some());
+            let dropped = match failure {
+                None => self
+                    .series
+                    .try_maybe_update(|series| {
+                        let fits = series.version() == version;
+                        (fits && series.apply(answers), !fits)
+                    })
+                    .unwrap_or(false),
+                Some(error) => {
+                    if !was_failing {
+                        banner = Some(format!("Reading the stored history: {error}"));
+                    }
+                    false
+                }
+            };
+            let again = dropped || self.again.try_get_value() == Some(true);
+            let on_screen = self.wanted.try_get_untracked().flatten().is_some();
+            if !(again && on_screen) {
+                break;
             }
-            Some(error) if !was_failing => Some(format!("Reading the stored history: {error}")),
-            Some(_) => None,
         }
+        self.out.try_set_value(false);
+        banner
     }
 }
 
@@ -1677,7 +1704,8 @@ mod tests {
             );
             assert_eq!(series.with_untracked(DashSeries::version), 1, "nothing new");
 
-            // One at a time; answers for a node no longer shown are dropped.
+            // One at a time: an ask made while one is out, as the interval's, asks nothing,
+            // then or when the one out lands.
             api.held.set(true);
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
@@ -1685,16 +1713,33 @@ mod tests {
             let mut again = pin!(asks.ask(api.call()));
             assert_eq!(poll(again.as_mut()), Poll::Ready(None));
             assert_eq!(api.count(), count, "its ask is out");
+            api.held.set(false);
+            assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            assert_eq!(api.count(), count + 6, "the ask out, alone");
+
+            // Another node picked while an ask is out: the answers for the node no longer
+            // shown are dropped, and the new node is asked about, for its whole span, as soon
+            // as they land, not an interval later.
+            api.held.set(true);
+            let from = api.count();
+            let mut out = pin!(asks.ask(api.call()));
+            assert!(poll(out.as_mut()).is_pending());
             asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
             assert_eq!(series.with_untracked(DashSeries::version), 2);
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
-            assert!(!series.with_untracked(|series| series.has_points(SeriesKind::Height)));
-            assert_eq!(series.with_untracked(DashSeries::version), 2);
+            assert_eq!(api.sinces(from), [[Some(1010); 7], [None; 7]].concat());
+            assert_eq!(api.nodes(from)[7..], ["zebrad-testnet"; 7]);
+            assert_eq!(
+                series.with_untracked(|series| series.node().to_owned()),
+                "zebrad-testnet"
+            );
+            assert_eq!(FakeSeries::heights_at(series), [1000.0, 1010.0]);
 
             // A node left and picked again while a refresh is out (A, B, A): the series
             // started over, and the refresh's answers, which follow the points it had before,
-            // are dropped: they would leave only the rows after its `since`.
+            // are dropped (they would leave only the rows after its `since`) and the whole
+            // span is asked for again.
             asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
             assert_eq!(ask(), None);
             assert_eq!(FakeSeries::heights_at(series), [1000.0, 1010.0]);
@@ -1707,12 +1752,61 @@ mod tests {
             asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
-            assert_eq!(api.sinces(from)[..7], [Some(1010); 7], "a refresh");
+            assert_eq!(api.sinces(from), [[Some(1010); 7], [None; 7]].concat());
             assert_eq!(
                 FakeSeries::heights_at(series),
-                [] as [f64; 0],
-                "the refresh's answers are not the new series'"
+                [1000.0, 1010.0, 1020.0],
+                "the whole span, not only the refresh's row"
             );
+            // The same with a span: 1 h, 4 h, 1 h.
+            api.held.set(true);
+            api.at.set(1030);
+            let from = api.count();
+            let mut out = pin!(asks.ask(api.call()));
+            assert!(poll(out.as_mut()).is_pending());
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H6));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            api.held.set(false);
+            assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            assert_eq!(api.sinces(from), [[Some(1020); 7], [None; 7]].concat());
+            assert_eq!(
+                FakeSeries::heights_at(series),
+                [1000.0, 1010.0, 1020.0, 1030.0]
+            );
+
+            // The page shown again while an ask is out: it lands, and a refresh follows at
+            // once, from where it reached.
+            api.held.set(true);
+            api.at.set(1040);
+            let from = api.count();
+            let mut out = pin!(asks.ask(api.call()));
+            assert!(poll(out.as_mut()).is_pending());
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            api.held.set(false);
+            assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            assert_eq!(
+                api.sinces(from),
+                [[Some(1030); 7], [Some(1040); 7]].concat()
+            );
+            assert_eq!(FakeSeries::heights_at(series).last(), Some(&1040.0));
+
+            // A node picked, then the page hidden, while an ask is out: nothing is asked
+            // while it is hidden; shown again, the page asks for the whole span.
+            api.held.set(true);
+            let from = api.count();
+            let mut out = pin!(asks.ask(api.call()));
+            assert!(poll(out.as_mut()).is_pending());
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
+            shown.set(false);
+            api.held.set(false);
+            assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            assert_eq!(api.sinces(from), [Some(1040); 7], "hidden");
+            assert!(FakeSeries::heights_at(series).is_empty());
+            shown.set(true);
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
+            assert_eq!(ask(), None);
+            assert_eq!(api.sinces(from)[7..], [None; 7]);
+            assert_eq!(FakeSeries::heights_at(series).len(), 5);
 
             // A failure streak reaches the banner once.
             api.failing.set(true);
@@ -1727,13 +1821,17 @@ mod tests {
             assert!(ask().is_some(), "a new streak");
             api.failing.set(false);
 
-            // The page goes while an ask is out: it still lands; none is asked after.
+            // The page goes while an ask is out: it still lands; none is asked after, for a
+            // node picked meanwhile neither.
             api.held.set(true);
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
+            let count = api.count();
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
             page.cleanup();
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            assert_eq!(api.count(), count + 6, "the ask out, alone");
             let count = api.count();
             assert_eq!(ask(), None);
             assert_eq!(api.count(), count, "nothing is asked for a page that went");
