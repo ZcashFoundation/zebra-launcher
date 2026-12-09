@@ -51,6 +51,12 @@ enum ChildEvent {
         run: u64,
         stream: LogStream,
     },
+    /// Linux: run `run`'s zebrad has exited, and the exit waiter holds it unreaped for the
+    /// run's final reading, for at most [`super::FINAL_READING_WAIT`]. `Exited` follows.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ExitSeen {
+        run: u64,
+    },
     Exited {
         run: u64,
         status: io::Result<std::process::ExitStatus>,
@@ -174,6 +180,10 @@ struct Run {
     stdout_eof: bool,
     stderr_eof: bool,
     state: RunState,
+    /// zebrad has exited and is held unreaped for the run's final reading
+    /// ([`ChildEvent::ExitSeen`]); its `Exited` has not come yet. A stop under way then has
+    /// nothing left to stop, so its deadline is not armed and it is never escalated.
+    exit_seen: bool,
     /// Callers waiting for this run to reach `Running`.
     start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     started_at: Instant,
@@ -303,7 +313,9 @@ impl Actor {
         let mut deadline = self.backoff_until;
         if let Some(run) = &self.run {
             let run_deadline = match &run.state {
-                RunState::Stopping(stop) if !stop.escalated => Some(stop.deadline),
+                RunState::Stopping(stop) if !stop.escalated && !run.exit_seen => {
+                    Some(stop.deadline)
+                }
                 RunState::Exited(exited) => Some(exited.drain_deadline),
                 _ => None,
             };
@@ -622,6 +634,7 @@ impl Actor {
             stdout_eof: false,
             stderr_eof: false,
             state: RunState::Starting,
+            exit_seen: false,
             start_replies,
             started_at: spawned,
             tasks,
@@ -731,8 +744,10 @@ impl Actor {
     async fn on_timer(&mut self) {
         let now = Instant::now();
         if let Some(run) = self.run.as_mut() {
+            // zebrad has exited, held for its final reading: the stop is done.
+            let exited = run.exit_seen;
             match &mut run.state {
-                RunState::Stopping(stop) if !stop.escalated && now >= stop.deadline => {
+                RunState::Stopping(stop) if !stop.escalated && !exited && now >= stop.deadline => {
                     stop.escalated = true;
                     stop.forced = true;
                     let killed = run.handle.kill();
@@ -771,6 +786,11 @@ impl Actor {
                     }
                 }
                 self.maybe_finalize().await;
+            }
+            ChildEvent::ExitSeen { run } if Some(run) == current => {
+                if let Some(run) = self.run.as_mut() {
+                    run.exit_seen = true;
+                }
             }
             ChildEvent::Exited { run, status } if Some(run) == current => {
                 let outcome = match status {
@@ -1114,10 +1134,11 @@ fn is_sigterm(_signal: i32) -> bool {
 }
 
 /// Waits for run `run`'s zebrad to exit, reaps it and reports its exit. With `final_readings`
-/// on Linux it first waits for the exit without reaping, asks the ResourceHub for the run's
-/// final reading with what zebrad read and wrote, and reaps once the hub answers or
-/// [`super::FINAL_READING_WAIT`] has passed: until then the zombie keeps its final CPU
-/// times.
+/// on Linux it first waits for the exit without reaping, tells the actor
+/// ([`ChildEvent::ExitSeen`], so a stop under way is not escalated while zebrad is held), asks
+/// the ResourceHub for the run's final reading with what zebrad read and wrote, and reaps once
+/// the hub answers or [`super::FINAL_READING_WAIT`] has passed: until then the zombie keeps
+/// its final CPU times.
 async fn wait_for_exit(
     mut child: Child,
     run: u64,
@@ -1131,6 +1152,7 @@ async fn wait_for_exit(
         let wait = super::FINAL_READING_WAIT;
         match exited(pid).await {
             Ok(io) => {
+                let _ = tx.send(ChildEvent::ExitSeen { run }).await;
                 if !finals.read(run, Some(io), wait).await {
                     tracing::debug!(run, "no final reading of the run within {wait:?}");
                 }

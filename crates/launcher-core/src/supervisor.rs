@@ -18,7 +18,8 @@
 //! until the run is finalized, after its exit drain. On Linux, with
 //! [`SupervisorConfig::final_readings`] set, the exit waiter holds an exited zebrad unreaped
 //! while the hub takes the run's final reading, for at most [`FINAL_READING_WAIT`]: the zombie
-//! keeps its final CPU times, and `waitid` reports its final I/O.
+//! keeps its final CPU times, and `waitid` reports its final I/O. The waiter tells the actor
+//! of the exit before the hold, so a stop whose grace period ends during it is not escalated.
 //!
 //! The log stream also carries the launcher's own lines (`LogStream::Launcher`):
 //! the actor's notes about what it did (`zebrad started`, `restarting zebrad

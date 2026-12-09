@@ -592,6 +592,64 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// Linux: a stop whose grace period ends while the exit waiter holds the exited zebrad for the
+/// hub's final reading is not escalated. zebrad stopped in time, so nothing is killed, the stop
+/// is not forced, and an exit during the stop keeps its class: a crash is not made clean.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
+    for (mode, code, class) in [
+        ("ok", 0, ExitClass::Clean),
+        ("crash-on-stop", 3, ExitClass::Crash),
+    ] {
+        let mut fx = fixture(mode);
+        // The graceful path, and a grace period that ends inside the 2 s hold.
+        fx.config.command.shutdown_on_stdin_close = true;
+        fx.config.stop_grace = Duration::from_secs(1);
+        let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
+        fx.config.final_readings = Some(finals);
+        let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+        within(handle.start()).await.expect("start");
+
+        let asked = std::time::Instant::now();
+        let stop = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.stop().await }
+        });
+        // Kept and never answered: zebrad is held for 2 s, past the grace period.
+        let request = within(requests.recv()).await.expect("the final request");
+        within(stop).await.expect("the stop task").expect("stop");
+        let took = asked.elapsed();
+        assert!(
+            took >= Duration::from_millis(1800),
+            "{mode}: the stop took {took:?}, so its grace period did not end during the hold"
+        );
+        drop(request);
+
+        let status = handle.status();
+        let exit = status.last_exit.expect("exit recorded");
+        assert_eq!(
+            (exit.code, exit.class),
+            (Some(code), class),
+            "{mode}: {exit:?}"
+        );
+        assert!(exit.requested, "{mode}: {exit:?}");
+        assert_eq!(
+            exit.detail, None,
+            "{mode}: not killed by the launcher: {exit:?}"
+        );
+        let report = status.last_stop.expect("the stop is reported");
+        assert!(!report.forced, "{mode}: {report:?}");
+        let history = within(handle.history_since(0)).await.expect("history");
+        assert!(
+            !contains(&history, "did not stop within"),
+            "{mode}: {:#?}",
+            messages(&history)
+        );
+        within(handle.shutdown()).await.expect("shutdown");
+    }
+}
+
 /// A `kill <pid>` from outside Zeal (or Activity Monitor's Quit) ends zebrad
 /// gracefully with exit code 0: Zeal does not start it again a second later.
 #[cfg(unix)]
