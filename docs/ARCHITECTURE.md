@@ -861,7 +861,9 @@ lists every flag, and [ui/README.md](../ui/README.md#develop-in-a-browser-mock-m
 describes the states. The dashboard's verdicts come from `?running` (zebrad is already
 running when the page loads), `?stalled` (the height stops while the tip estimate creeps
 on: "Sync stalled"), `?nopeers` (0 peers everywhere and an empty peer list: "No peers" once
-two minutes of samples agree), `?crashloop` (zebrad panics about 15 s after every start and
+two minutes of samples agree), `?rpcfail` (Zeal cannot read the RPC cookie: no statistics,
+the strip's "RPC error" and "Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC
+not answering" after a minute), `?crashloop` (zebrad panics about 15 s after every start and
 is restarted after 5, 10 and 20 s: "zebrad crashed", then "Crash loop", with the exits and
 restarts on This run), `?eos=soon` and `?eos=halt` (the end-of-support warning and halt),
 `?stale` (an earlier zebrad still running), and `?update=countdown` and `?update=health`

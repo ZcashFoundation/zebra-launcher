@@ -104,8 +104,8 @@ To see dashboards in the Grafana tab, start the stack in [GRAFANA.md](GRAFANA.md
 Tauri, `trunk serve` in `ui/` shows the UI against a mock backend at http://localhost:1420.
 The mock starts zebrad on load; query flags such as `?firstrun`, `?stale`, `?eos=halt` or
 `?update=available` put it into other states (`?running` is a first-run flag: zebrad is
-already running and Start fails), and `?stalled`, `?nopeers` and `?crashloop` put the
-dashboard's verdict into its warning states. `?herd` runs several nodes, including a
+already running and Start fails), and `?stalled`, `?nopeers`, `?rpcfail` and `?crashloop`
+put the dashboard's verdict into its warning states. `?herd` runs several nodes, including a
 Nightly Zebra on Testnet, so the network and channel warnings appear together. The add-node
 dialog demonstrates Stable, available/unavailable Beta and Nightly, and every channel's
 Book, Config and Changes docs are demoable without Tauri or network access. The table at
