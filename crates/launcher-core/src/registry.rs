@@ -16,7 +16,9 @@
 //! (with its log ring, log file, pid file and restart policy), its RPC
 //! monitor and its metrics poller, created from the node's spec. One
 //! ResourceHub, shared by every node, reads the process trees of the
-//! supervisors' runs. The
+//! supervisors' runs, and one spawner thread spawns every node's zebrad, so
+//! each node's parent-death signal follows that thread, which lives as long as
+//! the registry. The
 //! registry actor only changes the list and saves it; starting, stopping and
 //! the node's files go straight to the node's actors through its
 //! [`NodeHandle`], which callers look up by id in the published list without
@@ -53,6 +55,7 @@ use crate::{
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
     pidfile,
+    process::Spawner,
     resources::{self, HubHandle, Reader},
     rpc::{RpcClient, RpcError},
     runtime::{self, NodeActors},
@@ -479,6 +482,7 @@ pub struct RegistryHandle {
     summaries: watch::Receiver<Vec<NodeSummary>>,
     links: LinkCheck,
     hub: HubHandle,
+    spawner: Spawner,
 }
 
 /// The check that a data folder the user chose is no other node's with links
@@ -542,7 +546,8 @@ impl LinkCheck {
 /// Starts a runtime for every node in `settings` and the registry actor.
 /// Must be called inside a Tokio runtime. Every node is tracked on
 /// [`RegistryConfig::hub`], or, when it is `None`, on a hub started here
-/// ([`RegistryHandle::hub`]).
+/// ([`RegistryHandle::hub`]), and spawns its zebrad from the one spawner
+/// thread started here ([`RegistryHandle::spawner`]).
 ///
 /// Before a node's runtime starts, a configuration change that a launcher
 /// exit interrupted is rolled back ([`config::recover`]) and the managed keys
@@ -557,9 +562,11 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
     let hub = config.hub.clone().unwrap_or_else(|| {
         resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval)
     });
+    let spawner = Spawner::new(tokio::runtime::Handle::current())?;
     let mut actor = Actor {
         config,
         hub,
+        spawner,
         settings,
         nodes: Vec::new(),
         adding: Vec::new(),
@@ -586,6 +593,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         summaries: actor.summaries_tx.subscribe(),
         links: LinkCheck::new(&actor.config),
         hub: actor.hub.clone(),
+        spawner: actor.spawner.clone(),
     };
     tokio::spawn(actor.run());
     Ok(handle)
@@ -656,6 +664,11 @@ impl RegistryHandle {
     /// The ResourceHub that samples the nodes' process trees.
     pub fn hub(&self) -> &HubHandle {
         &self.hub
+    }
+
+    /// The thread that spawns every node's zebrad.
+    pub fn spawner(&self) -> &Spawner {
+        &self.spawner
     }
 
     /// The folder each node's chain database is in, in the list's order,
@@ -1041,6 +1054,8 @@ struct Actor {
     config: RegistryConfig,
     /// Samples every node's process tree.
     hub: HubHandle,
+    /// Spawns every node's zebrad.
+    spawner: Spawner,
     settings: SettingsHandle,
     nodes: Vec<Runtime>,
     /// Nodes planned by an add that waits for its check of the data folder
@@ -1078,8 +1093,8 @@ impl Actor {
         }
     }
 
-    /// The runtime for `spec`: its spec watch, its supervisor, monitor and
-    /// poller, its track on the hub, and its gates.
+    /// The runtime for `spec`: its spec watch, its supervisor (on the shared
+    /// spawner), monitor and poller, its track on the hub, and its gates.
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
         let paths = spec.paths(&self.config.paths);
         let (listeners_tx, listeners_rx) = watch::channel(listeners(&spec));
@@ -1095,7 +1110,13 @@ impl Actor {
             metrics,
             resources,
             ended,
-        } = runtime::spawn(&self.config, &self.hub, spec_rx.clone(), listeners_rx)?;
+        } = runtime::spawn(
+            &self.config,
+            &self.hub,
+            &self.spawner,
+            spec_rx.clone(),
+            listeners_rx,
+        )?;
         // Phase changes reach the summaries through the actor.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();

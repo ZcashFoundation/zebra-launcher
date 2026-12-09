@@ -13,6 +13,7 @@ use launcher_core::{
     monitor::{self, Cadence, Monitor, MonitorConfig, MonitorOutput},
     nodes::NodeSpec,
     paths::Paths,
+    process::Spawner,
     registry::RegistryConfig,
     resources,
     rpc::{RpcClient, RpcError},
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
+    runtime::Handle,
     sync::watch,
     time::timeout,
 };
@@ -413,6 +415,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
     };
     runtime::prepare_files(&paths, &spec);
     let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+    let spawner = Spawner::new(Handle::current()).expect("a spawner");
     let (_spec_tx, spec_rx) = watch::channel(spec.clone());
     let (_listeners_tx, listeners) = watch::channel(Vec::new());
     let NodeActors {
@@ -422,7 +425,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
         rpc,
         requests,
         ..
-    } = runtime::spawn(&config, &hub, spec_rx, listeners).expect("the node's actors");
+    } = runtime::spawn(&config, &hub, &spawner, spec_rx, listeners).expect("the node's actors");
     timeout(T, supervisor.start())
         .await
         .expect("in time")
@@ -533,6 +536,7 @@ async fn node_peers_are_fetched_on_request() {
     };
     runtime::prepare_files(&paths, &spec);
     let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+    let spawner = Spawner::new(Handle::current()).expect("a spawner");
     let (_spec_tx, spec_rx) = watch::channel(spec.clone());
     let (_listeners_tx, listeners) = watch::channel(Vec::new());
     let NodeActors {
@@ -541,7 +545,7 @@ async fn node_peers_are_fetched_on_request() {
         rpc,
         requests,
         ..
-    } = runtime::spawn(&config, &hub, spec_rx, listeners).expect("the node's actors");
+    } = runtime::spawn(&config, &hub, &spawner, spec_rx, listeners).expect("the node's actors");
     let status = supervisor.watch_status();
     let ask = || async {
         timeout(T, monitor::peers(&status, &rpc))

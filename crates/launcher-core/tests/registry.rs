@@ -434,6 +434,39 @@ async fn two_nodes_run_side_by_side_on_their_own_ports_folders_and_cookies() {
     drop(fx.dir);
 }
 
+/// Every node's zebrad is spawned by the registry's one spawner thread, the thread each
+/// node's parent-death signal follows on Linux. It lives as long as the registry: a node
+/// removed takes nothing of it, and the next run of another node is spawned there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_registrys_nodes_spawn_through_one_thread() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("the first node");
+    let testnet = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add a Testnet node");
+    let second = fx.registry.node(&testnet.id).expect("lookup by id");
+    assert_eq!(fx.registry.spawner().spawned(), 0, "no node runs yet");
+
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("start the first node");
+    within(second.start(&done(), StartOptions::default()))
+        .await
+        .expect("start the second node");
+    assert_eq!(
+        fx.registry.spawner().spawned(),
+        2,
+        "both zebrads came from the registry's thread"
+    );
+
+    assert_eq!(within(fx.registry.remove(&second.id, false)).await, Ok(0));
+    within(first.restart(&done())).await.expect("restart");
+    assert_eq!(first.supervisor.status().phase, Phase::Running);
+    assert_eq!(fx.registry.spawner().spawned(), 3);
+
+    within(fx.registry.shutdown()).await;
+}
+
 /// Each node's process tree is sampled on its own, by the registry's one hub:
 /// the second node's fake zebrad holds 128 MiB, which shows in its samples
 /// only, and each node's samples name its own zebrad. A node that stops has no

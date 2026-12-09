@@ -201,6 +201,7 @@ pub(super) struct Actor {
     logs: broadcast::Sender<Arc<LogLine>>,
     history: VecDeque<Arc<LogLine>>,
     next_seq: u64,
+    /// The thread that spawns zebrad: [`SupervisorConfig::spawner`], or one of its own.
     spawner: Spawner,
     log_file: Option<LogFileWriter>,
     restarts: RestartTracker,
@@ -222,12 +223,16 @@ pub(super) struct Actor {
 
 impl Actor {
     pub(super) fn new(
-        config: SupervisorConfig,
+        mut config: SupervisorConfig,
         cmd_rx: mpsc::Receiver<Cmd>,
         status: watch::Sender<Status>,
         probe: watch::Sender<Option<TreeProbe>>,
     ) -> io::Result<Self> {
-        let spawner = Spawner::new(Handle::current())?;
+        // The caller's thread, or one of the supervisor's own; held by the field alone.
+        let spawner = match config.spawner.take() {
+            Some(spawner) => spawner,
+            None => Spawner::new(Handle::current())?,
+        };
         // A log file that cannot be opened (owned by another user, on a
         // read-only folder) costs zebrad its copy on disk, not its runs: the
         // lines stay in memory, and the first one says why.

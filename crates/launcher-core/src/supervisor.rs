@@ -44,7 +44,7 @@ use crate::{
     logfile::RotatingLogConfig,
     pidfile::StaleProcess,
     policy::RestartPolicy,
-    process::{TreeProbe, ZebradCommand},
+    process::{Spawner, TreeProbe, ZebradCommand},
     resources::FinalReadings,
 };
 
@@ -107,6 +107,11 @@ pub struct SupervisorConfig {
     /// Windows, zebrad is reaped at once, and its run's last sample is the last
     /// one taken on the hub's tick.
     pub final_readings: Option<FinalReadings>,
+    /// The thread that spawns zebrad, if a caller shares one: a node's runtime gives the
+    /// registry's, so the parent-death signal of every node follows that one thread, which
+    /// lives as long as the registry. Without it the supervisor starts a thread of its own,
+    /// which lives as long as the supervisor.
+    pub spawner: Option<Spawner>,
 }
 
 /// An address zebrad will listen on ([`SupervisorConfig::listeners`]).
@@ -147,7 +152,8 @@ impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), 10 000 lines of history, the default
     /// restart policy, no pid file, no log file, no listeners to check, logs
-    /// in the span current at [`spawn`], and no final readings.
+    /// in the span current at [`spawn`], no final readings, and a spawner
+    /// thread of its own.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
@@ -161,6 +167,7 @@ impl SupervisorConfig {
             listeners: watch::channel(Vec::new()).1,
             log_span: LogSpan::Current,
             final_readings: None,
+            spawner: None,
         }
     }
 }

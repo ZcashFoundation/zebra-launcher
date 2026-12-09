@@ -20,7 +20,7 @@ use crate::{
     monitor::{Monitor, MonitorConfig, MonitorOutput},
     nodes::NodeSpec,
     paths::Paths,
-    process::ZebradCommand,
+    process::{Spawner, ZebradCommand},
     registry::RegistryConfig,
     resources::HubHandle,
     rpc::RpcClient,
@@ -82,10 +82,10 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 }
 
 /// Starts the actors of the node whose spec `spec` follows, as `config` says:
-/// its supervisor, which runs the zebrad in `config`, checks `listeners`
-/// before every start and kills zebrad when a stop takes longer than the
-/// node's stop grace, its RPC monitor and its metrics poller, which count
-/// their requests on one counter for the node; and tracks the
+/// its supervisor, which runs the zebrad in `config` from `spawner`'s thread,
+/// checks `listeners` before every start and kills zebrad when a stop takes
+/// longer than the node's stop grace, its RPC monitor and its metrics poller,
+/// which count their requests on one counter for the node; and tracks the
 /// node on `hub`, which reads the process tree of each of the supervisor's
 /// runs. The node is registered on the hub before its supervisor exists, so
 /// the supervisor asks the hub for each run's final reading. Fails only when
@@ -98,6 +98,7 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 pub fn spawn(
     config: &RegistryConfig,
     hub: &HubHandle,
+    spawner: &Spawner,
     spec: watch::Receiver<NodeSpec>,
     listeners: watch::Receiver<Vec<Listener>>,
 ) -> io::Result<NodeActors> {
@@ -116,6 +117,7 @@ pub fn spawn(
     supervisor_config.log_span = log_span.clone();
     let registration = hub.register(spec);
     supervisor_config.final_readings = Some(registration.final_readings());
+    supervisor_config.spawner = Some(spawner.clone());
     if let Some(customize) = &config.customize {
         customize(&current, &mut supervisor_config);
     }
@@ -294,8 +296,9 @@ mod tests {
             tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
         let (_listeners, listeners) = watch::channel(Vec::new());
         let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
-        let actors = spawn(&config, &hub, spec_rx, listeners).expect("spawn");
+        let actors = spawn(&config, &hub, &spawner, spec_rx, listeners).expect("spawn");
         spec_tx.send_replace(NodeSpec {
             id: NodeId::new("zebrad-testnet").expect("a valid id"),
             ..spec

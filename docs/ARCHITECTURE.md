@@ -26,7 +26,7 @@ kept as the historical design record; where the two differ, this file describes 
 |        | log ring + broadcast<LogLine>       config, RPC monitor, metrics poller   |
 |        |                                                                           |
 |        v                                                                           |
-|      spawner thread (std::process::Command, PDEATHSIG / Job Object)                |
+|      one spawner thread for every node (PDEATHSIG / Job Object)                    |
 +--------|---------------------------------------------------------------------------+
          | stdin pipe (closed = stop), stdout/stderr drained
          v
@@ -384,10 +384,14 @@ releases page); and "Check for updates" on the dashboard's end-of-support banner
 halt is under 14 days away or zebrad halted. Where `UpdateInfo.can_install` is false
 (`.deb`, development builds) the UI offers "Open releases page" instead of Install.
 
-**Spawning** happens on one dedicated, long-lived OS thread (the spawner) with
-`std::process::Command`, then `tokio::process::Child::from_std`. It must not be a tokio
-blocking-pool thread, because Linux `PR_SET_PDEATHSIG` fires when the spawning *thread*
-exits.
+**Spawning** happens on one dedicated, long-lived OS thread (the spawner,
+`process::Spawner`) with `tokio::process::Command`, inside the runtime the pipes and exit
+notifications are registered with. It must not be a tokio blocking-pool thread, because
+Linux `PR_SET_PDEATHSIG` fires when the spawning *thread* exits. The registry starts one
+spawner and gives it to every node's supervisor (`SupervisorConfig::spawner`), so every
+node's parent-death signal follows that one thread, which lives as long as the registry;
+a supervisor given none (the tests) starts a thread of its own. `Spawner::spawned`
+counts the processes the thread spawned.
 
 **Exit classification.** Reader tasks drain stdout and stderr to EOF before an exit is
 classified (`logs::classify_exit`, then `finalize` in `supervisor/actor.rs`). The
