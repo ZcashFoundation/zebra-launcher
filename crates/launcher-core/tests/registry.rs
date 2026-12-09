@@ -17,6 +17,7 @@ use std::{
 
 use launcher_core::{
     config,
+    monitor::Cadence,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
     pidfile,
@@ -142,7 +143,7 @@ fn configure_fake(
             max_crashes: 3,
         };
     }));
-    config.monitor_interval = Duration::from_millis(200);
+    config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
     config.metrics_interval = Duration::from_millis(200);
     config.port_in_use = Arc::new(in_use);
     config

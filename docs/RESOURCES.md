@@ -1317,7 +1317,7 @@ gains their rows.
     hide a running problem such as "No peers" and its actions.
   - Rule 21 is forward-looking, like the end-of-support warning, so it runs after rule 15
     and before rule 16.
-- **Staleness.** Rule 20 needs a computer sample younger than `STALE_AFTER` (30 s), and
+- **Staleness.** Rule 20 needs a computer sample younger than `STALE_AFTER` (45 s), and
   rules 19 and 21 a volume reading younger than three of its 30 s intervals.
 - **A moved data folder.** Rules 19 and 21 read only the volume the node's data is on now:
   the newest run of its readings with the newest one's label. After the data folder moves

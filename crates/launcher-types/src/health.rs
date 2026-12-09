@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// A statistics sample older than this, while zebrad runs, means the RPC is not answering.
-pub const STALE_AFTER: Duration = Duration::from_secs(30);
+/// A statistics sample older than this, while zebrad runs, means the RPC is not answering: the
+/// monitor asks the tip every 10 s, so three answers missed and 15 s to spare.
+pub const STALE_AFTER: Duration = Duration::from_secs(45);
 /// No peers this long is a problem.
 pub const NO_PEERS_FOR: Duration = Duration::from_secs(2 * 60);
 

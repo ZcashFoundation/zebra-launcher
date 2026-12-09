@@ -435,6 +435,7 @@ async fn the_tick_after_a_run_ended_carries_its_final_reading() {
         serial: 1,
         stats: watch::channel(None).1,
         details: watch::channel(None).1,
+        rpc_error: watch::channel(None).1,
         metrics: watch::channel(None).1,
         resources: live.samples.clone(),
         ended: live.ended.clone(),

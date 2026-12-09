@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use launcher_types::{MetricsSnapshot, NodeDetails, NodeResources, NodeStats};
+use launcher_types::{MetricsSnapshot, NodeDetails, NodeResources, NodeStats, RpcProblem};
 use tokio::sync::watch;
 
 use crate::{
@@ -34,8 +34,11 @@ pub struct NodeActors {
     pub supervisor: SupervisorHandle,
     /// The latest RPC poll, `None` while zebrad is not running.
     pub stats: watch::Receiver<Option<NodeStats>>,
-    /// The details behind `stats`, from the same poll.
+    /// The details behind `stats`, from the same polls.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// Zeal's RPC calls to the node are failing: from the first failure,
+    /// until the tip answers again.
+    pub rpc_error: watch::Receiver<Option<RpcProblem>>,
     /// The RPC client the monitor made for the current run, `None` while
     /// zebrad is not running: the node's other callers use its clones.
     pub rpc: watch::Receiver<Option<RpcClient>>,
@@ -122,12 +125,13 @@ pub fn spawn(
     let MonitorOutput {
         stats,
         details,
+        rpc_error,
         rpc,
     } = Monitor::spawn_in(
         supervisor.watch_status(),
         MonitorConfig {
             requests: Arc::clone(&requests),
-            ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_interval)
+            ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_cadence)
         },
         log_span.clone(),
     );
@@ -143,6 +147,7 @@ pub fn spawn(
         supervisor,
         stats,
         details,
+        rpc_error,
         rpc,
         requests,
         metrics,
@@ -173,7 +178,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::resources;
+    use crate::{monitor::Cadence, resources};
 
     /// An event: its message and the node of the span it is in, if any.
     #[derive(Debug)]
@@ -331,7 +336,7 @@ mod tests {
         let _stats = span.in_scope(|| {
             Monitor::spawn_with(
                 status.clone(),
-                MonitorConfig::new(dir.path().join(".cookie"), interval),
+                MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval)),
             )
         });
         let _metrics = span.in_scope(|| MetricsPoller::spawn_with(status, interval));
@@ -367,7 +372,7 @@ mod tests {
         let interval = Duration::from_millis(10);
         let _stats = Monitor::spawn_in(
             status.clone(),
-            MonitorConfig::new(dir.path().join(".cookie"), interval),
+            MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval)),
             LogSpan::Node(spec.clone()),
         );
         let _metrics =

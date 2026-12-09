@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase,
+    Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, STALE_AFTER,
     herd::{ExcludedWhy, HerdState, HerdView, Relation, Side},
 };
 
@@ -296,7 +296,7 @@ fn past_probation_a_falling_progress_changes_no_state() {
 #[test]
 fn a_node_far_behind_whose_tip_moves_between_rounds_is_catching_up() {
     // The actor runs a round on every tip change and every 5 s: a syncing node's tip changes
-    // at its own 5 s poll, so it is unchanged in every other round.
+    // only when the monitor polls it, so it is unchanged in every other round.
     let grow_far = |herd: &mut Harness, elapsed: u64| {
         if (elapsed / 5).is_multiple_of(2) {
             let height = herd.height(2);
@@ -1094,7 +1094,7 @@ fn a_node_whose_rpc_hangs_is_not_answering_and_the_herd_does_not_agree() {
     // The third node's RPC hangs: its statistics stop where they were, and it stays Running.
     herd.nodes[2].stats_at = Some(herd.wall);
     herd.chain.fail(&id(2), true);
-    let view = herd.run(45);
+    let view = herd.run(STALE_AFTER.as_secs() + 15);
     assert_eq!(
         relation(&view, 2),
         Relation::Excluded {

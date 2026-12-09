@@ -439,7 +439,7 @@ loopback RPC to the user's own nodes, and asks no outside service:
 
 ### Inputs
 
-- **The tip.** The monitor's 5 s poll already calls `getblockchaininfo`, which returns
+- **The tip.** The monitor's tip poll, every 10 s, already calls `getblockchaininfo`, which returns
   `blocks` and `bestblockhash` from one state read (`ReadRequest::TipPoolValues` in
   `zebra-rpc/src/methods.rs` at v7.0.0; Zakura 1.8.0's handler reads the same). The monitor
   publishes the two together as `NodeStats.best: Option<BlockRef>`, so the herd adds no tip
@@ -449,9 +449,10 @@ loopback RPC to the user's own nodes, and asks no outside service:
   state reports genesis too, and is catching up.
 - **Static facts** from the spec: kind, family, vote, role, network, P2P port.
 - **From the runtime's watches**: the phase, whether the stats are fresh (younger than
-  `STALE_AFTER`, 30 s), `verification_progress`, the peer count in `NodeStats.peers` every
-  round, and the peer list in `NodeDetails.peers` every 30 s for diversity. The monitor
-  already polls all of them.
+  `STALE_AFTER`, 45 s: three tips missed and 15 s to spare), `verification_progress`, the
+  peer count in `NodeStats.peers` (`getinfo.connections`, polled every minute) every round,
+  and the peer list in `NodeDetails.peers` (polled every minute) every 30 s for diversity.
+  The monitor already polls all of them.
 - **Probes**: `getblockhash(h)`, one index read on the node's best chain
   (`ReadRequest::BestChainBlockHash`). Above the node's tip it fails with −32602 ("Provided
   index is greater than the current tip"); a missing block is −8 ("Block not found").
@@ -625,7 +626,7 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 
 | Rule | Value | At S = 25 s | At S = 75 s | Basis |
 | --- | --- | --- | --- | --- |
-| Round | when a tip changes, and every 5 s | | | the monitor's 5 s poll |
+| Round | when a tip changes, and every 5 s | | | the monitor's tip poll, every 10 s |
 | Debounce | 10 s across 2 rounds | | | a reading taken while a block arrives must not flip a state |
 | Agreement tolerance | 2 blocks | | | zebrad's `ready_max_blocks_behind = 2` (fixture `zebrad-7.0.0-generate.toml`) |
 | Race | the longer side 1 block past the fork at any age; 2 blocks for less than 3 S | 75 s | 225 s | ZIP 218 puts the stale rate at 25 s at about 3.26 % in theory and 4.86 % on a 99-node devnet: a competing block every 20 to 30 blocks, settled by the next one. About 5 % of next blocks take longer than 3 S, so a single competing block never times out |

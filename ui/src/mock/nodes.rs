@@ -124,6 +124,7 @@ pub(super) fn unchanged(node: &NodeId) -> NodeTick {
         id: node.clone(),
         stats: None,
         details: None,
+        rpc_error: None,
         metrics: None,
         resources: None,
         ended: None,

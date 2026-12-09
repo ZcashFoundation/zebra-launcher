@@ -32,7 +32,7 @@ kept as the historical design record; where the two differ, this file describes 
          v
    zebrad (sidecar "zeal-zebrad[-beta|-nightly]"), one process per node;
    the first node's ports:
-       RPC      127.0.0.1:8232  <-- cookie-auth JSON-RPC poll every 5 s (status strip)
+       RPC      127.0.0.1:8232  <-- cookie-auth JSON-RPC polls: the tip every 10 s, the rest every minute
        metrics  127.0.0.1:9999  <-- Prometheus <-- Grafana 127.0.0.1:3000 (optional)
        P2P      [::]:8233
 ```
@@ -281,8 +281,10 @@ Events carry changes the UI did not ask for:
 | `update_info`, `update_state`, `update_health_failed` | `UpdateInfo`, its `UpdateState`, an `UpdateHealthFailure` | every `UpdateInfo` change; its state when that changed; an update that did not come back healthy |
 
 A tick (`launcher_core::tick`) carries, for each node whose values changed, a `NodeTick`
-with its id and each of `stats` (`Option<NodeStats>`, the RPC poll), `details`
-(`Option<NodeDetails>`, the details behind the stats from the same poll), `metrics`
+with its id and each of `stats` (`Option<NodeStats>`, the RPC polls), `details`
+(`Option<NodeDetails>`, the details behind the stats from the same polls), `rpc_error`
+(`Option<RpcProblem>`: Zeal's RPC calls to the node are failing, which the UI does not show
+apart yet), `metrics`
 (`Option<MetricsSnapshot>`: zebrad's Prometheus page, read every 10 s while it runs) and
 `resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
 the run is finalized) and `ended` (`Option<NodeResources>`: the last sample of its newest run
@@ -633,17 +635,30 @@ status. The monitor makes one `RpcClient` for each run and publishes it as
 `NodeHandle.rpc` (`watch<Option<RpcClient>>`, `None` while the node is not running); the
 herd's probes use its clones. Every request Zeal sends a node, the metrics poller's reads
 included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's runs.
-`rpc.rs` and `monitor.rs` poll zebrad's cookie-authenticated RPC every 5 s
-(`getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`; hourly
-`getdeprecationinfo` on Mainnet only) and publish `watch<Option<NodeStats>>` (with
-`best`, the best block's height and hash from the same `getblockchaininfo` state read,
-which the herd compares; `warning`, zebrad's own `getinfo.errors` when it reports one,
-kept while a poll fails; and `ready`, which stays `None` since Zeal does not ask zebrad's
-`/ready` yet) and, from
-the same calls, `watch<Option<NodeDetails>>`: the peer list (address, direction, user
-agent, protocol version, state, last seen, ping), the best block hash, headers,
-difficulty, size on disk, the chain supply and value pools in ZEC, the active network
-upgrade, zebrad's user agent and protocol version, and the mempool's bytes and memory.
+`rpc.rs` and `monitor.rs` poll zebrad's cookie-authenticated RPC in tiers, each on its own
+`Cadence`: the tip (`getblockchaininfo`) every 10 s, or every 2 s for the first 2 minutes of
+`Starting` with an RPC address (dormant until readiness comes from RPC: the supervisor learns
+the address only once zebrad runs); `getinfo`, `getmempoolinfo` and `getpeerinfo` every
+minute; `getdeprecationinfo` hourly, on Mainnet only, and again with the next tip after a
+failure that may pass. A tier is due its interval after its last call started, and is not
+called again while a call is in flight. A call of the tip may take 5 s, the others 10 s, and
+each runs apart, so a slow or failing call holds up no other tier. That is about 9 requests a
+minute per node, where the 5 s poll of all four sent 48. The monitor publishes
+`watch<Option<NodeStats>>` (with `best`, the best block's height and hash from the same
+`getblockchaininfo` state read, which the herd compares; `peers` from `getinfo.connections`;
+`warning`, zebrad's own `getinfo.errors` when it reports one; and `ready`, which stays `None`
+since Zeal does not ask zebrad's `/ready` yet) and, from the same tiers,
+`watch<Option<NodeDetails>>`: the peer list (address, direction, user agent, protocol
+version, state, last seen, ping), the best block hash, headers, difficulty, size on disk, the
+chain supply and value pools in ZEC, the active network upgrade, zebrad's user agent and
+protocol version, and the mempool's bytes and memory. Both appear once the tip has answered
+and the first `getinfo` and `getmempoolinfo` calls came back. A tier that fails keeps the
+values it last answered, and only the tip's answers refresh `updated_at`. The first failed
+call of any tier, an unreadable cookie and the calls before the first answer included, sets
+`watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's text and kind, such
+as `cookie`, `refused`, `timeout` or `rpc(-32601)`, since when, and how many calls failed),
+which the next answer of the tip clears. Until the UI shows it apart, `NodeStats.last_error`
+carries its text, or else zebrad's warning.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 10 s while it runs, publishing
 `watch<Option<MetricsSnapshot>>` with the families and samples as exported
@@ -710,7 +725,7 @@ Resources card stays hidden.
 
 **Dashboard.** The UI keeps three histories since the launcher opened; nothing is persisted.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
-monitor's 5 s polls; the peer list of the same poll adds the inbound and outbound counts)
+monitor's 10 s tips; each peer list, every minute, adds the inbound and outbound counts)
 and answers, over a window, the block rate, the ETA to the tip, the last height change and
 how long the peer count has been low. `ui/src/metrics_history.rs` holds every
 `MetricsSnapshot` reduced to the families the page derives series from (`KEPT_FAMILIES`:
@@ -748,7 +763,7 @@ syncing Mainnet zebrad whose chain may not fit its disk (21),
 then the end-of-support warning (16); then syncing (17) and healthy at the tip (18). The resource rules (`ui/src/health/resources.rs`, docs/RESOURCES.md) each have
 a sustain time and a leave margin (`machine_history::Episode`), and rules 2, 3 and 15 add a
 sentence when the memory or the disk had run short in the minute before an exit. Rule 0, `Verdict::connecting`, stands in before the first status. The thresholds
-are the named constants at the top of the file (`STALE_AFTER` 30 s, `RPC_FIRST_ANSWER`
+are the named constants at the top of the file (`STALE_AFTER` 45 s: three tips missed and 15 s to spare, `RPC_FIRST_ANSWER`
 60 s, `RPC_SILENT_PROBLEM` and `SLOW_START` 5 min, `NO_PEERS_FOR` 2 min, `FEW_PEERS` 3 for
 `FEW_PEERS_FOR` 5 min, `STALL_ATTENTION` 2 min and `STALL_PROBLEM` 10 min behind the tip,
 `STALL_AT_TIP` 10 min, `RECENT_ERRORS` 10 min, `RECENT_CRASH` 1 h, `CRASH_LOOP` 3,

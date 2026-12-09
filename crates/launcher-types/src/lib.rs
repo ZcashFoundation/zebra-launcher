@@ -48,7 +48,7 @@ pub mod events {
     /// Every [`Status`](crate::Status) change of a node.
     pub const STATUS: &str = "status";
     /// Every 5 s, what changed since the previous tick: each node's statistics, details,
-    /// metrics and resources, the computer's resources and Zeal's own row, a
+    /// RPC problem, metrics and resources, the computer's resources and Zeal's own row, a
     /// [`Tick`](crate::Tick). Not sent when nothing changed. Not about one node: each
     /// [`NodeTick`](crate::NodeTick) carries its node's id.
     pub const TICK: &str = "tick";
@@ -595,7 +595,9 @@ pub fn is_loopback_http_url(url: &str) -> bool {
     port_ok && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
 }
 
-/// Node statistics polled from zebrad's JSON-RPC interface.
+/// Node statistics polled from zebrad's JSON-RPC interface, in tiers: the tip
+/// (`getblockchaininfo`) every 10 s, `getinfo` and `getmempoolinfo` every minute, end of
+/// support hourly. A tier that fails keeps the values it last answered.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeStats {
     /// The height of the best verified block.
@@ -609,7 +611,7 @@ pub struct NodeStats {
     pub best: Option<herd::BlockRef>,
     /// Sync progress from 0.0 to 1.0.
     pub verification_progress: f64,
-    /// Connected peers.
+    /// Connected peers: `getinfo.connections`, 0 until `getinfo` first answers.
     pub peers: u32,
     /// Transactions in the mempool.
     pub mempool_transactions: u64,
@@ -617,8 +619,9 @@ pub struct NodeStats {
     pub chain: String,
     /// The zebrad version, from `getinfo`.
     pub zebrad_version: String,
-    /// The last warning or error: the RPC error that prevented the last poll,
-    /// or else zebrad's own `getinfo.errors` when it is not empty.
+    /// The last warning or error: the newest error of the node's [`RpcProblem`]
+    /// while there is one, or else zebrad's own `getinfo.errors` when it is not
+    /// empty.
     pub last_error: Option<String>,
     /// zebrad's own warning: `getinfo.errors` when it is neither empty nor
     /// `no errors`. Never an error of Zeal's own RPC calls; a failed poll
@@ -631,7 +634,7 @@ pub struct NodeStats {
     pub ready: Option<bool>,
     /// When this release stops running, on Mainnet.
     pub eos: Option<EosInfo>,
-    /// When these stats were last refreshed.
+    /// When the tip last answered: the other tiers' answers do not move it.
     pub updated_at: SystemTime,
 }
 
@@ -651,7 +654,8 @@ pub struct EosInfo {
 
 /// Zeal's calls to a node's RPC interface are failing: set by the first call that fails, of
 /// any kind of poll, and cleared by the next answer to the poll of the tip. Apart from
-/// [`NodeStats::warning`], which is the node's own.
+/// [`NodeStats::warning`], which is the node's own. [`NodeTick::rpc_error`] in the `tick`
+/// event; `None` while the calls succeed or the node is not running.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcProblem {
     /// The newest failure's text, Zeal's own words around what the node or the system said.
@@ -689,14 +693,15 @@ pub enum RpcProblemKind {
     Invalid,
 }
 
-/// The details behind [`NodeStats`], polled from zebrad's JSON-RPC interface
-/// by the same poll: [`NodeTick::details`] in the `tick` event
+/// The details behind [`NodeStats`], from the same polls of zebrad's JSON-RPC
+/// interface: [`NodeTick::details`] in the `tick` event
 /// ([`events::TICK`]) and `get_node_details`. `None` on the wire while zebrad
 /// is not running. Every field but `updated_at` is optional, so a field a
 /// zebrad release does not report cannot fail the poll.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDetails {
-    /// The peers zebrad is connected to or knows, from `getpeerinfo`.
+    /// The peers zebrad is connected to or knows, from `getpeerinfo` every
+    /// minute; empty until it first answers.
     #[serde(default)]
     pub peers: Vec<PeerInfo>,
     /// The hash of the best block, hex.
@@ -733,7 +738,7 @@ pub struct NodeDetails {
     /// The memory the mempool uses, in bytes.
     #[serde(default)]
     pub mempool_usage: Option<u64>,
-    /// When these details were last refreshed.
+    /// When the tip last answered: the other tiers' answers do not move it.
     pub updated_at: SystemTime,
 }
 

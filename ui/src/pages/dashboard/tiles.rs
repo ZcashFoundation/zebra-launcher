@@ -500,13 +500,13 @@ mod tests {
             freshness(&running, Some(at(997)), None, None, now).text,
             "RPC answered 3 s ago"
         );
-        let stale = freshness(&running, Some(at(958)), Some(at(995)), None, now);
+        let stale = freshness(&running, Some(at(950)), Some(at(995)), None, now);
         assert!(stale.warning);
         assert_eq!(stale.icon, Some(Icon::Warning));
-        assert_eq!(stale.text, "No RPC answer for 42 s");
+        assert_eq!(stale.text, "No RPC answer for 50 s");
         assert_eq!(
-            freshness(&running, Some(at(970)), None, None, now).text,
-            "RPC answered 30 s ago",
+            freshness(&running, Some(at(955)), None, None, now).text,
+            "RPC answered 45 s ago",
             "exactly the limit is not stale yet"
         );
         assert_eq!(

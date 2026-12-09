@@ -2070,17 +2070,17 @@ mod tests {
         assert_eq!(scene.verdict().rule, 7);
         // A stale sample while running, with zebrad's own error as the reason.
         let mut scene = Scene::syncing(600);
-        scene.now = t(645);
+        scene.now = t(655);
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (7, Level::Attention));
         assert_eq!(
             verdict.reason,
-            "No answer for 45 s · zebrad is still running (pid 4242)"
+            "No answer for 55 s · zebrad is still running (pid 4242)"
         );
         scene.stats.as_mut().unwrap().last_error = Some("connection refused".into());
         assert_eq!(scene.verdict().reason, "connection refused");
-        // Thirty seconds exactly is still fresh.
-        scene.now = t(630);
+        // `STALE_AFTER` exactly is still fresh.
+        scene.now = t(600) + STALE_AFTER;
         assert_ne!(scene.verdict().rule, 7);
     }
 
@@ -2760,8 +2760,8 @@ mod tests {
         scene.carries_memory = false;
         assert_eq!(scene.verdict().rule, 17);
         scene.carries_memory = true;
-        // A computer sample older than 30 s says nothing.
-        scene.now = t(1231);
+        // A computer sample older than `STALE_AFTER` says nothing.
+        scene.now = t(1200) + STALE_AFTER + Duration::from_secs(1);
         assert_ne!(scene.verdict().rule, 20);
 
         // Under 10 % for 5 min, and under 5 % for less than 2: low.

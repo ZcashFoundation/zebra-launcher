@@ -10,7 +10,7 @@ use std::{
 
 use launcher_core::{
     herd::tips::{RpcTipSource, TipSource},
-    monitor::{Monitor, MonitorConfig, MonitorOutput},
+    monitor::{Cadence, Monitor, MonitorConfig, MonitorOutput},
     nodes::NodeSpec,
     paths::Paths,
     registry::RegistryConfig,
@@ -19,7 +19,7 @@ use launcher_core::{
     runtime::{self, NodeActors},
 };
 use launcher_herd::herd::ProbeResult;
-use launcher_types::{Network, NodePort, Phase, PortRole, Status};
+use launcher_types::{Network, NodePort, Phase, PortRole, RpcProblemKind, Status};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -368,7 +368,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
     let paths = Paths::under(dir.path().join("app"));
     paths.ensure_dirs().expect("the launcher's folders");
     let mut config = RegistryConfig::new(paths.clone(), env!("CARGO_BIN_EXE_fake-zebrad"));
-    config.monitor_interval = Duration::from_secs(3600);
+    config.monitor_cadence = Cadence::uniform(Duration::from_secs(3600));
     config.metrics_interval = Duration::from_secs(3600);
     config.customize = Some(Arc::new(|_, supervisor| {
         supervisor.command.env = vec![("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into())];
@@ -507,26 +507,30 @@ async fn monitor_follows_the_supervisor_status() {
     let MonitorOutput {
         mut stats,
         mut details,
+        mut rpc_error,
         ..
     } = Monitor::spawn_with(
         status_rx,
-        MonitorConfig {
-            eos_interval: Duration::from_secs(3600),
-            ..MonitorConfig::new(fake.cookie_file.clone(), Duration::from_millis(100))
-        },
+        MonitorConfig::new(
+            fake.cookie_file.clone(),
+            Cadence::uniform(Duration::from_millis(100)),
+        ),
     );
     assert_eq!(*stats.borrow(), None);
     assert_eq!(*details.borrow(), None);
 
-    // Starting is not Running: nothing is polled yet.
+    // Starting with an address is polled as Running is.
     status_tx.send_modify(|s| {
         s.phase = Phase::Starting;
         s.rpc_addr = Some(fake.addr);
     });
     status_tx.send_modify(|s| s.phase = Phase::Running);
-    let first = wait_for(&mut stats, "stats", Option::is_some)
-        .await
-        .expect("some");
+    // End of support comes with a call of its own, once the tip says Mainnet.
+    let first = wait_for(&mut stats, "stats", |s| {
+        s.as_ref().is_some_and(|s| s.eos.is_some())
+    })
+    .await
+    .expect("some");
     assert_eq!(first.height, 2_500_000);
     assert_eq!(first.estimated_height, 3_000_000);
     assert_eq!(first.verification_progress, 0.8333);
@@ -615,7 +619,9 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(counts["getdeprecationinfo"], 1, "{counts}");
     assert!(counts["getinfo"].as_u64().expect("count") >= 4, "{counts}");
 
-    // RPC errors keep the last stats and record the error.
+    assert_eq!(*rpc_error.borrow(), None, "every call answered");
+
+    // RPC errors keep the last stats and record the error: nothing listens any more.
     fake.child.kill().await.expect("kill fake-zebrad");
     let failed = wait_for(&mut stats, "an RPC error", |s| {
         s.as_ref().is_some_and(|s| s.last_error.is_some())
@@ -623,14 +629,19 @@ async fn monitor_follows_the_supervisor_status() {
     .await
     .expect("stats are kept");
     assert_eq!(failed.height, 2_500_000);
+    let problem = wait_for(&mut rpc_error, "the RPC problem", Option::is_some)
+        .await
+        .expect("some");
+    assert_eq!(problem.kind, RpcProblemKind::Refused, "{problem:?}");
 
-    // Not running: both outputs are cleared.
+    // Not running: every output is cleared.
     status_tx.send_modify(|s| {
         s.phase = Phase::Stopped;
         s.rpc_addr = None;
     });
     wait_for(&mut stats, "cleared stats", Option::is_none).await;
     wait_for(&mut details, "cleared details", Option::is_none).await;
+    wait_for(&mut rpc_error, "a cleared problem", Option::is_none).await;
 
     // Dropping the status sender stops the monitor, which drops its sender.
     drop(status_tx);
@@ -654,16 +665,23 @@ async fn deprecation_calls(fake: &Fake) -> u64 {
         .expect("count")
 }
 
-/// Starts a monitor that polls `fake` every 100 ms with hourly EOS checks.
+/// Starts a monitor that polls every tier of `fake` every 100 ms, with hourly EOS checks.
 fn monitor_for(fake: &Fake) -> (watch::Sender<Status>, MonitorOutput) {
+    monitor_with(
+        fake,
+        fake.cookie_file.clone(),
+        Cadence::uniform(Duration::from_millis(100)),
+    )
+}
+
+/// Starts a monitor of the running `fake` that reads `cookie_file` and polls on `cadence`.
+fn monitor_with(
+    fake: &Fake,
+    cookie_file: PathBuf,
+    cadence: Cadence,
+) -> (watch::Sender<Status>, MonitorOutput) {
     let (status_tx, status_rx) = watch::channel(Status::default());
-    let output = Monitor::spawn_with(
-        status_rx,
-        MonitorConfig {
-            eos_interval: Duration::from_secs(3600),
-            ..MonitorConfig::new(fake.cookie_file.clone(), Duration::from_millis(100))
-        },
-    );
+    let output = Monitor::spawn_with(status_rx, MonitorConfig::new(cookie_file, cadence));
     status_tx.send_modify(|s| {
         s.phase = Phase::Running;
         s.rpc_addr = Some(fake.addr);
@@ -749,6 +767,310 @@ async fn getinfo_errors_fill_the_warning() {
     .await
     .expect("stats are kept");
     assert_eq!(failed.warning.as_deref(), Some(WARNING));
+}
+
+/// A slow `getpeerinfo` and a failing `getmempoolinfo` hold up nothing: the tip is published at
+/// once and refreshed while the peer list is still on its way, and the failure is reported apart
+/// (bugs-deferred row 4). Before the tiers, one failing call threw the whole poll away.
+#[tokio::test]
+async fn a_slow_getpeerinfo_and_a_failing_getmempoolinfo_still_publish_the_tip() {
+    const SLOW: Duration = Duration::from_secs(8);
+    let fake = spawn_fake_with(&[
+        ("FAKE_ZEBRAD_SLOW_METHOD", "getpeerinfo:8000"),
+        ("FAKE_ZEBRAD_FAIL_METHOD", "getmempoolinfo"),
+    ])
+    .await;
+    // The mempool is asked between two tips, so its failure shows until the next tip.
+    let cadence = Cadence {
+        mempool: Duration::from_millis(50),
+        ..Cadence::uniform(Duration::from_millis(200))
+    };
+    let started = std::time::Instant::now();
+    let (
+        _status_tx,
+        MonitorOutput {
+            mut stats,
+            details,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_with(&fake, fake.cookie_file.clone(), cadence);
+    let first = wait_for(&mut stats, "the tip", Option::is_some)
+        .await
+        .expect("some");
+    assert_eq!(first.height, 2_500_000);
+    assert_eq!(first.mempool_transactions, 0, "the mempool never answers");
+    // Refreshed while the first getpeerinfo still waits for its answer.
+    let mut seen = first.updated_at;
+    for _ in 0..3 {
+        seen = wait_for(&mut stats, "a newer tip", |s| {
+            s.as_ref().is_some_and(|s| s.updated_at > seen)
+        })
+        .await
+        .expect("some")
+        .updated_at;
+    }
+    assert!(started.elapsed() < SLOW, "{:?}", started.elapsed());
+    let latest = stats.borrow().clone().expect("some");
+    assert_eq!(latest.peers, 8, "the peer count comes from getinfo");
+    assert_eq!(latest.zebrad_version, "7.0.0");
+    let detail = details.borrow().clone().expect("details come with the tip");
+    assert!(detail.peers.is_empty(), "the peer list has not come yet");
+    assert_eq!(detail.headers, Some(2_500_001));
+    assert_eq!(detail.mempool_bytes, None);
+
+    let problem = wait_for(&mut rpc_error, "the mempool's failures", |p| {
+        p.as_ref().is_some_and(|p| p.failures >= 2)
+    })
+    .await
+    .expect("some");
+    assert_eq!(problem.kind, RpcProblemKind::Rpc(-32000), "{problem:?}");
+    assert!(started.elapsed() < SLOW, "{:?}", started.elapsed());
+    // One getpeerinfo, still in flight: it is not asked again while it waits.
+    let counts = call_counts(&fake).await;
+    assert_eq!(counts["getpeerinfo"], 1, "{counts}");
+}
+
+/// zebrad has not written its cookie yet, or Zeal may not read it: the monitor says so from the
+/// first failed call, before any statistics, and counts the failures on one problem
+/// (bugs-deferred row 5). Before, such failures reached only a DEBUG line.
+#[tokio::test]
+async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
+    let fake = spawn_fake().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (
+        _status_tx,
+        MonitorOutput {
+            stats,
+            details,
+            mut rpc_error,
+            rpc,
+        },
+    ) = monitor_with(
+        &fake,
+        dir.path().join(".cookie"),
+        Cadence::uniform(Duration::from_millis(100)),
+    );
+    let first = wait_for(&mut rpc_error, "the first failure", Option::is_some)
+        .await
+        .expect("some");
+    assert_eq!(first.kind, RpcProblemKind::Cookie, "{first:?}");
+    assert!(first.message.contains(".cookie"), "{}", first.message);
+    let later = wait_for(&mut rpc_error, "more failures", |p| {
+        p.as_ref()
+            .is_some_and(|p| p.failures >= first.failures.saturating_add(3))
+    })
+    .await
+    .expect("some");
+    assert_eq!(later.since, first.since, "one problem, counting up");
+    assert_eq!(later.kind, RpcProblemKind::Cookie);
+    assert_eq!(*stats.borrow(), None);
+    assert_eq!(*details.borrow(), None);
+    assert!(rpc.borrow().is_some(), "the run's client is published");
+    let counts = call_counts(&fake).await;
+    assert_eq!(
+        counts["getblockchaininfo"], 0,
+        "no cookie, no request: {counts}"
+    );
+}
+
+/// The next answer of the tip clears the RPC problem; the answers of the other tiers do not.
+#[tokio::test]
+async fn a_tip_success_clears_the_rpc_error() {
+    let fake = spawn_fake().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cookie_file = dir.path().join(".cookie");
+    let (
+        _status_tx,
+        MonitorOutput {
+            mut stats,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_with(
+        &fake,
+        cookie_file.clone(),
+        Cadence::uniform(Duration::from_millis(100)),
+    );
+    wait_for(&mut rpc_error, "the cookie's problem", Option::is_some).await;
+
+    // zebrad writes its cookie: the tip answers and the problem is gone.
+    std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
+    let first = wait_for(&mut stats, "stats", Option::is_some)
+        .await
+        .expect("some");
+    assert_eq!(first.height, 2_500_000);
+    wait_for(&mut rpc_error, "a cleared problem", Option::is_none).await;
+    let answered = wait_for(&mut stats, "stats without an error", |s| {
+        s.as_ref().is_some_and(|s| s.updated_at > first.updated_at)
+    })
+    .await
+    .expect("some");
+    assert_eq!(answered.last_error, None);
+
+    // A tip that keeps failing while getinfo answers: one problem, never cleared, and no
+    // statistics.
+    let failing = spawn_fake_with(&[("FAKE_ZEBRAD_FAIL_METHOD", "getblockchaininfo")]).await;
+    let (
+        _status_tx,
+        MonitorOutput {
+            stats,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_for(&failing);
+    let first = wait_for(&mut rpc_error, "the tip's failure", Option::is_some)
+        .await
+        .expect("some");
+    let later = wait_for(&mut rpc_error, "more failures", |p| {
+        p.as_ref()
+            .is_some_and(|p| p.failures >= first.failures.saturating_add(6))
+    })
+    .await
+    .expect("some");
+    assert_eq!(later.since, first.since, "never cleared in between");
+    assert_eq!(later.kind, RpcProblemKind::Rpc(-32000));
+    let counts = call_counts(&failing).await;
+    assert!(
+        counts["getinfo"].as_u64().expect("a count") >= 3,
+        "getinfo answered meanwhile: {counts}"
+    );
+    assert_eq!(*stats.borrow(), None);
+}
+
+/// A tier that fails keeps what it last answered while the tip refreshes the rest; once the
+/// tip fails too, the statistics keep their values and the time of its last answer.
+#[tokio::test]
+async fn each_tier_keeps_its_last_values_on_failure() {
+    const FAILING: [&str; 4] = [
+        "getinfo",
+        "getmempoolinfo",
+        "getpeerinfo",
+        "getdeprecationinfo",
+    ];
+    let mut fake = spawn_fake().await;
+    let cadence = Cadence {
+        eos: Duration::from_millis(100),
+        ..Cadence::uniform(Duration::from_millis(100))
+    };
+    let (
+        _status_tx,
+        MonitorOutput {
+            mut stats,
+            mut details,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_with(&fake, fake.cookie_file.clone(), cadence);
+    let full = wait_for(&mut stats, "every tier's values", |s| {
+        s.as_ref()
+            .is_some_and(|s| s.peers == 8 && s.mempool_transactions == 42 && s.eos.is_some())
+    })
+    .await
+    .expect("some");
+    let full_details = wait_for(&mut details, "the peer list", |d| {
+        d.as_ref().is_some_and(|d| d.peers.len() == 8)
+    })
+    .await
+    .expect("some");
+
+    // zebrad comes back on the same address and answers only the tip.
+    fake.child.kill().await.expect("kill fake-zebrad");
+    let (child, addr, _) = start_fake(
+        fake.dir.path(),
+        fake.addr,
+        &[("FAKE_ZEBRAD_FAIL_METHOD", &FAILING.join(","))],
+    )
+    .await;
+    fake.child = child;
+    assert_eq!(addr, fake.addr, "the fake restarts on the same address");
+    timeout(T, async {
+        loop {
+            let counts = call_counts(&fake).await;
+            if FAILING
+                .iter()
+                .all(|method| counts[method].as_u64().expect("a count") >= 2)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("every other tier failed twice");
+    let since = stats.borrow().as_ref().expect("kept").updated_at;
+    let kept = wait_for(&mut stats, "a newer tip", |s| {
+        s.as_ref().is_some_and(|s| s.updated_at > since)
+    })
+    .await
+    .expect("some");
+    assert_eq!(kept.peers, 8);
+    assert_eq!(kept.mempool_transactions, 42);
+    assert_eq!(kept.zebrad_version, full.zebrad_version);
+    assert_eq!(kept.eos, full.eos);
+    let kept_details = details.borrow().clone().expect("kept");
+    assert_eq!(kept_details.peers, full_details.peers);
+    assert_eq!(kept_details.mempool_bytes, Some(32_500));
+    assert_eq!(kept_details.subversion.as_deref(), Some("/Zebra:7.0.0/"));
+    assert_eq!(kept_details.protocol_version, Some(170_140));
+    assert!(
+        kept_details.updated_at > full_details.updated_at,
+        "the tip refreshed them"
+    );
+
+    // The tip fails too: the values stay, at the time of the tip's last answer.
+    fake.child.kill().await.expect("kill fake-zebrad");
+    let refused = wait_for(&mut rpc_error, "the refused calls", |p| {
+        p.as_ref()
+            .is_some_and(|p| p.kind == RpcProblemKind::Refused)
+    })
+    .await
+    .expect("some");
+    let at = stats.borrow().as_ref().expect("kept").updated_at;
+    let more = wait_for(&mut rpc_error, "more refused calls", |p| {
+        p.as_ref()
+            .is_some_and(|p| p.failures >= refused.failures.saturating_add(8))
+    })
+    .await
+    .expect("some");
+    assert_eq!(more.since, refused.since, "no tip answered in between");
+    let last = stats.borrow().clone().expect("kept");
+    assert_eq!(last.updated_at, at, "only the tip's answers move it");
+    assert_eq!(last.height, 2_500_000);
+    assert_eq!(last.peers, 8);
+    assert_eq!(last.mempool_transactions, 42);
+}
+
+/// A node starting with an RPC address is asked its tip at the starting cadence for the
+/// starting time, and at the tip's cadence after it.
+#[tokio::test]
+async fn a_starting_node_is_asked_its_tip_more_often_at_first() {
+    let fake = spawn_fake().await;
+    let cadence = Cadence {
+        starting: Duration::from_millis(100),
+        starting_for: Duration::from_secs(1),
+        ..Cadence::uniform(Duration::from_secs(3600))
+    };
+    let (status_tx, status_rx) = watch::channel(Status::default());
+    let MonitorOutput { mut stats, .. } = Monitor::spawn_with(
+        status_rx,
+        MonitorConfig::new(fake.cookie_file.clone(), cadence),
+    );
+    status_tx.send_modify(|s| {
+        s.phase = Phase::Starting;
+        s.rpc_addr = Some(fake.addr);
+    });
+    wait_for(&mut stats, "stats while starting", Option::is_some).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let tips = |counts: Value| counts["getblockchaininfo"].as_u64().expect("a count");
+    let early = tips(call_counts(&fake).await);
+    assert!(
+        (5..=12).contains(&early),
+        "{early} tips in the first second"
+    );
+    assert_eq!(call_counts(&fake).await["getinfo"], 1);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(tips(call_counts(&fake).await), early, "then hourly");
 }
 
 #[path = "../src/bin/fake/chain.rs"]

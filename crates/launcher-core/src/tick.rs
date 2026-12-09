@@ -11,7 +11,7 @@ use std::{
 
 use launcher_types::{
     MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, NodeTick,
-    Tick,
+    RpcProblem, Tick,
 };
 use tokio::{sync::watch, time::MissedTickBehavior};
 
@@ -66,6 +66,8 @@ pub struct NodeWatches {
     pub stats: watch::Receiver<Option<NodeStats>>,
     /// [`NodeHandle::details`].
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// [`NodeHandle::rpc_error`].
+    pub rpc_error: watch::Receiver<Option<RpcProblem>>,
     /// [`NodeHandle::metrics`].
     pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
     /// [`NodeHandle::resources`].
@@ -81,6 +83,7 @@ impl From<&NodeHandle> for NodeWatches {
             serial: node.serial,
             stats: node.stats.clone(),
             details: node.details.clone(),
+            rpc_error: node.rpc_error.clone(),
             metrics: node.metrics.clone(),
             resources: node.resources.clone(),
             ended: node.ended.clone(),
@@ -93,6 +96,7 @@ impl NodeWatches {
     fn all_unseen(mut self) -> Self {
         self.stats.mark_changed();
         self.details.mark_changed();
+        self.rpc_error.mark_changed();
         self.metrics.mark_changed();
         self.resources.mark_changed();
         self.ended.mark_changed();
@@ -108,11 +112,13 @@ impl NodeWatches {
     fn take(&mut self, full: bool) -> Option<NodeTick> {
         let stats = take(&mut self.stats, full);
         let details = take(&mut self.details, full);
+        let rpc_error = take(&mut self.rpc_error, full);
         let metrics = take(&mut self.metrics, full);
         let resources = take(&mut self.resources, full);
         let ended = take(&mut self.ended, full);
         if stats.is_none()
             && details.is_none()
+            && rpc_error.is_none()
             && metrics.is_none()
             && resources.is_none()
             && ended.is_none()
@@ -123,6 +129,7 @@ impl NodeWatches {
             id: self.id.clone(),
             stats,
             details,
+            rpc_error,
             metrics,
             resources,
             ended,
@@ -307,6 +314,7 @@ mod tests {
     struct Node {
         stats: watch::Sender<Option<NodeStats>>,
         details: watch::Sender<Option<NodeDetails>>,
+        rpc_error: watch::Sender<Option<RpcProblem>>,
         metrics: watch::Sender<Option<MetricsSnapshot>>,
         resources: watch::Sender<Option<NodeResources>>,
         ended: watch::Sender<Option<NodeResources>>,
@@ -334,12 +342,14 @@ mod tests {
     fn node(name: &str, serial: u64, height: u64) -> Node {
         let (stats, stats_rx) = watch::channel(Some(stats(height)));
         let (details, details_rx) = watch::channel(Some(details(height)));
+        let (rpc_error, rpc_error_rx) = watch::channel(None);
         let (metrics, metrics_rx) = watch::channel(Some(metrics(height)));
         let (resources, resources_rx) = watch::channel(Some(resources(height)));
         let (ended, ended_rx) = watch::channel(None);
         Node {
             stats,
             details,
+            rpc_error,
             metrics,
             resources,
             ended,
@@ -348,6 +358,7 @@ mod tests {
                 serial,
                 stats: stats_rx,
                 details: details_rx,
+                rpc_error: rpc_error_rx,
                 metrics: metrics_rx,
                 resources: resources_rx,
                 ended: ended_rx,
@@ -397,6 +408,15 @@ mod tests {
             mempool_bytes: None,
             mempool_usage: None,
             updated_at: at(height),
+        }
+    }
+
+    fn problem() -> RpcProblem {
+        RpcProblem {
+            message: "RPC request failed: connection refused".into(),
+            since: at(1_800_000_000),
+            failures: 2,
+            kind: launcher_types::RpcProblemKind::Refused,
         }
     }
 
@@ -450,6 +470,7 @@ mod tests {
             id: node.watches.id.clone(),
             stats: Some(node.stats.borrow().clone()),
             details: Some(node.details.borrow().clone()),
+            rpc_error: Some(node.rpc_error.borrow().clone()),
             metrics: Some(node.metrics.borrow().clone()),
             resources: Some(node.resources.borrow().clone()),
             ended: Some(node.ended.borrow().clone()),
@@ -462,6 +483,7 @@ mod tests {
             id: node.watches.id.clone(),
             stats: None,
             details: None,
+            rpc_error: None,
             metrics: None,
             resources: None,
             ended: None,
@@ -495,6 +517,7 @@ mod tests {
         a.stats.send_replace(Some(stats(101)));
         a.metrics.send_replace(None);
         b.resources.send_replace(None);
+        b.rpc_error.send_replace(Some(problem()));
         machine_tx.send_replace(Some(machine(2)));
         let tick = builder.build(false).expect("values changed");
         assert_eq!(
@@ -507,6 +530,7 @@ mod tests {
                 },
                 NodeTick {
                     resources: Some(None),
+                    rpc_error: Some(Some(problem())),
                     ..unchanged(&b)
                 },
             ]

@@ -1,5 +1,5 @@
-//! One coalesced update of what changed: each node's statistics, details, metrics and
-//! resources, and the last sample of its newest run that ended, the computer's resources and
+//! One coalesced update of what changed: each node's statistics, details, RPC problem,
+//! metrics and resources, and the last sample of its newest run that ended, the computer's resources and
 //! Zeal's own row, carried only when they changed since the previous tick. The backend builds it every 5 s
 //! (`launcher_core::tick::TickBuilder`) and sends it as the `tick` event
 //! ([`events::TICK`](crate::events::TICK)).
@@ -10,7 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats};
+use crate::{
+    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, RpcProblem,
+};
 
 /// What changed since the previous tick. A value left out (`None`) is unchanged; a node left
 /// out of [`Tick::nodes`] has no changed value.
@@ -39,6 +41,10 @@ pub struct NodeTick {
     /// The details behind the statistics ([`NodeDetails`]).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
     pub details: Option<Option<NodeDetails>>,
+    /// Zeal's RPC calls to the node are failing ([`RpcProblem`]); `None` once the tip answers
+    /// again, or the node stops.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
+    pub rpc_error: Option<Option<RpcProblem>>,
     /// The latest read of its metrics page ([`MetricsSnapshot`]).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
     pub metrics: Option<Option<MetricsSnapshot>>,
@@ -87,7 +93,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use super::*;
-    use crate::{MetricFamily, MetricKind, MetricSample, Platform};
+    use crate::{MetricFamily, MetricKind, MetricSample, Platform, RpcProblemKind};
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -142,6 +148,12 @@ mod tests {
                 id: id("zebrad-mainnet"),
                 stats: Some(None),
                 details: None,
+                rpc_error: Some(Some(RpcProblem {
+                    message: "could not read the RPC cookie".into(),
+                    since: at(1_799_999_990),
+                    failures: 4,
+                    kind: RpcProblemKind::Cookie,
+                })),
                 metrics: Some(Some(metrics())),
                 resources: None,
                 ended: Some(Some(zeal())),
@@ -169,6 +181,8 @@ mod tests {
             "unchanged has no key: {json}"
         );
         assert_eq!(node["metrics"]["families"][0]["name"], "zcash_net_peers");
+        assert_eq!(node["rpc_error"]["kind"], "cookie");
+        assert_eq!(node["rpc_error"]["failures"], 4);
         assert_eq!(node["ended"]["cpu_secs"], 3.5);
         let back: Tick = serde_json::from_value(json).expect("a tick deserializes");
         assert_eq!(back, tick);
@@ -194,6 +208,7 @@ mod tests {
                 id: id("zakura"),
                 stats: None,
                 details: None,
+                rpc_error: None,
                 metrics: None,
                 resources: None,
                 ended: None,

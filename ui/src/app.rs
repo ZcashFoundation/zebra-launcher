@@ -1546,6 +1546,7 @@ mod tests {
             id: id(node),
             stats: Some(Some(stats(height))),
             details: None,
+            rpc_error: None,
             metrics: None,
             resources: None,
             ended: None,

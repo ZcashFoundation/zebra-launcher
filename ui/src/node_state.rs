@@ -119,6 +119,9 @@ impl NodeState {
             id: _,
             stats,
             details,
+            // Not shown yet: the status strip still reads `NodeStats::last_error`, which
+            // carries the problem's message.
+            rpc_error: _,
             metrics,
             resources,
             ended,
@@ -358,6 +361,7 @@ mod tests {
             id: NodeId::new(ID).expect("a valid id"),
             stats: None,
             details: None,
+            rpc_error: None,
             metrics: None,
             resources: None,
             ended: None,

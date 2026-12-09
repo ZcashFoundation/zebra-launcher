@@ -35,7 +35,7 @@ use std::{
 
 use launcher_types::{
     ConfigDocument, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeProgram,
-    NodeResources, NodeStats, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
+    NodeResources, NodeStats, NodeUpdate, Phase, PortRole, RpcProblem, Settings, ZebradChannel,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, mpsc, oneshot, watch},
@@ -48,7 +48,7 @@ use crate::{
     firstrun::{self, SizeCache},
     gates::NodeGates,
     metrics::poller,
-    monitor,
+    monitor::Cadence,
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
     pidfile,
@@ -90,8 +90,8 @@ pub struct RegistryConfig {
     resolver: Option<ZebradResolver>,
     /// Applied to every node's supervisor configuration.
     pub customize: Option<Customize>,
-    /// How often each node's RPC is polled.
-    pub monitor_interval: Duration,
+    /// How often each node's RPC monitor polls each of its tiers.
+    pub monitor_cadence: Cadence,
     /// How often each node's metrics page is read.
     pub metrics_interval: Duration,
     /// How often the hub [`spawn`] starts reads the nodes' process trees.
@@ -125,7 +125,7 @@ impl RegistryConfig {
             zebrad: zebrad.into(),
             resolver: None,
             customize: None,
-            monitor_interval: monitor::DEFAULT_INTERVAL,
+            monitor_cadence: Cadence::default(),
             metrics_interval: poller::DEFAULT_INTERVAL,
             resource_interval: resources::INTERVAL,
             reader: resources::platform_reader(),
@@ -272,8 +272,12 @@ pub struct NodeHandle {
     pub supervisor: supervisor::SupervisorHandle,
     /// The latest RPC poll, `None` while the node is not running.
     pub stats: watch::Receiver<Option<NodeStats>>,
-    /// The details behind [`NodeHandle::stats`], from the same poll.
+    /// The details behind [`NodeHandle::stats`], from the same polls.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// Zeal's RPC calls to the node are failing: set by the first failure,
+    /// before the first statistics too, and cleared by the next answer of the
+    /// tip. `None` while they succeed or the node is not running.
+    pub rpc_error: watch::Receiver<Option<RpcProblem>>,
     /// The RPC client the monitor made for the node's current run, `None`
     /// while it is not running. Its clones share its cookie, its connections
     /// and [`NodeHandle::requests`].
@@ -1076,6 +1080,7 @@ impl Actor {
             supervisor,
             stats,
             details,
+            rpc_error,
             rpc,
             requests,
             metrics,
@@ -1110,6 +1115,7 @@ impl Actor {
                 supervisor,
                 stats,
                 details,
+                rpc_error,
                 rpc,
                 requests,
                 metrics,
