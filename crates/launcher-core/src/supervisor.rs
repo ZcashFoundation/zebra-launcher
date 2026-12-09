@@ -10,9 +10,14 @@
 //!   SupervisorHandle ──Cmd──▶ actor ──▶ watch<Status>
 //!        ▲                     │ ▲ ──▶ watch<Option<TreeProbe>>
 //!        │                     │ │ ──▶ broadcast<Arc<LogLine>>
+//!        │                     │ │ ──▶ watch<LogCounts>
 //!        └── status/logs ──────┘ │
 //!                 stdout/stderr readers, exit waiter ──ChildEvent──┘
 //! ```
+//!
+//! The actor counts the WARN, ERROR and stderr lines of the current run as it records them
+//! ([`LogCounts`]) and publishes the counts at most every [`SupervisorConfig::log_counts_every`],
+//! so a node whose log nobody streams still has its problems counted.
 //!
 //! The probe watch tells the ResourceHub which process tree to read: `Some` from the spawn
 //! until the run is finalized, after its exit drain. On Linux, with
@@ -36,7 +41,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{ExitInfo, LogLevel, LogLine, PortRole, Status};
+use launcher_types::{ExitInfo, LogCounts, LogLevel, LogLine, PortRole, Status};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
@@ -58,6 +63,9 @@ const MIN_SHUTDOWN_CAP: Duration = Duration::from_secs(70);
 /// How long the exit waiter holds an exited zebrad, unreaped, for the ResourceHub's final
 /// reading of its run ([`SupervisorConfig::final_readings`]).
 pub const FINAL_READING_WAIT: Duration = Duration::from_secs(2);
+/// How often, at most, a supervisor publishes its run's [`LogCounts`]
+/// ([`SupervisorConfig::log_counts_every`]).
+pub const LOG_COUNTS_EVERY: Duration = Duration::from_secs(5);
 
 /// How long to wait for zebrad to stop, given the stop grace period, before
 /// giving up on a clean shutdown. Callers of a running supervisor use
@@ -112,6 +120,10 @@ pub struct SupervisorConfig {
     /// lives as long as the registry. Without it the supervisor starts a thread of its own,
     /// which lives as long as the supervisor.
     pub spawner: Option<Spawner>,
+    /// How often, at most, the run's [`LogCounts`] are published
+    /// ([`SupervisorHandle::watch_log_counts`]): a count that moves goes out at once when the
+    /// last publish is that old, and otherwise once it is.
+    pub log_counts_every: Duration,
 }
 
 /// An address zebrad will listen on ([`SupervisorConfig::listeners`]).
@@ -152,8 +164,8 @@ impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), 10 000 lines of history, the default
     /// restart policy, no pid file, no log file, no listeners to check, logs
-    /// in the span current at [`spawn`], no final readings, and a spawner
-    /// thread of its own.
+    /// in the span current at [`spawn`], no final readings, a spawner thread
+    /// of its own, and log counts published at most every [`LOG_COUNTS_EVERY`].
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
@@ -168,6 +180,7 @@ impl SupervisorConfig {
             log_span: LogSpan::Current,
             final_readings: None,
             spawner: None,
+            log_counts_every: LOG_COUNTS_EVERY,
         }
     }
 }
@@ -266,6 +279,7 @@ pub struct SupervisorHandle {
     cmd: mpsc::Sender<Cmd>,
     status: watch::Receiver<Status>,
     probe: watch::Receiver<Option<TreeProbe>>,
+    log_counts: watch::Receiver<LogCounts>,
     stop_grace: Duration,
 }
 
@@ -281,16 +295,18 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
         ..Status::default()
     });
     let (probe_tx, probe_rx) = watch::channel(None);
+    let (log_counts_tx, log_counts_rx) = watch::channel(LogCounts::default());
     let stop_grace = config.stop_grace;
     let mut span = config.log_span.clone().here();
     let actor = span
         .get()
-        .in_scope(|| actor::Actor::new(config, cmd_rx, status_tx, probe_tx))?;
+        .in_scope(|| actor::Actor::new(config, cmd_rx, status_tx, probe_tx, log_counts_tx))?;
     tokio::spawn(span.instrument(actor.run()));
     Ok(SupervisorHandle {
         cmd: cmd_tx,
         status: status_rx,
         probe: probe_rx,
+        log_counts: log_counts_rx,
         stop_grace,
     })
 }
@@ -324,6 +340,15 @@ impl SupervisorHandle {
     /// The sender closes when the actor ends.
     pub fn watch_probe(&self) -> watch::Receiver<Option<TreeProbe>> {
         self.probe.clone()
+    }
+
+    /// A receiver of the current run's [`LogCounts`]: its WARN, ERROR and stderr lines, the
+    /// launcher's notes included, published at most every
+    /// [`SupervisorConfig::log_counts_every`]. A new run counts from 0 under its own id; before
+    /// the first, the counts are run 0's. The sender closes when the actor ends, once it has
+    /// published its last counts.
+    pub fn watch_log_counts(&self) -> watch::Receiver<LogCounts> {
+        self.log_counts.clone()
     }
 
     /// Waits until `predicate` holds for the status, checking the current

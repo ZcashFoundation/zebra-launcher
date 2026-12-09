@@ -8,8 +8,8 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, ExitInfo, LogEvent, LogLevel, LogLine, LogStream, Phase, StaleProcessInfo, Status,
-    StopReport,
+    ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase,
+    StaleProcessInfo, Status, StopReport,
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader},
@@ -201,6 +201,15 @@ pub(super) struct Actor {
     logs: broadcast::Sender<Arc<LogLine>>,
     history: VecDeque<Arc<LogLine>>,
     next_seq: u64,
+    /// The current run's counts, moved by `record` and started again by `install_run`.
+    log_counts: LogCounts,
+    /// Where `log_counts` go out, at most every [`SupervisorConfig::log_counts_every`].
+    log_counts_tx: watch::Sender<LogCounts>,
+    /// When the counts that moved since they last went out go out: `None` while the published
+    /// counts are current. On tokio's clock, so a test can pause it.
+    log_counts_due: Option<tokio::time::Instant>,
+    /// When the counts last went out; `None` before the first time.
+    log_counts_sent: Option<tokio::time::Instant>,
     /// The thread that spawns zebrad: [`SupervisorConfig::spawner`], or one of its own.
     spawner: Spawner,
     log_file: Option<LogFileWriter>,
@@ -227,6 +236,7 @@ impl Actor {
         cmd_rx: mpsc::Receiver<Cmd>,
         status: watch::Sender<Status>,
         probe: watch::Sender<Option<TreeProbe>>,
+        log_counts_tx: watch::Sender<LogCounts>,
     ) -> io::Result<Self> {
         // The caller's thread, or one of the supervisor's own; held by the field alone.
         let spawner = match config.spawner.take() {
@@ -263,6 +273,10 @@ impl Actor {
             probe,
             logs,
             next_seq: 0,
+            log_counts: LogCounts::default(),
+            log_counts_tx,
+            log_counts_due: None,
+            log_counts_sent: None,
             spawner,
             log_file,
             child_tx,
@@ -309,6 +323,10 @@ impl Actor {
                 _ = sleep_until_or_never(deadline) => self.on_timer().await,
             }
         }
+        // The last counts go out before the sender closes.
+        if self.log_counts_due.is_some() {
+            self.publish_log_counts(tokio::time::Instant::now());
+        }
         // zebrad's last lines are on disk, and the file closed, before the
         // shutdown is answered: Zeal may exit, or delete the node's folder.
         if let Some(log_file) = self.log_file.take() {
@@ -332,6 +350,9 @@ impl Actor {
             if let Some(run_deadline) = run_deadline {
                 deadline = Some(deadline.map_or(run_deadline, |d| d.min(run_deadline)));
             }
+        }
+        if let Some(due) = self.log_counts_due.map(tokio::time::Instant::into_std) {
+            deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         deadline
     }
@@ -657,6 +678,8 @@ impl Actor {
             started_at: spawned,
             tasks,
         });
+        self.log_counts = LogCounts::new(id);
+        self.log_counts_moved();
         self.probe.send_replace(Some(probe));
         self.status.send_modify(|s| {
             s.phase = Phase::Starting;
@@ -760,6 +783,10 @@ impl Actor {
     }
 
     async fn on_timer(&mut self) {
+        let tokio_now = tokio::time::Instant::now();
+        if self.log_counts_due.is_some_and(|due| tokio_now >= due) {
+            self.publish_log_counts(tokio_now);
+        }
         let now = Instant::now();
         if let Some(run) = self.run.as_mut() {
             // zebrad has exited, held for its final reading: the stop is done.
@@ -1044,14 +1071,17 @@ impl Actor {
         seq
     }
 
-    /// Keeps `line` in the history, sends it to live subscribers and feeds
-    /// it to the event detector of the current run.
+    /// Keeps `line` in the history, sends it to live subscribers, counts it and feeds it to the
+    /// event detector of the current run.
     fn record(&mut self, line: Arc<LogLine>) {
         if self.history.len() >= self.config.history_capacity.max(1) {
             self.history.pop_front();
         }
         self.history.push_back(line.clone());
         let _ = self.logs.send(line.clone());
+        if self.log_counts.count(&line) {
+            self.log_counts_moved();
+        }
 
         if let Some(run) = self.run.as_mut()
             && let Some(event) = run.detector.detect(&line)
@@ -1100,6 +1130,34 @@ impl Actor {
             }
             _ => {}
         }
+    }
+
+    /// The run's log counts moved: they go out now when they last went out
+    /// [`SupervisorConfig::log_counts_every`] ago or never, and otherwise once that has passed,
+    /// a deadline of [`Self::next_deadline`]. A due time that has passed is checked here as well
+    /// as on the timer: a flood of lines keeps the actor's loop on its child events, ahead of
+    /// the timer.
+    fn log_counts_moved(&mut self) {
+        let now = tokio::time::Instant::now();
+        let due = match (self.log_counts_due, self.log_counts_sent) {
+            (Some(due), _) => due,
+            (None, Some(sent)) => sent
+                .checked_add(self.config.log_counts_every)
+                .unwrap_or(now),
+            (None, None) => now,
+        };
+        if now >= due {
+            self.publish_log_counts(now);
+        } else {
+            self.log_counts_due = Some(due);
+        }
+    }
+
+    /// Publishes the run's log counts, as of `now`.
+    fn publish_log_counts(&mut self, now: tokio::time::Instant) {
+        self.log_counts_tx.send_replace(self.log_counts);
+        self.log_counts_sent = Some(now);
+        self.log_counts_due = None;
     }
 
     /// Adds the actor's own note to the log stream: what it did, at INFO.

@@ -19,14 +19,14 @@ use launcher_core::{
         self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError, SupervisorHandle,
     },
 };
-use launcher_types::{ExitClass, LogEvent, LogLevel, LogStream, Phase, PortRole};
+use launcher_types::{ExitClass, LogCounts, LogEvent, LogLevel, LogStream, Phase, PortRole};
 use tokio::{runtime::Handle, time::timeout};
 
 #[path = "support/helpers.rs"]
 mod support;
 use support::{
     LIMIT, contains, fake_zebrad, fake_zebrad_command, fast_supervisor_config, messages,
-    wait_status, within,
+    wait_status, within, within_limit,
 };
 
 struct Fixture {
@@ -888,6 +888,126 @@ async fn stderr_flood_does_not_block_and_history_is_bounded() {
             .iter()
             .any(|l| l.stream == LogStream::Stderr && l.message.starts_with("flood line"))
     );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// The run's counts once `predicate` holds for them.
+async fn wait_counts(
+    counts: &mut tokio::sync::watch::Receiver<LogCounts>,
+    what: &str,
+    predicate: impl FnMut(&LogCounts) -> bool,
+) -> LogCounts {
+    *within_limit(LIMIT, what, counts.wait_for(predicate))
+        .await
+        .expect("the supervisor is alive")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_counts_follow_a_run() {
+    // eos-warn: zebrad's end-of-support WARN on every 50 ms heartbeat, nothing on stderr.
+    let mut fx = fixture("eos-warn");
+    fx.config.log_counts_every = Duration::from_millis(100);
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let mut counts = handle.watch_log_counts();
+    assert_eq!(
+        *counts.borrow(),
+        LogCounts::default(),
+        "run 0, before the first"
+    );
+    within(handle.start()).await.expect("start");
+    let first = wait_counts(&mut counts, "40 warnings", |c| c.warn >= 40).await;
+    assert_eq!(
+        (first.run, first.error, first.stderr),
+        (1, 0, 0),
+        "{first:?}"
+    );
+
+    // A new run counts from 0 again, under its own id.
+    within(handle.restart()).await.expect("restart");
+    let second = wait_counts(&mut counts, "run 2's counts", |c| c.run == 2).await;
+    assert!(second.warn < first.warn, "{second:?} after {first:?}");
+    wait_counts(&mut counts, "run 2's warnings", |c| {
+        c.run == 2 && c.warn > 0
+    })
+    .await;
+    within(handle.shutdown()).await.expect("shutdown");
+
+    // stderr-flood: 20 000 lines on stderr, twice what the ring keeps, and all of them counted.
+    let mut fx = fixture("stderr-flood");
+    fx.config.log_counts_every = Duration::from_millis(100);
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let mut counts = handle.watch_log_counts();
+    within(handle.start()).await.expect("start");
+    let flooded = wait_counts(&mut counts, "the flood", |c| c.stderr >= 20_000).await;
+    assert_eq!(
+        flooded,
+        LogCounts {
+            stderr: 20_000,
+            ..LogCounts::new(1)
+        }
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A count that moves goes out at once when the last publish is 5 s old, and otherwise once it
+/// is, with whatever moved meanwhile.
+#[tokio::test(start_paused = true)]
+async fn log_counts_are_published_at_most_every_five_seconds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = SupervisorConfig::new(fake_zebrad_command("ok", &dir.path().join("zebrad.toml")));
+    assert_eq!(supervisor::LOG_COUNTS_EVERY, Duration::from_secs(5));
+    assert_eq!(config.log_counts_every, supervisor::LOG_COUNTS_EVERY);
+    // Never started: the launcher's notes are the lines counted, under run 0.
+    let handle = supervisor::spawn(config).expect("spawn supervisor");
+    let mut counts = handle.watch_log_counts();
+    let note = |level| assert!(handle.note(level, "zeal::test", "a line"), "queued");
+    let start = tokio::time::Instant::now();
+
+    note(LogLevel::Warn);
+    within(counts.changed()).await.expect("published");
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "the first goes out at once"
+    );
+    assert_eq!(
+        *counts.borrow_and_update(),
+        LogCounts {
+            warn: 1,
+            ..LogCounts::new(0)
+        }
+    );
+
+    // What moves within the next 5 s waits for them; an INFO line moves nothing.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    note(LogLevel::Error);
+    note(LogLevel::Info);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    note(LogLevel::Warn);
+    tokio::time::sleep(Duration::from_millis(1_999)).await;
+    assert!(!counts.has_changed().expect("open"), "nothing before 5 s");
+    within(counts.changed()).await.expect("published");
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    assert_eq!(
+        *counts.borrow_and_update(),
+        LogCounts {
+            warn: 2,
+            error: 1,
+            ..LogCounts::new(0)
+        }
+    );
+
+    // Quiet for longer than 5 s, the next count goes out at once again.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    note(LogLevel::Error);
+    within(counts.changed()).await.expect("published");
+    assert_eq!(start.elapsed(), Duration::from_secs(15));
+    assert_eq!(counts.borrow_and_update().error, 2);
+
+    // Lines that count nothing publish nothing.
+    note(LogLevel::Info);
+    tokio::time::sleep(supervisor::LOG_COUNTS_EVERY * 2).await;
+    assert!(!counts.has_changed().expect("open"), "nothing moved");
     within(handle.shutdown()).await.expect("shutdown");
 }
 

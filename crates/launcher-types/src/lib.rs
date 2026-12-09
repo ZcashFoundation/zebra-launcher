@@ -221,6 +221,56 @@ impl LogLine {
     }
 }
 
+/// How many WARN, ERROR and stderr lines a node's current run has logged. Its supervisor
+/// counts every line it records, the launcher's notes about the node included, and starts again
+/// from 0 when a run starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogCounts {
+    /// The run counted: the supervisor's run id, 0 before its first run.
+    pub run: u64,
+    /// Lines at level WARN.
+    pub warn: u64,
+    /// Lines at level ERROR.
+    pub error: u64,
+    /// Lines on the node's stderr, whatever their level: panics and fatal errors.
+    pub stderr: u64,
+}
+
+impl LogCounts {
+    /// The counts of run `run` before its first line.
+    pub fn new(run: u64) -> Self {
+        LogCounts {
+            run,
+            ..LogCounts::default()
+        }
+    }
+
+    /// Counts `line` by its level and by its stream, so an ERROR line on stderr counts in both;
+    /// returns whether a count moved. A gap marker counts nothing: it stands for lines that were
+    /// counted where they were logged.
+    pub fn count(&mut self, line: &LogLine) -> bool {
+        if line.is_gap_marker() {
+            return false;
+        }
+        let by_level = match line.level {
+            Some(LogLevel::Warn) => Some(&mut self.warn),
+            Some(LogLevel::Error) => Some(&mut self.error),
+            _ => None,
+        };
+        let leveled = by_level.map(|count| *count = count.saturating_add(1));
+        let stderr = line.stream == LogStream::Stderr;
+        if stderr {
+            self.stderr = self.stderr.saturating_add(1);
+        }
+        leveled.is_some() || stderr
+    }
+
+    /// The warnings and errors: what a node's log badge counts.
+    pub fn problems(&self) -> u64 {
+        self.warn.saturating_add(self.error)
+    }
+}
+
 /// A notable event detected in zebrad's output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1347,6 +1397,58 @@ mod tests {
         let round_trip: LogLine =
             serde_json::from_value(serde_json::to_value(&marker).unwrap()).unwrap();
         assert_eq!(round_trip, marker);
+    }
+
+    #[test]
+    fn a_line_counts_by_its_level_and_by_its_stream() {
+        let line = |stream, level| LogLine {
+            seq: 0,
+            stream,
+            timestamp: None,
+            level,
+            spans: None,
+            target: None,
+            message: "x".into(),
+            dropped: None,
+        };
+        let mut counts = LogCounts::new(3);
+        assert_eq!(counts.problems(), 0);
+        assert!(counts.count(&line(LogStream::Stdout, Some(LogLevel::Warn))));
+        // The launcher's notes count as the node's own lines do.
+        assert!(counts.count(&line(LogStream::Launcher, Some(LogLevel::Warn))));
+        assert!(counts.count(&line(LogStream::Stdout, Some(LogLevel::Error))));
+        // A panic on stderr has no level; an ERROR line there counts both ways.
+        assert!(counts.count(&line(LogStream::Stderr, None)));
+        assert!(counts.count(&line(LogStream::Stderr, Some(LogLevel::Error))));
+        assert!(!counts.count(&line(LogStream::Stdout, Some(LogLevel::Info))));
+        assert!(!counts.count(&line(LogStream::Stdout, None)));
+        // A gap marker is a WARN line in the stream, but its lines were counted already.
+        assert!(!counts.count(&LogLine::gap_marker(7, 9)));
+        assert_eq!(
+            counts,
+            LogCounts {
+                run: 3,
+                warn: 2,
+                error: 2,
+                stderr: 2,
+            }
+        );
+        assert_eq!(counts.problems(), 4, "warnings and errors, not stderr");
+
+        // A count at its ceiling stays there.
+        let mut full = LogCounts {
+            warn: u64::MAX,
+            error: 1,
+            ..LogCounts::new(1)
+        };
+        assert!(full.count(&line(LogStream::Stdout, Some(LogLevel::Warn))));
+        assert_eq!(full.warn, u64::MAX);
+        assert_eq!(full.problems(), u64::MAX);
+
+        assert_eq!(
+            serde_json::to_value(counts).unwrap(),
+            serde_json::json!({"run": 3, "warn": 2, "error": 2, "stderr": 2})
+        );
     }
 
     #[test]
