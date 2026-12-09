@@ -624,10 +624,13 @@ impl PageClock {
         }
     }
 
-    /// A tick's step, once its values are applied: they are current at `now`.
+    /// A tick's step, once its values are applied: they are current at `now`, so a clock that
+    /// waits for them moves. Otherwise the interval moves it: a move with every tick would wake
+    /// the clock sites once more each 5 s.
     fn ticked(self, page_hidden: bool, now: SystemTime) {
+        let waiting = self.shown_at.get_value().is_some();
         self.shown_at.set_value(None);
-        if !page_hidden {
+        if waiting && !page_hidden {
             self.now.set(now);
         }
     }
@@ -1302,6 +1305,9 @@ mod tests {
             assert_eq!(now.get_untracked(), at(601_050));
             assert_eq!(summary(&fresh), syncing);
             clock.second(false, at(602_000));
+            assert_eq!(now.get_untracked(), at(602_000));
+            // A tick that no show waits for leaves the clock to the interval.
+            clock.ticked(false, at(602_200));
             assert_eq!(now.get_untracked(), at(602_000));
 
             // Shown again, but no tick comes (the mock's keep their own beat; a call failed):
