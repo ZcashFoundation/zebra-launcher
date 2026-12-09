@@ -1377,8 +1377,9 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
   `subscribe_extra` adds `on_extra_node_resources` for the mock's `?herd` and `?tree`
   nodes.
 - **`ui/src/resource_history.rs`:**
-  - **Size.** `MAX_SAMPLES = 2880`, which is 4 h of 5 s samples, like
-    `stats_history::MAX_SAMPLES`. The last 12 samples (one minute) keep their member
+  - **Size.** `MAX_SAMPLES = 180`, which is 15 min of 5 s samples (4 h until the charts
+    moved to the stored history), counted rather than aged out, so a stopped node keeps its
+    last run's. The last 12 samples (one minute) keep their member
     lists. Older ones shrink to `Point { at, run, run_secs, cpu_secs, memory, peak, read,
     written, processes }`, as `MetricsHistory` reduces every snapshot to `KEPT_FAMILIES`.
   - **Rates.** `cpu_cores(span, now)` is ΣΔcpu ÷ ΣΔrun_secs within runs, and

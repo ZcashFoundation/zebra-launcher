@@ -10,8 +10,10 @@ use std::{
 
 use launcher_types::NodeResources;
 
-/// How many samples are kept: four hours of the sampler's 5-second readings.
-pub const MAX_SAMPLES: usize = 4 * 60 * 60 / 5;
+/// How many samples are kept: fifteen minutes of the sampler's 5-second readings. They are
+/// counted, not aged out, so a node that stopped keeps its last run's samples for the card's
+/// `last run:` line however long ago it ended.
+pub const MAX_SAMPLES: usize = 15 * 60 / 5;
 
 /// How many of the newest samples are kept whole, with their process lists: one minute.
 pub const WHOLE_SAMPLES: usize = 12;
@@ -83,7 +85,7 @@ pub struct RunSummary {
     pub written: Option<u64>,
 }
 
-/// The samples since the launcher opened, oldest first.
+/// The newest [`MAX_SAMPLES`] samples, oldest first.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResourceHistory {
     points: Vec<Point>,
@@ -418,6 +420,34 @@ mod tests {
             history.latest().map(|s| s.run_secs),
             Some(((MAX_SAMPLES as u64 + 9) * 5) as f64)
         );
+    }
+
+    /// The card needs a minute of samples for its rates and the newest run's last sample for a
+    /// stopped node: 15 minutes, counted rather than by age, so a node that stopped keeps its
+    /// last run however long it stays stopped.
+    #[test]
+    fn the_resource_history_keeps_fifteen_minutes_and_a_stopped_nodes_last_run() {
+        let mut history = ResourceHistory::default();
+        // 20 minutes of a run at 2 cores.
+        for secs in (5..=1200).step_by(5) {
+            history.push(&sample(1, secs, 2.0 * secs as f64, 1000 * secs));
+        }
+        assert_eq!(history.points.len(), 180, "15 minutes of 5 s samples");
+        assert_eq!(
+            history.points[0].run_secs, 305.0,
+            "the oldest 5 minutes went"
+        );
+        assert_eq!(MAX_SAMPLES, 180);
+        let end = at(1000 + 1200);
+        assert!(close(history.cpu_cores(RATE_WINDOW, end).unwrap(), 2.0));
+        // The node stops, and no sample comes: a day later the card still has its last run.
+        let later = end + Duration::from_secs(24 * 3600);
+        assert_eq!(history.points.len(), 180);
+        let summary = history.last_run().unwrap();
+        assert_eq!(summary.ended_at, end);
+        assert_eq!(summary.length, Duration::from_secs(1200));
+        assert!(close(summary.avg_cores.unwrap(), 2.0));
+        assert_eq!(history.cpu_cores(RATE_WINDOW, later), None, "no rate now");
     }
 
     #[test]

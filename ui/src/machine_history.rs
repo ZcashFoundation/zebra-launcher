@@ -282,8 +282,7 @@ pub fn commit_share(machine: &MachineResources) -> Option<f64> {
     (limit > 0).then(|| commit as f64 / limit as f64)
 }
 
-/// How many samples are kept: four hours of the sampler's 5-second readings, like the node's
-/// [`crate::resource_history::MAX_SAMPLES`].
+/// How many samples are kept: four hours of the sampler's 5-second readings.
 pub const MAX_SAMPLES: usize = 4 * 60 * 60 / 5;
 
 /// The computer's samples since the launcher opened, oldest first, and what the samples it

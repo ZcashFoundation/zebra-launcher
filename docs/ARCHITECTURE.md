@@ -869,7 +869,8 @@ far apart, from two visits to the Dashboard, cover nothing between them). `ui/sr
 `launcher_types::metrics`: disk and memory bytes, the network byte counters, ready and unready peers, downloads in
 flight, the checkpoint height and so on; 4 h of 30 s snapshots), the newest one included.
 `ui/src/resource_history.rs` holds the samples of the node's process tree
-(4 h of 5 s samples, the newest minute with their process lists) and answers the one-minute
+(the newest 180 of 5 s samples, 15 minutes, the newest minute with their process lists;
+counted, not aged out, so a stopped node keeps its last run's) and answers the one-minute
 rates of CPU and disk I/O, each process's rates and the last run's summary. No rate is taken
 over more than 15 s of a run without samples, such as a hidden page's.
 `ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s samples) and answers its
