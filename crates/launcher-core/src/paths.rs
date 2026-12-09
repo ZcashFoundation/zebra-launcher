@@ -100,6 +100,17 @@ impl Paths {
         self.config_dir.join("launcher.json")
     }
 
+    /// Zeal's own history: its process's rows, `node.json` and `runs.jsonl`
+    /// (see [`crate::recorder::store`]).
+    pub fn zeal_history_dir(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("history")
+    }
+
+    /// The computer's history, kept like Zeal's.
+    pub fn machine_history_dir(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("machine")
+    }
+
     /// The lock a running Zeal holds, so a second one on the same
     /// directories refuses to start; see [`crate::instance`].
     pub fn instance_lock(&self) -> PathBuf {
@@ -226,7 +237,7 @@ fn is_sidecar_file(name: &OsStr) -> bool {
 
 /// Where one node keeps its files: its `zebrad.toml` with the backup and the
 /// pending-apply marker beside it, its pid file, RPC cookie and default chain
-/// state, and its log.
+/// state, its stored history, and its log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodePaths {
     config_dir: PathBuf,
@@ -295,6 +306,24 @@ impl NodePaths {
         self.data_dir.join("state")
     }
 
+    /// The node's stored history: a row every 10 s, every minute and every
+    /// 10 minutes (see [`crate::recorder::store`]). It sits in the node's data
+    /// folder, so it goes when the node is removed with its data.
+    pub fn history_dir(&self) -> PathBuf {
+        self.data_dir.join("history")
+    }
+
+    /// The node's lifetime counters before its current run, and that run's
+    /// start while it is live, so its history survives a crash of Zeal.
+    pub fn node_json(&self) -> PathBuf {
+        self.data_dir.join("node.json")
+    }
+
+    /// One line for each of the node's runs.
+    pub fn runs_jsonl(&self) -> PathBuf {
+        self.data_dir.join("runs.jsonl")
+    }
+
     /// The directory of the node's `zebrad.log` and its rotated files.
     pub fn log_dir(&self) -> &Path {
         &self.log_dir
@@ -341,7 +370,12 @@ mod tests {
             node.rpc_cookie_dir(),
             node.rpc_cookie_file(),
             node.default_state_dir(),
+            node.history_dir(),
+            node.node_json(),
+            node.runs_jsonl(),
             paths.sidecar_dir(),
+            paths.zeal_history_dir(),
+            paths.machine_history_dir(),
             node.zebrad_log(),
             paths.launcher_log(),
         ];
@@ -372,11 +406,20 @@ mod tests {
             node.pidfile(),
             node.rpc_cookie_file(),
             node.default_state_dir(),
+            node.history_dir(),
+            node.node_json(),
+            node.runs_jsonl(),
             node.zebrad_log(),
         ] {
             assert!(path.starts_with(&folder), "{path:?}");
         }
         let first = paths.launcher_node();
+        // Zeal's and the computer's histories are not in any node's folder.
+        for path in [paths.zeal_history_dir(), paths.machine_history_dir()] {
+            assert!(!path.starts_with(paths.nodes_dir()), "{path:?}");
+            assert!(!path.starts_with(first.history_dir()), "{path:?}");
+        }
+        assert_ne!(node.history_dir(), first.history_dir());
         assert_ne!(node.rpc_cookie_dir(), first.rpc_cookie_dir());
         assert_ne!(node.default_state_dir(), first.default_state_dir());
         assert!(

@@ -1,0 +1,1328 @@
+//! The Recorder's files: each series' rows in three tiers, its `node.json` and its
+//! `runs.jsonl`.
+//!
+//! A series is one node's history, Zeal's or the computer's ([`SeriesFiles`]). Its rows go
+//! to JSON-lines files in its history folder, named by the UTC date of the rows they hold:
+//!
+//! | Tier | File | Rows | Kept |
+//! | --- | --- | --- | --- |
+//! | [`Tier::TenSeconds`] | `10s-YYYY-MM-DD.jsonl` | every row | 2 days |
+//! | [`Tier::Minute`] | `1m-YYYY-MM.jsonl` | the last row of each minute | 31 days |
+//! | [`Tier::TenMinutes`] | `10m-YYYY.jsonl` | the last row of each 10 minutes | 2 years |
+//!
+//! A coarse row's `mx` is the most memory of the rows it stands for.
+//! [`SeriesStore::append`] only buffers. [`SeriesStore::flush`] appends what is buffered, and
+//! [`SeriesStore::close`] also writes the coarse rows still open and syncs the files. A file
+//! goes once every row it can hold is older than its tier keeps ([`prune`]). Over
+//! [`CAP_BYTES`] for every series together, the oldest files go first, a coarser one first
+//! among files that start the same day.
+//!
+//! A row's counters are lifetime totals: `node.json`'s `base`, the totals before the open
+//! run, plus that run's own. `node.json` is replaced through a temporary file and a rename
+//! when a run starts and when it ends, and `runs.jsonl` gets one line per run.
+//!
+//! **After a crash of Zeal**, [`SeriesStore::open`] takes each counter's base as the larger
+//! of `node.json`'s and the newest stored row's. That row already counts the run that was
+//! live, so no counter goes back. The run `node.json` still has open is closed with a
+//! `runs.jsonl` line built from that row and marked `exact: false`. The crash loses the rows
+//! not flushed yet and the coarse rows still open.
+//!
+//! Reading skips a line that does not parse, such as the torn last line of a crash. An
+//! append after a torn line starts on a new line, so the next row is whole.
+
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+use launcher_types::{ExitClass, history::Row};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    clock::civil_from_days,
+    fsutil::write_atomic,
+    paths::{NodePaths, Paths},
+};
+
+/// What the tier files of every series may take together before [`prune`] deletes the
+/// oldest. Eight nodes, Zeal and the computer take about 290 MB at full retention.
+pub const CAP_BYTES: u64 = 1 << 30;
+
+/// The version `node.json` is written with.
+pub const NODE_JSON_VERSION: u32 = 1;
+
+/// How long `runs.jsonl` keeps a run after its end: 2 years, like the coarsest tier.
+pub const RUNS_KEPT_SECS: u64 = 730 * DAY_SECS;
+
+const DAY_SECS: u64 = 86_400;
+
+/// How much of a file's end is read for its last row: many rows' worth.
+const TAIL_BYTES: u64 = 64 * 1024;
+
+/// The coarse tiers, in the order of `SeriesStore::open_rows`.
+const COARSE: [Tier; 2] = [Tier::Minute, Tier::TenMinutes];
+
+/// A resolution of the stored history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tier {
+    /// Every row, a file per UTC day.
+    TenSeconds,
+    /// The last row of each minute, a file per UTC month.
+    Minute,
+    /// The last row of each 10 minutes, a file per UTC year.
+    TenMinutes,
+}
+
+impl Tier {
+    /// Every tier, finest first.
+    pub const ALL: [Self; 3] = [Self::TenSeconds, Self::Minute, Self::TenMinutes];
+
+    /// The seconds between the tier's rows.
+    pub fn step_secs(self) -> u64 {
+        match self {
+            Self::TenSeconds => 10,
+            Self::Minute => 60,
+            Self::TenMinutes => 600,
+        }
+    }
+
+    /// How long the tier keeps a row.
+    pub fn kept_secs(self) -> u64 {
+        match self {
+            Self::TenSeconds => 2 * DAY_SECS,
+            Self::Minute => 31 * DAY_SECS,
+            Self::TenMinutes => 730 * DAY_SECS,
+        }
+    }
+
+    /// The name of the tier's file that holds a row taken at `t`.
+    pub fn file_name(self, t: u64) -> String {
+        format!("{}-{}.jsonl", self.prefix(), self.period(t))
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::TenSeconds => "10s",
+            Self::Minute => "1m",
+            Self::TenMinutes => "10m",
+        }
+    }
+
+    /// The UTC day, month or year of `t` that names the tier's file: `YYYY-MM-DD`, `YYYY-MM`
+    /// or `YYYY`. Periods of one tier sort as text in time order.
+    fn period(self, t: u64) -> String {
+        // Unix seconds over 86,400 is below 2^48, so it fits an i64.
+        let (year, month, day) = civil_from_days((t / DAY_SECS) as i64);
+        match self {
+            Self::TenSeconds => format!("{year:04}-{month:02}-{day:02}"),
+            Self::Minute => format!("{year:04}-{month:02}"),
+            Self::TenMinutes => format!("{year:04}"),
+        }
+    }
+
+    /// The tier and period of a tier file's name; `None` for any other file.
+    fn parse(name: &str) -> Option<(Self, &str)> {
+        let (prefix, period) = name.strip_suffix(".jsonl")?.split_once('-')?;
+        let tier = Self::ALL.into_iter().find(|tier| tier.prefix() == prefix)?;
+        let shape = match tier {
+            Self::TenSeconds => "0000-00-00",
+            Self::Minute => "0000-00",
+            Self::TenMinutes => "0000",
+        };
+        let fits = period.len() == shape.len()
+            && period.bytes().zip(shape.bytes()).all(|(byte, want)| {
+                if want == b'0' {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == want
+                }
+            });
+        fits.then_some((tier, period))
+    }
+
+    /// The day a period starts, as `YYYY-MM-DD`, so the periods of every tier sort together.
+    fn start(self, period: &str) -> String {
+        match self {
+            Self::TenSeconds => period.to_owned(),
+            Self::Minute => format!("{period}-01"),
+            Self::TenMinutes => format!("{period}-01-01"),
+        }
+    }
+
+    /// The tier's row that a row taken at `t` falls in.
+    fn bucket(self, t: u64) -> u64 {
+        t / self.step_secs()
+    }
+}
+
+/// The lifetime counters of a series, as a [`Row`] holds them. `node.json` keeps them under
+/// the row's keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Counters {
+    /// CPU-seconds.
+    #[serde(rename = "c")]
+    pub cpu_secs: f64,
+    /// Bytes read from disk.
+    #[serde(rename = "r")]
+    pub read: u64,
+    /// Bytes written to disk.
+    #[serde(rename = "w")]
+    pub written: u64,
+    /// Bytes received from peers.
+    #[serde(rename = "ni")]
+    pub net_in: u64,
+    /// Bytes sent to peers.
+    #[serde(rename = "no")]
+    pub net_out: u64,
+    /// Seconds a run was live.
+    #[serde(rename = "us")]
+    pub up_secs: u64,
+    /// Requests Zeal sent.
+    #[serde(rename = "rq")]
+    pub zeal_requests: u64,
+}
+
+impl Counters {
+    /// The counters `row` holds; a network counter it lacks is 0.
+    pub fn of_row(row: &Row) -> Self {
+        Self {
+            cpu_secs: row.cpu_secs,
+            read: row.read,
+            written: row.written,
+            net_in: row.net_in.unwrap_or(0),
+            net_out: row.net_out.unwrap_or(0),
+            up_secs: row.up_secs,
+            zeal_requests: row.zeal_requests,
+        }
+        .sane()
+    }
+
+    /// The larger value of each counter.
+    pub fn max(self, other: Self) -> Self {
+        let (a, b) = (self.sane(), other.sane());
+        Self {
+            cpu_secs: a.cpu_secs.max(b.cpu_secs),
+            read: a.read.max(b.read),
+            written: a.written.max(b.written),
+            net_in: a.net_in.max(b.net_in),
+            net_out: a.net_out.max(b.net_out),
+            up_secs: a.up_secs.max(b.up_secs),
+            zeal_requests: a.zeal_requests.max(b.zeal_requests),
+        }
+    }
+
+    /// The sum of each counter, saturating.
+    pub fn plus(self, other: Self) -> Self {
+        let (a, b) = (self.sane(), other.sane());
+        Self {
+            cpu_secs: a.cpu_secs + b.cpu_secs,
+            read: a.read.saturating_add(b.read),
+            written: a.written.saturating_add(b.written),
+            net_in: a.net_in.saturating_add(b.net_in),
+            net_out: a.net_out.saturating_add(b.net_out),
+            up_secs: a.up_secs.saturating_add(b.up_secs),
+            zeal_requests: a.zeal_requests.saturating_add(b.zeal_requests),
+        }
+        .sane()
+    }
+
+    /// What each counter grew by since `before`; 0 where it did not grow.
+    pub fn since(self, before: Self) -> Self {
+        let (a, b) = (self.sane(), before.sane());
+        Self {
+            cpu_secs: (a.cpu_secs - b.cpu_secs).max(0.0),
+            read: a.read.saturating_sub(b.read),
+            written: a.written.saturating_sub(b.written),
+            net_in: a.net_in.saturating_sub(b.net_in),
+            net_out: a.net_out.saturating_sub(b.net_out),
+            up_secs: a.up_secs.saturating_sub(b.up_secs),
+            zeal_requests: a.zeal_requests.saturating_sub(b.zeal_requests),
+        }
+    }
+
+    /// CPU time that is not a finite, non-negative number, which only a damaged file or an
+    /// overflow gives, counts as 0.
+    fn sane(mut self) -> Self {
+        if !(self.cpu_secs.is_finite() && self.cpu_secs >= 0.0) {
+            self.cpu_secs = 0.0;
+        }
+        self
+    }
+}
+
+/// `node.json`: what a series' rows count from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeJson {
+    /// [`NODE_JSON_VERSION`].
+    pub v: u32,
+    /// The lifetime counters before the open run, or all of them when no run is open.
+    #[serde(default)]
+    pub base: Counters,
+    /// The run that was live when the file was written.
+    #[serde(default)]
+    pub open_run: Option<OpenRun>,
+}
+
+impl Default for NodeJson {
+    fn default() -> Self {
+        Self {
+            v: NODE_JSON_VERSION,
+            base: Counters::default(),
+            open_run: None,
+        }
+    }
+}
+
+/// A run that started and has not ended.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OpenRun {
+    /// When it started, in Unix seconds.
+    pub started_at: u64,
+    /// The node's height when it started, when known.
+    #[serde(default)]
+    pub h0: Option<u32>,
+}
+
+/// How the open run ended, for [`SeriesStore::end_run`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClosedRun {
+    /// When it ended, in Unix seconds.
+    pub ended: u64,
+    /// How it ended, when known.
+    pub class: Option<ExitClass>,
+    /// Its exit code, when it had one.
+    pub code: Option<i32>,
+    /// The node's height when it ended, when known.
+    pub h1: Option<u32>,
+    /// What the run added to each lifetime counter.
+    pub totals: Counters,
+    /// Whether the totals come from a reading of the exited run, rather than the last
+    /// reading before its end.
+    pub exact: bool,
+}
+
+/// One line of `runs.jsonl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunRecord {
+    /// When the run started, in Unix seconds.
+    pub started: u64,
+    /// When it ended, or when it was last seen live if Zeal stopped first.
+    pub ended: u64,
+    /// How it ended, when known.
+    #[serde(default)]
+    pub class: Option<ExitClass>,
+    /// Its exit code, when it had one.
+    #[serde(default)]
+    pub code: Option<i32>,
+    /// Its CPU-seconds.
+    pub cpu: f64,
+    /// Its bytes read from disk.
+    pub read: u64,
+    /// Its bytes written to disk.
+    pub written: u64,
+    /// The node's height at the start, when known.
+    #[serde(default)]
+    pub h0: Option<u32>,
+    /// The node's height at the end, when known.
+    #[serde(default)]
+    pub h1: Option<u32>,
+    /// Whether the figures were read after the run ended, rather than taken from the last
+    /// reading before (a run Zeal did not see end, or whose final reading failed).
+    pub exact: bool,
+}
+
+impl RunRecord {
+    /// The counters the line keeps.
+    fn counters(&self) -> Counters {
+        Counters {
+            cpu_secs: self.cpu,
+            read: self.read,
+            written: self.written,
+            ..Counters::default()
+        }
+        .sane()
+    }
+}
+
+/// Where a series keeps its files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeriesFiles {
+    /// The folder of its tier files.
+    pub dir: PathBuf,
+    /// Its `node.json`.
+    pub node_json: PathBuf,
+    /// Its `runs.jsonl`.
+    pub runs_jsonl: PathBuf,
+}
+
+impl SeriesFiles {
+    /// A node's: in its data folder, so they go when it is removed with its data.
+    pub fn node(paths: &NodePaths) -> Self {
+        Self {
+            dir: paths.history_dir(),
+            node_json: paths.node_json(),
+            runs_jsonl: paths.runs_jsonl(),
+        }
+    }
+
+    /// Zeal's own, all in [`Paths::zeal_history_dir`].
+    pub fn zeal(paths: &Paths) -> Self {
+        Self::in_dir(paths.zeal_history_dir())
+    }
+
+    /// The computer's, all in [`Paths::machine_history_dir`].
+    pub fn machine(paths: &Paths) -> Self {
+        Self::in_dir(paths.machine_history_dir())
+    }
+
+    fn in_dir(dir: PathBuf) -> Self {
+        Self {
+            node_json: dir.join("node.json"),
+            runs_jsonl: dir.join("runs.jsonl"),
+            dir,
+        }
+    }
+}
+
+/// One series' files, kept by one writer.
+#[derive(Debug)]
+pub struct SeriesStore {
+    files: SeriesFiles,
+    state: NodeJson,
+    /// Rows not appended yet, as JSON lines, by file.
+    buffered: BTreeMap<PathBuf, Vec<u8>>,
+    /// The newest row of the current minute and of the current 10 minutes, carrying the
+    /// most memory of their rows so far; written when a row of the next one comes.
+    open_rows: [Option<Row>; 2],
+}
+
+impl SeriesStore {
+    /// Opens a series, creating its folder, and recovers from a crash of Zeal: the base is
+    /// each counter's larger value in `node.json` and in the newest stored rows, and a run
+    /// left open is closed with an inexact `runs.jsonl` line, which is returned. Runs that
+    /// ended more than [`RUNS_KEPT_SECS`] before `now` leave `runs.jsonl`.
+    pub fn open(files: SeriesFiles, now: u64) -> io::Result<(Self, Option<RunRecord>)> {
+        fs::create_dir_all(&files.dir)?;
+        let stored = read_node_json(&files.node_json)?;
+        let mut newest = Vec::new();
+        for tier in Tier::ALL {
+            newest.extend(newest_row(&files.dir, tier)?);
+        }
+        // The newest row of the finest tier that has one is the newest the series has.
+        let latest = newest.first().copied();
+        let mut base = newest
+            .iter()
+            .fold(stored.base, |base, row| base.max(Counters::of_row(row)));
+
+        let mut runs: Vec<RunRecord> = read_jsonl(&files.runs_jsonl)?;
+        let mut closed = None;
+        if let Some(open) = stored.open_run {
+            match runs.last() {
+                // Zeal stopped after the run's line and before `node.json`: the line counts.
+                Some(line) if line.started == open.started_at => {
+                    base = base.max(stored.base.plus(line.counters()));
+                }
+                _ => {
+                    let record = close_inexact(open, stored.base, latest);
+                    append_lines(&files.runs_jsonl, &json_line(&record), true)?;
+                    runs.push(record.clone());
+                    closed = Some(record);
+                }
+            }
+        }
+
+        let state = NodeJson {
+            base,
+            ..NodeJson::default()
+        };
+        if state != stored {
+            write_node_json(&files.node_json, &state)?;
+        }
+        prune_runs(&files.runs_jsonl, &runs, now)?;
+        let store = Self {
+            files,
+            state,
+            buffered: BTreeMap::new(),
+            open_rows: [None, None],
+        };
+        Ok((store, closed))
+    }
+
+    /// The series' files.
+    pub fn files(&self) -> &SeriesFiles {
+        &self.files
+    }
+
+    /// The lifetime counters before the open run, or all of them when no run is open.
+    pub fn base(&self) -> Counters {
+        self.state.base
+    }
+
+    /// The open run, if any.
+    pub fn open_run(&self) -> Option<OpenRun> {
+        self.state.open_run
+    }
+
+    /// Buffers `row` for each tier it belongs to. Nothing reaches the disk before
+    /// [`flush`](Self::flush) or [`close`](Self::close).
+    pub fn append(&mut self, row: &Row) {
+        self.buffer(Tier::TenSeconds, row);
+        for (index, tier) in COARSE.into_iter().enumerate() {
+            let slot = &mut self.open_rows[index];
+            match slot {
+                Some(open) if tier.bucket(open.t) == tier.bucket(row.t) => {
+                    *open = Row {
+                        rss_max: open.rss_max.max(row.rss_max),
+                        ..*row
+                    };
+                }
+                _ => {
+                    if let Some(done) = slot.replace(*row) {
+                        self.buffer(tier, &done);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Appends the buffered rows to their files. A file that fails keeps none of its
+    /// buffered rows; the first error is returned after every file was tried.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.write_out(false)
+    }
+
+    /// Writes the coarse rows still open, appends every buffered row and syncs the files,
+    /// for a clean shutdown.
+    pub fn close(mut self) -> io::Result<()> {
+        for (index, tier) in COARSE.into_iter().enumerate() {
+            if let Some(open) = self.open_rows[index].take() {
+                self.buffer(tier, &open);
+            }
+        }
+        self.write_out(true)
+    }
+
+    /// Notes that a run started. `node.json` keeps it open until [`end_run`](Self::end_run),
+    /// so after a crash of Zeal the next [`open`](Self::open) closes it.
+    pub fn start_run(&mut self, run: OpenRun) -> io::Result<()> {
+        let mut state = self.state.clone();
+        state.open_run = Some(run);
+        write_node_json(&self.files.node_json, &state)?;
+        self.state = state;
+        Ok(())
+    }
+
+    /// Notes that the open run ended: appends its `runs.jsonl` line, then adds its totals to
+    /// the base in `node.json`. Returns the line.
+    pub fn end_run(&mut self, closed: ClosedRun) -> io::Result<RunRecord> {
+        let open = self.state.open_run;
+        let totals = closed.totals.sane();
+        let record = RunRecord {
+            started: open.map_or(closed.ended, |open| open.started_at),
+            ended: closed.ended,
+            class: closed.class,
+            code: closed.code,
+            cpu: totals.cpu_secs,
+            read: totals.read,
+            written: totals.written,
+            h0: open.and_then(|open| open.h0),
+            h1: closed.h1,
+            exact: closed.exact,
+        };
+        append_lines(&self.files.runs_jsonl, &json_line(&record), true)?;
+        // From here the line counts, even if `node.json` cannot be written: the next `open`
+        // finds it.
+        self.state.base = self.state.base.plus(totals);
+        self.state.open_run = None;
+        write_node_json(&self.files.node_json, &self.state)?;
+        Ok(record)
+    }
+
+    fn buffer(&mut self, tier: Tier, row: &Row) {
+        let path = self.files.dir.join(tier.file_name(row.t));
+        self.buffered
+            .entry(path)
+            .or_default()
+            .extend_from_slice(&json_line(row));
+    }
+
+    fn write_out(&mut self, sync: bool) -> io::Result<()> {
+        let mut result = Ok(());
+        for (path, lines) in std::mem::take(&mut self.buffered) {
+            if let Err(err) = append_lines(&path, &lines, sync)
+                && result.is_ok()
+            {
+                result = Err(err);
+            }
+        }
+        result
+    }
+}
+
+/// The line that closes `open` when Zeal did not see it end: up to `latest`, the newest
+/// stored row, counted from `base`, the counters before the run.
+fn close_inexact(open: OpenRun, base: Counters, latest: Option<Row>) -> RunRecord {
+    // A row from before the run counts nothing of it: its counters are at most the base.
+    let totals = latest.map_or_else(Counters::default, |row| Counters::of_row(&row).since(base));
+    let during = latest.filter(|row| row.up && row.t >= open.started_at);
+    RunRecord {
+        started: open.started_at,
+        ended: during.map_or(open.started_at, |row| row.t),
+        class: None,
+        code: None,
+        cpu: totals.cpu_secs,
+        read: totals.read,
+        written: totals.written,
+        h0: open.h0,
+        h1: during.and_then(|row| row.height),
+        exact: false,
+    }
+}
+
+/// Rewrites `runs.jsonl` without the runs that ended more than [`RUNS_KEPT_SECS`] before
+/// `now`, when its oldest is one of them.
+fn prune_runs(path: &Path, runs: &[RunRecord], now: u64) -> io::Result<()> {
+    let cutoff = now.saturating_sub(RUNS_KEPT_SECS);
+    if !runs.first().is_some_and(|run| run.ended < cutoff) {
+        return Ok(());
+    }
+    let kept: Vec<u8> = runs
+        .iter()
+        .filter(|run| run.ended >= cutoff)
+        .flat_map(json_line)
+        .collect();
+    write_atomic(path, &kept)
+}
+
+/// `value` as one JSON line.
+fn json_line(value: &impl Serialize) -> Vec<u8> {
+    let mut line = serde_json::to_vec(value)
+        .expect("the store's records hold only numbers, booleans, options and unit enums, which serialize without error");
+    line.push(b'\n');
+    line
+}
+
+fn read_node_json(path: &Path) -> io::Result<NodeJson> {
+    let bytes = match fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(NodeJson::default()),
+        other => other?,
+    };
+    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+        tracing::warn!(
+            %err,
+            path = %path.display(),
+            "could not read a history's node.json; its counters start from the stored rows"
+        );
+        NodeJson::default()
+    }))
+}
+
+/// Replaces `node.json` through a temporary file and a rename, so a crash leaves the old
+/// file or the new one, never a torn one.
+fn write_node_json(path: &Path, state: &NodeJson) -> io::Result<()> {
+    write_atomic(path, &json_line(state))
+}
+
+/// Appends `lines`, whole JSON lines, to `path`, creating it. After a torn last line it
+/// starts a new line first, so the torn piece stays a line of its own that reading skips.
+fn append_lines(path: &Path, lines: &[u8], sync: bool) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)?;
+    if let Some(last) = file.metadata()?.len().checked_sub(1) {
+        let mut byte = [0];
+        file.seek(SeekFrom::Start(last))?;
+        file.read_exact(&mut byte)?;
+        if byte != *b"\n" {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(lines)?;
+    if sync {
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
+/// Every line of `path` that parses as a `T`, in order; a missing file has none. A line that
+/// does not parse, such as the torn last line a crash leaves, is skipped.
+pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> io::Result<Vec<T>> {
+    let bytes = match fs::read(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    Ok(bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect())
+}
+
+/// The rows of a tier file, in the order they were stored; see [`read_jsonl`].
+pub fn read_rows(path: &Path) -> io::Result<Vec<Row>> {
+    read_jsonl(path)
+}
+
+/// The last line of `path` that parses as a `T`, read from the file's end.
+fn last_jsonl<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let mut file = File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut tail)?;
+    let mut lines: Vec<&[u8]> = tail.split(|byte| *byte == b'\n').collect();
+    if start > 0 {
+        // The tail starts inside a line.
+        lines.remove(0);
+    }
+    Ok(lines
+        .into_iter()
+        .rev()
+        .find_map(|line| serde_json::from_slice(line).ok()))
+}
+
+/// A tier's files in `dir`, oldest first; a missing folder has none.
+pub fn tier_files(dir: &Path, tier: Tier) -> io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other?,
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(Tier::parse)
+            .is_some_and(|(found, _)| found == tier)
+        {
+            files.push(entry.path());
+        }
+    }
+    // Names of one tier differ only in their period, which sorts as text in time order.
+    files.sort();
+    Ok(files)
+}
+
+/// The newest row of a tier in `dir`: the last whole row of its newest file that has one.
+pub fn newest_row(dir: &Path, tier: Tier) -> io::Result<Option<Row>> {
+    for path in tier_files(dir, tier)?.into_iter().rev() {
+        if let Some(row) = last_jsonl(&path)? {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
+/// What [`prune`] did.
+#[derive(Debug, Default)]
+pub struct Pruned {
+    /// The files it deleted, in the order it deleted them.
+    pub removed: Vec<PathBuf>,
+    /// The folders it could not list and the files it could not delete.
+    pub failed: Vec<(PathBuf, io::Error)>,
+}
+
+/// Deletes the tier files in `dirs`, one folder per series, that hold only rows older than
+/// their tier keeps at `now`. Then, while the tier files of all of them take more than `cap`
+/// bytes, it deletes the oldest: by the day their period starts, the coarser tier first on
+/// the same day. The newest file of each tier of each series stays, since rows go to it.
+/// Other files are left alone.
+pub fn prune(dirs: &[PathBuf], now: u64, cap: u64) -> Pruned {
+    struct Found {
+        series: usize,
+        tier: Tier,
+        period: String,
+        path: PathBuf,
+        len: u64,
+    }
+
+    let mut pruned = Pruned::default();
+    let mut files = Vec::new();
+    for (series, dir) in dirs.iter().enumerate() {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                pruned.failed.push((dir.clone(), err));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    pruned.failed.push((dir.clone(), err));
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let Some((tier, period)) = name.to_str().and_then(Tier::parse) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                // Gone since the listing.
+                continue;
+            };
+            if meta.is_file() {
+                files.push(Found {
+                    series,
+                    tier,
+                    period: period.to_owned(),
+                    path: entry.path(),
+                    len: meta.len(),
+                });
+            }
+        }
+    }
+
+    files.retain(|file| {
+        let cutoff = file.tier.period(now.saturating_sub(file.tier.kept_secs()));
+        let expired = file.period < cutoff;
+        !(expired && remove(&file.path, &mut pruned))
+    });
+
+    let mut total = files
+        .iter()
+        .fold(0u64, |total, file| total.saturating_add(file.len));
+    if total <= cap {
+        return pruned;
+    }
+    let mut newest: HashMap<(usize, Tier), &str> = HashMap::new();
+    for file in &files {
+        let period = newest.entry((file.series, file.tier)).or_default();
+        *period = (*period).max(file.period.as_str());
+    }
+    let mut oldest_first: Vec<&Found> = files
+        .iter()
+        .filter(|file| newest.get(&(file.series, file.tier)) != Some(&file.period.as_str()))
+        .collect();
+    oldest_first.sort_by_cached_key(|file| {
+        (
+            file.tier.start(&file.period),
+            Reverse(file.tier.step_secs()),
+            file.series,
+        )
+    });
+    for file in oldest_first {
+        if total <= cap {
+            break;
+        }
+        if remove(&file.path, &mut pruned) {
+            total = total.saturating_sub(file.len);
+        }
+    }
+    pruned
+}
+
+/// Deletes `path` for [`prune`]; whether it is gone.
+fn remove(path: &Path, pruned: &mut Pruned) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            pruned.removed.push(path.to_path_buf());
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+        Err(err) => {
+            pruned.failed.push((path.to_path_buf(), err));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-31 23:58:00 UTC.
+    const NEW_YEARS_EVE: u64 = 1_798_761_480;
+    /// 2026-12-09 12:00:00 UTC.
+    const DEC_9: u64 = 1_796_817_600;
+
+    /// A live row at `t` with counters that grow with it.
+    fn row(t: u64) -> Row {
+        let since = t.saturating_sub(NEW_YEARS_EVE - DAY_SECS);
+        Row {
+            t,
+            up: true,
+            height: Some(1_000),
+            headers: Some(1_000),
+            peers: Some(8),
+            cpu_secs: 100.0 + since as f64 / 2.0, // `since` is below 2^53: exact
+            rss: 500,
+            rss_max: 500,
+            read: 1_000 + since,
+            written: 2_000 + 3 * since,
+            net_in: Some(10 * since),
+            net_out: Some(20 * since),
+            up_secs: since,
+            data: Some(1 << 30),
+            fds: Some(64),
+            threads: Some(12),
+            zeal_requests: since / 5,
+            estimated_height: Some(1_000),
+        }
+    }
+
+    fn open(files: &SeriesFiles, now: u64) -> (SeriesStore, Option<RunRecord>) {
+        SeriesStore::open(files.clone(), now).expect("the series opens in a temporary folder")
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("the folder lists")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .into_string()
+                    .expect("ASCII names")
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_torn_last_line_is_skipped() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::in_dir(root.path().join("history"));
+        let (mut store, _) = open(&files, NEW_YEARS_EVE);
+        let rows: Vec<Row> = (0..4).map(|i| row(NEW_YEARS_EVE + 10 * i)).collect();
+        for row in &rows {
+            store.append(row);
+        }
+        store.flush().expect("the rows are appended");
+        let path = files.dir.join(Tier::TenSeconds.file_name(NEW_YEARS_EVE));
+        // Zeal crashed in the middle of the next row.
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("the tier file exists");
+        file.write_all(br#"{"t":1798761520,"up":tr"#)
+            .expect("a torn row");
+        drop(file);
+        drop(store);
+
+        assert_eq!(read_rows(&path).expect("the file reads"), rows);
+        assert_eq!(
+            newest_row(&files.dir, Tier::TenSeconds).expect("the folder reads"),
+            Some(rows[3])
+        );
+
+        // After the restart, the next row starts on a line of its own.
+        let (mut store, closed) = open(&files, NEW_YEARS_EVE);
+        assert_eq!(closed, None);
+        assert_eq!(store.base(), Counters::of_row(&rows[3]));
+        let next = row(NEW_YEARS_EVE + 50);
+        store.append(&next);
+        store.flush().expect("the row is appended");
+        let mut want = rows.clone();
+        want.push(next);
+        assert_eq!(read_rows(&path).expect("the file reads"), want);
+        let text = fs::read_to_string(&path).expect("the file reads");
+        assert_eq!(text.lines().count(), 6, "{text}");
+
+        // A torn `runs.jsonl` line is skipped too.
+        fs::write(&files.runs_jsonl, b"{\"started\":1,\"ended\":2,\"cp").expect("a torn line");
+        assert_eq!(
+            read_jsonl::<RunRecord>(&files.runs_jsonl).expect("the file reads"),
+            []
+        );
+    }
+
+    #[test]
+    fn recovery_never_lowers_a_counter() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::in_dir(root.path().join("history"));
+        let (mut store, _) = open(&files, NEW_YEARS_EVE);
+        let newest = row(NEW_YEARS_EVE + 600);
+        store.append(&row(NEW_YEARS_EVE));
+        store.append(&newest);
+        store.flush().expect("the rows are appended");
+        drop(store);
+
+        // `node.json` is ahead in some counters (a run's final reading counted more than the
+        // last row that reached the disk), and behind in others.
+        let rows = Counters::of_row(&newest);
+        let ahead = Counters {
+            cpu_secs: rows.cpu_secs + 7.5,
+            read: rows.read - 1,
+            written: rows.written + 4_096,
+            net_in: 0,
+            net_out: rows.net_out + 1,
+            up_secs: rows.up_secs - 60,
+            zeal_requests: rows.zeal_requests,
+        };
+        write_node_json(
+            &files.node_json,
+            &NodeJson {
+                base: ahead,
+                ..NodeJson::default()
+            },
+        )
+        .expect("node.json is written");
+
+        let (store, closed) = open(&files, NEW_YEARS_EVE + 700);
+        assert_eq!(closed, None);
+        let want = Counters {
+            cpu_secs: ahead.cpu_secs,
+            read: rows.read,
+            written: ahead.written,
+            net_in: rows.net_in,
+            net_out: ahead.net_out,
+            up_secs: rows.up_secs,
+            zeal_requests: rows.zeal_requests,
+        };
+        assert_eq!(store.base(), want);
+        let stored: NodeJson = serde_json::from_slice(&fs::read(&files.node_json).expect("read"))
+            .expect("node.json parses");
+        assert_eq!(stored.base, want, "the recovered base is kept");
+        drop(store);
+
+        // With the 10 s files gone (Zeal was closed for days), the coarse tiers still hold
+        // what the series counted.
+        let (mut store, _) = open(&files, NEW_YEARS_EVE + 700);
+        let later = row(NEW_YEARS_EVE + 2 * DAY_SECS);
+        store.append(&later);
+        store.close().expect("the rows are written");
+        fs::write(&files.node_json, b"not json").expect("a damaged node.json");
+        for path in tier_files(&files.dir, Tier::TenSeconds).expect("the folder lists") {
+            fs::remove_file(path).expect("the 10 s file goes");
+        }
+        let (store, _) = open(&files, NEW_YEARS_EVE + 3 * DAY_SECS);
+        assert_eq!(store.base(), Counters::of_row(&later));
+    }
+
+    #[test]
+    fn an_open_run_is_closed_inexact_at_start() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::node(
+            &Paths::under(root.path())
+                .node_folder(&launcher_types::NodeId::new("zebrad-mainnet").expect("an id")),
+        );
+        let (mut store, _) = open(&files, NEW_YEARS_EVE);
+        assert_eq!(store.files(), &files);
+
+        // A first run that Zeal saw end.
+        let first_totals = Counters {
+            cpu_secs: 10.0,
+            read: 1_000,
+            written: 2_000,
+            up_secs: 60,
+            ..Counters::default()
+        };
+        store
+            .start_run(OpenRun {
+                started_at: NEW_YEARS_EVE - 120,
+                h0: Some(10),
+            })
+            .expect("the run opens");
+        let first = store
+            .end_run(ClosedRun {
+                ended: NEW_YEARS_EVE - 60,
+                class: Some(ExitClass::Clean),
+                code: Some(0),
+                h1: Some(20),
+                totals: first_totals,
+                exact: true,
+            })
+            .expect("the run closes");
+        assert_eq!(store.base(), first_totals);
+
+        // A second run, live when Zeal crashed.
+        let started_at = NEW_YEARS_EVE;
+        store
+            .start_run(OpenRun {
+                started_at,
+                h0: Some(20),
+            })
+            .expect("the run opens");
+        let mut last = row(started_at);
+        for i in 1..=6 {
+            last = Row {
+                t: started_at + 10 * i,
+                height: Some(20 + 5 * u32::try_from(i).expect("i is at most 6")),
+                cpu_secs: first_totals.cpu_secs + 2.0 * i as f64, // i ≤ 6: exact
+                read: first_totals.read + 100 * i,
+                written: first_totals.written + 300 * i,
+                ..last
+            };
+            store.append(&last);
+        }
+        store.flush().expect("the rows are appended");
+        drop(store);
+
+        let (store, closed) = open(&files, started_at + 600);
+        let want = RunRecord {
+            started: started_at,
+            ended: last.t,
+            class: None,
+            code: None,
+            cpu: 12.0,
+            read: 600,
+            written: 1_800,
+            h0: Some(20),
+            h1: Some(50),
+            exact: false,
+        };
+        assert_eq!(closed.as_ref(), Some(&want));
+        assert_eq!(store.open_run(), None);
+        assert_eq!(store.base(), first_totals.max(Counters::of_row(&last)));
+        assert_eq!(
+            read_jsonl::<RunRecord>(&files.runs_jsonl).expect("runs.jsonl reads"),
+            [first.clone(), want.clone()]
+        );
+        drop(store);
+
+        // A second start finds nothing open.
+        let (_, closed) = open(&files, started_at + 700);
+        assert_eq!(closed, None);
+        assert_eq!(
+            read_jsonl::<RunRecord>(&files.runs_jsonl)
+                .expect("runs.jsonl reads")
+                .len(),
+            2
+        );
+
+        // Zeal stopped after a run's line and before node.json: the line is not doubled, and
+        // its totals count.
+        let base = Counters::of_row(&last);
+        let third = RunRecord {
+            started: started_at + 800,
+            ended: started_at + 900,
+            exact: true,
+            cpu: 50.0,
+            ..want.clone()
+        };
+        append_lines(&files.runs_jsonl, &json_line(&third), false).expect("the line");
+        write_node_json(
+            &files.node_json,
+            &NodeJson {
+                base,
+                open_run: Some(OpenRun {
+                    started_at: third.started,
+                    h0: None,
+                }),
+                ..NodeJson::default()
+            },
+        )
+        .expect("node.json is written");
+        let (store, closed) = open(&files, started_at + 1_000);
+        assert_eq!(closed, None);
+        assert_eq!(store.base().cpu_secs, base.cpu_secs + 50.0);
+        assert_eq!(
+            read_jsonl::<RunRecord>(&files.runs_jsonl)
+                .expect("runs.jsonl reads")
+                .len(),
+            3
+        );
+
+        // Two years after its end, a run leaves runs.jsonl.
+        drop(store);
+        let (_, _) = open(&files, first.ended + RUNS_KEPT_SECS + 1);
+        assert_eq!(
+            read_jsonl::<RunRecord>(&files.runs_jsonl).expect("runs.jsonl reads"),
+            [want, third,]
+        );
+    }
+
+    #[test]
+    fn tiers_roll_by_day_month_and_year() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::in_dir(root.path().join("history"));
+        let (mut store, _) = open(&files, NEW_YEARS_EVE);
+        // 23:58:00 to 00:01:00, every 10 s, with a memory peak at 23:58:20.
+        let rows: Vec<Row> = (0..=18)
+            .map(|i| {
+                let mut row = row(NEW_YEARS_EVE + 10 * i);
+                if i == 2 {
+                    row.rss_max = 9_999;
+                }
+                row
+            })
+            .collect();
+        for row in &rows {
+            store.append(row);
+        }
+        store.flush().expect("the rows are appended");
+        let read = |name: &str| read_rows(&files.dir.join(name)).expect("the file reads");
+        let peaked = |row: Row| Row {
+            rss_max: 9_999,
+            ..row
+        };
+
+        assert_eq!(read("10s-2026-12-31.jsonl"), rows[..12]);
+        assert_eq!(read("10s-2027-01-01.jsonl"), rows[12..]);
+        // A coarse row is the last row of its minute, with the most memory of the minute.
+        assert_eq!(read("1m-2026-12.jsonl"), [peaked(rows[5]), rows[11]]);
+        // The minute from 00:01:00 is still open, and so are the 10 minutes from 00:00.
+        assert_eq!(read("1m-2027-01.jsonl"), [rows[17]]);
+        assert_eq!(read("10m-2026.jsonl"), [peaked(rows[11])]);
+        assert!(!files.dir.join("10m-2027.jsonl").exists());
+
+        // Closing writes the rows still open.
+        store.close().expect("the store closes");
+        assert_eq!(read("1m-2027-01.jsonl"), [rows[17], rows[18]]);
+        assert_eq!(read("10m-2027.jsonl"), [rows[18]]);
+        assert_eq!(
+            names(&files.dir),
+            [
+                "10m-2026.jsonl",
+                "10m-2027.jsonl",
+                "10s-2026-12-31.jsonl",
+                "10s-2027-01-01.jsonl",
+                "1m-2026-12.jsonl",
+                "1m-2027-01.jsonl",
+            ]
+        );
+        assert_eq!(
+            tier_files(&files.dir, Tier::Minute).expect("the folder lists"),
+            [
+                files.dir.join("1m-2026-12.jsonl"),
+                files.dir.join("1m-2027-01.jsonl")
+            ]
+        );
+    }
+
+    #[test]
+    fn retention_and_the_cap_delete_the_oldest_coarse_files_first() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let make = |dir: &Path, name: &str| {
+            fs::create_dir_all(dir).expect("the folder");
+            fs::write(dir.join(name), [b'x'; 100]).expect("a 100 B file");
+        };
+        for name in [
+            "10s-2026-12-05.jsonl",
+            "10s-2026-12-07.jsonl",
+            "10s-2026-12-08.jsonl",
+            "10s-2026-12-09.jsonl",
+            "1m-2026-10.jsonl",
+            "1m-2026-11.jsonl",
+            "1m-2026-12.jsonl",
+            "10m-2023.jsonl",
+            "10m-2024.jsonl",
+            "10m-2025.jsonl",
+            "10m-2026.jsonl",
+            // Not tier files.
+            "10s-2026-12.jsonl",
+            "notes.txt",
+            "runs.jsonl",
+        ] {
+            make(&a, name);
+        }
+        for name in [
+            "10m-2025.jsonl",
+            "10m-2026.jsonl",
+            "1m-2026-12.jsonl",
+            "10s-2026-12-09.jsonl",
+        ] {
+            make(&b, name);
+        }
+        let dirs = [a.clone(), b.clone(), root.path().join("missing")];
+        let removed = |pruned: Pruned| {
+            assert!(pruned.failed.is_empty(), "{:?}", pruned.failed);
+            pruned.removed
+        };
+
+        // Each tier keeps what is younger than its time at noon on 9 December 2026: 2 days,
+        // 31 days and 2 years.
+        let mut expired = removed(prune(&dirs, DEC_9, CAP_BYTES));
+        expired.sort();
+        assert_eq!(
+            expired,
+            [
+                a.join("10m-2023.jsonl"),
+                a.join("10s-2026-12-05.jsonl"),
+                a.join("1m-2026-10.jsonl"),
+            ]
+        );
+
+        // 12 tier files of 100 B are left. Under a cap of 900 B, the 3 oldest go: the
+        // coarse files of past years, in either series.
+        assert_eq!(
+            removed(prune(&dirs, DEC_9, 900)),
+            [
+                a.join("10m-2024.jsonl"),
+                a.join("10m-2025.jsonl"),
+                b.join("10m-2025.jsonl"),
+            ]
+        );
+        assert!(removed(prune(&dirs, DEC_9, 900)).is_empty());
+
+        // Under no room at all, the rest go oldest first, but never the newest file of a
+        // tier, which rows go to, nor a file that is not a tier's.
+        assert_eq!(
+            removed(prune(&dirs, DEC_9, 0)),
+            [
+                a.join("1m-2026-11.jsonl"),
+                a.join("10s-2026-12-07.jsonl"),
+                a.join("10s-2026-12-08.jsonl"),
+            ]
+        );
+        assert_eq!(
+            names(&a),
+            [
+                "10m-2026.jsonl",
+                "10s-2026-12-09.jsonl",
+                "10s-2026-12.jsonl",
+                "1m-2026-12.jsonl",
+                "notes.txt",
+                "runs.jsonl",
+            ]
+        );
+        assert_eq!(
+            names(&b),
+            ["10m-2026.jsonl", "10s-2026-12-09.jsonl", "1m-2026-12.jsonl"]
+        );
+    }
+
+    #[test]
+    fn node_json_is_replaced_through_a_temporary_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::in_dir(root.path().join("history"));
+        let (mut store, _) = open(&files, NEW_YEARS_EVE);
+        let run = OpenRun {
+            started_at: NEW_YEARS_EVE,
+            h0: None,
+        };
+        store.start_run(run).expect("the run opens");
+        // A second name for the file as it is now: rewriting the file in place would change
+        // what it holds too, while a rename leaves it alone.
+        let before = root.path().join("before.json");
+        fs::hard_link(&files.node_json, &before).expect("a hard link");
+
+        store
+            .end_run(ClosedRun {
+                ended: NEW_YEARS_EVE + 60,
+                class: None,
+                code: None,
+                h1: None,
+                totals: Counters {
+                    cpu_secs: 1.5,
+                    ..Counters::default()
+                },
+                exact: true,
+            })
+            .expect("the run closes");
+
+        let read = |path: &Path| -> NodeJson {
+            serde_json::from_slice(&fs::read(path).expect("the file reads"))
+                .expect("node.json parses")
+        };
+        assert_eq!(read(&before).open_run, Some(run));
+        let now = read(&files.node_json);
+        assert_eq!(now.open_run, None);
+        assert_eq!(now.base.cpu_secs, 1.5);
+        assert_eq!(now.v, NODE_JSON_VERSION);
+        // No temporary file is left beside it.
+        assert_eq!(names(&files.dir), ["node.json", "runs.jsonl"]);
+    }
+}

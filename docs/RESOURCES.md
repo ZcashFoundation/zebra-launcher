@@ -83,7 +83,8 @@ Non-goals:
   [Zeal's own row](#zeals-own-row), but nothing shows it yet: they count under "Other
   programs".
 - **History across launcher restarts.** Histories stay in the UI's memory for 4 h, like
-  statistics and metrics (open question 1).
+  statistics and metrics. The [history on disk](#history-on-disk) is built, but nothing
+  records into it yet.
 
 ## What is measured
 
@@ -371,6 +372,8 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
+| `recorder.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk): `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, and the readers `read_rows`, `tier_files` and `newest_row`. |
+| `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
 reuses the image-name code in `executable_of`, the extraction lands first, as a pure-move
@@ -692,6 +695,52 @@ impl MachineSampler {
   runtime starts, and a drop when the probe's sender or the samples' receivers are gone. A
   slow read now delays every node's next tick, never piling reads up; a failing read stays
   that node's.
+
+### History on disk
+
+`recorder/store.rs` keeps the history of each node, of Zeal and of the computer on disk, as
+`launcher_types::history::Row`s. A row's counters are lifetime totals, so what was used over
+any window is one row minus another. Nothing records into it yet: the recorder thread, a
+row every 10 s for every series, comes next, and the UI's histories stay in its memory until
+then.
+
+| Series | Folder | `node.json` and `runs.jsonl` |
+| --- | --- | --- |
+| A node | `<node data>/history/` (`NodePaths::history_dir`) | beside the folder (`NodePaths::node_json`, `runs_jsonl`), so all of it goes when the node is removed with its data |
+| Zeal | `<data>/zeal/history/` (`Paths::zeal_history_dir`) | in the folder |
+| The computer | `<data>/zeal/machine/` (`Paths::machine_history_dir`) | in the folder |
+
+| Tier | File (UTC dates) | Rows | Kept |
+| --- | --- | --- | --- |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 170 B | 2 days |
+| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute; `mx` is the most memory of the minute's rows | 31 days |
+| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
+
+- **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
+  write, opening and closing the file, so no handle stays open on a node's folder.
+  `close` also writes the coarse rows of the minute and the 10 minutes still open, and
+  syncs the files. A file whose write fails loses its buffered rows, and the error goes to
+  the caller.
+- **Bounds.** A file goes once every row it can hold is older than its tier keeps
+  (`prune`). About 29 MB per series at full retention, 290 MB for 8 nodes, Zeal and the
+  computer. Over `CAP_BYTES` (1 GiB) for every series together, `prune` deletes the oldest
+  files first, by the day their period starts and a coarser tier first on the same day, but
+  never the newest file of a tier, which rows go to. Only file names of a tier's shape are
+  touched.
+- **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null}`: the
+  lifetime counters before the open run (under the row's keys), and the run while it is
+  live. It is replaced through a temporary file and a rename when a run starts and when it
+  ends.
+- **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
+  class and code, CPU-seconds, bytes read and written, heights at the start and the end,
+  and `exact`. Runs leave it 2 years after their end.
+- **Torn lines.** Reading skips a line that does not parse, such as the torn last line of
+  a crash. An append after a torn line starts a new line, so the next row is whole.
+- **After a crash of Zeal.** `SeriesStore::open` takes each counter's base as the larger of
+  `node.json`'s and the newest stored row's. That row already counts the run that was live,
+  so no counter goes back. A run `node.json` still holds open is closed with a line built
+  from that row and marked `exact: false`, unless its line was written before the crash.
+  The crash loses the rows not flushed yet and the coarse rows still open.
 
 ## Types
 
@@ -2119,9 +2168,9 @@ Through every phase:
 
 ## Open questions
 
-1. **Disk history.** Should Zeal persist a coarse disk history (say every 10 minutes for
-   30 days) so a "disk fills in N days" projection can work? That breaks "nothing is
-   persisted".
+1. **Disk history.** Answered: Zeal keeps a row every 10 minutes for 2 years
+   ([History on disk](#history-on-disk)), with each node's state size in it. The "disk
+   fills in N days" projection is still to be designed.
 2. **Zeal's own use.** Answered: Zeal gets a row of its own, which the hub measures
    ([Zeal's own row](#zeals-own-row)); the UI does not show it yet.
 3. **Exit classes.** Add `ExitClass::DiskFull` (from "No space left on device" or "There is
