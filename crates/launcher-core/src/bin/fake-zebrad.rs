@@ -72,6 +72,11 @@
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
 //! calls fail with the JSON-RPC error code in
 //! `FAKE_ZEBRAD_DEPRECATION_ERROR_CODE` (default `-32000`).
+//! `FAKE_ZEBRAD_NO_TIP_ANSWERS=N` makes the fake answer as zebrad 7.0.0 does
+//! before its state has a block, until its tip comes with its `N + 1`th
+//! `getblockchaininfo`: that gives height 0, the genesis hash and an
+//! estimated height of 0, and `getdeprecationinfo` dates the end of support
+//! from the highest checkpoint (see [`end_of_service`]).
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
@@ -1018,7 +1023,11 @@ async fn handle_rpc(body: &[u8]) -> Value {
             if method == "getblockhash" {
                 return block_hash_answer(id, request.get("params"));
             }
-            json!({ "jsonrpc": "2.0", "id": id, "result": canned(method) })
+            let result = match canned(method) {
+                info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
+                result => result,
+            };
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
         None => {
             UNKNOWN.fetch_add(1, Ordering::Relaxed);
@@ -1083,16 +1092,32 @@ fn getinfo_errors() -> (String, u64) {
 /// When the fake was first asked its end of support, in Unix seconds; 0 before then.
 static EOS_ASKED_AT: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the fake has its tip: from its `FAKE_ZEBRAD_NO_TIP_ANSWERS + 1`th `getblockchaininfo`
+/// on, that call included (it is counted as it arrives); from the start without the variable.
+fn has_tip() -> bool {
+    let no_tip_answers = env_u64("FAKE_ZEBRAD_NO_TIP_ANSWERS", 0);
+    // The count of `getblockchaininfo`, first in `METHODS`.
+    no_tip_answers == 0 || CALL_COUNTS[0].load(Ordering::Relaxed) > no_tip_answers
+}
+
 /// `getdeprecationinfo`'s `end_of_service`, dated the way zebrad 7.0.0 dates it: from its own
 /// tip ([`chain::TIP`]), the time of the first ask plus the target spacing of the blocks after
 /// the tip up to the end of support, less a day (zebrad's
 /// `END_OF_SERVICE_ESTIMATE_SAFETY_MARGIN`). Later asks give the same date, as zebrad does while
-/// its tip keeps pace with the clock, so a test can compare two answers.
+/// its tip keeps pace with the clock, so a test can compare two answers. Before the fake has
+/// its tip ([`has_tip`]) the date is counted from its highest checkpoint, 2,900,000, as zebrad
+/// counts it before its state has a block.
 fn end_of_service() -> Value {
     const HEIGHT: u64 = 3_706_000;
     // 1,043,404 blocks up to 3,543,404 at 75 s, then 162,596 blocks from NU7 at 25 s.
     const TIP_TO_HEIGHT_SECS: u64 = 1_043_404 * 75 + 162_596 * 25;
+    // From the highest checkpoint: 643,404 blocks at 75 s, then the same 162,596 at 25 s.
+    const CHECKPOINT_TO_HEIGHT_SECS: u64 = 643_404 * 75 + 162_596 * 25;
     const MARGIN_SECS: u64 = 24 * 60 * 60;
+    let to_height = match has_tip() {
+        true => TIP_TO_HEIGHT_SECS,
+        false => CHECKPOINT_TO_HEIGHT_SECS,
+    };
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |now| now.as_secs());
@@ -1103,8 +1128,25 @@ fn end_of_service() -> Value {
     };
     json!({
         "block_height": HEIGHT,
-        "estimated_time": asked_at.saturating_add(TIP_TO_HEIGHT_SECS).saturating_sub(MARGIN_SECS),
+        "estimated_time": asked_at.saturating_add(to_height).saturating_sub(MARGIN_SECS),
     })
+}
+
+/// `getblockchaininfo` as zebrad 7.0.0 answers it before its state has a block: height 0 with
+/// the Mainnet genesis hash, and an estimated height of 0, which it can estimate only from a
+/// tip.
+fn without_a_tip(mut info: Value) -> Value {
+    const GENESIS: &str = "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08";
+    for (key, value) in [
+        ("blocks", json!(0)),
+        ("headers", json!(0)),
+        ("estimatedheight", json!(0)),
+        ("verificationprogress", json!(0.0)),
+        ("bestblockhash", json!(GENESIS)),
+    ] {
+        info[key] = value;
+    }
+    info
 }
 
 /// zebrad-shaped responses, trimmed to a plausible subset of fields.
