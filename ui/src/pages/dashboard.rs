@@ -16,7 +16,9 @@ mod tiles;
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, Phase, eos_within};
+use launcher_types::{
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, PeerInfo, Phase, eos_within,
+};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -156,62 +158,117 @@ pub(crate) fn asks_for_peers(tab: Tab, shown: bool, phase: &Phase, answered: boo
     tab == Tab::Dashboard && shown && *phase == Phase::Running && answered
 }
 
-/// Asks for the selected node's peer list at once, then every [`PEERS_INTERVAL`], while
-/// [`asks_for_peers`] holds; not again for a node whose ask is still out. An ask that fails
-/// keeps the node's last list, and the first failure of a streak shows in the error banner, not
-/// one every 15 s.
-fn ask_for_peers_while_shown(state: AppState) {
-    let in_flight = StoredValue::new(None::<NodeState>);
-    let failing = StoredValue::new(false);
-    let ask = move |node: NodeState| {
-        if in_flight.get_value() == Some(node) {
-            return;
-        }
-        in_flight.set_value(Some(node));
-        spawn_local(async move {
-            let result = api::get_node_peers(&node.id()).await;
-            if in_flight.get_value() == Some(node) {
-                in_flight.set_value(None);
-            }
-            match result {
-                Ok(peers) => {
-                    failing.set_value(false);
-                    node.record_peers(clock::now(), peers);
-                }
-                Err(error) if !failing.get_value() => {
-                    failing.set_value(true);
-                    let name = node.info.with_untracked(|info| info.name.clone());
-                    state
-                        .backend_error
-                        .set(Some(format!("Reading the peers of {name}: {error}")));
-                }
-                Err(_) => {}
-            }
+/// The Dashboard's asks for peer lists, apart from the browser's timer and the backend call so a
+/// native test can drive them: which node to ask about, the ask that is out, the failure streak
+/// and the interval that asks again (`H`, its handle).
+#[derive(Clone, Copy)]
+struct PeerAsks<H: Send + Sync + 'static> {
+    /// The node to ask about now, tracked ([`asks_for_peers`]); `None` asks about none.
+    wanted: Memo<Option<NodeState>>,
+    /// The node whose ask is out: not asked again until it returns.
+    in_flight: StoredValue<Option<NodeState>>,
+    /// Whether the last ask failed: only the first failure of a streak goes to the banner.
+    failing: StoredValue<bool>,
+    /// The interval that asks again, while a node is wanted.
+    interval: StoredValue<Option<H>>,
+}
+
+impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
+    fn new(tab: RwSignal<Tab>, shown: RwSignal<bool>, selected: RwSignal<NodeState>) -> Self {
+        let wanted = Memo::new(move |_| {
+            let node = selected.get();
+            let answered = node.stats.with(Option::is_some);
+            let asks = node
+                .status
+                .with(|status| asks_for_peers(tab.get(), shown.get(), &status.phase, answered));
+            asks.then_some(node)
         });
-    };
-    let asked = Memo::new(move |_| {
-        let node = state.node();
-        let answered = node.stats.with(Option::is_some);
-        let asks = node.status.with(|status| {
-            asks_for_peers(state.tab.get(), state.shown.get(), &status.phase, answered)
-        });
-        asks.then_some(node)
-    });
-    let interval = StoredValue::new(None::<IntervalHandle>);
-    let stop = move || {
-        if let Some(handle) = interval.get_value() {
-            handle.clear();
-            interval.set_value(None);
+        PeerAsks {
+            wanted,
+            in_flight: StoredValue::new(None),
+            failing: StoredValue::new(false),
+            interval: StoredValue::new(None),
         }
-    };
-    Effect::new(move |_| {
-        stop();
-        if let Some(node) = asked.get() {
+    }
+
+    /// The effect's step, run again whenever [`PeerAsks::wanted`] changes: clears the interval
+    /// of the asks before (`clear`), then for a `wanted` node asks at once (`ask`) and starts
+    /// the interval that asks again (`every`).
+    fn follow(
+        self,
+        wanted: Option<NodeState>,
+        clear: impl FnOnce(H),
+        ask: impl FnOnce(NodeState),
+        every: impl FnOnce(NodeState) -> Option<H>,
+    ) {
+        self.stop(clear);
+        if let Some(node) = wanted {
             ask(node);
-            interval.set_value(set_interval_with_handle(move || ask(node), PEERS_INTERVAL).ok());
+            self.interval.set_value(every(node));
         }
+    }
+
+    /// Clears the interval with `clear`, when one runs.
+    fn stop(self, clear: impl FnOnce(H)) {
+        if let Some(handle) = self.interval.get_value() {
+            clear(handle);
+            self.interval.set_value(None);
+        }
+    }
+
+    /// Asks for `node`'s peer list with `call`, unless its ask is out, and records the list it
+    /// brings at the time `now` reads. A failed ask keeps the node's last list; its error is the
+    /// banner's text, for the first failure of a streak only.
+    async fn ask(
+        self,
+        node: NodeState,
+        call: impl AsyncFnOnce(NodeId) -> api::ApiResult<Option<Vec<PeerInfo>>>,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Option<String> {
+        if self.in_flight.get_value() == Some(node) {
+            return None;
+        }
+        self.in_flight.set_value(Some(node));
+        let result = call(node.id()).await;
+        if self.in_flight.get_value() == Some(node) {
+            self.in_flight.set_value(None);
+        }
+        match result {
+            Ok(peers) => {
+                self.failing.set_value(false);
+                node.record_peers(now(), peers);
+                None
+            }
+            Err(error) if !self.failing.get_value() => {
+                self.failing.set_value(true);
+                let name = node.info.with_untracked(|info| info.name.clone());
+                Some(format!("Reading the peers of {name}: {error}"))
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+/// Asks for the selected node's peer list at once, then every [`PEERS_INTERVAL`], while
+/// [`asks_for_peers`] holds ([`PeerAsks`]); the interval is cleared when it stops holding, or
+/// another node is selected, and when the page goes.
+fn ask_for_peers_while_shown(state: AppState) {
+    let asks = PeerAsks::<IntervalHandle>::new(state.tab, state.shown, state.selected);
+    let ask = move |node: NodeState| {
+        spawn_local(async move {
+            let call = async |id: NodeId| api::get_node_peers(&id).await;
+            if let Some(error) = asks.ask(node, call, clock::now).await {
+                state.backend_error.set(Some(error));
+            }
+        });
+    };
+    let clear = |handle: IntervalHandle| handle.clear();
+    Effect::new(move |_| {
+        asks.follow(asks.wanted.get(), clear, ask, |node| {
+            set_interval_with_handle(move || ask(node), PEERS_INTERVAL).ok()
+        });
     });
-    on_cleanup(stop);
+    on_cleanup(move || asks.stop(clear));
 }
 
 /// Runs `f` with the verdict's input borrowed from the state. Inside a reactive context every
@@ -581,11 +638,22 @@ pub fn Dashboard() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use std::time::UNIX_EPOCH;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+        future::{Future, poll_fn},
+        pin::{Pin, pin},
+        rc::Rc,
+        task::{Context, Poll, Waker},
+        time::UNIX_EPOCH,
+    };
 
-    use launcher_types::{MetricFamily, MetricKind, MetricSample, MetricsSnapshot};
+    use launcher_types::{
+        MetricFamily, MetricKind, MetricSample, MetricsSnapshot, NodeInfo, NodeStats, Status,
+    };
 
     use super::*;
+    use crate::api::{ApiError, ApiResult};
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -778,6 +846,240 @@ mod tests {
             );
         }
         assert_eq!(PEERS_INTERVAL, Duration::from_secs(15));
+    }
+
+    /// What `get_node_peers` answers.
+    type PeersAnswer = ApiResult<Option<Vec<PeerInfo>>>;
+
+    /// A fake `get_node_peers` for [`PeerAsks::ask`]: each call notes the node it asks about
+    /// and waits until the test answers it, by its index.
+    #[derive(Clone, Default)]
+    struct FakeApi {
+        calls: Rc<RefCell<Vec<NodeId>>>,
+        answers: Rc<RefCell<HashMap<usize, PeersAnswer>>>,
+    }
+
+    impl FakeApi {
+        fn call(&self) -> impl AsyncFnOnce(NodeId) -> PeersAnswer {
+            let api = self.clone();
+            async move |id: NodeId| {
+                let index = {
+                    let mut calls = api.calls.borrow_mut();
+                    calls.push(id);
+                    calls.len() - 1
+                };
+                poll_fn(|_| match api.answers.borrow_mut().remove(&index) {
+                    Some(answer) => Poll::Ready(answer),
+                    None => Poll::Pending,
+                })
+                .await
+            }
+        }
+
+        fn answer(&self, index: usize, answer: PeersAnswer) {
+            self.answers.borrow_mut().insert(index, answer);
+        }
+
+        /// Answers the next call before it is made.
+        fn answer_next(&self, answer: PeersAnswer) {
+            let index = self.calls.borrow().len();
+            self.answer(index, answer);
+        }
+
+        fn count(&self) -> usize {
+            self.calls.borrow().len()
+        }
+    }
+
+    fn poll<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        future.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    fn node_named(id: &str, name: &str) -> NodeState {
+        NodeState::new_at(
+            NodeInfo {
+                id: NodeId::new(id).expect("the tests name their nodes with lowercase slugs"),
+                name: name.to_owned(),
+                ..crate::node_state::placeholder()
+            },
+            at(0),
+        )
+    }
+
+    /// A node that runs and has answered in this run.
+    fn running_node(id: &str, name: &str) -> NodeState {
+        let node = node_named(id, name);
+        node.record_status_at(
+            Status {
+                phase: Phase::Running,
+                ..Status::default()
+            },
+            at(0),
+        );
+        node.record_stats(Some(node_stats(1)));
+        node
+    }
+
+    fn node_stats(secs: u64) -> NodeStats {
+        NodeStats {
+            best: None,
+            height: 3_120_000,
+            estimated_height: 3_120_000,
+            verification_progress: 1.0,
+            peers: 2,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "7.3.0".into(),
+            warning: None,
+            ready: None,
+            eos: None,
+            updated_at: at(secs),
+        }
+    }
+
+    fn peer_list(inbound: usize, outbound: usize) -> Vec<PeerInfo> {
+        (0..inbound + outbound)
+            .map(|index| PeerInfo {
+                addr: format!("192.0.2.{index}:8233"),
+                inbound: index < inbound,
+                user_agent: None,
+                protocol_version: None,
+                state: None,
+                last_seen: None,
+                ping_secs: None,
+            })
+            .collect()
+    }
+
+    /// The asks' Memo follows the tab, the window and the selected node's phase and answers:
+    /// a change of any of them asks about another node or none.
+    #[test]
+    fn peers_are_wanted_only_for_a_shown_running_node() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            let (tab, shown, selected) = (
+                RwSignal::new(Tab::Dashboard),
+                RwSignal::new(true),
+                RwSignal::new(node),
+            );
+            let asks = PeerAsks::<u32>::new(tab, shown, selected);
+            assert_eq!(asks.wanted.get_untracked(), Some(node));
+            shown.set(false);
+            assert_eq!(asks.wanted.get_untracked(), None, "hidden");
+            shown.set(true);
+            tab.set(Tab::Logs);
+            assert_eq!(asks.wanted.get_untracked(), None, "another tab");
+            tab.set(Tab::Dashboard);
+            assert_eq!(asks.wanted.get_untracked(), Some(node));
+            // Another node, that has not answered yet: none until it does.
+            let other = node_named("zebrad-testnet", "Testnet");
+            other.record_status_at(
+                Status {
+                    phase: Phase::Running,
+                    ..Status::default()
+                },
+                at(0),
+            );
+            selected.set(other);
+            assert_eq!(asks.wanted.get_untracked(), None, "no answer yet");
+            other.record_stats(Some(node_stats(2)));
+            assert_eq!(asks.wanted.get_untracked(), Some(other));
+            other.record_status_at(Status::default(), at(3));
+            assert_eq!(asks.wanted.get_untracked(), None, "stopped");
+        });
+    }
+
+    /// The effect's step: a change of the node asked about clears the interval before; a
+    /// wanted node is asked about at once and gets an interval of its own.
+    #[test]
+    fn each_change_clears_the_interval_and_a_wanted_node_starts_one() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            let asks = PeerAsks::<u32>::new(
+                RwSignal::new(Tab::Dashboard),
+                RwSignal::new(true),
+                RwSignal::new(node),
+            );
+            let cleared = RefCell::new(Vec::new());
+            let asked = RefCell::new(Vec::new());
+            let started = Cell::new(0);
+            let follow = |wanted| {
+                asks.follow(
+                    wanted,
+                    |handle| cleared.borrow_mut().push(handle),
+                    |node| asked.borrow_mut().push(node),
+                    |_| {
+                        started.set(started.get() + 1);
+                        Some(started.get())
+                    },
+                );
+            };
+            follow(Some(node));
+            assert_eq!((cleared.borrow().len(), asked.borrow().len()), (0, 1));
+            assert_eq!(asks.interval.get_value(), Some(1));
+            // Hidden, another tab or stopped: cleared, and nothing asks.
+            follow(None);
+            assert_eq!(*cleared.borrow(), [1]);
+            assert_eq!(asked.borrow().len(), 1);
+            assert_eq!(asks.interval.get_value(), None);
+            follow(None);
+            assert_eq!(*cleared.borrow(), [1], "nothing left to clear");
+            // Wanted again: asked at once, with a new interval; the page going clears it.
+            follow(Some(node));
+            assert_eq!(asked.borrow().len(), 2);
+            asks.stop(|handle| cleared.borrow_mut().push(handle));
+            assert_eq!(*cleared.borrow(), [1, 2]);
+            assert_eq!(asks.interval.get_value(), None);
+        });
+    }
+
+    /// One ask at a time; the list an ask brings is the node's; a failed ask keeps it, and only
+    /// the first failure of a streak reaches the banner.
+    #[test]
+    fn one_ask_at_a_time_and_one_banner_per_failure_streak() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            let asks = PeerAsks::<u32>::new(
+                RwSignal::new(Tab::Dashboard),
+                RwSignal::new(true),
+                RwSignal::new(node),
+            );
+            let api = FakeApi::default();
+            let mut first = pin!(asks.ask(node, api.call(), || at(5)));
+            assert!(poll(first.as_mut()).is_pending());
+            assert_eq!(api.count(), 1);
+            let mut again = pin!(asks.ask(node, api.call(), || at(6)));
+            assert_eq!(poll(again.as_mut()), Poll::Ready(None));
+            assert_eq!(api.count(), 1, "its ask is out");
+            api.answer(0, Ok(Some(peer_list(1, 2))));
+            assert_eq!(poll(first.as_mut()), Poll::Ready(None));
+            assert_eq!(node.peers.get_untracked(), Some(peer_list(1, 2)));
+
+            let ask = |answer| {
+                api.answer_next(answer);
+                let mut ask = pin!(asks.ask(node, api.call(), || at(20)));
+                match poll(ask.as_mut()) {
+                    Poll::Ready(banner) => banner,
+                    Poll::Pending => panic!("answered before it was made"),
+                }
+            };
+            let refused = || Err(ApiError("connection refused".into()));
+            assert_eq!(
+                ask(refused()).as_deref(),
+                Some("Reading the peers of Mainnet: connection refused")
+            );
+            assert_eq!(ask(refused()), None, "the same streak");
+            assert_eq!(node.peers.get_untracked(), Some(peer_list(1, 2)), "kept");
+            assert_eq!(ask(Ok(Some(peer_list(0, 3)))), None);
+            assert_eq!(node.peers.get_untracked(), Some(peer_list(0, 3)));
+            assert!(ask(refused()).is_some(), "a new streak");
+            // The node stopped meanwhile: no list.
+            assert_eq!(ask(Ok(None)), None);
+            assert_eq!(node.peers.get_untracked(), None);
+        });
     }
 
     #[test]
