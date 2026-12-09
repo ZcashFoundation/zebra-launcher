@@ -314,7 +314,10 @@ with every current value goes out at once and the 5 s interval starts again from
 UI's call at startup brings every value, Zeal's row included, which has no snapshot
 command. `stream::throttle` holds a network's herd change while hidden and sends the latest
 at once on show; a show with nothing changed sends nothing. The UI's 1 Hz clock
-(`AppState::now`) stands still while `document.hidden` and reads the time at once on show.
+(`AppState::now`, `PageClock`) stands still while `document.hidden`. Shown again, it waits
+for the tick the show asks for and moves with it, or after 2 s without one (the mock, a
+failed call): moved first, it would read the values from before the hide as old as the hide
+was long, and a node that is fine would read "RPC not answering" until the tick landed.
 
 At startup the UI listens first and then fetches the node list (`list_nodes`), then
 `get_machine_resources` and `get_update_info`, so no change falls between the two; each

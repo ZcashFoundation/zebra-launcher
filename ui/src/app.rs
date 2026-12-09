@@ -231,7 +231,7 @@ pub struct AppState {
     /// choice shows at once; `None` otherwise. Set by the Settings page, read by `theme`.
     pub preview_theme: RwSignal<Option<Theme>>,
     /// Ticks every second, for countdowns and "5 s ago" texts; stands still while the page is
-    /// hidden ([`clock_reading`]).
+    /// hidden, and shown again until the tick it asks for lands ([`PageClock`]).
     pub now: RwSignal<SystemTime>,
     /// The last error from loading or subscribing, shown under the header.
     pub backend_error: RwSignal<Option<String>>,
@@ -577,11 +577,60 @@ fn follow_first_node(
         .filter(|&network| last != Some(network))
 }
 
-/// The 1 Hz clock's next reading: `now` while the page is shown, and nothing while it is hidden,
-/// where moving it would only wake the pages' clock sites for no one. Asked each second and on
-/// each `visibilitychange`, so a page shown again reads the time at once.
-fn clock_reading(page_hidden: bool, now: SystemTime) -> Option<SystemTime> {
-    (!page_hidden).then_some(now)
+/// How long a page shown again keeps its clock for the tick it asked for ([`PageClock`]).
+const SHOW_HOLD: Duration = Duration::from_secs(2);
+
+/// The 1 Hz clock, [`AppState::now`]. It stands still while the page is hidden, where moving it
+/// would only wake the pages' clock sites for no one; the backend sends no tick then either.
+/// Shown again, it waits for the tick that the show asks for, which brings every current value,
+/// or for [`SHOW_HOLD`] when none comes (the mock's ticks keep their own beat; a call may fail).
+/// Moved first, it would read the values from before the hide as that old: a node that is fine
+/// would read "RPC not answering" until the tick landed.
+#[derive(Clone, Copy)]
+struct PageClock {
+    now: RwSignal<SystemTime>,
+    /// When the page was shown again, until a tick lands or [`SHOW_HOLD`] passes.
+    shown_at: StoredValue<Option<SystemTime>>,
+}
+
+impl PageClock {
+    fn new(now: RwSignal<SystemTime>) -> Self {
+        PageClock {
+            now,
+            shown_at: StoredValue::new(None),
+        }
+    }
+
+    /// The interval's step, each second: the time `now`, unless the page is hidden or waits for
+    /// its tick. A wall clock stepped back since the show ends the wait.
+    fn second(self, page_hidden: bool, now: SystemTime) {
+        if page_hidden {
+            return;
+        }
+        let waiting = self.shown_at.get_value().is_some_and(|shown| {
+            now.duration_since(shown)
+                .is_ok_and(|waited| waited < SHOW_HOLD)
+        });
+        if !waiting {
+            self.shown_at.set_value(None);
+            self.now.set(now);
+        }
+    }
+
+    /// The `visibilitychange` listener's step: shown at `now`, the clock waits for the tick.
+    fn changed(self, page_hidden: bool, now: SystemTime) {
+        if !page_hidden {
+            self.shown_at.set_value(Some(now));
+        }
+    }
+
+    /// A tick's step, once its values are applied: they are current at `now`.
+    fn ticked(self, page_hidden: bool, now: SystemTime) {
+        self.shown_at.set_value(None);
+        if !page_hidden {
+            self.now.set(now);
+        }
+    }
 }
 
 /// Whether the page is hidden (`document.hidden`): the window minimized, or hidden to the tray,
@@ -812,16 +861,15 @@ pub fn App() -> impl IntoView {
 
     // The clock and the backend's ticks and herd events stand still while the page is hidden
     // (the window minimized or hidden to the tray), where no one sees them. Shown again, the
-    // clock reads the time at once and the backend sends a tick with every current value.
-    let move_clock = move || {
-        if let Some(now) = clock_reading(page_hidden(), clock::now()) {
-            state.now.set(now);
-        }
-    };
-    set_interval(move_clock, Duration::from_secs(1));
+    // backend sends a tick with every current value, and the clock moves with it.
+    let page_clock = PageClock::new(state.now);
+    set_interval(
+        move || page_clock.second(page_hidden(), clock::now()),
+        Duration::from_secs(1),
+    );
     let reports = VisibilityReports::new();
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
-        move_clock();
+        page_clock.changed(page_hidden(), clock::now());
         reports.send(state);
     });
     on_cleanup(move || visibility.remove());
@@ -875,6 +923,7 @@ pub fn App() -> impl IntoView {
                             machine_seen.mark();
                         }
                         state.apply_tick(tick);
+                        page_clock.ticked(page_hidden(), clock::now());
                     },
                     state.payload_error(),
                 )
@@ -1191,32 +1240,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_clock_ticks_only_while_visible() {
+    fn a_page_shown_again_keeps_its_clock_until_its_tick_lands() {
+        use launcher_types::{NodeKind, Phase, Status};
+
+        use crate::node_summary::{Tone, summarize};
+
         let at = |millis: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
-        // What asks the clock, in order, with whether the page is hidden then: the interval
-        // each second, and the `visibilitychange` events between.
-        let asks = [
-            (1_000, false),
-            (2_000, false),
-            // Minimized: the event, then the seconds, find the page hidden.
-            (2_400, true),
-            (3_000, true),
-            (4_000, true),
-            (60_000, true),
-            // Shown again, the time is read at once, not at the next second.
-            (60_700, false),
-            (61_000, false),
-        ];
-        let mut now = at(0);
-        let mut sets = Vec::new();
-        for (millis, hidden) in asks {
-            if let Some(reading) = clock_reading(hidden, at(millis)) {
-                now = reading;
-                sets.push(millis);
+        let stats = |updated_at| NodeStats {
+            height: 1_500_000,
+            estimated_height: 3_000_000,
+            best: None,
+            verification_progress: 0.5,
+            peers: 8,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "7.3.0".into(),
+            last_error: None,
+            eos: None,
+            updated_at,
+        };
+        let running = Status {
+            phase: Phase::Running,
+            ..Status::default()
+        };
+        let owner = Owner::new();
+        owner.with(|| {
+            let now = RwSignal::new(at(0));
+            let clock = PageClock::new(now);
+            // A syncing node's line in the sidebar, at the clock's time.
+            let summary = |stats: &NodeStats| {
+                let summary =
+                    summarize(NodeKind::Zebrad, &running, Some(stats), now.get_untracked());
+                (summary.tone, summary.text)
+            };
+            let syncing = (Tone::Busy, "Syncing 50.0 %".to_owned());
+
+            // Shown, each second reads the time.
+            clock.second(false, at(1_000));
+            clock.second(false, at(2_000));
+            assert_eq!(now.get_untracked(), at(2_000));
+            // The last tick before the hide.
+            let before = stats(at(1_500));
+
+            // Minimized: the event, then ten minutes of seconds, find the page hidden.
+            clock.changed(true, at(2_400));
+            for second in 3..=600 {
+                clock.second(true, at(second * 1_000));
             }
-        }
-        assert_eq!(sets, [1_000, 2_000, 60_700, 61_000]);
-        assert_eq!(now, at(61_000));
+            assert_eq!(now.get_untracked(), at(2_000), "still while hidden");
+
+            // Shown again: until the tick lands, the values from before the hide are as old as
+            // they were then, not ten minutes, so the node does not read "RPC not answering".
+            clock.changed(false, at(600_700));
+            assert_eq!(now.get_untracked(), at(2_000));
+            clock.second(false, at(601_000));
+            assert_eq!(now.get_untracked(), at(2_000), "no tick yet");
+            assert_eq!(summary(&before), syncing);
+            // The tick brings the values of now, and the clock moves with it.
+            let fresh = stats(at(600_900));
+            clock.ticked(false, at(601_050));
+            assert_eq!(now.get_untracked(), at(601_050));
+            assert_eq!(summary(&fresh), syncing);
+            clock.second(false, at(602_000));
+            assert_eq!(now.get_untracked(), at(602_000));
+
+            // Shown again, but no tick comes (the mock's keep their own beat; a call failed):
+            // the clock moves once SHOW_HOLD has passed.
+            clock.changed(true, at(602_400));
+            clock.second(true, at(603_000));
+            clock.changed(false, at(700_700));
+            clock.second(false, at(701_000));
+            clock.second(false, at(702_000));
+            assert_eq!(now.get_untracked(), at(602_000));
+            clock.second(false, at(703_000));
+            assert_eq!(now.get_untracked(), at(703_000));
+
+            // A wall clock stepped back since the show ends the wait.
+            clock.changed(false, at(800_000));
+            clock.second(false, at(500_000));
+            assert_eq!(now.get_untracked(), at(500_000));
+
+            // A tick while hidden (the mock's) leaves the clock still.
+            clock.changed(true, at(500_400));
+            clock.ticked(true, at(505_000));
+            assert_eq!(now.get_untracked(), at(500_000));
+        });
     }
 
     #[test]
