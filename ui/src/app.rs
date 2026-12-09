@@ -441,6 +441,17 @@ impl AppState {
     /// its place in the list; a new node gets a fresh state, its snapshots and its log; a node
     /// that left the list leaves. The first list fills the placeholder.
     pub fn apply_nodes(self, list: Vec<NodeInfo>) {
+        self.apply_nodes_at(list, clock::now(), fetch_snapshots);
+    }
+
+    /// [`AppState::apply_nodes`] with a new node's state started at `now`, and its snapshots
+    /// read by `fetch`: a native test has neither JavaScript's clock nor the backend.
+    fn apply_nodes_at(
+        self,
+        list: Vec<NodeInfo>,
+        now: SystemTime,
+        fetch: impl Fn(AppState, NodeState),
+    ) {
         if list.is_empty() {
             return;
         }
@@ -459,13 +470,13 @@ impl AppState {
                     }
                     // The placeholder had no subscriptions yet.
                     if first_load && index == 0 {
-                        subscribe_node(self, node);
+                        subscribe_node(self, node, &fetch);
                     }
                     next.push(node);
                 }
                 None => {
-                    let node = NodeState::new(info);
-                    subscribe_node(self, node);
+                    let node = NodeState::new_at(info, now);
+                    subscribe_node(self, node, &fetch);
                     next.push(node);
                 }
             }
@@ -876,8 +887,8 @@ fn shown_network(state: AppState, herd: bool) -> Network {
 /// [`NodeState::apply_snapshot`]; the listeners for the `status` events and the ticks are
 /// already in place) and the run events that a replaced config adds. Its log streams while
 /// its page is shown ([`LogStreams`]).
-fn subscribe_node(state: AppState, node: NodeState) {
-    fetch_snapshots(state, node);
+fn subscribe_node(state: AppState, node: NodeState, fetch: impl FnOnce(AppState, NodeState)) {
+    fetch(state, node);
     record_config_resets(node);
 }
 
