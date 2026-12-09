@@ -847,8 +847,12 @@ impl<'a> Facts<'a> {
             })
             .collect();
         let newest = recent.first()?;
-        // Lines, not distinct patterns: the count the Recent problems rows show as ×N.
-        let total: u64 = recent.iter().map(|problem| u64::from(problem.count)).sum();
+        // Lines, not distinct patterns, of this run only: the count the This run rows show
+        // as ×N. A pattern's lines of an earlier run are the session's, not this run's.
+        let total: u64 = recent
+            .iter()
+            .map(|problem| u64::from(problem.run_count))
+            .sum();
         let headline = match total {
             1 => "1 error in the log".to_owned(),
             n => format!("{n} errors in the log"),
@@ -2445,6 +2449,30 @@ mod tests {
         assert_eq!(scene.verdict().headline, "1 error in the log");
         scene.status.started_at = Some(t(595));
         assert_eq!(scene.verdict().rule, 17);
+    }
+
+    #[test]
+    fn rule_14_counts_this_runs_errors_only() {
+        // 300 errors of a pattern in the previous run, once more in this one.
+        let failed = |seq, secs| {
+            line(
+                seq,
+                secs,
+                LogLevel::Error,
+                "zebrad::components::sync",
+                "block download failed hash=block::Hash(\"abc\")",
+            )
+        };
+        let mut lines = vec![tracing_started(0, 1)];
+        lines.extend((1..=300).map(|seq| failed(seq, 10)));
+        lines.push(tracing_started(301, 500));
+        lines.push(failed(302, 590));
+        let mut scene = Scene::syncing(600);
+        scene.status.started_at = Some(t(500));
+        scene.insights = insights(&lines);
+        let verdict = scene.verdict();
+        assert_eq!(verdict.rule, 14);
+        assert_eq!(verdict.headline, "1 error in the log");
     }
 
     #[test]

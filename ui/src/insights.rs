@@ -157,7 +157,11 @@ pub struct Problem {
     pub pattern: String,
     /// The most recent message with this pattern.
     pub sample: String,
+    /// The lines in the session: the Recent problems rows' ×N.
     pub count: u32,
+    /// The lines since [`Problem::run_first`], the current run's: the verdict's error count
+    /// and the This run row's ×N.
+    pub run_count: u32,
     /// The first appearance in the session.
     pub first: SystemTime,
     /// The first appearance in the current run: the time of the row on the This run timeline.
@@ -470,9 +474,13 @@ impl Insights {
             problem.last_seq = line.seq;
             problem.sample = line.message.clone();
             problem.level = level;
-            // A pattern from an earlier run recurring in this one: this run's first time.
+            // A pattern from an earlier run recurring in this one: this run's first time, and
+            // this run's count starts again. A late line of an earlier run is not this run's.
             if run_start.is_some_and(|start| problem.run_first < start && at >= start) {
                 problem.run_first = at;
+                problem.run_count = 1;
+            } else if run_start.is_none_or(|start| at >= start) {
+                problem.run_count = problem.run_count.saturating_add(1);
             }
             return;
         }
@@ -492,6 +500,7 @@ impl Insights {
             pattern,
             sample: line.message.clone(),
             count: 1,
+            run_count: 1,
             first: at,
             run_first: at,
             last: at,
@@ -1389,6 +1398,7 @@ mod tests {
             pattern: format!("p{seq}"),
             sample: String::new(),
             count: 1,
+            run_count: 1,
             first: at(0),
             run_first: at(0),
             last: at(last_secs),
@@ -2029,16 +2039,18 @@ mod tests {
         let problems = insights.problems(5);
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0].count, 2);
+        assert_eq!(problems[0].run_count, 1);
         assert_eq!(problems[0].first, at("2026-10-23T18:37:00Z"));
         assert_eq!(problems[0].run_first, at("2026-10-23T18:45:00Z"));
-        // This run's timeline shows the recurrence at this run's time.
+        // This run's timeline shows the recurrence at this run's time, counted in this run:
+        // once, so no ×N.
         let events = insights.events(20);
         let problem_rows: Vec<&RunEvent> = events
             .iter()
             .filter(|e| e.kind == EventKind::Problem)
             .collect();
         assert_eq!(problem_rows.len(), 1);
-        assert_eq!(problem_rows[0].text, "ERROR: block download failed ×2");
+        assert_eq!(problem_rows[0].text, "ERROR: block download failed");
         assert_eq!(problem_rows[0].at, at("2026-10-23T18:45:00Z"));
     }
 

@@ -739,6 +739,7 @@ mod tests {
             pattern: "peer connection failed: N".into(),
             sample: "peer connection failed: 3".into(),
             count: 40,
+            run_count: 40,
             first: at(0),
             run_first: at(0),
             last: at(10_800),

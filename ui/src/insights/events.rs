@@ -480,8 +480,8 @@ pub fn problem_event(problem: &Problem) -> RunEvent {
         text.push('…');
     }
     let mut text = format!("{}: {}", problem.level.label(), text.trim());
-    if problem.count > 1 {
-        text.push_str(&format!(" ×{}", problem.count));
+    if problem.run_count > 1 {
+        text.push_str(&format!(" ×{}", problem.run_count));
     }
     let tone = match problem.level {
         ProblemLevel::Warn => Tone::Warning,
@@ -1091,7 +1091,8 @@ mod tests {
             target: Some("zebrad::components::sync".into()),
             pattern: "block download failed hash=_".into(),
             sample: "block download failed hash=block::Hash(\"abc\")".into(),
-            count: 3,
+            count: 7,
+            run_count: 3,
             first: at(20),
             run_first: at(50),
             last: at(90),
@@ -1122,6 +1123,7 @@ mod tests {
             level: ProblemLevel::Stderr,
             sample: "thread 'main' panicked at x.rs:1:1:".into(),
             count: 1,
+            run_count: 1,
             ..problem.clone()
         };
         assert_eq!(
@@ -1132,6 +1134,7 @@ mod tests {
             level: ProblemLevel::Warn,
             sample: format!("{} tail=1", "w".repeat(150)),
             count: 1,
+            run_count: 1,
             ..problem
         };
         let event = problem_event(&warn);
