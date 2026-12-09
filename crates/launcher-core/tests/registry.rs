@@ -1332,6 +1332,31 @@ async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
         "zebrad-testnet-2",
         "the folder keeps its id"
     );
+
+    // What an earlier deletion of the next node's state left cannot be
+    // removed either, and zebrad made a new state since: the deletion stops
+    // at the leftover, so the whole state stays, and the error names it.
+    let state = fx.registry.node(&next.id).expect("lookup").state_dir();
+    let leftover = firstrun::trash_dir(&state).join("v29").join("testnet");
+    fs::create_dir_all(&leftover).expect("a leftover");
+    fs::write(leftover.join("000001.sst"), b"blocks").expect("a block file");
+    fs::set_permissions(&leftover, fs::Permissions::from_mode(0o500)).expect("lock it");
+    fs::create_dir_all(state.join("v29")).expect("a new state");
+    let err = within(fx.registry.remove(&next.id, true))
+        .await
+        .expect_err("the leftover stays");
+    fs::set_permissions(&leftover, fs::Permissions::from_mode(0o700)).expect("unlock");
+    assert!(
+        matches!(
+            &err,
+            NodeError::LeftBehind { name, path, why }
+                if name == "Next"
+                    && *path == state.display().to_string()
+                    && why.contains("state.deleting")
+        ),
+        "{err}"
+    );
+    assert!(state.join("v29").is_dir(), "the new state stays");
     within(fx.registry.shutdown()).await;
 }
 

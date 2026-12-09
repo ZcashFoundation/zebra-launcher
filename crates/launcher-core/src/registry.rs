@@ -1698,9 +1698,13 @@ async fn delete_files(
     })
     .await
     .map_err(|err| {
-        // Once the state was moved aside, the rest is in the trash.
+        // Once the state was moved aside, the rest is in the trash. Until
+        // then (a leftover of an earlier deletion that cannot be removed
+        // stops it before the state is touched) the whole state stays.
         let trash = firstrun::trash_dir(&state);
-        let left = if std::fs::symlink_metadata(&trash).is_ok() {
+        let left = if std::fs::symlink_metadata(&state).is_err()
+            && std::fs::symlink_metadata(&trash).is_ok()
+        {
             trash
         } else {
             state.clone()
