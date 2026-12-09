@@ -66,6 +66,15 @@ pub type ZebradResolver = Arc<dyn Fn(ZebradChannel) -> PathBuf + Send + Sync>;
 /// app sets the stdin-close mode, tests a fake zebrad's mode and fast timings.
 pub type Customize = Arc<dyn Fn(&NodeSpec, &mut SupervisorConfig) + Send + Sync>;
 
+/// A path with its links resolved, for the data folder checks
+/// ([`firstrun::resolve`]).
+pub type LinkResolver = Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>;
+
+/// How long a check of a data folder the user chose waits for the folders it
+/// compares, read with links resolved, before it refuses the folder. Another
+/// node's folder on a network mount that dropped can block every read of it.
+pub const FOLDER_READ_LIMIT: Duration = Duration::from_secs(10);
+
 /// How the registry runs its nodes.
 #[derive(Clone)]
 pub struct RegistryConfig {
@@ -87,13 +96,18 @@ pub struct RegistryConfig {
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
     pub sizes: Arc<SizeCache>,
+    /// Resolves the links in a folder for the data folder checks.
+    pub resolve_links: LinkResolver,
+    /// How long the data folder checks wait for the folders they resolve.
+    pub folder_read_limit: Duration,
 }
 
 impl RegistryConfig {
     /// The single-stable-path configuration: zebrad's polling intervals, the
-    /// resource samplers' [`resources::INTERVAL`], and a port counts as in use
-    /// when binding it fails ([`port_in_use`]). Use [`Self::with_resolver`] to
-    /// run beta or nightly nodes.
+    /// resource samplers' [`resources::INTERVAL`], a port counts as in use
+    /// when binding it fails ([`port_in_use`]), and folders are resolved with
+    /// [`firstrun::resolve`] within [`FOLDER_READ_LIMIT`]. Use
+    /// [`Self::with_resolver`] to run beta or nightly nodes.
     pub fn new(paths: Paths, zebrad: impl Into<PathBuf>) -> Self {
         Self {
             paths,
@@ -105,6 +119,8 @@ impl RegistryConfig {
             resource_interval: resources::INTERVAL,
             port_in_use: Arc::new(port_in_use),
             sizes: Arc::new(SizeCache::default()),
+            resolve_links: Arc::new(firstrun::resolve),
+            folder_read_limit: FOLDER_READ_LIMIT,
         }
     }
 
@@ -424,6 +440,65 @@ pub struct RegistryHandle {
     cmd: mpsc::Sender<Cmd>,
     nodes: watch::Receiver<Arc<Vec<NodeHandle>>>,
     summaries: watch::Receiver<Vec<NodeSummary>>,
+    links: LinkCheck,
+}
+
+/// The check that a data folder the user chose is no other node's with links
+/// resolved ([`nodes::check_data_dir_with`]), as [`RegistryConfig`] sets it.
+#[derive(Clone)]
+struct LinkCheck {
+    resolve: LinkResolver,
+    limit: Duration,
+}
+
+impl std::fmt::Debug for LinkCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkCheck")
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinkCheck {
+    fn new(config: &RegistryConfig) -> Self {
+        Self {
+            resolve: config.resolve_links.clone(),
+            limit: config.folder_read_limit,
+        }
+    }
+
+    /// Checks `node` against `others` with every folder resolved, in a
+    /// blocking task. A folder that does not answer within the limit (another
+    /// node's, on a network mount that dropped) refuses the chosen folder,
+    /// naming the one that did not answer: the caller's permits and
+    /// reservations are freed, and the blocked thread is left behind.
+    async fn check(
+        &self,
+        node: NodeSpec,
+        others: Vec<NodeSpec>,
+        paths: Paths,
+    ) -> Result<(), NodeError> {
+        let resolve = self.resolve.clone();
+        // The folder being read, for the refusal.
+        let (reading_tx, reading) = watch::channel(node.data_dir(&paths));
+        let check = blocking(move || {
+            let read = |path: &Path| {
+                reading_tx.send_replace(path.to_path_buf());
+                resolve(path)
+            };
+            Ok(nodes::check_data_dir_with(&node, &others, &paths, &read))
+        });
+        match tokio::time::timeout(self.limit, check).await {
+            Ok(checked) => checked.map_err(|err| NodeError::Failed(err.to_string()))?,
+            Err(_) => Err(NodeError::Failed(format!(
+                "{} did not answer within {:?}, so the folder could not be compared with the \
+                 other nodes' folders: if it is on a network drive, check that the drive is \
+                 reachable, then try again",
+                reading.borrow().display(),
+                self.limit
+            ))),
+        }
+    }
 }
 
 /// Starts a runtime for every node in `settings` and the registry actor.
@@ -462,6 +537,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         cmd: cmd_tx,
         nodes: actor.nodes_tx.subscribe(),
         summaries: actor.summaries_tx.subscribe(),
+        links: LinkCheck::new(&actor.config),
     };
     tokio::spawn(actor.run());
     Ok(handle)
@@ -613,10 +689,12 @@ impl RegistryHandle {
     /// Makes `path` the node's data folder: its chain state then lives in
     /// `<path>/state`. The folder is created if needed and must be writable,
     /// and may not be another node's, also with links resolved
-    /// ([`nodes::check_data_dir_with`]); choosing the node's default folder
-    /// restores the default. Only while the node is stopped or failed: it
-    /// holds the node's data and config permits, and rewrites the managed
-    /// `state.cache_dir`. Returns the node and the free space at `path`.
+    /// ([`nodes::check_data_dir_with`], giving up on a folder that does not
+    /// answer within [`RegistryConfig::folder_read_limit`]); choosing the
+    /// node's default folder restores the default. Only while the node is
+    /// stopped or failed: it holds the node's data and config permits, and
+    /// rewrites the managed `state.cache_dir`. Returns the node and the free
+    /// space at `path`.
     pub async fn choose_data_dir(
         &self,
         id: &NodeId,
@@ -627,23 +705,22 @@ impl RegistryHandle {
         let _config = node.gates.try_config_permit().map_err(NodeError::Failed)?;
         let dir = PathBuf::from(path.trim());
         let default = node.paths.data_dir().to_path_buf();
-        // With links resolved, the folder may be no other node's either.
-        let next = NodeSpec {
-            data_dir: Some(path.trim().to_string()),
-            ..node.spec()
-        };
-        let others: Vec<NodeSpec> = self.nodes().iter().map(NodeHandle::spec).collect();
-        let launcher = node.launcher.clone();
         let (free, is_default) = tokio::task::spawn_blocking(move || {
-            let (free, is_default) =
-                firstrun::check_chosen_dir(&dir, &default).map_err(NodeError::Failed)?;
-            if !is_default {
-                nodes::check_data_dir_with(&next, &others, &launcher, &firstrun::resolve)?;
-            }
-            Ok((free, is_default))
+            firstrun::check_chosen_dir(&dir, &default).map_err(NodeError::Failed)
         })
         .await
         .map_err(|err| NodeError::Failed(err.to_string()))??;
+        if !is_default {
+            // With links resolved, the folder may be no other node's either.
+            let next = NodeSpec {
+                data_dir: Some(path.trim().to_string()),
+                ..node.spec()
+            };
+            let others = self.nodes().iter().map(NodeHandle::spec).collect();
+            self.links
+                .check(next, others, node.launcher.clone())
+                .await?;
+        }
         let dir = (!is_default).then(|| path.trim().to_string());
         let id = id.clone();
         let info = self.ask(|reply| Cmd::SetDataDir { id, dir, reply }).await?;
@@ -1133,8 +1210,10 @@ impl Actor {
     /// one Zeal can write to and, with links resolved, no other node's, as
     /// for `choose_data_dir`, which a task checks: the folder may be on a
     /// mount that hangs, and the actor goes on with other work meanwhile, the
-    /// planned node held in `adding`. The node's own folder chosen by hand is
-    /// its default.
+    /// planned node held in `adding`. The comparison with the other nodes'
+    /// folders gives up on one that does not answer ([`LinkCheck`]), so only a
+    /// hang of the chosen folder holds the add. The node's own folder chosen
+    /// by hand is its default.
     async fn begin_add(&mut self, draft: NodeDraft, reply: Reply<NodeInfo>) {
         if self.closed {
             let _ = reply.send(Err(NodeError::Closed));
@@ -1160,25 +1239,26 @@ impl Actor {
         self.adding.push(spec.clone());
         let id = spec.id.clone();
         let paths = self.config.paths.clone();
+        let links = LinkCheck::new(&self.config);
         let events = self.events_tx.clone();
         tokio::spawn(
             async move {
-                let result = blocking(move || {
-                    let own = spec.paths(&paths).data_dir().to_path_buf();
-                    Ok(match firstrun::check_chosen_dir(Path::new(&dir), &own) {
-                        Err(err) => Err(NodeError::Failed(err)),
-                        Ok((_, true)) => Ok(NodeSpec {
-                            data_dir: None,
-                            ..spec
-                        }),
-                        Ok((_, false)) => {
-                            nodes::check_data_dir_with(&spec, &others, &paths, &firstrun::resolve)
-                                .map(|()| spec)
-                        }
-                    })
+                let own = spec.paths(&paths).data_dir().to_path_buf();
+                let chosen = blocking(move || {
+                    firstrun::check_chosen_dir(Path::new(&dir), &own).map_err(io::Error::other)
                 })
-                .await
-                .unwrap_or_else(|err| Err(NodeError::Failed(err.to_string())));
+                .await;
+                let result = match chosen {
+                    Err(err) => Err(NodeError::Failed(err.to_string())),
+                    Ok((_, true)) => Ok(NodeSpec {
+                        data_dir: None,
+                        ..spec
+                    }),
+                    Ok((_, false)) => links
+                        .check(spec.clone(), others, paths)
+                        .await
+                        .map(|()| spec),
+                };
                 let _ = events.send(Event::Checked { id, result, reply }).await;
             }
             .in_current_span(),

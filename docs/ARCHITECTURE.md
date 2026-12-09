@@ -105,7 +105,10 @@ files are brought up to date and its actors started in
   (`check_chosen_dir`, as for `choose_data_dir`; the node's own folder chosen by hand
   counts as its default). A folder the user chose is compared with links resolved too
   (`check_data_dir_with`), so a path through a symbolic link, junction or substituted
-  drive cannot hand another node's chain to a second node. The add-node dialog shows the
+  drive cannot hand another node's chain to a second node; a folder that does not answer
+  within `FOLDER_READ_LIMIT` (10 s), such as another node's on a network mount that
+  dropped, refuses the choice by name instead of holding the add, or the node's permits
+  in `choose_data_dir`, until Zeal restarts. The add-node dialog shows the
   free space where the chain would go, with the low-space warning for Mainnet, and its
   Change… picks another folder. The
   node's folder and minimal `zebrad.toml` are written, and its runtime created, before the

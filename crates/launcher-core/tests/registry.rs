@@ -10,7 +10,7 @@ use std::{
     fs,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -939,6 +939,95 @@ async fn a_data_folder_reached_through_a_link_is_the_folder_it_leads_to() {
     .await
     .expect("A beside B");
     assert_ne!(a.data_dir, b.data_dir);
+    within(fx.registry.shutdown()).await;
+}
+
+/// Makes every read of a folder under a `dropped-mount` folder, with links resolved, block
+/// while set, as a network mount that dropped does. Cleared on drop, so the blocked threads
+/// end with the test.
+struct DroppedMount(Arc<AtomicBool>);
+
+impl DroppedMount {
+    /// The registry's configuration for fake-zebrad, resolving folders through `self` and
+    /// giving up on one after 300 ms.
+    fn config(&self, paths: &Paths) -> RegistryConfig {
+        let dropped = self.0.clone();
+        let mut config = config(paths, nothing_in_use);
+        config.resolve_links = Arc::new(move |path| {
+            if path.iter().any(|part| part == "dropped-mount") {
+                while dropped.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            launcher_core::firstrun::resolve(path)
+        });
+        config.folder_read_limit = Duration::from_millis(300);
+        config
+    }
+}
+
+impl Drop for DroppedMount {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_nodes_folder_on_a_dropped_mount_holds_up_a_folder_choice_only_for_a_moment() {
+    let mount = DroppedMount(Arc::new(AtomicBool::new(false)));
+    let fx = fixture_from(true, |paths| mount.config(paths)).await;
+    let first = fx.registry.first().expect("first");
+    let soon = Duration::from_secs(3);
+    let b_dir = fx.dir.path().join("dropped-mount").join("zebra-b");
+    within(fx.registry.add(NodeDraft {
+        data_dir: Some(b_dir.display().to_string()),
+        ..draft(Network::Testnet, "B")
+    }))
+    .await
+    .expect("B on the mount while it answers");
+    mount.0.store(true, Ordering::SeqCst);
+    let healthy = fx.dir.path().join("healthy");
+    let b_named = b_dir.display().to_string();
+    let names_b = |err: &NodeError| matches!(err, NodeError::Failed(why) if why.contains(&b_named));
+
+    // Moving the first node to a healthy folder is refused, naming B's folder...
+    let err = support::within_limit(
+        soon,
+        "a data folder choice",
+        fx.registry
+            .choose_data_dir(&first.id, &healthy.join("first").display().to_string()),
+    )
+    .await
+    .expect_err("B's folder does not answer");
+    assert!(names_b(&err), "{err}");
+    assert_eq!(first.data_dir(), fx.paths.data_dir());
+    // ...and the first node's permits are free again.
+    support::within_limit(soon, "a reset", fx.registry.reset_config(&first.id))
+        .await
+        .expect("the node's data and config permits are free");
+
+    // An add on a healthy folder is refused the same way, and frees its name.
+    let err = support::within_limit(
+        soon,
+        "an add",
+        fx.registry.add(NodeDraft {
+            data_dir: Some(healthy.join("c").display().to_string()),
+            ..draft(Network::Mainnet, "C")
+        }),
+    )
+    .await
+    .expect_err("B's folder does not answer");
+    assert!(names_b(&err), "{err}");
+    support::within_limit(
+        soon,
+        "an add in the default folder",
+        fx.registry.add(draft(Network::Mainnet, "C")),
+    )
+    .await
+    .expect("the name is free again");
+    assert_eq!(fx.registry.infos().len(), 3);
+
+    drop(mount);
     within(fx.registry.shutdown()).await;
 }
 
