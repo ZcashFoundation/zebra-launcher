@@ -36,6 +36,12 @@
 //! `d` from the tick after the sizing ends, and repeat them until the next one. A walk that
 //! stops at [`RecorderConfig::size_limit`] entries gives a lower bound, which no row takes.
 //!
+//! [`RecMsg::Forget`], from a deletion of a node's chain state or a removal of the node with
+//! its data ([`forget`]), is handled as soon as it comes, between ticks or within one: the
+//! node's series starts again from nothing, with no write and no row at that tick, and its
+//! files go ([`store::forget`]). A node still listed gets new files at the next tick, its
+//! counters from 0.
+//!
 //! [`RecMsg::Flush`], sent by the exit path once the nodes stopped, takes a last row of every
 //! series, closes the runs that ended and Zeal's own, writes every file and syncs it, answers
 //! and ends the thread. A write that fails is logged once per streak, for each series. A
@@ -100,6 +106,10 @@ pub const SIZE_TICKS: u64 = 60;
 /// rows, not Zeal's exit.
 pub const FLUSH_WAIT: Duration = Duration::from_secs(10);
 
+/// How long [`forget`] waits for the Recorder: on a disk that stalls, the caller deletes the
+/// files itself.
+pub const FORGET_WAIT: Duration = Duration::from_secs(10);
+
 /// The name of Zeal's own series in [`Latest`].
 pub const ZEAL: &str = "zeal";
 
@@ -143,6 +153,14 @@ pub enum RecMsg {
     },
     /// The memory of the samples the hub published in one read.
     Memory(Vec<MemoryReading>),
+    /// A node's chain state was deleted, or the node removed with its data: its history goes,
+    /// files and base, and its series starts again from nothing ([`forget`]). Answered once
+    /// the files are gone, or with the first that could not be deleted.
+    Forget {
+        /// The node's history, by its files.
+        files: SeriesFiles,
+        done: oneshot::Sender<Result<(), (PathBuf, io::Error)>>,
+    },
     /// Zeal is exiting: take a last row, close what ended, write and sync every file, answer,
     /// and stop.
     Flush(oneshot::Sender<()>),
@@ -157,6 +175,21 @@ pub type RecorderReceiver = mpsc::Receiver<RecMsg>;
 /// The Recorder's channel, made before the Recorder, so the hub can hold its sender.
 pub fn channel() -> (RecorderSender, RecorderReceiver) {
     mpsc::channel()
+}
+
+/// Has the Recorder on `tx` forget a node's history ([`RecMsg::Forget`]): its files and the
+/// base its rows count from, so it writes none of them again. Waits at most [`FORGET_WAIT`].
+/// `None` when the Recorder did not answer: it ended, or its disk stalls.
+pub async fn forget(
+    tx: &RecorderSender,
+    files: SeriesFiles,
+) -> Option<Result<(), (PathBuf, io::Error)>> {
+    let (done, forgotten) = oneshot::channel();
+    tx.send(RecMsg::Forget { files, done }).ok()?;
+    tokio::time::timeout(FORGET_WAIT, forgotten)
+        .await
+        .ok()?
+        .ok()
 }
 
 /// What the Recorder borrows of a node every tick.
@@ -314,6 +347,11 @@ impl RecorderHandle {
         }
         matches!(tokio::time::timeout(FLUSH_WAIT, flushed).await, Ok(Ok(())))
     }
+
+    /// Has the Recorder forget a node's history: see [`forget`].
+    pub async fn forget(&self, files: SeriesFiles) -> Option<Result<(), (PathBuf, io::Error)>> {
+        forget(&self.tx, files).await
+    }
 }
 
 /// Starts the Recorder's thread, `zeal-recorder`, on `channel` from [`channel`], whose sender
@@ -366,6 +404,8 @@ pub struct Recorder {
 struct Sized {
     /// The node's series, by its history folder.
     dir: PathBuf,
+    /// The series' generation when the walk started: a forget since makes the size stale.
+    generation: u64,
     /// The folder sized.
     state: PathBuf,
     bytes: u64,
@@ -414,8 +454,7 @@ impl Recorder {
                 .rx
                 .recv_timeout(next.saturating_duration_since(Instant::now()))
             {
-                Ok(RecMsg::Flush(done)) => self.flushes.push(done),
-                Ok(message) => self.pending.push(message),
+                Ok(message) => self.receive(message),
                 Err(RecvTimeoutError::Timeout) => {
                     self.tick_at(SystemTime::now());
                     let now = Instant::now();
@@ -481,6 +520,9 @@ impl Recorder {
                     }
                 }
                 RecMsg::Flush(done) => self.flushes.push(done),
+                RecMsg::Forget { files, done } => {
+                    let _ = done.send(self.forget(&files));
+                }
             }
         }
 
@@ -490,6 +532,10 @@ impl Recorder {
             ..Latest::default()
         };
         for ((node, view), closed) in self.nodes.iter_mut().zip(views).zip(closed) {
+            if std::mem::take(&mut node.forgotten) {
+                // Forgotten since the borrow: the node may be gone, and its folder with it.
+                continue;
+            }
             if let Some(row) = node.tick(view, closed, now) {
                 let recent = node.series.push(row);
                 latest.series.insert(node.series.name.clone(), recent);
@@ -568,10 +614,16 @@ impl Recorder {
             tracing::debug!("the last sizing of the chain states still runs; this one is skipped");
             return;
         }
-        let folders: Vec<(PathBuf, PathBuf)> = self
+        let folders: Vec<(PathBuf, u64, PathBuf)> = self
             .nodes
             .iter()
-            .map(|node| (node.series.files.dir.clone(), node.feed.state.clone()))
+            .map(|node| {
+                (
+                    node.series.files.dir.clone(),
+                    node.generation,
+                    node.feed.state.clone(),
+                )
+            })
             .collect();
         if folders.is_empty() {
             return;
@@ -581,10 +633,11 @@ impl Recorder {
         let walk = move || {
             let sizes = folders
                 .into_iter()
-                .map(|(dir, state)| {
+                .map(|(dir, generation, state)| {
                     let (bytes, partial) = firstrun::dir_size(&state, limit, Measure::Allocated);
                     Sized {
                         dir,
+                        generation,
                         state,
                         bytes,
                         partial,
@@ -623,14 +676,15 @@ impl Recorder {
         }
     }
 
-    /// Gives each node its size, unless its history or its chain state moved since the walk.
+    /// Gives each node its size, unless its history was forgotten or moved, or its chain state
+    /// moved, since the walk started.
     fn take_sizes(&mut self, sizes: Vec<Sized>) {
         for sized in sizes {
-            if let Some(node) = self
-                .nodes
-                .iter_mut()
-                .find(|node| node.series.files.dir == sized.dir && node.feed.state == sized.state)
-            {
+            if let Some(node) = self.nodes.iter_mut().find(|node| {
+                node.series.files.dir == sized.dir
+                    && node.generation == sized.generation
+                    && node.feed.state == sized.state
+            }) {
                 node.sized(sized.bytes, sized.partial);
             }
         }
@@ -639,11 +693,41 @@ impl Recorder {
     /// Takes what the channel holds now.
     fn drain(&mut self) {
         while let Ok(message) = self.rx.try_recv() {
-            match message {
-                RecMsg::Flush(done) => self.flushes.push(done),
-                message => self.pending.push(message),
-            }
+            self.receive(message);
         }
+    }
+
+    /// Takes a message: a flush is noted, a forget done at once, the rest kept for the tick.
+    fn receive(&mut self, message: RecMsg) {
+        match message {
+            RecMsg::Flush(done) => self.flushes.push(done),
+            RecMsg::Forget { files, done } => {
+                let _ = done.send(self.forget(&files));
+            }
+            message => self.pending.push(message),
+        }
+    }
+
+    /// Forgets a node's history: its series, if the Recorder has it, starts again from
+    /// nothing with no write ([`NodeSeries::forget`]), and its files go.
+    fn forget(&mut self, files: &SeriesFiles) -> Result<(), (PathBuf, io::Error)> {
+        if let Some(node) = self
+            .nodes
+            .iter_mut()
+            .find(|node| node.series.files.dir == files.dir)
+        {
+            node.forget();
+        }
+        let forgotten = store::forget(files);
+        match &forgotten {
+            Ok(()) => tracing::info!(dir = %files.dir.display(), "forgot a node's history"),
+            Err((path, err)) => tracing::warn!(
+                %err,
+                path = %path.display(),
+                "could not delete a node's history"
+            ),
+        }
+        forgotten
     }
 
     /// Follows the node list: a new node's series is added, and one that left is dropped

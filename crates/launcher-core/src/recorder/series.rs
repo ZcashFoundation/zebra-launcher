@@ -382,6 +382,10 @@ pub struct NodeSeries {
     data: Option<u64>,
     /// The newest sizing stopped at its entry limit, which was logged.
     partial: bool,
+    /// How many times the history was forgotten: a size measured before is stale.
+    pub generation: u64,
+    /// Forgotten since the last tick, which takes no row of it.
+    pub forgotten: bool,
     /// What the last tick borrowed.
     pub view: NodeView,
 }
@@ -398,8 +402,30 @@ impl NodeSeries {
             last_height: None,
             data: None,
             partial: false,
+            generation: 0,
+            forgotten: false,
             view: NodeView::default(),
         }
+    }
+
+    /// Forgets the node's history with no write: its rows, rings, base, failures and size, as
+    /// a new series has them. The run open now is not counted again, nor are the requests Zeal
+    /// sent so far: the next row counts from 0, and the next tick opens new files.
+    pub fn forget(&mut self) {
+        let what = format!("node {}'s history", self.feed.id);
+        self.series = Series::new(self.series.name.clone(), self.series.files.clone(), what);
+        if let Some(live) = self.live.take() {
+            self.last_closed = Some(self.last_closed.map_or(live.run, |last| last.max(live.run)));
+        }
+        self.rq_mark = self
+            .feed
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.last_height = None;
+        self.data = None;
+        self.partial = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.forgotten = true;
     }
 
     /// Takes the node's feed as the list has it now. Another runtime in the same folder (a

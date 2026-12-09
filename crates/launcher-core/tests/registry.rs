@@ -23,6 +23,10 @@ use launcher_core::{
     pidfile,
     policy::RestartPolicy,
     process::TreeProbe,
+    recorder::{
+        self, Latest, RecorderConfig, Sources,
+        store::{self, ClosedRun, Counters, OpenRun, SeriesFiles, SeriesStore, Tier},
+    },
     registry::{self, RegistryConfig, RegistryHandle, StartError},
     resources,
     settings::{SettingsHandle, SettingsStore},
@@ -1381,6 +1385,213 @@ async fn removing_the_first_node_with_its_data_deletes_its_history() {
     ] {
         assert!(kept.is_file(), "{kept:?} is gone");
     }
+    within(fx.registry.shutdown()).await;
+}
+
+/// The CPU-seconds an earlier session of Zeal counted for each node in
+/// [`deleting_a_nodes_data_forgets_its_history`].
+const EARLIER_CPU: f64 = 100.0;
+
+/// Writes the history an earlier session of Zeal left for a node: one run of
+/// [`EARLIER_CPU`] CPU-seconds in `runs.jsonl` and `node.json`'s base, and a
+/// row in the 10 s tier.
+fn earlier_history(files: SeriesFiles) {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let (mut stored, _) = SeriesStore::open(files, now).expect("the history opens");
+    stored
+        .start_run(OpenRun {
+            started_at: now - 120,
+            h0: None,
+        })
+        .expect("node.json");
+    let totals = Counters {
+        cpu_secs: EARLIER_CPU,
+        up_secs: 60,
+        zeal_requests: 12,
+        ..Counters::default()
+    };
+    stored
+        .end_run(ClosedRun {
+            ended: now - 60,
+            class: None,
+            code: None,
+            h1: Some(10),
+            totals,
+            exact: true,
+        })
+        .expect("runs.jsonl");
+    let mut row = launcher_types::history::Row {
+        t: now - 60,
+        up: false,
+        height: Some(10),
+        headers: None,
+        peers: None,
+        cpu_secs: totals.cpu_secs,
+        rss: 0,
+        rss_max: 0,
+        read: 0,
+        written: 0,
+        net_in: None,
+        net_out: None,
+        up_secs: totals.up_secs,
+        data: None,
+        fds: None,
+        threads: None,
+        zeal_requests: totals.zeal_requests,
+        estimated_height: None,
+    };
+    stored.append(&row);
+    row.t = now - 50;
+    stored.append(&row);
+    stored.close().expect("the rows are written");
+}
+
+/// The rows a node's history holds in its 10 s tier.
+fn stored_rows(files: &SeriesFiles) -> Vec<launcher_types::history::Row> {
+    store::tier_files(&files.dir, Tier::TenSeconds)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|file| store::read_rows(file).unwrap_or_default())
+        .collect()
+}
+
+/// Waits until the Recorder published a row of `node` that `done` accepts.
+async fn recorded(
+    latest: &mut watch::Receiver<Arc<Latest>>,
+    node: &NodeId,
+    what: &str,
+    done: impl Fn(&launcher_types::history::Row) -> bool,
+) {
+    support::within_limit(LIMIT, what, async {
+        latest
+            .wait_for(|latest| {
+                latest
+                    .get(node.as_str())
+                    .is_some_and(|recent| done(&recent.now))
+            })
+            .await
+            .expect("the recorder publishes");
+    })
+    .await;
+}
+
+/// Deleting a node's chain state has the Recorder forget its history: its
+/// rows, `runs.jsonl` and the lifetime counters `node.json` holds. The node
+/// counts from 0 again. Removing the first node with its data, whose data
+/// folder is the launcher's and stays, deletes its new history, and the
+/// Recorder, which had it open, does not write it back. The other node's
+/// history stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_nodes_data_forgets_its_history() {
+    let (tx, rx) = recorder::channel();
+    let sender = tx.clone();
+    let fx = fixture_from(true, move |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.recorder = Some(sender);
+        config
+    })
+    .await;
+    let first = fx.registry.first().expect("first");
+    let other = within(fx.registry.add(draft(Network::Testnet, "Other")))
+        .await
+        .expect("add");
+    let other = fx.registry.node(&other.id).expect("lookup");
+    for node in [&first, &other] {
+        earlier_history(SeriesFiles::node(&node.paths));
+    }
+    let chain = first.state_dir().join("v29").join("mainnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+
+    let config = RecorderConfig {
+        every: Duration::from_millis(50),
+        flush_ticks: 1,
+        ..RecorderConfig::new(fx.paths.clone())
+    };
+    let machine = watch::Sender::new(None);
+    let recorder = recorder::spawn(
+        config,
+        (tx, rx),
+        Sources::of(&fx.registry, machine.subscribe()),
+    )
+    .expect("the recorder's thread");
+    let mut latest = recorder.latest();
+    for node in [&first.id, &other.id] {
+        recorded(&mut latest, node, "a row from the earlier history", |row| {
+            row.cpu_secs == EARLIER_CPU
+        })
+        .await;
+    }
+
+    within(fx.registry.delete_data(&first.id))
+        .await
+        .expect("the chain state is deleted");
+    assert!(!first.state_dir().exists(), "the chain state is gone");
+    recorded(&mut latest, &first.id, "a row that counts from 0", |row| {
+        row.cpu_secs == 0.0 && row.up_secs == 0 && row.zeal_requests == 0
+    })
+    .await;
+    let files = SeriesFiles::node(&first.paths);
+    support::within_limit(LIMIT, "the new history on disk", async {
+        while stored_rows(&files).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let rows = stored_rows(&files);
+    assert!(
+        rows.iter()
+            .all(|row| row.cpu_secs == 0.0 && row.zeal_requests == 0),
+        "no row of the earlier history stays: {rows:?}"
+    );
+    let runs: Vec<store::RunRecord> = store::read_jsonl(&files.runs_jsonl).expect("runs.jsonl");
+    assert_eq!(runs, Vec::new(), "no run of the earlier history stays");
+    // The new series writes node.json at its first run; until then it has none.
+    let base = match fs::read(&files.node_json) {
+        Ok(bytes) => {
+            serde_json::from_slice::<store::NodeJson>(&bytes)
+                .expect("node.json parses")
+                .base
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Counters::default(),
+        Err(err) => panic!("node.json: {err}"),
+    };
+    assert_eq!(base, Counters::default(), "node.json counts from 0");
+    let kept = latest
+        .borrow()
+        .get(other.id.as_str())
+        .map(|recent| recent.now.cpu_secs);
+    assert_eq!(kept, Some(EARLIER_CPU), "the other node's history stays");
+
+    // The first node's data folder stays when it is removed with its data; the
+    // history the Recorder was writing there does not.
+    within(fx.registry.remove(&first.id, true))
+        .await
+        .expect("remove and delete");
+    support::within_limit(LIMIT, "two more ticks", async {
+        for _ in 0..2 {
+            latest.changed().await.expect("the recorder publishes");
+        }
+    })
+    .await;
+    for gone in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{gone:?} stays");
+    }
+    assert!(
+        fx.paths.data_dir().is_dir(),
+        "the launcher's data folder stays"
+    );
+    let other_files = SeriesFiles::node(&other.paths);
+    assert!(
+        stored_rows(&other_files)
+            .iter()
+            .any(|row| row.cpu_secs == EARLIER_CPU),
+        "the other node's rows stay"
+    );
+    assert!(recorder.flush().await, "the recorder writes its files");
     within(fx.registry.shutdown()).await;
 }
 

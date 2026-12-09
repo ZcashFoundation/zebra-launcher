@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     clock::civil_from_days,
-    fsutil::write_atomic,
+    fsutil::{remove_if_exists, write_atomic},
     paths::{NodePaths, Paths},
 };
 
@@ -362,8 +362,8 @@ pub struct SeriesFiles {
 }
 
 impl SeriesFiles {
-    /// A node's: in its data folder ([`NodePaths::history_dir`]), deleted when the node is
-    /// removed with its data.
+    /// A node's: in its data folder ([`NodePaths::history_dir`]), deleted ([`forget`]) when
+    /// the node's chain state is deleted or the node removed with its data.
     pub fn node(paths: &NodePaths) -> Self {
         Self {
             dir: paths.history_dir(),
@@ -795,6 +795,19 @@ pub fn newest_row(dir: &Path, tier: Tier) -> io::Result<Option<Row>> {
         }
     }
     Ok(None)
+}
+
+/// Deletes a series' files: its `node.json`, which holds the base its rows count from, its
+/// `runs.jsonl`, then its folder of tier files. Missing ones are not an error. Returns the
+/// first path that could not be deleted, with why; the files after it stay.
+pub fn forget(files: &SeriesFiles) -> Result<(), (PathBuf, io::Error)> {
+    for file in [&files.node_json, &files.runs_jsonl] {
+        remove_if_exists(file).map_err(|err| (file.clone(), err))?;
+    }
+    match fs::remove_dir_all(&files.dir) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err((files.dir.clone(), err)),
+        _ => Ok(()),
+    }
 }
 
 /// What [`prune`] did.

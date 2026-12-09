@@ -56,7 +56,7 @@ use crate::{
     paths::{NodePaths, Paths},
     pidfile,
     process::Spawner,
-    recorder::RecorderSender,
+    recorder::{self, RecorderSender, store::SeriesFiles},
     resources::{self, HubHandle, Reader},
     rpc::{RpcClient, RpcError},
     runtime::{self, NodeActors},
@@ -491,6 +491,8 @@ pub struct RegistryHandle {
     spawner: Spawner,
     /// The sizes measured this session ([`RegistryConfig::sizes`]).
     sizes: Arc<SizeCache>,
+    /// The history Recorder's sender ([`RegistryConfig::recorder`]).
+    recorder: Option<RecorderSender>,
     /// Bumped by every log subscription, to any node, and when the window shows no node's
     /// log ([`RegistryHandle::new_log_subscription`]); a watch, so a replaced forwarder hears
     /// of it at once ([`LogTurn::replaced`]).
@@ -642,6 +644,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         hub: actor.hub.clone(),
         spawner: actor.spawner.clone(),
         sizes: actor.config.sizes.clone(),
+        recorder: actor.config.recorder.clone(),
         log_generation: Arc::new(watch::Sender::new(0)),
     };
     tokio::spawn(actor.run());
@@ -928,8 +931,10 @@ impl RegistryHandle {
     }
 
     /// Deletes the node's chain state with [`firstrun::delete_node_data`]'s
-    /// rules (its config, logs and RPC cookie stay) and returns the bytes
-    /// freed. Only while the node is stopped.
+    /// rules (its config, logs and RPC cookie stay), then has the history
+    /// Recorder forget the node's history ([`forget_history`]), and returns
+    /// the bytes freed. Only while the node is stopped. A history that cannot
+    /// be deleted fails the call, after the chain state went.
     ///
     /// The state is not walked just to count it: the bytes come from a size
     /// measured earlier this session ([`RegistryConfig::sizes`]), and are 0
@@ -943,12 +948,21 @@ impl RegistryHandle {
         let roots = handle.data_roots();
         let dir = handle.state_dir();
         let sizes = self.sizes.clone();
-        blocking(move || {
+        let freed = blocking(move || {
             let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
             firstrun::delete_node_data(&dir, &roots, &sizes)
         })
         .await
-        .map_err(|err| NodeError::Failed(err.to_string()))
+        .map_err(|err| NodeError::Failed(err.to_string()))?;
+        forget_history(self.recorder.as_ref(), &handle.paths)
+            .await
+            .map_err(|(path, err)| {
+                NodeError::Failed(format!(
+                    "the chain state was deleted, but its history in {} could not be: {err}",
+                    path.display()
+                ))
+            })?;
+        Ok(freed)
     }
 
     /// Stops every node that is not stopped, side by side, and remembers the
@@ -1781,6 +1795,7 @@ impl Actor {
         }
         self.publish();
         let sizes = self.config.sizes.clone();
+        let recorder = self.config.recorder.clone();
         let nodes_dir = self.config.paths.nodes_dir();
         let events = self.events_tx.clone();
         let span = tracing::info_span!("node", node = %spec.id);
@@ -1791,7 +1806,14 @@ impl Actor {
                 // (Windows keeps open files).
                 let _ = runtime.handle.supervisor.shutdown().await;
                 if delete_data {
-                    let result = delete_files(&runtime.handle, &spec, &nodes_dir, &sizes).await;
+                    let result = delete_files(
+                        &runtime.handle,
+                        &spec,
+                        &nodes_dir,
+                        &sizes,
+                        recorder.as_ref(),
+                    )
+                    .await;
                     drop(permits);
                     // The actor frees the folders, then answers.
                     let _ = events
@@ -1855,17 +1877,19 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
 
 /// Deletes the files of `node`, which has left the list: its chain state
 /// with [`firstrun::delete_node_data`]'s rules (only a `state` folder inside
-/// the launcher's data directory or the node's data folder), then, for a
-/// node in a folder of its own under `nodes_dir`, the rest of that folder.
-/// For the first node, whose data folder is the launcher's own and stays,
-/// its stored history goes on its own ([`remove_history`]). Returns the
-/// bytes freed as far as they are known; what could not be deleted is named
-/// in the error, and the rest stays.
+/// the launcher's data directory or the node's data folder), then its stored
+/// history, which the Recorder on `recorder` forgets first so it writes none
+/// of it again, then, for a node in a folder of its own under `nodes_dir`,
+/// the rest of that folder. For the first node, whose data folder is the
+/// launcher's own and stays, the history goes on its own
+/// ([`forget_history`]). Returns the bytes freed as far as they are known;
+/// what could not be deleted is named in the error, and the rest stays.
 async fn delete_files(
     node: &NodeHandle,
     spec: &NodeSpec,
     nodes_dir: &Path,
     sizes: &Arc<SizeCache>,
+    recorder: Option<&RecorderSender>,
 ) -> Result<u64, NodeError> {
     let left_behind = |path: &Path, err: io::Error| {
         tracing::warn!(%err, path = %path.display(), "could not delete a removed node's files");
@@ -1900,15 +1924,41 @@ async fn delete_files(
     })?;
     let folder = node.paths.data_dir();
     if spec.layout == NodeLayout::Folder && folder.starts_with(nodes_dir) {
+        // What the Recorder could not delete goes with the folder.
+        if let Some(recorder) = recorder {
+            recorder::forget(recorder, SeriesFiles::node(&node.paths)).await;
+        }
         remove_folder(folder.to_path_buf())
             .await
             .map_err(|err| left_behind(folder, err))?;
     } else {
-        remove_history(&node.paths)
+        forget_history(recorder, &node.paths)
             .await
             .map_err(|(path, err)| left_behind(&path, err))?;
     }
     Ok(freed)
+}
+
+/// Has the history Recorder on `recorder` forget a node's history: it deletes
+/// the files ([`recorder::forget`]) and drops the base its rows count from,
+/// so it writes none of the history again, and a node still listed counts
+/// from 0. Without a Recorder, or when it does not answer or cannot delete
+/// them, the files are deleted here ([`remove_history`]), which retries for a
+/// moment. Returns the path that could not be deleted with its error.
+async fn forget_history(
+    recorder: Option<&RecorderSender>,
+    paths: &NodePaths,
+) -> Result<(), (PathBuf, io::Error)> {
+    if let Some(recorder) = recorder {
+        match recorder::forget(recorder, SeriesFiles::node(paths)).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(_)) => {}
+            None => tracing::warn!(
+                "the history recorder did not answer; the node's history files are deleted without it"
+            ),
+        }
+    }
+    remove_history(paths).await
 }
 
 /// Deletes a node's stored history ([`NodePaths::history_dir`],

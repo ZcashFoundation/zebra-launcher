@@ -372,7 +372,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) and the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`). `series.rs`: each series' rows, rings and runs. `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, and the readers `read_rows`, `tier_files`, `newest_row` and `recent_rows`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), and forgetting a node's history (`forget`, `RecorderHandle::forget`, `FORGET_WAIT`). `series.rs`: each series' rows, rings and runs. `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `recent_rows`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -719,7 +719,7 @@ rows.
 
 | Series | Folder | `node.json` and `runs.jsonl` |
 | --- | --- | --- |
-| A node | `<node data>/history/` (`NodePaths::history_dir`) | beside the folder (`NodePaths::node_json`, `runs_jsonl`). A removal with the node's data deletes all of it: with the node's `nodes/<id>` folder, or on its own for the first node, whose data folder is the launcher's and stays |
+| A node | `<node data>/history/` (`NodePaths::history_dir`) | beside the folder (`NodePaths::node_json`, `runs_jsonl`). Deleting the node's chain state, or removing the node with its data, deletes all of it (the Recorder forgets it first, below), and the rest of the node's `nodes/<id>` folder goes with a removal; the first node's data folder is the launcher's and stays |
 | Zeal | `<data>/zeal/history/` (`Paths::zeal_history_dir`) | in the folder |
 | The computer | `<data>/zeal/machine/` (`Paths::machine_history_dir`) | in the folder |
 
@@ -831,15 +831,31 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
 - **Nodes that leave the list** are dropped without a write, since a removal may be
   deleting their folders: their rows not flushed yet are lost, and a run left open is
   closed when their history is opened again.
+- **Forgetting a node's history.** `RegistryHandle::delete_data` (Delete node data) and a
+  removal with the node's data, once the chain state is gone, send `RecMsg::Forget` with the
+  node's files through the registry's sender (`recorder::forget`, `RecorderHandle::forget`)
+  and wait at most 10 s (`FORGET_WAIT`) for the answer. The thread handles it as it comes,
+  between ticks or within one: the node's series starts again from nothing, with no write
+  (its rings, base, failures and size go; the run open then, its late `RunClosed` and the
+  requests Zeal sent so far are not counted again), a tick that borrowed the node before
+  the forget takes no row of it, and `store::forget` deletes `node.json`, `runs.jsonl` and
+  the history folder. A node still listed opens new files at the next tick and counts from
+  0. Without a Recorder, or when it does not answer or cannot delete them, the registry
+  deletes the files itself, retrying for a moment. A history that cannot be deleted fails
+  Delete node data (after the state went) and names its path in a removal's error. For a
+  node with a folder of its own, the folder's removal takes what the forget left.
 - **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
   tick; counters never fall across runs, closes and their races; the hub closes each run
   once and before the next run's readings; `mx` is the highest of the hub's samples; the
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
-  not recorded; `Latest`'s rows from a minute, 10 minutes and a day before after a restart;
-  one warning per streak of failed writes; and a crash: the test binary runs itself as a
-  child that records a running node, is killed with `SIGKILL` after two ticks, and a
-  Recorder started on the same folder lowers no counter and writes one `exact: false` line
-  to `runs.jsonl`.
+  not recorded; a node forgotten within a tick gets no row and its files do not come back,
+  then it counts from 0; `Latest`'s rows from a minute, 10 minutes and a day before after a
+  restart; one warning per streak of failed writes; and a crash: the test binary runs
+  itself as a child that records a running node, is killed with `SIGKILL` after two ticks,
+  and a Recorder started on the same folder lowers no counter and writes one `exact: false`
+  line to `runs.jsonl`. `tests/registry.rs` (`deleting_a_nodes_data_forgets_its_history`):
+  Delete node data has a running Recorder forget the node's earlier history, which counts
+  from 0 again, and removing the first node with its data leaves none of it behind.
 
 ## Types
 

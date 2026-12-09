@@ -1005,6 +1005,79 @@ async fn a_partial_data_size_is_not_recorded() {
     assert_eq!(node_row(&recorder).now.data, None);
 }
 
+/// A node's history forgotten between a tick's borrow and its rows (its data deleted, or the
+/// node removed with it while the tick ran) gets no row at that tick, so no file comes back.
+/// At the next tick a node still listed starts a new history from 0: the run that was open,
+/// its late close and the requests Zeal sent before do not count again.
+#[test]
+fn a_node_forgotten_within_a_tick_gets_no_row_then_counts_from_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = T0 - 100;
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, T0, 50.0, 1_000, GIB));
+    node.requests.store(7, Ordering::Relaxed);
+    recorder.tick_at(at(T0));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 50.0);
+    assert!(node.files.node_json.is_file(), "the run is noted");
+
+    // The run stops and its data is deleted: the forget is in the channel when the next tick
+    // starts, so the tick borrows the node and then takes the forget.
+    node.stop();
+    let (done, forgotten) = tokio::sync::oneshot::channel();
+    tx.send(RecMsg::Forget {
+        files: node.files.clone(),
+        done,
+    })
+    .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 10));
+    assert!(
+        matches!(forgotten.blocking_recv(), Ok(Ok(()))),
+        "the forget is answered"
+    );
+    assert!(recorder.latest().borrow().get(NODE).is_none(), "no row");
+    for gone in [
+        &node.files.dir,
+        &node.files.node_json,
+        &node.files.runs_jsonl,
+    ] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{gone:?} came back");
+    }
+
+    // The hub's close of the old run comes late.
+    tx.send(RecMsg::RunClosed {
+        node: NodeId::new(NODE).expect("a valid id"),
+        run: 1,
+        spawned_at: at(spawned),
+        totals: Some(Box::new(sample(1, spawned, T0 + 5, 60.0, 2_000, GIB))),
+        exact: true,
+    })
+    .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 20));
+    let row = node_row(&recorder).now;
+    assert_eq!(
+        (
+            row.cpu_secs,
+            row.read,
+            row.written,
+            row.up_secs,
+            row.zeal_requests
+        ),
+        (0.0, 0, 0, 0, 0),
+        "{row:?}"
+    );
+    assert!(runs(&node.files).is_empty(), "{:?}", runs(&node.files));
+    node.requests.store(9, Ordering::Relaxed);
+    recorder.tick_at(at(T0 + 30));
+    assert_eq!(
+        node_row(&recorder).now.zeal_requests,
+        2,
+        "requests count from the forget"
+    );
+}
+
 /// The variable that makes this test binary the recorder that gets killed.
 const CHILD: &str = "ZEAL_RECORDER_CHILD";
 

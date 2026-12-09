@@ -308,10 +308,11 @@ impl NodePaths {
 
     /// The node's stored history: a row every 10 s, every minute and every
     /// 10 minutes (see [`crate::recorder::store`]). It sits in the node's data
-    /// folder. A removal with the node's data deletes it with the node's own
-    /// folder, or on its own for the first node, whose data folder is the
-    /// launcher's and stays; so do its [`node_json`](Self::node_json) and
-    /// [`runs_jsonl`](Self::runs_jsonl).
+    /// folder. A deletion of the node's chain state, or a removal with its
+    /// data, deletes it with its [`node_json`](Self::node_json) and
+    /// [`runs_jsonl`](Self::runs_jsonl), through the Recorder
+    /// ([`crate::recorder::forget`]), even for the first node, whose data
+    /// folder is the launcher's and stays.
     pub fn history_dir(&self) -> PathBuf {
         self.data_dir.join("history")
     }
