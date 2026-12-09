@@ -63,7 +63,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::AtomicU64,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -338,6 +338,8 @@ impl Latest {
 pub struct RecorderHandle {
     tx: RecorderSender,
     latest: watch::Receiver<Arc<Latest>>,
+    /// Set by the Recorder once its flush at exit is done ([`Recorder::finish`]).
+    flushed: Arc<AtomicBool>,
 }
 
 impl RecorderHandle {
@@ -347,14 +349,21 @@ impl RecorderHandle {
     }
 
     /// Asks the Recorder for its last rows and to write every file and sync those of the last
-    /// minute, then stop; waits at most [`FLUSH_WAIT`]. Whether it answered in time. For the
-    /// exit path, once the nodes stopped.
+    /// minute, then stop; waits at most [`FLUSH_WAIT`]. For the exit path, once the nodes
+    /// stopped.
+    ///
+    /// Whether the Recorder has flushed: it answered in time, or it had flushed already for
+    /// another caller. The exit can run its shutdown twice (the end of the event loop waits
+    /// for the shutdown already running), and the second flush finds the Recorder ended: its
+    /// message is refused, or dropped with the channel. False when the Recorder did not
+    /// answer in time, or ended without a flush (its thread panicked).
     pub async fn flush(&self) -> bool {
-        let (done, flushed) = oneshot::channel();
-        if self.tx.send(RecMsg::Flush(done)).is_err() {
-            return false;
+        let (done, answered) = oneshot::channel();
+        if self.tx.send(RecMsg::Flush(done)).is_ok() {
+            // Answered, or dropped by a Recorder that ended first: the flag tells.
+            let _ = tokio::time::timeout(FLUSH_WAIT, answered).await;
         }
-        matches!(tokio::time::timeout(FLUSH_WAIT, flushed).await, Ok(Ok(())))
+        self.flushed.load(Ordering::Acquire)
     }
 
     /// Has the Recorder forget a node's history: see [`forget`].
@@ -374,6 +383,7 @@ pub fn spawn(
     let (tx, rx) = channel;
     let recorder = Recorder::new(config, rx, sources);
     let latest = recorder.latest();
+    let flushed = Arc::clone(&recorder.flushed);
     // The thread logs where the caller does.
     let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
     thread::Builder::new()
@@ -382,7 +392,11 @@ pub fn spawn(
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
             recorder.run();
         })?;
-    Ok(RecorderHandle { tx, latest })
+    Ok(RecorderHandle {
+        tx,
+        latest,
+        flushed,
+    })
 }
 
 /// The Recorder's state, owned by its thread. Tests drive it with [`Recorder::tick_at`].
@@ -397,6 +411,9 @@ pub struct Recorder {
     pending: Vec<RecMsg>,
     /// Flushes asked for: answered once the files are written.
     flushes: Vec<oneshot::Sender<()>>,
+    /// Set once the flush at exit is done, before the flushes are answered: a flush that
+    /// comes after finds it ([`RecorderHandle::flush`]).
+    flushed: Arc<AtomicBool>,
     latest: watch::Sender<Arc<Latest>>,
     ticks: u64,
     /// A deletion of old tier files failed and was logged: quiet until a pass has no failure.
@@ -435,6 +452,7 @@ impl Recorder {
             nodes: Vec::new(),
             pending: Vec::new(),
             flushes: Vec::new(),
+            flushed: Arc::new(AtomicBool::new(false)),
             latest: watch::Sender::new(Arc::new(Latest::default())),
             ticks: 0,
             prune_failing: false,
@@ -591,6 +609,7 @@ impl Recorder {
             ..Latest::clone(&self.latest.borrow())
         };
         self.latest.send_replace(Arc::new(latest));
+        self.flushed.store(true, Ordering::Release);
         for done in self.flushes.drain(..) {
             let _ = done.send(());
         }

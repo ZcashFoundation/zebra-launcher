@@ -379,7 +379,33 @@ async fn rows_follow_the_watches_every_tick() {
     let rows = stored().len();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(stored().len(), rows, "no row after the flush");
-    assert!(!handle.flush().await, "a stopped recorder does not answer");
+    // A second shutdown, which ran beside the first, flushes again: the thread has ended,
+    // and the flush is done.
+    assert!(handle.flush().await, "a second flush finds the first done");
+}
+
+/// A Recorder whose thread ended without its flush (a panic, a bug) has written nothing at
+/// exit: its flush says so, and the exit path warns that history may be lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_that_ended_without_its_flush_did_not_flush() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sources = Sources {
+        nodes: Box::new(|| panic!("a bug in the node list, to end the Recorder's thread")),
+        zeal: watch::Sender::new(None).subscribe(),
+        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
+    };
+    let handle = recorder::spawn(
+        RecorderConfig::new(Paths::under(dir.path())),
+        recorder::channel(),
+        sources,
+    )
+    .expect("the thread");
+    let mut latest = handle.latest();
+    within_limit(LIMIT, "the thread's end", async {
+        while latest.changed().await.is_ok() {}
+    })
+    .await;
+    assert!(!handle.flush().await, "no flush was done");
 }
 
 #[test]

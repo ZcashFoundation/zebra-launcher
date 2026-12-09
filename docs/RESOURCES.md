@@ -833,7 +833,11 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   `RecMsg::Flush` and waits at most 10 s (`FLUSH_WAIT`). The thread takes a last row of
   every series, closes the runs whose probe moved on and Zeal's, writes the coarse rows still
   open, appends every file and syncs those of the last minute (`close` above), answers and
-  ends.
+  ends. `flush` is true once the Recorder has flushed (`Recorder::finish` sets a shared
+  flag before it answers), so a second shutdown, which the end of the event loop runs
+  beside the exit flow's, finds the flush done even though the thread ended and dropped
+  its message. It is false only when the Recorder did not answer in time, or ended without
+  a flush (its thread panicked): the exit flow then warns that history may be lost.
 - **Failures.** A series whose files cannot be opened records nothing and is tried again
   every tick. A failed write (open, append, `node.json`, `runs.jsonl`) is logged once per
   streak for each series (`logfile::FailureStreak`). A run closes once even when its line or
@@ -856,7 +860,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   Delete node data (after the state went) and names its path in a removal's error. For a
   node with a folder of its own, the folder's removal takes what the forget left.
 - **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
-  tick; counters never fall across runs, closes and their races; the hub closes each run
+  tick, and a second flush finds the first done, while a Recorder whose thread ended
+  without one reports no flush; counters never fall across runs, closes and their races; the hub closes each run
   once and before the next run's readings, also when the probe names the next run with no
   final reading of the last, and when the final reading of a run comes before the hub
   followed its probe; a close the hub sends between a tick's start and its borrow reaches

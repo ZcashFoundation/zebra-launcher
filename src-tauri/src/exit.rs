@@ -189,7 +189,8 @@ fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
 /// other from beginning, then stops every node and its supervisor, giving up
 /// after the nodes' cap, then has the history recorder take its last rows and
 /// write and sync its files ([`recorder::RecorderHandle::flush`], at most
-/// [`recorder::FLUSH_WAIT`]).
+/// [`recorder::FLUSH_WAIT`]). When this runs twice (the end of the event loop
+/// waits for the exit flow's), the second flush finds the first done.
 ///
 /// The nodes' cap is the longest of the supervisors' (they stop side by
 /// side): each grace is fixed at launch, while the settings may have changed
