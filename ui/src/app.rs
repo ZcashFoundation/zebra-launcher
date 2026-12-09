@@ -492,10 +492,21 @@ impl AppState {
     }
 
     /// Folds a batch of `node`'s log lines into its state; problems in it count as seen when
-    /// its Logs page is the one shown.
+    /// its Logs page is the one shown. A gap marker in it asks `log_history` for the lines it
+    /// stands for, which take their places in the node's log as they come (seed 30).
     fn record_logs(&self, node: NodeState, batch: Vec<LogLine>) {
         let on_logs_page = self.tab.get_untracked() == Tab::Logs && self.node_untracked() == node;
-        node.record_logs(batch, on_logs_page);
+        if let Some(since) = node.record_logs(batch, on_logs_page) {
+            let state = *self;
+            spawn_local(async move {
+                match api::log_history(&node.id(), since).await {
+                    Ok(lines) => node.fill_gap(lines),
+                    Err(error) => {
+                        state.report("Reading the log lines a gap stands for", Err(error))
+                    }
+                }
+            });
+        }
     }
 
     /// The post-update health failure, from the event or the update info.

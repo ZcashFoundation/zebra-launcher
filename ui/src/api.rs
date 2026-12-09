@@ -307,7 +307,7 @@ pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
 /// ones, until the page subscribes again, to any node, or calls [`unsubscribe_logs`]: the
 /// window streams one node's log. When the backend fell behind, or held lines back while the
 /// page was hidden, a gap marker (`LogLine::gap_marker`, with `dropped` set) takes the place of
-/// those lines.
+/// those lines, which [`log_history`] returns while the backend keeps them.
 pub async fn subscribe_logs(
     node: &NodeId,
     on_batch: impl Fn(Vec<LogLine>) + 'static,
@@ -332,6 +332,25 @@ pub async fn unsubscribe_logs() -> ApiResult<()> {
         return Ok(());
     }
     Ok(tauri::invoke0("unsubscribe_logs").await?)
+}
+
+#[derive(Serialize)]
+struct HistoryArgs<'a> {
+    node: &'a NodeId,
+    since: u64,
+}
+
+/// The lines the backend keeps of a node's log with `seq >= since`, oldest first: what a gap
+/// marker stood for, while it keeps them.
+pub async fn log_history(node: &NodeId, since: u64) -> ApiResult<Vec<LogLine>> {
+    if !is_tauri() {
+        return Ok(wire(
+            mock::nodes::log_history(node, since)
+                .await
+                .map_err(ApiError)?,
+        )?);
+    }
+    Ok(tauri::invoke("log_history", &HistoryArgs { node, since }).await?)
 }
 
 /// The offline book, configuration reference and release notes for a node's fixed Zebra channel.

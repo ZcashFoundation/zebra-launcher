@@ -7,8 +7,8 @@
 //! can be removed too, as long as another node stays; its commands then find no node.
 //!
 //! Every node keeps its newest lines in a [`LogRing`], as the supervisor does, whether or not
-//! the page streams them: the window streams one node's log at a time, and a new subscription
-//! replays the ring.
+//! the page streams them: the window streams one node's log at a time, and `log_history` reads
+//! the ring.
 
 use std::{
     cell::{Cell, RefCell},
@@ -34,7 +34,8 @@ type Handlers<T> = RefCell<Vec<Rc<dyn Fn(T)>>>;
 /// How often a tick goes out, as the backend's (`launcher_core::tick::TICK_INTERVAL`).
 const TICK_INTERVAL: Duration = Duration::from_secs(5);
 
-/// How many lines each node keeps, as the supervisor's ring does: what a subscription replays.
+/// How many lines each node keeps, as the supervisor's ring does: what a subscription replays
+/// and `log_history` reads.
 const RING_LINES: usize = 2_000;
 
 /// How often a subscription sends the lines its node logged since the last batch.
@@ -433,6 +434,12 @@ fn send_logs(ring: LogRing, mine: u64, next: u64, on_batch: Rc<dyn Fn(Vec<LogLin
 /// Ends the window's log subscription.
 pub fn unsubscribe_logs() {
     LOG_SUBSCRIPTION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+}
+
+/// `node`'s kept lines with `seq >= since`.
+pub async fn log_history(node: &NodeId, since: u64) -> Result<Vec<LogLine>, String> {
+    sleep(50).await;
+    Ok(log_ring(node).ok_or_else(|| not_found(node))?.since(since))
 }
 
 pub async fn start_node(node: &NodeId) -> Result<(), String> {

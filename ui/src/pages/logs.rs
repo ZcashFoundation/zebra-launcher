@@ -68,6 +68,18 @@ fn row_class(line: &LogLine) -> &'static str {
     }
 }
 
+/// How many lines the list shows, and how many its gaps stand for: lines the window was not
+/// sent, or a gap fill no longer found (`log_history` places the lines it finds in the buffer,
+/// and the gaps shrink).
+fn shown_and_dropped(entries: &[LogEntry]) -> (usize, u64) {
+    entries
+        .iter()
+        .fold((0, 0), |(shown, dropped), entry| match entry {
+            LogEntry::Line(_) => (shown + 1, dropped),
+            LogEntry::Gap { dropped: gap, .. } => (shown, dropped.saturating_add(*gap)),
+        })
+}
+
 /// The message with the current text filter's matches wrapped in `<mark>`.
 fn message_view(message: String, text: RwSignal<String>) -> impl IntoView {
     move || {
@@ -317,10 +329,7 @@ pub fn Logs() -> impl IntoView {
             <span class="spacer"></span>
             <span class="muted">
                 {move || {
-                    let shown = entries.with(|entries| {
-                        entries.iter().filter(|e| matches!(e, LogEntry::Line(_))).count()
-                    });
-                    let dropped = state.node().insights.with(|insights| insights.dropped_lines());
+                    let (shown, dropped) = entries.with(|entries| shown_and_dropped(entries));
                     let mut text =
                         format!("{shown} of {} lines", state.node().logs.with(|logs| logs.len()));
                     if dropped > 0 {
@@ -382,6 +391,29 @@ mod tests {
         assert_eq!(level_after_pick(Some(LogLevel::Warn)), Some(LogLevel::Warn));
         assert_eq!(level_after_pick(Some(LogLevel::Info)), Some(LogLevel::Info));
         assert_eq!(level_after_pick(None), None);
+    }
+
+    /// The count beside the list is what its gaps stand for, not what the stream dropped: a
+    /// gap fill shrinks it.
+    #[test]
+    fn the_dropped_count_is_what_the_lists_gaps_stand_for() {
+        let line = |seq| LogLine {
+            seq,
+            stream: LogStream::Stdout,
+            timestamp: None,
+            level: Some(LogLevel::Info),
+            spans: None,
+            target: None,
+            message: "m".into(),
+            dropped: None,
+        };
+        let mut logs = LogBuffer::default();
+        logs.merge(vec![line(0), LogLine::gap_marker(3, 3), line(4)]);
+        let counts = |logs: &LogBuffer| shown_and_dropped(&logs.entries(&LogFilter::default()));
+        assert_eq!(counts(&logs), (2, 3));
+        // `log_history` found lines 2 and 3 of the three.
+        logs.merge(vec![line(2), line(3), line(4)]);
+        assert_eq!(counts(&logs), (4, 1));
     }
 
     #[test]

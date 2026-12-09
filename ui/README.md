@@ -29,7 +29,7 @@ Like the backend, the mock sends a status change at once and the other values (s
 details, metrics, resources, log counts, the computer's) in a tick every 5 s, so they show up to
 5 s after they change; every node counts the lines it logs as the supervisor does, from 0 again
 at each start, and keeps its newest 2,000 lines whether or not the page streams them, which a
-subscription replays; the page streams one node's log at a time, a new
+subscription replays and `log_history` reads; the page streams one node's log at a time, a new
 subscription or `unsubscribe_logs` ending the last; a run's last sample goes in the tick that brings the run's end, as `ended`. Unlike the backend, it ignores `set_ui_visible`: its ticks go on while the page is
 hidden.
 
@@ -37,8 +37,9 @@ hidden.
   after short delays;
 - the Logs page receives batches of real zebrad 7.0.0 lines (from
   `crates/launcher-core/tests/fixtures`), and now and then a `Launcher` line "7 lines dropped"
-  stands in for skipped lines, as the Tauri bridge sends when the UI falls behind; the page shows
-  it as the "… N lines dropped" marker;
+  stands in for skipped lines, as the Tauri bridge sends when the UI falls behind; those lines
+  were never logged, so `log_history` cannot fill them, and the page shows the "… N lines
+  dropped" marker;
 - node stats tick while Running, with zebrad's own warning, which the Node card shows as
   "zebrad reports: …", and an end-of-support date 41 days away so the EOS banner
   shows; `?eos=soon` moves it to 10 days (the banner then offers "Check for updates"), and
@@ -282,7 +283,7 @@ to the CSP when it serves the bundled assets.
 | `src/tauri.rs` | `#[wasm_bindgen]` externs to `window.__TAURI__`, JSON-compatible (de)serialization |
 | `src/api.rs` | One typed function per backend command or event, Tauri or mock; the node commands and events carry the node's id, and the `tick` event (`on_tick`), every 5 s, each changed node's statistics, details, metrics and resources under its id, and the computer's resources |
 | `src/mock.rs`, `src/mock/` | The fake backend for `trunk serve`; its values go through the same JSON round trip as Tauri payloads. `nodes.rs` is the node-scoped API, the node list's rules and the ticks (every 5 s, what changed, like the backend's), `herd.rs` the light simulation of every node but the first, and `resources.rs` the resource samples, pure and tested natively |
-| `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions (each tick's node values go to the node with their id, dropped before the list arrives), `set_ui_visible` from `visibilitychange` and once the list is in, `shown` from `visibilitychange` and Zeal's own `window_shown`, the log subscription of the one node whose Dashboard or Logs page is shown while the page is (`log_target`, `LogStreams`), the 1 Hz clock (`now`, still while the page is hidden, and shown again until the tick it asks for lands), the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, and the first-run wizard |
+| `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions (each tick's node values go to the node with their id, dropped before the list arrives), `set_ui_visible` from `visibilitychange` and once the list is in, `shown` from `visibilitychange` and Zeal's own `window_shown`, the log subscription of the one node whose Dashboard or Logs page is shown while the page is (`log_target`, `LogStreams`), with a gap marker's lines asked of `log_history`, the 1 Hz clock (`now`, still while the page is hidden, and shown again until the tick it asks for lands), the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, and the first-run wizard |
 | `src/node_state.rs` | One node's state: what the backend reports about it and the histories and log analysis the UI keeps for it. A tick's values and the first load's snapshots go through it: a snapshot is not applied over a value of its kind that a tick or a `status` event brought meanwhile. It keeps its log and analysis while another node is shown, and its next subscription's replay adds to them, counting no line twice. Its log badge counts the problems in its streamed log, or, while its log is not streamed, the warnings and errors of the backend's counts since its Logs page was looked at, whatever run logged them (the counts' total of every run, which a new run carries on) |
 | `src/node_summary.rs` | A node's state in a few words, for the sidebar and the overview. Pure, tested natively |
 | `src/herd_view.rs` | The herd as the window shows it: the overview's sentence, a node's state on its card, the network tab's mark and the words a sidebar item's title gains, from the `herd` event's `HerdView`. Pure, tested natively |
@@ -291,7 +292,7 @@ to the CSP when it serves the bundled assets.
 | `src/clock.rs` | The current time from JavaScript's `Date` (`SystemTime::now()` panics on wasm) |
 | `src/clipboard.rs` | Copying text to the system clipboard |
 | `src/format.rs` | Display helpers: numbers, durations, relative times, exit classes. Pure, tested natively |
-| `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers, level and text filters. Pure, tested natively |
+| `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers and where `log_history` starts to fill them (`gap_start`), level and text filters. Pure, tested natively |
 | `src/insights.rs`, `src/insights/fields.rs` | Log analysis: sync stage, problems, startup milestones and activity counts folded from the log stream; tolerant readers for the fields of a zebrad line. Pure, tested natively |
 | `src/stats_history.rs` | The `NodeStats` samples since the launcher opened, for the dashboard's charts and rates. Pure, tested natively |
 | `src/metrics_history.rs` | The metrics snapshots since the launcher opened, each reduced to `KEPT_FAMILIES` (4 h of the backend's 30 s reads), for the dashboard's derived series and the gauges it shows. Pure, tested natively |

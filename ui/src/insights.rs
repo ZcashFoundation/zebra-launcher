@@ -61,7 +61,6 @@ pub struct Insights {
     /// The time of the last timestamped line. Continuation lines and stderr lines carry no
     /// timestamp and take it, since they follow the line they belong to.
     last_at: Option<SystemTime>,
-    dropped_lines: u64,
     unseen_problems: u32,
     /// Oldest first, consecutive minutes, at most [`BUCKETS_KEPT`].
     buckets: VecDeque<MinuteBucket>,
@@ -385,8 +384,9 @@ impl Run {
 impl Insights {
     /// Folds a batch of lines in: only the lines whose `seq` is above the last one folded in, so
     /// a new subscription's replay of the lines the backend keeps, which the UI makes each time
-    /// the node is shown again, counts none twice. A line without a timestamp takes the time of
-    /// the timestamped line before it, in this batch or an earlier one, or else of the first
+    /// the node is shown again, counts none twice, and lines a gap fill brings later are left
+    /// out. A gap marker counts nothing. A line without a timestamp takes the time of the
+    /// timestamped line before it, in this batch or an earlier one, or else of the first
     /// timestamped line in the batch; `now` stands in only when there is neither. A replayed
     /// history so keeps its own times instead of the reload time, which would wipe the minute
     /// buckets.
@@ -400,8 +400,7 @@ impl Insights {
                 continue;
             }
             self.last_seq = Some(line.seq);
-            if let Some(dropped) = line.dropped {
-                self.dropped_lines += dropped;
+            if line.is_gap_marker() {
                 continue;
             }
             let at = match line.timestamp.as_deref().and_then(parse_timestamp) {
@@ -703,11 +702,6 @@ impl Insights {
             }
         }
         self.reach(Milestone::FirstProgress, at);
-    }
-
-    /// Lines the backend reported as dropped.
-    pub fn dropped_lines(&self) -> u64 {
-        self.dropped_lines
     }
 
     /// WARN, ERROR and stderr lines since [`Insights::mark_seen`].
@@ -1156,16 +1150,14 @@ mod tests {
     }
 
     #[test]
-    fn gap_markers_count_dropped_lines_and_are_not_analysed() {
+    fn gap_markers_are_not_analysed() {
         let mut insights = Insights::default();
         insights.ingest(&[LogLine::gap_marker(7, 9)], at(T0));
-        assert_eq!(insights.dropped_lines(), 7);
         assert!(insights.buckets.is_empty());
         assert!(insights.problems(10).is_empty());
         assert_eq!(insights.unseen_problems(), 0);
         // A launcher note that reads like a marker is an ordinary line.
         insights.ingest(&[launcher(10, "7 lines dropped")], at(T0));
-        assert_eq!(insights.dropped_lines(), 7);
         assert_eq!(
             insights
                 .buckets

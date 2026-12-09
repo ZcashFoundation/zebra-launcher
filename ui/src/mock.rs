@@ -1048,8 +1048,9 @@ fn log_lines(mock: Mock) {
             }
             let round = rounds.fetch_add(1, Ordering::Relaxed);
             if round % 60 == 59 {
-                // Like the bridge after lagging: the lost lines are replaced by one gap marker
-                // that takes the seq of the last of them.
+                // Like the bridge after lagging: the lost lines are replaced by one gap
+                // marker that takes the seq of the last of them. They were never logged, so
+                // `log_history` cannot fill the gap.
                 const DROPPED: u64 = 7;
                 let first_dropped = mock.next_seq.fetch_add(DROPPED, Ordering::Relaxed);
                 mock.log

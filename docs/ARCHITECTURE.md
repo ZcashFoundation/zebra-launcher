@@ -273,10 +273,12 @@ a one-shot deadline 100 ms away, and the batch goes out at that deadline, or at 
 nothing (`stream::pump_logs`). When the
 bridge lags behind the broadcast, the dropped lines are replaced by one synthetic line
 with `stream: Launcher`, level `WARN`, no timestamp and the message `N lines dropped`,
-which takes the `seq` of the last dropped line. The UI shows that marker, together with
-any `seq` jump before it, as one "… N lines dropped" row; a real line with the same
-`seq` arriving later (the `log_history` command exists for that) replaces the marker.
-The bridge's batching loop and its marker are in `crates/launcher-core/src/stream.rs`.
+which takes the `seq` of the last dropped line. On a marker the UI asks `log_history {node,
+since}` for the lines from the first one it stands for, and `LogBuffer::merge` puts those
+the ring still keeps in their places, a real line with the marker's `seq` replacing the
+marker. What stays missing, together with any `seq` jump before a marker, shows as one
+"… N lines dropped" row. The bridge's batching loop and its marker are in
+`crates/launcher-core/src/stream.rs`.
 
 ## UI and backend IPC
 
@@ -355,7 +357,7 @@ one gap marker that stands for them all (the `seq` of the last, the count in `dr
 the lines are in the node's ring, which `log_history` reads, as long as it keeps them. A
 show with nothing held back sends nothing. The UI also ends its log subscription while the
 page is hidden and subscribes again once it is shown: a subscription that reaches the
-backend before the show does counts its replay in that marker. The UI's 1 Hz clock
+backend before the show does counts its replay in that marker, which the UI then fills. The UI's 1 Hz clock
 (`AppState::now`, `PageClock`) stands still while `document.hidden`. Shown again, it waits
 for the tick the show asks for and moves with it, or after 2 s without one (the mock, a
 failed call): moved first, it would read the values from before the hide as old as the hide

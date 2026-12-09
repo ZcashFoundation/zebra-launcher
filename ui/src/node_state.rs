@@ -15,7 +15,7 @@ use leptos::prelude::*;
 use crate::{
     api, clock,
     insights::{Insights, RunEvent, events::status_events},
-    log_view::LogBuffer,
+    log_view::{LogBuffer, gap_start},
     metrics_history::MetricsHistory,
     resource_history::{RATE_WINDOW, ResourceHistory},
     stats_history::StatsHistory,
@@ -297,23 +297,41 @@ impl NodeState {
         self.resources.set(sample);
     }
 
-    /// Folds a streamed batch of log lines into the insights and the log buffer. The insights
-    /// take in only the lines after the last one they took in ([`Insights::ingest`]), so the
-    /// replay of a new subscription counts no line twice. Problems that arrive while the user
-    /// is looking at this node's Logs page (`on_logs_page`) are seen as they come.
-    pub fn record_logs(&self, batch: Vec<LogLine>, on_logs_page: bool) {
-        self.record_logs_at(batch, on_logs_page, clock::now());
+    /// Folds a streamed batch of log lines into the insights and the log buffer, and returns
+    /// where `log_history` starts to fill the gaps its markers stand for, if it has any
+    /// ([`gap_start`]). The insights take in only the lines after the last one they took in
+    /// ([`Insights::ingest`]), so the replay of a new subscription counts no line twice.
+    /// Problems that arrive while the user is looking at this node's Logs page
+    /// (`on_logs_page`) are seen as they come.
+    pub fn record_logs(&self, batch: Vec<LogLine>, on_logs_page: bool) -> Option<u64> {
+        self.record_logs_at(batch, on_logs_page, clock::now())
     }
 
     /// [`NodeState::record_logs`] at `now`, for native tests.
-    pub(crate) fn record_logs_at(&self, batch: Vec<LogLine>, on_logs_page: bool, now: SystemTime) {
+    pub(crate) fn record_logs_at(
+        &self,
+        batch: Vec<LogLine>,
+        on_logs_page: bool,
+        now: SystemTime,
+    ) -> Option<u64> {
         self.insights.update(|insights| {
             insights.ingest(&batch, now);
             if on_logs_page {
                 insights.mark_seen();
             }
         });
+        let gap = gap_start(&batch);
         self.logs.update(|logs| logs.merge(batch));
+        gap
+    }
+
+    /// Places the lines `log_history` returned for a gap in the log buffer
+    /// ([`LogBuffer::merge`]). The insights took in the lines after the gap already, so these
+    /// come too late for them.
+    pub fn fill_gap(&self, lines: Vec<LogLine>) {
+        if !lines.is_empty() {
+            self.logs.update(|logs| logs.merge(lines));
+        }
     }
 
     /// The count on the node's log badges, tracked: the problems that came since its Logs page
@@ -830,6 +848,45 @@ mod tests {
                 }
                 LogEntry::Gap { dropped, .. } => (seqs, gaps + dropped),
             })
+    }
+
+    /// Seed 30: the bridge fell behind, or held lines back while the window was hidden, and
+    /// sent a gap marker. The UI asks `log_history` for the lines from the first one it stands
+    /// for, and the lines the backend still keeps take their places.
+    #[test]
+    fn a_gap_marker_asks_log_history_for_its_lines() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            // The supervisor's ring.
+            let ring: Vec<LogLine> = (0..12).map(|seq| logged(seq, LogLevel::Info)).collect();
+            assert_eq!(node.record_logs_at(ring[..3].to_vec(), false, at(10)), None);
+
+            // Lines 3 to 6 were dropped: the marker takes the seq of the last of them.
+            let batch = vec![LogLine::gap_marker(4, 6), ring[7].clone()];
+            let since = node.record_logs_at(batch, false, at(11));
+            assert_eq!(since, Some(3), "from the first line the marker stands for");
+            assert_eq!(listed(&node), (vec![0, 1, 2, 7], 4));
+            // `log_history(since)` brings every line kept from there, 7 again included.
+            node.fill_gap(ring[3..8].to_vec());
+            assert_eq!(listed(&node), ((0..8).collect(), 0));
+
+            // Two markers in one batch make one call, from the earlier one; lines the ring no
+            // longer keeps stay a gap.
+            let batch = vec![
+                LogLine::gap_marker(1, 8),
+                ring[9].clone(),
+                LogLine::gap_marker(1, 10),
+                ring[11].clone(),
+            ];
+            assert_eq!(node.record_logs_at(batch, false, at(12)), Some(8));
+            node.fill_gap(ring[9..].to_vec());
+            assert_eq!(listed(&node), (vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11], 1));
+
+            // A marker sent alone, as the window is shown again, asks for its lines too.
+            let alone = LogLine::gap_marker(5, 16);
+            assert_eq!(node.record_logs_at(vec![alone], false, at(13)), Some(12));
+        });
     }
 
     /// The window subscribes a node again each time its page is shown, and the subscription
