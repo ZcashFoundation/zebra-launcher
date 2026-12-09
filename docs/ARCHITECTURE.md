@@ -250,8 +250,10 @@ a second has passed since the last such flush, and otherwise once it has, so no 
 waits more than about a second. A buffer that fills goes to disk by itself: at most one
 write a second per node, plus one for each 64 KiB of output beyond that. A rotation
 writes the buffer out first. The queue holds at most 1 MiB of lines (counted in
-an `AtomicUsize`): when the writer falls behind, a line that would take it past that is
-dropped, and the next line written is preceded by `[launcher] N lines dropped`. Before it
+an `AtomicUsize`), each charged 64 bytes on top of its own for its channel slot and heap
+block, so short lines cannot make it hold more memory than that: when the writer falls
+behind, a line that would take it past that is dropped, and the next line written is
+preceded by `[launcher] N lines dropped`. Before it
 answers a `Shutdown`, the actor closes the file
 (`LogFileWriter::close`): it waits, at most 2 s, until the writer thread has put the
 queued lines on disk and closed it, so Zeal can exit or delete the node's folder. The Tauri side

@@ -6,12 +6,12 @@
 //! it has. A buffer that fills goes to disk by itself, so the file gets at
 //! most one write a second, plus one for each [`BUFFER`] bytes of output
 //! beyond that. A rotation writes the buffer out first. The supervisor never
-//! blocks on disk: the queue holds at most [`QUEUE_BYTES`] of lines, and a
-//! line that would take it past that is dropped and counted; the next line
-//! that fits carries a `[launcher] N lines dropped` marker. A write that
-//! fails is reported to the log once per streak of failures
-//! ([`FailureStreak`]), not once per line. [`LogFileWriter::close`] waits
-//! until the queued lines are on disk.
+//! blocks on disk: the queue holds at most [`QUEUE_BYTES`] of lines, each
+//! charged [`PER_LINE`] bytes on top of its own, and a line that would take
+//! it past that is dropped and counted; the next line that fits carries a
+//! `[launcher] N lines dropped` marker. A write that fails is reported to the
+//! log once per streak of failures ([`FailureStreak`]), not once per line.
+//! [`LogFileWriter::close`] waits until the queued lines are on disk.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -59,8 +59,22 @@ const BUFFER: usize = 64 * 1024;
 /// The longest a line waits in the buffer before it goes to disk.
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 
-/// The most bytes of lines queued for the writer thread.
+/// The most bytes of lines queued for the writer thread, counted with
+/// [`queue_cost`].
 const QUEUE_BYTES: usize = 1024 * 1024;
+
+/// What a queued line takes in memory beyond its bytes, so that
+/// [`QUEUE_BYTES`] bounds the queue's memory however short the lines: its
+/// slot in the channel (the `Vec` and the slot's state, 32 bytes on a 64-bit
+/// target) and its heap block's header and rounding (under glibc at most 24
+/// bytes, and a 32-byte block in all for a line of up to 24 bytes). An empty
+/// zebrad line is one byte, its newline.
+const PER_LINE: usize = 64;
+
+/// What a line of `len` bytes costs the queue.
+fn queue_cost(len: usize) -> usize {
+    len.saturating_add(PER_LINE)
+}
 
 /// How long [`LogFileWriter::close`] waits for the writer thread.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
@@ -69,8 +83,8 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 #[derive(Debug)]
 pub struct LogFileWriter {
     tx: Sender<Vec<u8>>,
-    /// The bytes of the lines sent that the writer thread has not taken yet,
-    /// at most `limit`.
+    /// The [`queue_cost`] of the lines sent that the writer thread has not
+    /// taken yet, at most `limit`.
     queued: Arc<AtomicUsize>,
     limit: usize,
     dropped: AtomicU64,
@@ -129,7 +143,7 @@ impl LogFileWriter {
                     match next {
                         Ok(line) => {
                             let written = file.write_line(&line);
-                            taken.fetch_sub(line.len(), Ordering::Relaxed);
+                            taken.fetch_sub(queue_cost(line.len()), Ordering::Relaxed);
                             buffered = true;
                             let _span = span.get().enter();
                             failures.observe(written);
@@ -195,20 +209,22 @@ impl LogFileWriter {
         bytes.extend_from_slice(prefix.as_bytes());
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
-        let len = bytes.len();
         // Room in the queue, taken here and given back by the writer thread
         // when it takes the line.
+        let cost = queue_cost(bytes.len());
         let room = self
             .queued
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
-                queued.checked_add(len).filter(|total| *total <= self.limit)
+                queued
+                    .checked_add(cost)
+                    .filter(|total| *total <= self.limit)
             });
         let sent = room.is_ok()
             && match self.tx.send(bytes) {
                 Ok(()) => true,
                 Err(_) => {
                     // The writer thread is gone (it panicked): it takes nothing back.
-                    self.queued.fetch_sub(len, Ordering::Relaxed);
+                    self.queued.fetch_sub(cost, Ordering::Relaxed);
                     false
                 }
             };
@@ -960,10 +976,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
         let (open_gate, gate) = mpsc::channel::<()>();
-        // Room for 64 bytes, and the writer waits for the gate: two 30-byte
-        // lines are queued and the other eight are dropped.
+        // Room for two 30-byte lines, and the writer waits for the gate: two
+        // are queued and the other eight are dropped.
+        let limit = 2 * queue_cost(30);
         let writer =
-            LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 64, append, move || {
+            LogFileWriter::spawn_with(config.clone(), LogSpan::Current, limit, append, move || {
                 let _ = gate.recv();
             })
             .expect("spawn");
@@ -982,6 +999,54 @@ mod tests {
         read_until(
             &config.path,
             &format!("{queued}[launcher] 8 lines dropped\nafter\n"),
+        );
+    }
+
+    /// Each queued line costs the queue [`PER_LINE`] bytes on top of its
+    /// own, as it takes that much memory: a stalled disk and a node that
+    /// prints empty lines (one byte each, the newline) do not fill memory
+    /// with a million of them.
+    #[test]
+    fn short_lines_are_charged_their_overhead_in_the_queue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
+        let (open_gate, gate) = mpsc::channel::<()>();
+        let writer = LogFileWriter::spawn_with(
+            config.clone(),
+            LogSpan::Current,
+            QUEUE_BYTES,
+            append,
+            move || {
+                let _ = gate.recv();
+            },
+        )
+        .expect("spawn");
+        // Twice as many empty lines as the queue may hold, while the writer
+        // waits.
+        let written = 2 * (QUEUE_BYTES / PER_LINE);
+        for _ in 0..written {
+            writer.write_line(LogStream::Stdout, "");
+        }
+        let dropped = usize::try_from(writer.dropped())
+            .expect("at most the `written` lines were dropped, and that count is a usize");
+        let queued = written - dropped;
+        assert!(
+            queued > 0 && queued <= QUEUE_BYTES / PER_LINE,
+            "{queued} of {written} empty lines were queued"
+        );
+        // The writer gives back what it charged: once the queued lines are
+        // on disk, the next line is queued, behind the marker.
+        open_gate.send(()).expect("open the gate");
+        read_until(&config.path, &"\n".repeat(queued));
+        writer.write_line(LogStream::Stdout, "after");
+        assert_eq!(writer.dropped(), 0, "the marker went out with the line");
+        drop(writer);
+        read_until(
+            &config.path,
+            &format!(
+                "{}[launcher] {dropped} lines dropped\nafter\n",
+                "\n".repeat(queued)
+            ),
         );
     }
 
