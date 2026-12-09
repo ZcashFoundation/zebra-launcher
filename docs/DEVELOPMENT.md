@@ -342,7 +342,7 @@ Once every node runs and has answered a poll, it waits 15 s, measures for
 | CPU seconds and % of a core, peak and final RSS, threads | `/proc/self/stat`, `/proc/self/status` |
 | Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
 | Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown | each fake's `fakegetcallcounts` |
-| Events and KB per minute sent to the UI, by kind, and log lines delivered per minute | the bridge model |
+| Events and KB per minute sent to the UI, by kind, log lines delivered per minute, and the log batchers' ticks that found nothing to send (idle wakeups) | the bridge model |
 | `/proc` read time per 5 s | the resource samplers' "read the node's process tree" debug events |
 | Load average at the start and the end | `/proc/loadavg` |
 
@@ -357,6 +357,11 @@ The run fails, and appends nothing, when a fake got no `getblockchaininfo` or no
 request in the window, a figure is not finite, a payload did not serialize, or no
 `zebrad-log-writer` thread ran through the whole window: its tables are printed but are not
 evidence.
+
+With the 50 ms heartbeat every 100 ms batch tick finds lines to send, so the idle wakeups stay
+near 0. A slow heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`, leaves the nodes
+nearly silent: then the idle wakeups show, and the write syscalls left are mostly the
+sockets' and the wakeups'.
 
 The nodes' folders are under `target/tmp`, on disk, so their log writes count as storage. The
 webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows. Compare

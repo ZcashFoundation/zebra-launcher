@@ -410,6 +410,8 @@ struct Ipc {
     bytes: [AtomicU64; 9],
     /// Log lines in the batches, gap markers left out.
     lines: AtomicU64,
+    /// Ticks of the log batchers that found no line to send: wakeups for nothing.
+    idle_ticks: AtomicU64,
     /// Payloads serde_json refused; Tauri would log each and send nothing.
     failures: AtomicU64,
 }
@@ -623,7 +625,9 @@ async fn forward_logs(ipc: Arc<Ipc>, node: NodeHandle) {
                 if !active() {
                     return;
                 }
-                if !batch.is_empty() {
+                if batch.is_empty() {
+                    ipc.idle_ticks.fetch_add(1, Ordering::Relaxed);
+                } else {
                     send(std::mem::take(&mut batch));
                 }
             }
@@ -781,6 +785,7 @@ struct Snapshot {
     events: [u64; 9],
     bytes: [u64; 9],
     lines: u64,
+    idle_ticks: u64,
     read_micros: u64,
     reads: u64,
     loadavg: String,
@@ -798,6 +803,7 @@ async fn snapshot(ipc: &Ipc, reads: &TreeReads, fakes: &[NodeHandle]) -> Snapsho
     let events = load(&ipc.events);
     let bytes = load(&ipc.bytes);
     let lines = ipc.lines.load(Ordering::Relaxed);
+    let idle_ticks = ipc.idle_ticks.load(Ordering::Relaxed);
     let read_micros = reads.micros.load(Ordering::Relaxed);
     let read_count = reads.count.load(Ordering::Relaxed);
     let loadavg = std::fs::read_to_string("/proc/loadavg")
@@ -831,6 +837,7 @@ async fn snapshot(ipc: &Ipc, reads: &TreeReads, fakes: &[NodeHandle]) -> Snapsho
         events,
         bytes,
         lines,
+        idle_ticks,
         read_micros,
         reads: read_count,
         loadavg,
@@ -887,6 +894,7 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
     let log_syscw = fig(float(log_writes) / minutes);
     let other_syscw = fig(float(all_writes.saturating_sub(log_writes)) / minutes);
     let lines = fig(per_min(t0.lines, t1.lines));
+    let idle_ticks = fig(per_min(t0.idle_ticks, t1.idle_ticks));
     let five_s = secs / 5.0;
     let read_ms = fig(float(t1.read_micros.saturating_sub(t0.read_micros)) / 1000.0 / five_s);
     let reads = fig(float(t1.reads.saturating_sub(t0.reads)) / five_s);
@@ -985,6 +993,10 @@ fn report(t0: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> (String, Vec<f64
         ),
         ("Log lines delivered", format!("{lines:.1}/min")),
         (
+            "Log batcher wakeups with nothing to send",
+            format!("{idle_ticks:.1}/min"),
+        ),
+        (
             "/proc tree reads",
             format!("{read_ms:.2} ms per 5 s ({reads:.1} reads)"),
         ),
@@ -1054,6 +1066,7 @@ fn counted(requests: &[(&str, u64)]) -> Snapshot {
         events: [0; 9],
         bytes: [0; 9],
         lines: 0,
+        idle_ticks: 0,
         read_micros: 0,
         reads: 0,
         loadavg: String::new(),
