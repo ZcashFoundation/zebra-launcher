@@ -19,6 +19,7 @@ mod health;
 pub mod herd;
 mod nodes;
 mod resources;
+mod tick;
 mod zebrad;
 
 pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
@@ -30,6 +31,7 @@ pub use resources::{
     MAX_MEMBERS, MachineResources, MemoryPressure, NodeResources, Platform, ProcessUsage,
     VolumeUsage,
 };
+pub use tick::{NodeTick, Tick};
 pub use zebrad::{NodeDocs, ZebradChannel, semver_newer};
 
 /// The names of the events the backend emits and the UI listens to. Logs do

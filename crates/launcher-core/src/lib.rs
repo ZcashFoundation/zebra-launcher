@@ -32,4 +32,5 @@ pub mod runtime;
 pub mod settings;
 pub mod stream;
 pub mod supervisor;
+pub mod tick;
 pub mod updates;

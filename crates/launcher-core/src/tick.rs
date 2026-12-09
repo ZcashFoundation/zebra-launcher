@@ -1,0 +1,552 @@
+//! Builds one coalesced [`Tick`] of what changed in the nodes' values, the computer's
+//! resources and Zeal's own row, from the watches that publish them. Each consumer (the
+//! desktop bridge, and later the web feed) owns a [`TickBuilder`], so each sees every change
+//! once.
+
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use launcher_types::{
+    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, NodeTick,
+    Tick,
+};
+use tokio::sync::watch;
+
+use crate::registry::NodeHandle;
+
+/// The watches of the values a tick carries for one node, from one published handle.
+#[derive(Clone, Debug)]
+pub struct NodeWatches {
+    /// The node's id in that handle.
+    pub id: NodeId,
+    /// The handle's [`NodeHandle::serial`]: a node removed and added again, or given a new
+    /// id, gets a new one.
+    pub serial: u64,
+    /// [`NodeHandle::stats`].
+    pub stats: watch::Receiver<Option<NodeStats>>,
+    /// [`NodeHandle::details`].
+    pub details: watch::Receiver<Option<NodeDetails>>,
+    /// [`NodeHandle::metrics`].
+    pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
+    /// [`NodeHandle::resources`].
+    pub resources: watch::Receiver<Option<NodeResources>>,
+}
+
+impl From<&NodeHandle> for NodeWatches {
+    fn from(node: &NodeHandle) -> Self {
+        NodeWatches {
+            id: node.id.clone(),
+            serial: node.serial,
+            stats: node.stats.clone(),
+            details: node.details.clone(),
+            metrics: node.metrics.clone(),
+            resources: node.resources.clone(),
+        }
+    }
+}
+
+impl NodeWatches {
+    /// These watches, with every value marked unseen.
+    fn all_unseen(mut self) -> Self {
+        self.stats.mark_changed();
+        self.details.mark_changed();
+        self.metrics.mark_changed();
+        self.resources.mark_changed();
+        self
+    }
+
+    /// The node's values that changed since the last take, or all of them when `full`; `None`
+    /// when none did.
+    fn take(&mut self, full: bool) -> Option<NodeTick> {
+        let stats = take(&mut self.stats, full);
+        let details = take(&mut self.details, full);
+        let metrics = take(&mut self.metrics, full);
+        let resources = take(&mut self.resources, full);
+        if stats.is_none() && details.is_none() && metrics.is_none() && resources.is_none() {
+            return None;
+        }
+        Some(NodeTick {
+            id: self.id.clone(),
+            stats,
+            details,
+            metrics,
+            resources,
+        })
+    }
+}
+
+/// Builds [`Tick`]s from the registry's node list ([`RegistryHandle::watch_nodes`]), the
+/// computer's resources and Zeal's own row ([`HubHandle::zeal`]). A tick carries a value
+/// only when its watch changed since this builder's previous tick, and every value of a node
+/// new to the builder. A node that left the list is dropped: a tick says nothing of it.
+///
+/// [`RegistryHandle::watch_nodes`]: crate::registry::RegistryHandle::watch_nodes
+/// [`HubHandle::zeal`]: crate::resources::HubHandle::zeal
+#[derive(Debug)]
+pub struct TickBuilder<N = NodeHandle> {
+    nodes: watch::Receiver<Arc<Vec<N>>>,
+    machine: watch::Receiver<Option<MachineResources>>,
+    zeal: watch::Receiver<Option<NodeResources>>,
+    /// The nodes of the list as last seen, in its order.
+    followed: Vec<NodeWatches>,
+}
+
+impl<N> TickBuilder<N>
+where
+    for<'a> NodeWatches: From<&'a N>,
+{
+    /// A builder whose first tick carries every value: everything is new to it.
+    pub fn new(
+        mut nodes: watch::Receiver<Arc<Vec<N>>>,
+        mut machine: watch::Receiver<Option<MachineResources>>,
+        mut zeal: watch::Receiver<Option<NodeResources>>,
+    ) -> Self {
+        nodes.mark_changed();
+        machine.mark_changed();
+        zeal.mark_changed();
+        TickBuilder {
+            nodes,
+            machine,
+            zeal,
+            followed: Vec::new(),
+        }
+    }
+
+    /// What changed since the previous tick, or every current value when `full` (a hidden
+    /// UI shows again, or a viewer joins); `None` when nothing changed. `at_ms` is now.
+    ///
+    /// A value is carried when its watch got a value since the previous tick, even an equal
+    /// one, and even when its sender is gone since: the last value before a watch closed is
+    /// carried once.
+    pub fn build(&mut self, full: bool) -> Option<Tick> {
+        self.follow_nodes();
+        let nodes: Vec<NodeTick> = self
+            .followed
+            .iter_mut()
+            .filter_map(|node| node.take(full))
+            .collect();
+        let machine = take(&mut self.machine, full);
+        let zeal = take(&mut self.zeal, full);
+        if nodes.is_empty() && machine.is_none() && zeal.is_none() {
+            return None;
+        }
+        Some(Tick {
+            at_ms: unix_ms(SystemTime::now()),
+            nodes,
+            machine,
+            zeal,
+        })
+    }
+
+    /// Follows the node list as it is now, when it changed: a handle already followed keeps
+    /// its watches and what they have seen, a new one has every value unseen, and one that
+    /// left is dropped.
+    fn follow_nodes(&mut self) {
+        let list = {
+            let list = self.nodes.borrow_and_update();
+            if !list.has_changed() {
+                return;
+            }
+            Arc::clone(&list)
+        };
+        let mut before = std::mem::take(&mut self.followed);
+        self.followed = list
+            .iter()
+            .map(NodeWatches::from)
+            .map(
+                |node| match before.iter().position(|seen| seen.serial == node.serial) {
+                    Some(index) => before.swap_remove(index),
+                    None => node.all_unseen(),
+                },
+            )
+            .collect();
+    }
+}
+
+/// The watch's value when it changed since the last take, or always when `full`. Either way
+/// the value is marked seen.
+fn take<T: Clone>(rx: &mut watch::Receiver<T>, full: bool) -> Option<T> {
+    let value = rx.borrow_and_update();
+    (full || value.has_changed()).then(|| T::clone(&value))
+}
+
+/// `at` in milliseconds since the Unix epoch; 0 before it.
+fn unix_ms(at: SystemTime) -> u64 {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    // u64 milliseconds reach 584 million years past the epoch.
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use launcher_types::Platform;
+
+    use super::*;
+
+    /// A node the tests publish values for.
+    struct Node {
+        stats: watch::Sender<Option<NodeStats>>,
+        details: watch::Sender<Option<NodeDetails>>,
+        metrics: watch::Sender<Option<MetricsSnapshot>>,
+        resources: watch::Sender<Option<NodeResources>>,
+        watches: NodeWatches,
+    }
+
+    /// What the tests put in the node list: [`NodeHandle`] needs a running registry.
+    struct Listed(NodeWatches);
+
+    impl From<&Listed> for NodeWatches {
+        fn from(node: &Listed) -> Self {
+            node.0.clone()
+        }
+    }
+
+    fn id(name: &str) -> NodeId {
+        NodeId::new(name).expect("the test's ids are valid")
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// A node with every value set, its height `height`.
+    fn node(name: &str, serial: u64, height: u64) -> Node {
+        let (stats, stats_rx) = watch::channel(Some(stats(height)));
+        let (details, details_rx) = watch::channel(Some(details(height)));
+        let (metrics, metrics_rx) = watch::channel(Some(metrics(height)));
+        let (resources, resources_rx) = watch::channel(Some(resources(height)));
+        Node {
+            stats,
+            details,
+            metrics,
+            resources,
+            watches: NodeWatches {
+                id: id(name),
+                serial,
+                stats: stats_rx,
+                details: details_rx,
+                metrics: metrics_rx,
+                resources: resources_rx,
+            },
+        }
+    }
+
+    fn list(nodes: &[&Node]) -> Arc<Vec<Listed>> {
+        Arc::new(
+            nodes
+                .iter()
+                .map(|node| Listed(node.watches.clone()))
+                .collect(),
+        )
+    }
+
+    fn stats(height: u64) -> NodeStats {
+        NodeStats {
+            height,
+            estimated_height: height,
+            best: None,
+            verification_progress: 1.0,
+            peers: 8,
+            mempool_transactions: 3,
+            chain: "main".into(),
+            zebrad_version: "7.3.0".into(),
+            last_error: None,
+            eos: None,
+            updated_at: at(height),
+        }
+    }
+
+    fn details(height: u64) -> NodeDetails {
+        NodeDetails {
+            peers: Vec::new(),
+            best_block_hash: None,
+            headers: Some(height),
+            difficulty: None,
+            size_on_disk: None,
+            chain_supply_zec: None,
+            value_pools: Vec::new(),
+            active_upgrade: None,
+            subversion: None,
+            protocol_version: None,
+            mempool_bytes: None,
+            mempool_usage: None,
+            updated_at: at(height),
+        }
+    }
+
+    fn metrics(secs: u64) -> MetricsSnapshot {
+        MetricsSnapshot {
+            at: at(secs),
+            families: Vec::new(),
+        }
+    }
+
+    fn resources(run: u64) -> NodeResources {
+        NodeResources {
+            run,
+            at: at(1_800_000_000),
+            spawned_at: at(1_799_999_000),
+            run_secs: 1_000.0,
+            platform: Platform::Linux,
+            cpu_secs: 10.0,
+            cpu_cores: Some(0.5),
+            memory_bytes: 1_000_000,
+            peak_memory_bytes: 2_000_000,
+            committed_bytes: None,
+            read_bytes: Some(1),
+            written_bytes: Some(2),
+            processes: 1,
+            threads: Some(4),
+            descriptors: Some(9),
+            members: Vec::new(),
+        }
+    }
+
+    fn machine(secs: u64) -> MachineResources {
+        MachineResources {
+            at: at(secs),
+            logical_cpus: 8,
+            cpu_busy_cores: Some(1.5),
+            memory_total_bytes: 16_000_000_000,
+            memory_available_bytes: Some(8_000_000_000),
+            swap_total_bytes: None,
+            swap_used_bytes: None,
+            commit_bytes: None,
+            commit_limit_bytes: None,
+            pressure: None,
+            volumes: Vec::new(),
+        }
+    }
+
+    /// A node's tick with every value as `node` holds it now.
+    fn whole(node: &Node) -> NodeTick {
+        NodeTick {
+            id: node.watches.id.clone(),
+            stats: Some(node.stats.borrow().clone()),
+            details: Some(node.details.borrow().clone()),
+            metrics: Some(node.metrics.borrow().clone()),
+            resources: Some(node.resources.borrow().clone()),
+        }
+    }
+
+    /// A node's tick that carries nothing yet.
+    fn unchanged(node: &Node) -> NodeTick {
+        NodeTick {
+            id: node.watches.id.clone(),
+            stats: None,
+            details: None,
+            metrics: None,
+            resources: None,
+        }
+    }
+
+    /// The machine's and Zeal's senders, and a builder over `nodes` and them.
+    fn with_nodes(
+        nodes: watch::Receiver<Arc<Vec<Listed>>>,
+    ) -> (
+        watch::Sender<Option<MachineResources>>,
+        watch::Sender<Option<NodeResources>>,
+        TickBuilder<Listed>,
+    ) {
+        let (machine, machine_rx) = watch::channel(Some(machine(1)));
+        let (zeal, zeal_rx) = watch::channel(Some(resources(0)));
+        let builder = TickBuilder::new(nodes, machine_rx, zeal_rx);
+        (machine, zeal, builder)
+    }
+
+    #[test]
+    fn only_changed_values_are_carried() {
+        let a = node("zebrad-mainnet", 1, 100);
+        let b = node("zakura", 2, 200);
+        let (_list, nodes) = watch::channel(list(&[&a, &b]));
+        let (machine_tx, zeal_tx, mut builder) = with_nodes(nodes);
+        builder
+            .build(false)
+            .expect("the first tick carries everything");
+
+        a.stats.send_replace(Some(stats(101)));
+        a.metrics.send_replace(None);
+        b.resources.send_replace(None);
+        machine_tx.send_replace(Some(machine(2)));
+        let tick = builder.build(false).expect("values changed");
+        assert_eq!(
+            tick.nodes,
+            vec![
+                NodeTick {
+                    stats: Some(Some(stats(101))),
+                    metrics: Some(None),
+                    ..unchanged(&a)
+                },
+                NodeTick {
+                    resources: Some(None),
+                    ..unchanged(&b)
+                },
+            ]
+        );
+        assert_eq!(tick.machine, Some(Some(machine(2))));
+        assert_eq!(tick.zeal, None, "Zeal's row did not change");
+
+        // A value sent again counts, equal or not: its watch changed.
+        b.details.send_replace(Some(details(200)));
+        let tick = builder.build(false).expect("a value was sent");
+        assert_eq!(
+            tick.nodes,
+            vec![NodeTick {
+                details: Some(Some(details(200))),
+                ..unchanged(&b)
+            }]
+        );
+        assert_eq!((tick.machine, tick.zeal), (None, None));
+
+        // The hub publishes `None` for Zeal's row as it ends: the last value is carried.
+        zeal_tx.send_replace(None);
+        drop(zeal_tx);
+        let tick = builder
+            .build(false)
+            .expect("Zeal's row changed before it closed");
+        assert_eq!(tick.zeal, Some(None));
+        assert!(tick.nodes.is_empty());
+        assert_eq!(builder.build(false), None, "a closed watch has nothing new");
+    }
+
+    #[test]
+    fn a_full_tick_carries_every_current_value() {
+        let a = node("zebrad-mainnet", 1, 100);
+        let b = node("zakura", 2, 200);
+        let (_list, nodes) = watch::channel(list(&[&a, &b]));
+        let (machine_tx, zeal_tx, mut builder) = with_nodes(nodes);
+        builder
+            .build(false)
+            .expect("the first tick carries everything");
+        a.details.send_replace(None);
+        zeal_tx.send_replace(None);
+        builder.build(false).expect("values changed");
+
+        // Nothing changed since, and a full tick still carries every value, `None`s included.
+        let tick = builder.build(true).expect("a full tick is never empty");
+        assert_eq!(tick.nodes, vec![whole(&a), whole(&b)]);
+        assert_eq!(tick.nodes[0].details, Some(None));
+        assert_eq!(tick.machine, Some(Some(machine(1))));
+        assert_eq!(tick.zeal, Some(None));
+
+        // A full tick marks what it carried seen.
+        assert_eq!(builder.build(false), None);
+        drop((machine_tx, zeal_tx));
+        // With every watch closed, a full tick still carries the last values.
+        let tick = builder.build(true).expect("a full tick is never empty");
+        assert_eq!(tick.machine, Some(Some(machine(1))));
+        assert_eq!(tick.zeal, Some(None));
+    }
+
+    #[test]
+    fn a_new_node_is_carried_whole_and_a_removed_one_dropped() {
+        let a = node("zebrad-mainnet", 1, 100);
+        let b = node("zakura", 2, 200);
+        let (list_tx, nodes) = watch::channel(list(&[&a, &b]));
+        let (_machine, _zeal, mut builder) = with_nodes(nodes);
+        let first = builder
+            .build(false)
+            .expect("the first tick carries everything");
+        assert_eq!(first.nodes, vec![whole(&a), whole(&b)]);
+        assert!(first.machine.is_some() && first.zeal.is_some());
+
+        // `b` leaves and `c` comes, with nothing changed on `a`.
+        let c = node("zebrad-testnet", 3, 300);
+        list_tx.send_replace(list(&[&a, &c]));
+        let tick = builder.build(false).expect("a node came");
+        assert_eq!(tick.nodes, vec![whole(&c)]);
+        assert_eq!((tick.machine, tick.zeal), (None, None));
+
+        // A removed node's values are no longer followed.
+        b.stats.send_replace(Some(stats(201)));
+        assert_eq!(builder.build(false), None);
+
+        // The first run gives `a` its network's id: a new handle on the same watches, whole
+        // under its new id.
+        let renamed = Listed(NodeWatches {
+            id: id("zebrad-testnet-2"),
+            serial: 4,
+            ..a.watches.clone()
+        });
+        list_tx.send_replace(Arc::new(vec![renamed, Listed(c.watches.clone())]));
+        let tick = builder.build(false).expect("a handle came");
+        assert_eq!(
+            tick.nodes,
+            vec![NodeTick {
+                id: id("zebrad-testnet-2"),
+                ..whole(&a)
+            }]
+        );
+
+        // A node removed and added again under its id is a new handle: whole again.
+        list_tx.send_replace(list(&[&c]));
+        assert_eq!(
+            builder.build(false),
+            None,
+            "a node that left carries nothing"
+        );
+        let c_again = Node {
+            watches: NodeWatches {
+                serial: 5,
+                ..c.watches.clone()
+            },
+            ..c
+        };
+        list_tx.send_replace(list(&[&c_again]));
+        let tick = builder.build(false).expect("a handle came");
+        assert_eq!(tick.nodes, vec![whole(&c_again)]);
+    }
+
+    #[test]
+    fn nothing_changed_builds_no_tick() {
+        let a = node("zebrad-mainnet", 1, 100);
+        let (list_tx, nodes) = watch::channel(list(&[&a]));
+        let (_machine, _zeal, mut builder) = with_nodes(nodes);
+        builder
+            .build(false)
+            .expect("the first tick carries everything");
+        assert_eq!(builder.build(false), None);
+
+        // The list published again with the same handle is no change either.
+        list_tx.send_replace(list(&[&a]));
+        assert_eq!(builder.build(false), None);
+
+        // Nor is a node that left.
+        list_tx.send_replace(list(&[]));
+        assert_eq!(builder.build(false), None);
+
+        // With no node at all, nothing to carry still builds nothing.
+        let (_list, empty) = watch::channel(list(&[]));
+        let (_machine, _zeal, mut builder) = with_nodes(empty);
+        let first = builder.build(false).expect("the machine and Zeal are new");
+        assert!(first.nodes.is_empty());
+        assert_eq!(builder.build(false), None);
+    }
+
+    #[test]
+    fn at_ms_is_the_build_time() {
+        let (_list, nodes) = watch::channel(list(&[]));
+        let (_machine, _zeal, mut builder) = with_nodes(nodes);
+        let mut last = 0;
+        for _ in 0..2 {
+            let before = unix_ms(SystemTime::now());
+            let tick = builder.build(true).expect("a full tick is never empty");
+            let after = unix_ms(SystemTime::now());
+            assert!(
+                (before..=after).contains(&tick.at_ms),
+                "{before} <= {} <= {after}",
+                tick.at_ms
+            );
+            assert!(tick.at_ms > last, "each tick has its own time");
+            last = tick.at_ms;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(unix_ms(UNIX_EPOCH + Duration::from_millis(1_234)), 1_234);
+        assert_eq!(unix_ms(UNIX_EPOCH - Duration::from_secs(1)), 0);
+    }
+}
