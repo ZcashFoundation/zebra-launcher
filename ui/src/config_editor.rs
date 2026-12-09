@@ -457,14 +457,6 @@ enum NodeChange {
     Other,
 }
 
-/// Whether the page keeps the file and draft it shows through a change of the selected node:
-/// the same node's are kept (under another id they are read again around a pending draft);
-/// another node's are dropped before its own file is read, so a failed read cannot leave them
-/// on its page, nor a Retry put the other node's draft on top of its file.
-fn keeps_shown_file(change: NodeChange) -> bool {
-    change != NodeChange::Other
-}
-
 /// How the selected node changed from `before` to `now`, each its state and its id.
 fn node_change<N: PartialEq>(before: &(N, NodeId), now: &(N, NodeId)) -> NodeChange {
     if before.0 != now.0 {
@@ -489,6 +481,16 @@ struct ShownFile {
 }
 
 impl ShownFile {
+    /// Follows a change of the selected node. The same node's file and draft are kept (under
+    /// another id they are read again around a pending draft); another node's are dropped
+    /// before its own file is read, so a failed read cannot leave them on its page, nor a Retry
+    /// put the other node's draft on top of its file.
+    fn follow(self, change: NodeChange) {
+        if change == NodeChange::Other {
+            self.forget();
+        }
+    }
+
     /// Drops the file and the draft, which were another node's, until the selected node's file
     /// is read: the page shows it loading, and a failed read leaves nothing of the other file.
     fn forget(self) {
@@ -639,9 +641,7 @@ impl ConfigEditor {
             let shown = (node, node.info.with(|info| info.id.clone()));
             let change =
                 previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown));
-            if !keeps_shown_file(change) {
-                editor.shown_file().forget();
-            }
+            editor.shown_file().follow(change);
             match change {
                 NodeChange::Same => {}
                 NodeChange::Renamed => spawn_local(editor.reload_pending()),
@@ -1109,9 +1109,54 @@ mod tests {
     /// and draft on its page, nor let a Retry put that draft on top of its file.
     #[test]
     fn another_nodes_file_is_dropped_before_the_new_one_is_read() {
-        assert!(!keeps_shown_file(NodeChange::Other));
-        assert!(keeps_shown_file(NodeChange::Renamed));
-        assert!(keeps_shown_file(NodeChange::Same));
+        let owner = Owner::new();
+        owner.with(|| {
+            // Node A's file on the page, with an unsaved edit the draft could not take.
+            let on_a = || ShownFile {
+                document: RwSignal::new(Some(ConfigDocument {
+                    text: "[rpc]\nparallel_cpu_threads = 1\n".to_owned(),
+                    token: "a".to_owned(),
+                    path: "/a/zebrad.toml".to_owned(),
+                })),
+                load: RwSignal::new(Load::Ready),
+                draft: RwSignal::new("[rpc]\nparallel_cpu_threads = 2\n".to_owned()),
+                edits: RwSignal::new(with(&[(PORT.id(), "2")])),
+                render_error: RwSignal::new(Some("not written".to_owned())),
+                draft_epoch: StoredValue::new(3),
+            };
+            let shown = |file: ShownFile| {
+                (
+                    file.document.get_untracked(),
+                    file.load.get_untracked(),
+                    file.draft.get_untracked(),
+                    file.edits.get_untracked(),
+                    file.render_error.get_untracked(),
+                    file.draft_epoch.get_value(),
+                )
+            };
+            // The same node, under its id or another one: its file and draft stay.
+            for change in [NodeChange::Same, NodeChange::Renamed] {
+                let file = on_a();
+                let before = shown(file);
+                file.follow(change);
+                assert_eq!(shown(file), before, "{change:?}");
+            }
+            // Node B: nothing of A's file is left, B's is loading, and a save of A's draft
+            // under way no longer counts as the page's.
+            let file = on_a();
+            file.follow(NodeChange::Other);
+            assert_eq!(
+                shown(file),
+                (
+                    None,
+                    Load::Loading,
+                    String::new(),
+                    FormState::default(),
+                    None,
+                    4
+                )
+            );
+        });
     }
 
     #[test]
