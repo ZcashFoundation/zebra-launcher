@@ -166,10 +166,10 @@ from its disk image (copy it to Applications first) or an AppImage in a folder s
 If zebrad rejects an edited config, the launcher restores the previous file, restarts
 zebrad, and shows zebrad's error. Fix the key named in the error and save again.
 
-If Zeal was killed or the computer shut down while a save restarted zebrad, the next
-launch restores the previous file too. The edit is kept as `zebrad.toml.abandoned` next
-to the node's `zebrad.toml`, whose path the Configure page shows; copy what you need from
-it into Configure.
+If you quit Zeal while a save restarted zebrad, Zeal restores the previous file before it
+exits; if Zeal was killed or the computer shut down then, the next launch restores it.
+Either way the edit is kept as `zebrad.toml.abandoned` next to the node's `zebrad.toml`,
+whose path the Configure page shows; copy what you need from it into Configure.
 
 ## Observability stack (Prometheus and Grafana)
 

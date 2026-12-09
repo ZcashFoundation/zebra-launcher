@@ -470,7 +470,8 @@ Applying an edit:
    `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows zebrad's
    stderr plus "rolled back". A launcher exit during the restart restores the `.bak` too,
    since zebrad never loaded the new file. A crash mid-apply rolls back on the next
-   launch via the marker, keeping the interrupted file as `zebrad.toml.abandoned`.
+   launch via the marker. Both ways the interrupted file is kept as
+   `zebrad.toml.abandoned`, and the launcher log names it.
 
 `reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one

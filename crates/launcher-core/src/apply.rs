@@ -8,7 +8,8 @@
 //! zebrad is stopped and started with the new file: a start that fails as a
 //! configuration error restores the previous file and starts zebrad again
 //! with it; a supervisor that shut down (the launcher is exiting) restores
-//! the previous file too, since zebrad never loaded the new one; any other
+//! the previous file too, since zebrad never loaded the new one, and keeps
+//! the new one as `zebrad.toml.abandoned`, as the next launch would; any other
 //! outcome keeps the new file, since zebrad got past loading it (or is still
 //! starting when the wait runs out).
 //!
@@ -22,7 +23,7 @@ use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ExitClass, Phase}
 use tokio::task::{JoinError, spawn_blocking};
 
 use crate::{
-    config::{self, ConfigEditError, ManagedKeys},
+    config::{self, ConfigEditError, ManagedKeys, PendingApply},
     paths::NodePaths,
     supervisor::{SupervisorError, SupervisorHandle},
 };
@@ -94,12 +95,25 @@ fn stopping_error() -> ApplyError {
     )
 }
 
-/// The supervisor refused to stop zebrad.
-fn stop_error(err: SupervisorError) -> ApplyError {
-    match err {
-        SupervisorError::Closed => closed_error(),
-        other => apply_error(ApplyErrorKind::Internal, other),
+/// The launcher is exiting before zebrad loaded the new file: restores the
+/// previous file and keeps the new one as `zebrad.toml.abandoned`, as the
+/// next launch would ([`PendingApply::abandon`]), since the editor's window
+/// is closing and the edit has no other copy. If that fails, the pending
+/// marker makes the next launch do it.
+async fn abandon(pending: PendingApply) -> ApplyError {
+    match blocking(move || pending.abandon())
+        .await
+        .and_then(|kept| kept.map_err(io_error))
+    {
+        Ok(Some(recovered)) => tracing::warn!("{recovered}"),
+        // No backup to restore: the new file stays as zebrad.toml.
+        Ok(None) => {}
+        Err(err) => tracing::warn!(
+            %err,
+            "could not undo the configuration change the launcher's exit interrupted; the next launch will"
+        ),
     }
+    closed_error()
 }
 
 fn edit_error(err: ConfigEditError) -> ApplyError {
@@ -134,7 +148,8 @@ async fn blocking<T: Send + 'static>(
 /// configuration error, the previous file is restored, zebrad is started
 /// with it, and the outcome is [`ApplyOutcome::RolledBack`] with zebrad's
 /// message. When the launcher exits during the restart, the previous file is
-/// restored and the error is [`ApplyErrorKind::Closed`]. Any other start
+/// restored, the new one is kept as `zebrad.toml.abandoned`, and the error
+/// is [`ApplyErrorKind::Closed`]. Any other start
 /// failure, or a start still under way when the wait runs out, keeps the new
 /// file (zebrad got past loading it): the outcome is
 /// [`ApplyOutcome::NotStarted`], and the status shows the rest. Rejections leave the file unchanged. A change an earlier
@@ -189,10 +204,18 @@ pub async fn apply_and_restart<N: ApplyNode>(
     }
 
     if let Err(err) = node.stop().await {
-        // The launcher is exiting. Restore the file now; if that fails, the
-        // pending marker makes the next launch do it.
-        let _ = blocking(move || pending.rollback()).await;
-        return Err(stop_error(err));
+        if matches!(err, SupervisorError::Closed) {
+            return Err(abandon(pending).await);
+        }
+        // zebrad still runs with the previous file, and the editor keeps the
+        // draft. If the restore fails, the next save or launch does it.
+        if let Err(rollback) = blocking(move || pending.rollback())
+            .await
+            .and_then(|restored| restored.map_err(io_error))
+        {
+            tracing::warn!(%rollback, "could not restore the previous zebrad.toml");
+        }
+        return Err(apply_error(ApplyErrorKind::Internal, err));
     }
 
     match tokio::time::timeout(start_timeout, node.start()).await {
@@ -222,13 +245,8 @@ pub async fn apply_and_restart<N: ApplyNode>(
             Ok(ApplyOutcome::RolledBack { error })
         }
         // The launcher is exiting: its shutdown answered the stop, then
-        // refused the start, so zebrad never loaded the new file. Restore the
-        // file now; if that fails, the pending marker makes the next launch
-        // do it.
-        Ok(Err(SupervisorError::Closed)) => {
-            let _ = blocking(move || pending.rollback()).await;
-            Err(closed_error())
-        }
+        // refused the start, so zebrad never loaded the new file.
+        Ok(Err(SupervisorError::Closed)) => Err(abandon(pending).await),
         started => {
             let outcome = match started {
                 Ok(Ok(())) => {
@@ -442,6 +460,15 @@ mod tests {
     fn assert_restored(paths: &NodePaths, original: &ConfigDocument) {
         assert_eq!(file(paths), original.text);
         assert!(!paths.pending_apply_marker().exists(), "marker removed");
+    }
+
+    /// The edit a launcher exit interrupted is kept next to the restored file.
+    fn assert_abandoned(paths: &NodePaths, original: &ConfigDocument) {
+        assert_eq!(
+            fs::read_to_string(paths.zebrad_config_abandoned())
+                .expect("the interrupted edit is kept"),
+            new_text(original)
+        );
     }
 
     #[tokio::test]
@@ -693,11 +720,13 @@ mod tests {
         assert_eq!(err.kind, ApplyErrorKind::Closed);
         assert_eq!(node.starts(), 0);
         assert_restored(&paths, &original);
+        assert_abandoned(&paths, &original);
     }
 
     /// The user quits while the apply's stop is under way: the shutdown
     /// answers the stop, then refuses the start. zebrad never loaded the new
-    /// file, so it must not be kept.
+    /// file, so it is not kept as zebrad.toml, but it is kept next to it: the
+    /// editor's window is closing, so the edit has no other copy.
     #[tokio::test]
     async fn a_supervisor_closed_before_the_start_undoes_the_change_and_says_so() {
         let (_dir, paths, keys, original) = setup();
@@ -708,6 +737,7 @@ mod tests {
         assert_eq!(err.kind, ApplyErrorKind::Closed);
         assert_eq!((node.stops(), node.starts()), (1, 1));
         assert_restored(&paths, &original);
+        assert_abandoned(&paths, &original);
     }
 
     #[tokio::test]

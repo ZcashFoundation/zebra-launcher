@@ -533,9 +533,11 @@ fn lookup<'a>(doc: &'a DocumentMut, section: &str, key: &str) -> Option<&'a Item
 
 /// A configuration change written to disk but not yet confirmed by a zebrad run.
 ///
-/// Call [`PendingApply::commit`] once zebrad started with the new file, or
-/// [`PendingApply::rollback`] if it refused it. Dropping it does neither: the
-/// pending marker stays, so [`recover`] rolls back on the next launch.
+/// Call [`PendingApply::commit`] once zebrad started with the new file,
+/// [`PendingApply::rollback`] if it refused it, or [`PendingApply::abandon`]
+/// if the launcher exits before zebrad loaded it. Dropping it does none of
+/// these: the pending marker stays, so [`recover`] rolls back on the next
+/// launch.
 #[must_use = "a pending apply must be committed or rolled back"]
 #[derive(Debug)]
 pub struct PendingApply {
@@ -552,6 +554,14 @@ impl PendingApply {
     /// Restores the previous file from `zebrad.toml.bak`.
     pub fn rollback(self) -> Result<(), ConfigError> {
         restore_backup(&self.paths)
+    }
+
+    /// Restores the previous file as [`recover`] does at the next launch,
+    /// keeping the new one as `zebrad.toml.abandoned` first: for a change the
+    /// launcher's exit interrupted before zebrad loaded the new file, whose
+    /// edit then has no other copy (the editor's window is closing).
+    pub fn abandon(self) -> Result<Option<Recovered>, ConfigError> {
+        recover(&self.paths)
     }
 }
 
