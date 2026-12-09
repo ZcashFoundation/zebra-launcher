@@ -111,6 +111,9 @@ impl NodeState {
 
     /// Applies the node's part of a tick: each value it carries is marked seen, so a snapshot
     /// read before it is not applied over it, and recorded. A value it leaves out is unchanged.
+    /// The last sample of a run that ended goes into the history before the newest sample: it
+    /// is older, and usually the run's final reading, which the newest (`None`) replaced
+    /// within the tick's interval.
     pub fn apply_tick(&self, tick: NodeTick) {
         let NodeTick {
             id: _,
@@ -118,7 +121,12 @@ impl NodeState {
             details,
             metrics,
             resources,
+            ended,
         } = tick;
+        if let Some(Some(last)) = ended {
+            self.resource_history
+                .update(|history| history.push_ended(&last));
+        }
         if let Some(stats) = stats {
             self.mark_seen(|seen| &mut seen.stats);
             self.record_stats(stats);
@@ -352,6 +360,7 @@ mod tests {
             details: None,
             metrics: None,
             resources: None,
+            ended: None,
         }
     }
 
@@ -478,6 +487,86 @@ mod tests {
             node.apply_tick(unchanged());
             assert_eq!(node.stats.get_untracked(), Some(stats(10, 100)));
             assert_eq!(node.details.get_untracked(), Some(details(10)));
+        });
+    }
+
+    /// A run's final reading and the run's end fall within one tick: the tick's `resources` is
+    /// `None`, and `ended` the final reading, from which the card's `last run:` line is built.
+    #[test]
+    fn a_runs_final_reading_withdrawn_within_a_tick_is_its_last_run() {
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = node();
+            let last_run = || {
+                node.resource_history
+                    .with_untracked(ResourceHistory::last_run)
+                    .expect("a run")
+            };
+            node.apply_tick(NodeTick {
+                resources: Some(Some(resources(10))),
+                ..unchanged()
+            });
+            // Run 1's last 2 s burned 3 cores and wrote 1 MB.
+            let last = NodeResources {
+                at: at(1012),
+                run_secs: 12.0,
+                cpu_secs: 16.0,
+                written_bytes: Some(1_000_002),
+                ..resources(10)
+            };
+            node.apply_tick(NodeTick {
+                resources: Some(None),
+                ended: Some(Some(last)),
+                ..unchanged()
+            });
+            assert_eq!(node.resources.get_untracked(), None);
+            let summary = last_run();
+            assert_eq!(summary.run, 1);
+            assert_eq!(summary.written, Some(1_000_002), "the final reading's");
+            assert_eq!(summary.avg_cores, Some(16.0 / 12.0));
+
+            // Run 2 lasts 1 s, within one tick, which brings only its last sample.
+            let short = NodeResources {
+                run: 2,
+                spawned_at: at(2000),
+                at: at(2001),
+                run_secs: 1.0,
+                cpu_secs: 0.5,
+                written_bytes: Some(7),
+                ..resources(1)
+            };
+            node.apply_tick(NodeTick {
+                resources: Some(None),
+                ended: Some(Some(short.clone())),
+                ..unchanged()
+            });
+            let summary = last_run();
+            assert_eq!(
+                (summary.run, summary.written),
+                (2, Some(7)),
+                "run 2, not run 1's figures"
+            );
+
+            // Run 3 goes on, and a tick with every value carries run 2's last again: it is not
+            // filed after run 3's samples.
+            let run3 = NodeResources {
+                run: 3,
+                spawned_at: at(3000),
+                at: at(3005),
+                ..resources(5)
+            };
+            node.apply_tick(NodeTick {
+                resources: Some(Some(run3.clone())),
+                ..unchanged()
+            });
+            let before = node.resource_history.get_untracked();
+            node.apply_tick(NodeTick {
+                resources: Some(Some(run3)),
+                ended: Some(Some(short)),
+                ..unchanged()
+            });
+            assert_eq!(node.resource_history.get_untracked(), before);
+            assert_eq!(last_run().run, 3);
         });
     }
 

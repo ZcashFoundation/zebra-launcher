@@ -27,7 +27,7 @@ backend that makes every page demoable. Its node-scoped API is the backend's (`m
 every node command and event carries a node's id, and the mock's zebrad below is the first node.
 Like the backend, the mock sends a status change at once and the other values (statistics,
 details, metrics, resources, the computer's) in a tick every 5 s, so they show up to 5 s after
-they change. Unlike the backend, it ignores `set_ui_visible`: its ticks go on while the page is
+they change; a run's last sample goes in the tick that brings the run's end, as `ended`. Unlike the backend, it ignores `set_ui_visible`: its ticks go on while the page is
 hidden.
 
 - zebrad "starts" on load (Starting, then Running) and Start / Stop / Restart change the phase

@@ -277,6 +277,10 @@ pub struct NodeHandle {
     /// The newest sample of the node's process tree, `None` while it has no
     /// run or on a platform without a resource reader.
     pub resources: watch::Receiver<Option<NodeResources>>,
+    /// The last sample of the node's newest run whose sample was withdrawn:
+    /// on Linux its final reading, which `resources` turns into `None`
+    /// milliseconds later ([`resources::Registration::ended`]).
+    pub ended: watch::Receiver<Option<NodeResources>>,
     /// Keeps the node's starts, data changes and config writes apart.
     pub gates: NodeGates,
     /// Bumped by every log subscription to the node; an older forwarder
@@ -1065,6 +1069,7 @@ impl Actor {
             details,
             metrics,
             resources,
+            ended,
         } = runtime::spawn(&self.config, &self.hub, spec_rx.clone(), listeners_rx)?;
         // Phase changes reach the summaries through the actor.
         let mut status = supervisor.watch_status();
@@ -1096,6 +1101,7 @@ impl Actor {
                 details,
                 metrics,
                 resources,
+                ended,
                 log_generation: Arc::new(AtomicU64::new(0)),
             },
             spec: spec_tx,

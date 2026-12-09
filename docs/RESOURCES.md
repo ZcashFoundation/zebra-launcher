@@ -417,7 +417,8 @@ with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) ev
 `hub.register(spec_rx)` before it starts the supervisor, sets
 `SupervisorConfig::final_readings` to the registration's `FinalReadings`, and once the
 supervisor exists calls `registration.track(supervisor.watch_probe())`.
-`NodeHandle.resources` is the receiver that returns.
+`NodeHandle.resources` is the receiver that returns, and `NodeHandle.ended` is
+`registration.ended()`, taken before the track.
 
 ```rust
 /// Starts the hub, which reads with `reader` every `every` (5 s), and Zeal's own process.
@@ -439,6 +440,8 @@ impl HubHandle {
 impl Registration {
     /// For `SupervisorConfig::final_readings`; cheap to clone.
     pub fn final_readings(&self) -> FinalReadings;
+    /// The last sample of the newest run whose sample was withdrawn or replaced.
+    pub fn ended(&self) -> watch::Receiver<Option<NodeResources>>;
     /// Sync: one command over an unbounded channel.
     pub fn track(
         self,
@@ -515,6 +518,17 @@ impl FinalReadings {
    - Without an ack within 2 s, when the read fails, or without a `FinalReadings`, the run
      ends with its last published counters, as before. So do runs on macOS and Windows,
      which still miss up to their last 5 s.
+   - **The run's last sample.** The supervisor finalizes the run milliseconds after the ack,
+     and the hub then publishes `None`, so the final reading and the `None` fall within one
+     interval of the bridge's tick, which reads only the newest value: it would carry only
+     the `None`. So whenever the hub withdraws a node's sample (the run ended, its reader
+     panicked, or the hub ends) or replaces it with a newer run's, it first publishes that
+     sample on the node's `ended` watch (`Registration::ended`, `NodeHandle.ended`). The tick
+     carries it as `NodeTick::ended`, read after `resources`, and the UI files it in the
+     node's history before the tick's `resources` (`ResourceHistory::push_ended`, which
+     skips the sample it took last, since a tick with every value carries it again). A run
+     shorter than one tick, whose every sample falls between two ticks, is filed by its last
+     sample too. If two runs end within one tick, only the second's last sample arrives.
 8. **Drop.** A node is dropped when its probe's sender (its supervisor) closes, or when
    every receiver of its samples is gone. The hub ends when no handle and no node are left.
 9. **Logs.** What the hub logs about a node goes in the node's span
@@ -638,7 +652,9 @@ impl MachineSampler {
 - **Bridge.** The `node_resources` and `machine_resources` events above are gone: each
   node's resources and the computer's travel in the `tick` event every 5 s, when they
   changed, beside the nodes' other values (`bridge::forward_ticks`, see
-  [ARCHITECTURE.md](ARCHITECTURE.md#ui-and-backend-ipc)). The snapshot commands stay for the
+  [ARCHITECTURE.md](ARCHITECTURE.md#ui-and-backend-ipc)), with the last sample of each
+  node's newest run that ended (`NodeTick::ended`, see "The run's last sample" under
+  [The ResourceHub](#the-resourcehub)). The snapshot commands stay for the
   first load. A zebrad sample is about 0.6 kB, a three-process tree about 1 kB.
 - **Command lists.** The commands go into three lists: `COMMANDS` in `build.rs`,
   `generate_handler!` in `lib.rs`, and `capabilities/main.json` (`allow-get-node-resources`,
@@ -1108,7 +1124,8 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
 
 - **`NodeState`** (`node_state.rs`) gains `resources: RwSignal<Option<NodeResources>>`,
   `resource_history: RwSignal<ResourceHistory>` and `record_resources`, which pushes and
-  then sets, like `record_metrics`.
+  then sets, like `record_metrics`. `apply_tick` files a tick's `ended` sample with
+  `ResourceHistory::push_ended` before it records the tick's `resources`.
 - **`AppState`** (`app.rs`) gains `machine: RwSignal<Option<MachineResources>>` and
   `machine_history: RwSignal<MachineHistory>`.
 - **Subscriptions.** Two more `subscribe_then_fetch` blocks feed these signals, and
@@ -1454,7 +1471,7 @@ New fake-zebrad modes, documented in its mode table:
 | `FAKE_ZEBRAD_CHILD=session` | The child calls `setsid()` first, like Zebend's services. | It is a member: by parent link on Unix, by the job on Windows. |
 | `FAKE_ZEBRAD_CHILD=short` | A child that spins 100 ms and exits; this test samples every 1 s, so the child falls between two samples. | Its CPU is still counted; it is never listed. |
 | `FAKE_ZEBRAD_CHILD=late` | A child that spins 500 ms and exits; fake-zebrad reaps it 15 s later. | `cpu_secs` counts the child's CPU once on every OS. |
-| `FAKE_ZEBRAD_EXIT_AFTER_MS=2500`, with `BURN_MS=1500` and `WRITE_MB=32` | Exits 0 that long after `Starting zebrad`, once the burn and the write are done: between the spawn's reading and the first tick at the real 5 s interval. | Linux (`the_final_interval_of_a_run_is_counted`, bugs-deferred row 8): the run's last sample, its final reading, has `cpu_secs` ≥ 1.4 and `written_bytes` ≥ 32 MiB. |
+| `FAKE_ZEBRAD_EXIT_AFTER_MS=2500`, with `BURN_MS=1500` and `WRITE_MB=32` | Exits 0 that long after `Starting zebrad`, once the burn and the write are done: between the spawn's reading and the first tick at the real 5 s interval. | Linux (`the_final_interval_of_a_run_is_counted`, bugs-deferred row 8): the run's last sample, its final reading, has `cpu_secs` ≥ 1.4 and `written_bytes` ≥ 32 MiB. Linux (`the_tick_after_a_run_ended_carries_its_final_reading`): a `TickBuilder` over the node's watches, built after the spawn's reading and again after the run's end, carries `resources: None` and the final reading, with those figures, in `ended`. |
 
 The ignored real-zebrad contract job (`tests/real_zebrad.rs`) gains one check: on Regtest,
 the pinned zebrad's memory is at least its own state memory, it is one process (its Regtest

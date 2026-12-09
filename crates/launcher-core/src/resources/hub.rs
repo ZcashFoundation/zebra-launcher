@@ -33,6 +33,11 @@
 //!   reported ([`ExitIo`]), folds and publishes the reading, then answers. It takes one final
 //!   reading per run, and only while the probe names the run. The run is still read on the
 //!   ticks until its probe changes, for what outlives the root.
+//! - A run's last sample is kept for those who read the samples only now and then: when the
+//!   hub withdraws a node's sample (its run ended, or its reader panicked) or replaces it with
+//!   a newer run's, it first publishes that sample as the run's last
+//!   ([`Registration::ended`]). The bridge's tick reads the samples every 5 s, and the final
+//!   reading is followed by the run's `None` within milliseconds.
 //! - What the hub logs about a node goes in a `node` span built as it logs, from the node's
 //!   spec as it is then, so a renamed node's lines carry its new id. The hub logs in no span
 //!   of its caller.
@@ -113,6 +118,7 @@ fn start(reader: Arc<dyn Reader>, every: Duration, own: Option<TreeProbe>) -> Hu
             who: Who::Zeal { _probe: probe_tx },
             probe,
             tx,
+            ended: watch::Sender::new(None),
             finals: None,
         });
     }
@@ -145,6 +151,7 @@ impl HubHandle {
             spec,
             finals,
             requests,
+            ended: watch::Sender::new(None),
         }
     }
 
@@ -176,12 +183,23 @@ pub struct Registration {
     spec: watch::Receiver<NodeSpec>,
     finals: FinalReadings,
     requests: mpsc::Receiver<FinalReq>,
+    ended: watch::Sender<Option<NodeResources>>,
 }
 
 impl Registration {
     /// Where the node's supervisor asks for the final reading of each run.
     pub fn final_readings(&self) -> FinalReadings {
         self.finals.clone()
+    }
+
+    /// The last sample of the node's newest run whose sample the hub withdrew (the run ended,
+    /// or its reader panicked) or replaced with a newer run's, published just before that.
+    /// The samples of [`Self::track`] hold only the newest, so one who reads them now and
+    /// then, as the bridge's tick does every 5 s, would see a run's final reading turn into
+    /// `None` within milliseconds and miss it; this keeps it. `None` until a run's sample is
+    /// withdrawn; closed when the node is dropped.
+    pub fn ended(&self) -> watch::Receiver<Option<NodeResources>> {
+        self.ended.subscribe()
     }
 
     /// Samples the tree of each run `probe` names, from its spawn until the probe is `None`,
@@ -201,6 +219,7 @@ impl Registration {
             who: Who::Node(self.spec),
             probe,
             tx,
+            ended: self.ended,
             finals: Some(self.requests),
         });
         rx
@@ -253,6 +272,8 @@ struct Track {
     who: Who,
     probe: watch::Receiver<Option<TreeProbe>>,
     tx: watch::Sender<Option<NodeResources>>,
+    /// Its runs' last samples ([`Registration::ended`]); nobody reads Zeal's.
+    ended: watch::Sender<Option<NodeResources>>,
     /// The requests for its runs' final readings; `None` for Zeal's own process.
     finals: Option<mpsc::Receiver<FinalReq>>,
 }
@@ -308,6 +329,8 @@ struct Node {
     who: Who,
     probe: watch::Receiver<Option<TreeProbe>>,
     tx: watch::Sender<Option<NodeResources>>,
+    /// Its runs' last samples, published through [`publish`].
+    ended: watch::Sender<Option<NodeResources>>,
     /// Wakes the actor for this node; armed when it is polled, and spent when it wakes.
     wake: Option<WakeFuture>,
     /// The requests for its runs' final readings, until every sender is gone.
@@ -457,6 +480,27 @@ fn without_nodes(reading: &mut TreeReading, own: u32, roots: &[u32]) {
     });
 }
 
+/// Publishes `next` on `tx`, a node's samples. A sample of another run that it replaces, with
+/// `None` or with a newer run's sample, goes on `ended` first, as that run's last
+/// ([`Registration::ended`]). `None` over `None` wakes no receiver.
+fn publish(
+    tx: &watch::Sender<Option<NodeResources>>,
+    ended: &watch::Sender<Option<NodeResources>>,
+    next: Option<NodeResources>,
+) {
+    let last = match (&*tx.borrow(), &next) {
+        (None, None) => return,
+        (Some(last), next) if next.as_ref().is_none_or(|next| next.run != last.run) => {
+            Some(last.clone())
+        }
+        _ => None,
+    };
+    if last.is_some() {
+        ended.send_replace(last);
+    }
+    tx.send_replace(next);
+}
+
 /// Whether `denied` holds a field whose refusal is not in `logged` yet.
 fn unlogged(denied: Denied, logged: Denied) -> bool {
     (denied.cpu && !logged.cpu)
@@ -506,12 +550,13 @@ impl Hub {
         loop {
             let next = tokio::select! {
                 track = cmds.recv(), if open => match track {
-                    Some(Track { who, probe, tx, finals }) => {
+                    Some(Track { who, probe, tx, ended, finals }) => {
                         let i = self.nodes.len();
                         self.nodes.push(Node {
                             who,
                             probe,
                             tx,
+                            ended,
                             wake: None,
                             finals,
                             run: None,
@@ -536,7 +581,7 @@ impl Hub {
             };
             if next.is_err() {
                 for node in &self.nodes {
-                    node.tx.send_if_modified(|sample| sample.take().is_some());
+                    publish(&node.tx, &node.ended, None);
                 }
                 return;
             }
@@ -554,7 +599,7 @@ impl Hub {
         match probe {
             None => {
                 node.run = None;
-                node.tx.send_if_modified(|sample| sample.take().is_some());
+                publish(&node.tx, &node.ended, None);
                 Ok(())
             }
             Some(probe) if node.run.as_ref().map(|run| run.probe.run) == Some(probe.run) => Ok(()),
@@ -723,7 +768,7 @@ impl Hub {
                 if matches!(kind, Kind::Final(_)) && just_read {
                     sample.cpu_cores = node.tx.borrow().as_ref().and_then(|last| last.cpu_cores);
                 }
-                node.tx.send_replace(Some(sample));
+                publish(&node.tx, &node.ended, Some(sample));
                 run.read_at = Some(started);
             }
             Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
@@ -747,7 +792,7 @@ impl Hub {
             }
             None => {
                 run.stopped = true;
-                node.tx.send_if_modified(|sample| sample.take().is_some());
+                publish(&node.tx, &node.ended, None);
                 node.who.span().in_scope(|| {
                     if zeal {
                         tracing::warn!("the resource reader failed; Zeal's own resources are not read again");
@@ -1365,6 +1410,54 @@ mod tests {
             [vec![asked(100, 1, false)]],
             "one read: the final one"
         );
+    }
+
+    /// One who reads the samples now and then, as the bridge's tick does, finds a run's final
+    /// reading already turned into `None`: the hub keeps the run's last sample.
+    #[tokio::test(start_paused = true)]
+    async fn a_runs_last_sample_is_kept_when_it_is_withdrawn_or_replaced() {
+        let (reader, _calls) = Fake::new(steady);
+        let hub = nodes_only(reader, EVERY);
+        let registration = hub.register(spec("zebrad-mainnet"));
+        let finals = registration.final_readings();
+        let mut ended = registration.ended();
+        let (probe_tx, probe_rx) = watch::channel(Some(probe(100, 1)));
+        let mut rx = registration.track(probe_rx);
+        next(&mut rx).await.expect("run 1, read at once");
+        next(&mut rx).await.expect("run 1 on the tick");
+        assert_eq!(*ended.borrow_and_update(), None, "no run ended yet");
+
+        // The final reading, then the supervisor finalizes the run.
+        assert!(finals.read(1, None, LIMIT).await, "answered");
+        let last = rx.borrow_and_update().clone().expect("the final reading");
+        assert!(
+            !ended.has_changed().expect("the node is tracked"),
+            "a sample of the run going on is not its last"
+        );
+        probe_tx.send_replace(None);
+        assert_eq!(next(&mut rx).await, None);
+        assert!(ended.has_changed().expect("the node is tracked"));
+        assert_eq!(
+            *ended.borrow_and_update(),
+            Some(last),
+            "the final reading is run 1's last"
+        );
+
+        // A run replaced by the next before the hub followed its end: the next run's first
+        // sample replaces its last, which is kept.
+        probe_tx.send_replace(Some(probe(100, 2)));
+        next(&mut rx).await.expect("run 2, read at once");
+        let last = rx.borrow().clone();
+        probe_tx.send_replace(Some(probe(100, 3)));
+        assert_eq!(next(&mut rx).await.expect("run 3").run, 3);
+        assert_eq!(*ended.borrow_and_update(), last, "run 2's last");
+
+        // Gone with the node.
+        drop(probe_tx);
+        tokio::time::timeout(LIMIT, ended.changed())
+            .await
+            .expect("closed in time")
+            .expect_err("closed with the node");
     }
 
     #[tokio::test(start_paused = true)]

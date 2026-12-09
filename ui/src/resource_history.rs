@@ -125,6 +125,8 @@ pub struct ResourceHistory {
     points: Vec<Point>,
     /// The newest [`WHOLE_SAMPLES`] samples as published.
     whole: VecDeque<NodeResources>,
+    /// The run and read time of the last sample [`Self::push_ended`] took.
+    ended: Option<(u64, SystemTime)>,
 }
 
 /// The growth of a counter between two points, per second of the run; `None` when either
@@ -153,6 +155,20 @@ impl ResourceHistory {
         while self.whole.len() > WHOLE_SAMPLES {
             self.whole.pop_front();
         }
+    }
+
+    /// Records the last sample of a run whose sample the backend withdrew
+    /// ([`NodeTick::ended`](launcher_types::NodeTick::ended)), before the tick's newest sample:
+    /// on Linux the run's final reading, which the tick's `resources` no longer holds. A tick
+    /// with every value carries it again, maybe after samples of the next run, so the sample
+    /// this took last is not taken again.
+    pub fn push_ended(&mut self, sample: &NodeResources) {
+        let key = (sample.run, sample.at);
+        if self.ended == Some(key) {
+            return;
+        }
+        self.ended = Some(key);
+        self.push(sample);
     }
 
     /// The newest sample, whole.

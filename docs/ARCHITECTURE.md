@@ -284,10 +284,15 @@ with its id and each of `stats` (`Option<NodeStats>`, the RPC poll), `details`
 (`Option<NodeDetails>`, the details behind the stats from the same poll), `metrics`
 (`Option<MetricsSnapshot>`: zebrad's Prometheus page, read every 10 s while it runs) and
 `resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
-the run is finalized) that changed; then `machine` (`Option<MachineResources>`: the
+the run is finalized) and `ended` (`Option<NodeResources>`: the last sample of its newest run
+whose sample was withdrawn) that changed; then `machine` (`Option<MachineResources>`: the
 computer's CPU and memory every 5 s, with the volumes that hold the nodes' data folders,
 read every 30 s) and `zeal` (Zeal's own row, which the UI does not show yet). A value left
-out is unchanged; on the wire it has no key, while a `None` is `null`. The bridge
+out is unchanged; on the wire it has no key, while a `None` is `null`. On Linux a run's final
+reading is followed within milliseconds by the run's `None`, so a tick usually finds only the
+`None` in `resources`: `ended` carries the final reading, and the UI files it in the node's
+history before it applies `resources`, skipping one it filed already (a tick with every value
+carries it again). The bridge
 (`src-tauri/src/bridge.rs`) runs one status forwarder per node, started when the node
 appears and stopped when it leaves (by handle serial, so a node that gets a new id during
 the first run gets a new one), and one task that builds a tick every 5 s with a
@@ -659,7 +664,10 @@ metrics poller it does not wait for `Running`. On Linux it also takes each run's
 reading, when the supervisor asks while it holds the exited zebrad unreaped: the zombie's
 CPU times and the I/O its exit reported, so a run's last seconds count (RESOURCES.md, "Final
 reading"); `runtime::spawn` registers the node on the hub before the supervisor exists, to
-give the supervisor that channel. It names the node in what it logs from the
+give the supervisor that channel. When the hub withdraws a node's sample, or replaces it with
+a newer run's, it first publishes that sample as the run's last
+(`watch<Option<NodeResources>>`, `NodeHandle.ended`), for the tick, which reads the samples
+only every 5 s. It names the node in what it logs from the
 spec watch, so a node the first run renames logs under its new id. In the same call it reads
 Zeal's own process, from the hub's start, into `HubHandle::zeal` (RESOURCES.md, "Zeal's own
 row"): without the nodes' trees and Zeal's rollup on every platform, and on Linux without

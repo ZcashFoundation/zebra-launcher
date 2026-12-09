@@ -1339,6 +1339,7 @@ mod tests {
             details: None,
             metrics: None,
             resources: None,
+            ended: None,
         };
         let owner = Owner::new();
         owner.with(|| {

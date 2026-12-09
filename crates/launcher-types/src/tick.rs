@@ -1,6 +1,6 @@
 //! One coalesced update of what changed: each node's statistics, details, metrics and
-//! resources, the computer's resources and Zeal's own row, carried only when they changed
-//! since the previous tick. The backend builds it every 5 s
+//! resources, and the last sample of its newest run that ended, the computer's resources and
+//! Zeal's own row, carried only when they changed since the previous tick. The backend builds it every 5 s
 //! (`launcher_core::tick::TickBuilder`) and sends it as the `tick` event
 //! ([`events::TICK`](crate::events::TICK)).
 //!
@@ -45,6 +45,14 @@ pub struct NodeTick {
     /// The newest sample of its process tree ([`NodeResources`]).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
     pub resources: Option<Option<NodeResources>>,
+    /// The last sample of its newest run whose sample was withdrawn ([`NodeResources`]): the
+    /// run ended, or its reader failed. A run's final reading comes milliseconds before its
+    /// `resources` turns `None`, so both usually change within one tick, which then carries
+    /// only that `None` in `resources`: this carries the final reading. A viewer files it
+    /// before `resources`. A tick with every value carries it again. `None` until a run's
+    /// sample was withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
+    pub ended: Option<Option<NodeResources>>,
 }
 
 /// Serde for a value that may be unchanged: `None` has no key, so the field needs
@@ -136,6 +144,7 @@ mod tests {
                 details: None,
                 metrics: Some(Some(metrics())),
                 resources: None,
+                ended: Some(Some(zeal())),
             }],
             machine: None,
             zeal: Some(Some(zeal())),
@@ -160,6 +169,7 @@ mod tests {
             "unchanged has no key: {json}"
         );
         assert_eq!(node["metrics"]["families"][0]["name"], "zcash_net_peers");
+        assert_eq!(node["ended"]["cpu_secs"], 3.5);
         let back: Tick = serde_json::from_value(json).expect("a tick deserializes");
         assert_eq!(back, tick);
 
@@ -186,6 +196,7 @@ mod tests {
                 details: None,
                 metrics: None,
                 resources: None,
+                ended: None,
             }]
         );
         assert_eq!((back.machine, back.zeal), (None, None));

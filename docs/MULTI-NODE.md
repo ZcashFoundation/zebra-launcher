@@ -477,7 +477,8 @@ Where phase 2a's code differs from the design above:
   phase.
 - **Events are `{node, value}`, or a tick.** A node-scoped event carries a `NodeEvent { node,
   value }` (`status`, `stale_process`), and `nodes` carries the list as `NodeInfo`s. Each
-  node's statistics, details, metrics and resources go out every 5 s in one `tick` with
+  node's statistics, details, metrics and resources, and the last sample of its newest run
+  that ended, go out every 5 s in one `tick` with
   every node's changes, each `NodeTick` with its node's id (see
   [ARCHITECTURE.md](ARCHITECTURE.md#ui-and-backend-ipc)).
 - **No kind adapter or `LaunchSpec` yet.** With zebrad the only kind, the supervisor still

@@ -324,7 +324,11 @@ impl HerdNode {
         let (node, stats) = (self.clone(), self.stats.clone());
         Effect::new(move |_| nodes::queue_stats(&node.id(), stats.get()));
         let (node, resources) = (self.clone(), self.samples.resources.clone());
-        Effect::new(move |_| nodes::queue_resources(&node.id(), resources.get()));
+        Effect::new(move |replaced: Option<Option<NodeResources>>| {
+            let sample = resources.get();
+            nodes::queue_resources(&node.id(), replaced.flatten(), sample.clone());
+            sample
+        });
     }
 
     /// The tip this node's network is at: the mock's Mainnet tip moves with the main node.

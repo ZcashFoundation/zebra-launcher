@@ -70,6 +70,8 @@ pub struct NodeWatches {
     pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
     /// [`NodeHandle::resources`].
     pub resources: watch::Receiver<Option<NodeResources>>,
+    /// [`NodeHandle::ended`].
+    pub ended: watch::Receiver<Option<NodeResources>>,
 }
 
 impl From<&NodeHandle> for NodeWatches {
@@ -81,6 +83,7 @@ impl From<&NodeHandle> for NodeWatches {
             details: node.details.clone(),
             metrics: node.metrics.clone(),
             resources: node.resources.clone(),
+            ended: node.ended.clone(),
         }
     }
 }
@@ -92,17 +95,28 @@ impl NodeWatches {
         self.details.mark_changed();
         self.metrics.mark_changed();
         self.resources.mark_changed();
+        self.ended.mark_changed();
         self
     }
 
     /// The node's values that changed since the last take, or all of them when `full`; `None`
     /// when none did.
+    ///
+    /// `ended` is read after `resources`: the hub publishes a run's last sample there before
+    /// it withdraws the run's sample, so a take that finds the withdrawal, or the next run's
+    /// sample, finds that last sample too.
     fn take(&mut self, full: bool) -> Option<NodeTick> {
         let stats = take(&mut self.stats, full);
         let details = take(&mut self.details, full);
         let metrics = take(&mut self.metrics, full);
         let resources = take(&mut self.resources, full);
-        if stats.is_none() && details.is_none() && metrics.is_none() && resources.is_none() {
+        let ended = take(&mut self.ended, full);
+        if stats.is_none()
+            && details.is_none()
+            && metrics.is_none()
+            && resources.is_none()
+            && ended.is_none()
+        {
             return None;
         }
         Some(NodeTick {
@@ -111,6 +125,7 @@ impl NodeWatches {
             details,
             metrics,
             resources,
+            ended,
         })
     }
 }
@@ -294,6 +309,7 @@ mod tests {
         details: watch::Sender<Option<NodeDetails>>,
         metrics: watch::Sender<Option<MetricsSnapshot>>,
         resources: watch::Sender<Option<NodeResources>>,
+        ended: watch::Sender<Option<NodeResources>>,
         watches: NodeWatches,
     }
 
@@ -320,11 +336,13 @@ mod tests {
         let (details, details_rx) = watch::channel(Some(details(height)));
         let (metrics, metrics_rx) = watch::channel(Some(metrics(height)));
         let (resources, resources_rx) = watch::channel(Some(resources(height)));
+        let (ended, ended_rx) = watch::channel(None);
         Node {
             stats,
             details,
             metrics,
             resources,
+            ended,
             watches: NodeWatches {
                 id: id(name),
                 serial,
@@ -332,6 +350,7 @@ mod tests {
                 details: details_rx,
                 metrics: metrics_rx,
                 resources: resources_rx,
+                ended: ended_rx,
             },
         }
     }
@@ -431,6 +450,7 @@ mod tests {
             details: Some(node.details.borrow().clone()),
             metrics: Some(node.metrics.borrow().clone()),
             resources: Some(node.resources.borrow().clone()),
+            ended: Some(node.ended.borrow().clone()),
         }
     }
 
@@ -442,6 +462,7 @@ mod tests {
             details: None,
             metrics: None,
             resources: None,
+            ended: None,
         }
     }
 
@@ -512,6 +533,38 @@ mod tests {
         assert_eq!(tick.zeal, Some(None));
         assert!(tick.nodes.is_empty());
         assert_eq!(builder.build(false), None, "a closed watch has nothing new");
+    }
+
+    /// The hub publishes a run's final reading, then the run's last sample, then the run's
+    /// `None`, within milliseconds: all between two builds. The next tick's `resources` holds
+    /// only the `None`, and `ended` the final reading.
+    #[test]
+    fn a_runs_last_sample_withdrawn_within_an_interval_is_carried() {
+        let a = node("zebrad-mainnet", 1, 100);
+        let (_list, nodes) = watch::channel(list(&[&a]));
+        let (_machine, _zeal, mut builder) = with_nodes(nodes);
+        builder
+            .build(false)
+            .expect("the first tick carries everything");
+
+        let last = resources(101);
+        a.resources.send_replace(Some(last.clone()));
+        a.ended.send_replace(Some(last.clone()));
+        a.resources.send_replace(None);
+        let tick = builder.build(false).expect("the run ended");
+        assert_eq!(
+            tick.nodes,
+            vec![NodeTick {
+                resources: Some(None),
+                ended: Some(Some(last.clone())),
+                ..unchanged(&a)
+            }]
+        );
+
+        // Carried once, and again by a full tick.
+        assert_eq!(builder.build(false), None);
+        let tick = builder.build(true).expect("a full tick is never empty");
+        assert_eq!(tick.nodes[0].ended, Some(Some(last)));
     }
 
     #[test]

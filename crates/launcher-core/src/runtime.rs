@@ -37,6 +37,9 @@ pub struct NodeActors {
     /// The newest sample of the node's process tree from the hub, `None`
     /// while it has no run or on a platform that is not measured yet.
     pub resources: watch::Receiver<Option<NodeResources>>,
+    /// The last sample of the node's newest run whose sample the hub
+    /// withdrew ([`Registration::ended`](crate::resources::Registration::ended)).
+    pub ended: watch::Receiver<Option<NodeResources>>,
 }
 
 /// Rolls back an interrupted configuration change of `spec`'s node, then
@@ -110,6 +113,7 @@ pub fn spawn(
     );
     let metrics =
         MetricsPoller::spawn_in(supervisor.watch_status(), config.metrics_interval, log_span);
+    let ended = registration.ended();
     let resources = registration.track(supervisor.watch_probe());
     Ok(NodeActors {
         supervisor,
@@ -117,6 +121,7 @@ pub fn spawn(
         details,
         metrics,
         resources,
+        ended,
     })
 }
 

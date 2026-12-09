@@ -47,6 +47,9 @@ struct Live {
     _dir: tempfile::TempDir,
     handle: SupervisorHandle,
     samples: watch::Receiver<Option<NodeResources>>,
+    /// The last sample of each run whose sample the hub withdrew.
+    #[cfg(target_os = "linux")]
+    ended: watch::Receiver<Option<NodeResources>>,
 }
 
 impl Live {
@@ -77,12 +80,16 @@ impl Live {
         config.final_readings = Some(registration.final_readings());
         configure(&mut config);
         let handle = supervisor::spawn(config).expect("supervisor");
+        #[cfg(target_os = "linux")]
+        let ended = registration.ended();
         let samples = registration.track(handle.watch_probe());
         within(handle.start()).await.expect("start");
         Live {
             _dir: dir,
             handle,
             samples,
+            #[cfg(target_os = "linux")]
+            ended,
         }
     }
 
@@ -384,6 +391,79 @@ async fn the_final_interval_of_a_run_is_counted() {
         }
     })
     .await;
+    assert_eq!(last.run, first.run);
+    assert!(last.cpu_secs >= 1.4, "the burn is counted: {last:?}");
+    assert!(
+        last.written_bytes.unwrap_or(0) >= 32 << 20,
+        "the write is counted: {last:?}"
+    );
+    live.stop().await;
+}
+
+/// The bridge reads the samples once per tick, every 5 s. A run's final reading is followed
+/// within milliseconds by the run's `None`, so both fall between two ticks and the next tick's
+/// `resources` holds only the `None`: the tick carries the final reading as the run's last
+/// sample (`NodeTick::ended`), with the run's last seconds counted (bugs-deferred row 8).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tick_after_a_run_ended_carries_its_final_reading() {
+    use std::sync::Arc;
+
+    use launcher_core::tick::{NodeWatches, TickBuilder};
+    use launcher_types::NodeId;
+
+    /// The node list's item: a bare node's watches, without a registry.
+    struct Listed(NodeWatches);
+
+    impl From<&Listed> for NodeWatches {
+        fn from(node: &Listed) -> Self {
+            node.0.clone()
+        }
+    }
+
+    let mut live = Live::start(
+        &[
+            ("FAKE_ZEBRAD_BURN_MS", "1500"),
+            ("FAKE_ZEBRAD_WRITE_MB", "32"),
+            ("FAKE_ZEBRAD_EXIT_AFTER_MS", "2500"),
+        ],
+        resources::INTERVAL,
+    )
+    .await;
+    let node = NodeWatches {
+        id: NodeId::new("zebrad-mainnet").expect("a valid id"),
+        serial: 1,
+        stats: watch::channel(None).1,
+        details: watch::channel(None).1,
+        metrics: watch::channel(None).1,
+        resources: live.samples.clone(),
+        ended: live.ended.clone(),
+    };
+    let (_list, nodes) = watch::channel(Arc::new(vec![Listed(node)]));
+    let mut builder = TickBuilder::new(nodes, watch::channel(None).1, watch::channel(None).1);
+    let first = live.until(LIMIT, "a sample", |_| {}, |_| true).await;
+    builder
+        .build(false)
+        .expect("the first tick carries everything");
+
+    // The run exits 2.5 s in, before the hub's first tick: its final reading, then its end.
+    within(async {
+        while live.samples.borrow_and_update().is_some() {
+            live.samples
+                .changed()
+                .await
+                .expect("the hub runs while it tracks the node");
+        }
+    })
+    .await;
+    let tick = builder.build(false).expect("the run ended");
+    let node = &tick.nodes[0];
+    assert_eq!(node.resources, Some(None), "the run is over");
+    let last = node
+        .ended
+        .clone()
+        .flatten()
+        .expect("the tick carries the run's last sample");
     assert_eq!(last.run, first.run);
     assert!(last.cpu_secs >= 1.4, "the burn is counted: {last:?}");
     assert!(

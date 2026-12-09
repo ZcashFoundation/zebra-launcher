@@ -99,7 +99,11 @@ fn watch_main() {
         queue(&main(), |tick| tick.metrics = Some(metrics));
     });
     let resources = mock.resources.clone();
-    Effect::new(move |_| queue_resources(&id(), resources.get()));
+    Effect::new(move |replaced: Option<Option<NodeResources>>| {
+        let sample = resources.get();
+        queue_resources(&id(), replaced.flatten(), sample.clone());
+        sample
+    });
     resources::report_machine();
     set_interval(send_tick, TICK_INTERVAL);
 }
@@ -122,6 +126,7 @@ pub(super) fn unchanged(node: &NodeId) -> NodeTick {
         details: None,
         metrics: None,
         resources: None,
+        ended: None,
     }
 }
 
@@ -143,8 +148,21 @@ pub(super) fn queue_stats(node: &NodeId, stats: Option<NodeStats>) {
     queue(node, |tick| tick.stats = Some(stats));
 }
 
-pub(super) fn queue_resources(node: &NodeId, sample: Option<NodeResources>) {
-    queue(node, |tick| tick.resources = Some(sample));
+/// Notes `node`'s new sample for the next tick. A sample of another run that it replaces
+/// (`replaced`), with `None` or with a newer run's, is noted first as that run's last, as the
+/// backend's hub publishes it: the tick may otherwise carry only the `None`.
+pub(super) fn queue_resources(
+    node: &NodeId,
+    replaced: Option<NodeResources>,
+    sample: Option<NodeResources>,
+) {
+    let ended = replaced.filter(|last| sample.as_ref().is_none_or(|next| next.run != last.run));
+    queue(node, |tick| {
+        if let Some(last) = ended {
+            tick.ended = Some(Some(last));
+        }
+        tick.resources = Some(sample);
+    });
 }
 
 pub(super) fn queue_machine(machine: Option<MachineResources>) {
