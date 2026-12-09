@@ -940,6 +940,63 @@ async fn a_tip_success_clears_the_rpc_error() {
     assert_eq!(*stats.borrow(), None);
 }
 
+/// At the production cadence, zebrad writes its cookie after the first calls failed: the first
+/// statistics wait for `getinfo` and `getmempoolinfo`, asked again as soon as the tip answers,
+/// and the peer list follows. Before, those early failures let the statistics out with 0 peers,
+/// no version and an empty mempool until the next minute's calls.
+#[tokio::test]
+async fn a_cookie_written_late_gives_full_first_statistics() {
+    let fake = spawn_fake().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cookie_file = dir.path().join(".cookie");
+    let cadence = Cadence {
+        tip: Duration::from_millis(100),
+        ..Cadence::default()
+    };
+    assert_eq!(cadence.info, Duration::from_secs(60));
+    assert_eq!(cadence.mempool, Duration::from_secs(60));
+    let (
+        _status_tx,
+        MonitorOutput {
+            mut stats,
+            mut details,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_with(&fake, cookie_file.clone(), cadence);
+    // The first calls of the tip, getinfo, getmempoolinfo and getpeerinfo all failed, and the
+    // tip failed again since.
+    wait_for(&mut rpc_error, "the first calls' failures", |p| {
+        p.as_ref().is_some_and(|p| p.failures >= 6)
+    })
+    .await;
+
+    // Written whole, as zebrad does.
+    let written = dir.path().join(".cookie.tmp");
+    std::fs::copy(&fake.cookie_file, &written).expect("copy cookie");
+    std::fs::rename(&written, &cookie_file).expect("move cookie");
+    let first = wait_for(&mut stats, "stats", Option::is_some)
+        .await
+        .expect("some");
+    assert_eq!(first.peers, 8);
+    assert_eq!(first.zebrad_version, "7.0.0");
+    assert_eq!(first.mempool_transactions, 42);
+    // Well before getpeerinfo's next minute.
+    let detail = wait_for(&mut details, "the peer list", |d| {
+        d.as_ref().is_some_and(|d| d.peers.len() == 8)
+    })
+    .await
+    .expect("some");
+    assert_eq!(detail.mempool_bytes, Some(32_500));
+    let counts = call_counts(&fake).await;
+    for method in ["getinfo", "getmempoolinfo", "getpeerinfo"] {
+        assert_eq!(
+            counts[method], 1,
+            "asked once the cookie was there: {counts}"
+        );
+    }
+}
+
 /// A tier that fails keeps what it last answered while the tip refreshes the rest; once the
 /// tip fails too, the statistics keep their values and the time of its last answer.
 #[tokio::test]

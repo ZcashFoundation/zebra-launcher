@@ -10,8 +10,10 @@
 //!
 //! Each tier's call has its own time limit and runs apart from the others, so a slow or
 //! failing call holds up no other tier, and a tier that fails keeps what it last answered.
-//! The statistics and details appear once the tip has answered and the first `getinfo` and
-//! `getmempoolinfo` calls came back, and only the tip's answers refresh their `updated_at`.
+//! The statistics and details appear once the tip has answered and `getinfo` and
+//! `getmempoolinfo` have each answered, or failed since the node answered; only the tip's
+//! answers refresh their `updated_at`. A tier whose call failed before the node answered, as
+//! every call does before zebrad writes its cookie, is asked again as soon as the tip answers.
 //! The first failed call of any tier sets the RPC problem, which the next answer of the tip
 //! clears.
 
@@ -187,6 +189,11 @@ impl Polled {
         self.started[tier.index()] = Some(at);
     }
 
+    /// Makes `tier` due at once, as if it was not called yet in this run.
+    pub fn forget(&mut self, tier: Tier) {
+        self.started[tier.index()] = None;
+    }
+
     /// Notes whether the last end-of-support check failed in a way that may pass next time:
     /// it is then due again after the tip's interval instead of the hour.
     pub fn retry_eos(&mut self, retry: bool) {
@@ -345,6 +352,9 @@ impl Monitor {
 /// One call of a tier, in flight.
 type Call = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
+/// A call in flight, and when it started.
+type Flight = (Instant, Call);
+
 /// What a call of a tier got.
 enum Answer {
     Tip(Result<BlockchainInfo, RpcError>),
@@ -365,6 +375,17 @@ impl Answer {
             Answer::Eos(_) => Tier::Eos,
         }
     }
+
+    /// Whether the node answered the call.
+    fn is_ok(&self) -> bool {
+        match self {
+            Answer::Tip(reply) => reply.is_ok(),
+            Answer::Info(reply) => reply.is_ok(),
+            Answer::Mempool(reply) => reply.is_ok(),
+            Answer::Peers(reply) => reply.is_ok(),
+            Answer::Eos(reply) => reply.is_ok(),
+        }
+    }
 }
 
 /// The state of one zebrad run: its calls, and what each tier last answered, kept while it
@@ -376,9 +397,14 @@ struct Run {
     starting_since: Option<Instant>,
     polled: Polled,
     /// Each tier's call in flight, by [`Tier::index`].
-    calls: [Option<Call>; 5],
-    /// Whether each tier's first call came back, answered or failed, by [`Tier::index`].
-    back: [bool; 5],
+    calls: [Option<Flight>; 5],
+    /// Whether each tier has answered in this run, by [`Tier::index`].
+    answered: [bool; 5],
+    /// When each tier's last call that came back, answered or failed, started, by
+    /// [`Tier::index`].
+    came_back: [Option<Instant>; 5],
+    /// When the tip's first call that answered started: the node answers from then on.
+    answering_since: Option<Instant>,
     /// The tip's last answer, and when it came.
     tip: Option<(BlockchainInfo, SystemTime)>,
     info: Option<Info>,
@@ -395,7 +421,9 @@ impl Run {
             starting_since: None,
             polled: Polled::default(),
             calls: Default::default(),
-            back: [false; 5],
+            answered: [false; 5],
+            came_back: [None; 5],
+            answering_since: None,
             tip: None,
             info: None,
             mempool: None,
@@ -422,7 +450,7 @@ impl Run {
             if self.calls[tier.index()].is_none() && cadence.due(tier, &self.polled, now, starting)
             {
                 self.polled.start(tier, now);
-                self.calls[tier.index()] = Some(self.call(tier, cadence.timeout(tier)));
+                self.calls[tier.index()] = Some((now, self.call(tier, cadence.timeout(tier))));
             }
         }
     }
@@ -471,16 +499,38 @@ impl Run {
         }
     }
 
-    /// Keeps what `answer` brought, or notes its failure, then publishes what changed.
+    /// Whether `tier` has answered in this run, or failed in a call that started once the node
+    /// answered. A failure from before then, an unwritten cookie or a closed port, says nothing
+    /// about what the running node answers.
+    fn heard(&self, tier: Tier) -> bool {
+        let i = tier.index();
+        self.answered[i]
+            || matches!(
+                (self.came_back[i], self.answering_since),
+                (Some(started), Some(since)) if started >= since
+            )
+    }
+
+    /// Keeps what `answer` to a call started at `started` brought, or notes its failure, then
+    /// publishes what changed.
     ///
-    /// The statistics and details are first published once the tip has answered and the
-    /// first calls of `getinfo` and `getmempoolinfo`, which the tip's first call starts with,
-    /// came back: so they do not show 0 peers for the moment before `getinfo` answers. The
-    /// peer list and end of support come when they come.
-    fn apply(&mut self, answer: Answer, problem: &mut Option<RpcProblem>, out: &Outputs) {
-        self.back[answer.tier().index()] = true;
+    /// The statistics and details are first published once the tip has answered and
+    /// `getinfo` and `getmempoolinfo` were [heard](Run::heard): so they do not show 0 peers
+    /// for the moment before `getinfo` answers. Once the tip answers, a tier not heard and not
+    /// in flight is asked again at once, instead of after its interval. The peer list and end
+    /// of support come when they come.
+    fn apply(
+        &mut self,
+        (started, answer): (Instant, Answer),
+        problem: &mut Option<RpcProblem>,
+        out: &Outputs,
+    ) {
+        let i = answer.tier().index();
+        self.came_back[i] = Some(started);
+        self.answered[i] |= answer.is_ok();
         match answer {
             Answer::Tip(Ok(chain)) => {
+                self.answering_since.get_or_insert(started);
                 self.tip = Some((chain, SystemTime::now()));
                 if problem.take().is_some() {
                     out.rpc_error.send_replace(None);
@@ -519,7 +569,14 @@ impl Run {
             Answer::Mempool(Err(err)) => out.failed(Tier::Mempool, &err, problem),
             Answer::Peers(Err(err)) => out.failed(Tier::Peers, &err, problem),
         }
-        if !(self.back[Tier::Info.index()] && self.back[Tier::Mempool.index()]) {
+        if self.answering_since.is_some() {
+            for tier in self.tiers() {
+                if !self.heard(tier) && self.calls[tier.index()].is_none() {
+                    self.polled.forget(tier);
+                }
+            }
+        }
+        if !(self.heard(Tier::Info) && self.heard(Tier::Mempool)) {
             return;
         }
         let stats = self.stats();
@@ -600,16 +657,17 @@ fn replace<T: PartialEq>(current: &mut T, new: T) -> bool {
     changed
 }
 
-/// The next answer of a call in flight, whose slot it empties. Never resolves while no call
-/// is in flight.
-fn next_answer(calls: &mut [Option<Call>; 5]) -> impl Future<Output = Answer> + '_ {
+/// The next answer of a call in flight, with when the call started, whose slot it empties.
+/// Never resolves while no call is in flight.
+fn next_answer(calls: &mut [Option<Flight>; 5]) -> impl Future<Output = (Instant, Answer)> + '_ {
     std::future::poll_fn(move |cx| {
         for slot in calls.iter_mut() {
-            if let Some(call) = slot
+            if let Some((started, call)) = slot
                 && let Poll::Ready(answer) = call.as_mut().poll(cx)
             {
+                let started = *started;
                 *slot = None;
-                return Poll::Ready(answer);
+                return Poll::Ready((started, answer));
             }
         }
         Poll::Pending
@@ -813,6 +871,150 @@ mod tests {
         for tier in [Tier::Info, Tier::Mempool, Tier::Peers, Tier::Eos] {
             assert_eq!(cadence.timeout(tier), Duration::from_secs(10), "{tier:?}");
         }
+    }
+
+    /// A run of a node at a made-up address, and the receiver of its statistics.
+    fn run_and_outputs() -> (Run, Outputs, watch::Receiver<Option<NodeStats>>) {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let client = RpcClient::new(addr, PathBuf::from("/nonexistent/.cookie"))
+            .expect("a client of a loopback address builds without a runtime");
+        let (stats, stats_rx) = watch::channel(None);
+        let outputs = Outputs {
+            stats,
+            details: watch::channel(None).0,
+            rpc_error: watch::channel(None).0,
+            rpc: watch::channel(None).0,
+        };
+        (Run::new(addr, client), outputs, stats_rx)
+    }
+
+    /// The call in flight of `answer`'s tier comes back with it, as from `next_answer`. Returns
+    /// when the call started.
+    fn come_back(
+        run: &mut Run,
+        answer: Answer,
+        problem: &mut Option<RpcProblem>,
+        out: &Outputs,
+    ) -> Instant {
+        let tier = answer.tier();
+        let (started, _) = run.calls[tier.index()]
+            .take()
+            .unwrap_or_else(|| panic!("{tier:?} has a call in flight"));
+        run.apply((started, answer), problem, out);
+        started
+    }
+
+    /// A call of `tier` that failed: with a missing cookie, or with a JSON-RPC error once the
+    /// node answers.
+    fn failed(tier: Tier, node_answers: bool) -> Answer {
+        let err = || match node_answers {
+            true => RpcError::Rpc {
+                code: -32000,
+                message: "not ready".into(),
+            },
+            false => RpcError::Cookie {
+                path: PathBuf::from("/nonexistent/.cookie"),
+                source: std::io::ErrorKind::NotFound.into(),
+            },
+        };
+        match tier {
+            Tier::Tip => Answer::Tip(Err(err())),
+            Tier::Info => Answer::Info(Err(err())),
+            Tier::Mempool => Answer::Mempool(Err(err())),
+            Tier::Peers => Answer::Peers(Err(err())),
+            Tier::Eos => Answer::Eos(Err(err())),
+        }
+    }
+
+    fn tip() -> Answer {
+        Answer::Tip(Ok(serde_json::from_value(json!({
+            "blocks": 100,
+            "estimatedheight": 100,
+            "verificationprogress": 1.0,
+            "chain": "test",
+        }))
+        .expect("the fields getblockchaininfo needs")))
+    }
+
+    fn info() -> Answer {
+        Answer::Info(Ok(serde_json::from_value(
+            json!({"build": "v7.0.0", "connections": 8}),
+        )
+        .expect("getinfo's fields are all optional")))
+    }
+
+    fn mempool() -> Answer {
+        Answer::Mempool(Ok(
+            serde_json::from_value(json!({"size": 42})).expect("the mempool's size")
+        ))
+    }
+
+    /// Failures from before the node answered do not let the first statistics out without
+    /// `getinfo` and `getmempoolinfo`, and their tiers are asked again as soon as the tip
+    /// answers. Before, every call that came back counted, so a cookie written late gave
+    /// 0 peers and no version until `getinfo` was asked again a minute later.
+    #[test]
+    fn the_first_statistics_wait_for_calls_made_once_the_node_answers() {
+        let cadence = Cadence::default();
+        let t0 = Instant::now();
+        let later = t0 + cadence.tip;
+        let p = &mut None;
+
+        // Every call fails until zebrad writes its cookie; the tip answers 10 s later.
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        for tier in [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Peers] {
+            come_back(&mut run, failed(tier, false), p, &out);
+        }
+        assert!(!cadence.due(Tier::Info, &run.polled, later, false));
+        run.start_due(&cadence, later, false);
+        come_back(&mut run, tip(), p, &out);
+        assert_eq!(*stats.borrow(), None, "getinfo has not answered the node");
+        for tier in [Tier::Info, Tier::Mempool, Tier::Peers] {
+            assert!(cadence.due(tier, &run.polled, later, false), "{tier:?}");
+        }
+        run.start_due(&cadence, later, false);
+        come_back(&mut run, info(), p, &out);
+        assert_eq!(*stats.borrow(), None, "getmempoolinfo has not answered");
+        come_back(&mut run, mempool(), p, &out);
+        let first = stats.borrow().clone().expect("every gated tier answered");
+        assert_eq!(first.peers, 8);
+        assert_eq!(first.zebrad_version, "7.0.0");
+        assert_eq!(first.mempool_transactions, 42);
+
+        // A call in flight when the tip first answers, started before, that then fails: it
+        // does not count either, and its tier is asked again at once.
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, failed(Tier::Info, false), p, &out);
+        come_back(&mut run, failed(Tier::Tip, false), p, &out);
+        run.start_due(&cadence, later, false);
+        come_back(&mut run, tip(), p, &out);
+        run.start_due(&cadence, later, false);
+        let asked = come_back(&mut run, info(), p, &out);
+        assert_eq!(asked, later, "asked again with the tip's answer");
+        let asked = come_back(&mut run, failed(Tier::Mempool, false), p, &out);
+        assert_eq!(asked, t0, "the mempool's first call, still in flight");
+        assert_eq!(*stats.borrow(), None, "it failed before the node answered");
+        assert!(cadence.due(Tier::Mempool, &run.polled, later, false));
+        run.start_due(&cadence, later, false);
+        come_back(&mut run, failed(Tier::Mempool, true), p, &out);
+        let first = stats
+            .borrow()
+            .clone()
+            .expect("a failure once it answers counts");
+        assert_eq!((first.peers, first.mempool_transactions), (8, 0));
+
+        // A failure of a call started with the tip's first answered call counts, even when it
+        // comes back first; it is not asked again before its interval.
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, failed(Tier::Mempool, true), p, &out);
+        come_back(&mut run, tip(), p, &out);
+        come_back(&mut run, info(), p, &out);
+        let first = stats.borrow().clone().expect("published");
+        assert_eq!((first.peers, first.mempool_transactions), (8, 0));
+        assert!(!cadence.due(Tier::Mempool, &run.polled, later, false));
     }
 
     #[tokio::test]

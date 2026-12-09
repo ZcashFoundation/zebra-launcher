@@ -653,8 +653,10 @@ since Zeal does not ask zebrad's `/ready` yet) and, from the same tiers,
 version, state, last seen, ping), the best block hash, headers, difficulty, size on disk, the
 chain supply and value pools in ZEC, the active network upgrade, zebrad's user agent and
 protocol version, and the mempool's bytes and memory. Both appear once the tip has answered
-and the first `getinfo` and `getmempoolinfo` calls came back. A tier that fails keeps the
-values it last answered, and only the tip's answers refresh `updated_at`. The first failed
+and `getinfo` and `getmempoolinfo` have each answered, or failed in a call that started once
+the node answered. A tier whose call failed before then, as every call does before zebrad
+writes its cookie, is asked again as soon as the tip answers, not a minute later. A tier that
+fails keeps the values it last answered, and only the tip's answers refresh `updated_at`. The first failed
 call of any tier, an unreadable cookie and the calls before the first answer included, sets
 `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's text and kind, such
 as `cookie`, `refused`, `timeout` or `rpc(-32601)`, since when, and how many calls failed),
