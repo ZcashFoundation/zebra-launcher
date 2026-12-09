@@ -16,7 +16,7 @@ use std::{
 };
 
 use launcher_core::{
-    config, firstrun,
+    config,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
     pidfile,
@@ -1190,6 +1190,8 @@ async fn removing_stops_the_node_and_keeps_or_deletes_its_data() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
     use std::os::unix::fs::PermissionsExt;
+
+    use launcher_core::firstrun;
 
     let fx = fixture().await;
     let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
