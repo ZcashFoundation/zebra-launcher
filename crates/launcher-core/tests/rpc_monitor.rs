@@ -870,6 +870,52 @@ async fn a_new_cookie_is_read_after_a_closed_connection() {
     assert_eq!(counts["getinfo"], 1, "{counts}");
 }
 
+/// `FAKE_ZEBRAD_SLOW_METHOD` holds the answers of a method back, and `FAKE_ZEBRAD_FAIL_METHOD`
+/// fails its calls with `-32000`; both count a call as it arrives, and leave the other methods
+/// alone.
+#[tokio::test]
+async fn the_fake_slows_and_fails_the_methods_it_is_told_to() {
+    let fake = spawn_fake_with(&[
+        ("FAKE_ZEBRAD_SLOW_METHOD", "getpeerinfo:1500"),
+        ("FAKE_ZEBRAD_FAIL_METHOD", "getmempoolinfo,getinfo"),
+    ])
+    .await;
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    let slow = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let started = std::time::Instant::now();
+            let peers = client.get_peer_info().await;
+            (peers, started.elapsed())
+        }
+    });
+    for failing in ["getmempoolinfo", "getinfo"] {
+        let err = timeout(T, client.call::<Value>(failing, json!([])))
+            .await
+            .expect("in time")
+            .expect_err("told to fail");
+        assert!(
+            matches!(err, RpcError::Rpc { code: -32000, .. }),
+            "{failing}: {err:?}"
+        );
+    }
+    let chain = timeout(Duration::from_millis(1000), client.get_blockchain_info())
+        .await
+        .expect("an unnamed method answers at once")
+        .expect("getblockchaininfo");
+    assert_eq!(chain.blocks, 2_500_000);
+    // Counted while its answer waits.
+    let counts = call_counts(&fake).await;
+    assert_eq!(counts["getpeerinfo"], 1, "{counts}");
+    assert_eq!(counts["getmempoolinfo"], 1, "{counts}");
+    let (peers, took) = timeout(T, slow)
+        .await
+        .expect("in time")
+        .expect("the task did not panic");
+    assert_eq!(peers.expect("a slow answer is an answer").len(), 8);
+    assert!(took >= Duration::from_millis(1500), "{took:?}");
+}
+
 /// Beside the six methods, `fakegetcallcounts` counts the metrics pages served, the requests
 /// refused for their cookie (answered `401` or closed) and the calls of unknown methods, but not
 /// its own calls.

@@ -74,6 +74,11 @@
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
+//! `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>` makes every call of that method
+//! wait that long before its answer (the connection is closed after 10 s),
+//! and `FAKE_ZEBRAD_FAIL_METHOD=<method>` makes every call of it fail with
+//! the JSON-RPC error `-32000`; several methods are separated by commas. Such
+//! a call is counted as it arrives.
 //!
 //! When the config sets `metrics.endpoint_addr`, the fake binds a metrics
 //! listener there too (port 0 picks a free port; the bound address is printed
@@ -932,7 +937,7 @@ async fn serve_connection(
     } else {
         let mut body = vec![0; content_length];
         reader.read_exact(&mut body).await?;
-        ("200 OK", handle_rpc(&body).to_string())
+        ("200 OK", handle_rpc(&body).await.to_string())
     };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -961,8 +966,8 @@ static UNAUTHORIZED: AtomicU64 = AtomicU64::new(0);
 /// Calls of a method the fake does not answer.
 static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
-/// Answers one JSON-RPC request body.
-fn handle_rpc(body: &[u8]) -> Value {
+/// Answers one JSON-RPC request body, as late as `FAKE_ZEBRAD_SLOW_METHOD` says.
+async fn handle_rpc(body: &[u8]) -> Value {
     let Ok(request) = serde_json::from_slice::<Value>(body) else {
         return json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } });
     };
@@ -986,6 +991,16 @@ fn handle_rpc(body: &[u8]) -> Value {
     match METHODS.iter().position(|m| *m == method) {
         Some(i) => {
             let previous = CALL_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+            if let Some(delay) = slow_method_delay(method) {
+                tokio::time::sleep(delay).await;
+            }
+            if named_in("FAKE_ZEBRAD_FAIL_METHOD", method) {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "simulated failure" },
+                });
+            }
             if method == "getdeprecationinfo"
                 && previous < env_u64("FAKE_ZEBRAD_DEPRECATION_FAILURES", 0)
             {
@@ -1013,6 +1028,21 @@ fn handle_rpc(body: &[u8]) -> Value {
             })
         }
     }
+}
+
+/// How long a call of `method` waits before its answer: the `<ms>` of a
+/// `<method>:<ms>` in `FAKE_ZEBRAD_SLOW_METHOD` that names it.
+fn slow_method_delay(method: &str) -> Option<Duration> {
+    let slow = std::env::var("FAKE_ZEBRAD_SLOW_METHOD").ok()?;
+    slow.split(',').find_map(|entry| {
+        let (name, millis) = entry.trim().split_once(':')?;
+        (name == method).then(|| Duration::from_millis(millis.parse().unwrap_or(0)))
+    })
+}
+
+/// Whether the comma-separated list in the variable `name` names `method`.
+fn named_in(name: &str, method: &str) -> bool {
+    std::env::var(name).is_ok_and(|list| list.split(',').any(|entry| entry.trim() == method))
 }
 
 /// `getblockhash [height]`: the hash of a block up to the tip, and zebrad's
