@@ -136,11 +136,13 @@ impl NodeState {
     }
 
     /// [`NodeState::new`] at `now`: the clock reads JavaScript's, which a native test has not.
-    /// Its signals get an owner of their own, a child of the current one if there is one: the
-    /// shell makes nodes in event handlers and tasks, where no owner is current and the
-    /// signals would otherwise never be disposed of.
+    /// Its signals get an owner of their own, a root, whatever owner is current: the shell
+    /// makes nodes in Tauri event callbacks and tasks, where none is, but a Leptos `on:`
+    /// handler runs under its view's owner, and a child of that would go with the view (a
+    /// dialog that closes) while the list still holds the node. Only [`NodeState::dispose`]
+    /// takes it.
     pub(crate) fn new_at(info: NodeInfo, now: SystemTime) -> Self {
-        let owner = Owner::new();
+        let owner = Owner::default();
         owner.with(|| NodeState {
             owner: StoredValue::new(owner.clone()),
             info: RwSignal::new(info),

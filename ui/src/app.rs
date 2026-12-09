@@ -444,8 +444,9 @@ impl AppState {
     /// histories, log and analysis) by id; a node whose id the first run changed keeps it by
     /// its place in the list; a new node gets a fresh state, its snapshots and its log; a node
     /// that left the list leaves, and its state is disposed of ([`NodeState::dispose`]). The
-    /// first list fills the placeholder. Called from event handlers and tasks, outside any
-    /// view: a new node's owner is a child of the current one, which would take it along.
+    /// first list fills the placeholder. It may run under any owner, a Leptos `on:` handler's
+    /// view's included: a new node's owner is a root of its own ([`NodeState::new_at`]), which
+    /// no view's cleanup takes along.
     pub fn apply_nodes(self, list: Vec<NodeInfo>) {
         self.apply_nodes_at(list, clock::now(), fetch_snapshots);
     }
@@ -2443,6 +2444,43 @@ mod tests {
             assert_eq!(
                 a.stats
                     .with_untracked(|stats| stats.as_ref().map(|stats| stats.height)),
+                Some(100)
+            );
+        });
+    }
+
+    /// A Leptos `on:` handler runs under its view's owner (tachys records the current owner
+    /// when it builds the handler), so a list applied there makes a new node while that owner
+    /// is current. The node's owner is a root of its own: the view's cleanup (a dialog that
+    /// closes, a page that renders again) does not take the node, which only goes when the
+    /// list drops it ([`NodeState::dispose`]).
+    #[test]
+    fn a_node_added_under_a_views_owner_outlives_the_view() {
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let state = shell_state(at(0));
+            let view = Owner::new();
+            view.with(|| {
+                state.apply_nodes_at(
+                    vec![node_info("zebrad-mainnet"), node_info("zebrad-mainnet-2")],
+                    at(1),
+                    |_, _| {},
+                );
+            });
+            let b = listed(state, "zebrad-mainnet-2");
+            assert_eq!(run_tasks(), 2, "each node's config effect runs");
+
+            view.cleanup();
+
+            assert!(!b.is_disposed());
+            assert!(b.history.try_with_untracked(|_| ()).is_some());
+            assert_eq!(run_tasks(), 2, "b's config effect lives on");
+            b.record_stats(Some(tip(100, at(2))));
+            assert_eq!(
+                b.history
+                    .with_untracked(|history| history.latest().map(|sample| sample.height)),
                 Some(100)
             );
         });
