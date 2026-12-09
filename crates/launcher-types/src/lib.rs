@@ -708,6 +708,22 @@ pub fn at_tip(height: u64, estimated_height: u64, verification_progress: f64) ->
     estimated_height.saturating_sub(height) <= 1 || verification_progress >= 0.9999
 }
 
+/// [`at_tip`] for a node at `height` that is `behind` blocks behind zebrad's estimate of the
+/// tip, as the stored history keeps them, with the progress zebrad reports for them: the height
+/// over the estimate (zebra-rpc's `getblockchaininfo`). zebrad adds a block to its estimate for
+/// every 75 s since its newest block, so a synced node reads a few blocks behind whenever that
+/// block is a few minutes old; the progress keeps it at the tip, as it does for [`at_tip`].
+pub fn at_tip_behind(height: u64, behind: u64) -> bool {
+    let estimated_height = height.saturating_add(behind);
+    let progress = if estimated_height == 0 {
+        0.0
+    } else {
+        // Heights are far below 2^53, exact in an f64.
+        height as f64 / estimated_height as f64
+    };
+    at_tip(height, estimated_height, progress)
+}
+
 /// When the running zebrad release reaches its end of support and halts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EosInfo {
@@ -1281,6 +1297,21 @@ pub struct UpdateInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn at_tip_behind_takes_zebrads_progress() {
+        assert!(at_tip_behind(3_100_000, 0));
+        assert!(at_tip_behind(3_100_000, 1));
+        // A synced node whose newest block is about 4 minutes old: 99.9999 %.
+        assert!(at_tip_behind(3_100_000, 3));
+        // 400 blocks, about 8 hours: 99.987 %, catching up.
+        assert!(!at_tip_behind(3_100_000, 400));
+        // Early in a sync, 2 blocks are far from 99.99 %.
+        assert!(!at_tip_behind(1_000, 2));
+        assert!(at_tip_behind(0, 0));
+        assert!(!at_tip_behind(0, 2));
+        assert!(at_tip_behind(u64::MAX, 5), "no overflow");
+    }
 
     #[test]
     fn eos_window_bounds() {

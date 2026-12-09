@@ -386,7 +386,7 @@ fn is_rate(kind: SeriesKind) -> bool {
 /// The value of a line through `points` (oldest first) at `x`: its point's there, else where
 /// the line passes between the drawn points on either side; NaN at or beside a gap, and
 /// outside the points.
-fn value_at(points: &[Point], x: f64) -> f64 {
+pub fn value_at(points: &[Point], x: f64) -> f64 {
     let after = points.partition_point(|(px, _)| *px < x);
     match (after.checked_sub(1).map(|i| points[i]), points.get(after)) {
         (_, Some(&(px, y))) if px == x => y.unwrap_or(f64::NAN),

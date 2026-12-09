@@ -19,7 +19,8 @@ pub(crate) mod tiles;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, PeerInfo, Phase, eos_within,
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, PeerInfo, Phase, at_tip_behind,
+    eos_within,
     history::{SeriesKind, SeriesReply, Span},
     metrics::names,
 };
@@ -648,11 +649,26 @@ pub(crate) fn peers_table(
     data
 }
 
-/// Every drawn point of the Behind line in the range is at the tip, and there are two or more:
-/// the chart says so in words instead of drawing a flat zero.
-pub(crate) fn all_at_tip(window: &[series::Point]) -> bool {
-    let drawn = || window.iter().filter_map(|(_, behind)| *behind);
-    drawn().nth(1).is_some() && drawn().all(|behind| behind <= 1.0)
+/// Every drawn point of the Behind line in the range (`behind`) is at the tip, and there are
+/// two or more: the chart says so in words instead of drawing a flat zero. A point is at the
+/// tip by the rule the hero and the verdict use ([`at_tip_behind`]), with the Height line's
+/// value at its time (`height`); without one, within a block of the estimate. zebrad's
+/// estimate runs ahead of a synced node while its newest block is a few minutes old, so a
+/// node at the tip often reads 2 or 3 blocks behind.
+pub(crate) fn all_at_tip(behind: &[series::Point], height: &[series::Point]) -> bool {
+    let drawn = || behind.iter().filter_map(|&(x, behind)| Some((x, behind?)));
+    drawn().nth(1).is_some()
+        && drawn().all(|(x, behind)| {
+            let height = series::value_at(height, x);
+            if height.is_finite() {
+                // Heights and block counts are whole numbers below 2^32, exact in an f64; a
+                // height between two points is the line's there, whose fraction `as` drops,
+                // and `as` saturates whatever else comes.
+                at_tip_behind(height as u64, behind as u64)
+            } else {
+                behind <= 1.0
+            }
+        })
 }
 
 /// What a chart's frame says with fewer than two points: the history has none in the range,
@@ -803,7 +819,11 @@ pub fn Dashboard() -> impl IntoView {
     let at_tip_note = Signal::derive(move || {
         series
             .with(|series| {
-                all_at_tip(series.window(SeriesKind::Behind, series.node(), range.get()))
+                let range = range.get();
+                all_at_tip(
+                    series.window(SeriesKind::Behind, series.node(), range),
+                    series.window(SeriesKind::Height, series.node(), range),
+                )
             })
             .then(|| "At the tip for the whole range".to_owned())
     });
@@ -1841,12 +1861,40 @@ mod tests {
     #[test]
     fn at_tip_needs_a_whole_drawable_window() {
         let tip = (0.0, Some(0.0));
-        assert!(!all_at_tip(&[tip]), "one point draws nothing");
-        assert!(all_at_tip(&[tip, (10.0, Some(1.0))]));
-        assert!(all_at_tip(&[tip, (5.0, None), (10.0, Some(0.0))]), "a stop");
-        assert!(!all_at_tip(&[tip, (10.0, Some(20_000.0))]));
-        assert!(!all_at_tip(&[tip, (10.0, None)]));
-        assert!(!all_at_tip(&[]));
+        let no_height: &[crate::series::Point] = &[];
+        assert!(!all_at_tip(&[tip], no_height), "one point draws nothing");
+        assert!(all_at_tip(&[tip, (10.0, Some(1.0))], no_height));
+        assert!(
+            all_at_tip(&[tip, (5.0, None), (10.0, Some(0.0))], no_height),
+            "a stop"
+        );
+        assert!(!all_at_tip(&[tip, (10.0, Some(20_000.0))], no_height));
+        assert!(!all_at_tip(&[tip, (10.0, None)], no_height));
+        assert!(!all_at_tip(&[], no_height));
+    }
+
+    /// A synced node reads a few blocks behind zebrad's estimate whenever its newest block is a
+    /// few minutes old: at a progress of 99.99 % or more it is at the tip, as the hero says.
+    #[test]
+    fn at_tip_counts_zebrads_progress() {
+        let heights = [
+            (0.0, Some(3_100_000.0)),
+            (10.0, Some(3_100_000.0)),
+            (20.0, Some(3_100_001.0)),
+        ];
+        let behind = [(0.0, Some(0.0)), (10.0, Some(3.0)), (20.0, Some(0.0))];
+        assert!(all_at_tip(&behind, &heights));
+        assert!(
+            !all_at_tip(&behind, &[]),
+            "without the height, within a block"
+        );
+        let catching_up = [(0.0, Some(0.0)), (10.0, Some(400.0)), (20.0, Some(0.0))];
+        assert!(!all_at_tip(&catching_up, &heights), "99.987 %");
+        // A height between two of its points is the line's there.
+        assert!(all_at_tip(&[(5.0, Some(3.0)), (15.0, Some(2.0))], &heights));
+        // Early in a sync, 3 blocks are far from 99.99 %.
+        let early = [(0.0, Some(1_000.0)), (10.0, Some(1_000.0))];
+        assert!(!all_at_tip(&[(0.0, Some(0.0)), (10.0, Some(3.0))], &early));
     }
 
     #[test]
