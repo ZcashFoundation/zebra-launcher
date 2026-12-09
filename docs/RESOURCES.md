@@ -698,7 +698,11 @@ pub struct NodeResources {
     /// The supervisor's run id: counters restart when it changes.
     pub run: u64,
     pub at: SystemTime,
-    /// Monotonic seconds since the spawn: the base of every rate.
+    /// The probe's `spawned_at`: when the supervisor saw the spawn, on the wall clock. The run
+    /// has lasted `at − spawned_at`, a sleep of the computer included.
+    pub spawned_at: SystemTime,
+    /// Monotonic seconds since the spawn: the base of every rate. It stops while Linux or
+    /// macOS sleeps, so it is the run's awake time, not its length.
     pub run_secs: f64,
     /// What the figures mean (the UI's labels).
     pub platform: Platform,
@@ -1059,7 +1063,9 @@ keeps working while a node's RPC is silent.
   - It is hidden while the node is stopped.
 - **Stopped.**
   - The tiles go muted and show "—" with the last run: "last run: average 2.1 cores · peak
-    6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min".
+    6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min". The length is on the wall
+    clock, from the spawn (`spawned_at`) to the last sample, so a run that spanned a sleep
+    reads as long as it lasted; the average cores are over `run_secs`, the time it was awake.
   - The charts keep the history, with a gap at the stop.
 - **Footer.** The machine summary for a single node, as in the sketch. On Windows it adds
   "committed 14.1 of 24 GiB"; on macOS "memory pressure normal".
@@ -1114,7 +1120,9 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
     only.
   - **Table and summary.** `process_rates()` gives cores and bytes per second per
     identity over the kept minute. `last_run()` gives
-    `RunSummary { started_at, ended_at, avg_cores, peak, read, written }`.
+    `RunSummary { started_at, ended_at, length, avg_cores, peak, read, written }`:
+    `started_at` is the newest sample's `spawned_at`, and `length` is `at − spawned_at`, at
+    least the run's `run_secs` (a wall clock stepped back since the spawn).
 - **`ui/src/machine_history.rs`** follows the same pattern, with `busy_cores(span, now)`
   and the sustain helpers the rules need: `available_below_for`, `pressure_at_least_for`,
   `commit_above_for`, and an `Episode` type for the leave margins.
@@ -1386,6 +1394,7 @@ timebase path runs) and windows-2025 (`ci.yml`).
     what it claimed, and what went to `lost` beneath it while it was missing are given back.
   - Windows job totals pass through.
   - A new run resets the counters.
+  - Every sample carries the probe's `spawned_at`, across a sleep that `run_secs` misses.
   - An unreadable field keeps its last value in the totals.
   - A reading that lists no member's open files, with none refused, keeps the last count.
   - The peak follows its rule.
@@ -1449,7 +1458,7 @@ config sets no `block_notify_command`), and its descriptor count is above zero.
   - rates over windows;
   - NaN at run boundaries and gaps;
   - `process_rates`;
-  - `last_run`.
+  - `last_run`, whose length counts a sleep and survives a clock stepped back.
 - **`machine_history`:** episodes with their leave margins, and a stale sample; the
   episodes it follows past the samples it lets go are the ones over every sample, and a
   moved data folder starts its volume's afresh.

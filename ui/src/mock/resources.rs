@@ -543,6 +543,7 @@ impl MockTree {
         let mut sample = NodeResources {
             run: self.run,
             at,
+            spawned_at: self.started_at,
             run_secs: self.run_secs,
             platform: os.platform(),
             cpu_secs: self.cpu_secs + self.children_cpu_secs,
@@ -1126,6 +1127,7 @@ mod tests {
         let opening = load(&state(0.5, false, Scenario::Normal));
         let first = tree.sample(start, 0.5, &opening, Flags::default());
         assert_eq!(first.run, 3);
+        assert_eq!(first.spawned_at, start);
         assert_eq!(first.platform, Platform::Linux);
         assert_eq!(first.processes, 1);
         assert_eq!(first.members[0].pid, 4242);

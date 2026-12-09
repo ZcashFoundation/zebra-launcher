@@ -54,7 +54,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use launcher_types::{MAX_MEMBERS, NodeResources, Platform, ProcessUsage};
@@ -284,6 +284,8 @@ struct Claim {
 pub(crate) struct Fold {
     run: u64,
     root_pid: u32,
+    /// The probe's spawn time on the wall clock, published with every sample.
+    spawned_at: SystemTime,
     spawned: Instant,
     platform: Platform,
     /// Where a departed member's CPU time and I/O go.
@@ -322,6 +324,7 @@ impl Fold {
         Fold {
             run: probe.run,
             root_pid: probe.pid,
+            spawned_at: probe.spawned_at,
             spawned: probe.spawned,
             platform,
             cpu_rollup,
@@ -524,6 +527,7 @@ impl Fold {
         NodeResources {
             run: self.run,
             at,
+            spawned_at: self.spawned_at,
             run_secs,
             platform: self.platform,
             cpu_secs: self.published.cpu,
@@ -984,6 +988,23 @@ mod tests {
             last = Some(fold.fold(clock.reading(tick, members)));
         }
         (last.expect("a reading"), fold)
+    }
+
+    #[test]
+    fn spawned_at_is_the_probes() {
+        // The computer sleeps 9 h between the run's two readings: the wall clock runs on, and
+        // the monotonic clock of `run_secs` does not.
+        let clock = clock();
+        let probe = clock.probe(1);
+        let mut fold = Fold::new(&probe, Platform::Linux);
+        let first = fold.fold(clock.reading(1, vec![member(100, 1, 1.0, 0.0, 0)]));
+        let mut asleep = clock.reading(2, vec![member(100, 1, 2.0, 0.0, 0)]);
+        asleep.at += Duration::from_secs(9 * 3600);
+        let after = fold.fold(asleep);
+        for sample in [&first, &after] {
+            assert_eq!(sample.spawned_at, probe.spawned_at);
+        }
+        assert!(close(after.run_secs, 10.0), "{}", after.run_secs);
     }
 
     #[test]

@@ -160,7 +160,8 @@ pub fn descriptors_detail(descriptors: Option<u32>, platform: Platform) -> Strin
 }
 
 /// What a stopped node's card says about its last run: `last run: average 2.1 cores · peak
-/// 6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min`.
+/// 6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min`, the run's length on the wall
+/// clock ([`RunSummary::length`]). The copied summary has the same line.
 pub fn last_run_text(summary: &RunSummary) -> String {
     let mut parts = Vec::with_capacity(4);
     if let Some(average) = summary.avg_cores {
@@ -896,6 +897,7 @@ mod tests {
         let last = NodeResources {
             run: 1,
             at: at(1600),
+            spawned_at: at(1000),
             run_secs: 600.0,
             platform: Platform::Linux,
             cpu_secs: 1200.0,
@@ -1017,6 +1019,7 @@ mod tests {
         let sample = NodeResources {
             run: 1,
             at: at(2000),
+            spawned_at: at(1000),
             run_secs: 1000.0,
             platform: Platform::Linux,
             cpu_secs: 10.0,
@@ -1099,6 +1102,7 @@ mod tests {
         let sample = NodeResources {
             run: 1,
             at: at(1000),
+            spawned_at: at(400),
             run_secs: 600.0,
             platform: Platform::Linux,
             cpu_secs: 0.0,

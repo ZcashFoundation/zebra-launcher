@@ -1579,6 +1579,7 @@ mod tests {
         NodeResources {
             run: 1,
             at: t(secs),
+            spawned_at: t(0),
             run_secs: secs as f64,
             platform: Platform::Linux,
             cpu_secs: 5.6 * secs as f64,

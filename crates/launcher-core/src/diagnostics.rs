@@ -786,6 +786,7 @@ mod tests {
         NodeResources {
             run: 2,
             at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            spawned_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_799_996_400),
             run_secs: 3600.0,
             platform: Platform::Linux,
             cpu_secs: 7200.0,

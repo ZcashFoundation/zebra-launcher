@@ -103,7 +103,8 @@ pub struct RunSummary {
     pub run: u64,
     pub started_at: SystemTime,
     pub ended_at: SystemTime,
-    /// From the spawn to the last sample.
+    /// From the spawn to the last sample on the wall clock, a sleep included; at least the
+    /// time the run was awake.
     pub length: Duration,
     /// `None` when CPU could not be read in that run.
     pub avg_cores: Option<f64>,
@@ -457,16 +458,25 @@ impl ResourceHistory {
         u64::try_from(sum / count.max(1)).ok()
     }
 
-    /// The newest run as its last sample left it.
+    /// The newest run as its last sample left it. Its length is on the wall clock, from the
+    /// spawn, so it counts a sleep of the computer that `run_secs` misses; its average cores
+    /// are over `run_secs`, the time it was awake to use them.
     pub fn last_run(&self) -> Option<RunSummary> {
         let point = self.points.last()?;
-        let cpu_known = self
-            .latest()
-            .is_some_and(|sample| sample.cpu_cores.is_some());
-        let length = Duration::try_from_secs_f64(point.run_secs.max(0.0)).unwrap_or_default();
+        // The newest whole sample is the newest point's: `push` adds both or neither.
+        let sample = self.latest()?;
+        let cpu_known = sample.cpu_cores.is_some();
+        let awake = Duration::try_from_secs_f64(point.run_secs.max(0.0)).unwrap_or_default();
+        // A wall clock stepped back since the spawn would make the run shorter than it was
+        // awake, or end it before it began.
+        let length = point
+            .at
+            .duration_since(sample.spawned_at)
+            .unwrap_or_default()
+            .max(awake);
         Some(RunSummary {
             run: point.run,
-            started_at: point.at.checked_sub(length).unwrap_or(point.at),
+            started_at: sample.spawned_at,
             ended_at: point.at,
             length,
             avg_cores: (cpu_known && point.run_secs > 0.0).then(|| point.cpu_secs / point.run_secs),
@@ -494,6 +504,7 @@ mod tests {
         NodeResources {
             run,
             at: at(1000 + run_secs),
+            spawned_at: at(1000),
             run_secs: run_secs as f64,
             platform: Platform::Linux,
             cpu_secs: cpu,
@@ -875,5 +886,44 @@ mod tests {
         assert_eq!(summary.peak, 2000);
         assert_eq!(summary.written, Some(4_000_000));
         assert_eq!(summary.read, Some(2_000_000));
+    }
+
+    #[test]
+    fn a_run_that_spans_a_sleep_reads_its_wall_clock_length() {
+        // Spawned at T, the run is read 5 s in; the computer then sleeps 6 h, so the run is
+        // read again at T + 9 h with only 3 h of the monotonic clock behind it.
+        let t = 1_800_000_000;
+        let mut history = ResourceHistory::default();
+        let mut first = sample(1, 5, 5.0, 0);
+        first.at = at(t + 5);
+        first.spawned_at = at(t);
+        history.push(&first);
+        // 3 h 5 s awake, at 2 cores.
+        let mut last = sample(1, 10_805, 21_610.0, 0);
+        last.at = at(t + 9 * 3600);
+        last.spawned_at = at(t);
+        history.push(&last);
+        let summary = history.last_run().unwrap();
+        assert_eq!(summary.length, Duration::from_secs(9 * 3600));
+        assert_eq!(summary.started_at, last.spawned_at);
+        assert_eq!(summary.ended_at, last.at);
+        let text = crate::pages::dashboard::resources::last_run_text(&summary);
+        assert!(text.ends_with("9 h 0 min"), "{text}");
+        // The average is over the time the run was awake: 2 cores, not a third of that.
+        assert!(close(summary.avg_cores.unwrap(), 2.0));
+    }
+
+    #[test]
+    fn a_clock_stepped_back_leaves_a_run_as_long_as_it_was_awake() {
+        // The wall clock went back 2 h during a run of 1 h: its last sample is dated before
+        // its spawn.
+        let mut stepped = sample(1, 3600, 0.0, 0);
+        stepped.spawned_at = at(10_000);
+        stepped.at = at(10_000 + 3600 - 2 * 3600);
+        let mut history = ResourceHistory::default();
+        history.push(&stepped);
+        let summary = history.last_run().unwrap();
+        assert_eq!(summary.length, Duration::from_secs(3600));
+        assert_eq!(summary.started_at, at(10_000));
     }
 }
