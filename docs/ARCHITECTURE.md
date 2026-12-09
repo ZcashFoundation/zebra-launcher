@@ -629,7 +629,7 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 
 | Command | Returns | Does |
 | --- | --- | --- |
-| `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor); alpha.4 leftovers with the state size from a walk capped at 50k entries (then a lower bound), done once per session |
+| `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor); alpha.4 leftovers with the state size from a walk capped at 50k entries (then a lower bound; 0 as a lower bound when the state folder cannot be read), done once per session |
 | `pick_data_dir` | `Option<String>` | the native folder picker |
 | `choose_data_dir(node, path)` | `NodeDataDirChoice` | checks `path` is absolute and writable and not another node's, saves it as the node's data folder (its default restores the default), rewrites its `state.cache_dir`; returns the node and the free space, the UI decides whether to warn |
 | `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier |

@@ -417,6 +417,15 @@ impl NodeView {
     }
 }
 
+/// Why a sizing of a node's chain state gave no size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoSize {
+    /// The walk stopped at its entry limit: a lower bound.
+    Partial,
+    /// The state folder could not be read.
+    Unreadable,
+}
+
 /// A node's series.
 #[derive(Debug)]
 pub struct NodeSeries {
@@ -431,8 +440,9 @@ pub struct NodeSeries {
     last_height: Option<u32>,
     /// The newest size of its chain state, which every row repeats until the next.
     data: Option<u64>,
-    /// The newest sizing stopped at its entry limit, which was logged.
-    partial: bool,
+    /// Why the newest sizing gave no size, which was logged: the sizings after it that give
+    /// none for the same reason are not.
+    no_size: Option<NoSize>,
     /// How many times the history was forgotten: a size measured before is stale.
     pub generation: u64,
     /// Forgotten since the last tick, which takes no row of it.
@@ -452,7 +462,7 @@ impl NodeSeries {
             rq_mark: 0,
             last_height: None,
             data: None,
-            partial: false,
+            no_size: None,
             generation: 0,
             forgotten: false,
             view: NodeView::default(),
@@ -474,7 +484,7 @@ impl NodeSeries {
             .load(std::sync::atomic::Ordering::Relaxed);
         self.last_height = None;
         self.data = None;
-        self.partial = false;
+        self.no_size = None;
         self.generation = self.generation.wrapping_add(1);
         self.forgotten = true;
     }
@@ -501,18 +511,33 @@ impl NodeSeries {
     }
 
     /// Takes a size of the node's chain state, which the rows repeat until the next. A
-    /// partial one, from a walk that stopped at its entry limit, is a lower bound: the rows
-    /// then have none.
-    pub fn sized(&mut self, bytes: u64, partial: bool) {
-        if partial && !self.partial {
-            tracing::info!(
-                series = %self.series.name,
-                state = %self.feed.state.display(),
-                "the chain state holds more files than a sizing counts, so its size is not recorded"
-            );
+    /// partial one, from a walk that stopped at its entry limit, is a lower bound, and a
+    /// state folder that cannot be read has none: the rows then have none either.
+    pub fn sized(&mut self, size: io::Result<(u64, bool)>) {
+        let (data, no_size) = match &size {
+            Ok((bytes, false)) => (Some(*bytes), None),
+            Ok((_, true)) => (None, Some(NoSize::Partial)),
+            Err(_) => (None, Some(NoSize::Unreadable)),
+        };
+        if no_size.is_some() && no_size != self.no_size {
+            let series = &self.series.name;
+            let state = self.feed.state.display();
+            match &size {
+                Err(err) => tracing::warn!(
+                    %err,
+                    %series,
+                    %state,
+                    "could not read the chain state's folder, so its size is not recorded"
+                ),
+                Ok(_) => tracing::info!(
+                    %series,
+                    %state,
+                    "the chain state holds more files than a sizing counts, so its size is not recorded"
+                ),
+            }
         }
-        self.partial = partial;
-        self.data = (!partial).then_some(bytes);
+        self.no_size = no_size;
+        self.data = data;
     }
 
     /// The row of this tick, from `view` and the hub's `closed` messages; `None` while the

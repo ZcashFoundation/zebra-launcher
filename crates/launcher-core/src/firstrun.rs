@@ -335,20 +335,26 @@ fn allocated(meta: &fs::Metadata) -> u64 {
 
 /// The total size of the files under `dir` by `measure`, without following
 /// symbolic links, and whether the walk stopped at `limit` entries, which
-/// makes the total partial: a lower bound. Unreadable entries are skipped. A
-/// missing `dir` is empty.
-pub fn dir_size(dir: &Path, limit: usize, measure: Measure) -> (u64, bool) {
+/// makes the total partial: a lower bound. Unreadable entries below `dir` are
+/// skipped. A missing `dir` is empty; a `dir` that cannot be read otherwise
+/// (no permission, a network mount that dropped) has no size: its error.
+pub fn dir_size(dir: &Path, limit: usize, measure: Measure) -> io::Result<(u64, bool)> {
     let mut total = 0u64;
     let mut seen = 0usize;
     let mut stack = vec![dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
+    let mut top = true;
+    while let Some(next) = stack.pop() {
+        let entries = match fs::read_dir(&next) {
+            Ok(entries) => entries,
+            Err(err) if top && err.kind() != io::ErrorKind::NotFound => return Err(err),
+            // A missing `dir`, or a folder below it that cannot be read.
+            Err(_) => continue,
         };
+        top = false;
         for entry in entries.flatten() {
             seen += 1;
             if seen > limit {
-                return (total, true);
+                return Ok((total, true));
             }
             // `DirEntry::metadata` does not follow symbolic links.
             let Ok(meta) = entry.metadata() else {
@@ -361,7 +367,7 @@ pub fn dir_size(dir: &Path, limit: usize, measure: Measure) -> (u64, bool) {
             }
         }
     }
-    (total, false)
+    Ok((total, false))
 }
 
 /// Remembers the size of one directory for a launcher session, so the
@@ -378,12 +384,13 @@ pub struct SizeCache {
 
 impl SizeCache {
     /// The length of the files in `dir` as [`dir_size`] with [`SIZE_WALK_LIMIT`] reports it,
-    /// from the cache when `dir` was measured before.
+    /// from the cache when `dir` was measured before. A `dir` that cannot be read is a lower
+    /// bound of 0: its size is unknown.
     pub fn size(&self, dir: &Path) -> (u64, bool) {
         if let Some(size) = self.cached(dir) {
             return size;
         }
-        let size = dir_size(dir, SIZE_WALK_LIMIT, Measure::Length);
+        let size = dir_size(dir, SIZE_WALK_LIMIT, Measure::Length).unwrap_or((0, true));
         // Already holding another directory: this one is not kept.
         let _ = self.cell.set((dir.to_path_buf(), size));
         size
@@ -947,16 +954,55 @@ mod tests {
         write_file(&dir.path().join("sub/b"), 20);
         write_file(&dir.path().join("sub/deeper/c"), 30);
         assert_eq!(
-            dir_size(dir.path(), usize::MAX, Measure::Length),
+            dir_size(dir.path(), usize::MAX, Measure::Length).expect("readable"),
             (60, false)
         );
-        let (partial, capped) = dir_size(dir.path(), 2, Measure::Length);
+        let (partial, capped) = dir_size(dir.path(), 2, Measure::Length).expect("readable");
         assert!(capped);
         assert!(partial < 60);
         assert_eq!(
-            dir_size(&dir.path().join("missing"), 10, Measure::Length),
+            dir_size(&dir.path().join("missing"), 10, Measure::Length).expect("missing"),
             (0, false)
         );
+    }
+
+    /// A folder that cannot be read has no size, not 0: the history leaves the chain's size
+    /// unknown, and the first run shows a lower bound. A folder below it that cannot be read
+    /// is skipped.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_has_no_size() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir();
+        let state = dir.path().join("state");
+        write_file(&state.join("a"), 10);
+        write_file(&state.join("locked/b"), 20);
+        let locked = state.join("locked");
+        let lock = |dir: &Path, mode| {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        lock(&locked, 0o000);
+        if fs::read_dir(&locked).is_ok() {
+            // Permissions do not bind this user (root): nothing to test.
+            lock(&locked, 0o700);
+            return;
+        }
+        assert_eq!(
+            dir_size(&state, usize::MAX, Measure::Length).expect("readable"),
+            (10, false),
+            "the locked folder below is skipped"
+        );
+        lock(&state, 0o000);
+        let unreadable = dir_size(&state, usize::MAX, Measure::Allocated);
+        let cached = SizeCache::default().size(&state);
+        lock(&state, 0o700);
+        lock(&locked, 0o700);
+        assert_eq!(
+            unreadable.map_err(|err| err.kind()),
+            Err(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(cached, (0, true), "a lower bound of 0");
     }
 
     /// A sparse file's length counts its holes; the space allocated to it does not. The
@@ -985,10 +1031,11 @@ mod tests {
         sparse.sync_all().expect("sync");
 
         assert_eq!(
-            dir_size(dir.path(), usize::MAX, Measure::Length),
+            dir_size(dir.path(), usize::MAX, Measure::Length).expect("readable"),
             (64 * MIB, false)
         );
-        let (allocated, partial) = dir_size(dir.path(), usize::MAX, Measure::Allocated);
+        let (allocated, partial) =
+            dir_size(dir.path(), usize::MAX, Measure::Allocated).expect("readable");
         assert!(!partial);
         assert!(
             (64 * 1024..2 * MIB).contains(&allocated),
@@ -1004,12 +1051,12 @@ mod tests {
             write_file(&dir.path().join(format!("{i}.sst")), len);
         }
         for measure in [Measure::Length, Measure::Allocated] {
-            let (whole, partial) = dir_size(dir.path(), 3, measure);
+            let (whole, partial) = dir_size(dir.path(), 3, measure).expect("readable");
             assert!(!partial, "{measure:?}: 3 entries fit a limit of 3");
             if measure == Measure::Length {
                 assert_eq!(whole, 4096 + 8192 + 16384);
             }
-            let (part, partial) = dir_size(dir.path(), 2, measure);
+            let (part, partial) = dir_size(dir.path(), 2, measure).expect("readable");
             assert!(partial, "{measure:?}: the third entry is past the limit");
             assert!(part < whole, "{measure:?}: {part} of {whole}");
         }

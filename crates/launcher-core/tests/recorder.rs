@@ -1448,7 +1448,11 @@ async fn the_data_size_is_measured_on_its_interval() {
         .open(&sst)
         .and_then(|file| file.set_len(64 * MIB))
         .expect("64 MiB long");
-    let allocated = || firstrun::dir_size(&node.state, usize::MAX, Measure::Allocated).0;
+    let allocated = || {
+        firstrun::dir_size(&node.state, usize::MAX, Measure::Allocated)
+            .expect("the state reads")
+            .0
+    };
     let first = allocated();
     assert!(first < 2 * MIB, "{first}");
 
@@ -1524,6 +1528,46 @@ async fn a_partial_data_size_is_not_recorded() {
     assert!(recorder.wait_for_sizes(LIMIT), "the sizing ends");
     recorder.tick_at(at(T0 + 10));
     assert_eq!(node_row(&recorder).now.data, None);
+}
+
+/// A state folder that cannot be read (no permission, a network mount that dropped) has no
+/// size, which no row takes as 0; a missing one, as after Delete node data, is empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_chain_state_has_no_data_size() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    write_incompressible(&node.state.join("000001.sst"), 0, 4096);
+    fs::set_permissions(&node.state, fs::Permissions::from_mode(0o000)).expect("lock it");
+    let unlock = || {
+        fs::set_permissions(&node.state, fs::Permissions::from_mode(0o700)).expect("unlock");
+    };
+    if fs::read_dir(&node.state).is_ok() {
+        // Permissions do not bind this user (root): nothing to test.
+        unlock();
+        return;
+    }
+
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0));
+    assert!(recorder.wait_for_sizes(LIMIT), "the first sizing ends");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.data, None, "no size, not 0");
+
+    unlock();
+    fs::remove_dir_all(&node.state).expect("the state is deleted");
+    for tick in 2..=SIZE_TICKS {
+        recorder.tick_at(at(T0 + 10 * tick));
+    }
+    assert!(recorder.wait_for_sizes(LIMIT), "the second sizing ends");
+    recorder.tick_at(at(T0 + 10 * (SIZE_TICKS + 1)));
+    assert_eq!(
+        node_row(&recorder).now.data,
+        Some(0),
+        "a missing state is empty"
+    );
 }
 
 /// A node's history forgotten between a tick's borrow and its rows (its data deleted, or the

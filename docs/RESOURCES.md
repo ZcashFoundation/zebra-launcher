@@ -170,7 +170,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | How much space the node's chain data takes. |
 | Unit | Bytes, decimal. |
-| Linux, macOS, Windows | The Disk tile: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty. |
+| Linux, macOS, Windows | The Disk tile: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty, and so does a state folder that cannot be read (no permission, a network mount that dropped); a missing one is 0. |
 | Cost | The gauge: none (it is on the metrics page). `d`: a walk of each node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, each on its own blocking task; a node whose walk still runs skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
 | Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. `d` is up to 10 minutes old, and empty until the first walk ends. |
 
@@ -814,7 +814,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   walk. A size is dropped when the node's history
   or state folder moved since the walk started. A walk that reaches
   `RecorderConfig::size_limit` (`SIZE_WALK_LIMIT`) entries leaves `d` empty, logged once
-  until a walk fits again. `Recorder::wait_for_sizes` lets a test that drives the ticks
+  until a walk fits again; a state folder that cannot be read (`firstrun::dir_size`'s
+  error, anything but not found) leaves it empty too, logged once until a walk reads it, while
+  a missing one, as after Delete node data, is 0. `Recorder::wait_for_sizes` lets a test that drives the ticks
   wait for a walk.
 - **A node's runs.** A run opens with the first sample the hub publishes of it:
   `node.json` notes it, with the height the node last had. It closes when the hub's
@@ -885,7 +887,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   followed its probe; a close the hub sends between a tick's start and its borrow reaches
   that tick, so the run closes exactly; `mx` is the highest of the hub's samples; the
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
-  not recorded; a node forgotten within a tick gets no row and its files do not come back,
+  not recorded, nor is an unreadable state folder's (a missing one is 0); a node forgotten within a tick gets no row and its files do not come back,
   then it counts from 0; `Latest`'s rows from a minute, 10 minutes and a day before after a
   restart, and none from before a backward step of the clock; one warning per streak of failed writes; each span reads its
   ring or tier with the rows not written yet and reaches back its length from the last

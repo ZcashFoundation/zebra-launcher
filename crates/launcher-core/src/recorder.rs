@@ -35,7 +35,8 @@
 //! ([`firstrun::dir_size`] with [`Measure::Allocated`]); a node whose last walk still runs
 //! is skipped. The rows take the sizes as
 //! `d` from the tick after the sizing ends, and repeat them until the next one. A walk that
-//! stops at [`RecorderConfig::size_limit`] entries gives a lower bound, which no row takes.
+//! stops at [`RecorderConfig::size_limit`] entries gives a lower bound, which no row takes,
+//! and a state folder that cannot be read gives no size; a missing one is empty.
 //!
 //! [`RecMsg::Forget`], from a deletion of a node's chain state or a removal of the node with
 //! its data ([`forget`]), is handled as soon as it comes, between ticks or within one: the
@@ -484,8 +485,9 @@ struct Sizing {
     generation: u64,
     /// The folder walked.
     state: PathBuf,
-    /// Where the walk sends its size, and whether the size is partial (a lower bound), once.
-    size: mpsc::Receiver<(u64, bool)>,
+    /// Where the walk sends its size, and whether the size is partial (a lower bound), or why
+    /// the state folder could not be read, once.
+    size: mpsc::Receiver<io::Result<(u64, bool)>>,
 }
 
 impl Recorder {
@@ -749,13 +751,13 @@ impl Recorder {
 
     /// Gives a node the size its walk found, unless its history was forgotten or moved, or its
     /// chain state moved, since the walk started.
-    fn take_size(&mut self, sizing: &Sizing, (bytes, partial): (u64, bool)) {
+    fn take_size(&mut self, sizing: &Sizing, size: io::Result<(u64, bool)>) {
         if let Some(node) = self.nodes.iter_mut().find(|node| {
             node.series.files.dir == sizing.dir
                 && node.generation == sizing.generation
                 && node.feed.state == sizing.state
         }) {
-            node.sized(bytes, partial);
+            node.sized(size);
         }
     }
 
