@@ -9,9 +9,10 @@
 # docker-compose.linux.yml mounts prometheus.linux.yml instead: with host networking the
 # target is 127.0.0.1 itself.
 #
-# Timing: every 10 s with a 5 s timeout, the cadence the launcher itself polls zebrad
-# at, and well inside the rate(...[1m]) windows Zebra's dashboards use, which need at
-# least two samples per window (a scrape interval of 30 s or less).
+# Timing: every 10 s with a 5 s timeout, well inside the rate(...[1m]) windows Zebra's
+# dashboards use, which need at least two samples per window (a scrape interval of 30 s
+# or less). Zeal's own reads are apart from this: a few families every 30 s for its
+# dashboard.
 #
 # The launcher never moves the metrics port (it is read-only in Configure), so this
 # target always matches its zebrad.toml. Keep prometheus.linux.yml in step with this

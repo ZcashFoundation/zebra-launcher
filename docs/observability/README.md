@@ -95,9 +95,10 @@ container.
 
 ### Scrape timing
 
-Prometheus scrapes the `zebrad` job every 10 s with a 5 s timeout, the cadence the
-launcher itself polls zebrad at. Zebra's dashboards use `rate(...[1m])` windows, which
-need at least two samples per window, so the interval must stay at 30 s or less. The job
+Prometheus scrapes the `zebrad` job every 10 s with a 5 s timeout. That is not Zeal's own
+cadence: Zeal reads a few families every 30 s for its dashboard, while Prometheus keeps
+every family for Zebra's dashboards. Those use `rate(...[1m])` windows, which need at
+least two samples per window, so the interval must stay at 30 s or less. The job
 name is the `job` label on every series; the dashboards fill their "job" picker from
 Prometheus, so a rename needs no dashboard change.
 
