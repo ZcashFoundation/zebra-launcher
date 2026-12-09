@@ -19,7 +19,8 @@ The app identifier is `org.zfnd.zeal`.
 
 A stored history holds a node's resources, heights and peers (Zeal's and the computer's
 resources): a row every 10 seconds for 2 days, every minute for 31 days and every 10 minutes
-for 2 years, about 29 MB each at most; all of them together stay under 1 GiB.
+for 2 years, about 33 MB each, up to about 53 MB just before its oldest files go; all of them
+together stay under 1 GiB.
 
 | OS | `app_local_data_dir` / `app_config_dir` |
 | --- | --- |

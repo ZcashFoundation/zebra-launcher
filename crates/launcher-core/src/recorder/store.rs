@@ -50,7 +50,8 @@ use crate::{
 };
 
 /// What the tier files of every series may take together before [`prune`] deletes the
-/// oldest. Eight nodes, Zeal and the computer take about 290 MB at full retention.
+/// oldest. Eight nodes, Zeal and the computer keep about 330 MB of rows at the 195 B a row
+/// measured in the largest series, and up to about 530 MB just before their oldest files go.
 pub const CAP_BYTES: u64 = 1 << 30;
 
 /// The version `node.json` is written with.

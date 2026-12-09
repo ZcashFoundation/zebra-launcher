@@ -1353,7 +1353,7 @@ one every 10 s:
 | Log batcher wakeups with nothing to send, quiet nodes | 2,376 a minute | 0 | 0 |
 | Write syscalls to the node log files, busy nodes | 4,695 a minute, one per line | 240 a minute, one a second per node | ≤1 a second per node |
 | Write syscalls in all, quiet nodes | 384 a minute | 104 a minute | — |
-| History files | none | 1.84 to 1.86 MB a day per series, 2.0 MB for the largest | ≤1.8 MB a day per series |
+| History files | none | 1.84 to 1.86 MB a day per series, 2.0 MB for the largest | ≤1.8 MB a day per series: **missed** |
 
 The busy nodes are the fakes of the workload the target is set for (a 50 ms heartbeat), and
 there the backend takes twice the ≤0.3 % target. Hiding the window barely lowers it, and the

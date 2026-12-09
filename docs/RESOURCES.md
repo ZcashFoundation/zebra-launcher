@@ -749,7 +749,7 @@ rows.
 
 | Tier | File (UTC dates) | Rows | Kept |
 | --- | --- | --- | --- |
-| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 170 B | 2 days |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 180 to 195 B (measured) | 2 days |
 | 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute; `mx` is the most memory of the minute's rows | 31 days |
 | 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
 
@@ -763,11 +763,14 @@ rows.
   disk's cache apiece. A file deleted since needs no sync. A file whose write fails loses
   its buffered rows, and the error goes to the caller.
 - **Bounds.** A file goes once every row it can hold is older than its tier keeps
-  (`prune`). About 29 MB per series at full retention, 290 MB for 8 nodes, Zeal and the
-  computer. Over `CAP_BYTES` (1 GiB) for every series together, `prune` deletes the oldest
-  files first, by the day their period starts and a coarser tier first on the same day, but
-  never the newest file of a tier, which rows go to. Only file names of a tier's shape are
-  touched. Measured, rows take 180 to 195 B, so a series writes about 1.8 to 2.0 MB a day
+  (`prune`). A series keeps 167,040 rows (17,280 of 10 s, 44,640 of 1 min and 105,120 of
+  10 min); at the measured 180 to 195 B a row that is about 30 to 33 MB per series, and 300 to
+  330 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
+  day, a month and a year of rows more just before its oldest files go: about 53 MB at 195 B a
+  row, 530 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, `prune`
+  deletes the oldest files first, by the day their period starts and a coarser tier first on
+  the same day, but never the newest file of a tier, which rows go to. Only file names of a
+  tier's shape are touched. A series writes its 10,224 rows a day, about 1.8 to 2.0 MB
   ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null}`: the
   lifetime counters before the open run (under the row's keys), and the run while it is
