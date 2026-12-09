@@ -619,13 +619,9 @@ pub struct NodeStats {
     pub chain: String,
     /// The zebrad version, from `getinfo`.
     pub zebrad_version: String,
-    /// The last warning or error: the newest error of the node's [`RpcProblem`]
-    /// while there is one, or else zebrad's own `getinfo.errors` when it is not
-    /// empty.
-    pub last_error: Option<String>,
     /// zebrad's own warning: `getinfo.errors` when it is neither empty nor
-    /// `no errors`. Never an error of Zeal's own RPC calls; a failed poll
-    /// keeps it.
+    /// `no errors`. Never an error of Zeal's own RPC calls, which are the
+    /// node's [`RpcProblem`]; a failed poll keeps it.
     #[serde(default)]
     pub warning: Option<String>,
     /// Whether zebrad's `/ready` endpoint answered 200. `None` while Zeal
@@ -1399,7 +1395,6 @@ mod tests {
             mempool_transactions: 42,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
             warning: Some("disk almost full".into()),
             ready: Some(true),
             eos: None,

@@ -26,6 +26,7 @@
 //! | `?stalecheck` | No successful update check for 20 days: the stale-check warning. |
 //! | `?stalled` | The sync stalls: the height stops moving while the tip estimate creeps on, no blocks are committed, and zebrad's progress lines report the stall (the verdict's "Sync stalled"). |
 //! | `?nopeers` | zebrad finds no peers: 0 peers in every sample and gauge, an empty peer list, the initial connections fail and the log waits for ready peers (the verdict's "No peers" once two minutes of samples agree). |
+//! | `?rpcfail` | Zeal cannot read zebrad's RPC cookie: every poll of the tip fails, 10 s apart, so no statistics, details or metrics come, and the RPC problem counts up from the first failure ("Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC not answering" after a minute). |
 //! | `?crashloop` | zebrad panics about 15 s after every start and the launcher restarts it after a backoff that doubles (5, 10, 20 s): "zebrad crashed", then "Crash loop" from the third crash, with the exits and restarts in the log and on the timeline. |
 //! | `?os=macos`, `?os=windows` | The resource samples report that platform's figures: memory pressure on macOS; commit, handles, and no thread counts or parent links on Windows ([`resources`]). Linux is the default. |
 //! | `?children` | zebrad runs a `block_notify_command` in cycles of three resource samples: an `sh` with `notify-block` under it, then also 40 `curl`s, more than a sample lists ("and 11 more"), then `notify-block` alone, orphaned ([`resources::block_notify`]). |
@@ -74,8 +75,9 @@ use std::{
 use launcher_types::{
     ConfigDocument, EosInfo, ExitClass, ExitInfo, FirstRunInfo, ImportOutcome, LegacyInstall,
     LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network, NodeDataDirChoice,
-    NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, Settings,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState,
+    NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, RpcProblem,
+    RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
+    UpdateMode, UpdateState,
 };
 use leptos::prelude::*;
 
@@ -122,6 +124,10 @@ const FIRST_TIP: u64 = 3_120_000;
 
 /// The warning the mock's zebrad reports in `getinfo.errors`.
 const MOCK_WARNING: &str = "(mock) no initial peers in the network config";
+
+/// What `?rpcfail`'s failed polls say, as the backend's cookie error does.
+const MOCK_COOKIE_ERROR: &str = "could not read the RPC cookie \
+    /home/user/.local/share/org.zfnd.zeal/zebrad-mainnet/.cookie: (mock) Permission denied";
 
 /// Where `?attip` puts zebrad: past NU7 (3,543,405), so Ironwood, the burn and the shielded
 /// budget show.
@@ -187,6 +193,8 @@ struct Flags {
     stalled: bool,
     /// `?nopeers`.
     no_peers: bool,
+    /// `?rpcfail`.
+    rpc_fail: bool,
     /// `?crashloop`.
     crash_loop: bool,
     /// `?attip` or `?tip=<h>`: zebrad at the tip at that height.
@@ -249,6 +257,7 @@ impl Flags {
             stale_check: flag("stalecheck"),
             stalled: flag("stalled"),
             no_peers: flag("nopeers"),
+            rpc_fail: flag("rpcfail"),
             crash_loop: flag("crashloop"),
             // `?lowmem=commit` is about Windows' commit charge.
             os: match value("os") {
@@ -329,6 +338,8 @@ struct Mock {
     stats: ArcRwSignal<Option<NodeStats>>,
     /// The details behind the statistics, published with every stats tick.
     details: ArcRwSignal<Option<NodeDetails>>,
+    /// Why Zeal's calls to the RPC fail, with `?rpcfail`.
+    rpc_error: ArcRwSignal<Option<RpcProblem>>,
     /// zebrad's metrics page, refreshed every tenth stats tick while running.
     metrics: ArcRwSignal<Option<MetricsSnapshot>>,
     /// zebrad's process tree, every 5 s while it has a pid ([`resources`]).
@@ -408,6 +419,7 @@ impl Mock {
             status: ArcRwSignal::new(Status::default()),
             stats: ArcRwSignal::new(None),
             details: ArcRwSignal::new(None),
+            rpc_error: ArcRwSignal::new(None),
             metrics: ArcRwSignal::new(None),
             resources: ArcRwSignal::new(None),
             tree: ArcRwSignal::new(None),
@@ -665,7 +677,31 @@ impl Mock {
         }
         self.stats.set(None);
         self.details.set(None);
+        self.rpc_error.set(None);
         self.metrics.set(None);
+    }
+
+    /// `?rpcfail`: a poll of the tip every 10 s fails; the first failure starts the problem
+    /// and the others count on it.
+    fn fail_rpc(&self) {
+        if !self
+            .ticks
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(10)
+        {
+            return;
+        }
+        self.rpc_error.update(|problem| match problem {
+            Some(problem) => problem.failures = problem.failures.saturating_add(1),
+            None => {
+                *problem = Some(RpcProblem {
+                    message: MOCK_COOKIE_ERROR.into(),
+                    since: clock::now(),
+                    failures: 1,
+                    kind: RpcProblemKind::Cookie,
+                });
+            }
+        });
     }
 
     fn stop(&self, then_start: bool) {
@@ -755,6 +791,10 @@ impl Mock {
         if self.phase() != Phase::Running {
             return;
         }
+        if self.flags.rpc_fail {
+            self.fail_rpc();
+            return;
+        }
         let scenario = self.flags.scenario();
         let jitter = (js_sys::Math::random() * 3.0) as u64;
         let eos_days = if self.flags.eos == EosFlag::Soon {
@@ -782,8 +822,7 @@ impl Mock {
                 Network::Testnet => "test".into(),
             },
             zebrad_version: "7.0.0".into(),
-            // zebrad's own warning, which the monitor reports in both fields.
-            last_error: Some(MOCK_WARNING.into()),
+            // zebrad's own warning, as `getinfo.errors` reports it.
             warning: Some(MOCK_WARNING.into()),
             ready: None,
             eos: Some(EosInfo {
@@ -1159,6 +1198,7 @@ pub async fn copy_diagnostics() -> String {
         .and_then(|window| window.navigator().user_agent().ok())
         .unwrap_or_default();
     let config = mock.config.with_untracked(|config| config.text.clone());
+    let rpc_error = mock.rpc_error.get_untracked();
     let nodes: Vec<String> = nodes::list_nodes()
         .await
         .into_iter()
@@ -1172,6 +1212,8 @@ pub async fn copy_diagnostics() -> String {
          \n\
          --- {}: phase ---\n\
          {phase:?}\n\
+         --- {}: RPC problem ---\n\
+         {rpc_error:?}\n\
          --- {}: zebrad.toml ---\n\
          {config}\n\
          --- launcher log (last lines) ---\n\
@@ -1179,6 +1221,7 @@ pub async fn copy_diagnostics() -> String {
          --- zebrad log (last lines) ---\n\
          (mock) INFO zebrad::commands::start: Starting zebrad\n",
         nodes.join(", "),
+        nodes.first().map_or("", String::as_str),
         nodes.first().map_or("", String::as_str),
         nodes.first().map_or("", String::as_str),
     )
@@ -1217,7 +1260,7 @@ mod tests {
         // Every flag in the module doc's table, combined.
         assert_eq!(
             Flags::parse(
-                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable"
+                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable"
             ),
             Flags {
                 first_run: true,
@@ -1231,6 +1274,7 @@ mod tests {
                 stale_check: true,
                 stalled: true,
                 no_peers: true,
+                rpc_fail: true,
                 crash_loop: true,
                 tip: Some(AT_TIP_HEIGHT),
                 os: OsFlag::Windows,

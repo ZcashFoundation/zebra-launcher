@@ -426,7 +426,6 @@ impl HerdNode {
                 Network::Testnet => "test".into(),
             },
             zebrad_version: self.info.with_untracked(version).into(),
-            last_error: None,
             warning: None,
             ready: None,
             eos: None,

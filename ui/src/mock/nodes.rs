@@ -70,8 +70,8 @@ fn register<T>(list: &'static std::thread::LocalKey<Handlers<T>>, handler: impl 
     watch_main();
 }
 
-/// Feeds the main node's status to the handlers, queues its statistics, details, metrics and
-/// resources and the computer's resources for the ticks, and sends a tick every
+/// Feeds the main node's status to the handlers, queues its statistics, details, RPC problem,
+/// metrics and resources and the computer's resources for the ticks, and sends a tick every
 /// [`TICK_INTERVAL`]; once.
 fn watch_main() {
     if WATCHING_MAIN.with_borrow_mut(|watching| std::mem::replace(watching, true)) {
@@ -91,6 +91,12 @@ fn watch_main() {
     Effect::new(move |_| {
         let details = details.get();
         queue(&main(), |tick| tick.details = Some(details));
+    });
+    let rpc_error = mock.rpc_error.clone();
+    let main = id.clone();
+    Effect::new(move |_| {
+        let problem = rpc_error.get();
+        queue(&main(), |tick| tick.rpc_error = Some(problem));
     });
     let metrics = mock.metrics.clone();
     let main = id.clone();

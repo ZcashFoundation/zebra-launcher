@@ -522,7 +522,7 @@ impl Run {
         if !(self.back[Tier::Info.index()] && self.back[Tier::Mempool.index()]) {
             return;
         }
-        let stats = self.stats(problem.as_ref());
+        let stats = self.stats();
         out.stats
             .send_if_modified(|current| replace(current, stats));
         let details = self.details();
@@ -532,10 +532,9 @@ impl Run {
 
     /// The statistics from each tier's last answer, once the tip has answered. A tier that
     /// has not answered yet counts nothing.
-    fn stats(&self, problem: Option<&RpcProblem>) -> Option<NodeStats> {
+    fn stats(&self) -> Option<NodeStats> {
         let (chain, at) = self.tip.as_ref()?;
         let info = self.info.as_ref();
-        let warning = info.and_then(Info::last_error).map(str::to_string);
         Some(NodeStats {
             height: chain.blocks,
             estimated_height: chain.estimated_height,
@@ -547,10 +546,7 @@ impl Run {
             mempool_transactions: self.mempool.as_ref().map_or(0, |mempool| mempool.size),
             chain: chain.chain.clone(),
             zebrad_version: info.map(Info::release).unwrap_or_default(),
-            last_error: problem
-                .map(|problem| problem.message.clone())
-                .or_else(|| warning.clone()),
-            warning,
+            warning: info.and_then(Info::last_error).map(str::to_string),
             ready: None,
             eos: self.eos.clone(),
             updated_at: *at,

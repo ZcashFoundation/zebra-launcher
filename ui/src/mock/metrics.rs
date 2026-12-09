@@ -206,7 +206,6 @@ mod tests {
             mempool_transactions: 24,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
             warning: None,
             ready: None,
             eos: None,

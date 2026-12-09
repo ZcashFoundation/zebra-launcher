@@ -392,7 +392,6 @@ fn warm_up(network: Network, zero: SystemTime) {
                         mempool_transactions: 0,
                         chain: String::new(),
                         zebrad_version: String::new(),
-                        last_error: None,
                         warning: None,
                         ready: None,
                         eos: None,

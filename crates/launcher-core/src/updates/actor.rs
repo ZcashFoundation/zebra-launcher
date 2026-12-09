@@ -1434,7 +1434,6 @@ mod tests {
             mempool_transactions: 0,
             chain: "main".into(),
             zebrad_version: "4.0.0".into(),
-            last_error: None,
             warning: None,
             ready: None,
             eos: Some(EosInfo {

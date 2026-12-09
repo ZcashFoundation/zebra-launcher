@@ -598,7 +598,7 @@ pub async fn delete_node_data(state: State<'_, AppState>, node: NodeId) -> Resul
 /// The diagnostics text for a bug report ([`diagnostics::bundle`]): versions,
 /// OS, the stable zebrad binary, the settings, the updater's records and the
 /// launcher log, then for each node its spec, resolved channel binary, stop grace, status,
-/// statistics, newest process tree sample, `zebrad.toml` and the last lines
+/// statistics, RPC problem, newest process tree sample, `zebrad.toml` and the last lines
 /// of its log, and the computer's newest sample ([`diagnostics::machine_section`]).
 /// The UI copies it to the clipboard.
 #[tauri::command]
@@ -615,6 +615,7 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                 node.paths.clone(),
                 node.supervisor.status(),
                 node.stats.borrow().clone(),
+                node.rpc_error.borrow().clone(),
                 node.resources.borrow().clone(),
                 node.supervisor.stop_grace(),
             )
@@ -626,14 +627,17 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
         let reports: Vec<diagnostics::NodeReport<'_>> = nodes
             .iter()
             .map(
-                |(info, files, status, stats, resources, stop_grace)| diagnostics::NodeReport {
-                    info,
-                    paths: files,
-                    sidecar: Some(sidecar::resolve(&paths, info.program.channel())),
-                    status,
-                    stats: stats.as_ref(),
-                    resources: resources.as_ref(),
-                    stop_grace: *stop_grace,
+                |(info, files, status, stats, rpc_error, resources, stop_grace)| {
+                    diagnostics::NodeReport {
+                        info,
+                        paths: files,
+                        sidecar: Some(sidecar::resolve(&paths, info.program.channel())),
+                        status,
+                        stats: stats.as_ref(),
+                        rpc_error: rpc_error.as_ref(),
+                        resources: resources.as_ref(),
+                        stop_grace: *stop_grace,
+                    }
                 },
             )
             .collect();

@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{NodeKind, NodeStats, Phase, Status};
+use launcher_types::{NodeKind, NodeStats, Phase, RpcProblem, Status};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
         self, controls, exit_class_text, is_synced, percent, phase_class, phase_label,
         sync_percent, thousands,
     },
+    health::rpc_problem_text,
     pages::docs::DocsSection,
 };
 
@@ -30,20 +31,22 @@ pub fn phase_detail(status: &Status, now: SystemTime) -> Option<String> {
     }
 }
 
-/// The error to show in the strip: zebrad's last logged error, or why it failed.
-pub fn last_error(state: &AppState) -> Option<String> {
-    let from_stats = state
-        .node()
-        .stats
-        .with(|stats| stats.as_ref().and_then(|stats| stats.last_error.clone()));
-    let from_exit = state.node().status.with(|status| match status.phase {
+/// The strip's error line, its label and its text: why zebrad failed while it waits to
+/// restart or gave up, else why Zeal's calls to its RPC fail. zebrad's own warning is not an
+/// error: the Node card shows it.
+pub fn strip_error(
+    status: &Status,
+    rpc_error: Option<&RpcProblem>,
+) -> Option<(&'static str, String)> {
+    let exit = match status.phase {
         Phase::Failed { .. } | Phase::Backoff { .. } => status
             .last_exit
             .as_ref()
             .and_then(|exit| exit.detail.clone()),
         _ => None,
-    });
-    from_exit.or(from_stats)
+    };
+    exit.map(|detail| ("Last error", detail))
+        .or_else(|| rpc_error.map(|problem| ("RPC error", rpc_problem_text(problem))))
 }
 
 #[derive(Clone, Copy)]
@@ -229,14 +232,20 @@ pub fn StatusStrip() -> impl IntoView {
             }}
         </div>
         {move || {
+            let node = state.node();
             commands
-                .with(|commands| commands.outcome(&state.node().id()).cloned())
-                .or_else(|| last_error(&state))
-                .map(|error| {
+                .with(|commands| commands.outcome(&node.id()).cloned())
+                .map(|outcome| ("Last error", outcome))
+                .or_else(|| {
+                    node.status.with(|status| {
+                        node.rpc_error.with(|problem| strip_error(status, problem.as_ref()))
+                    })
+                })
+                .map(|(label, error)| {
                     let title = error.clone();
                     view! {
                         <div class="last-error" title=title>
-                            <span class="label">"Last error"</span>
+                            <span class="label">{label}</span>
                             {error}
                         </div>
                     }

@@ -22,7 +22,7 @@ use crate::{
         bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, pools_text,
         relative, rough_duration, short_hash, thousands, zec_text,
     },
-    health::CHECKPOINT_NEAR_BLOCKS,
+    health::{CHECKPOINT_NEAR_BLOCKS, warning_text},
     stats_history::Sample,
 };
 
@@ -329,6 +329,14 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                     text_cell(zebrad_text(&version, subversion.as_deref())),
                 ));
             }
+            // zebrad's own newest warning, which it keeps for the run: not an RPC error.
+            let warning = state
+                .node()
+                .stats
+                .with(|stats| stats.as_ref().and_then(|stats| stats.warning.clone()));
+            if let Some(warning) = warning {
+                rows.push(("Warning", text_cell(warning_text(&warning))));
+            }
             // The active upgrade from the RPC, else the one zebrad's progress log names.
             let upgrade = dash
                 .details
@@ -481,7 +489,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
         <div class="cards dash-details">
             <div class="card dash-node">
                 <h3>"Node"</h3>
-                {move || view! { <Rows rows=node_rows() wide=&["Exit detail"] /> }}
+                {move || view! { <Rows rows=node_rows() wide=&["Warning", "Exit detail"] /> }}
             </div>
             <div
                 class="card dash-chain"
@@ -551,7 +559,6 @@ mod tests {
             mempool_transactions: 24,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
             warning: None,
             ready: None,
             eos: None,

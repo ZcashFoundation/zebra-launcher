@@ -96,7 +96,6 @@ impl Harness {
                         mempool_transactions: 0,
                         chain: node.chain.into(),
                         zebrad_version: "7.0.0".into(),
-                        last_error: None,
                         warning: None,
                         ready: None,
                         eos: None,

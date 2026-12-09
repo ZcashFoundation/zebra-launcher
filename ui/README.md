@@ -36,7 +36,8 @@ hidden.
   `crates/launcher-core/tests/fixtures`), and now and then a `Launcher` line "7 lines dropped"
   stands in for skipped lines, as the Tauri bridge sends when the UI falls behind; the page shows
   it as the "… N lines dropped" marker;
-- node stats tick while Running, with an end-of-support date 41 days away so the EOS banner
+- node stats tick while Running, with zebrad's own warning, which the Node card shows as
+  "zebrad reports: …", and an end-of-support date 41 days away so the EOS banner
   shows; `?eos=soon` moves it to 10 days (the banner then offers "Check for updates"), and
   `?eos=halt` makes zebrad halt at its end of support (Failed, with the halt banner);
 - Configure: a config containing `bogus` is "rejected" and rolled back with zebrad's real error
@@ -45,6 +46,10 @@ hidden.
   see a rollback followed by a failed reload). "Reset to managed defaults…" works once the node is
   stopped and replaces the text with the launcher's minimal file for the network and data folder in
   the settings. `?configfail` makes the first read of the config fail, as for an unreadable file; Reset stays available then;
+- open `http://localhost:1420/?rpcfail` to see Zeal fail to read zebrad's RPC cookie: no
+  statistics come, the status strip shows the RPC error with its count of failed calls, and
+  the verdict reads "Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC not
+  answering" after a minute;
 - open `http://localhost:1420/?stale` to simulate a zebrad left behind by an earlier launcher run:
   the stale-process banner shows, Start fails, and "Stop it and start" clears it;
 - open `http://localhost:1420/?firstrun` for the first-run wizard: zebrad stays stopped until

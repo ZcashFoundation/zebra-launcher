@@ -7,7 +7,8 @@ use std::time::SystemTime;
 
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, LogLine, MetricsSnapshot, Network, NodeDetails, NodeId, NodeInfo,
-    NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, Phase, StaleProcessInfo, Status,
+    NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, Phase, RpcProblem, StaleProcessInfo,
+    Status,
 };
 use leptos::prelude::*;
 
@@ -48,6 +49,10 @@ pub struct NodeState {
     /// pools), from the same poll; `None` whenever `stats` is. The peer list's counts by
     /// direction also go onto the sample of the same poll in `history`.
     pub details: RwSignal<Option<NodeDetails>>,
+    /// Why Zeal's calls to the node's RPC are failing, while they are; `None` once the tip
+    /// answers or the node stops. Only ticks bring it: the full tick the UI asks for as it
+    /// starts (`set_ui_visible`) seeds it, and every failed call changes it.
+    pub rpc_error: RwSignal<Option<RpcProblem>>,
     pub logs: RwSignal<LogBuffer>,
     /// What the log stream says about the node, folded in as batches arrive.
     pub insights: RwSignal<Insights>,
@@ -97,6 +102,7 @@ impl NodeState {
             status_loaded: RwSignal::new(false),
             stats: RwSignal::new(None),
             details: RwSignal::new(None),
+            rpc_error: RwSignal::new(None),
             logs: RwSignal::new(LogBuffer::default()),
             insights: RwSignal::new(Insights::default()),
             history: RwSignal::new(StatsHistory::default()),
@@ -119,9 +125,7 @@ impl NodeState {
             id: _,
             stats,
             details,
-            // Not shown yet: the status strip still reads `NodeStats::last_error`, which
-            // carries the problem's message.
-            rpc_error: _,
+            rpc_error,
             metrics,
             resources,
             ended,
@@ -137,6 +141,9 @@ impl NodeState {
         if let Some(details) = details {
             self.mark_seen(|seen| &mut seen.details);
             self.record_details(details);
+        }
+        if let Some(problem) = rpc_error {
+            self.rpc_error.set(problem);
         }
         if let Some(metrics) = metrics {
             self.mark_seen(|seen| &mut seen.metrics);
@@ -378,7 +385,6 @@ mod tests {
             mempool_transactions: 3,
             chain: "main".into(),
             zebrad_version: "7.3.0".into(),
-            last_error: None,
             warning: None,
             ready: None,
             eos: None,
@@ -459,14 +465,22 @@ mod tests {
                 "only what the tick carried is seen"
             );
 
+            let problem = RpcProblem {
+                message: "RPC request failed".into(),
+                since: at(9),
+                failures: 1,
+                kind: launcher_types::RpcProblemKind::Timeout,
+            };
             node.apply_tick(NodeTick {
                 details: Some(Some(details(10))),
+                rpc_error: Some(Some(problem.clone())),
                 metrics: Some(Some(metrics(10))),
                 resources: Some(Some(resources(10))),
                 ..unchanged()
             });
             assert_eq!(node.stats.get_untracked(), Some(stats(10, 100)));
             assert_eq!(node.details.get_untracked(), Some(details(10)));
+            assert_eq!(node.rpc_error.get_untracked(), Some(problem.clone()));
             assert_eq!(node.metrics.get_untracked(), Some(metrics(10)));
             assert_eq!(node.resources.get_untracked(), Some(resources(10)));
             assert!(
@@ -486,6 +500,12 @@ mod tests {
             });
             assert_eq!(node.metrics.get_untracked(), None);
             assert_eq!(node.resources.get_untracked(), None);
+            assert_eq!(node.rpc_error.get_untracked(), Some(problem));
+            node.apply_tick(NodeTick {
+                rpc_error: Some(None),
+                ..unchanged()
+            });
+            assert_eq!(node.rpc_error.get_untracked(), None);
             assert_eq!(node.stats.get_untracked(), Some(stats(10, 100)));
             assert_eq!(node.details.get_untracked(), Some(details(10)));
 

@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeStats, Phase, RecoveryAction,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateState, eos_within,
+    RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
+    UpdateState, eos_within,
 };
 pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
 pub use resources::{ResourceInput, machine_history, memory_carrier};
@@ -171,6 +172,9 @@ impl Verdict {
 pub struct HealthInput<'a> {
     pub status: &'a Status,
     pub stats: Option<&'a NodeStats>,
+    /// Why Zeal's calls to the node's RPC are failing, while they are: apart from the
+    /// statistics, so it shows before their first answer too.
+    pub rpc_error: Option<&'a RpcProblem>,
     pub history: &'a StatsHistory,
     pub metrics: Option<&'a MetricsSnapshot>,
     pub metrics_history: &'a MetricsHistory,
@@ -646,20 +650,18 @@ impl<'a> Facts<'a> {
         } else {
             Level::Attention
         };
-        let reason = self
-            .input
-            .stats
-            .and_then(|stats| stats.last_error.clone())
-            .unwrap_or_else(|| {
-                let pid = self
-                    .status()
-                    .pid
-                    .map_or_else(String::new, |pid| format!(" (pid {pid})"));
-                format!(
-                    "No answer for {} · zebrad is still running{pid}",
-                    rough_duration(age)
-                )
-            });
+        let pid = self
+            .status()
+            .pid
+            .map_or_else(String::new, |pid| format!(" (pid {pid})"));
+        let silent = format!(
+            "no answer for {} · zebrad is still running{pid}",
+            rough_duration(age)
+        );
+        let reason = match self.input.rpc_error {
+            Some(problem) => sentence(&format!("{} · {silent}", rpc_kind_text(problem.kind))),
+            None => sentence(&silent),
+        };
         let actions = if level == Level::Problem {
             vec![Action::Restart]
         } else {
@@ -916,13 +918,16 @@ impl<'a> Facts<'a> {
     // Rules 17 and 18.
     fn running(&self) -> Verdict {
         match self.latest {
-            None => Verdict::new(
-                Level::Neutral,
-                17,
-                "Running",
-                format!("Waiting for zebrad's RPC · {}", for_text(self.run_for())),
-                Vec::new(),
-            ),
+            None => {
+                let mut parts = vec!["Waiting for zebrad's RPC".to_owned()];
+                parts.extend(
+                    self.input
+                        .rpc_error
+                        .map(|problem| rpc_kind_text(problem.kind)),
+                );
+                parts.push(for_text(self.run_for()));
+                Verdict::new(Level::Neutral, 17, "Running", parts.join(" · "), Vec::new())
+            }
             Some(latest) if !latest.at_tip() => {
                 Verdict::new(Level::Neutral, 17, "Syncing", self.sync_line(), Vec::new())
             }
@@ -970,6 +975,45 @@ pub fn last_block_text(
     let said = Duration::from_secs(humantime_secs(sync.since_last_block.as_deref()?)?);
     let since = said + now.duration_since(sync.at).unwrap_or(Duration::ZERO);
     Some(format!("last block {} ago", rough_duration(since)))
+}
+
+/// What kind of failure Zeal's calls to a node meet, in a few words to go inside a line:
+/// `connection refused`, `cannot read the RPC cookie`.
+pub fn rpc_kind_text(kind: RpcProblemKind) -> String {
+    match kind {
+        RpcProblemKind::Cookie => "cannot read the RPC cookie".to_owned(),
+        RpcProblemKind::Refused => "connection refused".to_owned(),
+        RpcProblemKind::Timeout => "no answer in time".to_owned(),
+        RpcProblemKind::Http => "connection failed".to_owned(),
+        RpcProblemKind::Status(401) => "cookie refused (HTTP 401)".to_owned(),
+        RpcProblemKind::Status(status) => format!("HTTP status {status}"),
+        RpcProblemKind::Empty => "empty answer".to_owned(),
+        RpcProblemKind::Rpc(code) => format!("RPC error {code}"),
+        RpcProblemKind::Invalid => "unexpected answer".to_owned(),
+    }
+}
+
+/// An RPC problem in one line: its kind, the newest error's text (left out where it was
+/// withheld, as from a web viewer) and how many calls failed:
+/// `Connection refused · RPC request failed: … · 3 failed calls`.
+pub fn rpc_problem_text(problem: &RpcProblem) -> String {
+    let mut parts = vec![sentence(&rpc_kind_text(problem.kind))];
+    if !problem.message.is_empty() {
+        parts.push(problem.message.clone());
+    }
+    if problem.failures > 1 {
+        parts.push(format!(
+            "{} failed calls",
+            thousands(u64::from(problem.failures))
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// zebrad's own warning (`getinfo.errors`), said to be its: `zebrad reports: …`. Never an
+/// error of Zeal's calls, which [`rpc_problem_text`] gives.
+pub fn warning_text(warning: &str) -> String {
+    format!("zebrad reports: {warning}")
 }
 
 /// `for 12 min`.
@@ -1220,8 +1264,15 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
             relative(eos.estimated_time, now)
         ));
     }
-    if let Some(error) = input.stats.and_then(|stats| stats.last_error.as_deref()) {
-        lines.push(format!("Last RPC error: {error}"));
+    if let Some(problem) = input.rpc_error {
+        lines.push(format!(
+            "Last RPC error: {} · since {}",
+            rpc_problem_text(problem),
+            local_datetime_short(problem.since)
+        ));
+    }
+    if let Some(warning) = input.stats.and_then(|stats| stats.warning.as_deref()) {
+        lines.push(warning_text(warning));
     }
 
     // The newest problems in the Recent problems card's order: errors ahead of warnings
@@ -1287,10 +1338,13 @@ mod tests {
 
     use super::*;
     use crate::{
+        components::status_strip::strip_error,
         machine_history::MachineHistory,
+        node_state::NodeState,
         resource_history::{RATE_WINDOW, ResourceHistory},
     };
-    use launcher_types::{MemoryPressure, NodeId};
+    use launcher_types::{MemoryPressure, NodeId, NodeTick, RpcProblemKind};
+    use leptos::prelude::{GetUntracked, Owner};
 
     /// 2026-10-23 19:00:00 UTC: the run started.
     const START: u64 = 1_792_782_000;
@@ -1329,7 +1383,6 @@ mod tests {
             mempool_transactions: 24,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
             warning: None,
             ready: None,
             eos: None,
@@ -1442,6 +1495,7 @@ mod tests {
     struct Scene {
         status: Status,
         stats: Option<NodeStats>,
+        rpc_error: Option<RpcProblem>,
         history: StatsHistory,
         metrics: Option<MetricsSnapshot>,
         metrics_history: MetricsHistory,
@@ -1466,6 +1520,7 @@ mod tests {
             Scene {
                 status: running(),
                 stats,
+                rpc_error: None,
                 history,
                 metrics: Some(metrics(now, &[(names::DOWNLOADS_IN_FLIGHT, 40.0)])),
                 metrics_history: MetricsHistory::default(),
@@ -1509,6 +1564,7 @@ mod tests {
             HealthInput {
                 status: &self.status,
                 stats: self.stats.as_ref(),
+                rpc_error: self.rpc_error.as_ref(),
                 history: &self.history,
                 metrics: self.metrics.as_ref(),
                 metrics_history: &self.metrics_history,
@@ -2068,7 +2124,7 @@ mod tests {
         assert_eq!(verdict.reason, "Waiting for zebrad's RPC · for 10 s");
         scene.now = t(680);
         assert_eq!(scene.verdict().rule, 7);
-        // A stale sample while running, with zebrad's own error as the reason.
+        // A stale sample while running, with what Zeal's calls meet in the reason.
         let mut scene = Scene::syncing(600);
         scene.now = t(655);
         let verdict = scene.verdict();
@@ -2077,8 +2133,16 @@ mod tests {
             verdict.reason,
             "No answer for 55 s · zebrad is still running (pid 4242)"
         );
-        scene.stats.as_mut().unwrap().last_error = Some("connection refused".into());
-        assert_eq!(scene.verdict().reason, "connection refused");
+        scene.rpc_error = Some(RpcProblem {
+            message: "RPC request failed: error sending request".into(),
+            since: t(610),
+            failures: 9,
+            kind: RpcProblemKind::Refused,
+        });
+        assert_eq!(
+            scene.verdict().reason,
+            "Connection refused · no answer for 55 s · zebrad is still running (pid 4242)"
+        );
         // `STALE_AFTER` exactly is still fresh.
         scene.now = t(600) + STALE_AFTER;
         assert_ne!(scene.verdict().rule, 7);
@@ -3444,6 +3508,97 @@ This run:
         assert_eq!(
             sync_line,
             "Sync: 2,950,024 of 3,120,000 · 94.5 % · last block 23 Oct, 19:00 · RPC answered 23 Oct, 19:00"
+        );
+    }
+
+    /// zebrad's own warning, which `getinfo.errors` keeps for the whole run, is not Zeal's
+    /// calls failing (bugs-deferred row 6): the summary gives it as zebrad's, and a silent
+    /// RPC's verdict does not give it as the reason.
+    #[test]
+    fn an_old_zebrad_warning_is_not_an_rpc_error() {
+        let mut scene = Scene::syncing(600);
+        scene.stats.as_mut().unwrap().warning = Some("some old warning".into());
+        assert_eq!(scene.rpc_error, None);
+        let summary = scene.summary();
+        assert!(!summary.contains("Last RPC error"), "{summary}");
+        assert!(
+            summary.contains("\nzebrad reports: some old warning\n"),
+            "{summary}"
+        );
+        // The answers go stale: the RPC is silent, and the warning is not why.
+        scene.now = t(655);
+        let verdict = scene.verdict();
+        assert_eq!(verdict.rule, 7);
+        assert_eq!(
+            verdict.reason,
+            "No answer for 55 s · zebrad is still running (pid 4242)"
+        );
+    }
+
+    /// Zeal's calls fail before zebrad ever answered, as with a cookie it cannot read
+    /// (bugs-deferred row 5): the tick brings the problem to the node's state, and the strip,
+    /// the verdict and the summary show it with no statistics yet.
+    #[test]
+    fn an_rpc_problem_before_the_first_poll_is_shown() {
+        let problem = RpcProblem {
+            message: "could not read the RPC cookie /data/.cookie: permission denied".into(),
+            since: t(5),
+            failures: 4,
+            kind: RpcProblemKind::Cookie,
+        };
+        let owner = Owner::new();
+        let delivered = owner.with(|| {
+            let node = NodeState::new_at(crate::node_state::placeholder(), t(0));
+            node.apply_tick(NodeTick {
+                id: node.id(),
+                stats: None,
+                details: None,
+                rpc_error: Some(Some(problem.clone())),
+                metrics: None,
+                resources: None,
+                ended: None,
+            });
+            assert_eq!(node.stats.get_untracked(), None);
+            node.rpc_error.get_untracked()
+        });
+        assert_eq!(delivered.as_ref(), Some(&problem));
+
+        let mut scene = Scene::syncing(30);
+        scene.stats = None;
+        scene.history = StatsHistory::default();
+        scene.rpc_error = delivered;
+        let text = "Cannot read the RPC cookie · could not read the RPC cookie /data/.cookie: \
+                    permission denied · 4 failed calls";
+        assert_eq!(
+            strip_error(&scene.status, scene.rpc_error.as_ref()),
+            Some(("RPC error", text.to_owned()))
+        );
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (17, Level::Neutral));
+        assert_eq!(
+            verdict.reason,
+            "Waiting for zebrad's RPC · cannot read the RPC cookie · for 30 s"
+        );
+        let summary = scene.summary();
+        assert!(
+            summary.contains(&format!("\nLast RPC error: {text} · since 23 Oct, 19:00\n")),
+            "{summary}"
+        );
+        scene.now = t(90);
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (7, Level::Attention));
+        assert_eq!(
+            verdict.reason,
+            "Cannot read the RPC cookie · no answer for 1 min · zebrad is still running (pid 4242)"
+        );
+        // A problem whose text was withheld, as a web viewer gets it: its kind alone.
+        scene.rpc_error.as_mut().unwrap().message.clear();
+        assert_eq!(
+            strip_error(&scene.status, scene.rpc_error.as_ref()),
+            Some((
+                "RPC error",
+                "Cannot read the RPC cookie · 4 failed calls".to_owned()
+            ))
         );
     }
 }

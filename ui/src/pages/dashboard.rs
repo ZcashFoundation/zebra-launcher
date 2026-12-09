@@ -154,22 +154,25 @@ pub(crate) fn with_health_input<R>(
     with_resource_input(state, |resources| {
         node.status.with(|status| {
             node.stats.with(|stats| {
-                node.history.with(|history| {
-                    node.metrics.with(|metrics| {
-                        node.metrics_history.with(|metrics_history| {
-                            node.insights.with(|insights| {
-                                state.update.with(|update| {
-                                    f(&HealthInput {
-                                        status,
-                                        stats: stats.as_ref(),
-                                        history,
-                                        metrics: metrics.as_ref(),
-                                        metrics_history,
-                                        insights,
-                                        update: update.as_ref(),
-                                        resources,
-                                        now,
-                                        phase_since,
+                node.rpc_error.with(|rpc_error| {
+                    node.history.with(|history| {
+                        node.metrics.with(|metrics| {
+                            node.metrics_history.with(|metrics_history| {
+                                node.insights.with(|insights| {
+                                    state.update.with(|update| {
+                                        f(&HealthInput {
+                                            status,
+                                            stats: stats.as_ref(),
+                                            rpc_error: rpc_error.as_ref(),
+                                            history,
+                                            metrics: metrics.as_ref(),
+                                            metrics_history,
+                                            insights,
+                                            update: update.as_ref(),
+                                            resources,
+                                            now,
+                                            phase_since,
+                                        })
                                     })
                                 })
                             })

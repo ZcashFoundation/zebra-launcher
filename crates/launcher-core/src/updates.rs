@@ -1100,7 +1100,6 @@ mod tests {
             mempool_transactions: 0,
             chain: "main".into(),
             zebrad_version: version.into(),
-            last_error: None,
             warning: None,
             ready: None,
             eos: None,

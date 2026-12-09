@@ -283,8 +283,9 @@ Events carry changes the UI did not ask for:
 A tick (`launcher_core::tick`) carries, for each node whose values changed, a `NodeTick`
 with its id and each of `stats` (`Option<NodeStats>`, the RPC polls), `details`
 (`Option<NodeDetails>`, the details behind the stats from the same polls), `rpc_error`
-(`Option<RpcProblem>`: Zeal's RPC calls to the node are failing, which the UI does not show
-apart yet), `metrics`
+(`Option<RpcProblem>`: Zeal's RPC calls to the node are failing; the UI's `NodeState.rpc_error`
+has it only from ticks, seeded by the full tick its `set_ui_visible(true)` brings at start),
+`metrics`
 (`Option<MetricsSnapshot>`: zebrad's Prometheus page, read every 10 s while it runs) and
 `resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
 the run is finalized) and `ended` (`Option<NodeResources>`: the last sample of its newest run
@@ -567,7 +568,7 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 | `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |
 | `delete_legacy_state` | `u64` (bytes freed) | removes `dirs::cache_dir()/zebra/state` only (the peer cache stays), with the rules of `delete_node_data` and the zebra cache dir as the only root; refuses when a node's own state dir is inside that cache dir |
 | `delete_node_data(node)` | `u64` (bytes freed) | removes the node's `<data folder>/state` only (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own and those in every folder under `<app data>/nodes`) or the next deletion removes what was left there; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state |
-| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, `zebrad.toml` and the last 200 lines of its log, then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
+| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, the problem of Zeal's RPC calls to it, `zebrad.toml` and the last 200 lines of its log, then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
 | `complete_first_run` | `()` | sets `first_run_done`; from then on the nodes that start at launch do |
 
 No node is started before the first run is complete: `firstrun::start_allowed` is the
@@ -657,8 +658,11 @@ values it last answered, and only the tip's answers refresh `updated_at`. The fi
 call of any tier, an unreadable cookie and the calls before the first answer included, sets
 `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's text and kind, such
 as `cookie`, `refused`, `timeout` or `rpc(-32601)`, since when, and how many calls failed),
-which the next answer of the tip clears. Until the UI shows it apart, `NodeStats.last_error`
-carries its text, or else zebrad's warning.
+which the next answer of the tip clears. The two stay apart: the status strip ("RPC error"),
+the verdict's RPC rules (its kind: "Waiting for zebrad's RPC · cannot read the RPC cookie",
+"Connection refused · no answer for 1 min"), the summary's "Last RPC error" line and the
+diagnostics' "RPC problem" section read the problem, while zebrad's `warning` shows as
+"zebrad reports: …" in the Node card and the summary, never as an RPC error.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 10 s while it runs, publishing
 `watch<Option<MetricsSnapshot>>` with the families and samples as exported

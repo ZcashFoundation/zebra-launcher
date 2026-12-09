@@ -538,7 +538,6 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(first.mempool_transactions, 42);
     assert_eq!(first.chain, "main");
     assert_eq!(first.zebrad_version, "7.0.0");
-    assert_eq!(first.last_error, None);
     assert_eq!(first.warning, None, "zebrad reports `no errors`");
     assert_eq!(first.ready, None, "the monitor does not ask `/ready`");
     let eos = first.eos.clone().expect("end of service on Mainnet");
@@ -621,18 +620,14 @@ async fn monitor_follows_the_supervisor_status() {
 
     assert_eq!(*rpc_error.borrow(), None, "every call answered");
 
-    // RPC errors keep the last stats and record the error: nothing listens any more.
+    // RPC errors keep the last stats and record the problem: nothing listens any more.
     fake.child.kill().await.expect("kill fake-zebrad");
-    let failed = wait_for(&mut stats, "an RPC error", |s| {
-        s.as_ref().is_some_and(|s| s.last_error.is_some())
-    })
-    .await
-    .expect("stats are kept");
-    assert_eq!(failed.height, 2_500_000);
     let problem = wait_for(&mut rpc_error, "the RPC problem", Option::is_some)
         .await
         .expect("some");
     assert_eq!(problem.kind, RpcProblemKind::Refused, "{problem:?}");
+    let kept = stats.borrow().clone().expect("stats are kept");
+    assert_eq!(kept.height, 2_500_000);
 
     // Not running: every output is cleared.
     status_tx.send_modify(|s| {
@@ -726,8 +721,8 @@ async fn a_zebrad_without_getdeprecationinfo_is_asked_once_per_interval() {
     assert_eq!(deprecation_calls(&fake).await, 1);
 }
 
-/// zebrad's `getinfo.errors` is its own warning: the monitor carries it in `warning`, and a
-/// poll that fails keeps it.
+/// zebrad's `getinfo.errors` is its own warning: the monitor carries it in `warning`, never as
+/// an RPC problem (bugs-deferred row 6), and a poll that fails keeps it.
 #[tokio::test]
 async fn getinfo_errors_fill_the_warning() {
     const WARNING: &str = "Zebra could not find the peer list in its cache";
@@ -750,23 +745,30 @@ async fn getinfo_errors_fill_the_warning() {
     let age = now.saturating_sub(at);
     assert!((3 * 3600..3 * 3600 + 60).contains(&age), "{age} s old");
 
-    let (_status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
+    let (
+        _status_tx,
+        MonitorOutput {
+            mut stats,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_for(&fake);
     let first = wait_for(&mut stats, "stats", Option::is_some)
         .await
         .expect("some");
     assert_eq!(first.warning.as_deref(), Some(WARNING));
     assert_eq!(first.ready, None);
     assert_eq!(first.height, 2_500_000, "a warning does not fail the poll");
+    assert_eq!(*rpc_error.borrow(), None, "a warning is not an RPC problem");
 
-    // zebrad stops answering: the RPC error does not replace zebrad's warning.
+    // zebrad stops answering: the RPC problem does not replace zebrad's warning.
     fake.child.kill().await.expect("kill fake-zebrad");
-    let failed = wait_for(&mut stats, "an RPC error", |s| {
-        s.as_ref()
-            .is_some_and(|s| s.last_error.as_deref().is_some_and(|e| e != WARNING))
-    })
-    .await
-    .expect("stats are kept");
-    assert_eq!(failed.warning.as_deref(), Some(WARNING));
+    let problem = wait_for(&mut rpc_error, "the RPC problem", Option::is_some)
+        .await
+        .expect("some");
+    assert!(!problem.message.contains(WARNING), "{problem:?}");
+    let kept = stats.borrow().clone().expect("stats are kept");
+    assert_eq!(kept.warning.as_deref(), Some(WARNING));
 }
 
 /// A slow `getpeerinfo` and a failing `getmempoolinfo` hold up nothing: the tip is published at
@@ -901,12 +903,12 @@ async fn a_tip_success_clears_the_rpc_error() {
         .expect("some");
     assert_eq!(first.height, 2_500_000);
     wait_for(&mut rpc_error, "a cleared problem", Option::is_none).await;
-    let answered = wait_for(&mut stats, "stats without an error", |s| {
+    let answered = wait_for(&mut stats, "a later answer of the tip", |s| {
         s.as_ref().is_some_and(|s| s.updated_at > first.updated_at)
     })
     .await
     .expect("some");
-    assert_eq!(answered.last_error, None);
+    assert_eq!(answered.height, 2_500_000);
 
     // A tip that keeps failing while getinfo answers: one problem, never cleared, and no
     // statistics.
