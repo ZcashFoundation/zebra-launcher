@@ -236,7 +236,8 @@ impl<R: Runtime> NodeControl for GatedNode<R> {
 /// Every node as the updater's install sees them: a stop stops every node
 /// that runs (each killed after its own grace period, side by side) and the
 /// registry remembers which ran; a start brings those back through
-/// [`crate::start_node`]. The status is the nodes' phases folded into one
+/// [`crate::start_node`], and logs each failure in its node's log too. The
+/// status is the nodes' phases folded into one
 /// ([`launcher_core::registry::herd_phase`]).
 struct Herd<R: Runtime> {
     app: AppHandle<R>,
@@ -279,7 +280,14 @@ impl<R: Runtime> NodeControl for Herd<R> {
         for node in self.state.registry.nodes_of(&stopped) {
             let (app, state) = (self.app.clone(), self.state.clone());
             starts.push(tauri::async_runtime::spawn(async move {
-                crate::start_node(&app, &state, &node).await
+                let started = crate::start_node(&app, &state, &node).await;
+                // The updater logs one error for every node, and a refused
+                // start (the node's data being changed) adds no line of the
+                // node's supervisor: this is all its log says of it.
+                if let Err(err) = &started {
+                    tracing::warn!(node = %node.id, %err, "zebrad did not start after the failed update");
+                }
+                started
             }));
         }
         let mut result = Ok(());
