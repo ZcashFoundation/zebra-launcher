@@ -698,7 +698,8 @@ impl RegistryHandle {
     /// Starts the window's next log subscription, to any node, and ends the one before: the
     /// window streams the log of the one node it shows (DESIGN-M3-M6 §2.4). The forwarder of
     /// the subscription asks the turn before each send and ends once it is not current, so a
-    /// node switched away from, or a reloaded UI, leaves no stream behind.
+    /// node switched away from leaves no stream behind, nor does a reloaded UI, whose first
+    /// call (`unsubscribe_logs` when it shows no node's log) ends the earlier page's.
     pub fn new_log_subscription(&self) -> LogTurn {
         // `fetch_add` wraps, and so does the turn it hands out.
         let mine = self

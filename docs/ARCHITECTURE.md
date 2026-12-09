@@ -265,7 +265,10 @@ window shows: `subscribe_logs {node}` takes a new turn of the registry's
 node), which ends the previous subscription, to whichever node, and `unsubscribe_logs` ends
 it without another, when no node's page is shown or the window is hidden. A forwarder asks
 its turn (`LogTurn::is_current`) before each send and ends once it has been replaced, so a
-node switched away from, or a reloaded UI, leaves none behind. It sends the retained history
+node switched away from leaves none behind. A reloaded page's forwarder would go on, since a
+send to its channel still succeeds while the webview lives, but the new page's first call
+replaces it: the UI makes one even when its first page shows no node's log
+(`unsubscribe_logs`, `LogStreams` in `ui/src/app.rs`). It sends the retained history
 (at most 2,000 lines, the ring), then live lines in batches into a
 `tauri::ipc::Channel<Vec<LogLine>>`: a line that finds no batch pending starts one and arms
 a one-shot deadline 100 ms away, and the batch goes out at that deadline, or at once at

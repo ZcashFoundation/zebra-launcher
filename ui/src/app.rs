@@ -757,16 +757,19 @@ pub fn log_target<N>(tab: Tab, selected: N, visible: bool) -> Option<N> {
 /// Streams the log of the node [`log_target`] names, and of no other: `subscribe_logs` for a
 /// node, which ends the window's previous subscription, to whichever node, and
 /// `unsubscribe_logs` for none. One call at a time, so they reach the backend in order, and
-/// the asks made meanwhile make one call, for the last target. A node switched away from keeps
-/// its log and its analysis, and its badge then comes from the backend's counts
-/// ([`NodeState::streams_logs`]); its next subscription replays what the backend keeps, which
-/// the node takes in from where it left off.
+/// the asks made meanwhile make one call, for the last target. The first target makes a call
+/// even when it is none: the backend may still stream to a page the window had before a reload,
+/// whose channel it cannot tell is gone. A node switched away from keeps its log and its
+/// analysis, and its badge then comes from the backend's counts ([`NodeState::streams_logs`]);
+/// its next subscription replays what the backend keeps, which the node takes in from where it
+/// left off.
 #[derive(Clone, Copy)]
 struct LogStreams {
     /// The node whose log the window should stream.
     wanted: StoredValue<Option<NodeState>>,
-    /// The node the last call asked the backend to stream.
-    streamed: StoredValue<Option<NodeState>>,
+    /// The node the last call asked the backend to stream, `Some(None)` for none; `None` before
+    /// the first call, while the backend may stream for an earlier page.
+    streamed: StoredValue<Option<Option<NodeState>>>,
     /// Whether a call is in flight.
     sending: StoredValue<bool>,
 }
@@ -825,10 +828,10 @@ impl LogStreams {
         loop {
             let target = self.wanted.get_value();
             let streamed = self.streamed.get_value();
-            if target == streamed {
+            if streamed == Some(target) {
                 break;
             }
-            if let Some(node) = streamed {
+            if let Some(Some(node)) = streamed {
                 // `try_set`: a node removed meanwhile may have been disposed of.
                 node.streams_logs.try_set(false);
             }
@@ -836,7 +839,7 @@ impl LogStreams {
             if let Some(node) = target {
                 node.streams_logs.try_set(streams);
             }
-            self.streamed.set_value(target);
+            self.streamed.set_value(Some(target));
         }
         self.sending.set_value(false);
     }
@@ -1192,7 +1195,8 @@ pub fn App() -> impl IntoView {
     });
 
     // The window streams the log of the node whose Dashboard or Logs page it shows, once the
-    // backend's list is in (the placeholder's id is a guess), and of none otherwise.
+    // backend's list is in (the placeholder's id is a guess), and of none otherwise. The first
+    // run makes a call either way, which ends a stream a reload left behind.
     let log_streams = LogStreams::new();
     Effect::new(move |_| {
         let target = state
@@ -1752,6 +1756,53 @@ mod tests {
             );
             assert_eq!(untrack(|| first.unseen_problems()), 3);
             assert_eq!(first.logs.with_untracked(|logs| logs.len()), 4);
+        });
+    }
+
+    /// A reloaded page may find the backend still streaming a node's log to the page before
+    /// it, whose channel the backend cannot tell is gone, while the first page shows no node's
+    /// log (several nodes open on the Overview): its first target makes a call even when it is
+    /// none, and only the first.
+    #[test]
+    fn the_first_target_ends_an_earlier_pages_stream_even_when_it_is_none() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Waker},
+        };
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let node = NodeState::new_at(node_state::placeholder(), SystemTime::UNIX_EPOCH);
+            let streams = LogStreams::new();
+            let calls = Calls::new();
+            let mut context = Context::from_waker(Waker::noop());
+
+            assert!(streams.want(None), "nothing in flight");
+            let mut run = pin!(streams.run(calls.call()));
+            assert!(run.as_mut().poll(&mut context).is_pending());
+            calls.answered.set(1);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(*calls.targets.borrow(), [None], "one call, for none");
+
+            // Known to stream none now, a page that shows none makes no call.
+            assert!(streams.want(None));
+            let mut run = pin!(streams.run(calls.call()));
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(*calls.targets.borrow(), [None], "no second call");
+
+            // A node's page subscribes it, and a page that shows none ends that.
+            assert!(streams.want(Some(node)));
+            let mut run = pin!(streams.run(calls.call()));
+            calls.answered.set(2);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert!(node.streams_logs.get_untracked());
+            assert!(streams.want(None));
+            let mut run = pin!(streams.run(calls.call()));
+            calls.answered.set(3);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert!(!node.streams_logs.get_untracked());
+            assert_eq!(*calls.targets.borrow(), [None, Some(node), None]);
         });
     }
 
