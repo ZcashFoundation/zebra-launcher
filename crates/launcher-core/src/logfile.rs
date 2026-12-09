@@ -83,24 +83,20 @@ impl LogFileWriter {
     /// Opens (or creates) the log file and starts the writer thread, which
     /// logs to the current subscriber in `span`, resolved here.
     pub fn spawn(config: RotatingLogConfig, span: LogSpan) -> io::Result<Self> {
-        Self::spawn_with(config, span, QUEUE_BYTES, Files, || {})
+        Self::spawn_with(config, span, QUEUE_BYTES, append, || {})
     }
 
     /// [`Self::spawn`] with a queue of at most `limit` bytes and the files
-    /// `append` opens, running `before` on the writer thread before it takes
+    /// `open` opens, running `before` on the writer thread before it takes
     /// the first line (tests hold the writer there).
-    fn spawn_with<A>(
+    fn spawn_with<W: Write + Send + 'static>(
         config: RotatingLogConfig,
         span: LogSpan,
         limit: usize,
-        append: A,
+        open: impl Fn(&Path) -> io::Result<W> + Send + 'static,
         before: impl FnOnce() + Send + 'static,
-    ) -> io::Result<Self>
-    where
-        A: Append + Send + 'static,
-        A::Sink: Send,
-    {
-        let mut file = RotatingFile::open_with(config, append)?;
+    ) -> io::Result<Self> {
+        let mut file = RotatingFile::open_with(config, open)?;
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         let taken = Arc::clone(&queued);
@@ -296,47 +292,37 @@ enum Written {
     Truncated(io::Error),
 }
 
-/// Opens the current file to append to: [`Files`] opens it on disk, a test
-/// one that counts its writes.
-trait Append {
-    /// What the buffer writes to.
-    type Sink: Write;
-
-    /// Opens `path` to append to, creating it.
-    fn append(&self, path: &Path) -> io::Result<Self::Sink>;
+/// Opens `path` on disk to append to, creating it.
+fn append(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
 }
 
-/// The files on disk.
-#[derive(Debug)]
-struct Files;
+/// Opens the current file to append to: [`append`] in Zeal; the tests wrap
+/// the file in a sink that counts its writes.
+type Open<W> = Box<dyn Fn(&Path) -> io::Result<W> + Send>;
 
-impl Append for Files {
-    type Sink = File;
-
-    fn append(&self, path: &Path) -> io::Result<File> {
-        OpenOptions::new().create(true).append(true).open(path)
-    }
-}
-
-struct RotatingFile<A: Append = Files> {
+struct RotatingFile<W: Write = File> {
     config: RotatingLogConfig,
-    append: A,
+    open: Open<W>,
     /// The current file, behind the buffer.
-    out: BufWriter<A::Sink>,
+    out: BufWriter<W>,
     /// The current file's size, with the bytes still in the buffer.
     size: u64,
 }
 
-impl<A: Append> RotatingFile<A> {
-    fn open_with(config: RotatingLogConfig, append: A) -> io::Result<Self> {
+impl<W: Write> RotatingFile<W> {
+    fn open_with(
+        config: RotatingLogConfig,
+        open: impl Fn(&Path) -> io::Result<W> + Send + 'static,
+    ) -> io::Result<Self> {
         if let Some(parent) = config.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let out = BufWriter::with_capacity(BUFFER, append.append(&config.path)?);
+        let out = BufWriter::with_capacity(BUFFER, open(&config.path)?);
         let size = fs::metadata(&config.path)?.len();
         Ok(Self {
             config,
-            append,
+            open: Box::new(open),
             out,
             size,
         })
@@ -345,7 +331,7 @@ impl<A: Append> RotatingFile<A> {
     /// Opens the current file again, behind a new buffer. Only after a
     /// flush: the old buffer is dropped.
     fn reopen(&mut self) -> io::Result<()> {
-        self.out = BufWriter::with_capacity(BUFFER, self.append.append(&self.config.path)?);
+        self.out = BufWriter::with_capacity(BUFFER, (self.open)(&self.config.path)?);
         Ok(())
     }
 
@@ -492,13 +478,11 @@ mod tests {
 
     impl RotatingFile {
         fn open(config: RotatingLogConfig) -> io::Result<Self> {
-            Self::open_with(config, Files)
+            Self::open_with(config, append)
         }
     }
 
-    /// Files that count the writes made to them, through every reopen.
-    struct Counted(Arc<AtomicUsize>);
-
+    /// A file that counts the writes made to it in `writes`.
     struct CountedFile {
         file: File,
         writes: Arc<AtomicUsize>,
@@ -515,13 +499,16 @@ mod tests {
         }
     }
 
-    impl Append for Counted {
-        type Sink = CountedFile;
-
-        fn append(&self, path: &Path) -> io::Result<CountedFile> {
+    /// Opens files that count the writes made to them in `writes`, through
+    /// every reopen.
+    fn counted(
+        writes: &Arc<AtomicUsize>,
+    ) -> impl Fn(&Path) -> io::Result<CountedFile> + Send + 'static {
+        let writes = Arc::clone(writes);
+        move |path: &Path| {
             Ok(CountedFile {
-                file: Files.append(path)?,
-                writes: Arc::clone(&self.0),
+                file: append(path)?,
+                writes: Arc::clone(&writes),
             })
         }
     }
@@ -976,7 +963,7 @@ mod tests {
         // Room for 64 bytes, and the writer waits for the gate: two 30-byte
         // lines are queued and the other eight are dropped.
         let writer =
-            LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 64, Files, move || {
+            LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 64, append, move || {
                 let _ = gate.recv();
             })
             .expect("spawn");
@@ -1006,12 +993,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
         let writes = Arc::new(AtomicUsize::new(0));
-        let counted = Counted(Arc::clone(&writes));
         let writer = LogFileWriter::spawn_with(
             config.clone(),
             LogSpan::Current,
             QUEUE_BYTES,
-            counted,
+            counted(&writes),
             || {},
         )
         .expect("spawn");
@@ -1048,13 +1034,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
         let writes = Arc::new(AtomicUsize::new(0));
-        let counted = Counted(Arc::clone(&writes));
         let (open_gate, gate) = mpsc::channel::<()>();
         let writer = LogFileWriter::spawn_with(
             config.clone(),
             LogSpan::Current,
             QUEUE_BYTES,
-            counted,
+            counted(&writes),
             move || {
                 let _ = gate.recv();
             },
@@ -1087,7 +1072,7 @@ mod tests {
             config.clone(),
             LogSpan::Current,
             QUEUE_BYTES,
-            Files,
+            append,
             move || {
                 let _ = gate.recv();
             },
@@ -1114,7 +1099,7 @@ mod tests {
         let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
         let (_gate_open, gate) = mpsc::channel::<()>();
         let writer =
-            LogFileWriter::spawn_with(config, LogSpan::Current, QUEUE_BYTES, Files, move || {
+            LogFileWriter::spawn_with(config, LogSpan::Current, QUEUE_BYTES, append, move || {
                 let _ = gate.recv();
             })
             .expect("spawn");
