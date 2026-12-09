@@ -58,9 +58,9 @@ the `ZEBRAD_BETA_*` and `ZEBRAD_NIGHTLY_*` root pins for the other channels; and
 Zeal runs a list of nodes, each a zebrad with its own files, ports, configuration, log
 and restart policy ([MULTI-NODE.md](MULTI-NODE.md) is the design, phases 1 and 2a the
 part built so far). The node registry (`crates/launcher-core/src/registry.rs`) is an
-actor that owns the list and a runtime per node: the node's supervisor, RPC monitor,
-metrics poller, gates (the semaphores below, per node) and log subscription counter,
-created from the node's spec (`NodeSpec`, `crates/launcher-core/src/nodes.rs`); the node's
+actor that owns the list and a runtime per node: the node's supervisor, RPC monitor (and
+the RPC client of its run), metrics poller, request counter, gates (the semaphores below,
+per node) and log subscription counter, created from the node's spec (`NodeSpec`, `crates/launcher-core/src/nodes.rs`); the node's
 files are brought up to date and its actors started in
 `crates/launcher-core/src/runtime.rs`.
 
@@ -71,7 +71,8 @@ files are brought up to date and its actors started in
        │                    ▼
        │          settings actor: launcher.json, settings and node list
        ▼
-  NodeHandle ──▶ the node's supervisor, RPC monitor, metrics poller and gates
+  NodeHandle ──▶ the node's supervisor, RPC monitor and client, metrics poller, requests
+                 and gates
 ```
 
 - **Commands by id.** Callers look a node up by id in the published handles (no round
@@ -625,7 +626,11 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
 ## Status and metrics
 
 Each node has its own RPC monitor and metrics poller, which follow its supervisor's
-status. `rpc.rs` and `monitor.rs` poll zebrad's cookie-authenticated RPC every 5 s
+status. The monitor makes one `RpcClient` for each run and publishes it as
+`NodeHandle.rpc` (`watch<Option<RpcClient>>`, `None` while the node is not running); the
+herd's probes use its clones. Every request Zeal sends a node, the metrics poller's reads
+included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's runs.
+`rpc.rs` and `monitor.rs` poll zebrad's cookie-authenticated RPC every 5 s
 (`getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`; hourly
 `getdeprecationinfo` on Mainnet only) and publish `watch<Option<NodeStats>>` (with
 `best`, the best block's height and hash from the same `getblockchaininfo` state read,
@@ -645,12 +650,14 @@ run by the user, embedded in its own tab; see [GRAFANA.md](GRAFANA.md).
 
 **RPC client.** `rpc.rs` decodes each response in one typed pass (`Envelope<T>`; a null
 result decodes into an `Option`). Every request carries its own timeout: `REQUEST_TIMEOUT`
-(10 s), or another one through `call_timeout`. When
-zebrad answers with an HTTP status or an empty body (`RpcError::EmptyResponse`), or the
-request fails other than by timing out, the client reads the cookie file again and repeats
-the call once if the cookie changed. `RpcClient::owned_session` reads the cookie once for
-spawned tasks: an `OwnedSession` is `Clone` and `'static`, and a cookie one clone reads
-again reaches the others.
+(10 s), or another one through `call_timeout`. An `RpcClient` is `Clone` and `'static`, and
+its clones share one reqwest client, whose pool keeps connections alive between calls, and
+the `Authorization` header in a `watch`: the cookie file is read on the first call that
+needs it (calls that need it at once share that read) and again when zebrad answers `401`
+or an empty body (`RpcError::EmptyResponse`), or the request fails other than by timing
+out; the call is then repeated once if the cookie changed, and every clone sends the new
+one. A cookie that cannot be read again leaves the old one in place. `cookie_reads()`
+counts the reads, for tests.
 
 **Resources.** `resources.rs` measures zebrad's process tree and the computer
 ([RESOURCES.md](RESOURCES.md)). One ResourceHub (`resources/hub.rs`) samples every node: the
@@ -876,8 +883,9 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
 - **The actors** (`crates/launcher-core/src/herd/agreement.rs`), one per network, own their
   engine. A small task per node says when its tip, phase or spec changed; a round runs then
   (changes within 250 ms make one) and every 5 s, and once more if the tips moved while it ran.
-  Probes run on the node's own cookie-authenticated RPC (`tips::RpcTipSource`, rebuilt when the
-  RPC address changes), at most two in flight per node, each within 3 s, and reach the engine
+  Probes run on the node's own cookie-authenticated RPC (`tips::RpcTipSource`, over a clone of
+  the client its monitor made for the run, `MemberInput.rpc`, rebuilt when the monitor makes
+  a new one), at most two in flight per node, each within 3 s, and reach the engine
   as they arrive. The view is published on a `watch` when more than its time changed. A task
   beside each actor holds that `watch`'s sender and starts a new actor, with a fresh engine,
   when one panics, logging "herd checks restarted".

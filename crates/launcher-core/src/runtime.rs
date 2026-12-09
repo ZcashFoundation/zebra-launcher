@@ -3,7 +3,11 @@
 //! track on the ResourceHub, which samples its process tree and takes each
 //! run's final reading when the supervisor asks.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
+};
 
 use launcher_types::{MetricsSnapshot, NodeDetails, NodeResources, NodeStats};
 use tokio::sync::watch;
@@ -19,6 +23,7 @@ use crate::{
     process::ZebradCommand,
     registry::RegistryConfig,
     resources::HubHandle,
+    rpc::RpcClient,
     supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
 };
 
@@ -31,6 +36,12 @@ pub struct NodeActors {
     pub stats: watch::Receiver<Option<NodeStats>>,
     /// The details behind `stats`, from the same poll.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// The RPC client the monitor made for the current run, `None` while
+    /// zebrad is not running: the node's other callers use its clones.
+    pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// Every request Zeal sent to the node since this runtime started, over
+    /// RPC and to its metrics page.
+    pub requests: Arc<AtomicU64>,
     /// The latest read of zebrad's Prometheus metrics page, `None` while
     /// zebrad is not running or the page stopped answering.
     pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
@@ -70,7 +81,8 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 /// Starts the actors of the node whose spec `spec` follows, as `config` says:
 /// its supervisor, which runs the zebrad in `config`, checks `listeners`
 /// before every start and kills zebrad when a stop takes longer than the
-/// node's stop grace, its RPC monitor and its metrics poller; and tracks the
+/// node's stop grace, its RPC monitor and its metrics poller, which count
+/// their requests on one counter for the node; and tracks the
 /// node on `hub`, which reads the process tree of each of the supervisor's
 /// runs. The node is registered on the hub before its supervisor exists, so
 /// the supervisor asks the hub for each run's final reading. Fails only when
@@ -106,19 +118,33 @@ pub fn spawn(
     }
     let supervisor = supervisor::spawn(supervisor_config)?;
 
-    let MonitorOutput { stats, details } = Monitor::spawn_in(
+    let requests = Arc::new(AtomicU64::new(0));
+    let MonitorOutput {
+        stats,
+        details,
+        rpc,
+    } = Monitor::spawn_in(
         supervisor.watch_status(),
-        MonitorConfig::new(node.rpc_cookie_file(), config.monitor_interval),
+        MonitorConfig {
+            requests: Arc::clone(&requests),
+            ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_interval)
+        },
         log_span.clone(),
     );
-    let metrics =
-        MetricsPoller::spawn_in(supervisor.watch_status(), config.metrics_interval, log_span);
+    let metrics = MetricsPoller::spawn_in(
+        supervisor.watch_status(),
+        config.metrics_interval,
+        log_span,
+        Arc::clone(&requests),
+    );
     let ended = registration.ended();
     let resources = registration.track(supervisor.watch_probe());
     Ok(NodeActors {
         supervisor,
         stats,
         details,
+        rpc,
+        requests,
         metrics,
         resources,
         ended,
@@ -344,7 +370,8 @@ mod tests {
             MonitorConfig::new(dir.path().join(".cookie"), interval),
             LogSpan::Node(spec.clone()),
         );
-        let _metrics = MetricsPoller::spawn_in(status, interval, LogSpan::Node(spec));
+        let _metrics =
+            MetricsPoller::spawn_in(status, interval, LogSpan::Node(spec), Arc::default());
         let needles = ["polling zebrad failed", "reading zebrad's metrics failed"];
         for seen in wait_for(&mut events, &needles).await {
             assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");

@@ -1,12 +1,14 @@
 //! A small client for zebrad's cookie-authenticated JSON-RPC interface.
 //!
 //! zebrad writes `__cookie__:<secret>` to `<rpc.cookie_dir>/.cookie` on every
-//! start and expects it back as HTTP Basic credentials. The cookie changes on
-//! each start, so [`RpcClient`] reads the file before every call; a batch of
-//! calls shares one read through an [`RpcSession`], and spawned tasks share one
-//! through an [`OwnedSession`]. zebrad answers a wrong cookie without a JSON
-//! error (an empty response), so a session that gets an HTTP error or an empty
-//! body reads the cookie once more and, if it changed, repeats the call with it.
+//! start and expects it back as HTTP Basic credentials. A node's monitor makes
+//! one [`RpcClient`] for each run, and the node's other callers (the herd's
+//! probes) use its clones: they read the cookie once, on the first call that
+//! needs it, and share the connections reqwest's pool keeps alive. zebrad and
+//! Zakura refuse a wrong cookie with a `401`, an empty body or a closed
+//! connection, so after such an answer the client reads the cookie once more
+//! and, if it changed, repeats the call with it. Every request is added to the
+//! node's counter.
 //!
 //! Only the fields the launcher shows are decoded; zebrad may add others.
 //! Beyond the handful of required fields every field is optional, so a field
@@ -16,7 +18,10 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 
@@ -24,10 +29,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use launcher_types::PeerInfo;
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 /// How long one call may take, unless it names its own limit with `call_timeout`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The HTTP status of a refused cookie.
+const UNAUTHORIZED: u16 = 401;
 
 /// A call to zebrad failed.
 #[derive(Debug, thiserror::Error)]
@@ -265,112 +272,97 @@ pub struct EndOfService {
     pub estimated_time: i64,
 }
 
-/// A JSON-RPC client for one zebrad.
-#[derive(Clone, Debug)]
+/// A JSON-RPC client for one run of one zebrad. Clones share everything: the HTTP client, whose
+/// pool keeps connections alive between calls, the credentials read from the cookie, and the
+/// counters.
+///
+/// The cookie is read on the first call that needs it, once for calls that need it at the
+/// same time, and again after an answer that suggests zebrad no longer accepts it
+/// ([`may_be_stale_cookie`]); a call is then repeated once if the cookie changed, and every
+/// clone sends the new one.
+#[derive(Clone)]
 pub struct RpcClient {
+    shared: Arc<Shared>,
+}
+
+/// What the clones of an [`RpcClient`] share.
+struct Shared {
     http: reqwest::Client,
-    url: Arc<str>,
+    addr: SocketAddr,
+    url: String,
     cookie_file: PathBuf,
+    /// The `Authorization` header value: a cell the first call that needs it fills from the
+    /// cookie, and that a re-read cookie replaces for every clone.
+    authorization: watch::Sender<Arc<OnceCell<Arc<str>>>>,
+    /// Reads of the cookie file.
+    cookie_reads: AtomicU64,
+    /// Requests sent to the node, answered or not: the node's counter, shared with its other
+    /// clients and its metrics poller.
+    requests: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for RpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The credentials are left out on purpose.
+        f.debug_struct("RpcClient")
+            .field("url", &self.shared.url)
+            .field("cookie_file", &self.shared.cookie_file)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RpcClient {
     /// A client for the zebrad listening on `addr` that authenticates with the
-    /// cookie in `cookie_file`.
+    /// cookie in `cookie_file`, counting its requests on a counter of its own.
     pub fn new(addr: SocketAddr, cookie_file: PathBuf) -> Result<Self, RpcError> {
+        Self::counted(addr, cookie_file, Arc::default())
+    }
+
+    /// Like [`RpcClient::new`], adding each request it sends to `requests`: the node's
+    /// counter, kept across its runs.
+    pub fn counted(
+        addr: SocketAddr,
+        cookie_file: PathBuf,
+        requests: Arc<AtomicU64>,
+    ) -> Result<Self, RpcError> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             // zebrad is always on loopback; never route through a system proxy.
             .no_proxy()
             .build()?;
         Ok(Self {
-            http,
-            url: Arc::from(format!("http://{addr}/")),
-            cookie_file,
+            shared: Arc::new(Shared {
+                http,
+                addr,
+                url: format!("http://{addr}/"),
+                cookie_file,
+                authorization: watch::Sender::new(Arc::default()),
+                cookie_reads: AtomicU64::new(0),
+                requests,
+            }),
         })
+    }
+
+    /// The address of the zebrad this client calls.
+    pub fn addr(&self) -> SocketAddr {
+        self.shared.addr
     }
 
     /// The cookie file this client reads.
     pub fn cookie_file(&self) -> &Path {
-        &self.cookie_file
+        &self.shared.cookie_file
     }
 
-    /// Reads the cookie once and returns a session that reuses it, for a batch
-    /// of calls.
-    pub async fn session(&self) -> Result<RpcSession<'_>, RpcError> {
-        Ok(RpcSession {
-            client: self,
-            authorization: read_authorization(&self.cookie_file).await?,
-        })
+    /// How often this client and its clones read the cookie file, for tests.
+    pub fn cookie_reads(&self) -> u64 {
+        self.shared.cookie_reads.load(Ordering::Relaxed)
     }
 
-    /// Reads the cookie once and returns a session that owns what it needs, for
-    /// calls from spawned tasks. Clones share the HTTP client, the URL and the
-    /// credentials.
-    pub async fn owned_session(&self) -> Result<OwnedSession, RpcError> {
-        let authorization: Arc<str> = Arc::from(read_authorization(&self.cookie_file).await?);
-        Ok(OwnedSession {
-            http: self.http.clone(),
-            url: self.url.clone(),
-            cookie_file: Arc::from(self.cookie_file.as_path()),
-            authorization: Arc::new(watch::Sender::new(authorization)),
-        })
+    /// Whether `other` is this client or a clone of it.
+    pub fn same_client(&self, other: &RpcClient) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
     }
 
-    /// `getblockchaininfo`.
-    pub async fn get_blockchain_info(&self) -> Result<BlockchainInfo, RpcError> {
-        self.session().await?.get_blockchain_info().await
-    }
-
-    /// `getinfo`.
-    pub async fn get_info(&self) -> Result<Info, RpcError> {
-        self.session().await?.get_info().await
-    }
-
-    /// `getmempoolinfo`.
-    pub async fn get_mempool_info(&self) -> Result<MempoolInfo, RpcError> {
-        self.session().await?.get_mempool_info().await
-    }
-
-    /// `getpeerinfo`.
-    pub async fn get_peer_info(&self) -> Result<Vec<Peer>, RpcError> {
-        self.session().await?.get_peer_info().await
-    }
-
-    /// `getdeprecationinfo`.
-    pub async fn get_deprecation_info(&self) -> Result<DeprecationInfo, RpcError> {
-        self.session().await?.get_deprecation_info().await
-    }
-
-    /// Calls `method` with `params` and decodes the result.
-    pub async fn call<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<T, RpcError> {
-        self.session().await?.call(method, params).await
-    }
-}
-
-/// An [`RpcClient`] with the cookie read once, from [`RpcClient::session`].
-///
-/// zebrad writes a new cookie on every start, so keep a session only for one
-/// batch of calls.
-#[derive(Clone)]
-pub struct RpcSession<'a> {
-    client: &'a RpcClient,
-    authorization: String,
-}
-
-impl std::fmt::Debug for RpcSession<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The credentials are left out on purpose.
-        f.debug_struct("RpcSession")
-            .field("client", self.client)
-            .finish_non_exhaustive()
-    }
-}
-
-impl RpcSession<'_> {
     /// `getblockchaininfo`.
     pub async fn get_blockchain_info(&self) -> Result<BlockchainInfo, RpcError> {
         self.call("getblockchaininfo", json!([])).await
@@ -405,79 +397,96 @@ impl RpcSession<'_> {
         self.call_timeout(method, params, REQUEST_TIMEOUT).await
     }
 
-    /// Like [`RpcSession::call`], within `timeout` instead.
+    /// Like [`RpcClient::call`], within `timeout` instead.
     pub async fn call_timeout<T: DeserializeOwned>(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<T, RpcError> {
-        let (result, _) = exchange_or_reread(
-            &self.client.http,
-            &self.client.url,
-            &self.client.cookie_file,
-            &self.authorization,
-            method,
-            params,
-            timeout,
-        )
-        .await;
-        result
-    }
-}
-
-/// An [`RpcClient`] with the cookie read once, from [`RpcClient::owned_session`]:
-/// like an [`RpcSession`], but `'static`, for spawned tasks.
-#[derive(Clone)]
-pub struct OwnedSession {
-    http: reqwest::Client,
-    url: Arc<str>,
-    cookie_file: Arc<Path>,
-    /// The credentials, shared by the clones: a re-read cookie replaces them for all.
-    authorization: Arc<watch::Sender<Arc<str>>>,
-}
-
-impl std::fmt::Debug for OwnedSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The credentials are left out on purpose.
-        f.debug_struct("OwnedSession")
-            .field("url", &self.url)
-            .finish_non_exhaustive()
-    }
-}
-
-impl OwnedSession {
-    /// Calls `method` with `params` and decodes the result, within [`REQUEST_TIMEOUT`].
-    pub async fn call<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<T, RpcError> {
-        self.call_timeout(method, params, REQUEST_TIMEOUT).await
-    }
-
-    /// Like [`OwnedSession::call`], within `timeout` instead.
-    pub async fn call_timeout<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        params: Value,
-        timeout: Duration,
-    ) -> Result<T, RpcError> {
-        let authorization = self.authorization.borrow().clone();
-        let (result, fresh) = exchange_or_reread(
-            &self.http,
-            &self.url,
-            &self.cookie_file,
-            &authorization,
-            method,
-            params,
-            timeout,
-        )
-        .await;
-        if let Some(fresh) = fresh {
-            self.authorization.send_replace(Arc::from(fresh));
+        let sent = self.authorization().await?;
+        match self.exchange(&sent, method, params.clone(), timeout).await {
+            Err(err) if may_be_stale_cookie(&err) => match self.reread(&sent).await {
+                Some(fresh) => self.exchange(&fresh, method, params, timeout).await,
+                None => Err(err),
+            },
+            other => other,
         }
-        result
+    }
+
+    /// The credentials to send, read from the cookie by the first call that needs them.
+    async fn authorization(&self) -> Result<Arc<str>, RpcError> {
+        let cell = self.shared.authorization.borrow().clone();
+        cell.get_or_try_init(|| self.read_cookie()).await.cloned()
+    }
+
+    /// The credentials from the cookie read again after zebrad refused `sent`, when they
+    /// differ from it. Calls refused with the same credentials share one read, and one that
+    /// comes after a newer cookie was read gets that one without a read. When the file cannot
+    /// be read, the next calls send `sent` again.
+    async fn reread(&self, sent: &Arc<str>) -> Option<Arc<str>> {
+        let mut cell = Arc::default();
+        self.shared.authorization.send_if_modified(|current| {
+            let refused = current.get() == Some(sent);
+            if refused {
+                *current = Arc::default();
+            }
+            cell = Arc::clone(current);
+            refused
+        });
+        match cell.get_or_try_init(|| self.read_cookie()).await {
+            Ok(fresh) => (fresh != sent).then(|| Arc::clone(fresh)),
+            Err(err) => {
+                tracing::debug!(%err, "could not read the RPC cookie again");
+                self.shared.authorization.send_if_modified(|current| {
+                    let unread = Arc::ptr_eq(current, &cell) && current.get().is_none();
+                    if unread {
+                        *current = Arc::new(OnceCell::from(Arc::clone(sent)));
+                    }
+                    unread
+                });
+                None
+            }
+        }
+    }
+
+    /// The cookie file as the `Authorization` header value, counted.
+    async fn read_cookie(&self) -> Result<Arc<str>, RpcError> {
+        self.shared.cookie_reads.fetch_add(1, Ordering::Relaxed);
+        read_authorization(&self.shared.cookie_file)
+            .await
+            .map(Arc::from)
+    }
+
+    /// One request with `authorization` and its decoded result, counted. `timeout` replaces
+    /// the client's own for this request.
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        authorization: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<T, RpcError> {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        self.shared.requests.fetch_add(1, Ordering::Relaxed);
+        let response = self
+            .shared
+            .http
+            .post(&self.shared.url)
+            .timeout(timeout)
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(RpcError::Status(status.as_u16()));
+        }
+        let bytes = response.bytes().await?;
+        if bytes.is_empty() {
+            return Err(RpcError::EmptyResponse);
+        }
+        decode(&bytes)
     }
 }
 
@@ -492,68 +501,15 @@ async fn read_authorization(cookie_file: &Path) -> Result<String, RpcError> {
     Ok(format!("Basic {}", STANDARD.encode(cookie.trim())))
 }
 
-/// Whether `err` may come from a cookie zebrad no longer accepts: an HTTP error status, an
-/// empty body, or a connection that failed for any reason but a timeout.
+/// Whether `err` may come from a cookie the node no longer accepts: a `401`, an empty body,
+/// or a connection that failed for any reason but a timeout.
 fn may_be_stale_cookie(err: &RpcError) -> bool {
     match err {
-        RpcError::Status(_) | RpcError::EmptyResponse => true,
+        RpcError::Status(status) => *status == UNAUTHORIZED,
+        RpcError::EmptyResponse => true,
         RpcError::Http(err) => !err.is_timeout(),
         RpcError::Cookie { .. } | RpcError::Rpc { .. } | RpcError::InvalidResponse(_) => false,
     }
-}
-
-/// [`exchange`], and once more with a re-read cookie when the answer suggests the one sent is
-/// out of date and the file now holds another. Returns the result and the new credentials, if
-/// the cookie was read again and changed.
-async fn exchange_or_reread<T: DeserializeOwned>(
-    http: &reqwest::Client,
-    url: &str,
-    cookie_file: &Path,
-    authorization: &str,
-    method: &str,
-    params: Value,
-    timeout: Duration,
-) -> (Result<T, RpcError>, Option<String>) {
-    let first = exchange(http, url, authorization, method, params.clone(), timeout).await;
-    match first {
-        Err(err) if may_be_stale_cookie(&err) => match read_authorization(cookie_file).await {
-            Ok(fresh) if fresh != authorization => {
-                let retried = exchange(http, url, &fresh, method, params, timeout).await;
-                (retried, Some(fresh))
-            }
-            _ => (Err(err), None),
-        },
-        other => (other, None),
-    }
-}
-
-/// One request and its decoded result. `timeout` replaces the client's own for this
-/// request.
-async fn exchange<T: DeserializeOwned>(
-    http: &reqwest::Client,
-    url: &str,
-    authorization: &str,
-    method: &str,
-    params: Value,
-    timeout: Duration,
-) -> Result<T, RpcError> {
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let response = http
-        .post(url)
-        .timeout(timeout)
-        .header(reqwest::header::AUTHORIZATION, authorization)
-        .json(&body)
-        .send()
-        .await?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(RpcError::Status(status.as_u16()));
-    }
-    let bytes = response.bytes().await?;
-    if bytes.is_empty() {
-        return Err(RpcError::EmptyResponse);
-    }
-    decode(&bytes)
 }
 
 /// Decodes a JSON-RPC response body.
@@ -667,9 +623,8 @@ mod tests {
         let cookie_file = dir.path().join(".cookie");
         std::fs::write(&cookie_file, "__cookie__:x").expect("write");
         let client = RpcClient::new(addr, cookie_file).expect("client");
-        let session = client.owned_session().await.expect("session");
         let started = std::time::Instant::now();
-        let err = session
+        let err = client
             .call_timeout::<Value>("getinfo", json!([]), Duration::from_millis(200))
             .await
             .expect_err("no answer");
@@ -687,16 +642,34 @@ mod tests {
     }
 
     #[test]
-    fn sessions_do_not_print_the_credentials() {
-        let session = OwnedSession {
-            http: reqwest::Client::new(),
-            url: Arc::from("http://127.0.0.1:8232/"),
-            cookie_file: Arc::from(Path::new("/nonexistent/.cookie")),
-            authorization: Arc::new(watch::Sender::new(Arc::from("Basic c2VjcmV0"))),
-        };
-        let printed = format!("{session:?}");
+    fn clients_do_not_print_the_credentials() {
+        let client = RpcClient::new(
+            "127.0.0.1:8232".parse().expect("an address"),
+            PathBuf::from("/nonexistent/.cookie"),
+        )
+        .expect("client");
+        client
+            .shared
+            .authorization
+            .send_replace(Arc::new(OnceCell::from(Arc::from("Basic c2VjcmV0"))));
+        let printed = format!("{client:?}");
         assert!(printed.contains("127.0.0.1:8232"), "{printed}");
         assert!(!printed.contains("c2VjcmV0"), "{printed}");
+    }
+
+    #[test]
+    fn a_refusal_an_empty_body_or_a_lost_connection_may_mean_a_stale_cookie() {
+        assert!(may_be_stale_cookie(&RpcError::Status(401)));
+        assert!(may_be_stale_cookie(&RpcError::EmptyResponse));
+        // Answers that come past the cookie check say nothing about it.
+        assert!(!may_be_stale_cookie(&RpcError::Status(500)));
+        assert!(!may_be_stale_cookie(&RpcError::Rpc {
+            code: -32601,
+            message: String::new(),
+        }));
+        assert!(!may_be_stale_cookie(&RpcError::InvalidResponse(
+            String::new()
+        )));
     }
 
     #[test]

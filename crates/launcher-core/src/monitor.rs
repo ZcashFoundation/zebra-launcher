@@ -1,15 +1,16 @@
 //! Polls zebrad's RPC interface while it runs and publishes [`NodeStats`] and
-//! [`NodeDetails`].
+//! [`NodeDetails`], and the run's [`RpcClient`] for the node's other callers.
 //!
 //! The monitor follows the supervisor's `watch<Status>`: while the phase is
-//! [`Phase::Running`] and an RPC address is known, it polls every interval;
-//! otherwise it publishes `None` on both outputs and waits for the next status
-//! change. It stops when the status sender is dropped, or when every receiver
-//! of both outputs is.
+//! [`Phase::Running`] and an RPC address is known, it makes one client for
+//! the run, publishes it, and polls every interval; otherwise it publishes
+//! `None` on every output and waits for the next status change. It stops when
+//! the status sender is dropped, or when every receiver of every output is.
 
 use std::{
     net::SocketAddr,
     path::PathBuf,
+    sync::{Arc, atomic::AtomicU64},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -32,7 +33,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 pub const DEFAULT_EOS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// How the monitor polls.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct MonitorConfig {
     /// zebrad's RPC cookie file.
     pub cookie_file: PathBuf,
@@ -40,48 +41,61 @@ pub struct MonitorConfig {
     pub interval: Duration,
     /// Time between end-of-support checks, which only run on Mainnet.
     pub eos_interval: Duration,
+    /// The node's request counter, kept across its runs: every request of
+    /// the clients the monitor makes adds to it.
+    pub requests: Arc<AtomicU64>,
 }
 
 impl MonitorConfig {
-    /// Polls every `interval` and checks end of support hourly.
+    /// Polls every `interval` and checks end of support hourly, counting the
+    /// requests on a counter of its own.
     pub fn new(cookie_file: PathBuf, interval: Duration) -> Self {
         Self {
             cookie_file,
             interval,
             eos_interval: DEFAULT_EOS_INTERVAL,
+            requests: Arc::default(),
         }
     }
 }
 
-/// The monitor's outputs, both `None` while zebrad is not running and both
-/// refreshed by every poll.
+/// The monitor's outputs, all `None` while zebrad is not running.
 #[derive(Clone, Debug)]
 pub struct MonitorOutput {
     /// The statistics for the status strip and the dashboard, sent to the UI
-    /// in its ticks.
+    /// in its ticks. Refreshed by every poll.
     pub stats: watch::Receiver<Option<NodeStats>>,
     /// The details behind them, from the same RPC calls, sent to the UI in its
-    /// ticks.
+    /// ticks. Refreshed by every poll.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// The client of the current run, for the node's other callers: its
+    /// clones share its cookie, its connections and its request counter.
+    pub rpc: watch::Receiver<Option<RpcClient>>,
 }
 
 /// The sending halves of a [`MonitorOutput`].
 struct Outputs {
     stats: watch::Sender<Option<NodeStats>>,
     details: watch::Sender<Option<NodeDetails>>,
+    rpc: watch::Sender<Option<RpcClient>>,
 }
 
 impl Outputs {
-    /// Publishes `None` on both outputs, where that is a change.
+    /// Publishes `None` on every output, where that is a change.
     fn clear(&self) {
         self.stats.send_if_modified(|stats| stats.take().is_some());
         self.details
             .send_if_modified(|details| details.take().is_some());
+        self.rpc.send_if_modified(|rpc| rpc.take().is_some());
     }
 
-    /// Resolves once every receiver of both outputs is gone.
+    /// Resolves once every receiver of every output is gone.
     async fn closed(&self) {
-        tokio::join!(self.stats.closed(), self.details.closed());
+        tokio::join!(
+            self.stats.closed(),
+            self.details.closed(),
+            self.rpc.closed()
+        );
     }
 }
 
@@ -114,15 +128,24 @@ impl Monitor {
     ) -> MonitorOutput {
         let (stats_tx, stats) = watch::channel(None);
         let (details_tx, details) = watch::channel(None);
+        let (rpc_tx, rpc) = watch::channel(None);
         let outputs = Outputs {
             stats: stats_tx,
             details: details_tx,
+            rpc: rpc_tx,
+        };
+        let new_client = |addr, config: &MonitorConfig| {
+            RpcClient::counted(addr, config.cookie_file.clone(), config.requests.clone())
         };
         tokio::spawn(
             span.here()
-                .instrument(run(status, config, outputs, RpcClient::new)),
+                .instrument(run(status, config, outputs, new_client)),
         );
-        MonitorOutput { stats, details }
+        MonitorOutput {
+            stats,
+            details,
+            rpc,
+        }
     }
 }
 
@@ -140,7 +163,7 @@ async fn run(
     mut status: watch::Receiver<Status>,
     config: MonitorConfig,
     out: Outputs,
-    new_client: impl Fn(SocketAddr, PathBuf) -> Result<RpcClient, RpcError>,
+    new_client: impl Fn(SocketAddr, &MonitorConfig) -> Result<RpcClient, RpcError>,
 ) {
     let mut current: Option<Run> = None;
     loop {
@@ -165,18 +188,21 @@ async fn run(
         let run = match current.take() {
             Some(run) if run.addr == addr => current.insert(run),
             _ => {
-                let client = match new_client(addr, config.cookie_file.clone()) {
+                let client = match new_client(addr, &config) {
                     Ok(client) => client,
                     Err(err) => {
                         // Keep the task (and the outputs) alive; try again
-                        // after the interval.
+                        // after the interval. The last run's client is for
+                        // another address.
                         tracing::warn!(%err, "could not create the RPC client");
+                        out.rpc.send_if_modified(|rpc| rpc.take().is_some());
                         if !wait_for_next_poll(&mut status, &out, config.interval).await {
                             return;
                         }
                         continue;
                     }
                 };
+                out.rpc.send_replace(Some(client.clone()));
                 current.insert(Run {
                     addr,
                     client,
@@ -230,8 +256,8 @@ async fn wait_for_next_poll(
 /// Polls zebrad once: the statistics and the details behind them, from the
 /// same calls.
 async fn poll(run: &mut Run, eos_interval: Duration) -> Result<(NodeStats, NodeDetails), RpcError> {
-    // One cookie read for the whole poll.
-    let client = run.client.session().await?;
+    // The client reads the cookie on the run's first call, once for all four.
+    let client = &run.client;
     let (chain, info, mempool, peers) = tokio::join!(
         client.get_blockchain_info(),
         client.get_info(),
@@ -362,16 +388,17 @@ mod tests {
         let (status_tx, status_rx) = watch::channel(Status::default());
         let (stats_tx, mut stats) = watch::channel(None);
         let (details_tx, mut details) = watch::channel(None);
+        let (rpc_tx, mut rpc) = watch::channel(None);
         let attempts = Arc::new(AtomicUsize::new(0));
         let config = MonitorConfig {
-            cookie_file: PathBuf::from("/nonexistent/.cookie"),
             interval: Duration::from_millis(10),
-            eos_interval: DEFAULT_EOS_INTERVAL,
+            ..MonitorConfig::new(PathBuf::from("/nonexistent/.cookie"), Duration::ZERO)
         };
         let counter = attempts.clone();
         let outputs = Outputs {
             stats: stats_tx,
             details: details_tx,
+            rpc: rpc_tx,
         };
         let task = tokio::spawn(run(status_rx, config, outputs, move |_, _| {
             counter.fetch_add(1, Ordering::Relaxed);
@@ -392,6 +419,7 @@ mod tests {
         assert!(!task.is_finished());
         assert!(stats.has_changed().is_ok(), "the stats sender is alive");
         assert!(details.has_changed().is_ok(), "the details sender is alive");
+        assert!(rpc.borrow().is_none(), "no client is published");
 
         drop(status_tx);
         tokio::time::timeout(Duration::from_secs(10), task)
@@ -401,24 +429,30 @@ mod tests {
         for closed in [
             stats.changed().await.is_err(),
             details.changed().await.is_err(),
+            rpc.changed().await.is_err(),
         ] {
-            assert!(closed, "both outputs close with the monitor");
+            assert!(closed, "every output closes with the monitor");
         }
     }
 
     #[tokio::test]
-    async fn the_monitor_runs_until_both_outputs_are_dropped() {
+    async fn the_monitor_runs_until_every_output_is_dropped() {
         let (_status_tx, status_rx) = watch::channel(Status::default());
-        let MonitorOutput { stats, details } = Monitor::spawn_with(
+        let MonitorOutput {
+            stats,
+            details,
+            rpc,
+        } = Monitor::spawn_with(
             status_rx,
             MonitorConfig::new(
                 PathBuf::from("/nonexistent/.cookie"),
                 Duration::from_millis(10),
             ),
         );
-        // One receiver left: the task keeps the other output alive.
+        // One receiver left: the task keeps the other outputs alive.
         drop(stats);
+        drop(details);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(details.has_changed().is_ok(), "the details sender is alive");
+        assert!(rpc.has_changed().is_ok(), "the client's sender is alive");
     }
 }

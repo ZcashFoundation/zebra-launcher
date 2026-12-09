@@ -22,7 +22,10 @@ use super::{
     agreement::{HerdConfig, MemberInput, spawn_with},
     tips::TipSource,
 };
-use crate::nodes::{NodeLayout, NodeSpec};
+use crate::{
+    nodes::{NodeLayout, NodeSpec},
+    rpc::RpcClient,
+};
 
 const H: u32 = 3_551_204;
 
@@ -54,6 +57,7 @@ struct Node {
     spec: watch::Sender<NodeSpec>,
     status: watch::Sender<Status>,
     stats: watch::Sender<Option<NodeStats>>,
+    rpc: watch::Sender<Option<RpcClient>>,
     most: Arc<AtomicUsize>,
 }
 
@@ -61,6 +65,8 @@ struct Fixture {
     chain: watch::Sender<SimChain>,
     nodes: Vec<Node>,
     members: watch::Sender<Vec<MemberInput>>,
+    /// The sources built so far.
+    builds: Arc<AtomicUsize>,
 }
 
 fn id(index: usize) -> NodeId {
@@ -69,6 +75,13 @@ fn id(index: usize) -> NodeId {
 
 fn addr(index: usize) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000 + index as u16))
+}
+
+/// A new run's client for the node at `index`, as its monitor makes one. The fixture's sources
+/// answer instead of it, so it never calls the node.
+fn client(index: usize) -> RpcClient {
+    RpcClient::new(addr(index), PathBuf::from("/nonexistent/.cookie"))
+        .expect("an HTTP client without TLS builds")
 }
 
 impl Fixture {
@@ -106,6 +119,7 @@ impl Fixture {
                 ..Status::default()
             });
             let (stats_tx, stats_rx) = watch::channel(None);
+            let (rpc_tx, rpc_rx) = watch::channel(Some(client(index)));
             let most = Arc::new(AtomicUsize::new(0));
             sources.insert(
                 addr(index),
@@ -127,29 +141,36 @@ impl Fixture {
                 spec: spec_rx,
                 status: status_rx,
                 stats: stats_rx,
-                cookie_file: PathBuf::from("/nonexistent/.cookie"),
+                rpc: rpc_rx,
             });
             nodes.push(Node {
                 id: id(index),
                 spec: spec_tx,
                 status: status_tx,
                 stats: stats_tx,
+                rpc: rpc_tx,
                 most,
             });
         }
         let (members_tx, members_rx) = watch::channel(members);
+        let builds = Arc::new(AtomicUsize::new(0));
         let fixture = Fixture {
             chain: chain_tx,
             nodes,
             members: members_tx,
+            builds: builds.clone(),
         };
         fixture.publish();
         let panicked = AtomicBool::new(false);
-        let handle = spawn_with(members_rx, HerdConfig::default(), move |addr, _| {
+        let handle = spawn_with(members_rx, HerdConfig::default(), move |client| {
             if panic_once && !panicked.swap(true, Ordering::SeqCst) {
                 panic!("a source that fails once");
             }
-            sources.get(&addr).cloned()
+            builds.fetch_add(1, Ordering::SeqCst);
+            sources
+                .get(&client.addr())
+                .cloned()
+                .expect("every node's address has a source")
         });
         (fixture, handle)
     }
@@ -319,6 +340,7 @@ async fn each_network_has_its_own_herd_and_follows_the_node_list() {
         status.phase = Phase::Stopped;
         status.rpc_addr = None;
     });
+    fixture.nodes[1].rpc.send_replace(None);
     let view = until(&mut mainnet, "the stop", |view| {
         matches!(
             view.node(&id(1)).map(|node| &node.relation),
@@ -335,6 +357,7 @@ async fn each_network_has_its_own_herd_and_follows_the_node_list() {
         status.phase = Phase::Running;
         status.rpc_addr = Some(addr(1));
     });
+    fixture.nodes[1].rpc.send_replace(Some(client(1)));
     fixture.publish();
     let mut testnet = herd.watch(Network::Testnet);
     until(&mut testnet, "a Testnet herd", |view| {
@@ -365,4 +388,23 @@ async fn an_actor_that_panics_is_started_again() {
         agreed.headline,
         "Your 3 Mainnet nodes agree on block 3,551,204"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nodes_source_is_built_once_for_each_client_its_monitor_makes() {
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    let mut view = herd.watch(Network::Mainnet);
+    until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    assert_eq!(fixture.builds.load(Ordering::SeqCst), 2);
+    // Rounds every 5 s with the same clients build nothing.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(fixture.builds.load(Ordering::SeqCst), 2);
+    // A new run of the second node: its monitor makes a new client, on the same address.
+    fixture.nodes[1].rpc.send_replace(Some(client(1)));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(fixture.builds.load(Ordering::SeqCst), 3);
+    assert_eq!(view.borrow().state, HerdState::Agreed);
 }

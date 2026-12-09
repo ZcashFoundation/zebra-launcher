@@ -7,8 +7,9 @@
 //!        │                    ▼
 //!        │          SettingsHandle::save_nodes (launcher.json)
 //!        ▼
-//!   NodeHandle ──▶ the node's supervisor, RPC monitor, metrics poller,
-//!                  gates, and its samples from the ResourceHub
+//!   NodeHandle ──▶ the node's supervisor, RPC monitor (and its client of
+//!                  the run), metrics poller, request counter, gates, and its
+//!                  samples from the ResourceHub
 //! ```
 //!
 //! Each node runs on its own actors, as the single node did: its supervisor
@@ -52,6 +53,7 @@ use crate::{
     paths::{NodePaths, Paths},
     pidfile,
     resources::{self, HubHandle, Reader},
+    rpc::RpcClient,
     runtime::{self, NodeActors},
     settings::SettingsHandle,
     supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
@@ -272,6 +274,13 @@ pub struct NodeHandle {
     pub stats: watch::Receiver<Option<NodeStats>>,
     /// The details behind [`NodeHandle::stats`], from the same poll.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// The RPC client the monitor made for the node's current run, `None`
+    /// while it is not running. Its clones share its cookie, its connections
+    /// and [`NodeHandle::requests`].
+    pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// Every request Zeal sent to the node, over RPC and to its metrics page,
+    /// since the node's runtime started: kept across its runs.
+    pub requests: Arc<AtomicU64>,
     /// The latest read of the node's metrics page.
     pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
     /// The newest sample of the node's process tree, `None` while it has no
@@ -1067,6 +1076,8 @@ impl Actor {
             supervisor,
             stats,
             details,
+            rpc,
+            requests,
             metrics,
             resources,
             ended,
@@ -1099,6 +1110,8 @@ impl Actor {
                 supervisor,
                 stats,
                 details,
+                rpc,
+                requests,
                 metrics,
                 resources,
                 ended,

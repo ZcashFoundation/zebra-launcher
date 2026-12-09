@@ -1128,9 +1128,11 @@ HeavyGate: an Arc<Semaphore> in the registry; each NodeRuntime holds its OwnedSe
   concurrently in a `JoinSet`, each taking its node's permit, each with a 3 s timeout.
 - `TipSource` is a trait with three calls (`hash_at`, answering a hash, not found or above
   the tip; `chain_tips`, `None` where the kind has no `getchaintips`; `header_time`), so tests
-  use a scripted `FakeChain`, the way the monitor takes `new_client`. `RpcTipSource` wraps the
-  node's own `RpcClient`, which reads the cookie per session, and is rebuilt when
-  `Status.rpc_addr` changes. The tip itself comes from `NodeStats.best`, not from the trait.
+  use a scripted `FakeChain`, the way the monitor takes `new_client`. `RpcTipSource` wraps a
+  clone of the `RpcClient` the node's monitor made for its run (`NodeHandle.rpc`), so the
+  probes share its cookie, read once per run, its kept-alive connections and the node's
+  request counter, and is rebuilt when the monitor publishes a new client. The tip itself
+  comes from `NodeStats.best`, not from the trait.
 - A Tauri receiver that falls behind the `broadcast` gets `Lagged` and fetches the missed
   events through `HerdCmd::Events { since }`, the call behind `herd_events`. This is new: the
   log bridge only puts a gap marker in place of the lines it dropped.

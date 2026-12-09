@@ -4,8 +4,9 @@
 //!
 //! ```text
 //!   registry ── watch<Vec<MemberInput>> ──▶ agreement[network] ── watch<HerdView> ──▶ `herd`
-//!   each node ── status, stats (best), spec ─▶ │ probes through TipSource
-//!                       a tip or phase changed  │ (a Semaphore per node, a timeout each)
+//!   each node ── status, stats (best), spec ─▶ │ probes through TipSource, over the
+//!                       a tip or phase changed  │ monitor's RpcClient of the run
+//!                                               │ (a Semaphore per node, a timeout each)
 //! ```
 //!
 //! A round runs when a node's tip or phase changes (changes within 250 ms make one round)
@@ -17,8 +18,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -38,6 +37,7 @@ use super::tips::{RpcTipSource, TipSource};
 use crate::{
     nodes::NodeSpec,
     registry::{NodeHandle, RegistryHandle},
+    rpc::RpcClient,
 };
 
 /// The networks, each with a herd of its own.
@@ -76,7 +76,8 @@ pub struct MemberInput {
     pub spec: watch::Receiver<NodeSpec>,
     pub status: watch::Receiver<Status>,
     pub stats: watch::Receiver<Option<NodeStats>>,
-    pub cookie_file: PathBuf,
+    /// The monitor's client of the node's current run, which the probes share.
+    pub rpc: watch::Receiver<Option<RpcClient>>,
 }
 
 impl MemberInput {
@@ -88,7 +89,7 @@ impl MemberInput {
             spec: node.watch_spec(),
             status: node.supervisor.watch_status(),
             stats: node.stats.clone(),
-            cookie_file: node.paths.rpc_cookie_file(),
+            rpc: node.rpc.clone(),
         }
     }
 
@@ -145,8 +146,8 @@ impl HerdHandle {
 /// Starts the actors over the registry's nodes and their RPC. Must be called inside a Tokio
 /// runtime.
 pub fn spawn(registry: &RegistryHandle, config: HerdConfig) -> HerdHandle {
-    spawn_with(members_of(registry), config, |addr, cookie: &Path| {
-        RpcTipSource::new(addr, cookie.to_path_buf()).ok()
+    spawn_with(members_of(registry), config, |client: &RpcClient| {
+        RpcTipSource::new(client.clone())
     })
 }
 
@@ -171,7 +172,7 @@ pub fn members_of(registry: &RegistryHandle) -> watch::Receiver<Vec<MemberInput>
 }
 
 /// Like [`spawn`], with the members and the sources given: `new_source` builds a node's
-/// source from the RPC address zebrad opened and its cookie file, for each run.
+/// source from the client its monitor made for the run, for each run.
 pub(crate) fn spawn_with<S, F>(
     members: watch::Receiver<Vec<MemberInput>>,
     config: HerdConfig,
@@ -179,7 +180,7 @@ pub(crate) fn spawn_with<S, F>(
 ) -> HerdHandle
 where
     S: TipSource,
-    F: Fn(SocketAddr, &Path) -> Option<S> + Send + Sync + 'static,
+    F: Fn(&RpcClient) -> S + Send + Sync + 'static,
 {
     let new_source = Arc::new(new_source);
     let views = NETWORKS
@@ -211,7 +212,7 @@ async fn supervise<S, F>(
     out: Arc<watch::Sender<HerdView>>,
 ) where
     S: TipSource,
-    F: Fn(SocketAddr, &Path) -> Option<S> + Send + Sync + 'static,
+    F: Fn(&RpcClient) -> S + Send + Sync + 'static,
 {
     loop {
         let (ticks_tx, ticks_rx) = mpsc::channel(1);
@@ -243,7 +244,8 @@ async fn supervise<S, F>(
 
 /// A node's source for its current run.
 struct Source<S> {
-    addr: SocketAddr,
+    /// The run's client the source was built from.
+    client: RpcClient,
     source: S,
     permits: Arc<Semaphore>,
 }
@@ -274,7 +276,7 @@ impl<S, F> Drop for Actor<S, F> {
 impl<S, F> Actor<S, F>
 where
     S: TipSource,
-    F: Fn(SocketAddr, &Path) -> Option<S> + Send + Sync + 'static,
+    F: Fn(&RpcClient) -> S + Send + Sync + 'static,
 {
     async fn run(mut self) {
         let mut every = tokio::time::interval(self.config.every);
@@ -411,41 +413,32 @@ where
         failed
     }
 
-    /// A source for each running member, rebuilt when the RPC address changes.
+    /// A source for each running member, rebuilt when its monitor makes a new client: a new
+    /// run.
     fn refresh_sources(&mut self, members: &[MemberInput]) {
         for member in members {
-            let addr = {
-                let status = member.status.borrow();
-                (status.phase == Phase::Running)
-                    .then_some(status.rpc_addr)
-                    .flatten()
-            };
-            let Some(addr) = addr else {
+            let running = member.status.borrow().phase == Phase::Running;
+            let client = running.then(|| member.rpc.borrow().clone()).flatten();
+            let Some(client) = client else {
                 self.sources.remove(&member.id);
                 continue;
             };
             if self
                 .sources
                 .get(&member.id)
-                .is_some_and(|source| source.addr == addr)
+                .is_some_and(|source| source.client.same_client(&client))
             {
                 continue;
             }
-            match (self.new_source)(addr, &member.cookie_file) {
-                Some(source) => {
-                    self.sources.insert(
-                        member.id.clone(),
-                        Source {
-                            addr,
-                            source,
-                            permits: Arc::new(Semaphore::new(self.config.per_node)),
-                        },
-                    );
-                }
-                None => {
-                    self.sources.remove(&member.id);
-                }
-            }
+            let source = (self.new_source)(&client);
+            self.sources.insert(
+                member.id.clone(),
+                Source {
+                    client,
+                    source,
+                    permits: Arc::new(Semaphore::new(self.config.per_node)),
+                },
+            );
         }
     }
 

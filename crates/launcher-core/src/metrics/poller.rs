@@ -6,11 +6,16 @@
 //! address is known, it reads the page every interval and publishes the parsed
 //! snapshot; otherwise it publishes `None`. [`FAILURE_LIMIT`] consecutive
 //! failed reads also publish `None`, with one warning in the launcher log,
-//! until a read succeeds again. The task stops when the status sender or every
-//! snapshot receiver is dropped.
+//! until a read succeeds again. Each read is added to the node's request
+//! counter, which the node's RPC clients add to as well. The task stops when
+//! the status sender or every snapshot receiver is dropped.
 
 use std::{
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -52,29 +57,33 @@ impl MetricsPoller {
     }
 
     /// Like [`MetricsPoller::spawn`], polling every `interval`. The task logs
-    /// inside the span that is current here.
+    /// inside the span that is current here, and counts its reads on a
+    /// counter of its own.
     pub fn spawn_with(
         status: watch::Receiver<Status>,
         interval: Duration,
     ) -> watch::Receiver<Option<MetricsSnapshot>> {
-        Self::spawn_in(status, interval, LogSpan::Current)
+        Self::spawn_in(status, interval, LogSpan::Current, Arc::default())
     }
 
-    /// Like [`MetricsPoller::spawn_with`], logging in `span`: a node's
-    /// runtime gives the node's spec, so the lines of a renamed node name its
-    /// new id.
+    /// Like [`MetricsPoller::spawn_with`], logging in `span` and adding each
+    /// read to `requests`. A node's runtime gives the node's spec, so the
+    /// lines of a renamed node name its new id, and the node's request
+    /// counter, which its RPC clients add to as well.
     pub fn spawn_in(
         status: watch::Receiver<Status>,
         interval: Duration,
         span: LogSpan,
+        requests: Arc<AtomicU64>,
     ) -> watch::Receiver<Option<MetricsSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        tokio::spawn(span.here().instrument(run(status, interval, tx)));
+        tokio::spawn(span.here().instrument(run(status, interval, tx, requests)));
         rx
     }
 }
 
-/// A client for zebrad's loopback endpoint: short timeout, no proxy.
+/// A client for zebrad's loopback endpoint: short timeout, no proxy. Its pool
+/// keeps the connection alive between reads where the node allows it.
 pub fn client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
@@ -102,6 +111,7 @@ async fn run(
     mut status: watch::Receiver<Status>,
     interval: Duration,
     tx: watch::Sender<Option<MetricsSnapshot>>,
+    requests: Arc<AtomicU64>,
 ) {
     let client = match client() {
         Ok(client) => client,
@@ -129,6 +139,7 @@ async fn run(
             continue;
         };
 
+        requests.fetch_add(1, Ordering::Relaxed);
         let result = fetch(&client, addr).await;
         // A status change during the read makes the result stale: re-evaluate.
         if !status.has_changed().unwrap_or(true) {

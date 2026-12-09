@@ -2,16 +2,24 @@
 
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, UNIX_EPOCH},
 };
 
 use launcher_core::{
+    herd::tips::{RpcTipSource, TipSource},
     monitor::{Monitor, MonitorConfig, MonitorOutput},
+    nodes::NodeSpec,
+    paths::Paths,
+    registry::RegistryConfig,
+    resources,
     rpc::{RpcClient, RpcError},
+    runtime::{self, NodeActors},
 };
-use launcher_types::{NodeStats, Phase, Status};
+use launcher_herd::herd::ProbeResult;
+use launcher_types::{Network, NodePort, Phase, PortRole, Status};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -28,7 +36,7 @@ struct Fake {
     addr: SocketAddr,
     metrics_addr: SocketAddr,
     cookie_file: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 async fn spawn_fake() -> Fake {
@@ -38,13 +46,32 @@ async fn spawn_fake() -> Fake {
 /// Like [`spawn_fake`], with extra environment variables for the fake.
 async fn spawn_fake_with(env: &[(&str, &str)]) -> Fake {
     let dir = tempfile::tempdir().expect("tempdir");
-    let cookie_dir = dir.path().join("rpc");
-    let config = dir.path().join("zebrad.toml");
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+    let (child, addr, metrics_addr) = start_fake(dir.path(), any_port, env).await;
+    Fake {
+        child,
+        addr,
+        metrics_addr,
+        cookie_file: dir.path().join("rpc").join(".cookie"),
+        dir,
+    }
+}
+
+/// Starts fake-zebrad with its configuration and its cookie folder (`rpc`) in `dir`, its RPC
+/// server on `rpc_addr` and its metrics on any free port. Returns it and the addresses it
+/// opened.
+async fn start_fake(
+    dir: &Path,
+    rpc_addr: SocketAddr,
+    env: &[(&str, &str)],
+) -> (Child, SocketAddr, SocketAddr) {
+    let cookie_dir = dir.join("rpc");
+    let config = dir.join("zebrad.toml");
     let cookie_dir_toml = toml_edit::Value::from(cookie_dir.to_str().expect("utf-8 tempdir"));
     std::fs::write(
         &config,
         format!(
-            "[rpc]\nlisten_addr = \"127.0.0.1:0\"\ncookie_dir = {cookie_dir_toml}\n\n\
+            "[rpc]\nlisten_addr = \"{rpc_addr}\"\ncookie_dir = {cookie_dir_toml}\n\n\
              [metrics]\nendpoint_addr = \"127.0.0.1:0\"\n"
         ),
     )
@@ -90,13 +117,7 @@ async fn spawn_fake_with(env: &[(&str, &str)]) -> Fake {
 
     assert_ne!(addr.port(), 0, "the bound port is printed");
     assert_ne!(metrics_addr.port(), 0, "the bound port is printed");
-    Fake {
-        child,
-        addr,
-        metrics_addr,
-        cookie_file: cookie_dir.join(".cookie"),
-        _dir: dir,
-    }
+    (child, addr, metrics_addr)
 }
 
 #[tokio::test]
@@ -201,63 +222,65 @@ async fn rpc_client_requires_the_cookie() {
     assert!(matches!(err, RpcError::Cookie { .. }), "{err:?}");
 }
 
+/// The monitor's polls, each four calls at once, and a herd probe through a clone of the
+/// client the monitor published share one read of the cookie.
 #[tokio::test]
-async fn a_session_reads_the_cookie_once() {
+async fn clones_of_a_client_read_the_cookie_once() {
     let fake = spawn_fake().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cookie_file = dir.path().join(".cookie");
-    std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
-    let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
-
-    let session = timeout(T, client.session())
+    let (_status_tx, MonitorOutput { mut stats, rpc, .. }) = monitor_for(&fake);
+    let first = wait_for(&mut stats, "stats", Option::is_some)
         .await
-        .expect("in time")
-        .expect("session");
-    // Later calls in the session do not read the file again.
-    std::fs::remove_file(&cookie_file).expect("remove cookie");
-    let (chain, info, mempool, peers) = timeout(T, async {
-        tokio::join!(
-            session.get_blockchain_info(),
-            session.get_info(),
-            session.get_mempool_info(),
-            session.get_peer_info(),
-        )
-    })
-    .await
-    .expect("in time");
-    assert_eq!(chain.expect("getblockchaininfo").blocks, 2_500_000);
-    assert_eq!(info.expect("getinfo").release(), "7.0.0");
-    assert_eq!(mempool.expect("getmempoolinfo").size, 42);
-    assert_eq!(peers.expect("getpeerinfo").len(), 8);
-
-    // The client itself reads the file per call.
-    let err = timeout(T, client.get_info())
+        .expect("some");
+    let mut seen = first.updated_at;
+    for _ in 0..2 {
+        let next = wait_for(&mut stats, "a newer poll", |s| {
+            s.as_ref().is_some_and(|s| s.updated_at > seen)
+        })
         .await
-        .expect("in time")
-        .expect_err("cookie gone");
-    assert!(matches!(err, RpcError::Cookie { .. }), "{err:?}");
+        .expect("some");
+        seen = next.updated_at;
+    }
+    let client = rpc
+        .borrow()
+        .clone()
+        .expect("the monitor publishes its client while zebrad runs");
+    let probe = RpcTipSource::new(client.clone());
+    assert_eq!(
+        timeout(T, probe.hash_at(1, T)).await.expect("in time"),
+        ProbeResult::Hash(chain::block_hash(1))
+    );
+    assert_eq!(client.cookie_reads(), 1);
+    let counts = call_counts(&fake).await;
+    assert_eq!(counts["unauthorized"], 0, "{counts}");
+    assert_eq!(counts["getblockhash"], 1, "{counts}");
+    assert!(
+        counts["getblockchaininfo"].as_u64().expect("count") >= 3,
+        "{counts}"
+    );
 }
 
+/// Clones keep the cookie the client read, in spawned tasks that outlive the client and after
+/// the file is gone.
 #[tokio::test]
-async fn an_owned_session_serves_spawned_tasks() {
+async fn clones_of_a_client_serve_spawned_tasks() {
     let fake = spawn_fake().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let cookie_file = dir.path().join(".cookie");
     std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
     let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
-    let session = timeout(T, client.owned_session())
+    timeout(T, client.get_info())
         .await
         .expect("in time")
-        .expect("session");
-    // The session keeps the cookie it read; the tasks outlive the client.
+        .expect("getinfo");
     std::fs::remove_file(&cookie_file).expect("remove cookie");
-    drop(client);
     let tasks: Vec<_> = (0..3)
         .map(|_| {
-            let session = session.clone();
-            tokio::spawn(async move { session.call::<Value>("getinfo", json!([])).await })
+            let client = client.clone();
+            tokio::spawn(async move { client.call::<Value>("getinfo", json!([])).await })
         })
         .collect();
+    let reads = client.cookie_reads();
+    drop(client);
     for task in tasks {
         let info = timeout(T, task)
             .await
@@ -266,6 +289,7 @@ async fn an_owned_session_serves_spawned_tasks() {
             .expect("getinfo");
         assert_eq!(info["subversion"], "/Zebra:7.0.0/");
     }
+    assert_eq!(reads, 1);
 }
 
 #[tokio::test]
@@ -275,33 +299,193 @@ async fn a_rejected_cookie_is_read_again_once() {
     let cookie_file = dir.path().join(".cookie");
     std::fs::write(&cookie_file, "__cookie__:from-the-last-start").expect("write");
     let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
-    let session = timeout(T, client.owned_session())
-        .await
-        .expect("in time")
-        .expect("session");
 
-    // The file still holds the stale cookie: one attempt, and the refusal.
-    let err = timeout(T, session.call::<Value>("getinfo", json!([])))
+    // The file still holds the stale cookie: one attempt, a read again that finds the same
+    // cookie, and the refusal.
+    let err = timeout(T, client.call::<Value>("getinfo", json!([])))
         .await
         .expect("in time")
         .expect_err("stale cookie");
     assert!(matches!(err, RpcError::Status(401)), "{err:?}");
+    assert_eq!(client.cookie_reads(), 2);
 
-    // zebrad wrote a new cookie: the session reads it and carries on, and keeps it for the
-    // next calls, even once the file is gone.
+    // zebrad wrote a new cookie: the client reads it and carries on, and its clones keep it for
+    // the next calls, even once the file is gone.
     std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
-    let info: Value = timeout(T, session.call("getinfo", json!([])))
+    let info: Value = timeout(T, client.call("getinfo", json!([])))
         .await
         .expect("in time")
         .expect("getinfo after a re-read");
     assert_eq!(info["subversion"], "/Zebra:7.0.0/");
     std::fs::remove_file(&cookie_file).expect("remove cookie");
-    let clone = session.clone();
+    let clone = client.clone();
     let info: Value = timeout(T, clone.call("getinfo", json!([])))
         .await
         .expect("in time")
         .expect("getinfo with the kept cookie");
     assert_eq!(info["subversion"], "/Zebra:7.0.0/");
+    assert_eq!(client.cookie_reads(), 3);
+    let counts = call_counts(&fake).await;
+    assert_eq!(counts["unauthorized"], 2, "{counts}");
+}
+
+/// zebrad restarts on the same address with a new cookie: the cookie the client kept is
+/// refused with a `401`, the client reads the new one and the call succeeds with it.
+#[tokio::test]
+async fn a_new_cookie_is_read_after_a_refusal() {
+    let mut fake = spawn_fake().await;
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    timeout(T, client.get_info())
+        .await
+        .expect("in time")
+        .expect("getinfo");
+    let before = std::fs::read_to_string(&fake.cookie_file).expect("the first cookie");
+
+    fake.child.kill().await.expect("kill fake-zebrad");
+    let (child, addr, _) = start_fake(fake.dir.path(), fake.addr, &[]).await;
+    fake.child = child;
+    assert_eq!(addr, fake.addr, "the fake restarts on the same address");
+    let after = std::fs::read_to_string(&fake.cookie_file).expect("the new cookie");
+    assert_ne!(before, after, "a restart writes a new cookie");
+
+    let info = timeout(T, client.get_info())
+        .await
+        .expect("in time")
+        .expect("getinfo with the new cookie");
+    assert_eq!(info.release(), "7.0.0");
+    assert_eq!(client.cookie_reads(), 2);
+    let counts = call_counts(&fake).await;
+    assert_eq!(counts["unauthorized"], 1, "{counts}");
+    assert_eq!(counts["getinfo"], 1, "{counts}");
+}
+
+/// A node's counter counts every request Zeal sends it: its monitor's polls, its metrics
+/// poller's reads and a herd probe through the monitor's client. With a poll and a read only
+/// when the run starts, the counts settle, and the counter equals what fake-zebrad received.
+#[tokio::test]
+async fn the_request_counter_matches_what_the_fake_received() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path().join("app"));
+    paths.ensure_dirs().expect("the launcher's folders");
+    let mut config = RegistryConfig::new(paths.clone(), env!("CARGO_BIN_EXE_fake-zebrad"));
+    config.monitor_interval = Duration::from_secs(3600);
+    config.metrics_interval = Duration::from_secs(3600);
+    config.customize = Some(Arc::new(|_, supervisor| {
+        supervisor.command.env = vec![("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into())];
+        supervisor.stop_grace = Duration::from_secs(3);
+    }));
+    let spec = NodeSpec {
+        ports: free_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    runtime::prepare_files(&paths, &spec);
+    let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+    let (_spec_tx, spec_rx) = watch::channel(spec.clone());
+    let (_listeners_tx, listeners) = watch::channel(Vec::new());
+    let NodeActors {
+        supervisor,
+        mut stats,
+        mut metrics,
+        rpc,
+        requests,
+        ..
+    } = runtime::spawn(&config, &hub, spec_rx, listeners).expect("the node's actors");
+    timeout(T, supervisor.start())
+        .await
+        .expect("in time")
+        .expect("fake-zebrad starts");
+    wait_for(&mut stats, "stats", Option::is_some).await;
+    wait_for(&mut metrics, "metrics", Option::is_some).await;
+    let client = rpc
+        .borrow()
+        .clone()
+        .expect("the monitor publishes its client while zebrad runs");
+    assert_eq!(
+        timeout(T, RpcTipSource::new(client).hash_at(1, T))
+            .await
+            .expect("in time"),
+        ProbeResult::Hash(chain::block_hash(1))
+    );
+
+    // Asked through a client of the test's own, on a counter of its own; the fake does not
+    // count `fakegetcallcounts` either.
+    let addr = supervisor
+        .status()
+        .rpc_addr
+        .expect("a running node's address");
+    let counter = RpcClient::new(addr, spec.paths(&paths).rpc_cookie_file()).expect("client");
+    let received = || async {
+        let counts: Value = timeout(T, counter.call("fakegetcallcounts", json!([])))
+            .await
+            .expect("in time")
+            .expect("call counts");
+        let sum = counts
+            .as_object()
+            .expect("counts by name")
+            .values()
+            .map(|count| count.as_u64().expect("a count"))
+            .sum::<u64>();
+        (sum, counts)
+    };
+    // A request is counted as it is sent and received a moment later: wait for both to agree
+    // twice in a row.
+    let mut last = 0;
+    let settled = timeout(T, async {
+        let mut agreed = 0;
+        loop {
+            let (sum, counts) = received().await;
+            last = sum;
+            if sum == requests.load(Ordering::Relaxed) {
+                agreed += 1;
+                if agreed == 2 {
+                    return counts;
+                }
+            } else {
+                agreed = 0;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    let counts = settled.unwrap_or_else(|_| {
+        panic!(
+            "Zeal counted {} requests, the fake received {last}",
+            requests.load(Ordering::Relaxed)
+        )
+    });
+    for key in [
+        "getblockchaininfo",
+        "getinfo",
+        "getmempoolinfo",
+        "getpeerinfo",
+        "getdeprecationinfo",
+        "metrics",
+    ] {
+        assert!(
+            counts[key].as_u64().expect("a count") >= 1,
+            "{key}: {counts}"
+        );
+    }
+    assert_eq!(counts["getblockhash"], 1, "{counts}");
+    timeout(T, supervisor.stop())
+        .await
+        .expect("in time")
+        .expect("fake-zebrad stops");
+}
+
+/// A node's P2P, RPC and metrics ports, free a moment ago.
+fn free_ports() -> Vec<NodePort> {
+    let held: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"))
+        .collect();
+    [PortRole::P2p, PortRole::Rpc, PortRole::Metrics]
+        .into_iter()
+        .zip(&held)
+        .map(|(role, listener)| NodePort {
+            role,
+            port: listener.local_addr().expect("a bound address").port(),
+        })
+        .collect()
 }
 
 async fn wait_for<T: Clone>(
@@ -323,12 +507,12 @@ async fn monitor_follows_the_supervisor_status() {
     let MonitorOutput {
         mut stats,
         mut details,
+        ..
     } = Monitor::spawn_with(
         status_rx,
         MonitorConfig {
-            cookie_file: fake.cookie_file.clone(),
-            interval: Duration::from_millis(100),
             eos_interval: Duration::from_secs(3600),
+            ..MonitorConfig::new(fake.cookie_file.clone(), Duration::from_millis(100))
         },
     );
     assert_eq!(*stats.borrow(), None);
@@ -469,27 +653,26 @@ async fn deprecation_calls(fake: &Fake) -> u64 {
 }
 
 /// Starts a monitor that polls `fake` every 100 ms with hourly EOS checks.
-fn monitor_for(fake: &Fake) -> (watch::Sender<Status>, watch::Receiver<Option<NodeStats>>) {
+fn monitor_for(fake: &Fake) -> (watch::Sender<Status>, MonitorOutput) {
     let (status_tx, status_rx) = watch::channel(Status::default());
-    let MonitorOutput { stats, .. } = Monitor::spawn_with(
+    let output = Monitor::spawn_with(
         status_rx,
         MonitorConfig {
-            cookie_file: fake.cookie_file.clone(),
-            interval: Duration::from_millis(100),
             eos_interval: Duration::from_secs(3600),
+            ..MonitorConfig::new(fake.cookie_file.clone(), Duration::from_millis(100))
         },
     );
     status_tx.send_modify(|s| {
         s.phase = Phase::Running;
         s.rpc_addr = Some(fake.addr);
     });
-    (status_tx, stats)
+    (status_tx, output)
 }
 
 #[tokio::test]
 async fn a_transient_end_of_support_failure_is_retried_on_the_next_poll() {
     let fake = spawn_fake_with(&[("FAKE_ZEBRAD_DEPRECATION_FAILURES", "2")]).await;
-    let (_status_tx, mut stats) = monitor_for(&fake);
+    let (_status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
     let stats = wait_for(&mut stats, "the end-of-support countdown", |s| {
         s.as_ref().is_some_and(|s| s.eos.is_some())
     })
@@ -506,7 +689,7 @@ async fn a_zebrad_without_getdeprecationinfo_is_asked_once_per_interval() {
         ("FAKE_ZEBRAD_DEPRECATION_ERROR_CODE", "-32601"),
     ])
     .await;
-    let (_status_tx, mut stats) = monitor_for(&fake);
+    let (_status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
     let first = wait_for(&mut stats, "stats", Option::is_some)
         .await
         .expect("some");
