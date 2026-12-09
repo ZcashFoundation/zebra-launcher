@@ -51,6 +51,7 @@
 //! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like Zebend's services |
 //! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms and exits, waited for at once |
 //! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms and exits; the fake reaps it 15 s later |
+//! | `FAKE_ZEBRAD_EXIT_AFTER_MS=300` | exits 0 that long after `Starting zebrad`, once the burn and the write are done |
 //!
 //! The children's stdio is null, so they never hold the supervisor's pipes.
 //!
@@ -335,8 +336,14 @@ async fn run(
         &format!("Opened metrics endpoint at {metrics_addr}"),
     );
     log("INFO", None, "zebrad::commands::start", "Starting zebrad");
-    // Held until the fake exits.
-    let _memory = start_resource_modes(config.as_deref());
+    let started = Instant::now();
+    // The memory is held until the fake exits.
+    let Load {
+        memory: _memory,
+        burn,
+    } = start_resource_modes(config.as_deref());
+    let exit_after = env_millis("FAKE_ZEBRAD_EXIT_AFTER_MS", 0);
+    let exit_at = (!exit_after.is_zero()).then(|| started + exit_after);
     log(
         "INFO",
         None,
@@ -472,6 +479,23 @@ async fn run(
 
     let mut height: u64 = 1_000;
     loop {
+        let left = exit_at.map(|at| at.saturating_duration_since(Instant::now()));
+        if let Some(left) = left.filter(|&left| left < heartbeat) {
+            if sleep_unless_shutdown(left, &mut shutdown, &mode).await {
+                return shutdown_exit_code(&mode);
+            }
+            // `FAKE_ZEBRAD_EXIT_AFTER_MS`: done, once the burn is.
+            if let Some(burn) = burn {
+                let _ = burn.join();
+            }
+            log(
+                "INFO",
+                None,
+                "zebrad::commands::start",
+                "exiting: FAKE_ZEBRAD_EXIT_AFTER_MS has passed",
+            );
+            return ExitCode::SUCCESS;
+        }
         if sleep_unless_shutdown(heartbeat, &mut shutdown, &mode).await {
             return shutdown_exit_code(&mode);
         }
@@ -495,14 +519,20 @@ async fn run(
     }
 }
 
+/// What [`start_resource_modes`] started.
+struct Load {
+    /// The allocated memory, which the caller holds.
+    memory: Vec<u8>,
+    /// The thread that spins, if any.
+    burn: Option<std::thread::JoinHandle<()>>,
+}
+
 /// Starts what `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_ALLOC_MB`,
-/// `FAKE_ZEBRAD_WRITE_MB` and `FAKE_ZEBRAD_CHILD` ask for, and returns the
-/// allocated memory, which the caller holds.
-fn start_resource_modes(config: Option<&Path>) -> Vec<u8> {
+/// `FAKE_ZEBRAD_WRITE_MB` and `FAKE_ZEBRAD_CHILD` ask for. The write is done
+/// when it returns.
+fn start_resource_modes(config: Option<&Path>) -> Load {
     let burn = env_millis("FAKE_ZEBRAD_BURN_MS", 0);
-    if !burn.is_zero() {
-        std::thread::spawn(move || spin_for(burn));
-    }
+    let burn = (!burn.is_zero()).then(|| std::thread::spawn(move || spin_for(burn)));
     let bytes = usize::try_from(env_u64("FAKE_ZEBRAD_ALLOC_MB", 0)).unwrap_or(0) * 1024 * 1024;
     let mut memory = vec![0u8; bytes];
     // One write per page makes every page resident.
@@ -525,7 +555,7 @@ fn start_resource_modes(config: Option<&Path>) -> Vec<u8> {
     if let Ok(child) = std::env::var("FAKE_ZEBRAD_CHILD") {
         spawn_child(&child);
     }
-    memory
+    Load { memory, burn }
 }
 
 /// Keeps one CPU busy for `duration`.
