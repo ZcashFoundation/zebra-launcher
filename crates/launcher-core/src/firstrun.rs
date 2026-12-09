@@ -621,10 +621,19 @@ const TRASH_DIR_NAME: &str = "state.deleting";
 
 /// Where [`delete_node_data`] moves `state_dir` before deleting it: a quit,
 /// a crash or a file that cannot be removed leaves the rest there, never a
-/// partly deleted state where zebrad looks for one. The next deletion of the
-/// same state removes it.
+/// partly deleted state where zebrad looks for one. The next launch
+/// ([`empty_state_trash`]) or the next deletion of the same state removes it.
 pub fn trash_dir(state_dir: &Path) -> PathBuf {
     state_dir.with_file_name(TRASH_DIR_NAME)
+}
+
+/// Deletes what a cut-short deletion of the chain state `state_dir` left in
+/// its [`trash_dir`], with the rules a deletion empties it by: only inside
+/// `allowed_roots`, and of a link that leads out of them only the link.
+/// Nothing there is not an error. The registry runs it for every node at
+/// launch, so a quit during a deletion leaks no disk space.
+pub fn empty_state_trash(state_dir: &Path, allowed_roots: &[&Path]) -> io::Result<()> {
+    empty_trash(&trash_dir(state_dir), allowed_roots)
 }
 
 /// Deletes `state_dir` if it is a `state` directory strictly inside one of
@@ -706,8 +715,13 @@ fn delete_state_dir(
 
 /// Deletes what a deletion cut short left in `trash`: the rest of a state,
 /// or a link to the rest of one, whose folder goes only inside
-/// `allowed_roots`.
+/// `allowed_roots`. What is gone before this gets to it (the launch's sweep
+/// and a deletion side by side) counts as deleted.
 fn empty_trash(trash: &Path, allowed_roots: &[&Path]) -> io::Result<()> {
+    let gone = |result: io::Result<()>| match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
     let is_link = match fs::symlink_metadata(trash) {
         Ok(meta) => meta.file_type().is_symlink(),
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -715,7 +729,7 @@ fn empty_trash(trash: &Path, allowed_roots: &[&Path]) -> io::Result<()> {
     };
     match trash.canonicalize() {
         Ok(resolved) if strictly_inside(&resolved, allowed_roots) => {
-            fs::remove_dir_all(&resolved)?;
+            gone(fs::remove_dir_all(&resolved))?;
         }
         // A link that leads out of the roots: only the link goes.
         Ok(_) if is_link => {}
@@ -730,10 +744,11 @@ fn empty_trash(trash: &Path, allowed_roots: &[&Path]) -> io::Result<()> {
         }
         // A link to what was already deleted.
         Err(err) if is_link && err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     }
     if is_link {
-        remove_link(trash)?;
+        gone(remove_link(trash))?;
     }
     tracing::info!(dir = %trash.display(), "deleted what an earlier deletion left");
     Ok(())

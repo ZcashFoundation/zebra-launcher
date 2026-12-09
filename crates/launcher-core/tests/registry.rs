@@ -1335,6 +1335,59 @@ async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
     within(fx.registry.shutdown()).await;
 }
 
+/// What deletions of chain states that a quit cut short left in
+/// `state.deleting` goes at the next launch, in the background: next to a
+/// listed node's state, next to the launcher's own (a removed first node's)
+/// and in a removed node's folder, which no listed node owns. The new state
+/// and the rest of the folders stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_deletes_what_a_cut_short_deletion_left() {
+    use launcher_core::firstrun;
+
+    let fx = fixture().await;
+    let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let first = fx.registry.first().expect("first");
+    within(fx.registry.shutdown()).await;
+    drop(fx.registry);
+    drop(fx.settings);
+
+    let removed = fx.paths.nodes_dir().join("zebrad-testnet-7");
+    let trashes: Vec<_> = [node.state_dir(), first.state_dir(), removed.join("state")]
+        .iter()
+        .map(|state| firstrun::trash_dir(state))
+        .collect();
+    for trash in &trashes {
+        let chain = trash.join("v27").join("testnet");
+        fs::create_dir_all(&chain).expect("a leftover");
+        fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+    }
+    // zebrad made a new state next to the leftover.
+    fs::create_dir_all(node.state_dir().join("v27")).expect("a new state");
+    fs::write(removed.join("zebrad.toml"), b"").expect("a removed node's config");
+
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    within(async {
+        while trashes
+            .iter()
+            .any(|trash| fs::symlink_metadata(trash).is_ok())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(node.state_dir().join("v27").is_dir(), "the new state stays");
+    assert!(
+        removed.join("zebrad.toml").exists(),
+        "and the removed node's folder"
+    );
+    within(registry.shutdown()).await;
+}
+
 /// A `state` link whose folder was deleted by hand does not keep its node's
 /// folder, and so its id, from going with the node.
 #[cfg(unix)]

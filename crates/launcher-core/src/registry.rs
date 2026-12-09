@@ -508,7 +508,9 @@ impl LinkCheck {
 /// exit interrupted is rolled back ([`config::recover`]) and the managed keys
 /// of its `zebrad.toml` are brought up to date ([`config::ensure`]); a
 /// failure of either is logged, not fatal, as zebrad reports a broken file
-/// and the editor can fix it. No node is started.
+/// and the editor can fix it. No node is started. What cut-short deletions
+/// of chain states left behind is deleted in the background
+/// ([`sweep_trash`]).
 pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<RegistryHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let (events_tx, events_rx) = mpsc::channel(64);
@@ -533,6 +535,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         actor.nodes.push(runtime);
     }
     actor.publish();
+    sweep_trash(&actor.config.paths, &actor.nodes);
     let handle = RegistryHandle {
         cmd: cmd_tx,
         nodes: actor.nodes_tx.subscribe(),
@@ -1711,6 +1714,58 @@ async fn delete_files(
             .map_err(|err| left_behind(folder, err))?;
     }
     Ok(freed)
+}
+
+/// Deletes, in a blocking task off the launch, what chain state deletions
+/// that a quit, a crash or a locked file cut short left in `state.deleting`
+/// folders ([`firstrun::empty_state_trash`]): next to each node's state,
+/// within the node's [`NodeHandle::data_roots`], and next to the states of
+/// the nodes that are no longer listed (the launcher's own and every folder
+/// under the nodes folder), within the launcher's data folder only. The rest
+/// of a state can be hundreds of GB that nothing else would name or delete.
+/// What cannot be deleted is logged and waits for the next launch.
+fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
+    let mut states: Vec<(PathBuf, Vec<PathBuf>)> = nodes
+        .iter()
+        .map(|runtime| (runtime.handle.state_dir(), runtime.handle.data_roots()))
+        .collect();
+    let data_dir = paths.data_dir().to_path_buf();
+    let launcher_state = paths.launcher_node().data_dir().join("state");
+    let nodes_dir = paths.nodes_dir();
+    let span = tracing::info_span!("trash");
+    tokio::task::spawn_blocking(move || {
+        let _span = span.enter();
+        let folders = match std::fs::read_dir(&nodes_dir) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .collect(),
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%err, dir = %nodes_dir.display(), "could not list the nodes' folders");
+                }
+                Vec::new()
+            }
+        };
+        for state in
+            std::iter::once(launcher_state).chain(folders.into_iter().map(|f| f.join("state")))
+        {
+            if !states.iter().any(|(listed, _)| *listed == state) {
+                states.push((state, vec![data_dir.clone()]));
+            }
+        }
+        for (state, roots) in states {
+            let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+            if let Err(err) = firstrun::empty_state_trash(&state, &roots) {
+                tracing::warn!(
+                    %err,
+                    dir = %firstrun::trash_dir(&state).display(),
+                    "could not delete what an earlier deletion left"
+                );
+            }
+        }
+    });
 }
 
 /// Removes a node's own folder, of a removed node or of one whose add failed,
