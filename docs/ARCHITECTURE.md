@@ -288,7 +288,8 @@ with its id and each of `stats` (`Option<NodeStats>`, the RPC polls), `details`
 (`Option<RpcProblem>`: Zeal's RPC calls to the node are failing; the UI's `NodeState.rpc_error`
 has it only from ticks, seeded by the full tick its `set_ui_visible(true)` brings at start),
 `metrics`
-(`Option<MetricsSnapshot>`: zebrad's Prometheus page, read every 10 s while it runs) and
+(`Option<MetricsSnapshot>`: the families in `KEPT_FAMILIES` of zebrad's Prometheus page, read
+every 30 s while it runs) and
 `resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
 the run is finalized) and `ended` (`Option<NodeResources>`: the last sample of its newest run
 whose sample was withdrawn) that changed; then `machine` (`Option<MachineResources>`: the
@@ -689,9 +690,11 @@ connections, and counts on `NodeHandle.requests`): `None` while the node is not 
 once it stopped while the call was out. Nothing polls it, and no tick carries it: the
 Dashboard asks every 15 s while it shows a running node in a visible window (below).
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
-zebrad's `/metrics` page every 10 s while it runs, publishing
-`watch<Option<MetricsSnapshot>>` with the families and samples as exported
-(`zcash_net_peers`; zebrad registers dotted names and its exporter writes underscores);
+zebrad's `/metrics` page every 30 s while it runs, publishing
+`watch<Option<MetricsSnapshot>>` with the families in `KEPT_FAMILIES`
+(`launcher_types::metrics`), the ones the UI reads, and their samples as exported
+(`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores): about
+1 KB as JSON where the whole page is 17 KB;
 the snapshot is `None` while zebrad is not running and after three failed reads in a
 row. That feeds the status strip and the dashboard, the primary metrics view;
 `OpenTarget::MetricsEndpoint` opens the raw page in the browser. Grafana is optional and
@@ -761,10 +764,10 @@ the tip, the last height change and how long the peer count has been low, and wh
 lists of the current run cover the last 15 minutes without an inbound peer: lists at most
 30 s apart from one at or before that time up to now, none with an inbound peer (two lists
 far apart, from two visits to the Dashboard, cover nothing between them). `ui/src/metrics_history.rs` holds every
-`MetricsSnapshot` reduced to the families the page derives series from (`KEPT_FAMILIES` in
+`MetricsSnapshot` reduced to the families the page reads (`KEPT_FAMILIES` in
 `launcher_types::metrics`: disk and memory bytes, the network byte counters, ready and unready peers, downloads in
-flight, the checkpoint height and so on; 4 h of 10 s snapshots), the newest kept whole for
-the one-off gauges. `ui/src/resource_history.rs` holds the samples of the node's process tree
+flight, the checkpoint height and so on; 4 h of 30 s snapshots), the newest one included.
+`ui/src/resource_history.rs` holds the samples of the node's process tree
 (4 h of 5 s samples, the newest minute with their process lists) and answers the one-minute
 rates of CPU and disk I/O, each process's rates, the sparklines of the current run, the
 charts of every sample in a range (with a gap at a restart or after 15 s without samples) and

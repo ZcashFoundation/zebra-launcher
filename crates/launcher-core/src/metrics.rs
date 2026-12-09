@@ -1,6 +1,7 @@
 //! zebrad's Prometheus metrics: a parser for the text exposition format its
-//! `/metrics` endpoint serves, and the poller that reads the page while zebrad
-//! runs ([`poller`]).
+//! `/metrics` endpoint serves, and the poller that reads the page every 30 s
+//! while zebrad runs and keeps the families in
+//! [`launcher_types::metrics::KEPT_FAMILIES`] ([`poller`]).
 //!
 //! The format (<https://prometheus.io/docs/instrumenting/exposition_formats/>):
 //!

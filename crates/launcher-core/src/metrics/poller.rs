@@ -4,7 +4,8 @@
 //! The poller follows the supervisor's `watch<Status>` like the RPC monitor
 //! ([`crate::monitor`]): while the phase is [`Phase::Running`] and a metrics
 //! address is known, it reads the page every interval and publishes the parsed
-//! snapshot; otherwise it publishes `None`. [`FAILURE_LIMIT`] consecutive
+//! snapshot, reduced to the families in [`KEPT_FAMILIES`]; otherwise it
+//! publishes `None`. [`FAILURE_LIMIT`] consecutive
 //! failed reads also publish `None`, with one warning in the launcher log,
 //! until a read succeeds again. Each read is added to the node's request
 //! counter, which the node's RPC clients add to as well. The task stops when
@@ -19,14 +20,16 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{MetricsSnapshot, Phase, Status};
+use launcher_types::{MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES};
 use tokio::sync::watch;
 
 use super::{ParseError, parse};
 use crate::log_span::LogSpan;
 
-/// The default polling interval.
-pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
+/// The default polling interval. The page's gauges move slowly (zebrad
+/// refreshes its database sizes every 30 s), and the UI derives its rates over
+/// a minute or more.
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(30);
 /// How long one read may take. zebrad answers from memory, on loopback.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Consecutive failed reads after which the snapshot is withdrawn.
@@ -92,7 +95,9 @@ pub fn client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
-/// Reads and parses `http://<addr>/metrics` once.
+/// Reads and parses `http://<addr>/metrics` once, and keeps only the families
+/// in [`KEPT_FAMILIES`]: about 1 KB of the page's 17 KB as JSON, which every
+/// tick to the UI carries.
 pub async fn fetch(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -103,7 +108,11 @@ pub async fn fetch(
         return Err(MetricsError::Status(status.as_u16()));
     }
     let text = response.text().await?;
-    Ok(parse(&text, SystemTime::now())?)
+    let mut snapshot = parse(&text, SystemTime::now())?;
+    snapshot
+        .families
+        .retain(|family| KEPT_FAMILIES.contains(&family.name.as_str()));
+    Ok(snapshot)
 }
 
 /// The polling task.
@@ -182,6 +191,12 @@ mod tests {
     fn closed_port() -> SocketAddr {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         listener.local_addr().expect("addr")
+    }
+
+    #[test]
+    fn the_default_interval_is_thirty_seconds() {
+        assert_eq!(DEFAULT_INTERVAL, Duration::from_secs(30));
+        assert!(REQUEST_TIMEOUT < DEFAULT_INTERVAL);
     }
 
     #[tokio::test]

@@ -1,10 +1,9 @@
 //! The snapshots of zebrad's metrics page kept since the launcher opened, for the dashboard's
-//! derived series (disk growth, network rates, ready peers, downloads in flight). Pure Rust,
-//! tested natively.
+//! derived series (disk growth, network rates, ready peers, downloads in flight) and its
+//! one-off gauges. Pure Rust, tested natively.
 //!
-//! A page has well over a hundred families, histograms among them, so a kept snapshot is
-//! reduced to the families in [`KEPT_FAMILIES`]; the newest snapshot stays whole for the
-//! one-off gauges the page reads ([`MetricsHistory::latest`]).
+//! The backend publishes only the families in [`KEPT_FAMILIES`]; a snapshot is reduced to
+//! them here as well (the mock sends the whole page), newest included.
 
 use std::time::{Duration, SystemTime};
 
@@ -15,16 +14,13 @@ use launcher_types::{
 
 use crate::stats_history::MIN_RATE_SPAN;
 
-/// Four hours of 10-second snapshots.
-pub const MAX_SNAPSHOTS: usize = 1440;
+/// Four hours of the backend's 30-second snapshots.
+pub const MAX_SNAPSHOTS: usize = 480;
 
-/// The snapshots, oldest first.
+/// The snapshots, oldest first, each reduced to [`KEPT_FAMILIES`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MetricsHistory {
-    /// Reduced to [`KEPT_FAMILIES`].
     snapshots: Vec<MetricsSnapshot>,
-    /// The newest snapshot, whole.
-    newest: Option<MetricsSnapshot>,
 }
 
 /// The value of the family `name` in `snapshot`, whatever its kind: its one sample
@@ -66,18 +62,16 @@ impl MetricsHistory {
             return;
         }
         self.snapshots.push(reduce(snapshot));
-        self.newest = Some(snapshot.clone());
         let excess = self.snapshots.len().saturating_sub(MAX_SNAPSHOTS);
         self.snapshots.drain(..excess);
     }
 
-    /// The newest snapshot, whole.
+    /// The newest snapshot.
     pub fn latest(&self) -> Option<&MetricsSnapshot> {
-        self.newest.as_ref()
+        self.snapshots.last()
     }
 
-    /// The snapshots within `span` of `now` (all of them for `None`), oldest first, each
-    /// reduced to [`KEPT_FAMILIES`].
+    /// The snapshots within `span` of `now` (all of them for `None`), oldest first.
     pub fn window(&self, span: Option<Duration>, now: SystemTime) -> &[MetricsSnapshot] {
         let Some(span) = span else {
             return &self.snapshots;
@@ -175,7 +169,7 @@ impl MetricsHistory {
 
     /// The newest reading of `name`, whatever its kind.
     pub fn newest_value(&self, name: &str) -> Option<f64> {
-        value_of(self.newest.as_ref()?, name)
+        value_of(self.latest()?, name)
     }
 
     /// The newest reading of `name` as a count.
@@ -186,8 +180,7 @@ impl MetricsHistory {
     /// The newest sum of the counter `name` over its label sets
     /// ([`launcher_types::MetricFamily::total`]), as a count; `None` when not finite.
     fn newest_total(&self, name: &str) -> Option<u64> {
-        self.newest
-            .as_ref()?
+        self.latest()?
             .total(name)
             .filter(|value| value.is_finite())
             .map(count_of)
@@ -286,7 +279,7 @@ mod tests {
                 family(names::MEMPOOL_BYTES, MetricKind::Gauge, 44_400.0),
                 family(names::HANDSHAKE_FAILURES, MetricKind::Counter, 3.0),
                 family(names::OBSOLETE_REFUSED, MetricKind::Counter, 2.0),
-                // Not kept in the history, but on the newest snapshot.
+                // Not kept in the history.
                 family("rpc_active_requests", MetricKind::Gauge, 2.0),
                 MetricFamily {
                     name: "sync_block_verify_duration_seconds".into(),
@@ -319,21 +312,27 @@ mod tests {
         let all = history.window(None, at(10));
         assert_eq!(all.len(), 2);
         assert_eq!(value_of(&all[1], names::DISK_BYTES), Some(2.0));
-        // Kept snapshots hold the dashboard's families only; the newest is whole.
+        // Every snapshot holds the dashboard's families only, the newest too.
         assert!(all.iter().all(|s| s.families.len() == KEPT_FAMILIES.len()));
         assert!(all[0].family("rpc_active_requests").is_none());
         let newest = history.latest().unwrap();
-        assert_eq!(newest.gauge("rpc_active_requests"), Some(2.0));
+        assert_eq!(newest, &all[1]);
         assert_eq!(newest.at, at(10));
-        assert_eq!(history.newest_value("rpc_active_requests"), Some(2.0));
-        // The cap drops the oldest.
+        assert_eq!(newest.gauge("rpc_active_requests"), None);
+        assert_eq!(history.newest_value("rpc_active_requests"), None);
+        assert_eq!(history.newest_value(names::DISK_BYTES), Some(2.0));
+        // The cap drops the oldest: four hours of 30 s snapshots are kept.
+        // 480 fits in a u64.
+        let cap = MAX_SNAPSHOTS as u64;
+        assert_eq!(cap * 30, 4 * 3600);
         let mut long = MetricsHistory::default();
-        for i in 0..(MAX_SNAPSHOTS as u64 + 5) {
-            long.push(&snapshot(i * 10, i as f64, 0.0, 0.0, 0.0));
+        for i in 0..(cap + 5) {
+            long.push(&snapshot(i * 30, i as f64, 0.0, 0.0, 0.0));
         }
         let all = long.window(None, at(0));
         assert_eq!(all.len(), MAX_SNAPSHOTS);
         assert_eq!(value_of(&all[0], names::DISK_BYTES), Some(5.0));
+        assert_eq!(long.latest().map(|s| s.at), Some(at((cap + 4) * 30)));
     }
 
     #[test]

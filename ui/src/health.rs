@@ -13,7 +13,8 @@ use std::time::{Duration, SystemTime};
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeStats, Phase, RecoveryAction,
     RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateState, eos_within, metrics::names,
+    UpdateState, eos_within,
+    metrics::{KEPT_FAMILIES, names},
 };
 pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
 pub use resources::{ResourceInput, machine_history, memory_carrier};
@@ -384,9 +385,14 @@ impl<'a> Facts<'a> {
         }
     }
 
-    /// A metric from the newest snapshot: the published one, or the history's when it is this
-    /// run's. A snapshot withdrawn from an earlier process says nothing about this one.
+    /// A metric from the newest snapshot: the published one, or the history's newest when it
+    /// is this run's. A snapshot withdrawn from an earlier process says nothing about this one.
+    /// Both hold only the families in [`KEPT_FAMILIES`], so `name` must be one of them.
     fn metric(&self, name: &str) -> Option<f64> {
+        debug_assert!(
+            KEPT_FAMILIES.contains(&name),
+            "{name} is not kept: the backend drops it"
+        );
         self.input
             .metrics
             .and_then(|snapshot| snapshot.family(name)?.single())

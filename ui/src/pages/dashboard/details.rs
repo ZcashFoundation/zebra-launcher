@@ -126,8 +126,9 @@ pub fn mempool_text(transactions: u64, size: Option<u64>) -> String {
     }
 }
 
-/// The newest minute of snapshots gives the Network row its rate.
-pub const NETWORK_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// The snapshots of the newest 90 s give the Network row its rate: at least two of the
+/// backend's 30 s reads, even while the next one is still on its way in a tick.
+pub const NETWORK_RATE_WINDOW: Duration = Duration::from_secs(90);
 
 /// One row of the Chain card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -539,6 +540,44 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// The backend reads the metrics page every 30 s, and a tick brings each read to the UI up
+    /// to 5 s later: until the next read arrives, the window still holds two of them.
+    #[test]
+    fn the_network_rate_lasts_until_the_next_metrics_read_arrives() {
+        use launcher_types::{
+            MetricFamily, MetricKind, MetricSample, MetricsSnapshot, metrics::names,
+        };
+
+        use crate::metrics_history::MetricsHistory;
+
+        let counter = |name: &str, value: f64| MetricFamily {
+            name: name.into(),
+            kind: MetricKind::Counter,
+            help: None,
+            samples: vec![MetricSample {
+                name: name.into(),
+                labels: Vec::new(),
+                value,
+            }],
+        };
+        let mut history = MetricsHistory::default();
+        for (secs, received) in [(0, 0.0), (30, 30e6), (60, 60e6)] {
+            history.push(&MetricsSnapshot {
+                at: at(secs),
+                families: vec![
+                    counter(names::NET_IN_BYTES, received),
+                    counter(names::NET_OUT_BYTES, received / 4.0),
+                ],
+            });
+        }
+        // The read due at 90 s is still on its way at 95 s.
+        let (rate_in, rate_out) = history
+            .net_rate(Some(NETWORK_RATE_WINDOW), at(95))
+            .expect("two reads in the window");
+        assert!((rate_in - 1e6).abs() < 1e-6, "{rate_in}");
+        assert!((rate_out - 0.25e6).abs() < 1e-6, "{rate_out}");
     }
 
     fn status(phase: Phase, started_secs: Option<u64>) -> Status {
