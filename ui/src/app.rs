@@ -613,19 +613,33 @@ impl VisibilityReports {
     /// Sends the page's state now, or once the call in flight returns: the asks made meanwhile
     /// make one call, with the state as it is then.
     fn send(self, state: AppState) {
+        if self.ask() {
+            spawn_local(self.run(page_hidden, async move |visible| {
+                let result = api::set_ui_visible(visible).await;
+                state.report("Telling Zeal whether the window is shown", result);
+            }));
+        }
+    }
+
+    /// Asks for a call. `true`: none is in flight, so the caller runs [`Self::run`] now;
+    /// `false`: the one in flight is followed by another when it returns.
+    fn ask(self) -> bool {
         self.asked.set_value(true);
         if self.sending.get_value() {
-            return;
+            return false;
         }
         self.sending.set_value(true);
-        spawn_local(async move {
-            while self.asked.get_value() {
-                self.asked.set_value(false);
-                let result = api::set_ui_visible(!page_hidden()).await;
-                state.report("Telling Zeal whether the window is shown", result);
-            }
-            self.sending.set_value(false);
-        });
+        true
+    }
+
+    /// Makes the calls [`Self::ask`] asked for, one at a time: `call` with whether the page is
+    /// shown, read from `page_hidden` as each call starts, until an answer finds no new ask.
+    async fn run(self, page_hidden: impl Fn() -> bool, call: impl AsyncFn(bool)) {
+        while self.asked.get_value() {
+            self.asked.set_value(false);
+            call(!page_hidden()).await;
+        }
+        self.sending.set_value(false);
     }
 }
 
@@ -1203,6 +1217,83 @@ mod tests {
         }
         assert_eq!(sets, [1_000, 2_000, 60_700, 61_000]);
         assert_eq!(now, at(61_000));
+    }
+
+    #[test]
+    fn asks_during_a_call_make_one_more_call_with_the_state_then() {
+        use std::{
+            cell::{Cell, RefCell},
+            future::{Future, poll_fn},
+            pin::pin,
+            rc::Rc,
+            task::{Context, Poll, Waker},
+        };
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let reports = VisibilityReports::new();
+            let hidden = Rc::new(Cell::new(false));
+            // Each call's `visible`, in order, and how many of them the backend answered.
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let answered = Rc::new(Cell::new(0));
+            let call = {
+                let (calls, answered) = (Rc::clone(&calls), Rc::clone(&answered));
+                async move |visible: bool| {
+                    let index = {
+                        let mut calls = calls.borrow_mut();
+                        calls.push(visible);
+                        calls.len() - 1
+                    };
+                    poll_fn(|_| {
+                        if answered.get() > index {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+            };
+            let page_hidden = {
+                let hidden = Rc::clone(&hidden);
+                move || hidden.get()
+            };
+            let mut context = Context::from_waker(Waker::noop());
+
+            assert!(
+                reports.ask(),
+                "nothing in flight: the caller runs the calls"
+            );
+            let mut run = pin!(reports.run(page_hidden, call));
+            assert!(run.as_mut().poll(&mut context).is_pending());
+            assert_eq!(*calls.borrow(), [true]);
+
+            // Hidden, shown and hidden again while the call is in flight: no call of its own.
+            for state in [true, false, true] {
+                hidden.set(state);
+                assert!(!reports.ask(), "a call is in flight");
+            }
+            assert!(run.as_mut().poll(&mut context).is_pending());
+            assert_eq!(*calls.borrow(), [true], "one call at a time");
+
+            // Answered: one more call, with the page's state then.
+            answered.set(1);
+            assert!(run.as_mut().poll(&mut context).is_pending());
+            assert_eq!(*calls.borrow(), [true, false]);
+
+            // Shown while that one is in flight: the last call says shown, as the page is.
+            hidden.set(false);
+            assert!(!reports.ask());
+            answered.set(2);
+            assert!(run.as_mut().poll(&mut context).is_pending());
+            assert_eq!(*calls.borrow(), [true, false, true]);
+            answered.set(3);
+            assert!(run.as_mut().poll(&mut context).is_ready());
+            assert_eq!(calls.borrow().len(), 3, "no ask was left");
+
+            // Nothing in flight any more: the next ask runs the calls again.
+            assert!(reports.ask());
+        });
     }
 
     #[test]
