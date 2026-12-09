@@ -1,20 +1,23 @@
 //! Builds one coalesced [`Tick`] of what changed in the nodes' values, the computer's
 //! resources and Zeal's own row, from the watches that publish them. Each consumer (the
 //! desktop bridge, and later the web feed) owns a [`TickBuilder`], so each sees every change
-//! once.
+//! once, and sends what [`emit_every`] builds every [`TICK_INTERVAL`].
 
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_types::{
     MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, NodeTick,
     Tick,
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, time::MissedTickBehavior};
 
 use crate::registry::NodeHandle;
+
+/// How often a tick is built: the resources are sampled every 5 s too.
+pub const TICK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The watches of the values a tick carries for one node, from one published handle.
 #[derive(Clone, Debug)]
@@ -140,6 +143,12 @@ where
         })
     }
 
+    /// Whether the node list's sender is gone: the registry ended, and no node changes any
+    /// more.
+    fn closed(&self) -> bool {
+        self.nodes.has_changed().is_err()
+    }
+
     /// Follows the node list as it is now, when it changed: a handle already followed keeps
     /// its watches and what they have seen, a new one has every value unseen, and one that
     /// left is dropped.
@@ -162,6 +171,27 @@ where
                 },
             )
             .collect();
+    }
+}
+
+/// Builds a tick every `every`, the first at once, and hands each one that carries something
+/// to `emit`. Changes within one interval go out together, each value as it is at the build.
+/// Ends after the first build that finds the node list's sender gone.
+pub async fn emit_every<N>(mut builder: TickBuilder<N>, every: Duration, mut emit: impl FnMut(Tick))
+where
+    for<'a> NodeWatches: From<&'a N>,
+{
+    let mut timer = tokio::time::interval(every);
+    // After a suspend, one tick carries what changed, rather than a burst of them.
+    timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        timer.tick().await;
+        if let Some(tick) = builder.build(false) {
+            emit(tick);
+        }
+        if builder.closed() {
+            return;
+        }
     }
 }
 
@@ -525,6 +555,56 @@ mod tests {
         let first = builder.build(false).expect("the machine and Zeal are new");
         assert!(first.nodes.is_empty());
         assert_eq!(builder.build(false), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tick_goes_out_every_interval_with_what_changed_until_the_list_ends() {
+        let a = node("zebrad-mainnet", 1, 100);
+        let (list_tx, nodes) = watch::channel(list(&[&a]));
+        let (machine_tx, _zeal_tx, builder) = with_nodes(nodes);
+        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(emit_every(builder, TICK_INTERVAL, move |tick| {
+            sent_tx.send(tick).expect("the test still receives");
+        }));
+
+        // The first tick goes out at once, with everything.
+        let first = sent.recv().await.expect("the first tick");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(first.nodes, vec![whole(&a)]);
+        assert_eq!(first.machine, Some(Some(machine(1))));
+
+        // Nothing changed by the next build: nothing goes out.
+        tokio::time::sleep(TICK_INTERVAL + Duration::from_millis(1)).await;
+        assert!(sent.try_recv().is_err(), "an empty tick is not sent");
+
+        // Changes within one interval go out together at the next build, with the newest values.
+        a.stats.send_replace(Some(stats(101)));
+        a.stats.send_replace(Some(stats(102)));
+        machine_tx.send_replace(Some(machine(2)));
+        let tick = sent.recv().await.expect("a tick with the changes");
+        assert_eq!(start.elapsed(), TICK_INTERVAL * 2);
+        assert_eq!(
+            tick.nodes,
+            vec![NodeTick {
+                stats: Some(Some(stats(102))),
+                ..unchanged(&a)
+            }]
+        );
+        assert_eq!(tick.machine, Some(Some(machine(2))));
+        assert_eq!(tick.zeal, None);
+
+        // The registry ends: the last change still goes out, then the loop ends.
+        a.stats.send_replace(None);
+        drop(list_tx);
+        let last = sent.recv().await.expect("the last change");
+        assert_eq!(start.elapsed(), TICK_INTERVAL * 3);
+        assert_eq!(last.nodes[0].stats, Some(None));
+        tokio::time::timeout(TICK_INTERVAL * 2, task)
+            .await
+            .expect("the loop ends with the list")
+            .expect("the loop ends without a panic");
+        assert!(sent.recv().await.is_none(), "nothing after the end");
     }
 
     #[test]
