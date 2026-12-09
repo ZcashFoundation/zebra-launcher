@@ -372,7 +372,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), and forgetting a node's history (`forget`, `RecorderHandle::forget`, `FORGET_WAIT`). `series.rs`: each series' rows, rings and runs. `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `recent_rows`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), forgetting a node's history (`forget`, `RecorderHandle::forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row`, `recent_rows` and `rows_from`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -838,6 +838,21 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   beside the exit flow's, finds the flush done even though the thread ended and dropped
   its message. It is false only when the Recorder did not answer in time, or ended without
   a flush (its thread panicked): the exit flow then warns that history may be lost.
+- **Chart series.** `RecorderHandle::series(nodes, kind, span, since)` sends
+  `RecMsg::Series` and waits at most 10 s (`SERIES_WAIT`) for the answer on a oneshot; the thread answers as the message comes, between ticks or within
+  one, and skips a request whose asker stopped waiting. A name is a node's id, `zeal` or
+  `machine`; a name with no series gets none. Each series is
+  `launcher_types::history::series_from_rows` over the rows its span reads
+  (`Series::rows`): the 6 h ring for 1 and 6 hours; the 1-minute tier for 1 and 7 days and
+  the 10-minute tier for 30 days and all, from the tier's files (`store::rows_from`) and
+  then its rows not written yet, those buffered and the minute or 10 minutes still open
+  (`SeriesStore::unwritten`), so a chart has the last tick's row. A span reaches back from
+  the last tick. With `since`, only the points of rows taken after it; the rows read start
+  3 steps before the first point (`GAP_STEPS`), so its rate counts from the row before it.
+  `rows_from` reads only the files of periods from the first row's, and passes over an
+  older line by the time it starts with (`{"t":…`, the key a row is written with first),
+  unparsed. A series carries the node's name for a legend, "Zeal" or "Whole computer",
+  and at most 720 points.
 - **Failures.** A series whose files cannot be opened records nothing and is tried again
   every tick. A failed write (open, append, `node.json`, `runs.jsonl`) is logged once per
   streak for each series (`logfile::FailureStreak`). A run closes once even when its line or
@@ -869,7 +884,11 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
   not recorded; a node forgotten within a tick gets no row and its files do not come back,
   then it counts from 0; `Latest`'s rows from a minute, 10 minutes and a day before after a
-  restart, and none from before a backward step of the clock; one warning per streak of failed writes; and a crash: the test binary runs
+  restart, and none from before a backward step of the clock; one warning per streak of failed writes; each span reads its
+  ring or tier with the rows not written yet and reaches back its length from the last
+  tick; `since` gives only the points of newer rows, the first a rate from the row before
+  them; a series has at most 720 points, each still the run's rate; `zeal` and `machine`
+  read their folders, through the thread's oneshot; and a crash: the test binary runs
   itself as a child that records a running node, is killed with `SIGKILL` after two ticks,
   and a Recorder started on the same folder lowers no counter and writes one `exact: false`
   line to `runs.jsonl`. `tests/registry.rs` (`deleting_a_nodes_data_forgets_its_history`):

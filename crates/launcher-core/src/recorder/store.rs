@@ -487,6 +487,29 @@ impl SeriesStore {
         self.state.open_run
     }
 
+    /// The rows of `tier` not in its files yet, in the order they were taken: those buffered
+    /// for the next write, then, for a coarse tier, the newest row of its minute or 10 minutes
+    /// still open.
+    pub fn unwritten(&self, tier: Tier) -> Vec<Row> {
+        let of_tier = |path: &PathBuf| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(Tier::parse)
+                .is_some_and(|(found, _)| found == tier)
+        };
+        let mut rows: Vec<Row> = self
+            .buffered
+            .iter()
+            .filter(|(path, _)| of_tier(path))
+            .flat_map(|(_, lines)| lines.split(|byte| *byte == b'\n'))
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .collect();
+        if let Some(index) = COARSE.iter().position(|coarse| *coarse == tier) {
+            rows.extend(self.open_rows[index]);
+        }
+        rows
+    }
+
     /// Buffers `row` for each tier it belongs to. Nothing reaches the disk before
     /// [`flush`](Self::flush) or [`close`](Self::close).
     pub fn append(&mut self, row: &Row) {
@@ -814,6 +837,46 @@ pub fn recent_rows(dir: &Path, tier: Tier, since: u64, tail: u64) -> io::Result<
     Ok(rows)
 }
 
+/// The rows of a tier in `dir` taken at `from` or later, in the order they were stored: file by
+/// file, the oldest file first. The files of periods before `from`'s are not read, and a line
+/// whose row was taken before `from` is passed over by the time it starts with
+/// ([`leading_t`]), unparsed, so a month's file of minute rows costs little more than its read.
+pub fn rows_from(dir: &Path, tier: Tier, from: u64) -> io::Result<Vec<Row>> {
+    let first = tier.file_name(from);
+    let mut rows = Vec::new();
+    for path in tier_files(dir, tier)? {
+        // Names of one tier sort as text in time order.
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name < first.as_str())
+        {
+            continue;
+        }
+        let bytes = match fs::read(&path) {
+            // Pruned since the listing.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        rows.extend(
+            bytes
+                .split(|byte| *byte == b'\n')
+                .filter(|line| leading_t(line).is_none_or(|t| t >= from))
+                .filter_map(|line| serde_json::from_slice::<Row>(line).ok())
+                .filter(|row| row.t >= from),
+        );
+    }
+    Ok(rows)
+}
+
+/// When the row on `line` was taken, read from the line's start, `{"t":<seconds>,`: a row is
+/// written with that key first. `None` for a line that does not start so.
+fn leading_t(line: &[u8]) -> Option<u64> {
+    let digits = line.strip_prefix(br#"{"t":"#)?;
+    let end = digits.iter().position(|byte| !byte.is_ascii_digit())?;
+    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
+}
+
 /// A tier's files in `dir`, oldest first; a missing folder has none.
 pub fn tier_files(dir: &Path, tier: Tier) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
@@ -1074,6 +1137,54 @@ mod tests {
         assert_eq!(
             read_jsonl::<RunRecord>(&files.runs_jsonl).expect("the file reads"),
             []
+        );
+    }
+
+    /// `rows_from` passes over a row before `from` by its line's start, which is how every row
+    /// is written; a line written otherwise is parsed, and a torn one skipped.
+    #[test]
+    fn rows_from_reads_a_rows_time_from_its_lines_start() {
+        let line = json_line(&row(NEW_YEARS_EVE));
+        assert_eq!(leading_t(&line), Some(NEW_YEARS_EVE));
+        assert_eq!(leading_t(br#"{"up":true,"t":5}"#), None);
+        assert_eq!(leading_t(br#"{"t":}"#), None);
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path();
+        let reordered = |row: &Row| {
+            let mut value = serde_json::to_value(row).expect("a row serializes");
+            let t = value
+                .as_object_mut()
+                .and_then(|object| object.remove("t"))
+                .expect("a row has a time");
+            value["t"] = t;
+            let mut line = serde_json::to_vec(&value).expect("a row serializes");
+            line.push(b'\n');
+            line
+        };
+        // Last year's file; this year's, with a row whose time is written last and a torn row;
+        // and next year's.
+        let old = row(NEW_YEARS_EVE - 400 * DAY_SECS);
+        let (before, after) = (row(NEW_YEARS_EVE - 600), row(NEW_YEARS_EVE));
+        let new_year = row(NEW_YEARS_EVE + 600);
+        let mut this_year = json_line(&before);
+        this_year.extend(reordered(&after));
+        this_year.extend(b"{\"t\":1798761600,\"up\":tr\n");
+        for (t, lines) in [
+            (old.t, json_line(&old)),
+            (before.t, this_year),
+            (new_year.t, json_line(&new_year)),
+        ] {
+            fs::write(dir.join(Tier::TenMinutes.file_name(t)), lines).expect("a tier file");
+        }
+
+        assert_eq!(
+            rows_from(dir, Tier::TenMinutes, NEW_YEARS_EVE - 300).expect("the files read"),
+            [after, new_year]
+        );
+        assert_eq!(
+            rows_from(dir, Tier::TenMinutes, 0).expect("the files read"),
+            [old, before, after, new_year]
         );
     }
 

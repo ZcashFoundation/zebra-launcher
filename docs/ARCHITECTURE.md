@@ -826,8 +826,12 @@ of every sample (`RecMsg::Memory`). The thread publishes `watch<Arc<Latest>>`: e
 row and its rows from 1 minute, 10 minutes and a day before, and since when a write has
 been failing. It appends its buffered rows every 60 s; the exit flow flushes it once the
 nodes stopped (`RecorderHandle::flush`: a last row, the closed runs, every file written,
-those of the last minute synced). `AppState::recorder` keeps its handle. Nothing in the UI reads the stored history
-yet.
+those of the last minute synced). It answers chart series as they are asked for
+(`RecorderHandle::series` sends `RecMsg::Series`, the answer comes on a oneshot): a node's,
+Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hours, the
+1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
+`history::series_from_rows`. `AppState::recorder` keeps its handle. Nothing in the UI reads
+the stored history yet.
 
 **Dashboard.** The UI keeps three histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the

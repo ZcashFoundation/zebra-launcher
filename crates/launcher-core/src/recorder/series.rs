@@ -16,7 +16,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use launcher_types::{ExitClass, MachineResources, NodeResources, history::Row, metrics::names};
+use launcher_types::{
+    ExitClass, MachineResources, NodeResources,
+    history::{Row, Span},
+    metrics::names,
+};
 
 use super::{
     NodeFeed, Recent,
@@ -209,6 +213,38 @@ impl Series {
             store.append(&row);
         }
         recent
+    }
+
+    /// The rows a chart over `span` reads, taken at `from` or later, in the order they were
+    /// stored: the 6 h ring for 1 and 6 hours, the 1-minute tier for 1 and 7 days and the
+    /// 10-minute tier for 30 days and all, from its files and then its rows not written yet.
+    /// Files that cannot be read give only the latter.
+    pub fn rows(&self, span: Span, from: u64) -> Vec<Row> {
+        let tier = match span {
+            Span::H1 | Span::H6 => {
+                return self
+                    .ring
+                    .iter()
+                    .filter(|row| row.t >= from)
+                    .copied()
+                    .collect();
+            }
+            Span::D1 | Span::D7 => Tier::Minute,
+            Span::D30 | Span::All => Tier::TenMinutes,
+        };
+        let mut rows = store::rows_from(&self.files.dir, tier, from).unwrap_or_else(|err| {
+            tracing::debug!(%err, series = %self.name, "could not read the stored rows");
+            Vec::new()
+        });
+        if let Some(store) = &self.store {
+            rows.extend(
+                store
+                    .unwritten(tier)
+                    .into_iter()
+                    .filter(|row| row.t >= from),
+            );
+        }
+        rows
     }
 
     /// Appends the buffered rows to the files.

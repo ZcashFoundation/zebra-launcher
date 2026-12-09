@@ -1,6 +1,7 @@
 //! The history Recorder (`crates/launcher-core/src/recorder.rs`): its rows follow fake
 //! watches, the ResourceHub tells it of each run's close and of every memory sample, its
-//! lifetime counters never fall, and it resumes after being killed.
+//! lifetime counters never fall, it resumes after being killed, and it serves the chart
+//! series of the ring and the tiers.
 //!
 //! Unix only: the fakes build `TreeProbe`s, which on Windows carry a job only the crate makes.
 
@@ -33,7 +34,8 @@ use launcher_core::{
 };
 use launcher_types::{
     ExitClass, ExitInfo, MachineResources, MetricFamily, MetricKind, MetricSample, MetricsSnapshot,
-    Network, NodeDetails, NodeId, NodeResources, NodeStats, Platform, Status, history::Row,
+    Network, NodeDetails, NodeId, NodeResources, NodeStats, Platform, Status,
+    history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
 };
 use tokio::sync::watch;
@@ -47,6 +49,8 @@ use support::{LIMIT, within_limit};
 /// 2026-12-09 12:00:00 UTC.
 const T0: u64 = 1_796_817_600;
 const NODE: &str = "zebrad-mainnet";
+/// The node's name, which its series carries for a chart's legend.
+const NAME: &str = "Zebra · Mainnet";
 const GIB: u64 = 1 << 30;
 
 fn at(t: u64) -> SystemTime {
@@ -180,6 +184,7 @@ impl FakeNode {
     fn feed(&self) -> NodeFeed {
         NodeFeed {
             id: NodeId::new(NODE).expect("a valid id"),
+            name: NAME.into(),
             files: self.files.clone(),
             state: self.state.clone(),
             probe: self.probe.subscribe(),
@@ -1019,6 +1024,338 @@ fn latest_holds_the_rows_from_one_and_ten_minutes_and_a_day_ago() {
     let recent = node_row(&recorder);
     assert_eq!(recent.min1.map(|row| row.t), Some(stepped));
     assert_eq!((recent.min10, recent.day), (None, None));
+}
+
+/// `t` as a chart's x.
+fn x_of(t: u64) -> f64 {
+    // Unix seconds are below 2^53, so the f64 is exact.
+    t as f64
+}
+
+/// A live row at `t` with `cpu` CPU-seconds, its other counters 0.
+fn live_row(t: u64, cpu: f64) -> Row {
+    Row {
+        t,
+        up: true,
+        height: None,
+        headers: None,
+        peers: None,
+        cpu_secs: cpu,
+        rss: GIB,
+        rss_max: GIB,
+        read: 0,
+        written: 0,
+        net_in: None,
+        net_out: None,
+        up_secs: 0,
+        data: None,
+        fds: None,
+        threads: None,
+        zeal_requests: 0,
+        estimated_height: None,
+    }
+}
+
+/// A run at `cores` CPUs as `tier` stores it: `n` rows a step apart, the last a step before
+/// `end`.
+fn steady(tier: Tier, end: u64, n: u64, cores: f64) -> Vec<Row> {
+    let step = tier.step_secs();
+    (1..=n)
+        .rev()
+        .map(|back| {
+            let secs = u32::try_from(step * (n - back)).expect("a test's run is short");
+            live_row(end - step * back, cores * f64::from(secs))
+        })
+        .collect()
+}
+
+/// Appends `rows` to `tier`'s files in `dir`, one JSON line each, as the store writes them.
+fn store_rows(dir: &Path, tier: Tier, rows: &[Row]) {
+    use std::io::Write;
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    for row in rows {
+        let lines = files.entry(tier.file_name(row.t)).or_default();
+        serde_json::to_writer(&mut *lines, row).expect("a row serializes");
+        lines.push(b'\n');
+    }
+    fs::create_dir_all(dir).expect("the history folder");
+    for (name, lines) in files {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(name))
+            .and_then(|mut file| file.write_all(&lines))
+            .expect("the rows are stored");
+    }
+}
+
+/// Every value of `series` is `rate`, and it has some.
+fn assert_rate(series: &history::Series, rate: f64, what: &str) {
+    let values: Vec<f64> = series.points.iter().filter_map(|&(_, y)| y).collect();
+    assert!(!values.is_empty(), "{what}: no value");
+    for y in values {
+        assert!((y - rate).abs() <= 1e-9 * rate, "{what}: {y} is not {rate}");
+    }
+}
+
+/// The node's series of `kind` over `span` that `recorder` serves.
+fn node_series(
+    recorder: &Recorder,
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+) -> history::Series {
+    let mut found = recorder.series(&[NODE.to_owned()], kind, span, since);
+    assert_eq!(found.len(), 1, "{kind:?} {span:?}: {found:?}");
+    found.remove(0)
+}
+
+/// H1 and H6 read the 6 h ring, D1 and D7 the 1-minute tier, D30 and All the 10-minute tier,
+/// each with its rows not written yet. Each tier here holds a run at its own pace, so the
+/// rate tells which a span read. A span reaches back its length from the last tick.
+#[test]
+fn each_span_reads_its_ring_or_tier() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    // 2 h of 10 s rows at 1 core, 2 days of minute rows at 2, 40 days of 10-minute rows at 3.
+    let history = &node.files.dir;
+    let ten_seconds = steady(Tier::TenSeconds, T0, 720, 1.0);
+    store_rows(history, Tier::TenSeconds, &ten_seconds);
+    store_rows(
+        history,
+        Tier::Minute,
+        &steady(Tier::Minute, T0, 2 * 1_440, 2.0),
+    );
+    store_rows(
+        history,
+        Tier::TenMinutes,
+        &steady(Tier::TenMinutes, T0, 40 * 144, 3.0),
+    );
+
+    // The first tick fills the ring from the 10 s files. They go then, so H1 and H6 can only
+    // read the ring.
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0));
+    for file in store::tier_files(history, Tier::TenSeconds).expect("the history lists") {
+        fs::remove_file(file).expect("a 10 s file goes");
+    }
+
+    for (span, rate) in [
+        (Span::H1, 1.0),
+        (Span::H6, 1.0),
+        (Span::D1, 2.0),
+        (Span::D7, 2.0),
+        (Span::D30, 3.0),
+        (Span::All, 3.0),
+    ] {
+        let series = node_series(&recorder, SeriesKind::CpuCores, span, None);
+        assert_eq!(
+            (
+                series.node.as_str(),
+                series.name.as_str(),
+                series.x_is_height
+            ),
+            (NODE, NAME, false),
+            "{span:?}"
+        );
+        assert_rate(&series, rate, &format!("{span:?}"));
+        // The newest point is the tick's row, of the stopped node, so a gap. Only the ring
+        // and the open rows of the coarse tiers hold it: no file does.
+        assert_eq!(series.points.last(), Some(&(x_of(T0), None)), "{span:?}");
+        let first = series.points[0].0;
+        if let Some(secs) = span.secs() {
+            assert!(first > x_of(T0 - secs), "{span:?} starts at {first}");
+        }
+        // The spans the stored rows cover reach back their length.
+        let reach = match span {
+            Span::H1 => Some(3_600),
+            Span::D1 => Some(86_400),
+            Span::D30 => Some(30 * 86_400),
+            _ => None,
+        };
+        if let Some(secs) = reach {
+            assert!(
+                first <= x_of(T0 - secs * 99 / 100),
+                "{span:?} starts at {first}"
+            );
+        }
+    }
+    // H6 holds the whole ring.
+    let six_hours = node_series(&recorder, SeriesKind::CpuCores, Span::H6, None);
+    assert_eq!(six_hours.points[0].0, x_of(ten_seconds[0].t));
+}
+
+/// With `since`, a series has only the points of rows taken after it: what a chart that
+/// refreshes adds to the points it has, its first rate counted from the row before them.
+#[test]
+fn since_returns_only_newer_points() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    // A run at 1 core and a block a tick, for 30 ticks.
+    node.probe.send_replace(Some(probe(1, T0)));
+    for i in 1..=30u32 {
+        let t = T0 + 10 * u64::from(i);
+        node.sample(sample(1, T0, t, 10.0 * f64::from(i), 0, GIB + u64::from(i)));
+        node.stats.send_replace(Some(stats(100 + u64::from(i), 8)));
+        recorder.tick_at(at(t));
+    }
+    let since = T0 + 150;
+
+    for kind in [SeriesKind::CpuCores, SeriesKind::Memory, SeriesKind::Height] {
+        let all = node_series(&recorder, kind, Span::H1, None).points;
+        let newer = node_series(&recorder, kind, Span::H1, Some(since)).points;
+        let expected: Vec<(f64, Option<f64>)> = all
+            .iter()
+            .copied()
+            .filter(|&(x, _)| x > x_of(since))
+            .collect();
+        assert_eq!(newer.len(), 15, "{kind:?}: {newer:?}");
+        assert_eq!(newer, expected, "{kind:?}");
+        assert!(
+            newer.iter().all(|&(_, y)| y.is_some()),
+            "{kind:?}: {newer:?}"
+        );
+    }
+
+    // By height, x is the height: the points are those of the rows after `since`.
+    let all = node_series(&recorder, SeriesKind::CpuByHeight, Span::H1, None).points;
+    let newer = node_series(&recorder, SeriesKind::CpuByHeight, Span::H1, Some(since)).points;
+    assert_eq!(newer, all[all.len() - 15..]);
+    assert_eq!(newer[0].0, 116.0);
+
+    // The minute tier: the minutes written, and the one still open.
+    let newer = node_series(&recorder, SeriesKind::CpuCores, Span::D1, Some(since));
+    assert_eq!(
+        newer.points.iter().map(|&(x, _)| x).collect::<Vec<_>>(),
+        [170, 230, 290, 300].map(|secs| x_of(T0 + secs))
+    );
+    assert_rate(&newer, 1.0, "D1");
+    assert!(newer.points.iter().all(|&(_, y)| y.is_some()));
+
+    // Nothing is newer than the newest row.
+    let none = node_series(&recorder, SeriesKind::CpuCores, Span::H1, Some(T0 + 300));
+    assert_eq!(none.points, []);
+}
+
+/// However many rows a span holds, a series has at most 720 points, each still the run's
+/// rate: 6 h of 10 s rows, a week of minute rows, and 30 days of 10-minute rows.
+#[test]
+fn a_series_has_at_most_720_points() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let history = &node.files.dir;
+    store_rows(
+        history,
+        Tier::TenSeconds,
+        &steady(Tier::TenSeconds, T0, 2_160, 1.0),
+    );
+    store_rows(
+        history,
+        Tier::Minute,
+        &steady(Tier::Minute, T0, 7 * 1_440, 2.0),
+    );
+    store_rows(
+        history,
+        Tier::TenMinutes,
+        &steady(Tier::TenMinutes, T0, 30 * 144, 3.0),
+    );
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0));
+
+    for (span, rate) in [
+        (Span::H6, 1.0),
+        (Span::D1, 2.0),
+        (Span::D7, 2.0),
+        (Span::D30, 3.0),
+        (Span::All, 3.0),
+    ] {
+        let series = node_series(&recorder, SeriesKind::CpuCores, span, None);
+        let points = series.points.len();
+        assert!(
+            (MAX_POINTS / 2..=MAX_POINTS).contains(&points),
+            "{span:?}: {points} points"
+        );
+        assert_rate(&series, rate, &format!("{span:?}"));
+    }
+}
+
+/// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
+/// launcher's data, beside a node's from its own; a name with no series gets none. Asked
+/// through the handle, so the Recorder's thread answers between its ticks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machine_and_zeal_series_come_from_their_folders() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    // The last hour of each, at a pace of its own.
+    let end = now();
+    for (files, cores) in [
+        (SeriesFiles::zeal(&paths), 0.25),
+        (SeriesFiles::machine(&paths), 3.5),
+        (node.files.clone(), 1.0),
+    ] {
+        store_rows(
+            &files.dir,
+            Tier::TenSeconds,
+            &steady(Tier::TenSeconds, end, 360, cores),
+        );
+    }
+    // The first tick, at once, is the only one.
+    let config = RecorderConfig {
+        every: Duration::from_secs(3_600),
+        ..RecorderConfig::new(paths.clone())
+    };
+    let feed = node.feed();
+    let sources = Sources {
+        nodes: Box::new(move || vec![feed.clone()]),
+        zeal: watch::Sender::<Option<NodeResources>>::new(None).subscribe(),
+        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
+    };
+    let handle = recorder::spawn(config, recorder::channel(), sources).expect("the thread");
+    let mut latest = handle.latest();
+    within_limit(
+        LIMIT,
+        "the first tick",
+        latest.wait_for(|latest| latest.at > 0),
+    )
+    .await
+    .expect("the recorder publishes");
+
+    let names = [ZEAL, recorder::MACHINE, NODE, "zebrad-testnet"]
+        .map(String::from)
+        .to_vec();
+    let found = within_limit(
+        LIMIT,
+        "the series",
+        handle.series(names, SeriesKind::CpuCores, Span::H1, None),
+    )
+    .await
+    .expect("the recorder answers");
+    assert_eq!(
+        found
+            .iter()
+            .map(|series| (series.node.as_str(), series.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (ZEAL, "Zeal"),
+            (recorder::MACHINE, "Whole computer"),
+            (NODE, NAME)
+        ]
+    );
+    for (series, cores) in found.iter().zip([0.25, 3.5, 1.0]) {
+        // The tick's own row ends each: Zeal's and the computer's watches are empty, so their
+        // counters stand still, and the node is stopped.
+        let stored = history::Series {
+            points: series.points[..series.points.len() - 1].to_vec(),
+            ..series.clone()
+        };
+        assert_rate(&stored, cores, &series.node);
+    }
+    assert!(handle.flush().await, "the flush is answered");
 }
 
 #[test]

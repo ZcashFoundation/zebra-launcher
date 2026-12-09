@@ -43,6 +43,10 @@
 //! files go ([`store::forget`]). A node still listed gets new files at the next tick, its
 //! counters from 0.
 //!
+//! [`RecMsg::Series`], from [`RecorderHandle::series`], is answered as soon as it comes,
+//! between ticks or within one: the chart series of the named nodes, of Zeal or of the
+//! computer, from the 6 h ring or a tier's files ([`Recorder::series`]).
+//!
 //! [`RecMsg::Flush`], sent by the exit path once the nodes stopped, takes a last row of every
 //! series, closes the runs that ended and Zeal's own, writes every file and syncs those the
 //! rows of the last minute went to ([`store::SeriesStore::close`]), answers and ends the
@@ -72,7 +76,7 @@ use std::{
 
 use launcher_types::{
     MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, Status,
-    history::Row,
+    history::{self, GAP_STEPS, Row, SeriesKind, Span, series_from_rows},
 };
 use tokio::sync::{oneshot, watch};
 
@@ -112,11 +116,20 @@ pub const FLUSH_WAIT: Duration = Duration::from_secs(10);
 /// files itself.
 pub const FORGET_WAIT: Duration = Duration::from_secs(10);
 
-/// The name of Zeal's own series in [`Latest`].
+/// How long [`RecorderHandle::series`] waits for the Recorder.
+pub const SERIES_WAIT: Duration = Duration::from_secs(10);
+
+/// The name of Zeal's own series in [`Latest`] and [`RecorderHandle::series`].
 pub const ZEAL: &str = "zeal";
 
-/// The name of the computer's series in [`Latest`].
+/// The name of the computer's series in [`Latest`] and [`RecorderHandle::series`].
 pub const MACHINE: &str = "machine";
+
+/// What a chart's legend calls Zeal's series.
+const ZEAL_LABEL: &str = "Zeal";
+
+/// What a chart's legend calls the computer's series.
+const MACHINE_LABEL: &str = "Whole computer";
 
 /// Whose memory a [`MemoryReading`] is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +179,18 @@ pub enum RecMsg {
     /// Zeal is exiting: take a last row, close what ended, write every file and sync those of
     /// the last minute, answer, and stop.
     Flush(oneshot::Sender<()>),
+    /// Chart series asked for ([`RecorderHandle::series`]), answered as soon as it comes.
+    Series(SeriesQuery),
+}
+
+/// A request for chart series: [`Recorder::series`]'s arguments and where to answer.
+#[derive(Debug)]
+pub struct SeriesQuery {
+    pub names: Vec<String>,
+    pub kind: SeriesKind,
+    pub span: Span,
+    pub since: Option<u64>,
+    pub reply: oneshot::Sender<Vec<history::Series>>,
 }
 
 /// The sending half of the Recorder's channel. Cheap to clone; sending never blocks.
@@ -199,6 +224,8 @@ pub async fn forget(
 pub struct NodeFeed {
     /// The node's id, which names its series in [`Latest`] and in the hub's messages.
     pub id: NodeId,
+    /// The name people see, which its chart series carries for a legend.
+    pub name: String,
     /// Its history's files, in its data folder: what tells one series from another.
     pub files: SeriesFiles,
     /// Its chain state folder, which the Recorder sizes.
@@ -226,6 +253,7 @@ impl NodeFeed {
     pub fn of(node: &NodeHandle) -> Self {
         Self {
             id: node.id.clone(),
+            name: node.watch_spec().borrow().name.clone(),
             files: SeriesFiles::node(&node.paths),
             state: node.state_dir(),
             probe: node.supervisor.watch_probe(),
@@ -369,6 +397,28 @@ impl RecorderHandle {
     /// Has the Recorder forget a node's history: see [`forget`].
     pub async fn forget(&self, files: SeriesFiles) -> Option<Result<(), (PathBuf, io::Error)>> {
         forget(&self.tx, files).await
+    }
+
+    /// The chart series of `nodes` from the stored history, as [`Recorder::series`] builds
+    /// them, answered by the Recorder's thread over a oneshot as soon as the message comes.
+    /// `None` when it does not answer within [`SERIES_WAIT`]: it ended, or its disk stalls.
+    pub async fn series(
+        &self,
+        nodes: Vec<String>,
+        kind: SeriesKind,
+        span: Span,
+        since: Option<u64>,
+    ) -> Option<Vec<history::Series>> {
+        let (reply, answer) = oneshot::channel();
+        let query = SeriesQuery {
+            names: nodes,
+            kind,
+            span,
+            since,
+            reply,
+        };
+        self.tx.send(RecMsg::Series(query)).ok()?;
+        tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 }
 
@@ -549,6 +599,7 @@ impl Recorder {
                 RecMsg::Forget { files, done } => {
                     let _ = done.send(self.forget(&files));
                 }
+                RecMsg::Series(query) => self.answer(query),
             }
         }
 
@@ -715,14 +766,71 @@ impl Recorder {
         }
     }
 
-    /// Takes a message: a flush is noted, a forget done at once, the rest kept for the tick.
+    /// Takes a message: a flush is noted, a forget done and series answered at once, the rest
+    /// kept for the tick.
     fn receive(&mut self, message: RecMsg) {
         match message {
             RecMsg::Flush(done) => self.flushes.push(done),
             RecMsg::Forget { files, done } => {
                 let _ = done.send(self.forget(&files));
             }
+            RecMsg::Series(query) => self.answer(query),
             message => self.pending.push(message),
+        }
+    }
+
+    /// The chart series of `names`, each a node's id, [`ZEAL`] or [`MACHINE`]; a name with no
+    /// series gets none. [`series_from_rows`] builds each from the rows `span` reads: the 6 h
+    /// ring for 1 and 6 hours, the 1-minute tier for 1 and 7 days, and the 10-minute tier for
+    /// 30 days and all, with the tier's rows not written yet. The span reaches back from the
+    /// last tick. With `since`, only the points of rows taken after it, the first rate counted
+    /// from the row before them.
+    pub fn series(
+        &self,
+        names: &[String],
+        kind: SeriesKind,
+        span: Span,
+        since: Option<u64>,
+    ) -> Vec<history::Series> {
+        let now = match self.latest.borrow().at {
+            // Before the first tick.
+            0 => unix(SystemTime::now()),
+            at => at,
+        };
+        let step = span.step_secs();
+        let after = since.max(span.secs().map(|secs| now.saturating_sub(secs)));
+        // From the row before the first point, as far back as it can still be joined to it.
+        let from = after.map_or(0, |after| {
+            after.saturating_sub(step.saturating_mul(GAP_STEPS))
+        });
+        names
+            .iter()
+            .filter_map(|name| {
+                let (series, label) = match name.as_str() {
+                    ZEAL => (&self.zeal.series, ZEAL_LABEL.to_owned()),
+                    MACHINE => (&self.machine.series, MACHINE_LABEL.to_owned()),
+                    id => self
+                        .nodes
+                        .iter()
+                        .find(|node| node.feed.id.as_str() == id)
+                        .map(|node| (&node.series, node.feed.name.clone()))?,
+                };
+                Some(history::Series {
+                    node: name.clone(),
+                    name: label,
+                    x_is_height: kind.x_is_height(),
+                    points: series_from_rows(&series.rows(span, from), kind, step, after),
+                })
+            })
+            .collect()
+    }
+
+    /// Answers a request for series, unless its asker stopped waiting.
+    fn answer(&self, query: SeriesQuery) {
+        if !query.reply.is_closed() {
+            let series = self.series(&query.names, query.kind, query.span, query.since);
+            // The asker may stop waiting meanwhile.
+            let _ = query.reply.send(series);
         }
     }
 
