@@ -71,8 +71,9 @@ impl StartupError {
 
 /// Builds and runs the app. Returns when the app exits.
 pub fn run() {
-    // Whether the window is shown, for the ticks and the herd events. Managed from the start:
-    // `set_ui_visible` and the window's hides and shows reach it whether startup succeeded or not.
+    // Whether the window is shown, for the ticks, the herd events and the log channels. Managed
+    // from the start: `set_ui_visible` and the window's hides and shows reach it whether startup
+    // succeeded or not.
     let visibility = Visibility::default();
     let app = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.

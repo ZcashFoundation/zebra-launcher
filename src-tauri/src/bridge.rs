@@ -163,10 +163,11 @@ async fn forward_watch<R: Runtime, T: Clone + Serialize>(
 }
 
 /// Sends the subscription's history, then live lines in batches, to
-/// `channel` until the supervisor ends or `turn` is no longer current (a newer
-/// subscription replaced this one, or the UI shows no node's log). While
+/// `channel` until the supervisor ends. Once `turn` is no longer current (a
+/// newer subscription replaced this one, or the UI shows no node's log), it
+/// ends at its next send or when its feed closes, as [`pump_logs`] does. While
 /// `visible` says the window is hidden it sends nothing, and once it is shown,
-/// one gap marker for what it held back ([`pump_logs`]).
+/// one gap marker for what it held back.
 pub fn forward_logs(
     subscription: LogSubscription,
     visible: watch::Receiver<bool>,
