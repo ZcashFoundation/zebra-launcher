@@ -1,23 +1,27 @@
 //! A size-rotated copy of zebrad's output on disk, for support after a crash.
 //!
-//! Writes happen on a dedicated thread. The supervisor never blocks on disk:
-//! when the channel to the writer is full, lines are dropped and counted, and
-//! the next line that fits carries a `[launcher] N lines dropped` marker. A
-//! write that fails is reported to the log once per streak of failures
-//! ([`FailureStreak`]), not once per line. [`LogFileWriter::close`] waits
-//! until the queued lines are on disk.
+//! Writes happen on a dedicated thread, through a [`BUFFER`]-byte buffer.
+//! When the queue to the thread empties, the buffer goes to disk if
+//! [`FLUSH_EVERY`] has passed since it last did, and otherwise once it has:
+//! about one write a second, however much zebrad logs. A rotation writes the
+//! buffer out first. The supervisor never blocks on disk: the queue holds at
+//! most [`QUEUE_BYTES`] of lines, and a line that would take it past that is
+//! dropped and counted; the next line that fits carries a
+//! `[launcher] N lines dropped` marker. A write that fails is reported to the
+//! log once per streak of failures ([`FailureStreak`]), not once per line.
+//! [`LogFileWriter::close`] waits until the queued lines are on disk.
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, SyncSender, TrySendError},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use launcher_types::LogStream;
@@ -47,14 +51,28 @@ impl RotatingLogConfig {
     }
 }
 
+/// The writer thread's buffer in front of the file.
+const BUFFER: usize = 64 * 1024;
+
+/// The longest a line waits in the buffer, and the shortest time between two
+/// flushes while lines keep coming.
+const FLUSH_EVERY: Duration = Duration::from_secs(1);
+
+/// The most bytes of lines queued for the writer thread.
+const QUEUE_BYTES: usize = 1024 * 1024;
+
 /// How long [`LogFileWriter::close`] waits for the writer thread.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 /// Sends lines to the writer thread.
 #[derive(Debug)]
 pub struct LogFileWriter {
-    tx: SyncSender<Vec<u8>>,
-    dropped: Arc<AtomicU64>,
+    tx: Sender<Vec<u8>>,
+    /// The bytes of the lines sent that the writer thread has not taken yet,
+    /// at most `limit`.
+    queued: Arc<AtomicUsize>,
+    limit: usize,
+    dropped: AtomicU64,
     /// Closed by the writer thread when it ends, after its last write and
     /// with the file closed.
     ended: oneshot::Receiver<()>,
@@ -64,20 +82,27 @@ impl LogFileWriter {
     /// Opens (or creates) the log file and starts the writer thread, which
     /// logs to the current subscriber in `span`, resolved here.
     pub fn spawn(config: RotatingLogConfig, span: LogSpan) -> io::Result<Self> {
-        Self::spawn_with(config, span, 4096, || {})
+        Self::spawn_with(config, span, QUEUE_BYTES, Files, || {})
     }
 
-    /// [`Self::spawn`] with a queue of `capacity` lines, running `before`
-    /// on the writer thread before it takes the first line (tests hold the
-    /// writer there).
-    fn spawn_with(
+    /// [`Self::spawn`] with a queue of at most `limit` bytes and the files
+    /// `append` opens, running `before` on the writer thread before it takes
+    /// the first line (tests hold the writer there).
+    fn spawn_with<A>(
         config: RotatingLogConfig,
         span: LogSpan,
-        capacity: usize,
+        limit: usize,
+        append: A,
         before: impl FnOnce() + Send + 'static,
-    ) -> io::Result<Self> {
-        let mut file = RotatingFile::open(config)?;
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
+    ) -> io::Result<Self>
+    where
+        A: Append + Send + 'static,
+        A::Sink: Send,
+    {
+        let mut file = RotatingFile::open_with(config, append)?;
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let taken = Arc::clone(&queued);
         let (end, ended) = oneshot::channel();
         let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
         let mut span = span.here();
@@ -87,14 +112,46 @@ impl LogFileWriter {
                 let _dispatch = tracing::dispatcher::set_default(&dispatch);
                 before();
                 let mut failures = FailureStreak::default();
-                // The loop ends when every sender is dropped.
-                while let Ok(line) = rx.recv() {
-                    let written = file.write_line(&line);
+                // Never at first, so that a first line goes to disk at once.
+                let mut flushed_at: Option<Instant> = None;
+                let mut buffered = false;
+                loop {
+                    let next = if buffered {
+                        // Lines join the buffer until FLUSH_EVERY after the
+                        // last flush; from then on it is flushed as soon as
+                        // the queue is empty.
+                        let wait = flushed_at.map_or(Duration::ZERO, |at| {
+                            FLUSH_EVERY.saturating_sub(at.elapsed())
+                        });
+                        rx.recv_timeout(wait)
+                    } else {
+                        rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    };
                     // The span as it is now: a renamed node's lines name its new id.
-                    let _span = span.get().enter();
-                    failures.observe(written);
+                    match next {
+                        Ok(line) => {
+                            let written = file.write_line(&line);
+                            taken.fetch_sub(line.len(), Ordering::Relaxed);
+                            buffered = true;
+                            let _span = span.get().enter();
+                            failures.observe(written);
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            let flushed = file.flush();
+                            flushed_at = Some(Instant::now());
+                            buffered = false;
+                            let _span = span.get().enter();
+                            failures.flushed(flushed);
+                        }
+                        // Every sender is gone and the queue is empty.
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
                 }
-                let _ = file.flush();
+                let flushed = file.flush();
+                {
+                    let _span = span.get().enter();
+                    failures.flushed(flushed);
+                }
                 // The file is closed before `close` returns: Windows keeps a
                 // folder with an open file in it. A panic drops `end` too.
                 drop(file);
@@ -102,7 +159,9 @@ impl LogFileWriter {
             })?;
         Ok(Self {
             tx,
-            dropped: Arc::new(AtomicU64::new(0)),
+            queued,
+            limit,
+            dropped: AtomicU64::new(0),
             ended,
         })
     }
@@ -138,13 +197,27 @@ impl LogFileWriter {
         bytes.extend_from_slice(prefix.as_bytes());
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
-        match self.tx.try_send(bytes) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
-                // This line joins the gap; the marker waits for the next one.
-                self.dropped
-                    .fetch_add(dropped.saturating_add(1), Ordering::Relaxed);
-            }
+        let len = bytes.len();
+        // Room in the queue, taken here and given back by the writer thread
+        // when it takes the line.
+        let room = self
+            .queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+                queued.checked_add(len).filter(|total| *total <= self.limit)
+            });
+        let sent = room.is_ok()
+            && match self.tx.send(bytes) {
+                Ok(()) => true,
+                Err(_) => {
+                    // The writer thread is gone (it panicked): it takes nothing back.
+                    self.queued.fetch_sub(len, Ordering::Relaxed);
+                    false
+                }
+            };
+        if !sent {
+            // This line joins the gap; the marker waits for the next one.
+            self.dropped
+                .fetch_add(dropped.saturating_add(1), Ordering::Relaxed);
         }
     }
 
@@ -167,9 +240,11 @@ struct FailureStreak {
 }
 
 impl FailureStreak {
+    /// Notes how writing a line went.
     fn observe(&mut self, written: io::Result<Written>) {
         match written {
-            Ok(Written::Plain) => self.writes = false,
+            // Only in the buffer: its flush tells whether it reached the disk.
+            Ok(Written::Plain) => {}
             Ok(Written::Rotated) => {
                 self.writes = false;
                 self.rotations = false;
@@ -184,15 +259,25 @@ impl FailureStreak {
                     );
                 }
             }
-            Err(err) => {
-                if !self.writes {
-                    self.writes = true;
-                    tracing::warn!(
-                        ?err,
-                        "could not write to the zebrad log file; later failures are not reported until a write succeeds"
-                    );
-                }
-            }
+            Err(err) => self.write_failed(err),
+        }
+    }
+
+    /// Notes how a flush of the buffer went.
+    fn flushed(&mut self, flushed: io::Result<()>) {
+        match flushed {
+            Ok(()) => self.writes = false,
+            Err(err) => self.write_failed(err),
+        }
+    }
+
+    fn write_failed(&mut self, err: io::Error) {
+        if !self.writes {
+            self.writes = true;
+            tracing::warn!(
+                ?err,
+                "could not write to the zebrad log file; later failures are not reported until a write succeeds"
+            );
         }
     }
 }
@@ -200,32 +285,66 @@ impl FailureStreak {
 /// How a line got to disk.
 #[derive(Debug)]
 enum Written {
-    /// Appended to the current file.
+    /// Appended to the current file, in its buffer.
     Plain,
-    /// Appended after the file was rotated.
+    /// Appended after the file was rotated, which flushed the buffer first.
     Rotated,
     /// Appended to the current file, emptied in place because rotating it
     /// failed with this error; rotation is tried again at the next limit.
     Truncated(io::Error),
 }
 
-struct RotatingFile {
+/// Opens the current file to append to: [`Files`] opens it on disk, a test
+/// one that counts its writes.
+trait Append {
+    /// What the buffer writes to.
+    type Sink: Write;
+
+    /// Opens `path` to append to, creating it.
+    fn append(&self, path: &Path) -> io::Result<Self::Sink>;
+}
+
+/// The files on disk.
+#[derive(Debug)]
+struct Files;
+
+impl Append for Files {
+    type Sink = File;
+
+    fn append(&self, path: &Path) -> io::Result<File> {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
+}
+
+struct RotatingFile<A: Append = Files> {
     config: RotatingLogConfig,
-    file: File,
+    append: A,
+    /// The current file, behind the buffer.
+    out: BufWriter<A::Sink>,
+    /// The current file's size, with the bytes still in the buffer.
     size: u64,
 }
 
-impl RotatingFile {
-    fn open(config: RotatingLogConfig) -> io::Result<Self> {
+impl<A: Append> RotatingFile<A> {
+    fn open_with(config: RotatingLogConfig, append: A) -> io::Result<Self> {
         if let Some(parent) = config.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&config.path)?;
-        let size = file.metadata()?.len();
-        Ok(Self { config, file, size })
+        let out = BufWriter::with_capacity(BUFFER, append.append(&config.path)?);
+        let size = fs::metadata(&config.path)?.len();
+        Ok(Self {
+            config,
+            append,
+            out,
+            size,
+        })
+    }
+
+    /// Opens the current file again, behind a new buffer. Only after a
+    /// flush: the old buffer is dropped.
+    fn reopen(&mut self) -> io::Result<()> {
+        self.out = BufWriter::with_capacity(BUFFER, self.append.append(&self.config.path)?);
+        Ok(())
     }
 
     /// Appends `line`, rotating first when it would not fit. Nothing is
@@ -252,13 +371,13 @@ impl RotatingFile {
                 },
             };
         }
-        self.file.write_all(line)?;
+        self.out.write_all(line)?;
         self.size += len;
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        self.out.flush()
     }
 
     fn rotate(&mut self) -> io::Result<()> {
@@ -276,7 +395,8 @@ impl RotatingFile {
     /// already taken are then undone, newest first, so a failed rotation
     /// loses no history and the caller empties the current file in place.
     fn rotate_with(&mut self, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
-        self.file.flush()?;
+        // The buffered lines belong to the file being rotated.
+        self.out.flush()?;
         let keep = self.config.keep;
         if keep == 0 {
             // Removing and reopening the open file fails on Windows without
@@ -321,7 +441,7 @@ impl RotatingFile {
         // Only now is the oldest file no longer needed. One left behind by a
         // Zeal killed halfway through a rotation goes too.
         let _ = fs::remove_file(&oldest);
-        self.file = OpenOptions::new().create(true).append(true).open(path)?;
+        self.reopen()?;
         self.size = 0;
         Ok(())
     }
@@ -333,14 +453,13 @@ impl RotatingFile {
     /// denied). A second, write handle truncates the file; the append handle
     /// is then reopened so the next line starts at the new end.
     fn truncate(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        let path = &self.config.path;
+        self.out.flush()?;
         OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
-            .open(path)?;
-        self.file = OpenOptions::new().create(true).append(true).open(path)?;
+            .open(&self.config.path)?;
+        self.reopen()?;
         self.size = 0;
         Ok(())
     }
@@ -368,6 +487,55 @@ mod tests {
     use std::{cell::Cell, fmt};
 
     use super::*;
+
+    impl RotatingFile {
+        fn open(config: RotatingLogConfig) -> io::Result<Self> {
+            Self::open_with(config, Files)
+        }
+    }
+
+    /// Files that count the writes made to them, through every reopen.
+    struct Counted(Arc<AtomicUsize>);
+
+    struct CountedFile {
+        file: File,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl Write for CountedFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.file.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.file.flush()
+        }
+    }
+
+    impl Append for Counted {
+        type Sink = CountedFile;
+
+        fn append(&self, path: &Path) -> io::Result<CountedFile> {
+            Ok(CountedFile {
+                file: Files.append(path)?,
+                writes: Arc::clone(&self.0),
+            })
+        }
+    }
+
+    /// Waits, at most 5 s, until the file at `path` holds `expected`.
+    fn read_until(path: &Path, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let content = fs::read_to_string(path).unwrap_or_default();
+            if content == expected {
+                return;
+            }
+            assert!(Instant::now() < deadline, "log file content: {content:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn rotates_when_the_size_limit_is_reached() {
@@ -719,11 +887,16 @@ mod tests {
                 .expect("open append")
         };
         let mut failures = FailureStreak::default();
+        // A line reaches the file when the buffer is flushed.
+        let mut write = |file: &mut RotatingFile| {
+            failures.observe(file.write_line(b"line\n"));
+            failures.flushed(file.flush());
+        };
 
-        file.file = read_only();
+        file.out = BufWriter::new(read_only());
         let warned = warnings(|| {
             for _ in 0..5 {
-                failures.observe(file.write_line(b"line\n"));
+                write(&mut file);
             }
         });
         assert_eq!(warned.len(), 1, "{warned:?}");
@@ -733,13 +906,13 @@ mod tests {
         );
 
         // A successful write ends the streak; the next failure is reported again.
-        file.file = append();
-        let warned = warnings(|| failures.observe(file.write_line(b"line\n")));
+        file.out = BufWriter::new(append());
+        let warned = warnings(|| write(&mut file));
         assert!(warned.is_empty(), "{warned:?}");
-        file.file = read_only();
+        file.out = BufWriter::new(read_only());
         let warned = warnings(|| {
             for _ in 0..3 {
-                failures.observe(file.write_line(b"line\n"));
+                write(&mut file);
             }
         });
         assert_eq!(warned.len(), 1, "{warned:?}");
@@ -790,44 +963,114 @@ mod tests {
         assert_eq!(warned.len(), 1, "{warned:?}");
     }
 
-    /// Lines dropped because the writer could not keep up leave a marker in
-    /// the file, where the gap is, so the file does not look continuous.
+    /// Lines that would take the queue past its limit in bytes, because the
+    /// writer could not keep up, are dropped and leave a marker in the file,
+    /// where the gap is, so the file does not look continuous.
     #[test]
-    fn dropped_lines_are_marked_in_the_file() {
+    fn queued_bytes_over_the_limit_are_dropped_and_marked() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
         let (open_gate, gate) = mpsc::channel::<()>();
-        // Room for one line, and the writer waits for the gate: the first
-        // line is queued and the other nine are dropped.
-        let writer = LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 1, move || {
-            let _ = gate.recv();
-        })
-        .expect("spawn");
+        // Room for 64 bytes, and the writer waits for the gate: two 30-byte
+        // lines are queued and the other eight are dropped.
+        let writer =
+            LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 64, Files, move || {
+                let _ = gate.recv();
+            })
+            .expect("spawn");
+        let line = |i: usize| format!("line {i:02} {}", "x".repeat(21));
         for i in 0..10 {
-            writer.write_line(LogStream::Stdout, &format!("line {i}"));
+            writer.write_line(LogStream::Stdout, &line(i));
         }
-        assert_eq!(writer.dropped(), 9);
+        assert_eq!(writer.dropped(), 8);
         open_gate.send(()).expect("open the gate");
-        // Once the queued line is on disk, the queue is empty again.
-        let read_until = |expected: &str| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                let content = fs::read_to_string(&config.path).unwrap_or_default();
-                if content == expected {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "log file content: {content:?}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        };
-        read_until("line 0\n");
+        // Once the queued lines are on disk, the queue is empty again.
+        let queued = format!("{}\n{}\n", line(0), line(1));
+        read_until(&config.path, &queued);
         writer.write_line(LogStream::Stdout, "after");
         assert_eq!(writer.dropped(), 0, "the marker went out with the line");
         drop(writer);
-        read_until("line 0\n[launcher] 9 lines dropped\nafter\n");
+        read_until(
+            &config.path,
+            &format!("{queued}[launcher] 8 lines dropped\nafter\n"),
+        );
+    }
+
+    /// A line waits in the buffer for about a second at most: lines that
+    /// keep coming reach the file while they do, the last within a second of
+    /// being written, and the file gets about one write a second.
+    #[test]
+    fn lines_reach_the_file_within_a_second_of_the_last_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counted = Counted(Arc::clone(&writes));
+        let writer = LogFileWriter::spawn_with(
+            config.clone(),
+            LogSpan::Current,
+            QUEUE_BYTES,
+            counted,
+            || {},
+        )
+        .expect("spawn");
+        let lines = |n: usize| -> String { (0..n).map(|i| format!("line {i}\n")).collect() };
+        // Ten lines a second for 2.4 s: the queue is never empty for long.
+        let mut last = Instant::now();
+        for i in 0..25 {
+            if i > 0 {
+                thread::sleep(Duration::from_millis(100));
+            }
+            writer.write_line(LogStream::Stdout, &format!("line {i}"));
+            last = Instant::now();
+        }
+        let content = fs::read_to_string(&config.path).expect("read");
+        assert!(
+            content.starts_with(&lines(10)),
+            "the first second's lines are on disk: {content:?}"
+        );
+        read_until(&config.path, &lines(25));
+        let waited = last.elapsed();
+        assert!(
+            waited <= FLUSH_EVERY + Duration::from_millis(500),
+            "the last line waited {waited:?}"
+        );
+        // At once for the first line, then a second apart: at 0, 1, 2 and 3 s.
+        let writes = writes.load(Ordering::Relaxed);
+        assert!(writes <= 4, "25 lines over 2.4 s took {writes} writes");
+        drop(writer);
+    }
+
+    /// A burst is written in buffer-sized writes, not one write per line.
+    #[test]
+    fn a_burst_of_lines_is_written_in_few_writes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counted = Counted(Arc::clone(&writes));
+        let (open_gate, gate) = mpsc::channel::<()>();
+        let writer = LogFileWriter::spawn_with(
+            config.clone(),
+            LogSpan::Current,
+            QUEUE_BYTES,
+            counted,
+            move || {
+                let _ = gate.recv();
+            },
+        )
+        .expect("spawn");
+        // 1,000 lines of 100 bytes queued while the writer waits: 100 KB.
+        let line = |i: usize| format!("line {i:04} {}", "x".repeat(89));
+        for i in 0..1000 {
+            writer.write_line(LogStream::Stdout, &line(i));
+        }
+        assert_eq!(writer.dropped(), 0);
+        open_gate.send(()).expect("open the gate");
+        let expected: String = (0..1000).map(|i| format!("{}\n", line(i))).collect();
+        read_until(&config.path, &expected);
+        // One write when the 64 KiB buffer fills, one when the queue empties.
+        let writes = writes.load(Ordering::Relaxed);
+        assert!(writes <= 3, "1,000 lines took {writes} writes");
+        drop(writer);
     }
 
     /// Closing waits for the writer thread: once it returns, every line
@@ -838,16 +1081,22 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
         let (open_gate, gate) = mpsc::channel::<()>();
-        let writer = LogFileWriter::spawn_with(config.clone(), LogSpan::Current, 4096, move || {
-            let _ = gate.recv();
-        })
+        let writer = LogFileWriter::spawn_with(
+            config.clone(),
+            LogSpan::Current,
+            QUEUE_BYTES,
+            Files,
+            move || {
+                let _ = gate.recv();
+            },
+        )
         .expect("spawn");
         for i in 0..100 {
             writer.write_line(LogStream::Stdout, &format!("line {i}"));
         }
         // The writer takes its first line only after the close has begun.
         let opener = thread::spawn(move || {
-            thread::sleep(std::time::Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
             let _ = open_gate.send(());
         });
         writer.close().await;
@@ -862,10 +1111,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = RotatingLogConfig::new(dir.path().join("zebrad.log"));
         let (_gate_open, gate) = mpsc::channel::<()>();
-        let writer = LogFileWriter::spawn_with(config, LogSpan::Current, 4096, move || {
-            let _ = gate.recv();
-        })
-        .expect("spawn");
+        let writer =
+            LogFileWriter::spawn_with(config, LogSpan::Current, QUEUE_BYTES, Files, move || {
+                let _ = gate.recv();
+            })
+            .expect("spawn");
         writer.write_line(LogStream::Stdout, "never written while the test runs");
         let started = tokio::time::Instant::now();
         writer.close().await;
