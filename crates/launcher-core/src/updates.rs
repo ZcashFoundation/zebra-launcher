@@ -29,7 +29,7 @@ use std::{
 pub use launcher_types::EOS_WARNING_WINDOW;
 use launcher_types::{
     EosInfo, ExitClass, NodeId, NodeProgram, NodeStats, Phase, RecoveryAction, StaleProcessInfo,
-    Status, UpdateHealthFailure, UpdateMode, ZebradChannel,
+    Status, StopReport, UpdateHealthFailure, UpdateMode, ZebradChannel,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
@@ -478,9 +478,11 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 /// failure of the update: the gate waits for the user to resolve it, and the
 /// time limit restarts once it is gone. If it is still there at the limit,
 /// the failure names it and offers only the logs. Neither is a stop the user
-/// asks for during the check (`Status::last_stop` changes and zebrad is
-/// `Stopped`), which may also precede the node's removal: the check ends
-/// there, with nothing left to check.
+/// asks for during the check (`Status::last_stop` changes with an exit the
+/// stop asked for, and zebrad is `Stopped`), which may also precede the node's
+/// removal: a node still stopped that way when the time is up, or removed,
+/// passes. A restart passes through that stop too, so a node started again is
+/// still checked, within the same time limit.
 ///
 /// A launcher still on the old version means the install did not complete
 /// (the marker is written right before it): that is reported with the logs
@@ -554,11 +556,10 @@ async fn health_gate_inner(
             let status = status.borrow_and_update();
             match &status.phase {
                 Phase::Running if status.rpc_addr.is_some() => running_with_rpc = true,
-                // Stopped (or then removed) by the user during the check: not
-                // the update's doing, and nothing left to check.
-                Phase::Stopped if status.last_stop != stop_before => {
-                    tracing::info!("zebrad was stopped during the post-update check");
-                    return Ok(());
+                // Stopped by the user during the check, which a restart also passes through:
+                // decided when the time is up or the node is removed.
+                Phase::Stopped if user_stopped(&status, stop_before.as_ref()) => {
+                    running_with_rpc = false
                 }
                 // zebrad exited 0 by itself, which the supervisor does not restart: it will not
                 // come up.
@@ -635,6 +636,11 @@ async fn health_gate_inner(
         }
         tokio::select! {
             changed = status.changed() => if changed.is_err() {
+                // A removal ends the node's supervisor, which closes its status.
+                if user_stopped(&status.borrow(), stop_before.as_ref()) {
+                    tracing::info!("zebrad was stopped and removed during the post-update check");
+                    return Ok(());
+                }
                 return Err(fail(
                     "The zebrad supervisor stopped before zebrad was running.".to_string(),
                 ));
@@ -648,6 +654,10 @@ async fn health_gate_inner(
                 stats_open = changed.is_ok();
             },
             () = tokio::time::sleep_until(deadline) => {
+                if user_stopped(&status.borrow(), stop_before.as_ref()) {
+                    tracing::info!("zebrad was stopped during the post-update check");
+                    return Ok(());
+                }
                 return Err(match &stale {
                     Some(stale) => health_failure(
                         pending,
@@ -674,6 +684,15 @@ async fn health_gate_inner(
             }
         }
     }
+}
+
+/// Whether zebrad is `Stopped` by a stop the user asked for during the post-update check: a
+/// stop recorded since `stop_before`, the one when the check began, that also ended the last
+/// run. A run that zebrad ended by itself after such a stop records no stop of its own.
+fn user_stopped(status: &Status, stop_before: Option<&StopReport>) -> bool {
+    matches!(status.phase, Phase::Stopped)
+        && status.last_stop.as_ref() != stop_before
+        && status.last_exit.as_ref().is_some_and(|exit| exit.requested)
 }
 
 fn versions_match(a: &str, b: &str) -> bool {
@@ -1265,6 +1284,105 @@ mod tests {
         .expect("in time");
         let failure = result.expect_err("times out");
         assert!(failure.message.contains("5 minutes"), "{}", failure.message);
+    }
+
+    /// A restart (the Restart command, or a config save) stops the node and starts it again,
+    /// passing through `Stopped` with a new stop recorded: the node is still checked, within
+    /// the time limit the check began with.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_the_user_restarts_during_the_check_is_still_checked() {
+        let (tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let began = Instant::now();
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tx.send_replace(Status {
+            phase: Phase::Stopping,
+            ..Status::default()
+        });
+        tokio::task::yield_now().await;
+        tx.send_replace(stopped_by_the_user());
+        tokio::task::yield_now().await;
+        // Started again, and stuck before Running.
+        tx.send_replace(Status {
+            phase: Phase::Starting,
+            ..stopped_by_the_user()
+        });
+        let failure = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+            .await
+            .expect("in time")
+            .expect("join")
+            .expect_err("never Running");
+        assert!(
+            failure
+                .message
+                .contains("did not reach Running with RPC within 5 minutes"),
+            "{}",
+            failure.message
+        );
+        assert!(began.elapsed() < HEALTH_GATE_TIMEOUT + Duration::from_secs(1));
+        drop(tx);
+    }
+
+    /// zebrad exits 0 by itself after a restart the user asked for: the stop recorded is the
+    /// user's, but the exit is not, so the check fails at once.
+    #[tokio::test(start_paused = true)]
+    async fn zebrad_stopping_by_itself_after_a_restart_fails_the_check_at_once() {
+        let (tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tx.send_replace(stopped_by_the_user());
+        tokio::task::yield_now().await;
+        tx.send_replace(Status {
+            phase: Phase::Starting,
+            ..stopped_by_the_user()
+        });
+        tokio::task::yield_now().await;
+        let restarted = stopped_by_the_user();
+        tx.send_replace(Status {
+            last_exit: Some(launcher_types::ExitInfo {
+                code: Some(0),
+                class: ExitClass::Clean,
+                detail: None,
+                at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_060),
+                requested: false,
+            }),
+            ..restarted
+        });
+        let failure = tokio::time::timeout(T, gate)
+            .await
+            .expect("decided without waiting for the time limit")
+            .expect("join")
+            .expect_err("zebrad is not running");
+        assert!(
+            failure.message.contains("stopped after the update (Clean)"),
+            "{}",
+            failure.message
+        );
+        drop(tx);
     }
 
     /// zebrad exits 0 by itself (at its configured stop height, or on a `SIGTERM` from outside

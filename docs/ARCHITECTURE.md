@@ -955,7 +955,9 @@ when the update did not complete), and recovery hints:
 A stale zebrad from an earlier launcher run is not an update failure: the gate's start
 (and the restart after a failed install) emits `stale_process` like the start at launch,
 the gate waits for the user to resolve it, and the 5 minutes start again once it is gone.
-Nor is a node the user stops during the check, or stops and removes: its check ends there.
+Nor is a node the user stops during the check and leaves stopped until the 5 minutes are
+up, or stops and removes. A restart (Restart, or a saved configuration) passes through
+that stop, so a node started again is still checked within the same 5 minutes.
 When the update did not complete, the nodes that ran are still started again unless they
 start at launch.
 
