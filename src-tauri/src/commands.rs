@@ -602,29 +602,14 @@ pub async fn delete_legacy_state(state: State<'_, AppState>) -> Result<u64, Stri
     .await?
 }
 
-/// Deletes the node's chain state (config, logs and the RPC cookie stay) and
-/// returns the bytes freed. Only while the node is stopped; the UI asks for
-/// confirmation first.
-///
-/// The state is not walked just to count it: the bytes come from a size
-/// measured earlier this session ([`AppState::sizes`]), and are 0 when none
-/// was, which the UI should show as "unknown".
+/// Deletes the node's chain state and returns the bytes freed
+/// ([`launcher_core::registry::RegistryHandle::delete_data`]). Only while the
+/// node is stopped; the UI asks for confirmation first.
 #[tauri::command]
 pub async fn delete_node_data(state: State<'_, AppState>, node: NodeId) -> Result<u64, String> {
-    let handle = state.node(&node)?;
-    let _data = handle.gates.data_change_permit()?;
-    let roots = handle.data_roots();
-    let dir = handle.state_dir();
-    let sizes = state.sizes.clone();
-    on_node(
-        &node,
-        blocking(move || {
-            let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-            firstrun::delete_node_data(&dir, &roots, &sizes)
-        }),
-    )
-    .await?
-    .map_err(message)
+    on_node(&node, state.registry.delete_data(&node))
+        .await
+        .map_err(message)
 }
 
 /// The diagnostics text for a bug report ([`diagnostics::bundle`]): versions,

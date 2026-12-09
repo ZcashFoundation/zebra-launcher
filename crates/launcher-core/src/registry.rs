@@ -489,6 +489,8 @@ pub struct RegistryHandle {
     links: LinkCheck,
     hub: HubHandle,
     spawner: Spawner,
+    /// The sizes measured this session ([`RegistryConfig::sizes`]).
+    sizes: Arc<SizeCache>,
     /// Bumped by every log subscription, to any node, and when the window shows no node's
     /// log ([`RegistryHandle::new_log_subscription`]); a watch, so a replaced forwarder hears
     /// of it at once ([`LogTurn::replaced`]).
@@ -639,6 +641,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         links: LinkCheck::new(&actor.config),
         hub: actor.hub.clone(),
         spawner: actor.spawner.clone(),
+        sizes: actor.config.sizes.clone(),
         log_generation: Arc::new(watch::Sender::new(0)),
     };
     tokio::spawn(actor.run());
@@ -922,6 +925,30 @@ impl RegistryHandle {
             reply,
         })
         .await
+    }
+
+    /// Deletes the node's chain state with [`firstrun::delete_node_data`]'s
+    /// rules (its config, logs and RPC cookie stay) and returns the bytes
+    /// freed. Only while the node is stopped.
+    ///
+    /// The state is not walked just to count it: the bytes come from a size
+    /// measured earlier this session ([`RegistryConfig::sizes`]), and are 0
+    /// when none was, which the UI should show as "unknown".
+    pub async fn delete_data(&self, id: &NodeId) -> Result<u64, NodeError> {
+        let handle = self.node(id)?;
+        let _data = handle
+            .gates
+            .data_change_permit()
+            .map_err(NodeError::Failed)?;
+        let roots = handle.data_roots();
+        let dir = handle.state_dir();
+        let sizes = self.sizes.clone();
+        blocking(move || {
+            let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+            firstrun::delete_node_data(&dir, &roots, &sizes)
+        })
+        .await
+        .map_err(|err| NodeError::Failed(err.to_string()))
     }
 
     /// Stops every node that is not stopped, side by side, and remembers the

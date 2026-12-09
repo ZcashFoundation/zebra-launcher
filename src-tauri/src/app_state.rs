@@ -50,8 +50,8 @@ pub struct AppState {
     /// instead of quitting.
     pub tray_ready: Arc<AtomicBool>,
     /// The alpha.4 state size, measured once per launcher session by
-    /// `get_first_run_info` and reused by `delete_node_data` and
-    /// `delete_legacy_state`; the registry shares it for removals.
+    /// `get_first_run_info` and reused by `delete_legacy_state`; the registry
+    /// shares it for removals and `delete_node_data`.
     pub sizes: Arc<SizeCache>,
     /// Held for as long as Zeal runs, so a second Zeal refuses to start;
     /// `None` when the lock file could not be used.
