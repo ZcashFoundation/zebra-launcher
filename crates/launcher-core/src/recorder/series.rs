@@ -378,6 +378,10 @@ pub struct NodeSeries {
     rq_mark: u64,
     /// The node's newest height, the next run's start.
     last_height: Option<u32>,
+    /// The newest size of its chain state, which every row repeats until the next.
+    data: Option<u64>,
+    /// The newest sizing stopped at its entry limit, which was logged.
+    partial: bool,
     /// What the last tick borrowed.
     pub view: NodeView,
 }
@@ -392,6 +396,8 @@ impl NodeSeries {
             last_closed: None,
             rq_mark: 0,
             last_height: None,
+            data: None,
+            partial: false,
             view: NodeView::default(),
         }
     }
@@ -409,8 +415,27 @@ impl NodeSeries {
             self.last_closed = None;
             self.rq_mark = 0;
         }
+        if feed.state != self.feed.state {
+            // The size was another folder's.
+            self.data = None;
+        }
         self.series.name = feed.id.to_string();
         self.feed = feed;
+    }
+
+    /// Takes a size of the node's chain state, which the rows repeat until the next. A
+    /// partial one, from a walk that stopped at its entry limit, is a lower bound: the rows
+    /// then have none.
+    pub fn sized(&mut self, bytes: u64, partial: bool) {
+        if partial && !self.partial {
+            tracing::info!(
+                series = %self.series.name,
+                state = %self.feed.state.display(),
+                "the chain state holds more files than a sizing counts, so its size is not recorded"
+            );
+        }
+        self.partial = partial;
+        self.data = (!partial).then_some(bytes);
     }
 
     /// The row of this tick, from `view` and the hub's `closed` messages; `None` while the
@@ -623,7 +648,7 @@ impl NodeSeries {
             net_in: net_seen.then_some(total.net_in),
             net_out: net_seen.then_some(total.net_out),
             up_secs: total.up_secs,
-            data: None,
+            data: self.data,
             fds: sample.and_then(|sample| sample.descriptors),
             threads: sample.and_then(|sample| sample.threads),
             zeal_requests: total

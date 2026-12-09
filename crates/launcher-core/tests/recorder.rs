@@ -9,7 +9,7 @@
 use std::{
     fs,
     io::{self, BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -20,12 +20,13 @@ use std::{
 };
 
 use launcher_core::{
+    firstrun::{self, Measure},
     nodes::NodeSpec,
     paths::Paths,
     process::TreeProbe,
     recorder::{
         self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
-        RecorderSender, Sources, Whose, ZEAL,
+        RecorderSender, SIZE_TICKS, Sources, Whose, ZEAL,
         store::{self, RunRecord, SeriesFiles, SeriesStore, Tier},
     },
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
@@ -155,6 +156,8 @@ struct FakeNode {
     metrics: watch::Sender<Option<MetricsSnapshot>>,
     requests: Arc<AtomicU64>,
     files: SeriesFiles,
+    /// Its chain state folder.
+    state: PathBuf,
 }
 
 impl FakeNode {
@@ -170,6 +173,7 @@ impl FakeNode {
             metrics: watch::Sender::new(None),
             requests: Arc::new(AtomicU64::new(0)),
             files: SeriesFiles::node(&paths.node_folder(&id)),
+            state: paths.node_folder(&id).default_state_dir(),
         }
     }
 
@@ -177,6 +181,7 @@ impl FakeNode {
         NodeFeed {
             id: NodeId::new(NODE).expect("a valid id"),
             files: self.files.clone(),
+            state: self.state.clone(),
             probe: self.probe.subscribe(),
             status: self.status.subscribe(),
             stats: self.stats.subscribe(),
@@ -880,6 +885,124 @@ fn write_failures_are_logged_once_per_streak() {
     let warned_again = ticks(&mut recorder, 3);
     assert_eq!(warned_again.len(), 1, "{warned_again:?}");
     assert!(failing_since(&recorder).is_some());
+}
+
+/// `len` bytes that do not compress, written and synced to `path`, whose folders are made.
+fn write_incompressible(path: &Path, offset: u64, len: usize) {
+    use std::io::{Seek, SeekFrom, Write};
+    fs::create_dir_all(path.parent().expect("a folder")).expect("the folders");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .expect("the file opens");
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ offset;
+    let data: Vec<u8> = (0..len)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[0]
+        })
+        .collect();
+    file.seek(SeekFrom::Start(offset)).expect("seek");
+    file.write_all(&data).expect("write");
+    file.sync_all().expect("sync");
+}
+
+/// Each node's chain state is sized every [`SIZE_TICKS`] ticks (10 minutes), the first tick
+/// included, by the space its files take; the rows in between repeat the newest size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_data_size_is_measured_on_its_interval() {
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    // A sparse file: 64 MiB long, 64 KiB written. The size is what it takes.
+    let sst = node.state.join("v27").join("mainnet").join("000001.sst");
+    write_incompressible(&sst, MIB, 64 * 1024);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&sst)
+        .and_then(|file| file.set_len(64 * MIB))
+        .expect("64 MiB long");
+    let allocated = || firstrun::dir_size(&node.state, usize::MAX, Measure::Allocated).0;
+    let first = allocated();
+    assert!(first < 2 * MIB, "{first}");
+
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let data = |recorder: &Recorder| node_row(recorder).now.data;
+    recorder.tick_at(at(T0));
+    assert_eq!(
+        data(&recorder),
+        None,
+        "no size before the first sizing ends"
+    );
+    assert!(recorder.wait_for_sizes(LIMIT), "the first sizing ends");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(data(&recorder), Some(first), "the space the state takes");
+
+    // The state grows: the rows keep the size until the next sizing, 10 minutes after the
+    // first, and the one after it takes the new size.
+    write_incompressible(
+        &node.state.join("v27").join("mainnet").join("000002.sst"),
+        0,
+        256 * 1024,
+    );
+    let grown = allocated();
+    assert!(grown >= first + 256 * 1024, "{grown}");
+    for tick in 3..=SIZE_TICKS + 1 {
+        recorder.tick_at(at(T0 + 10 * (tick - 1)));
+        assert_eq!(data(&recorder), Some(first), "tick {tick}");
+    }
+    assert!(recorder.wait_for_sizes(LIMIT), "the second sizing ends");
+    recorder.tick_at(at(T0 + 10 * (SIZE_TICKS + 1)));
+    assert_eq!(data(&recorder), Some(grown));
+
+    // The stored rows carry the sizes too.
+    let stored: Vec<Option<u64>> = store::tier_files(&node.files.dir, Tier::TenSeconds)
+        .expect("the history folder lists")
+        .iter()
+        .flat_map(|file| store::read_rows(file).expect("the rows read"))
+        .map(|row| row.data)
+        .collect();
+    let expected: Vec<Option<u64>> = std::iter::once(None)
+        .chain(std::iter::repeat_n(
+            Some(first),
+            usize::try_from(SIZE_TICKS).expect("small"),
+        ))
+        .chain(std::iter::once(Some(grown)))
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+/// A sizing that stops at its entry limit gives a lower bound, which no row takes as the
+/// state's size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_data_size_is_not_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    for name in ["000001.sst", "000002.sst", "000003.sst"] {
+        write_incompressible(&node.state.join(name), 0, 4096);
+    }
+    let feed = node.feed();
+    let sources = Sources {
+        nodes: Box::new(move || vec![feed.clone()]),
+        zeal: watch::Sender::<Option<NodeResources>>::new(None).subscribe(),
+        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
+    };
+    let (_tx, rx) = recorder::channel();
+    let config = RecorderConfig {
+        size_limit: 2,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let mut recorder = Recorder::new(config, rx, sources);
+    recorder.tick_at(at(T0));
+    assert!(recorder.wait_for_sizes(LIMIT), "the sizing ends");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.data, None);
 }
 
 /// The variable that makes this test binary the recorder that gets killed.

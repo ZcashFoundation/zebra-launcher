@@ -170,9 +170,9 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | How much space the node's chain data takes. |
 | Unit | Bytes, decimal. |
-| Linux, macOS, Windows | zebrad: its own gauge, `zebra_state_rocksdb_total_disk_size_bytes`, which the Disk tile already shows. Other kinds (phase 7): `firstrun::dir_size` capped at `SIZE_WALK_LIMIT` (50,000 entries), shown as "at least" when the cap is hit. |
-| Cost | zebrad: none (it is on the metrics page). Other kinds: one walk in `spawn_blocking`, after a stop and at most every 15 minutes while running, cached per node with its time. |
-| Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. A running zebrad's folder is never walked: a Mainnet state holds about 16,000 SST files (estimate). |
+| Linux, macOS, Windows | The Disk tile: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty. |
+| Cost | The gauge: none (it is on the metrics page). `d`: one walk of every node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, on Tokio's blocking pool; a walk still running skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
+| Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. `d` is up to 10 minutes old, and empty until the first walk ends. |
 
 ## Process trees
 
@@ -372,7 +372,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`). `series.rs`: each series' rows, rings and runs. `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, and the readers `read_rows`, `tier_files`, `newest_row` and `recent_rows`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) and the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`). `series.rs`: each series' rows, rings and runs. `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`), `prune`, and the readers `read_rows`, `tier_files`, `newest_row` and `recent_rows`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -787,8 +787,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      names a run. `m`, `f` and `th` come from the live run's sample, and `mx` is the most
      memory of every sample the hub sent since the last row. Zeal's row counts from its
      base plus this session's, and the computer's busy CPU-seconds add up the busy cores over
-     the time between its samples (not across a gap of more than 3 ticks). The state size
-     (`d`) stays empty for now.
+     the time between its samples (not across a gap of more than 3 ticks). A node's `d` is
+     the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The
      buffers are appended every 6 ticks (60 s), and the tier files past their retention or
@@ -796,6 +796,16 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
      day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
      writes, for an alert.
+- **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the
+  thread starts a walk of every node's state folder on Tokio's blocking pool (on a thread of
+  its own outside a runtime) and goes on ticking; a walk still running skips the next. The
+  walk measures the space the files take ([chain data size](#chain-data-size)) and sends the
+  sizes on a channel of its own, which the next tick reads: from then on every row of the
+  node repeats its size as `d`, until the next walk. A size is dropped when the node's history
+  or state folder moved since the walk started. A walk that reaches
+  `RecorderConfig::size_limit` (`SIZE_WALK_LIMIT`) entries leaves `d` empty, logged once
+  until a walk fits again. `Recorder::wait_for_sizes` lets a test that drives the ticks
+  wait for a walk.
 - **A node's runs.** A run opens with the first sample the hub publishes of it:
   `node.json` notes it, with the height the node last had. It closes when the hub's
   `RunClosed` came and the probe moved on (at once when a newer run's sample shows): its
@@ -823,11 +833,13 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   closed when their history is opened again.
 - **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
   tick; counters never fall across runs, closes and their races; the hub closes each run
-  once and before the next run's readings; `mx` is the highest of the hub's samples;
-  `Latest`'s rows from a minute, 10 minutes and a day before after a restart; one warning per
-  streak of failed writes; and a crash: the test binary runs itself as a child that records
-  a running node, is killed with `SIGKILL` after two ticks, and a Recorder started on the
-  same folder lowers no counter and writes one `exact: false` line to `runs.jsonl`.
+  once and before the next run's readings; `mx` is the highest of the hub's samples; the
+  chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
+  not recorded; `Latest`'s rows from a minute, 10 minutes and a day before after a restart;
+  one warning per streak of failed writes; and a crash: the test binary runs itself as a
+  child that records a running node, is killed with `SIGKILL` after two ticks, and a
+  Recorder started on the same folder lowers no counter and writes one `exact: false` line
+  to `runs.jsonl`.
 
 ## Types
 
