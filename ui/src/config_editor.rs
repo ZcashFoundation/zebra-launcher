@@ -411,7 +411,7 @@ enum OnPage {
 
 /// What a save's outcome does on the page, which now shows `now` (the selected node and its
 /// id) while the save was for `saved`. `same_draft` is false once another node's file replaced
-/// the draft ([`ConfigEditor::forget_file`]), even if the saved node is shown again. Only the
+/// the draft ([`ShownFile::forget`]), even if the saved node is shown again. Only the
 /// draft that was saved gets [`after_apply`]: no other draft was kept, rolled back or put back
 /// on a fresh file. An outcome the page does not show is on the saved node's timeline
 /// ([`failure_for_timeline`]).
@@ -476,6 +476,31 @@ fn node_change<N: PartialEq>(before: &(N, NodeId), now: &(N, NodeId)) -> NodeCha
     }
 }
 
+/// The editor's signals that hold the file the page shows and its draft, without the app's
+/// state, so a native test can run what is done to them ([`ConfigEditor::shown_file`]).
+#[derive(Clone, Copy)]
+struct ShownFile {
+    document: RwSignal<Option<ConfigDocument>>,
+    load: RwSignal<Load>,
+    draft: RwSignal<String>,
+    edits: RwSignal<FormState>,
+    render_error: RwSignal<Option<String>>,
+    draft_epoch: StoredValue<u64>,
+}
+
+impl ShownFile {
+    /// Drops the file and the draft, which were another node's, until the selected node's file
+    /// is read: the page shows it loading, and a failed read leaves nothing of the other file.
+    fn forget(self) {
+        self.draft_epoch.update_value(|epoch| *epoch += 1);
+        self.document.set(None);
+        self.load.set(Load::Loading);
+        self.edits.set(FormState::default());
+        self.draft.set(String::new());
+        self.render_error.set(None);
+    }
+}
+
 /// The draft of `zebrad.toml` and everything that reads or writes it. Every field is a signal
 /// or a memo, so the struct is `Copy` and is shared by the form pane, the file pane and the
 /// action bar.
@@ -515,7 +540,7 @@ pub struct ConfigEditor {
     pub render_error: RwSignal<Option<String>>,
     /// The nodes whose save is under way; read it for the selected node with [`Self::saving`].
     saving_nodes: RwSignal<HashSet<NodeId>>,
-    /// How many times another node's file replaced the draft ([`Self::forget_file`]): a save's
+    /// How many times another node's file replaced the draft ([`ShownFile::forget`]): a save's
     /// outcome is treated only while the draft it saved is shown ([`Self::shows_draft`]).
     draft_epoch: StoredValue<u64>,
     /// The outcome of the last save or re-read: a "Saved" for a while, the rest until the next
@@ -615,7 +640,7 @@ impl ConfigEditor {
             let change =
                 previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown));
             if !keeps_shown_file(change) {
-                editor.forget_file();
+                editor.shown_file().forget();
             }
             match change {
                 NodeChange::Same => {}
@@ -658,6 +683,18 @@ impl ConfigEditor {
             tab
         });
         editor
+    }
+
+    /// The signals that hold the file the page shows and its draft.
+    fn shown_file(self) -> ShownFile {
+        ShownFile {
+            document: self.document,
+            load: self.load,
+            draft: self.draft,
+            edits: self.edits,
+            render_error: self.render_error,
+            draft_epoch: self.draft_epoch,
+        }
     }
 
     /// The selected node and its id, untracked: whose file the editor shows.
@@ -798,17 +835,6 @@ impl ConfigEditor {
         }
         self.load.set(Load::Ready);
         Some(mode)
-    }
-
-    /// Drops the file and the draft, which were another node's, until the selected node's file
-    /// is read: the page shows it loading, and a failed read leaves nothing of the other file.
-    fn forget_file(self) {
-        self.draft_epoch.update_value(|epoch| *epoch += 1);
-        self.document.set(None);
-        self.load.set(Load::Loading);
-        self.edits.set(FormState::default());
-        self.draft.set(String::new());
-        self.render_error.set(None);
     }
 
     /// Makes the draft the saved file again, the form reading its values from it.
