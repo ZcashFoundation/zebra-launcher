@@ -171,7 +171,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | Meaning | How much space the node's chain data takes. |
 | Unit | Bytes, decimal. |
 | Linux, macOS, Windows | The Disk tile: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty. |
-| Cost | The gauge: none (it is on the metrics page). `d`: one walk of every node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, on Tokio's blocking pool; a walk still running skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
+| Cost | The gauge: none (it is on the metrics page). `d`: a walk of each node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, each on its own blocking task; a node whose walk still runs skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
 | Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. `d` is up to 10 minutes old, and empty until the first walk ends. |
 
 ## Process trees
@@ -797,11 +797,13 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
      writes, for an alert.
 - **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the
-  thread starts a walk of every node's state folder on Tokio's blocking pool (on a thread of
-  its own outside a runtime) and goes on ticking; a walk still running skips the next. The
-  walk measures the space the files take ([chain data size](#chain-data-size)) and sends the
-  sizes on a channel of its own, which the next tick reads: from then on every row of the
-  node repeats its size as `d`, until the next walk. A size is dropped when the node's history
+  thread starts a walk of each node's state folder, each on its own task of Tokio's blocking
+  pool (a thread of its own outside a runtime), and goes on ticking. A folder that hangs, on
+  a network mount that dropped, so holds up only its node's size; a node whose walk still
+  runs skips the next. A walk measures the space the files take
+  ([chain data size](#chain-data-size)) and sends the size on a channel of its own, which
+  the next tick reads: from then on every row of the node repeats it as `d`, until the next
+  walk. A size is dropped when the node's history
   or state folder moved since the walk started. A walk that reaches
   `RecorderConfig::size_limit` (`SIZE_WALK_LIMIT`) entries leaves `d` empty, logged once
   until a walk fits again. `Recorder::wait_for_sizes` lets a test that drives the ticks

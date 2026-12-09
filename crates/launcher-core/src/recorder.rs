@@ -31,8 +31,9 @@
 //!    before, and since when a write has been failing.
 //!
 //! Every [`SIZE_TICKS`] ticks (10 minutes), the first included, it sizes every node's chain
-//! state off its thread, by the space its files take ([`firstrun::dir_size`] with
-//! [`Measure::Allocated`]); a sizing still running skips the next. The rows take the sizes as
+//! state off its thread, each node's on its own, by the space its files take
+//! ([`firstrun::dir_size`] with [`Measure::Allocated`]); a node whose last walk still runs
+//! is skipped. The rows take the sizes as
 //! `d` from the tick after the sizing ends, and repeat them until the next one. A walk that
 //! stops at [`RecorderConfig::size_limit`] entries gives a lower bound, which no row takes.
 //!
@@ -392,25 +393,24 @@ pub struct Recorder {
     ticks: u64,
     /// A deletion of old tier files failed and was logged: quiet until a pass has no failure.
     prune_failing: bool,
-    /// The sizing of the chain states that runs: its sizes come on this channel, once.
-    sizing: Option<mpsc::Receiver<Vec<Sized>>>,
+    /// The sizings of the nodes' chain states that run, one per node at most.
+    sizings: Vec<Sizing>,
     /// The Tokio runtime the Recorder was made in, whose blocking pool sizes the chain states;
     /// `None` outside one, where each sizing gets a thread of its own.
     runtime: Option<tokio::runtime::Handle>,
 }
 
-/// One node's chain state, as a sizing found it.
+/// A walk of one node's chain state, running off the thread.
 #[derive(Debug)]
-struct Sized {
+struct Sizing {
     /// The node's series, by its history folder.
     dir: PathBuf,
     /// The series' generation when the walk started: a forget since makes the size stale.
     generation: u64,
-    /// The folder sized.
+    /// The folder walked.
     state: PathBuf,
-    bytes: u64,
-    /// The walk stopped at its entry limit: `bytes` is a lower bound.
-    partial: bool,
+    /// Where the walk sends its size, and whether the size is partial (a lower bound), once.
+    size: mpsc::Receiver<(u64, bool)>,
 }
 
 impl Recorder {
@@ -430,7 +430,7 @@ impl Recorder {
             latest: watch::Sender::new(Arc::new(Latest::default())),
             ticks: 0,
             prune_failing: false,
-            sizing: None,
+            sizings: Vec::new(),
             runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
@@ -587,106 +587,96 @@ impl Recorder {
         }
     }
 
-    /// Waits up to `limit` for the sizing of the chain states that runs, if any, and takes its
-    /// sizes for the next rows. Whether none runs any more. The thread takes the sizes at its
-    /// ticks; this is for callers that drive the ticks with [`Recorder::tick_at`], such as
-    /// tests.
+    /// Waits up to `limit` for the sizings of the chain states that run, and takes their sizes
+    /// for the next rows. Whether none runs any more. The thread takes the sizes at its ticks;
+    /// this is for callers that drive the ticks with [`Recorder::tick_at`], such as tests.
     pub fn wait_for_sizes(&mut self, limit: Duration) -> bool {
-        let Some(sizing) = self.sizing.take() else {
-            return true;
-        };
-        match sizing.recv_timeout(limit) {
-            Ok(sizes) => {
-                self.take_sizes(sizes);
-                true
-            }
-            Err(RecvTimeoutError::Disconnected) => true,
-            Err(RecvTimeoutError::Timeout) => {
-                self.sizing = Some(sizing);
-                false
-            }
-        }
-    }
-
-    /// Starts a sizing of every node's chain state off the thread, unless one still runs.
-    fn size_states(&mut self) {
-        if self.sizing.is_some() {
-            tracing::debug!("the last sizing of the chain states still runs; this one is skipped");
-            return;
-        }
-        let folders: Vec<(PathBuf, u64, PathBuf)> = self
-            .nodes
-            .iter()
-            .map(|node| {
-                (
-                    node.series.files.dir.clone(),
-                    node.generation,
-                    node.feed.state.clone(),
-                )
-            })
-            .collect();
-        if folders.is_empty() {
-            return;
-        }
-        let limit = self.config.size_limit;
-        let (tx, rx) = mpsc::channel();
-        let walk = move || {
-            let sizes = folders
-                .into_iter()
-                .map(|(dir, generation, state)| {
-                    let (bytes, partial) = firstrun::dir_size(&state, limit, Measure::Allocated);
-                    Sized {
-                        dir,
-                        generation,
-                        state,
-                        bytes,
-                        partial,
-                    }
-                })
-                .collect();
-            // The Recorder may have ended meanwhile.
-            let _ = tx.send(sizes);
-        };
-        match &self.runtime {
-            // The task runs detached. On a runtime that shut down it never runs, and its
-            // sender goes with it, which ends the sizing.
-            Some(runtime) => drop(runtime.spawn_blocking(walk)),
-            None => {
-                if let Err(err) = thread::Builder::new().name("zeal-sizer".into()).spawn(walk) {
-                    tracing::warn!(%err, "could not start a thread to size the chain states");
+        let started = Instant::now();
+        while let Some(sizing) = self.sizings.pop() {
+            match sizing
+                .size
+                .recv_timeout(limit.saturating_sub(started.elapsed()))
+            {
+                Ok(size) => self.take_size(&sizing, size),
+                Err(RecvTimeoutError::Disconnected) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    self.sizings.push(sizing);
+                    return false;
                 }
             }
         }
-        self.sizing = Some(rx);
+        true
     }
 
-    /// Takes the sizes of the sizing that ended, if it did.
-    fn poll_sizes(&mut self) {
-        let Some(sizing) = &self.sizing else {
-            return;
-        };
-        match sizing.try_recv() {
-            Ok(sizes) => {
-                self.sizing = None;
-                self.take_sizes(sizes);
+    /// Starts a walk of each node's chain state off the thread, each on its own, so a folder
+    /// that hangs (a network mount that dropped) holds up only its node's size. A node whose
+    /// last walk still runs is skipped.
+    fn size_states(&mut self) {
+        for node in &self.nodes {
+            let dir = &node.series.files.dir;
+            if self.sizings.iter().any(|sizing| &sizing.dir == dir) {
+                tracing::debug!(
+                    series = %node.series.name,
+                    "the last sizing of the chain state still runs; this one is skipped"
+                );
+                continue;
             }
-            // It ended without sizes: its walk could not start.
-            Err(TryRecvError::Disconnected) => self.sizing = None,
-            Err(TryRecvError::Empty) => {}
+            let (tx, size) = mpsc::channel();
+            let state = node.feed.state.clone();
+            let limit = self.config.size_limit;
+            let walk = {
+                let state = state.clone();
+                move || {
+                    // The Recorder may have ended meanwhile.
+                    let _ = tx.send(firstrun::dir_size(&state, limit, Measure::Allocated));
+                }
+            };
+            match &self.runtime {
+                // The task runs detached. On a runtime that shut down it never runs, and its
+                // sender goes with it, which ends the sizing.
+                Some(runtime) => drop(runtime.spawn_blocking(walk)),
+                None => {
+                    if let Err(err) = thread::Builder::new().name("zeal-sizer".into()).spawn(walk) {
+                        tracing::warn!(%err, "could not start a thread to size a chain state");
+                    }
+                }
+            }
+            self.sizings.push(Sizing {
+                dir: dir.clone(),
+                generation: node.generation,
+                state,
+                size,
+            });
         }
     }
 
-    /// Gives each node its size, unless its history was forgotten or moved, or its chain state
-    /// moved, since the walk started.
-    fn take_sizes(&mut self, sizes: Vec<Sized>) {
-        for sized in sizes {
-            if let Some(node) = self.nodes.iter_mut().find(|node| {
-                node.series.files.dir == sized.dir
-                    && node.generation == sized.generation
-                    && node.feed.state == sized.state
-            }) {
-                node.sized(sized.bytes, sized.partial);
+    /// Takes the sizes of the walks that ended.
+    fn poll_sizes(&mut self) {
+        let mut index = 0;
+        while index < self.sizings.len() {
+            match self.sizings[index].size.try_recv() {
+                Ok(size) => {
+                    let sizing = self.sizings.swap_remove(index);
+                    self.take_size(&sizing, size);
+                }
+                // It ended without a size: its walk could not start.
+                Err(TryRecvError::Disconnected) => {
+                    self.sizings.swap_remove(index);
+                }
+                Err(TryRecvError::Empty) => index += 1,
             }
+        }
+    }
+
+    /// Gives a node the size its walk found, unless its history was forgotten or moved, or its
+    /// chain state moved, since the walk started.
+    fn take_size(&mut self, sizing: &Sizing, (bytes, partial): (u64, bool)) {
+        if let Some(node) = self.nodes.iter_mut().find(|node| {
+            node.series.files.dir == sizing.dir
+                && node.generation == sizing.generation
+                && node.feed.state == sizing.state
+        }) {
+            node.sized(bytes, partial);
         }
     }
 
