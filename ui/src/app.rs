@@ -2368,6 +2368,86 @@ mod tests {
         });
     }
 
+    /// The snapshot reads still out for a node that leaves the list end with it: an answer
+    /// that lands later applies nothing (applying it reads the node's disposed state, which
+    /// panics, and in wasm stops the whole UI). In the mock each read sleeps 50 ms; follow
+    /// mode (D1) will let the backend remove a node on its own.
+    #[test]
+    fn a_removed_nodes_snapshot_reads_end_with_it() {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+            task::Poll,
+        };
+
+        /// Where the test puts a read's answer.
+        type Answer = Rc<Cell<Option<Snapshot>>>;
+
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            // Each node's read answers once the test puts its answer in.
+            let answers: Rc<RefCell<Vec<Answer>>> = Rc::default();
+            let fetch = {
+                let answers = answers.clone();
+                move |state: AppState, node: NodeState| {
+                    let answer: Answer = Rc::default();
+                    answers.borrow_mut().push(answer.clone());
+                    let read: SnapshotRead = (
+                        "Reading node stats",
+                        Box::pin(std::future::poll_fn(move |_| match answer.take() {
+                            Some(snapshot) => Poll::Ready(Ok(snapshot)),
+                            None => Poll::Pending,
+                        })),
+                    );
+                    read_snapshots(state, node, [read]);
+                }
+            };
+            let state = shell_state(at(0));
+            state.apply_nodes_at(
+                vec![node_info("zebrad-mainnet"), node_info("zebrad-mainnet-2")],
+                at(1),
+                &fetch,
+            );
+            let (a, b) = (
+                listed(state, "zebrad-mainnet"),
+                listed(state, "zebrad-mainnet-2"),
+            );
+            let (answer_a, answer_b) = {
+                let answers = answers.borrow();
+                (answers[0].clone(), answers[1].clone())
+            };
+            assert_eq!(run_tasks(), 4, "each node's effect and its read");
+
+            answer_a.set(Some(Snapshot::Stats(Some(tip(100, at(2))))));
+            assert_eq!(run_tasks(), 3, "a's read ended with its answer");
+            assert_eq!(
+                a.stats
+                    .with_untracked(|stats| stats.as_ref().map(|stats| stats.height)),
+                Some(100),
+                "a's answer was applied"
+            );
+
+            state.apply_nodes_at(vec![node_info("zebrad-mainnet")], at(3), &fetch);
+            assert_eq!(
+                run_tasks(),
+                1,
+                "b's read ended with b, and so did its effect"
+            );
+
+            // b's answer lands after b left: there is no task left to apply it.
+            answer_b.set(Some(Snapshot::Stats(Some(tip(200, at(4))))));
+            assert_eq!(run_tasks(), 1);
+            assert!(b.is_disposed());
+            assert_eq!(
+                a.stats
+                    .with_untracked(|stats| stats.as_ref().map(|stats| stats.height)),
+                Some(100)
+            );
+        });
+    }
+
     /// A node that stays in the list keeps its state and its effect, whatever leaves or comes,
     /// and so does the node whose id the first run changed, which keeps its place.
     #[test]
