@@ -19,7 +19,9 @@
 //!
 //! A row's counters are lifetime totals: `node.json`'s `base`, the totals before the open
 //! run, plus that run's own. `node.json` is replaced through a temporary file and a rename
-//! when a run starts and when it ends, and `runs.jsonl` gets one line per run.
+//! when a run starts and when it ends, and `runs.jsonl` gets one line per run. The store
+//! counts a run's start and end whatever those writes do, so the rows never fall, and a
+//! write that failed is tried again at the next one.
 //!
 //! **After a crash of Zeal**, [`SeriesStore::open`] takes each counter's base as the larger
 //! of `node.json`'s and the newest stored row's. That row already counts the run that was
@@ -393,7 +395,14 @@ impl SeriesFiles {
 #[derive(Debug)]
 pub struct SeriesStore {
     files: SeriesFiles,
+    /// The base and the open run, as the series counts them: ahead of `node.json` while a
+    /// write of it fails.
     state: NodeJson,
+    /// `node.json` is behind `state`: its last write failed. The next write tries again.
+    node_json_behind: bool,
+    /// The `runs.jsonl` lines of runs that ended while it could not be appended to, oldest
+    /// first: appended before anything else at the next write. One short line per run.
+    unwritten_runs: Vec<u8>,
     /// Rows not appended yet, as JSON lines, by file.
     buffered: BTreeMap<PathBuf, Vec<u8>>,
     /// The newest row of the current minute and of the current 10 minutes, carrying the
@@ -447,6 +456,8 @@ impl SeriesStore {
         let store = Self {
             files,
             state,
+            node_json_behind: false,
+            unwritten_runs: Vec::new(),
             buffered: BTreeMap::new(),
             open_rows: [None, None],
         };
@@ -490,14 +501,16 @@ impl SeriesStore {
         }
     }
 
-    /// Appends the buffered rows to their files. A file that fails keeps none of its
-    /// buffered rows; the first error is returned after every file was tried.
+    /// Appends the buffered rows to their files, after the `runs.jsonl` lines and the
+    /// `node.json` that earlier writes could not write. A tier file that fails keeps none of
+    /// its buffered rows, while those two are kept to try again; the first error is returned
+    /// after every file was tried.
     pub fn flush(&mut self) -> io::Result<()> {
         self.write_out(false)
     }
 
-    /// Writes the coarse rows still open, appends every buffered row and syncs the files,
-    /// for a clean shutdown.
+    /// Writes the coarse rows still open, appends every buffered row, as
+    /// [`flush`](Self::flush) does, and syncs the files, for a clean shutdown.
     pub fn close(mut self) -> io::Result<()> {
         for (index, tier) in COARSE.into_iter().enumerate() {
             if let Some(open) = self.open_rows[index].take() {
@@ -509,18 +522,25 @@ impl SeriesStore {
 
     /// Notes that a run started. `node.json` keeps it open until [`end_run`](Self::end_run),
     /// so after a crash of Zeal the next [`open`](Self::open) closes it.
+    ///
+    /// The run is open here even when `node.json` cannot be written, so its line keeps its
+    /// start and `h0`: the error is returned, and the next write of the store tries
+    /// `node.json` again.
     pub fn start_run(&mut self, run: OpenRun) -> io::Result<()> {
-        let mut state = self.state.clone();
-        state.open_run = Some(run);
-        write_node_json(&self.files.node_json, &state)?;
-        self.state = state;
-        Ok(())
+        self.state.open_run = Some(run);
+        self.save_node_json()
     }
 
-    /// Notes that the open run ended: appends its `runs.jsonl` line, then adds its totals to
-    /// the base in `node.json`. Returns the line.
+    /// Notes that the open run ended: its totals join the base and it is no longer open, then
+    /// its `runs.jsonl` line is appended and `node.json` written. Returns the line.
+    ///
+    /// The first two happen whatever the files do, since the rows count from the base: a run
+    /// that stayed out of it would lower them. A line that cannot be appended is kept and
+    /// appended first at the next write, `node.json` is written again then, and the first
+    /// error is returned. After a crash in between, [`open`](Self::open) copes with either
+    /// file being behind.
     pub fn end_run(&mut self, closed: ClosedRun) -> io::Result<RunRecord> {
-        let open = self.state.open_run;
+        let open = self.state.open_run.take();
         let totals = closed.totals.sane();
         let record = RunRecord {
             started: open.map_or(closed.ended, |open| open.started_at),
@@ -534,13 +554,31 @@ impl SeriesStore {
             h1: closed.h1,
             exact: closed.exact,
         };
-        append_lines(&self.files.runs_jsonl, &json_line(&record), true)?;
-        // From here the line counts, even if `node.json` cannot be written: the next `open`
-        // finds it.
         self.state.base = self.state.base.plus(totals);
-        self.state.open_run = None;
-        write_node_json(&self.files.node_json, &self.state)?;
-        Ok(record)
+        self.unwritten_runs.extend_from_slice(&json_line(&record));
+        // The line first: once it is on disk, the next `open` counts it even while `node.json`
+        // still holds the run open.
+        let appended = self.append_runs();
+        let saved = self.save_node_json();
+        appended.and(saved).map(|()| record)
+    }
+
+    /// Appends the `runs.jsonl` lines not written yet, synced: once `node.json` dropped its
+    /// run, a line is the run's only record.
+    fn append_runs(&mut self) -> io::Result<()> {
+        if self.unwritten_runs.is_empty() {
+            return Ok(());
+        }
+        append_lines(&self.files.runs_jsonl, &self.unwritten_runs, true)?;
+        self.unwritten_runs.clear();
+        Ok(())
+    }
+
+    /// Writes `node.json` from the state; until that works, every write tries again.
+    fn save_node_json(&mut self) -> io::Result<()> {
+        let result = write_node_json(&self.files.node_json, &self.state);
+        self.node_json_behind = result.is_err();
+        result
     }
 
     fn buffer(&mut self, tier: Tier, row: &Row) {
@@ -552,7 +590,10 @@ impl SeriesStore {
     }
 
     fn write_out(&mut self, sync: bool) -> io::Result<()> {
-        let mut result = Ok(());
+        let mut result = self.append_runs();
+        if self.node_json_behind {
+            result = result.and(self.save_node_json());
+        }
         for (path, lines) in std::mem::take(&mut self.buffered) {
             if let Err(err) = append_lines(&path, &lines, sync)
                 && result.is_ok()
@@ -1167,6 +1208,103 @@ mod tests {
             read_jsonl::<RunRecord>(&files.runs_jsonl).expect("runs.jsonl reads"),
             [want, third,]
         );
+    }
+
+    /// A run counts in the store whatever its files do, so the rows, the base plus the open
+    /// run, never fall: a full disk, or a file another program holds for a moment on Windows.
+    #[test]
+    fn a_run_counts_when_its_files_cannot_be_written() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::in_dir(root.path().join("history"));
+        let (mut store, _) = open(&files, NEW_YEARS_EVE);
+        let totals = Counters {
+            cpu_secs: 1_000.0,
+            read: 10,
+            written: 20,
+            up_secs: 7_200,
+            ..Counters::default()
+        };
+        let closed = |ended| ClosedRun {
+            ended,
+            class: Some(ExitClass::Clean),
+            code: Some(0),
+            h1: Some(200),
+            totals,
+            exact: true,
+        };
+        let stored = || -> NodeJson {
+            serde_json::from_slice(&fs::read(&files.node_json).expect("node.json reads"))
+                .expect("node.json parses")
+        };
+        let lines = || read_jsonl::<RunRecord>(&files.runs_jsonl).expect("runs.jsonl reads");
+
+        // `runs.jsonl` cannot be appended to: a folder took its name.
+        let first = OpenRun {
+            started_at: NEW_YEARS_EVE - 7_200,
+            h0: Some(100),
+        };
+        store.start_run(first).expect("the run opens");
+        fs::create_dir(&files.runs_jsonl).expect("a folder in its place");
+        store
+            .end_run(closed(NEW_YEARS_EVE))
+            .expect_err("the line cannot be appended");
+        assert_eq!(store.base(), totals, "the run's totals count");
+        assert_eq!(store.open_run(), None);
+        assert_eq!(stored().base, totals, "and node.json has them");
+        assert_eq!(stored().open_run, None);
+        store.flush().expect_err("still a folder");
+
+        // Once it can be, the next flush appends the line, once.
+        fs::remove_dir(&files.runs_jsonl).expect("the folder goes");
+        store.flush().expect("the line is appended");
+        store.flush().expect("nothing is left to append");
+        let first_line = RunRecord {
+            started: first.started_at,
+            ended: NEW_YEARS_EVE,
+            class: Some(ExitClass::Clean),
+            code: Some(0),
+            cpu: 1_000.0,
+            read: 10,
+            written: 20,
+            h0: Some(100),
+            h1: Some(200),
+            exact: true,
+        };
+        assert_eq!(lines(), std::slice::from_ref(&first_line));
+
+        // `node.json` cannot be replaced: a folder that holds a file took its name.
+        fs::remove_file(&files.node_json).expect("node.json goes");
+        fs::create_dir(&files.node_json).expect("a folder in its place");
+        fs::write(files.node_json.join("file"), b"").expect("a file in it");
+        let second = OpenRun {
+            started_at: NEW_YEARS_EVE + 60,
+            h0: Some(200),
+        };
+        store
+            .start_run(second)
+            .expect_err("node.json cannot be written");
+        assert_eq!(store.open_run(), Some(second), "the run is open");
+        store
+            .end_run(closed(NEW_YEARS_EVE + 120))
+            .expect_err("node.json cannot be written");
+        assert_eq!(store.base(), totals.plus(totals));
+        let second_line = RunRecord {
+            started: second.started_at,
+            ended: NEW_YEARS_EVE + 120,
+            h0: Some(200),
+            ..first_line.clone()
+        };
+        assert_eq!(lines(), [first_line, second_line], "its start and h0 kept");
+
+        // Once it can be, the next flush writes node.json, and a restart counts from it.
+        fs::remove_dir_all(&files.node_json).expect("the folder goes");
+        store.flush().expect("node.json is written");
+        assert_eq!(stored().base, totals.plus(totals));
+        assert_eq!(stored().open_run, None);
+        drop(store);
+        let (store, closed) = open(&files, NEW_YEARS_EVE + 180);
+        assert_eq!(closed, None);
+        assert_eq!(store.base(), totals.plus(totals));
     }
 
     #[test]

@@ -554,24 +554,15 @@ impl NodeSeries {
         }
     }
 
-    /// Ends the open run: its line in `runs.jsonl`, its totals into the base. A run whose
-    /// line could not be written stays open, closing, and is tried again next tick.
+    /// Ends the open run: its totals into the base, its line in `runs.jsonl`. The store counts
+    /// the run even when a file cannot be written, and writes it again later, so the run
+    /// closes here once.
     pub fn finish(&mut self, now: u64) {
         let (Some(live), Some(store)) = (self.live, self.series.store.as_mut()) else {
             return;
         };
-        let started_at = unix(live.spawned_at);
-        let mut wrote = Ok(());
-        if store.open_run().map(|run| run.started_at) != Some(started_at) {
-            // Its start could not be noted then: noted now, so its line has its start.
-            wrote = store.start_run(OpenRun {
-                started_at,
-                h0: None,
-            });
-        }
         let exit = self.view.exit.filter(|exit| exit.0 >= live.spawned_at);
         let requests = self.view.requests.saturating_sub(self.rq_mark);
-        let before = store.base();
         let ended = store.end_run(ClosedRun {
             ended: unix(live.last_seen),
             class: exit.map(|exit| exit.1),
@@ -583,14 +574,10 @@ impl NodeSeries {
             },
             exact: live.closing.unwrap_or(false),
         });
-        // The totals joined the base once the line was written, even if node.json was not.
-        let counted = ended.is_ok() || store.base() != before;
-        self.series.wrote(wrote.and(ended.map(|_| ())), now);
-        if counted {
-            self.last_closed = Some(live.run);
-            self.rq_mark = self.view.requests;
-            self.live = None;
-        }
+        self.series.wrote(ended.map(|_| ()), now);
+        self.last_closed = Some(live.run);
+        self.rq_mark = self.view.requests;
+        self.live = None;
     }
 
     /// Ends the open run at a clean exit, if its probe moved on: the hub's close may not have

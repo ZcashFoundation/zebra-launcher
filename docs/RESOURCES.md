@@ -747,6 +747,11 @@ rows.
 - **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
   class and code, CPU-seconds, bytes read and written, heights at the start and the end,
   and `exact`. Runs leave it 2 years after their end.
+- **A run's start and end** (`start_run`, `end_run`) change the store's base and open run
+  first, whatever the writes of `node.json` and `runs.jsonl` do, so the rows (the base plus
+  the open run) never fall and the line keeps the run's start and `h0`. A line that could
+  not be appended is kept, and appended before the rows at the next `flush`; a `node.json`
+  whose write failed is written again then. The error goes to the caller.
 - **Torn lines.** Reading skips a line that does not parse, such as the torn last line of
   a crash. An append after a torn line starts a new line, so the next row is whole.
 - **After a crash of Zeal.** `SeriesStore::open` takes each counter's base as the larger of
@@ -810,8 +815,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   open, appends and syncs every file, answers and ends.
 - **Failures.** A series whose files cannot be opened records nothing and is tried again
   every tick. A failed write (open, append, `node.json`, `runs.jsonl`) is logged once per
-  streak for each series (`logfile::FailureStreak`), and a run whose line could not be
-  written stays open and is closed again next tick, so its totals join the base once.
+  streak for each series (`logfile::FailureStreak`). A run closes once even when its line or
+  `node.json` cannot be written: its totals join the base at once, and the store writes
+  both at its next flush.
 - **Nodes that leave the list** are dropped without a write, since a removal may be
   deleting their folders: their rows not flushed yet are lost, and a run left open is
   closed when their history is opened again.

@@ -522,6 +522,72 @@ fn lifetime_counters_never_fall_across_runs() {
     );
 }
 
+/// While `runs.jsonl` cannot be written (a full disk, or a file another program holds for a
+/// moment on Windows), a run that closes still joins the base: the rows never fall, the next
+/// run counts on top of it, and each line is written once the file can be.
+#[test]
+fn runs_count_while_their_lines_cannot_be_written() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    let mut t = T0;
+    let mut tick = |recorder: &mut Recorder, rows: &mut Vec<Row>| {
+        t += 10;
+        recorder.tick_at(at(t));
+        let row = node_row(recorder).now;
+        if let Some(before) = rows.last() {
+            assert_not_lower(before, &row);
+        }
+        rows.push(row);
+        row
+    };
+    let closed = |run: u64, spawned: u64, cpu: f64| RecMsg::RunClosed {
+        node: NodeId::new(NODE).expect("an id"),
+        run,
+        spawned_at: at(spawned),
+        totals: Some(Box::new(sample(run, spawned, spawned + 30, cpu, 100, GIB))),
+        exact: true,
+    };
+
+    // The history opens, then a folder takes the name of its `runs.jsonl`.
+    tick(&mut recorder, &mut rows);
+    fs::create_dir(&node.files.runs_jsonl).expect("a folder in its place");
+
+    // Run 1 uses 1,000 CPU-seconds and stops.
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 900.0, 100, GIB));
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 900.0);
+    tx.send(closed(1, T0, 1_000.0))
+        .expect("the recorder's channel");
+    node.stop();
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_000.0);
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_000.0);
+
+    // Run 2 counts on top of it, and closes too.
+    let spawned = T0 + 60;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    node.sample(sample(2, spawned, spawned + 5, 5.0, 10, GIB));
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_005.0);
+    tx.send(closed(2, spawned, 7.0))
+        .expect("the recorder's channel");
+    node.stop();
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_007.0);
+
+    // Once the file can be written, each line goes in once.
+    fs::remove_dir(&node.files.runs_jsonl).expect("the folder goes");
+    tick(&mut recorder, &mut rows);
+    tick(&mut recorder, &mut rows);
+    assert_eq!(
+        runs(&node.files)
+            .iter()
+            .map(|line| (line.started, line.cpu))
+            .collect::<Vec<_>>(),
+        [(T0, 1_000.0), (spawned, 7.0)]
+    );
+}
+
 #[test]
 fn mx_is_the_highest_five_second_sample() {
     let dir = tempfile::tempdir().expect("tempdir");
