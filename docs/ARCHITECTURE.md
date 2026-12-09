@@ -1060,7 +1060,8 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   runs one last round, unpublished, so the engine sees the node that left, publishes Off,
   drops its sources, and waits with no timer until a member or a phase changes; the engine
   keeps what it knew, and a spell Off longer than a minute restarts its timers as a sleep
-  does.
+  does. A node's facts carry its run's start time (`Status.started_at`), so a node that
+  stopped or restarted with no round to see it goes through its probation again.
   Probes run on the node's own cookie-authenticated RPC (`tips::RpcTipSource`, over a clone of
   the client its monitor made for the run, `MemberInput.rpc`, rebuilt when the monitor makes
   a new one), at most two in flight per node, each within 3 s, and reach the engine

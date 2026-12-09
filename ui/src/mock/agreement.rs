@@ -301,6 +301,7 @@ fn facts(network: Network) -> Vec<MemberFacts> {
             kind: info.kind,
             program: info.program,
             phase: status.phase,
+            started_at: status.started_at,
             stats,
         })
         .collect()

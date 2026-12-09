@@ -19,6 +19,8 @@ struct Node {
     kind: NodeKind,
     program: NodeProgram,
     phase: Phase,
+    /// When its run was spawned: unset unless a test follows its runs.
+    started_at: Option<SystemTime>,
     progress: f64,
     /// When its statistics stopped being updated: its RPC hangs.
     stats_at: Option<SystemTime>,
@@ -62,6 +64,7 @@ impl Harness {
                     kind: NodeKind::Zebrad,
                     program: NodeProgram::Bundled,
                     phase: Phase::Running,
+                    started_at: None,
                     progress: 1.0,
                     stats_at: None,
                     chain: match network {
@@ -107,6 +110,7 @@ impl Harness {
                     kind: node.kind,
                     program: node.program,
                     phase: node.phase.clone(),
+                    started_at: node.started_at,
                     stats,
                 }
             })
@@ -1425,6 +1429,48 @@ fn a_node_back_from_a_restart_starts_with_no_failed_probes() {
     step(&mut herd);
     herd.chain.fail(&id(2), false);
     herd.nodes[2].phase = Phase::Running;
+    let view = step(&mut herd);
+    assert_ne!(relation(&view, 2), Relation::Unknown);
+}
+
+#[test]
+fn a_run_whose_start_no_round_saw_starts_afresh() {
+    // A node can stop and start again between two rounds: while its network has fewer than
+    // two running nodes the actor runs none, and changes within 250 ms make one round. Its
+    // start time tells the engine it is another run.
+    let step = |herd: &mut Harness| {
+        let view = herd.round();
+        herd.mono += Duration::from_secs(5);
+        herd.wall += Duration::from_secs(5);
+        view
+    };
+    // Through probation at the tip, then back far behind and syncing: catching up at once,
+    // not a node at the tip that keeps its old state.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    for node in &mut herd.nodes {
+        node.started_at = Some(herd.wall);
+    }
+    assert_eq!(herd.run(10).state, HerdState::Agreed);
+    herd.chain.put(&id(0), 0, H - 5_000);
+    herd.nodes[0].progress = 0.5;
+    herd.nodes[0].started_at = Some(herd.wall);
+    let view = step(&mut herd);
+    assert!(
+        matches!(relation(&view, 0), Relation::CatchingUp { .. }),
+        "{:?}",
+        relation(&view, 0)
+    );
+    assert_eq!(view.state, HerdState::Single, "{}", view.headline);
+    assert_eq!(view.top.as_ref().map(|top| top.height), Some(H));
+
+    // One failed round before such a restart, one after: not two in a row.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.nodes[2].started_at = Some(herd.wall);
+    herd.run(10);
+    herd.grow(&[2]);
+    herd.chain.fail(&id(2), true);
+    step(&mut herd);
+    herd.nodes[2].started_at = Some(herd.wall);
     let view = step(&mut herd);
     assert_ne!(relation(&view, 2), Relation::Unknown);
 }

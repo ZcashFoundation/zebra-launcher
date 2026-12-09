@@ -110,8 +110,9 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   unpublished, publishes Off, drops its sources, and waits with no timer for a member or
   phase change ([A round](#a-round)). The tests drive the actors with a scripted `TipSource` over the simulated chain under a
   paused clock, and pin that one running node gets no probes and an Off view, that a second
-  one starts the rounds, that they come every 10 s, and that a quick restart of one node
-  finds the herd where it left it; fake-zebrad has no `getblockhash` yet, and the Regtest
+  one starts the rounds, that they come every 10 s, that a quick restart of one node
+  finds the herd where it left it, and that a node stopped and started while the herd was
+  Off is checked again; fake-zebrad has no `getblockhash` yet, and the Regtest
   contract test is not written.
 - The UI shows, for the network the window is scoped to, the herd's sentence at the top of the
   overview, each witness's word on its card ("In the herd: agrees"), a check, warning or cross
@@ -483,7 +484,10 @@ through its probation again), then publishes Off and waits, with no timer and no
 until a member or a phase changes. The engine keeps what it knew of the others, so a quick
 restart of one node of two does not send the herd back to "checking"; a spell Off longer
 than a minute restarts its timers and the startup grace, as a sleep does, so they never
-count time the herd did not watch. A node alone on its network
+count time the herd did not watch. The engine tells a node's runs apart by their start time
+(`Status.started_at` in `MemberFacts`), so a node that stopped or restarted with no round to
+see it (while the herd was Off, or within one 250 ms batch) still goes through its probation
+again, with a new stall timer and no failed probes. A node alone on its network
 still has the dashboard's stall rules (rules 9 and 10 of the health verdict, from its own
 samples), which never read the herd.
 
@@ -667,7 +671,8 @@ Timing rules against false alarms:
 - A node Zeal or the user is restarting is `Excluded { why: Restarting }` until its stats are
   fresh again: it is in no branch's support but still counts in n, so the herd shows Degraded
   ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split. Its new run starts its
-  stall timer and its count of failed probes afresh, even back on the block it had.
+  stall timer and its count of failed probes afresh, even back on the block it had, and also
+  when no round saw the restart: the engine knows a run by its start time.
 - A wake is a round that arrives more than 30 s late by the wall clock, or more than 60 s
   after the last one by the monotonic clock. Durations use the monotonic clock, which stops
   during suspend on Linux and macOS and keeps counting on Windows, where only the second rule

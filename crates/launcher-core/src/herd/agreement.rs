@@ -14,7 +14,9 @@
 //! every 10 s for the engine's timers. With fewer, there is nothing to compare: after one last
 //! round, unpublished, so the engine sees the node that left, the actor publishes
 //! [`HerdView::off`] and sleeps until a member or a phase changes, so a single node costs no
-//! probes and no timer. The engine keeps what it knew through the spell. Probes run concurrently,
+//! probes and no timer. The engine keeps what it knew through the spell, and tells a node's
+//! runs apart by their start time (`Status::started_at`), so a node that stopped or restarted
+//! with no round to see it still goes through its probation again. Probes run concurrently,
 //! at most two per node, each with a 3 s timeout, and their answers reach the engine as they
 //! arrive, so a slow node does not hold up the others. A round whose tips moved while it ran
 //! runs once more before it is published. No locks: the actor owns the engine and the
@@ -118,12 +120,17 @@ impl MemberInput {
 
     fn facts(&self) -> MemberFacts {
         let spec = self.spec.borrow().clone();
+        let (phase, started_at) = {
+            let status = self.status.borrow();
+            (status.phase.clone(), status.started_at)
+        };
         MemberFacts {
             id: self.id.clone(),
             name: spec.name,
             kind: spec.kind,
             program: spec.program,
-            phase: self.status.borrow().phase.clone(),
+            phase,
+            started_at,
             stats: self.stats.borrow().clone(),
         }
     }
@@ -348,8 +355,9 @@ where
 
     /// Publishes Off and waits, with no timer and no probes, until two members run. The
     /// engine keeps what it knew: a spell Off longer than a minute restarts its timers and
-    /// the herd's grace, as a sleep does, so they never count time the herd did not watch.
-    /// Breaks when the actor is to stop.
+    /// the herd's grace, as a sleep does, so they never count time the herd did not watch,
+    /// and a member whose run changed meanwhile starts afresh, as the facts carry each run's
+    /// start time. Breaks when the actor is to stop.
     async fn idle(&mut self) -> ControlFlow<()> {
         self.sources.clear();
         self.publish(HerdView::off(self.network, SystemTime::now()));

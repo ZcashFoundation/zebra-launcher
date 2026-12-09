@@ -52,6 +52,9 @@ pub struct MemberFacts {
     pub kind: NodeKind,
     pub program: NodeProgram,
     pub phase: Phase,
+    /// When its current run was spawned ([`launcher_types::Status::started_at`]): another
+    /// time is another run, also one whose start and end no round saw.
+    pub started_at: Option<SystemTime>,
     /// Its newest statistics, with [`NodeStats::best`].
     pub stats: Option<NodeStats>,
 }
@@ -84,6 +87,8 @@ struct Memory {
     through: bool,
     /// It ran with fresh statistics this session: a start is then a restart.
     ran: bool,
+    /// The run it was last seen in, by [`MemberFacts::started_at`].
+    run: Option<SystemTime>,
     /// It has had fresh statistics in its current run.
     in_run: bool,
     failed_rounds: u32,
@@ -93,6 +98,24 @@ struct Memory {
     shown: Option<Relation>,
     /// A state waiting for the debounce: its kind, since when, and in how many rounds.
     pending: Option<(&'static str, Duration, u32)>,
+}
+
+impl Memory {
+    /// Ends a run no round saw stop, as a round that saw it would have: the next run starts
+    /// its probation, its stall timer, its count of failed probes and the state it shows
+    /// afresh.
+    fn end_unseen_run(&mut self) {
+        self.in_run = false;
+        self.failed_rounds = 0;
+        self.aside_until = None;
+        self.seen_at = None;
+        self.near_since = None;
+        self.through = false;
+        self.behind_since = None;
+        self.unknown_since = None;
+        self.shown = None;
+        self.pending = None;
+    }
 }
 
 /// Where a node goes this round, before placement.
@@ -191,6 +214,15 @@ impl Engine {
             .filter(|fact| vote(fact.kind) != Vote::None)
             .map(|fact| {
                 let memory = self.memory.entry(fact.id.clone()).or_default();
+                // Another run than the last round saw: the one before ended with no round to
+                // see it, while the network had too few running nodes for rounds or within
+                // one round's coalescing. It ends now.
+                if memory.run != fact.started_at {
+                    if memory.run.is_some() {
+                        memory.end_unseen_run();
+                    }
+                    memory.run = fact.started_at;
+                }
                 let lane = lane_of(&fact, memory, network, now);
                 let lane = match lane {
                     Lane::Near(..) if memory.aside_until.is_some_and(|until| now.mono < until) => {

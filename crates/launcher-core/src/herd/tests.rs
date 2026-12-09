@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -72,6 +72,8 @@ struct Fixture {
     members: watch::Sender<Vec<MemberInput>>,
     /// The sources built so far.
     builds: Arc<AtomicUsize>,
+    /// The runs started so far, each with a spawn time of its own.
+    runs: AtomicU64,
 }
 
 fn id(index: usize) -> NodeId {
@@ -87,6 +89,11 @@ fn addr(index: usize) -> SocketAddr {
 fn client(index: usize) -> RpcClient {
     RpcClient::new(addr(index), PathBuf::from("/nonexistent/.cookie"))
         .expect("an HTTP client without TLS builds")
+}
+
+/// The spawn time of the fixture's run number `run`, as the supervisor stamps a run.
+fn spawned_at(run: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(run)
 }
 
 impl Fixture {
@@ -120,6 +127,8 @@ impl Fixture {
             let (spec_tx, spec_rx) = watch::channel(spec);
             let (status_tx, status_rx) = watch::channel(Status {
                 phase: Phase::Running,
+                // A fixture has a few nodes, so the index fits in a u64.
+                started_at: Some(spawned_at(index as u64)),
                 rpc_addr: Some(addr(index)),
                 ..Status::default()
             });
@@ -167,6 +176,8 @@ impl Fixture {
             nodes,
             members: members_tx,
             builds: builds.clone(),
+            // A fixture has a few nodes, so their count fits in a u64.
+            runs: AtomicU64::new(networks.len() as u64),
         };
         fixture.publish();
         let panicked = AtomicBool::new(false);
@@ -215,15 +226,18 @@ impl Fixture {
     fn stop(&self, index: usize) {
         self.nodes[index].status.send_modify(|status| {
             status.phase = Phase::Stopped;
+            status.started_at = None;
             status.rpc_addr = None;
         });
         self.nodes[index].rpc.send_replace(None);
     }
 
-    /// The node at `index` runs again, with a new run's client.
+    /// The node at `index` runs again, with a new run's spawn time and client.
     fn run(&self, index: usize) {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
         self.nodes[index].status.send_modify(|status| {
             status.phase = Phase::Running;
+            status.started_at = Some(spawned_at(run));
             status.rpc_addr = Some(addr(index));
         });
         self.nodes[index].rpc.send_replace(Some(client(index)));
@@ -541,6 +555,50 @@ async fn a_quick_restart_finds_the_herd_where_it_left_it() {
         states,
         [HerdState::Off, HerdState::Single, HerdState::Agreed]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_stops_and_starts_while_the_herd_is_off_is_checked_again() {
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    let mut view = herd.watch(Network::Mainnet);
+    until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    // The second node stops, and the herd's last round sees it go. Then the first stops too,
+    // with no round to see it, and both stay stopped for an hour.
+    fixture.stop(1);
+    until(&mut view, "no herd", |view| view.state == HerdState::Off).await;
+    fixture.stop(0);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    // The first starts again far behind and syncing, alone: still no herd.
+    fixture
+        .chain
+        .send_modify(|chain| chain.put(&id(0), 0, H - 5_000));
+    fixture.run(0);
+    fixture.publish();
+    fixture.nodes[0].stats.send_modify(|stats| {
+        if let Some(stats) = stats {
+            stats.verification_progress = 0.5;
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(view.borrow_and_update().state, HerdState::Off);
+    // The second starts: the first round knows the first node's run is a new one, so it is
+    // catching up, not one node checking the chain at its old height.
+    fixture.run(1);
+    let back = until(&mut view, "a herd again", |view| {
+        view.state != HerdState::Off
+    })
+    .await;
+    assert!(
+        matches!(
+            back.node(&id(0)).map(|node| &node.relation),
+            Some(Relation::CatchingUp { .. })
+        ),
+        "{back:?}"
+    );
+    assert_eq!(back.state, HerdState::Checking, "{}", back.headline);
 }
 
 #[tokio::test(start_paused = true)]
