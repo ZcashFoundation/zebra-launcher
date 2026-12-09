@@ -117,8 +117,12 @@ where
         }
     }
 
-    /// What changed since the previous tick, or every current value when `full` (a hidden
-    /// UI shows again, or a viewer joins); `None` when nothing changed. `at_ms` is now.
+    /// What changed since the previous tick, or every current value when `full` (the desktop
+    /// UI shows again after being hidden); `None` when nothing changed. `at_ms` is now.
+    ///
+    /// A full tick marks every value seen for this builder, so a builder shared by several
+    /// viewers must not build one for a single viewer: the web feed gives a joining viewer
+    /// its full state from its `Model`, not from this builder.
     ///
     /// A value is carried when its watch got a value since the previous tick, even an equal
     /// one, and even when its sender is gone since: the last value before a watch closed is
