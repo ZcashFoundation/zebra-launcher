@@ -22,12 +22,6 @@ fn shows_legend(series: usize, separate: bool) -> bool {
     series >= 2 || (separate && series == 1)
 }
 
-/// Whether the tooltip adds the sum of the lines: not for lines of `separate` quantities, nor
-/// when the first line is the others' total already.
-fn tooltip_sums(separate: bool, first_is_total: bool) -> bool {
-    !separate && !first_is_total
-}
-
 /// Whether the area under the line is washed: an `area` chart's lone line, when it is the
 /// first series. A muted line (the whole computer's) is context, and a wash would make it read
 /// as the chart's subject.
@@ -65,12 +59,9 @@ pub fn LineChart(
     /// gives no total of them, and a lone line is named in the legend.
     #[prop(optional)]
     separate: bool,
-    /// The first line is the total the others are parts of (the peers, beside their counts by
-    /// direction), so the tooltip adds no sum of the lines.
-    #[prop(optional)]
-    first_is_total: bool,
 ) -> impl IntoView {
-    let sums = tooltip_sums(separate, first_is_total);
+    // Lines of one quantity (bytes read and written) add up in the tooltip.
+    let sums = !separate;
     let table = RwSignal::new(false);
     let table_data = table_data.unwrap_or(data);
     let note_text = move || note.and_then(|note| note.get());
@@ -472,15 +463,5 @@ mod tests {
         assert!(!washes(false, &["chart-series-1"]));
         assert!(!washes(true, &["chart-series-muted"]));
         assert!(!washes(true, &["chart-series-1", "chart-series-muted"]));
-    }
-
-    #[test]
-    fn the_tooltip_sums_only_parts_of_one_quantity_without_their_total() {
-        assert!(tooltip_sums(false, false), "bytes read and written");
-        assert!(!tooltip_sums(true, false), "a node and the whole computer");
-        assert!(
-            !tooltip_sums(false, true),
-            "the peers beside their counts by direction"
-        );
     }
 }
