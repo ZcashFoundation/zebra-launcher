@@ -187,8 +187,27 @@ fn mount_point(dir: &Path, dev: u64) -> PathBuf {
     top
 }
 
+/// GetDiskFreeSpaceExW follows a symbolic link or a junction in the path to the
+/// volume the folder is on, but GetVolumePathNameW names the volume from the
+/// path as written: with `state` in a data folder on `C:` linked to `E:\zcash`,
+/// `E:`'s space would be read under `C:`'s name and key. Both calls are given
+/// the path with its links resolved (in its `C:\` form where it has one), so
+/// they name the same volume. The path as written is measured when it cannot be
+/// resolved, or the resolved path cannot be read.
 #[cfg(windows)]
 fn platform_volume(dir: &Path) -> io::Result<Volume> {
+    match dunce::canonicalize(dir) {
+        Ok(resolved) if resolved != dir => {
+            volume_as_written(&resolved).or_else(|_| volume_as_written(dir))
+        }
+        _ => volume_as_written(dir),
+    }
+}
+
+/// The volume GetDiskFreeSpaceExW and GetVolumePathNameW read for `dir`, links in
+/// it unresolved ([`platform_volume`]).
+#[cfg(windows)]
+fn volume_as_written(dir: &Path) -> io::Result<Volume> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumePathNameW};
@@ -219,13 +238,35 @@ fn platform_volume(dir: &Path) -> io::Result<Volume> {
         return Err(io::Error::last_os_error());
     }
     let end = root.iter().position(|&c| c == 0).unwrap_or(root.len());
-    let label = String::from_utf16_lossy(&root[..end]);
+    let label = plain_volume_path(&String::from_utf16_lossy(&root[..end]));
     Ok(Volume {
         key: label.to_lowercase(),
         label,
         available,
         total,
     })
+}
+
+/// A volume path in the form Windows shows people: `\\?\C:\` as `C:\` and
+/// `\\?\UNC\server\share\` as `\\server\share\`, the forms GetVolumePathNameW
+/// gives for a resolved path that keeps its `\\?\` prefix (a long path, or one
+/// on a network share). Other paths are kept as they are.
+#[cfg(any(windows, test))]
+fn plain_volume_path(root: &str) -> String {
+    let after = |prefix: &str| {
+        root.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &root[prefix.len()..])
+    };
+    if let Some(share) = after(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else if let Some(drive) = after(r"\\?\").filter(
+        |rest| matches!(rest.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic()),
+    ) {
+        drive.to_string()
+    } else {
+        root.to_string()
+    }
 }
 
 /// Creates `dir` if needed and checks that the launcher can write there, by
@@ -771,6 +812,28 @@ mod tests {
                 "{}",
                 volume.label
             );
+        }
+    }
+
+    /// A resolved path keeps its `\\?\` prefix when it is long or on a network share, and
+    /// GetVolumePathNameW keeps it in the volume path: the label and the key drop it, so a
+    /// volume has one name whichever path it was read through.
+    #[test]
+    fn a_volume_path_is_named_without_its_verbatim_prefix() {
+        let guid = r"\\?\Volume{0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0}\";
+        for (root, plain) in [
+            (r"C:\", r"C:\"),
+            (r"\\?\D:\", r"D:\"),
+            (r"\\?\d:\", r"d:\"),
+            (r"\\?\UNC\nas\zcash\", r"\\nas\zcash\"),
+            (r"\\?\unc\nas\zcash\", r"\\nas\zcash\"),
+            (r"\\nas\zcash\", r"\\nas\zcash\"),
+            (r"C:\mnt\e\", r"C:\mnt\e\"),
+            // A volume with no drive letter keeps its only name.
+            (guid, guid),
+            (r"\\?\", r"\\?\"),
+        ] {
+            assert_eq!(plain_volume_path(root), plain, "{root}");
         }
     }
 

@@ -156,7 +156,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | Unit | Bytes, shown with `format::bytes` (decimal) as in the first run. |
 | Linux | `statvfs` through nix, as `firstrun::free_space` does today: `f_bavail × f_frsize` and `f_blocks × f_frsize`. Volumes are grouped by `MetadataExt::dev()`. A volume's label is the folder's topmost ancestor on the same device. |
 | macOS | The same as Linux. The label of the data volume can read `/Users`. |
-| Windows | `GetDiskFreeSpaceExW` with its total out-parameter, which `firstrun.rs` passes as null today. Volumes are grouped and labelled by `GetVolumePathNameW` (for example `D:\`). |
+| Windows | `GetDiskFreeSpaceExW` with its total out-parameter, which `firstrun.rs` passes as null today. Volumes are grouped and labelled by `GetVolumePathNameW` (for example `D:\`). Both are given the folder with its links resolved (`dunce::canonicalize`): `GetVolumePathNameW` does not follow a symbolic link or a junction that `GetDiskFreeSpaceExW` follows, so a `state` linked to another disk would get that disk's numbers under the data folder's name. A folder that cannot be resolved is read as written. |
 | Cost | One call per volume every 30 s, on its own blocking task, because `statvfs` on a dead network mount can hang. |
 | Caveats | Before the chain exists, the nearest existing folder above it is measured, but never a folder above the data folder: a data folder that cannot be read (its disk unplugged, its mount point gone, a network mount that dropped), or a link in it to such a disk, gives no reading rather than the space of the disk the folder above it is on. The first run still measures the nearest existing ancestor of a folder that does not exist yet. |
 
@@ -1714,7 +1714,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
 
    - `firstrun::Volume` is as designed. On Unix the label is the topmost of the folder and
      its ancestors on the folder's device, so a bind mount or a btrfs subvolume is a volume
-     of its own; on Windows the key is the volume path in lower case.
+     of its own; on Windows the key is the volume path in lower case, read from the folder
+     with its links resolved, as its space is.
    - `MachineReader::volume` has a default, `firstrun::volume_within`, which the platform
      readers keep; tests script it. A `DataDir`'s path is the folder of the node's chain
      database, `<data folder>/state/state` (`state` in zebrad's `state.cache_dir`, where a

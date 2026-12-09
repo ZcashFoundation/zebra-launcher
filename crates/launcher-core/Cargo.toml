@@ -39,6 +39,8 @@ nix = { workspace = true, features = ["signal", "process", "fs", "feature"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# The volume read's resolved paths, without the `\\?\` prefix where they can drop it.
+dunce = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
