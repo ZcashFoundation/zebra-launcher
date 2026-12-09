@@ -732,8 +732,12 @@ rows.
 - **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
   write, opening and closing the file, so no handle stays open on a node's folder.
   `close` also writes the coarse rows of the minute and the 10 minutes still open, and
-  syncs the files. A file whose write fails loses its buffered rows, and the error goes to
-  the caller.
+  syncs the files it appends to and those the last `flush` appended to. So the current file
+  of each tier is synced even when the last flush took every 10 s row, and so is a file a
+  tier left for a new one in that flush. Files appended to before had a minute or more for
+  the system to write them, and a sync of each at every exit would cost a flush of the
+  disk's cache apiece. A file deleted since needs no sync. A file whose write fails loses
+  its buffered rows, and the error goes to the caller.
 - **Bounds.** A file goes once every row it can hold is older than its tier keeps
   (`prune`). About 29 MB per series at full retention, 290 MB for 8 nodes, Zeal and the
   computer. Over `CAP_BYTES` (1 GiB) for every series together, `prune` deletes the oldest
@@ -828,7 +832,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
 - **Exit.** Once the nodes stopped, the exit flow calls `RecorderHandle::flush`, which sends
   `RecMsg::Flush` and waits at most 10 s (`FLUSH_WAIT`). The thread takes a last row of
   every series, closes the runs whose probe moved on and Zeal's, writes the coarse rows still
-  open, appends and syncs every file, answers and ends.
+  open, appends every file and syncs those of the last minute (`close` above), answers and
+  ends.
 - **Failures.** A series whose files cannot be opened records nothing and is tried again
   every tick. A failed write (open, append, `node.json`, `runs.jsonl`) is logged once per
   streak for each series (`logfile::FailureStreak`). A run closes once even when its line or

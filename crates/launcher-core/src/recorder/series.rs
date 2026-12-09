@@ -219,7 +219,7 @@ impl Series {
         }
     }
 
-    /// Writes the rows still open and syncs the files, for a clean exit.
+    /// Writes the rows still open and syncs the files of the last minute, for a clean exit.
     pub fn close(&mut self, now: u64) {
         if let Some(store) = self.store.take() {
             let result = store.close();

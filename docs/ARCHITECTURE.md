@@ -825,8 +825,8 @@ series. `start` makes its std `mpsc` channel before the registry, whose hub
 of every sample (`RecMsg::Memory`). The thread publishes `watch<Arc<Latest>>`: each series'
 row and its rows from 1 minute, 10 minutes and a day before, and since when a write has
 been failing. It appends its buffered rows every 60 s; the exit flow flushes it once the
-nodes stopped (`RecorderHandle::flush`: a last row, the closed runs, every file written and
-synced). `AppState::recorder` keeps its handle. Nothing in the UI reads the stored history
+nodes stopped (`RecorderHandle::flush`: a last row, the closed runs, every file written,
+those of the last minute synced). `AppState::recorder` keeps its handle. Nothing in the UI reads the stored history
 yet.
 
 **Dashboard.** The UI keeps three histories since the launcher opened, in its memory.

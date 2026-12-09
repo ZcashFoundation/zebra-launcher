@@ -12,10 +12,10 @@
 //!
 //! A coarse row's `mx` is the most memory of the rows it stands for.
 //! [`SeriesStore::append`] only buffers. [`SeriesStore::flush`] appends what is buffered, and
-//! [`SeriesStore::close`] also writes the coarse rows still open and syncs the files. A file
-//! goes once every row it can hold is older than its tier keeps ([`prune`]). Over
-//! [`CAP_BYTES`] for every series together, the oldest files go first, a coarser one first
-//! among files that start the same day.
+//! [`SeriesStore::close`] also writes the coarse rows still open and syncs the files it
+//! appends to and those the last flush appended to. A file goes once every row it can hold
+//! is older than its tier keeps ([`prune`]). Over [`CAP_BYTES`] for every series together,
+//! the oldest files go first, a coarser one first among files that start the same day.
 //!
 //! A row's counters are lifetime totals: `node.json`'s `base`, the totals before the open
 //! run, plus that run's own. `node.json` is replaced through a temporary file and a rename
@@ -34,7 +34,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -405,6 +405,13 @@ pub struct SeriesStore {
     unwritten_runs: Vec<u8>,
     /// Rows not appended yet, as JSON lines, by file.
     buffered: BTreeMap<PathBuf, Vec<u8>>,
+    /// The tier files the newest flush appended to, which it did not sync: the close syncs
+    /// them with its own. They hold the current file of each tier that the close may not
+    /// append to (the 10 s file, when the last flush took every row), and the file a tier
+    /// left in that flush for a new one. Rows appended before that flush had a minute or more
+    /// for the system to write them, and syncing every file of the session at each exit would
+    /// cost a flush of the disk's cache for each.
+    unsynced: BTreeSet<PathBuf>,
     /// The newest row of the current minute and of the current 10 minutes, carrying the
     /// most memory of their rows so far; written when a row of the next one comes.
     open_rows: [Option<Row>; 2],
@@ -459,6 +466,7 @@ impl SeriesStore {
             node_json_behind: false,
             unwritten_runs: Vec::new(),
             buffered: BTreeMap::new(),
+            unsynced: BTreeSet::new(),
             open_rows: [None, None],
         };
         Ok((store, closed))
@@ -510,8 +518,15 @@ impl SeriesStore {
     }
 
     /// Writes the coarse rows still open, appends every buffered row, as
-    /// [`flush`](Self::flush) does, and syncs the files, for a clean shutdown.
+    /// [`flush`](Self::flush) does, and syncs the files it appends to and those the last flush
+    /// appended to, for a clean shutdown. A file deleted since (pruned, or its history
+    /// forgotten) needs no sync.
     pub fn close(mut self) -> io::Result<()> {
+        self.write_and_sync()
+    }
+
+    /// [`close`](Self::close)'s work, leaving the store to look at.
+    fn write_and_sync(&mut self) -> io::Result<()> {
         for (index, tier) in COARSE.into_iter().enumerate() {
             if let Some(open) = self.open_rows[index].take() {
                 self.buffer(tier, &open);
@@ -589,16 +604,40 @@ impl SeriesStore {
             .extend_from_slice(&json_line(row));
     }
 
+    /// Appends the buffered rows, syncing them when `sync` is set, and then also every file a
+    /// flush left unsynced ([`Self::unsynced`]). Without `sync`, the files appended to now
+    /// replace those.
     fn write_out(&mut self, sync: bool) -> io::Result<()> {
         let mut result = self.append_runs();
         if self.node_json_behind {
             result = result.and(self.save_node_json());
         }
-        for (path, lines) in std::mem::take(&mut self.buffered) {
-            if let Err(err) = append_lines(&path, &lines, sync)
-                && result.is_ok()
-            {
-                result = Err(err);
+        let buffered = std::mem::take(&mut self.buffered);
+        if !sync && !buffered.is_empty() {
+            self.unsynced.clear();
+        }
+        for (path, lines) in buffered {
+            match append_lines(&path, &lines, sync) {
+                Ok(()) if sync => {
+                    self.unsynced.remove(&path);
+                }
+                Ok(()) => {
+                    self.unsynced.insert(path);
+                }
+                Err(err) => {
+                    if result.is_ok() {
+                        result = Err(err);
+                    }
+                }
+            }
+        }
+        if sync {
+            for path in std::mem::take(&mut self.unsynced) {
+                if let Err(err) = sync_file(&path)
+                    && result.is_ok()
+                {
+                    result = Err(err);
+                }
             }
         }
         result
@@ -667,6 +706,17 @@ fn read_node_json(path: &Path) -> io::Result<NodeJson> {
 /// file or the new one, never a torn one.
 fn write_node_json(path: &Path, state: &NodeJson) -> io::Result<()> {
     write_atomic(path, &json_line(state))
+}
+
+/// Syncs the data appended to `path`; nothing when it is gone.
+fn sync_file(path: &Path) -> io::Result<()> {
+    // Opened for writing, without a truncation, since Windows syncs a file only through a
+    // handle that may write it. Nothing is written.
+    match OpenOptions::new().write(true).open(path) {
+        Ok(file) => file.sync_data(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// Appends `lines`, whole JSON lines, to `path`, creating it. After a torn last line it
@@ -1376,6 +1426,64 @@ mod tests {
                 files.dir.join("1m-2027-01.jsonl")
             ]
         );
+    }
+
+    /// A clean shutdown syncs the files the last flush appended to, as well as its own. The
+    /// Recorder's last tick can land on a flush, which appends the 10 s rows without a sync
+    /// and leaves the close none to append: the close still syncs their file. Each flush
+    /// replaces the files to sync with its own, and a file deleted since needs no sync.
+    #[test]
+    fn closing_syncs_the_files_the_last_flush_appended_to() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let files = SeriesFiles::in_dir(root.path().join("history"));
+        let path = |name: &str| files.dir.join(name);
+        let unsynced = |store: &SeriesStore| store.unsynced.iter().cloned().collect::<Vec<_>>();
+        let (mut store, _) = open(&files, NEW_YEARS_EVE);
+        let append = |store: &mut SeriesStore, rows: std::ops::RangeInclusive<u64>| {
+            for i in rows {
+                store.append(&row(NEW_YEARS_EVE + 10 * i));
+            }
+        };
+
+        // 23:58:00 to 23:59:00: the 10 s rows, and the minute from 23:58 once 23:59 comes.
+        append(&mut store, 0..=6);
+        store.flush().expect("the rows are appended");
+        assert_eq!(
+            unsynced(&store),
+            [path("10s-2026-12-31.jsonl"), path("1m-2026-12.jsonl")]
+        );
+        // To 00:00:00: the day, the minute and the 10 minutes end.
+        append(&mut store, 7..=12);
+        store.flush().expect("the rows are appended");
+        assert_eq!(
+            unsynced(&store),
+            [
+                path("10m-2026.jsonl"),
+                path("10s-2026-12-31.jsonl"),
+                path("10s-2027-01-01.jsonl"),
+                path("1m-2026-12.jsonl"),
+            ]
+        );
+        // To 00:00:50: only the new day's 10 s file; last year's had their minute to reach
+        // the disk.
+        append(&mut store, 13..=17);
+        store.flush().expect("the rows are appended");
+        assert_eq!(unsynced(&store), [path("10s-2027-01-01.jsonl")]);
+
+        // The close has no 10 s row to append, and syncs that file with the coarse ones.
+        store.write_and_sync().expect("the store closes");
+        assert_eq!(unsynced(&store), Vec::<PathBuf>::new());
+        let read = |name: &str| read_rows(&path(name)).expect("the file reads");
+        assert_eq!(read("10s-2027-01-01.jsonl").len(), 6);
+        assert_eq!(read("1m-2027-01.jsonl"), [row(NEW_YEARS_EVE + 10 * 17)]);
+
+        // A file deleted after the flush that appended to it (pruned, or its history
+        // forgotten) needs no sync.
+        let (mut store, _) = open(&files, NEW_YEARS_EVE + 180);
+        append(&mut store, 18..=18);
+        store.flush().expect("the row is appended");
+        fs::remove_file(path("10s-2027-01-01.jsonl")).expect("the file goes");
+        store.close().expect("the store closes");
     }
 
     #[test]

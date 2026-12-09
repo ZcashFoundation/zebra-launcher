@@ -44,8 +44,9 @@
 //! counters from 0.
 //!
 //! [`RecMsg::Flush`], sent by the exit path once the nodes stopped, takes a last row of every
-//! series, closes the runs that ended and Zeal's own, writes every file and syncs it, answers
-//! and ends the thread. A write that fails is logged once per streak, for each series. A
+//! series, closes the runs that ended and Zeal's own, writes every file and syncs those the
+//! rows of the last minute went to ([`store::SeriesStore::close`]), answers and ends the
+//! thread. A write that fails is logged once per streak, for each series. A
 //! series whose files cannot be opened records nothing, and is tried again every tick.
 //!
 //! A node's history lives in its data folder ([`store::SeriesFiles::node`]). A node that
@@ -162,8 +163,8 @@ pub enum RecMsg {
         files: SeriesFiles,
         done: oneshot::Sender<Result<(), (PathBuf, io::Error)>>,
     },
-    /// Zeal is exiting: take a last row, close what ended, write and sync every file, answer,
-    /// and stop.
+    /// Zeal is exiting: take a last row, close what ended, write every file and sync those of
+    /// the last minute, answer, and stop.
     Flush(oneshot::Sender<()>),
 }
 
@@ -345,9 +346,9 @@ impl RecorderHandle {
         self.latest.clone()
     }
 
-    /// Asks the Recorder for its last rows and to write and sync every file, then stop; waits
-    /// at most [`FLUSH_WAIT`]. Whether it answered in time. For the exit path, once the nodes
-    /// stopped.
+    /// Asks the Recorder for its last rows and to write every file and sync those of the last
+    /// minute, then stop; waits at most [`FLUSH_WAIT`]. Whether it answered in time. For the
+    /// exit path, once the nodes stopped.
     pub async fn flush(&self) -> bool {
         let (done, flushed) = oneshot::channel();
         if self.tx.send(RecMsg::Flush(done)).is_err() {
@@ -575,7 +576,8 @@ impl Recorder {
     }
 
     /// The flush at a clean exit: a last tick, then the runs that ended and Zeal's own are
-    /// closed, and every file is written and synced. The flushes asked for are answered.
+    /// closed, and every file is written, those of the last minute synced. The flushes asked
+    /// for are answered.
     pub fn finish(&mut self, now: SystemTime) {
         self.tick_at(now);
         let t = unix(now);
