@@ -5,7 +5,9 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{EosInfo, ExitInfo, NodeDetails, NodeStats, OpenTarget, Phase, Status};
+use launcher_types::{
+    EosInfo, ExitInfo, NodeDetails, NodeId, NodeStats, OpenTarget, Phase, Status,
+};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -248,26 +250,35 @@ fn text_cell(text: String) -> AnyView {
     text.into_any()
 }
 
+/// The note held for `node`: a note about a click on another node's card is not this one's.
+fn note_for<T>(held: Option<(NodeId, T)>, node: &NodeId) -> Option<T> {
+    held.and_then(|(about, note)| (about == *node).then_some(note))
+}
+
 /// The Node and Chain cards.
 #[component]
 pub(super) fn Details(dash: Dash) -> impl IntoView {
     let state = dash.state;
-    let open_error = Transient::<String>::new();
+    // The notes below keep the node they are about: the card stays mounted while the user
+    // picks another node, and shows a note only on its node's card.
+    let open_error = Transient::<(NodeId, String)>::new();
     let open_data_dir = move |_| {
         let node = state.node_untracked().id();
+        open_error.clear();
         spawn_local(async move {
             if let Err(error) = api::open_path(OpenTarget::DataDir, Some(&node)).await {
-                open_error.hold(format!("Could not open the data folder: {error}"));
+                open_error.hold((node, format!("Could not open the data folder: {error}")));
             }
         });
     };
     // The best block's Copy button: "Copied" for a moment, or the failure in its place.
-    let copied = Transient::<Result<(), String>>::new();
+    let copied = Transient::<(NodeId, Result<(), String>)>::new();
     let copy = move |text: String| {
+        let node = state.node_untracked().id();
         spawn_local(async move {
             match copy_to_clipboard(&text).await {
-                Ok(()) => copied.show_for(Ok(()), COPIED_FOR),
-                Err(error) => copied.hold(Err(format!("Could not copy: {error}"))),
+                Ok(()) => copied.show_for((node, Ok(())), COPIED_FOR),
+                Err(error) => copied.hold((node, Err(format!("Could not copy: {error}")))),
             }
         });
     };
@@ -357,7 +368,10 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                         <span class="dash-folder">
                             <span>{folder}</span>
                             <button class="link" type="button" on:click=open_data_dir>"Open"</button>
-                            {move || open_error.get().map(|error| view! { <span class="error">{error}</span> })}
+                            {move || {
+                                note_for(open_error.get(), &state.node().id())
+                                    .map(|error| view! { <span class="error">{error}</span> })
+                            }}
                         </span>
                     }
                     .into_any(),
@@ -445,7 +459,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                             </button>
                             <span class="dash-copy-note" role="status">
                                 {move || {
-                                    copied.get().map(|outcome| match outcome {
+                                    note_for(copied.get(), &state.node().id()).map(|outcome| match outcome {
                                         Ok(()) => view! { <span>"Copied"</span> }.into_any(),
                                         Err(error) => view! { <span class="error">{error}</span> }.into_any(),
                                     })
@@ -492,6 +506,28 @@ mod tests {
     use launcher_types::{ExitClass, ValuePool};
 
     use super::*;
+
+    #[test]
+    fn a_note_about_one_nodes_click_stays_off_another_nodes_card() {
+        let a = NodeId::new("zebrad-mainnet").unwrap();
+        let b = NodeId::new("zebrad-mainnet-2").unwrap();
+        let owner = Owner::new();
+        owner.with(|| {
+            // Open failed on A's card; then the user picks B.
+            let open_error = Transient::<(NodeId, String)>::new();
+            open_error.hold((a.clone(), "Could not open the data folder: x".to_owned()));
+            assert_eq!(note_for(open_error.get(), &b), None);
+            assert_eq!(
+                note_for(open_error.get(), &a).as_deref(),
+                Some("Could not open the data folder: x")
+            );
+            // The same for a failed copy of A's best block.
+            let copied = Transient::<(NodeId, Result<(), String>)>::new();
+            copied.hold((a.clone(), Err("Could not copy: denied".to_owned())));
+            assert_eq!(note_for(copied.get(), &b), None);
+            assert!(note_for(copied.get(), &a).is_some());
+        });
+    }
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
