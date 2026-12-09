@@ -110,12 +110,14 @@ hidden.
   panic 30 s into the first run, as the backend's can: the samples stop while zebrad keeps
   running, and the card says it is not measured until zebrad's next run, which Restart
   starts. The card's three charts (CPU, memory and disk I/O, beside the computer's CPU and
-  memory in use) follow the range control; `?backfill` starts zebrad's run 45 minutes before
-  the page loaded and hands the page its resource samples and the computer's of the 40
-  minutes before the load at once, so the charts have history from the start. Every 10 s
-  the mock also stores a row of every node and of the computer from those samples, which
-  `get_series` reads as the backend's stored history (the last 6 h, `?backfill`'s samples
-  among them). The computer's samples list the volumes of the nodes' data folders: `/` with the launcher's
+  memory in use), the Blocks behind and Peers charts and the tiles' sparklines draw the
+  stored history `get_series` gives, over the range control: every 10 s the mock stores a row
+  of every node and of the computer from its samples and statistics, as the backend's
+  Recorder does (the last 6 h, which All reads at one row per 10 minutes), and the Dashboard
+  asks for them at once and every 30 s. `?backfill` starts zebrad's run 45 minutes before the
+  page loaded and hands the page its resource samples and the computer's of the 40 minutes
+  before the load at once, stored as rows too, so the resource charts have history from the
+  start. The computer's samples list the volumes of the nodes' data folders: `/` with the launcher's
   data folder has 212.4 GB free, which the Disk tile and the card's last line show. Three
   flags put the dashboard's verdict into its resource rules: `?lowdisk` leaves 1.4 GB free on
   the main node's volume ("Disk almost full", with the Disk tile in the warning tone), and
@@ -297,9 +299,10 @@ to the CSP when it serves the bundled assets.
 | `src/format.rs` | Display helpers: numbers, durations, relative times, exit classes. Pure, tested natively |
 | `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers and where `log_history` starts to fill them (`gap_start`), level and text filters. Pure, tested natively |
 | `src/insights.rs`, `src/insights/fields.rs` | Log analysis: sync stage, problems, startup milestones and activity counts folded from the log stream; tolerant readers for the fields of a zebrad line. Pure, tested natively |
-| `src/stats_history.rs` | The `NodeStats` samples since the launcher opened, for the dashboard's charts and rates. Pure, tested natively |
+| `src/series.rs` | The Dashboard's series of the stored history (`get_series`): what it asks for every 30 s and from where, the points it keeps of the range's span, and the charts, sparklines and changes over a range built from them, in memos built again only when an answer brings new points. Pure, tested natively |
+| `src/stats_history.rs` | The `NodeStats` samples since the launcher opened (4 h), for the dashboard's rates, its tile deltas over up to 4 h, the Mempool sparkline and the verdict. Pure, tested natively |
 | `src/metrics_history.rs` | The metrics snapshots since the launcher opened, each reduced to `KEPT_FAMILIES` (4 h of the backend's 30 s reads), for the dashboard's derived series and the gauges it shows. Pure, tested natively |
-| `src/resource_history.rs` | The samples of the node's process tree since the launcher opened, for the Resources card's one-minute rates, sparklines and last-run line. Pure, tested natively |
+| `src/resource_history.rs` | The samples of the node's process tree since the launcher opened, for the Resources card's one-minute rates, process table and last-run line. Pure, tested natively |
 | `src/charts.rs`, `src/charts/line_chart.rs`, `src/charts/widgets.rs` | Inline SVG line charts (crosshair, keyboard navigation, table view), stat tiles with sparklines, the sync meter and the range control; the geometry is pure and tested natively |
 | `src/grafana_url.rs` | Builds the URL the Grafana tab embeds from the saved Grafana URL, the picked dashboard, time range, refresh and theme. Pure, tested natively |
 | `src/config_form.rs`, `src/config_form/schema.rs` | zebrad's configuration as a form: the schema of every key the bundled zebrad accepts, values read from `zebrad.toml` with `toml_edit`, validation, and edits written back into the same document. Pure, tested natively; a test pins the schema to the `zebrad generate` fixture |

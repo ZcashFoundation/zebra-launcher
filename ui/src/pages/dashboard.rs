@@ -6,18 +6,21 @@
 //! Resources card renders in every state: loading, running, stopped and refetching replace
 //! values in place; the card appears with the node's first sample. While the page shows a
 //! running node in a visible window it asks for the node's peer list every
-//! [`PEERS_INTERVAL`]: nothing else asks for it.
+//! [`PEERS_INTERVAL`]: nothing else asks for it. While it is on screen in a visible window it
+//! asks for the node's and the computer's series of the stored history every
+//! [`SERIES_INTERVAL`], which its charts and sparklines draw ([`crate::series`]).
 
 mod activity;
 mod details;
 pub(crate) mod resources;
 mod status_card;
-mod tiles;
+pub(crate) mod tiles;
 
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, PeerInfo, Phase, eos_within,
+    history::{SeriesKind, SeriesReply, Span},
     metrics::names,
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -35,7 +38,8 @@ use crate::{
     health::{HealthInput, ResourceInput, Verdict, checkpoint_at_work, health_verdict},
     metrics_history::MetricsHistory,
     node_state::NodeState,
-    stats_history::{Field, Sample, StatsHistory},
+    series::{self, DashSeries, Line, Of, SERIES_INTERVAL, span_of},
+    stats_history::{Sample, StatsHistory},
 };
 
 use self::{
@@ -128,6 +132,9 @@ pub(crate) struct Dash {
     /// The range control's value: it scopes the tile deltas and sparklines and the charts,
     /// never the hero's pace, the current values, the problems or the peers.
     pub range: RwSignal<Range>,
+    /// The node's and the computer's series of the stored history over the range's span, which
+    /// the charts and sparklines draw.
+    pub series: RwSignal<DashSeries>,
     /// The samples in the range, oldest first.
     pub window: Memo<Vec<Sample>>,
     /// The newest numbers: the published stats, or the last sample once zebrad stopped
@@ -290,6 +297,137 @@ fn ask_for_peers_while_shown(state: AppState) {
     on_cleanup(move || asks.stop(clear));
 }
 
+/// The Dashboard's asks for its series of the stored history (`get_series`), apart from the
+/// browser's timer and the backend call so a native test can drive them.
+#[derive(Clone, Copy)]
+struct SeriesAsks {
+    /// The node and span to ask about now, tracked: none while the page is not on screen in a
+    /// shown window.
+    wanted: Memo<Option<(String, Span)>>,
+    /// What the answers brought.
+    series: RwSignal<DashSeries>,
+    /// An ask is out: one at a time, so answers land in the order they were asked for.
+    out: StoredValue<bool>,
+    /// The last ask failed: only the first failure of a streak goes to the banner.
+    failing: StoredValue<bool>,
+}
+
+impl SeriesAsks {
+    fn new(
+        tab: RwSignal<Tab>,
+        shown: RwSignal<bool>,
+        selected: RwSignal<NodeState>,
+        range: RwSignal<Range>,
+        series: RwSignal<DashSeries>,
+    ) -> Self {
+        let wanted = Memo::new(move |_| {
+            let on_screen = tab.get() == Tab::Dashboard && shown.get();
+            on_screen.then(|| {
+                let node = selected.get().info.with(|info| info.id.as_str().to_owned());
+                (node, span_of(range.get()))
+            })
+        });
+        SeriesAsks {
+            wanted,
+            series,
+            out: StoredValue::new(false),
+            failing: StoredValue::new(false),
+        }
+    }
+
+    /// Starts the series over for the `wanted` node and span, when they are not theirs: another
+    /// node's or span's points are not these.
+    fn follow(self, wanted: &(String, Span)) {
+        let (node, span) = wanted;
+        self.series
+            .maybe_update(|series| series.follow(node, *span));
+    }
+
+    /// Asks with `call` for what the series lack ([`DashSeries::asks`]), kind after kind, and
+    /// takes the answers together, unless the node or span changed meanwhile, or an ask
+    /// failed: the next ask asks for the same again. Nothing is asked while an ask is out, nor
+    /// once the page went. The text for the banner, for the first failure of a streak only.
+    async fn ask(
+        self,
+        call: impl AsyncFn(SeriesKind, Vec<String>, Span, Option<u64>) -> api::ApiResult<SeriesReply>,
+    ) -> Option<String> {
+        if self.out.try_get_value() != Some(false) {
+            return None;
+        }
+        let (node, span, asks) = self.series.try_with_untracked(|series| {
+            (series.node().to_owned(), series.span(), series.asks())
+        })?;
+        self.out.set_value(true);
+        let mut answers = Vec::with_capacity(asks.len());
+        let mut failure = None;
+        for (kind, names, since) in asks {
+            match call(kind, names, span, since).await {
+                Ok(reply) => answers.push((kind, reply)),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        // The page may have gone meanwhile (it is mounted only while shown), and these values
+        // with it: a failure still reaches the banner.
+        self.out.try_set_value(false);
+        let was_failing = self.failing.try_get_value().unwrap_or(false);
+        self.failing.try_set_value(failure.is_some());
+        match failure {
+            None => {
+                self.series.try_maybe_update(|series| {
+                    (series.is_for(&node, span) && series.apply(answers), ())
+                });
+                None
+            }
+            Some(error) if !was_failing => Some(format!("Reading the stored history: {error}")),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Asks for the shown node's series of the stored history and the computer's at once, then
+/// every [`SERIES_INTERVAL`], while the page is on screen in a shown window ([`SeriesAsks`]);
+/// another node or span starts them over, and the interval is cleared when the page is hidden
+/// and when it goes.
+fn ask_for_series_while_shown(state: AppState, range: RwSignal<Range>) -> RwSignal<DashSeries> {
+    let node = state.node().id();
+    let series = RwSignal::new(DashSeries::new(
+        node.as_str(),
+        span_of(range.get_untracked()),
+    ));
+    let asks = SeriesAsks::new(state.tab, state.shown, state.selected, range, series);
+    let ask = move || {
+        spawn_local(async move {
+            let call = async |kind, names: Vec<String>, span, since| {
+                api::get_series(&names, kind, span, since).await
+            };
+            if let Some(error) = asks.ask(call).await {
+                state.backend_error.set(Some(error));
+            }
+        });
+    };
+    let interval = StoredValue::new(None::<IntervalHandle>);
+    let stop = move || {
+        if let Some(handle) = interval.try_get_value().flatten() {
+            handle.clear();
+            interval.try_set_value(None);
+        }
+    };
+    Effect::new(move |_| {
+        let wanted = asks.wanted.get();
+        stop();
+        if let Some(wanted) = wanted {
+            asks.follow(&wanted);
+            ask();
+            interval.set_value(set_interval_with_handle(ask, SERIES_INTERVAL).ok());
+        }
+    });
+    on_cleanup(stop);
+    series
+}
+
 /// Runs `f` with the verdict's input borrowed from the state. Inside a reactive context every
 /// signal read is tracked; in an event handler none is.
 pub(crate) fn with_health_input<R>(
@@ -370,70 +508,100 @@ pub(crate) fn eos_banner_text(version: &str, eos: &EosInfo, date: &str, now: Sys
     )
 }
 
-/// The Blocks behind the tip chart: zebrad's estimate of the tip minus the verified height.
-pub(crate) fn behind_chart(window: &[Sample]) -> ChartData {
-    ChartData::from_samples(window, &[("Behind", "chart-series-1", Field::Behind)])
+/// The Blocks behind the tip chart's line.
+const BEHIND: Line = Line {
+    kind: SeriesKind::Behind,
+    of: Of::Node,
+    label: "Behind",
+    class: "chart-series-1",
+};
+
+/// The Peers chart's line.
+const PEERS: Line = Line {
+    kind: SeriesKind::Peers,
+    of: Of::Node,
+    label: "Peers",
+    class: "chart-series-1",
+};
+
+/// The Blocks behind the tip chart: zebrad's estimate of the tip minus the verified height,
+/// from the stored history.
+pub(crate) fn behind_chart(series: &DashSeries, range: Range) -> ChartData {
+    series.chart(range, &[BEHIND])
 }
 
 /// The same chart's table: Behind, then the height and the estimated tip it comes from.
-pub(crate) fn behind_table(window: &[Sample]) -> ChartData {
-    let mut data = behind_chart(window);
-    for (name, field) in [
-        ("Height", Field::Height),
-        ("Estimated tip", Field::EstimatedHeight),
-    ] {
+pub(crate) fn behind_table(series: &DashSeries, range: Range) -> ChartData {
+    let height = Line {
+        kind: SeriesKind::Height,
+        label: "Height",
+        class: "chart-series-muted",
+        ..BEHIND
+    };
+    let mut data = series.chart(range, &[BEHIND, height]);
+    if let [behind, height] = data.series.as_slice() {
+        let tip = behind
+            .values
+            .iter()
+            .zip(&height.values)
+            .map(|(behind, height)| behind + height)
+            .collect();
         data.series.push(Series {
-            name,
+            name: "Estimated tip",
             class: "chart-series-muted",
-            values: window.iter().map(|s| s.get(field) as f64).collect(),
+            values: tip,
         });
     }
     data
 }
 
-/// The Peers chart: the connected peers of every sample (`getinfo.connections`), and once a
-/// peer list reaches a sample of the window (`split`), the Outbound and Inbound lines beside
-/// them. A sample no list reaches is a gap in the direction lines, not 0: the lists come only
-/// while the Dashboard shows the node, so the total is the only line of the times between.
-pub(crate) fn peers_chart(window: &[Sample], split: bool) -> ChartData {
-    let mut data = ChartData::from_samples(window, &[("Peers", "chart-series-1", Field::Peers)]);
-    if split {
-        let direction = |field: Field| -> Vec<f64> {
-            window
+/// The Peers chart: the connected peers (`getinfo.connections`) from the stored history. Their
+/// directions come only from the peer lists the Dashboard asks for while it shows the node,
+/// so they are in the table, not drawn.
+pub(crate) fn peers_chart(series: &DashSeries, range: Range) -> ChartData {
+    series.chart(range, &[PEERS])
+}
+
+/// The Peers chart's table: the count, then by direction at the times a peer list reaches
+/// ([`StatsHistory::peer_split_at`], a dash at the others), and the peer set's ready and
+/// unready counts from the metrics page (the newest reading at or before each time, a dash
+/// before the first), each while the histories have any.
+pub(crate) fn peers_table(
+    mut data: ChartData,
+    history: &StatsHistory,
+    metrics: &MetricsHistory,
+) -> ChartData {
+    let splits: Vec<Option<(u32, u32)>> = data
+        .times
+        .iter()
+        .map(|at| history.peer_split_at(*at))
+        .collect();
+    if splits.iter().any(Option::is_some) {
+        let direction = |pick: fn((u32, u32)) -> u32| -> Vec<f64> {
+            splits
                 .iter()
-                .map(|sample| match sample.peer_split() {
-                    // A count of peers, a `u32` widened to `u64`, is exact in an `f64`.
-                    Some(_) => sample.get(field) as f64,
-                    None => f64::NAN,
-                })
+                .map(|split| split.map_or(f64::NAN, |split| f64::from(pick(split))))
                 .collect()
         };
         data.series.push(Series {
             name: "Outbound",
-            class: "chart-series-2",
-            values: direction(Field::PeersOutbound),
+            class: "chart-series-muted",
+            values: direction(|(_, outbound)| outbound),
         });
         data.series.push(Series {
             name: "Inbound",
-            class: "chart-series-3",
-            values: direction(Field::PeersInbound),
+            class: "chart-series-muted",
+            values: direction(|(inbound, _)| inbound),
         });
     }
-    data
-}
-
-/// The Peers chart's table: the plotted series, then the peer set's ready and unready counts
-/// from the metrics page (the newest reading at or before each sample, a dash before the
-/// first) while the history has any.
-pub(crate) fn peers_table(window: &[Sample], split: bool, metrics: &MetricsHistory) -> ChartData {
-    let mut data = peers_chart(window, split);
     for (name, metric) in [
         ("Ready", names::READY_PEERS),
         ("Unready", names::UNREADY_PEERS),
     ] {
-        let values: Vec<f64> = window
+        let values: Vec<f64> = data
+            .times
             .iter()
-            .map(|s| metrics.value_at(metric, s.at).unwrap_or(f64::NAN))
+            .map(|at| metrics.value_at(metric, *at).unwrap_or(f64::NAN))
             .collect();
         if values.iter().any(|v| v.is_finite()) {
             data.series.push(Series {
@@ -446,19 +614,20 @@ pub(crate) fn peers_table(window: &[Sample], split: bool, metrics: &MetricsHisto
     data
 }
 
-/// Every sample of a drawable window is at the tip: the Behind chart says so in words instead
-/// of drawing a flat zero.
-pub(crate) fn all_at_tip(window: &[Sample]) -> bool {
-    window.len() >= 2 && window.iter().all(Sample::at_tip)
+/// Every drawn point of the Behind line in the range is at the tip, and there are two or more:
+/// the chart says so in words instead of drawing a flat zero.
+pub(crate) fn all_at_tip(window: &[series::Point]) -> bool {
+    let drawn = || window.iter().filter_map(|(_, behind)| *behind);
+    drawn().nth(1).is_some() && drawn().all(|behind| behind <= 1.0)
 }
 
-/// What a chart's frame says with fewer than two samples: the history has slid past the
-/// range, or samples are still being collected.
+/// What a chart's frame says with fewer than two points: the history has none in the range,
+/// or is still being collected.
 pub(crate) fn chart_empty_text(has_history: bool, window_empty: bool, range: Range) -> String {
     if has_history && window_empty {
-        format!("No samples {}", range.phrase())
+        format!("No samples {}", range.phrase(None))
     } else {
-        "Collecting samples… updates every 5 s".to_owned()
+        "Collecting samples… updates every 30 s".to_owned()
     }
 }
 
@@ -530,6 +699,7 @@ pub fn Dashboard() -> impl IntoView {
 
     // The window slides with the clock, so it is recomputed every second.
     let range = RwSignal::new(Range::default());
+    let series = ask_for_series_while_shown(state, range);
     let window = Memo::new(move |_| {
         let now = state.now.get();
         let span = range.get().span();
@@ -573,6 +743,7 @@ pub fn Dashboard() -> impl IntoView {
     let dash = Dash {
         state,
         range,
+        series,
         window,
         latest,
         verdict,
@@ -580,29 +751,33 @@ pub fn Dashboard() -> impl IntoView {
         details,
     };
 
-    let behind = Memo::new(move |_| window.with(|window| behind_chart(window)));
-    let behind_rows = Memo::new(move |_| window.with(|window| behind_table(window)));
-    let peer_split = Memo::new(move |_| {
-        let now = state.now.get();
-        state
-            .node()
-            .history
-            .with(|history| history.has_peer_split(range.get().span(), now))
+    // Built again only with new points or another range, never on the clock.
+    let behind = series::memo(series, range, behind_chart);
+    let behind_rows = series::memo(series, range, behind_table);
+    let peers = series::memo(series, range, peers_chart);
+    // The directions and readiness of the times the chart has, as of its points.
+    let peers_rows = series::memo(series, range, move |series, range| {
+        let node = state.node();
+        node.history.with(|history| {
+            node.metrics_history
+                .with(|metrics| peers_table(peers_chart(series, range), history, metrics))
+        })
     });
-    let peers = Memo::new(move |_| window.with(|window| peers_chart(window, peer_split.get())));
-    let peers_rows = Memo::new(move |_| {
-        state
-            .node()
-            .metrics_history
-            .with(|metrics| window.with(|window| peers_table(window, peer_split.get(), metrics)))
-    });
-    let empty = Signal::derive(move || {
-        let has_history = state.node().history.with(|history| !history.is_empty());
-        chart_empty_text(has_history, window.with(Vec::is_empty), range.get())
-    });
+    let empty = move |kind: SeriesKind| {
+        Signal::derive(move || {
+            let range = range.get();
+            series.with(|series| {
+                let window = series.window(kind, series.node(), range);
+                let window_empty = window.iter().all(|(_, y)| y.is_none());
+                chart_empty_text(series.has_points(kind), window_empty, range)
+            })
+        })
+    };
     let at_tip_note = Signal::derive(move || {
-        window
-            .with(|window| all_at_tip(window))
+        series
+            .with(|series| {
+                all_at_tip(series.window(SeriesKind::Behind, series.node(), range.get()))
+            })
             .then(|| "At the tip for the whole range".to_owned())
     });
 
@@ -623,23 +798,22 @@ pub fn Dashboard() -> impl IntoView {
             <div class="chart-grid">
                 <LineChart
                     title="Blocks behind the tip"
-                    subtitle="zebrad's estimate of the tip minus the verified height, from the RPC every 5 s"
+                    subtitle="zebrad's estimate of the tip minus the verified height, recorded every 10 s"
                     data=behind
                     table_data=behind_rows
-                    empty=empty
+                    empty=empty(SeriesKind::Behind)
                     note=at_tip_note
                     from_zero=true
                     area=true
                 />
                 <LineChart
                     title="Peers"
-                    subtitle="Connected peers, and by who opened the connection while this page was shown"
+                    subtitle="Connected peers, recorded every 10 s; the table adds them by direction while this page was shown"
                     data=peers
                     table_data=peers_rows
-                    empty=empty
+                    empty=empty(SeriesKind::Peers)
                     from_zero=true
                     area=true
-                    first_is_total=true
                 />
             </div>
             <ResourcesCard dash />
@@ -676,19 +850,6 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
-    }
-
-    fn sample(secs: u64, height: u64, estimated: u64, peers: u32) -> Sample {
-        Sample {
-            at: at(secs),
-            height,
-            estimated_height: estimated,
-            peers,
-            mempool_transactions: 3,
-            verification_progress: height as f64 / estimated as f64,
-            peers_inbound: None,
-            peers_outbound: None,
-        }
     }
 
     fn family(name: &str, kind: MetricKind, value: f64) -> MetricFamily {
@@ -747,101 +908,105 @@ mod tests {
         );
     }
 
+    /// A node's series of `kind` from `points` over the last hour, as `get_series` gives them
+    /// with the newest rows at `at`.
+    fn answer(at: u64, points: &[crate::series::Point]) -> SeriesReply {
+        SeriesReply {
+            at,
+            since: None,
+            series: vec![launcher_types::history::Series {
+                node: "zebrad-mainnet".into(),
+                name: "Mainnet".into(),
+                x_is_height: false,
+                points: points.to_vec(),
+            }],
+        }
+    }
+
+    /// The node's series of Behind and Height over the last hour, at 1000 and 1010 s.
+    fn heights() -> DashSeries {
+        let mut series = DashSeries::new("zebrad-mainnet", Span::H1);
+        series.apply([
+            (
+                SeriesKind::Behind,
+                answer(
+                    1010,
+                    &[(1000.0, Some(170_000.0)), (1010.0, Some(169_900.0))],
+                ),
+            ),
+            (
+                SeriesKind::Height,
+                answer(
+                    1010,
+                    &[(1000.0, Some(2_950_000.0)), (1010.0, Some(2_950_100.0))],
+                ),
+            ),
+        ]);
+        series
+    }
+
     #[test]
     fn behind_chart_is_the_remaining_blocks() {
-        let window = [
-            sample(0, 2_950_000, 3_120_000, 8),
-            sample(5, 2_950_100, 3_120_000, 9),
-        ];
-        let data = behind_chart(&window);
-        assert_eq!(data.times, vec![at(0), at(5)]);
+        let series = heights();
+        let data = behind_chart(&series, Range::Hour1);
+        assert_eq!(data.times, vec![at(1000), at(1010)]);
         assert_eq!(data.series.len(), 1);
         assert_eq!(data.series[0].name, "Behind");
         assert_eq!(data.series[0].values, vec![170_000.0, 169_900.0]);
-        let table = behind_table(&window);
+        let table = behind_table(&series, Range::Hour1);
         let names: Vec<_> = table.series.iter().map(|s| s.name).collect();
         assert_eq!(names, vec!["Behind", "Height", "Estimated tip"]);
         assert_eq!(table.series[1].values, vec![2_950_000.0, 2_950_100.0]);
         assert_eq!(table.series[2].values, vec![3_120_000.0, 3_120_000.0]);
-        assert_eq!(behind_chart(&[]).len(), 0);
+        let none = DashSeries::new("zebrad-mainnet", Span::H1);
+        assert_eq!(behind_chart(&none, Range::Hour1).len(), 0);
+        assert_eq!(behind_table(&none, Range::Hour1).series.len(), 0);
     }
 
+    /// The Peers chart draws the stored count; its table adds the directions where a peer list
+    /// the Dashboard asked for reaches the time, a dash elsewhere, and the readiness from the
+    /// metrics.
     #[test]
-    fn peers_chart_splits_by_direction_once_a_list_landed() {
-        let mut window = [
-            sample(0, 2_950_000, 3_120_000, 8),
-            sample(5, 2_950_100, 3_120_000, 9),
-        ];
-        let total = peers_chart(&window, false);
-        assert_eq!(total.series.len(), 1);
-        assert_eq!(total.series[0].name, "Peers");
-        assert_eq!(total.series[0].values, vec![8.0, 9.0]);
-        window[1].peers_inbound = Some(3);
-        window[1].peers_outbound = Some(6);
-        let split = peers_chart(&window, true);
-        let names: Vec<_> = split.series.iter().map(|s| (s.name, s.class)).collect();
-        assert_eq!(
-            names,
-            vec![
-                ("Peers", "chart-series-1"),
-                ("Outbound", "chart-series-2"),
-                ("Inbound", "chart-series-3")
-            ]
+    fn the_peers_table_adds_the_directions_of_the_lists_that_reach_its_times() {
+        let mut series = DashSeries::new("zebrad-mainnet", Span::H1);
+        series.apply([(
+            SeriesKind::Peers,
+            answer(1010, &[(1000.0, Some(8.0)), (1010.0, Some(9.0))]),
+        )]);
+        let chart = peers_chart(&series, Range::Hour1);
+        let names: Vec<_> = chart.series.iter().map(|s| (s.name, s.class)).collect();
+        assert_eq!(names, vec![("Peers", "chart-series-1")]);
+        assert_eq!(chart.series[0].values, vec![8.0, 9.0]);
+        let plain = peers_table(
+            chart.clone(),
+            &StatsHistory::default(),
+            &MetricsHistory::default(),
         );
-        // The total stays; a sample no list reaches is a gap in both directions, not 0.
-        assert_eq!(split.series[0].values, vec![8.0, 9.0]);
-        assert!(split.series[1].values[0].is_nan());
-        assert!(split.series[2].values[0].is_nan());
-        assert_eq!(split.series[1].values[1], 6.0);
-        assert_eq!(split.series[2].values[1], 3.0);
-        assert_eq!(split.times, vec![at(0), at(5)]);
-        // The table adds, with metrics, the peer set's readiness per sample: the newest
-        // reading at or before the sample, none before the first.
-        let plain = peers_table(&window, false, &MetricsHistory::default());
-        let names: Vec<_> = plain.series.iter().map(|s| s.name).collect();
-        assert_eq!(names, vec!["Peers"]);
+        assert_eq!(plain, chart, "no list and no metrics: the count alone");
+        let mut history = StatsHistory::default();
+        history.record_peers(at(1005), &peer_list(3, 6));
         let mut metrics = MetricsHistory::default();
         metrics.push(&MetricsSnapshot {
-            at: at(3),
+            at: at(1003),
             families: vec![
                 family(names::READY_PEERS, MetricKind::Gauge, 7.0),
                 family(names::UNREADY_PEERS, MetricKind::Gauge, 1.0),
             ],
         });
-        let table = peers_table(&window, true, &metrics);
+        let table = peers_table(chart, &history, &metrics);
         let names: Vec<_> = table.series.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
             vec!["Peers", "Outbound", "Inbound", "Ready", "Unready"]
         );
         assert_eq!(table.series[0].values, vec![8.0, 9.0]);
+        // The list was asked for at 1005 s: it reaches the time 1010, not 1000.
+        assert!(table.series[1].values[0].is_nan());
+        assert_eq!(table.series[1].values[1], 6.0);
+        assert_eq!(table.series[2].values[1], 3.0);
         assert!(table.series[3].values[0].is_nan());
         assert_eq!(table.series[3].values[1], 7.0);
         assert_eq!(table.series[4].values[1], 1.0);
-    }
-
-    /// The peer lists come only while the Dashboard shows the node: opened after two hours on
-    /// the Overview, it has lists for its last minutes alone. The peer count of the hours
-    /// before, which every poll brings, stays drawn. Before, the first list replaced the
-    /// chart's one line by the two directions, and those hours were gaps.
-    #[test]
-    fn the_peer_count_before_the_first_list_stays_drawn() {
-        let mut window: Vec<Sample> = (0..1440)
-            .map(|i| sample(i * 10, 2_950_000 + i, 3_120_000, 8))
-            .collect();
-        for newest in window.iter_mut().rev().take(3) {
-            newest.peers_inbound = Some(2);
-            newest.peers_outbound = Some(6);
-        }
-        let data = peers_chart(&window, true);
-        let total = &data.series[0];
-        assert_eq!(total.name, "Peers");
-        assert!(
-            total.values.iter().all(|v| *v == 8.0),
-            "every sample keeps its count"
-        );
-        let outbound = &data.series[1].values;
-        assert_eq!(outbound.iter().filter(|v| v.is_finite()).count(), 3);
     }
 
     #[test]
@@ -1216,12 +1381,160 @@ mod tests {
         });
     }
 
+    /// What a call to `get_series` asked for: the kind, the names and the `since`.
+    type Asked = (SeriesKind, Vec<String>, Option<u64>);
+
+    /// A fake `get_series` for [`SeriesAsks::ask`]: each call notes what it asks for, waits
+    /// while the test holds the answers, and answers two points of the node's, or fails.
+    #[derive(Clone, Default)]
+    struct FakeSeries {
+        calls: Rc<RefCell<Vec<Asked>>>,
+        held: Rc<Cell<bool>>,
+        failing: Rc<Cell<bool>>,
+    }
+
+    impl FakeSeries {
+        fn call(
+            &self,
+        ) -> impl AsyncFn(SeriesKind, Vec<String>, Span, Option<u64>) -> ApiResult<SeriesReply>
+        {
+            let fake = self.clone();
+            async move |kind: SeriesKind, names: Vec<String>, _span: Span, since: Option<u64>| {
+                fake.calls.borrow_mut().push((kind, names, since));
+                poll_fn(|_| {
+                    if fake.held.get() {
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(())
+                    }
+                })
+                .await;
+                if fake.failing.get() {
+                    return Err(ApiError("timed out".into()));
+                }
+                Ok(answer(1010, &[(1000.0, Some(1.0)), (1010.0, Some(2.0))]))
+            }
+        }
+
+        fn count(&self) -> usize {
+            self.calls.borrow().len()
+        }
+    }
+
+    /// The asks follow the tab, the window, the node and the range's span; one at a time asks
+    /// for each kind, with the computer's CPU and memory, from where the last answers reached,
+    /// and takes the answers together; answers for a node no longer shown are dropped; only
+    /// the first failure of a streak reaches the banner; an ask out when the page goes still
+    /// lands.
+    #[test]
+    fn series_asks_take_their_answers_together_and_only_for_their_node() {
+        let app = Owner::new();
+        app.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            let (tab, shown, range) = (
+                RwSignal::new(Tab::Dashboard),
+                RwSignal::new(true),
+                RwSignal::new(Range::Hour1),
+            );
+            let series = RwSignal::new(DashSeries::new("zebrad-mainnet", Span::H1));
+            let page = app.child();
+            let asks =
+                page.with(|| SeriesAsks::new(tab, shown, RwSignal::new(node), range, series));
+            let wanted = |span| Some(("zebrad-mainnet".to_owned(), span));
+            assert_eq!(asks.wanted.get_untracked(), wanted(Span::H1));
+            range.set(Range::Min15);
+            assert_eq!(
+                asks.wanted.get_untracked(),
+                wanted(Span::H1),
+                "the same span"
+            );
+            range.set(Range::All);
+            assert_eq!(asks.wanted.get_untracked(), wanted(Span::All));
+            range.set(Range::Hour1);
+            shown.set(false);
+            assert_eq!(asks.wanted.get_untracked(), None, "hidden");
+            shown.set(true);
+            tab.set(Tab::Logs);
+            assert_eq!(asks.wanted.get_untracked(), None, "another tab");
+            tab.set(Tab::Dashboard);
+
+            let api = FakeSeries::default();
+            let ask = || {
+                let mut ask = pin!(asks.ask(api.call()));
+                match poll(ask.as_mut()) {
+                    Poll::Ready(banner) => banner,
+                    Poll::Pending => panic!("answered at once"),
+                }
+            };
+            assert_eq!(ask(), None);
+            let calls = api.calls.borrow().clone();
+            let kinds: Vec<_> = calls.iter().map(|(kind, _, _)| *kind).collect();
+            assert_eq!(kinds, crate::series::KINDS);
+            assert_eq!(
+                calls[0].1,
+                ["zebrad-mainnet".to_owned(), "machine".to_owned()]
+            );
+            assert_eq!(calls[4].1, ["zebrad-mainnet".to_owned()], "the height");
+            assert!(calls.iter().all(|(_, _, since)| since.is_none()));
+            assert_eq!(series.with_untracked(DashSeries::version), 1, "one change");
+            assert_eq!(ask(), None);
+            assert!(
+                api.calls.borrow()[7..]
+                    .iter()
+                    .all(|(_, _, since)| *since == Some(1010)),
+                "from where the answers reached"
+            );
+            assert_eq!(series.with_untracked(DashSeries::version), 1, "nothing new");
+
+            // One at a time; answers for a node no longer shown are dropped.
+            api.held.set(true);
+            let mut out = pin!(asks.ask(api.call()));
+            assert!(poll(out.as_mut()).is_pending());
+            let count = api.count();
+            let mut again = pin!(asks.ask(api.call()));
+            assert_eq!(poll(again.as_mut()), Poll::Ready(None));
+            assert_eq!(api.count(), count, "its ask is out");
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
+            assert_eq!(series.with_untracked(DashSeries::version), 2);
+            api.held.set(false);
+            assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            assert!(!series.with_untracked(|series| series.has_points(SeriesKind::Height)));
+            assert_eq!(series.with_untracked(DashSeries::version), 2);
+
+            // A failure streak reaches the banner once.
+            api.failing.set(true);
+            assert_eq!(
+                ask().as_deref(),
+                Some("Reading the stored history: timed out")
+            );
+            assert_eq!(ask(), None, "the same streak");
+            api.failing.set(false);
+            assert_eq!(ask(), None);
+            api.failing.set(true);
+            assert!(ask().is_some(), "a new streak");
+            api.failing.set(false);
+
+            // The page goes while an ask is out: it still lands; none is asked after.
+            api.held.set(true);
+            let mut out = pin!(asks.ask(api.call()));
+            assert!(poll(out.as_mut()).is_pending());
+            page.cleanup();
+            api.held.set(false);
+            assert_eq!(poll(out.as_mut()), Poll::Ready(None));
+            let count = api.count();
+            assert_eq!(ask(), None);
+            assert_eq!(api.count(), count, "nothing is asked for a page that went");
+        });
+    }
+
     #[test]
     fn at_tip_needs_a_whole_drawable_window() {
-        let tip = sample(0, 3_120_000, 3_120_000, 8);
-        assert!(!all_at_tip(&[tip]), "one sample draws nothing");
-        assert!(all_at_tip(&[tip, sample(5, 3_120_001, 3_120_001, 8)]));
-        assert!(!all_at_tip(&[tip, sample(5, 3_100_000, 3_120_000, 8)]));
+        let tip = (0.0, Some(0.0));
+        assert!(!all_at_tip(&[tip]), "one point draws nothing");
+        assert!(all_at_tip(&[tip, (10.0, Some(1.0))]));
+        assert!(all_at_tip(&[tip, (5.0, None), (10.0, Some(0.0))]), "a stop");
+        assert!(!all_at_tip(&[tip, (10.0, Some(20_000.0))]));
+        assert!(!all_at_tip(&[tip, (10.0, None)]));
         assert!(!all_at_tip(&[]));
     }
 
@@ -1229,7 +1542,7 @@ mod tests {
     fn frame_texts() {
         assert_eq!(
             chart_empty_text(false, true, Range::Hour1),
-            "Collecting samples… updates every 5 s"
+            "Collecting samples… updates every 30 s"
         );
         assert_eq!(
             chart_empty_text(true, true, Range::Min15),
@@ -1237,8 +1550,8 @@ mod tests {
         );
         assert_eq!(
             chart_empty_text(true, false, Range::Hour1),
-            "Collecting samples… updates every 5 s",
-            "one sample in the window is still collecting"
+            "Collecting samples… updates every 30 s",
+            "one point in the window is still collecting"
         );
         assert!(grafana_line_text(true).contains("Grafana tab"));
         assert!(grafana_line_text(false).starts_with("Grafana is optional"));

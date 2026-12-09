@@ -308,8 +308,10 @@ Zeal (`zeal`) or of the computer (`machine`) from the stored history
 tick's rows; see "History" in [Status and metrics](#status-and-metrics)). A chart that
 refreshes passes the last answer's `at` as `since` and gets only the points of rows taken
 after it, which it adds to its own; a `since` past `at` (the clock stepped back) gets the
-whole span, which replaces them, and the answer's `since` is then empty. The mock answers
-from rows it keeps of its own samples.
+whole span, which replaces them, and the answer's `since` is then empty. For a span read
+from a coarser tier the Dashboard asks from the start of the step that held `at`, whose
+row stood for the step while it was open, and replaces its points from there. The mock
+answers from rows it keeps of its own samples.
 
 Events carry changes the UI did not ask for:
 
@@ -840,9 +842,21 @@ those of the last minute synced). It answers chart series as they are asked for
 Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hours, the
 1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
 `history::series_from_rows`, for the `get_series` command. `AppState::recorder` keeps its
-handle. No chart reads the stored history yet.
+handle. The Dashboard's charts and sparklines read it (below).
 
-**Dashboard.** The UI keeps three histories since the launcher opened, in its memory.
+**Dashboard.** The Dashboard's charts and sparklines draw the stored history.
+`ui/src/series.rs` keeps what `get_series` gave for the shown node and the computer: CPU,
+memory, read and write rates, height, blocks behind and peers (the count; the directions
+come only from the peer lists). The page asks for them at once and every 30 s while it is
+on screen in a shown window, each time with `since` from where the last answers reached,
+and takes the answers of all kinds together. A range reads a span: 15 min and 1 h the
+last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
+all of the stored history, whose tile figures (Height and Peers deltas, Blocks per minute)
+say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
+so a chart is built again only when an answer brings new points (the series' version) or
+the range changes, never on the page's 1 s clock: a chart's data holds NaN at its
+gaps, and a memo compared by value would tell its readers it changed every time it ran.
+Besides, the UI keeps three histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
 monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
 was asked for (up to 4 h of the Dashboard's asks every 15 s; a sample takes the counts of the
@@ -856,15 +870,14 @@ far apart, from two visits to the Dashboard, cover nothing between them). `ui/sr
 flight, the checkpoint height and so on; 4 h of 30 s snapshots), the newest one included.
 `ui/src/resource_history.rs` holds the samples of the node's process tree
 (4 h of 5 s samples, the newest minute with their process lists) and answers the one-minute
-rates of CPU and disk I/O, each process's rates, the sparklines of the current run, the
-charts of every sample in a range (with a gap at a restart or after 15 s without samples) and
-the last run's summary. No rate is taken over more than 15 s of a run without samples, such
-as a hidden page's. A sparkline's or chart's interval under 2.5 s, a run's final reading
-just after a tick, is joined to the one before it. `ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s
-samples) and answers its CPU busy over a span, its figures beside a node's sample, and the
-episodes of the disk and memory verdicts, which it carries past the samples it lets go. Tiles
-and charts read them over the range the user picks (15 min, 1 h, 4 h, all); the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`), so
-they do not move with the range control.
+rates of CPU and disk I/O, each process's rates and the last run's summary. No rate is taken
+over more than 15 s of a run without samples, such as a hidden page's.
+`ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s samples) and answers its
+CPU busy over a span and the episodes of the disk and memory verdicts, which it carries past
+the samples it lets go. The tiles read them over the range the user picks up to 4 h (the
+Mempool sparkline and the Mempool and Disk deltas over All too, which then say since their
+oldest sample); the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
+so they do not move with the range control.
 
 **Health verdict.** `ui/src/health.rs` folds the status, the latest statistics, both
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a
@@ -904,20 +917,22 @@ shows the verdict with its actions and the Copy summary button beside the sync h
 (figure, meter, rate, ETA, last block, and the checkpoint or full-validation line from the
 metrics and the log). `tiles.rs` holds the range row with its freshness sentence and the
 six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk, Uptime)
-from the statistics history, the metrics and the free space on the node's data volume
-(Disk) and the status (Uptime); the Peers and Disk tiles take the warning tone while the
-verdict's peer or disk rules hold. The page itself
+from the stored history (the Height and Peers sparklines, and over All the Height and Peers
+deltas and Blocks per minute), the statistics history, the metrics and the free space on
+the node's data volume (Disk) and the status (Uptime); the Peers and Disk tiles take the
+warning tone while the verdict's peer or disk rules hold. The page itself
 mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
-crosshair, keyboard navigation and a table view): "Blocks behind the tip" and "Peers", the
-count of every sample with an Outbound and an Inbound line beside it where a peer list
-reaches (a gap elsewhere, so the count is the only line while the page was not shown), whose
-table adds the peer set's ready and unready counts from the metrics. A
+crosshair, keyboard navigation and a table view) of the stored history: "Blocks behind the
+tip", whose table adds the height and the estimated tip, and "Peers", the count, whose table
+adds the Outbound and Inbound counts where a peer list reaches (a dash elsewhere: lists come
+only while the page is shown) and the peer set's ready and unready counts from the metrics. A
 chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
 value is a gap in its line. `resources.rs` is the Resources card under the charts (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
-over the last minute, three charts on the range control (CPU and memory beside the
-computer's, and disk I/O read and written), the table of the node's processes in tree order,
+over the last minute and sparklines and three charts of the stored history on the range
+control (CPU and memory beside the computer's, and disk I/O read and written), the table of
+the node's processes in tree order,
 and a line about the computer's CPUs (busy over the last minute), memory and swap (commit on
 Windows, memory pressure on macOS). It stays
 hidden until the node's first sample, a stopped node shows its last run instead of live

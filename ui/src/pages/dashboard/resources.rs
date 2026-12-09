@@ -1,7 +1,8 @@
 //! The Resources card (docs/RESOURCES.md): what the node's process tree uses, from the samples
 //! the backend takes every 5 s from the spawn to the end of the run. Four tiles (CPU, Memory,
-//! Disk or I/O, Processes) with one-minute rates, three charts over the dashboard's range, the
-//! table of the tree's processes, and a line about the computer. The card stays hidden until
+//! Disk or I/O, Processes) with one-minute rates, sparklines and three charts of the stored
+//! history over the dashboard's range ([`crate::series`]), the table of the tree's processes,
+//! and a line about the computer. The card stays hidden until
 //! the node's first sample; a stopped node shows its last run, never live-looking numbers, and
 //! a running node whose sampler stopped says it is not measured until the next run. Only the
 //! Memory tile takes a tone: the warning while the verdict's memory rule holds
@@ -9,7 +10,9 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{MachineResources, NodeId, NodeInfo, NodeResources, Platform};
+use launcher_types::{
+    MachineResources, NodeId, NodeInfo, NodeResources, Platform, history::SeriesKind,
+};
 use leptos::prelude::*;
 
 use crate::{
@@ -22,7 +25,8 @@ use crate::{
     format::{bytes, cores, cores_number, mem_bytes, mem_of, share, thousands},
     insights::SyncStage,
     machine_history::volume_fresh,
-    resource_history::{ChartKind, ProcessRate, RATE_WINDOW, RunSummary, SparkKind},
+    resource_history::{ProcessRate, RATE_WINDOW, RunSummary},
+    series::{self, Line, Of},
 };
 
 use super::{Dash, tiles::MEMORY_RULES};
@@ -267,13 +271,56 @@ pub fn machine_text(
     format!("This computer: {}", parts.join(" · "))
 }
 
-/// What a chart's frame says with fewer than two samples: the history has slid past the
+/// One of the card's charts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartKind {
+    /// Cores: this node's tree, and the whole computer.
+    Cpu,
+    /// Bytes: this node's tree, and what is in use on the computer.
+    Memory,
+    /// Bytes per second read and written by this node's tree.
+    Io,
+}
+
+impl ChartKind {
+    /// The chart's lines, from the stored history.
+    fn lines(self) -> [Line; 2] {
+        let node = |kind, label, class| Line {
+            kind,
+            of: Of::Node,
+            label,
+            class,
+        };
+        let machine = |kind, label| Line {
+            kind,
+            of: Of::Machine,
+            label,
+            class: "chart-series-muted",
+        };
+        match self {
+            ChartKind::Cpu => [
+                node(SeriesKind::CpuCores, "This node", "chart-series-1"),
+                machine(SeriesKind::CpuCores, "Whole computer"),
+            ],
+            ChartKind::Memory => [
+                node(SeriesKind::Memory, "This node", "chart-series-1"),
+                machine(SeriesKind::Memory, "In use on this computer"),
+            ],
+            ChartKind::Io => [
+                node(SeriesKind::ReadRate, "Read", "chart-series-1"),
+                node(SeriesKind::WriteRate, "Written", "chart-series-2"),
+            ],
+        }
+    }
+}
+
+/// What a chart's frame says with fewer than two points: the history has slid past the
 /// range, or the samples are still coming.
 pub fn chart_empty_text(has_history: bool, window_empty: bool, range: Range) -> String {
     if has_history && window_empty {
-        format!("No samples {}", range.phrase())
+        format!("No samples {}", range.phrase(None))
     } else {
-        "Measuring… every 5 s".to_owned()
+        "Measuring… updates every 30 s".to_owned()
     }
 }
 
@@ -424,10 +471,18 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
             Tone::Muted
         }
     });
-    let spark = move |kind: SparkKind| {
+    // From the stored history: each value its own interval's. Nothing to plot while the OS
+    // does not report what it plots: a flat line would read as zero.
+    let spark = move |kind: SeriesKind, reads: fn(&NodeResources) -> bool| {
+        let values = series::memo(dash.series, dash.range, move |series, range| {
+            series.spark(kind, range)
+        });
         Signal::derive(move || {
-            let now = state.now.get();
-            history().with(|history| history.spark(kind, dash.span(), now))
+            if latest.with(|sample| sample.as_ref().is_some_and(|sample| !reads(sample))) {
+                Vec::new()
+            } else {
+                values.get()
+            }
         })
     };
 
@@ -542,13 +597,11 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
     });
     let more = Memo::new(move |_| latest.with(|sample| sample.as_ref().and_then(more_text)));
 
-    // The charts: every sample in the range, with the computer's figures beside the node's.
+    // The charts: the stored history in the range, with the computer's figures beside the
+    // node's; built again only with new points or another range.
     let chart = move |kind: ChartKind| {
-        Memo::new(move |_| {
-            let now = state.now.get();
-            state.machine_history.with(|machine| {
-                history().with(|history| history.chart(kind, dash.span(), now, machine))
-            })
+        series::memo(dash.series, dash.range, move |series, range| {
+            series.chart(range, &kind.lines())
         })
     };
     let (cpu_chart, memory_chart, io_chart) = (
@@ -616,21 +669,21 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                                 label="CPU"
                                 value=cpu_value
                                 detail=cpu_detail
-                                spark=spark(SparkKind::Cpu)
+                                spark=spark(SeriesKind::CpuCores, |sample| sample.cpu_cores.is_some())
                                 tone=cpu_tone
                             />
                             <StatTile
                                 label="Memory"
                                 value=memory_value
                                 detail=memory_detail
-                                spark=spark(SparkKind::Memory)
+                                spark=spark(SeriesKind::Memory, |_| true)
                                 tone=memory_tone
                             />
                             <StatTile
                                 label=platform.io_label()
                                 value=io_value
                                 detail=io_detail
-                                spark=spark(SparkKind::Written)
+                                spark=spark(SeriesKind::WriteRate, |sample| sample.written_bytes.is_some())
                                 tone=tone
                             />
                             <StatTile
@@ -1085,7 +1138,7 @@ mod tests {
     fn chart_frames_say_why_they_are_empty() {
         assert_eq!(
             chart_empty_text(false, true, Range::Hour1),
-            "Measuring… every 5 s"
+            "Measuring… updates every 30 s"
         );
         assert_eq!(
             chart_empty_text(true, true, Range::Min15),
@@ -1093,8 +1146,8 @@ mod tests {
         );
         assert_eq!(
             chart_empty_text(true, false, Range::Hour1),
-            "Measuring… every 5 s",
-            "one sample in the range is still measuring"
+            "Measuring… updates every 30 s",
+            "one point in the range is still measuring"
         );
         assert_eq!(
             io_chart_subtitle(Platform::Windows),
@@ -1151,7 +1204,7 @@ mod tests {
         };
         assert_eq!(
             text(ChartKind::Cpu, &sample, &computer),
-            "Measuring… every 5 s"
+            "Measuring… updates every 30 s"
         );
         // Memory is always read.
         assert_eq!(
@@ -1174,7 +1227,7 @@ mod tests {
         );
         assert_eq!(
             resource_chart_empty_text(ChartKind::Io, None, &empty, Range::Hour1),
-            "Measuring… every 5 s"
+            "Measuring… updates every 30 s"
         );
     }
 

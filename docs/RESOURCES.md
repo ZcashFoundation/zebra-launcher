@@ -82,9 +82,10 @@ Non-goals:
 - **Zeal itself and its webviews in the UI.** The hub measures them as
   [Zeal's own row](#zeals-own-row), but nothing shows it yet: they count under "Other
   programs".
-- **History across launcher restarts.** Histories stay in the UI's memory for 4 h, like
-  statistics and metrics. The [history on disk](#history-on-disk) is recorded and
-  `get_series` serves it, but no chart reads it yet.
+- **A history of each sample in the UI.** The card's tiles and process table read the
+  samples the UI keeps in its memory (4 h); its charts and sparklines read the
+  [history on disk](#history-on-disk) through `get_series`, one row every 10 s, so they
+  reach across launcher restarts but not below 10 s.
 
 ## What is measured
 
@@ -510,10 +511,10 @@ impl FinalReadings {
      whose gross writes the rusage holds: see [Disk I/O](#disk-io)) before the fold. Members still alive come with the reading, and the
      fold settles departures as on a tick. The hub publishes the reading, then acks.
    - A final reading less than half an interval after the run's last reading keeps that
-     reading's rate, as a tick would not read it so soon. The UI's sparklines and charts,
-     which take each interval's rate from the counters, join an interval under half the
-     sampler's (`MIN_INTERVAL_SECS` in `ui/src/resource_history.rs`) to the one before it,
-     so the run's last point is a rate over both.
+     reading's rate, as a tick would not read it so soon. The UI's sparklines and charts
+     take their rates from the stored history's rows, 10 s apart, so a final reading
+     milliseconds after a tick's adds to the next row's interval instead of making one of
+     its own.
    - The hub closes each run at most once: a second request for it, or a request for a run
      the probe no longer names, is acked without a read. A run that ends before the hub
      followed its probe gets one read, its final one. The closed run is still read on the
@@ -868,7 +869,13 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   (`{"t":…`, the key a row is written with first), unparsed, and does not read a file of a
   period after the newest row's (rows from before a backward step) or before the span's
   start. A series carries the node's name for a legend, "Zeal" or "Whole computer", and at
-  most 720 points.
+  most 720 points. The Dashboard reads it (`ui/src/series.rs`): the node's CPU, memory,
+  read and write rates, height, blocks behind and peers, and the computer's CPU and memory,
+  at once and every 30 s while it is on screen, each time from where the last answers
+  reached. A range reads a span: 15 min and 1 h the last hour, 4 h the last 6 hours, each
+  cut back from the newest row, and All all of it. For a span read from a coarser tier it
+  asks from the start of the step that held the last answer's `at`, as that step's row
+  stood for it while it was open, and replaces its points from there.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows
@@ -1235,8 +1242,9 @@ pub struct Volume {
 ### What the UI shows, and what it leaves out
 
 - **Smoothed values.** Tiles and tables show rates over the last minute, the average
-  Resource Monitor uses. Charts plot every 5 s point in the range, as the existing charts
-  do; the sparklines and the charts' Table view thin to `charts::MAX_POINTS` (60), as today.
+  Resource Monitor uses. Charts plot the stored history's points in the range: a row every
+  10 s up to 6 h, one every 10 minutes for All, at most 720 an answer; the sparklines and
+  the charts' Table view thin to `charts::MAX_POINTS` (60).
 - **Stable order.** The process table is in tree order (the root, then children by start
   time) and is never re-sorted by load.
 - **Tones.** Only the Memory tile and the existing Disk tile take a tone, and only from the
@@ -1305,9 +1313,14 @@ keeps working while a node's RPC is silent.
   | Memory | "This node", "In use on this computer" (total − available, muted) | GiB |
   | Disk or I/O | "Read" (series 1), "Written" (series 2) | MB/s |
 
-  A restart, or a gap of more than 15 s between two samples, leaves a gap in the line, and the
-  rate charts start again at the second sample after it. The empty text
-  reads "Measuring… every 5 s"; `chart_empty_text` hard-codes the RPC's wording.
+  The lines come from the stored history (`get_series`): a stop, or no row for more than 3
+  of its steps (Zeal closed, the computer asleep), leaves a gap, and a rate is never taken
+  across one, so the first point after it is a gap too. Each rate is over its own row's
+  interval, never a run's lifetime average, also where the range begins mid-run. The two
+  lines of a chart share one time axis, from the first drawn point; a line with no point at
+  a time the other has is drawn through it, and a line with fewer than two drawn points is
+  left out. A chart is built again only when the Dashboard's answers bring new
+  points or the range changes. The empty text reads "Measuring… updates every 30 s".
 - **Process table** (`chart-table`, captioned "Processes of this node").
   - Columns: Process (indented under its parent), PID, CPU (cores over the last minute),
     Memory, Read and Written (over the last minute), Threads, Started.

@@ -534,10 +534,6 @@ struct SeriesArgs<'a> {
 /// seconds) and gets only the points of rows taken after it, which it adds to its own, or,
 /// when the answer's `since` is empty (the clock stepped back), the whole span, which
 /// replaces them ([`SeriesReply`]).
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(dead_code, reason = "no chart reads the stored history yet")
-)]
 pub async fn get_series(
     nodes: &[String],
     kind: SeriesKind,

@@ -1,7 +1,8 @@
 //! A short history of the computer's samples (docs/RESOURCES.md): its CPU busy over the last
-//! minute, for the Resources card's footer; its figures beside a node's in the card's charts;
-//! and how long its memory and its volumes have been low, with the leave margins the verdict's
-//! rules need ([`Episode`]), carried past the samples it lets go. Pure Rust, tested natively.
+//! minute, for the Resources card's footer, and how long its memory and its volumes have been
+//! low, with the leave margins the verdict's rules need ([`Episode`]), carried past the samples
+//! it lets go. The card's charts read the computer's stored history ([`crate::series`]). Pure
+//! Rust, tested natively.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -372,15 +373,6 @@ impl MachineHistory {
             self.samples.partition_point(|sample| sample.at < cutoff)
         });
         self.samples.range(start..)
-    }
-
-    /// The newest sample taken at or before `at`, if it is no more than `within` older: the
-    /// computer's figures beside a node's sample, whose sampler reads on its own clock.
-    pub fn at(&self, at: SystemTime, within: Duration) -> Option<&MachineResources> {
-        let after = self.samples.partition_point(|sample| sample.at <= at);
-        let sample = self.samples.get(after.checked_sub(1)?)?;
-        let age = at.duration_since(sample.at).unwrap_or_default();
-        (age <= within).then_some(sample)
     }
 
     /// The newest sample.
@@ -1075,20 +1067,5 @@ mod tests {
             vec![("/".to_owned(), 120), ("/".to_owned(), 150)]
         );
         assert!(!history.any_between(at(10), at(20), |m| m.at == at(25)));
-    }
-
-    #[test]
-    fn a_node_sample_finds_the_computers_newest_before_it() {
-        let mut history = MachineHistory::default();
-        assert_eq!(history.at(at(10), Duration::from_secs(15)), None);
-        for secs in [0, 5, 10, 40] {
-            history.push(&sample(secs, Some(secs as f64)));
-        }
-        let within = Duration::from_secs(15);
-        let busy = |secs| history.at(at(secs), within).and_then(|s| s.cpu_busy_cores);
-        assert_eq!(busy(7), Some(5.0));
-        assert_eq!(busy(10), Some(10.0));
-        assert_eq!(busy(26), None, "the newest before it is too old");
-        assert_eq!(busy(41), Some(40.0));
     }
 }

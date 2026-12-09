@@ -73,17 +73,12 @@ impl Sample {
         Some((self.peers_inbound?, self.peers_outbound?))
     }
 
-    /// A counted field's value, for deltas and charts. The directions read 0 while no peer
-    /// list landed; [`Sample::peer_split`] tells the two apart.
+    /// A counted field's value, for deltas and charts.
     pub fn get(&self, field: Field) -> u64 {
         match field {
             Field::Height => self.height,
-            Field::EstimatedHeight => self.estimated_height,
             Field::Peers => u64::from(self.peers),
             Field::Mempool => self.mempool_transactions,
-            Field::Behind => self.remaining(),
-            Field::PeersInbound => u64::from(self.peers_inbound.unwrap_or(0)),
-            Field::PeersOutbound => u64::from(self.peers_outbound.unwrap_or(0)),
         }
     }
 }
@@ -92,13 +87,8 @@ impl Sample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Height,
-    EstimatedHeight,
     Peers,
     Mempool,
-    /// The estimated tip minus the verified height ([`Sample::remaining`]).
-    Behind,
-    PeersInbound,
-    PeersOutbound,
 }
 
 /// A peer list's counts of connected peers by direction, and when the list was asked for.
@@ -216,10 +206,6 @@ impl StatsHistory {
         at.duration_since(list.at)
             .is_ok_and(|age| age <= PEER_LIST_REACH)
             .then_some(*list)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
     }
 
     /// The newest sample.
@@ -377,12 +363,10 @@ impl StatsHistory {
         Some(run[first_low].at)
     }
 
-    /// Whether any sample of the window carries a peer list's split, so the direction series
-    /// mean something.
-    pub fn has_peer_split(&self, span: Option<Duration>, now: SystemTime) -> bool {
-        self.window(span, now)
-            .iter()
-            .any(|s| s.peer_split().is_some())
+    /// The peers by direction, `(inbound, outbound)`, of the peer list that reaches a time
+    /// `at` ([`StatsHistory::list_for`]); `None` when none does.
+    pub fn peer_split_at(&self, at: SystemTime) -> Option<(u32, u32)> {
+        self.list_for(at).map(|list| (list.inbound, list.outbound))
     }
 
     /// Whether the peer lists of the run that began at `from` (every list for `None`) show no
@@ -502,8 +486,6 @@ mod tests {
             heights,
             vec![(at(0), 100), (at(5), 111), (at(7), 115), (at(10), 120)]
         );
-        assert!(!history.is_empty());
-        assert!(StatsHistory::default().is_empty());
         assert_eq!(history.oldest_from(None).map(|s| s.height), Some(100));
         assert_eq!(
             history.oldest_from(Some(at(6))).map(|s| s.height),
@@ -676,7 +658,6 @@ mod tests {
         // Peers: 8 + secs % 3, so 8 then 8 then 8 here; make one differ.
         let mixed = self::history(&[(0, 1), (1, 1), (2, 1)]);
         assert_eq!(mixed.delta(Field::Peers, None, now), Some(2));
-        assert_eq!(mixed.delta(Field::EstimatedHeight, None, now), Some(0));
         assert_eq!(
             StatsHistory::default().delta(Field::Height, None, now),
             None
@@ -686,15 +667,8 @@ mod tests {
     #[test]
     fn behind_is_the_estimate_minus_the_height() {
         let sample = Sample::from_stats(&stats(0, 2_952_680));
-        assert_eq!(sample.get(Field::Behind), 167_320);
-        assert_eq!(sample.get(Field::Behind), sample.remaining());
-        assert_eq!(
-            Sample::from_stats(&stats(0, 3_130_000)).get(Field::Behind),
-            0
-        );
-        // Converging while syncing: the delta of the field is negative.
-        let history = history(&[(0, 100), (60, 1100)]);
-        assert_eq!(history.delta(Field::Behind, None, at(60)), Some(-1000));
+        assert_eq!(sample.remaining(), 167_320);
+        assert_eq!(Sample::from_stats(&stats(0, 3_130_000)).remaining(), 0);
     }
 
     #[test]
@@ -712,19 +686,15 @@ mod tests {
         // A fall is not a rise, a rise after it is.
         let fell = history(&[(0, 100), (5, 90), (10, 95), (15, 95)]);
         assert_eq!(fell.last_height_change_at(), Some(at(10)));
-        // Any change counts for the general accessor, the estimate included.
+        // Any change counts for the general accessor.
         assert_eq!(fell.last_change_at(Field::Height), Some(at(10)));
-        assert_eq!(fell.last_change_at(Field::EstimatedHeight), None);
-        let mut estimate_moved = fell.clone();
-        estimate_moved.push(&NodeStats {
-            estimated_height: 3_120_010,
+        let mut peers_moved = fell.clone();
+        peers_moved.push(&NodeStats {
+            peers: 30,
             ..stats(20, 95)
         });
-        assert_eq!(
-            estimate_moved.last_change_at(Field::EstimatedHeight),
-            Some(at(20))
-        );
-        assert_eq!(estimate_moved.last_height_change_at(), Some(at(10)));
+        assert_eq!(peers_moved.last_change_at(Field::Peers), Some(at(20)));
+        assert_eq!(peers_moved.last_height_change_at(), Some(at(10)));
         let _ = now;
     }
 
@@ -761,7 +731,7 @@ mod tests {
     fn peer_lists_split_the_samples_they_reach() {
         let mut history = history(&[(0, 100), (10, 110)]);
         assert_eq!(history.latest().unwrap().peer_split(), None);
-        assert!(!history.has_peer_split(None, at(10)));
+        assert_eq!(history.peer_split_at(at(10)), None);
         // A list asked for after the newest sample reaches the samples to come, not that one.
         let list = vec![
             peer(true, None),
@@ -774,14 +744,13 @@ mod tests {
         assert_eq!(peer_split(&[]), (0, 0));
         history.record_peers(at(12), &list);
         assert_eq!(history.latest().unwrap().peer_split(), None);
-        assert!(!history.has_peer_split(None, at(12)));
+        assert_eq!(history.peer_split_at(at(12)), Some((2, 2)));
+        assert_eq!(history.peer_split_at(at(11)), None, "before the list");
         history.push(&stats(20, 120));
         let newest = *history.latest().unwrap();
         assert_eq!(newest.peer_split(), Some((2, 2)));
-        assert_eq!(newest.get(Field::PeersInbound), 2);
-        assert_eq!(newest.get(Field::PeersOutbound), 2);
-        assert!(history.has_peer_split(None, at(20)));
-        assert!(!history.has_peer_split(Some(Duration::from_secs(5)), at(30)));
+        assert_eq!(history.peer_split_at(at(42)), Some((2, 2)));
+        assert_eq!(history.peer_split_at(at(43)), None, "past PEER_LIST_REACH");
         // The published stats of a filed sample read with its split; newer stats, not filed
         // yet, without it; no stats at all gives the newest sample.
         assert_eq!(history.sample_for(Some(&stats(20, 120))), Some(newest));

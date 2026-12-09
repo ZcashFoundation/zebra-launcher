@@ -38,10 +38,11 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   nodes, and a dialog that adds a node with ports no other node uses
   ([MULTI-NODE.md](docs/MULTI-NODE.md)).
 - **Dashboard:** a health verdict with the actions that fix it, sync progress with the
-  block rate and the time left to the tip, stat tiles, charts of blocks behind the tip and
-  peers since the launcher opened (and by direction while the dashboard was shown), recent
-  problems and this run's events read from zebrad's and the launcher's log, the connected
-  peers, and the node and chain details.
+  block rate and the time left to the tip, stat tiles, charts of blocks behind the tip,
+  peers and the node's CPU, memory and disk I/O from the history Zeal keeps on disk, over
+  the last 15 minutes, hour or 4 hours or all of it (the peers by direction in the table
+  while the dashboard was shown), recent problems and this run's events read from zebrad's
+  and the launcher's log, the connected peers, and the node and chain details.
 - **Logs:** zebrad's output with level, target and text filters, match highlighting,
   and an analysis panel (sync stage, deduplicated warnings and errors, lines per
   minute, the startup timeline of the current run).
