@@ -926,31 +926,55 @@ fn subscribe_node(state: AppState, node: NodeState, fetch: impl FnOnce(AppState,
     });
 }
 
-/// Reads a node's snapshots, each applied unless a newer value arrived meanwhile
-/// ([`NodeState::apply_snapshot`]). Run under the node's owner, the reads stop when the node
-/// is disposed of: one that lands after a removal has nowhere to go.
+/// One of a node's snapshot reads ([`read_snapshots`]): what its failure is reported as, and
+/// the read, which starts when the task awaits it.
+type SnapshotRead = (
+    &'static str,
+    std::pin::Pin<Box<dyn Future<Output = api::ApiResult<Snapshot>>>>,
+);
+
+/// Reads a node's snapshots from the backend ([`read_snapshots`]).
 fn fetch_snapshots(state: AppState, node: NodeState) {
     let id = node.id();
+    let reads: [SnapshotRead; 5] = [
+        ("Reading status", {
+            let id = id.clone();
+            Box::pin(async move { api::get_status(&id).await.map(Snapshot::Status) })
+        }),
+        ("Reading node stats", {
+            let id = id.clone();
+            Box::pin(async move { api::get_node_stats(&id).await.map(Snapshot::Stats) })
+        }),
+        ("Reading node details", {
+            let id = id.clone();
+            Box::pin(async move { api::get_node_details(&id).await.map(Snapshot::Details) })
+        }),
+        ("Reading metrics", {
+            let id = id.clone();
+            Box::pin(async move { api::get_metrics(&id).await.map(Snapshot::Metrics) })
+        }),
+        (
+            "Reading node resources",
+            Box::pin(async move { api::get_node_resources(&id).await.map(Snapshot::Resources) }),
+        ),
+    ];
+    read_snapshots(state, node, reads);
+}
+
+/// Runs a node's snapshot `reads` one after the other, each answer applied unless a newer
+/// value arrived meanwhile ([`NodeState::apply_snapshot`]). Run under the node's owner, the
+/// reads stop when the node is disposed of: one that lands after a removal has nowhere to go.
+fn read_snapshots(
+    state: AppState,
+    node: NodeState,
+    reads: impl IntoIterator<Item = SnapshotRead> + 'static,
+) {
     spawn_local_scoped_with_cancellation(async move {
-        match api::get_status(&id).await {
-            Ok(status) => node.apply_snapshot(Snapshot::Status(status)),
-            Err(error) => state.report("Reading status", Err(error)),
-        }
-        match api::get_node_stats(&id).await {
-            Ok(stats) => node.apply_snapshot(Snapshot::Stats(stats)),
-            Err(error) => state.report("Reading node stats", Err(error)),
-        }
-        match api::get_node_details(&id).await {
-            Ok(details) => node.apply_snapshot(Snapshot::Details(details)),
-            Err(error) => state.report("Reading node details", Err(error)),
-        }
-        match api::get_metrics(&id).await {
-            Ok(metrics) => node.apply_snapshot(Snapshot::Metrics(metrics)),
-            Err(error) => state.report("Reading metrics", Err(error)),
-        }
-        match api::get_node_resources(&id).await {
-            Ok(sample) => node.apply_snapshot(Snapshot::Resources(sample)),
-            Err(error) => state.report("Reading node resources", Err(error)),
+        for (reading, read) in reads {
+            match read.await {
+                Ok(snapshot) => node.apply_snapshot(snapshot),
+                Err(error) => state.report(reading, Err(error)),
+            }
         }
     });
 }
