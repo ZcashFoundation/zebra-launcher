@@ -37,11 +37,14 @@ pub async fn throttle<T: Clone>(
 ///
 /// `send` returns false when the receiver is gone; `active` returns false
 /// when this forwarder has been replaced. When the live feed lags, a
-/// [`gap_marker`] takes the place of the dropped lines.
+/// [`gap_marker`] takes the place of the dropped lines. `idle` is called each
+/// time the batch timer wakes the loop and finds no line to send: a wakeup
+/// for nothing, which the footprint test (`tests/footprint.rs`) counts.
 pub async fn pump_logs(
     subscription: LogSubscription,
     mut send: impl FnMut(Vec<LogLine>) -> bool,
     active: impl Fn() -> bool,
+    mut idle: impl FnMut(),
 ) {
     let LogSubscription { history, mut live } = subscription;
     for chunk in history.chunks(MAX_LOG_BATCH) {
@@ -79,7 +82,9 @@ pub async fn pump_logs(
                 if !active() {
                     return;
                 }
-                if !batch.is_empty() && !send(std::mem::take(&mut batch)) {
+                if batch.is_empty() {
+                    idle();
+                } else if !send(std::mem::take(&mut batch)) {
                     return;
                 }
             }
@@ -96,6 +101,8 @@ pub fn gap_marker(dropped: u64, next_seq: u64) -> LogLine {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use launcher_types::LogStream;
     use tokio::sync::broadcast;
 
@@ -137,6 +144,7 @@ mod tests {
                     true
                 },
                 || true,
+                || (),
             ),
         )
         .await
@@ -149,6 +157,52 @@ mod tests {
         assert_eq!(lines[2].dropped, Some(3));
         assert_eq!(lines[2].message, "3 lines dropped");
         assert!(lines.iter().filter(|line| line.is_gap_marker()).count() == 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_counts_the_timer_wakeups_with_nothing_to_send() {
+        let (tx, live) = broadcast::channel(16);
+        let subscription = LogSubscription {
+            history: Vec::new(),
+            live,
+        };
+        let idle = Arc::new(AtomicU64::new(0));
+        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let pump = tokio::spawn(pump_logs(
+            subscription,
+            move |batch| sent_tx.send(batch).is_ok(),
+            || true,
+            {
+                let idle = idle.clone();
+                move || {
+                    idle.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+        ));
+
+        // A silent feed: the timer fires at once and then every interval, each time for nothing.
+        tokio::time::sleep(LOG_BATCH_INTERVAL * 3 + LOG_BATCH_INTERVAL / 2).await;
+        assert_eq!(
+            idle.load(Ordering::Relaxed),
+            4,
+            "wakeups at 0, 100, 200 and 300 ms"
+        );
+
+        // A wakeup that finds a line sends it and is not idle.
+        tx.send(line(0)).expect("the pump still listens");
+        let batch = tokio::time::timeout(LOG_BATCH_INTERVAL * 2, sent.recv())
+            .await
+            .expect("the next wakeup sends the line")
+            .expect("the pump still runs");
+        assert_eq!(batch.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(
+            idle.load(Ordering::Relaxed),
+            4,
+            "the wakeup at 400 ms had a line"
+        );
+
+        drop(tx);
+        pump.await.expect("the pump ends when the feed closes");
     }
 
     #[tokio::test]

@@ -207,6 +207,6 @@ pub fn forward_logs(
                 false
             }
         };
-        pump_logs(subscription, send, current).await;
+        pump_logs(subscription, send, current, || ()).await;
     });
 }
