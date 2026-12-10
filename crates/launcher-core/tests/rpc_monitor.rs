@@ -244,8 +244,8 @@ async fn rpc_client_requires_the_cookie() {
     assert!(matches!(err, RpcError::Cookie { .. }), "{err:?}");
 }
 
-/// The monitor's polls, each four calls at once, and a herd probe through a clone of the
-/// client the monitor published share one read of the cookie.
+/// The monitor's polls, several calls at once, and a herd probe through a clone of the client
+/// the monitor published share one read of the cookie.
 #[tokio::test]
 async fn clones_of_a_client_read_the_cookie_once() {
     let fake = spawn_fake().await;
@@ -595,7 +595,7 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(counts["getdeprecationinfo"], 1, "{counts}");
     assert_eq!(counts["getpeerinfo"], 0, "{counts}");
     for method in ["getinfo", "getmempoolinfo"] {
-        assert!(counts[method].as_u64().expect("count") >= 4, "{counts}");
+        assert!(counts[method].as_u64().expect("count") >= 3, "{counts}");
     }
 
     assert_eq!(*rpc_error.borrow(), None, "every call answered");
@@ -847,10 +847,10 @@ async fn a_slow_call_and_a_failing_getmempoolinfo_still_publish_the_tip() {
 /// zebrad has not written its cookie yet, or Zeal may not read it: the monitor says so from the
 /// first failed call, before any statistics, and counts the failures on one problem
 /// (bugs-deferred row 5); before, such failures reached only a DEBUG line. At the production
-/// cadence, zebrad then writes its cookie after the first calls failed: the tip's answer clears
-/// the problem, and the first statistics wait for `getinfo` and `getmempoolinfo`, asked again as
-/// soon as the tip answers. Before, those early failures let the statistics out with 0 peers, no
-/// version and an empty mempool until the next minute's calls.
+/// cadence, zebrad then writes its cookie: the tip's answer clears the problem, and the first
+/// statistics wait for `getinfo` and `getmempoolinfo`, asked once the tip answers. Before, their
+/// early failures let the statistics out with 0 peers, no version and an empty mempool until
+/// the next minute's calls.
 #[tokio::test]
 async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
     let fake = spawn_fake().await;
@@ -876,11 +876,9 @@ async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
         .expect("some");
     assert_eq!(first.kind, RpcProblemKind::Cookie, "{first:?}");
     assert!(first.message.contains(".cookie"), "{}", first.message);
-    // The first calls of the tip, getinfo and getmempoolinfo all failed, and the tip failed
-    // again since.
     let later = wait_for(&mut rpc_error, "more failures", |p| {
         p.as_ref()
-            .is_some_and(|p| p.failures >= first.failures.saturating_add(3).max(5))
+            .is_some_and(|p| p.failures >= first.failures.saturating_add(3))
     })
     .await
     .expect("some");
