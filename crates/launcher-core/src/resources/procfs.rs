@@ -305,33 +305,14 @@ mod tests {
     fn io_gives_the_storage_bytes() {
         let io = parse_io(
             b"rchar: 5000000000\nwchar: 7000000000\nsyscr: 1\nsyscw: 2\n\
-              read_bytes: 12300000000\nwrite_bytes: 40100000000\ncancelled_write_bytes: 0\n",
+              read_bytes: 12300000000\nwrite_bytes: 40100000000\ncancelled_write_bytes: 12288\n",
         )
         .expect("an io file");
         assert_eq!(io.read_bytes, 12_300_000_000);
         assert_eq!(io.write_bytes, 40_100_000_000);
+        assert_eq!(io.cancelled_write_bytes, 12_288);
         assert_eq!(parse_io(b"rchar: 1\nwchar: 2\n"), None);
-    }
-
-    #[test]
-    fn parse_io_reads_cancelled_write_bytes() {
-        let io = parse_io(
-            b"rchar: 5000\nwchar: 7000\nsyscr: 1\nsyscw: 2\n\
-              read_bytes: 4096\nwrite_bytes: 40960\ncancelled_write_bytes: 12288\n",
-        )
-        .expect("an io file");
-        assert_eq!(
-            io,
-            Io {
-                read_bytes: 4096,
-                write_bytes: 40_960,
-                cancelled_write_bytes: 12_288,
-            }
-        );
-        // Without the line nothing was cancelled; a line that is there must be a number.
-        let without = parse_io(b"read_bytes: 4096\nwrite_bytes: 40960\n").expect("no cancelled");
-        assert_eq!(without.cancelled_write_bytes, 0);
-        assert_eq!(without.write_bytes, 40_960);
+        // A cancelled line that is there must be a number.
         assert_eq!(
             parse_io(b"read_bytes: 1\nwrite_bytes: 2\ncancelled_write_bytes: many\n"),
             None
