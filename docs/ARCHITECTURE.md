@@ -878,8 +878,7 @@ picked, or the page shown again, while an ask is out is asked for as soon as tha
 lands, not 30 s later; the interval's own asks do not queue behind it. A range reads a span: 15 min and 1 h the
 last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
 all of the stored history. The Height and Peers tiles' deltas come from it over every
-range, as their sparklines do, and so does the Blocks per minute unless zebrad's own
-counter in the page's metrics reaches back to the range's start, so they reach past a start
+range, as their sparklines do, and so does the Blocks per minute, so they reach past a start
 of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
 so a chart is built again only when an answer brings new points (the series' version) or
 the range changes, never on the page's 1 s clock: a chart's data holds NaN at its

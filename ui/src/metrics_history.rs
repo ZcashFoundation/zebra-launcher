@@ -12,8 +12,6 @@ use launcher_types::{
     metrics::{KEPT_FAMILIES, names},
 };
 
-use crate::stats_history::MIN_RATE_SPAN;
-
 /// Four hours of the backend's 30-second snapshots.
 pub const MAX_SNAPSHOTS: usize = 480;
 
@@ -155,16 +153,6 @@ impl MetricsHistory {
             Some(growth / elapsed.as_secs_f64())
         };
         Some((rate(names::NET_IN_BYTES)?, rate(names::NET_OUT_BYTES)?))
-    }
-
-    /// Verified blocks per minute over the window, from zebrad's own counter (gossiped blocks
-    /// count too). `None` until the readings span [`MIN_RATE_SPAN`].
-    pub fn verified_block_rate(&self, span: Option<Duration>, now: SystemTime) -> Option<f64> {
-        let (growth, elapsed) = self.counter_growth(names::VERIFIED_BLOCKS, span, now)?;
-        if elapsed < MIN_RATE_SPAN {
-            return None;
-        }
-        Some(growth / (elapsed.as_secs_f64() / 60.0))
     }
 
     /// The newest reading of `name`, whatever its kind.
@@ -371,8 +359,8 @@ mod tests {
 
     /// Review of bugs-deferred row 16's fix: the wall clock steps back 1 h. The snapshots kept
     /// that are dated before the first one after the step were read more than an hour before
-    /// it, so the pair across the join added an hour of network bytes and verified blocks in
-    /// 10 s of dates, and the disk delta an hour of growth, until the window moved past the
+    /// it, so the pair across the join added an hour of network bytes in 10 s of dates, and the
+    /// disk delta an hour of growth, until the window moved past the
     /// step. No rate or delta spans the step.
     #[test]
     fn no_rate_or_delta_spans_a_backward_step() {
@@ -393,7 +381,6 @@ mod tests {
         let now = at(3630);
         assert_eq!(history.net_rate(span, now), None);
         assert_eq!(history.disk_delta(span, now), None);
-        assert_eq!(history.verified_block_rate(span, now), None);
         history.push(&read(3660, 242));
         history.push(&read(3690, 243));
         let now = at(3690);
@@ -401,8 +388,6 @@ mod tests {
         assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
         assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
         assert_eq!(history.disk_delta(span, now), Some(2000));
-        let blocks = history.verified_block_rate(span, now).unwrap();
-        assert!((blocks - 2.0).abs() < 1e-9, "{blocks}");
     }
 
     #[test]
@@ -499,41 +484,6 @@ mod tests {
         assert!((rate_in - 1e6).abs() < 1e-6 && (rate_out - 0.1e6).abs() < 1e-6);
         // The window scopes it.
         assert_eq!(reset.net_rate(Some(Duration::from_secs(5)), at(30)), None);
-    }
-
-    #[test]
-    fn verified_block_rate_needs_thirty_seconds() {
-        let now = at(100);
-        assert_eq!(
-            MetricsHistory::default().verified_block_rate(None, now),
-            None
-        );
-        assert_eq!(
-            history(&[(0, 0.0, 0.0, 0.0, 100.0), (20, 0.0, 0.0, 0.0, 400.0)])
-                .verified_block_rate(None, now),
-            None,
-            "20 s is too short"
-        );
-        let rate = history(&[
-            (0, 0.0, 0.0, 0.0, 100.0),
-            (30, 0.0, 0.0, 0.0, 130.0),
-            (60, 0.0, 0.0, 0.0, 190.0),
-        ])
-        .verified_block_rate(None, now)
-        .unwrap();
-        assert!((rate - 90.0).abs() < 1e-9, "90 blocks in a minute: {rate}");
-        // A reset in the middle is skipped and the rest still needs the span.
-        let reset = history(&[
-            (0, 0.0, 0.0, 0.0, 1000.0),
-            (10, 0.0, 0.0, 0.0, 1100.0),
-            (20, 0.0, 0.0, 0.0, 5.0),
-            (30, 0.0, 0.0, 0.0, 105.0),
-        ]);
-        assert_eq!(reset.verified_block_rate(None, now), None, "20 s of rises");
-        let mut reset = reset;
-        reset.push(&snapshot(40, 0.0, 0.0, 0.0, 205.0));
-        let rate = reset.verified_block_rate(None, now).unwrap();
-        assert!((rate - 600.0).abs() < 1e-9, "100 blocks per 10 s: {rate}");
     }
 
     #[test]

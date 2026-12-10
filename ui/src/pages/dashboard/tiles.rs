@@ -320,15 +320,11 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         }
     });
 
-    // Blocks per minute over the range, with the start its words name: from zebrad's own
-    // verified-blocks counter (gossiped blocks count too) while the page's metrics reach the
-    // range's start; otherwise from the stored heights, as the Height tile, which reach past a
-    // start of Zeal or of the page; else from whichever the page has. Over All, the stored
-    // heights. The hero's pace is the status card's.
+    // Blocks per minute over the range, with the start its words name: from the stored heights,
+    // as the Height tile, which reach past a start of Zeal or of the page; until they answer,
+    // from the page's samples. The hero's pace is the status card's.
     let rate = Memo::new(move |_| -> Option<(f64, Option<SystemTime>)> {
         let range = range.get();
-        let now = state.now.get();
-        let span = dash.span();
         let stored = dash
             .series
             .with(|series| series.change(SeriesKind::Height, range))
@@ -338,28 +334,13 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                     range.since(Some(change.since()), change.until()),
                 ))
             });
-        if range == Range::All {
-            return stored;
-        }
-        let metrics = state.node().metrics_history.with(|metrics| {
-            let first = metrics
-                .window(span, now)
-                .first()
-                .map(|snapshot| snapshot.at);
-            Some((
-                metrics.verified_block_rate(span, now)?,
-                range.since(first, now),
-            ))
-        });
-        match (metrics, stored) {
-            (Some(metrics), _) if metrics.1.is_none() => Some(metrics),
-            (_, Some(stored)) => Some(stored),
-            (Some(metrics), None) => Some(metrics),
-            (None, None) => state.node().history.with(|history| {
+        stored.or_else(|| {
+            let (span, now) = (dash.span(), state.now.get());
+            state.node().history.with(|history| {
                 let first = history.window(span, now).first().map(|s| s.at);
                 Some((history.block_rate(span, now)?, range.since(first, now)))
-            }),
-        }
+            })
+        })
     });
     let rate_value = Signal::derive(move || {
         if !running.get() {
