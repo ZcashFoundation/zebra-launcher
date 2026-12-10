@@ -1706,72 +1706,10 @@ mod exit_waiter_span {
     use launcher_core::{log_span::LogSpan, nodes::NodeSpec, resources::FinalReadings, supervisor};
     use launcher_types::Network;
     use tokio::sync::{mpsc, watch};
-    use tracing::{
-        Event, Subscriber,
-        field::{Field, Visit},
-        span,
-    };
-    use tracing_subscriber::{
-        Layer,
-        layer::{Context, SubscriberExt},
-        registry::LookupSpan,
-    };
+    use tracing::Level;
+    use tracing_subscriber::layer::SubscriberExt;
 
-    use super::{fixture, within};
-
-    /// An event: its message, and the `node` field of the innermost span in its scope that has
-    /// one.
-    #[derive(Debug)]
-    struct Seen {
-        message: String,
-        node: Option<String>,
-    }
-
-    /// Sends each event with its node, found the way the app's log routing
-    /// (`src-tauri/src/logging.rs`) finds the node a line is about.
-    struct NodeOfEvents(mpsc::UnboundedSender<Seen>);
-
-    /// A span's `node` field.
-    struct NodeField(String);
-
-    /// The `node` and `message` fields of a span or an event.
-    #[derive(Default)]
-    struct Fields {
-        node: Option<String>,
-        message: Option<String>,
-    }
-
-    impl Visit for Fields {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            match field.name() {
-                "node" => self.node = Some(format!("{value:?}")),
-                "message" => self.message = Some(format!("{value:?}")),
-                _ => {}
-            }
-        }
-    }
-
-    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for NodeOfEvents {
-        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-            let mut fields = Fields::default();
-            attrs.record(&mut fields);
-            if let (Some(node), Some(span)) = (fields.node, ctx.span(id)) {
-                span.extensions_mut().insert(NodeField(node));
-            }
-        }
-
-        fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-            let mut fields = Fields::default();
-            event.record(&mut fields);
-            let node = ctx.event_scope(event).and_then(|mut scope| {
-                scope.find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
-            });
-            let _ = self.0.send(Seen {
-                message: fields.message.unwrap_or_default(),
-                node,
-            });
-        }
-    }
+    use super::{fixture, support::Lines, within};
 
     /// The exit waiter is a task of its own, which does not inherit the actor's span: it runs
     /// in the node's, so its line about a hub that never answered names the node, as the
@@ -1781,7 +1719,11 @@ mod exit_waiter_span {
         // The runtime has one thread, so this subscriber sees what every task logs.
         let (tx, mut events) = mpsc::unbounded_channel();
         let _default =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+                target: "launcher_core::supervisor",
+                level: Level::DEBUG,
+                tx,
+            }));
         // With one dispatcher registered, tracing-core asks only the default of the thread that
         // first reaches a callsite whether it is interested, and keeps the answer. Two other
         // tests reach the line this test waits for, on threads without a subscriber, which

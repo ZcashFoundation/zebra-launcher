@@ -39,12 +39,12 @@ use launcher_types::{
     metrics::names,
 };
 use tokio::sync::{oneshot, watch};
-use tracing::{Event, Subscriber, field::Visit};
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt;
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{LIMIT, within_limit};
+use support::{LIMIT, Lines, within_limit};
 
 /// 2026-12-09 12:00:00 UTC.
 const T0: u64 = 1_796_817_600;
@@ -1766,18 +1766,24 @@ fn write_failures_are_logged_once_per_streak() {
     let paths = Paths::under(dir.path());
     let node = FakeNode::new(&paths);
     let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
-    let (warnings, warned) = mpsc::channel();
+    let (warnings, mut warned) = tokio::sync::mpsc::unbounded_channel();
     let blocker = node.files.dir.join(Tier::TenSeconds.file_name(T0));
     let mut t = T0;
     let mut ticks = |recorder: &mut Recorder, n: usize| {
-        let subscriber = tracing_subscriber::registry().with(Warnings(warnings.clone()));
+        let subscriber = tracing_subscriber::registry().with(Lines {
+            target: "launcher_core",
+            level: Level::WARN,
+            tx: warnings.clone(),
+        });
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..n {
                 recorder.tick_at(at(t));
                 t += 10;
             }
         });
-        warned.try_iter().collect::<Vec<String>>()
+        std::iter::from_fn(|| warned.try_recv().ok())
+            .map(|line| line.message)
+            .collect::<Vec<String>>()
     };
     let failing_since = |recorder: &Recorder| recorder.latest().borrow().failing_since;
 
@@ -2253,26 +2259,5 @@ impl Reader for FakeReader {
             denied: Denied::default(),
             job: None,
         })
-    }
-}
-
-/// Sends the message of every WARN event.
-struct Warnings(mpsc::Sender<String>);
-
-impl<S: Subscriber> Layer<S> for Warnings {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        struct Message(String);
-        impl Visit for Message {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                if field.name() == "message" {
-                    self.0 = format!("{value:?}");
-                }
-            }
-        }
-        if *event.metadata().level() == tracing::Level::WARN {
-            let mut message = Message(String::new());
-            event.record(&mut message);
-            let _ = self.0.send(message.0);
-        }
     }
 }
