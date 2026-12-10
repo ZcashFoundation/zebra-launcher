@@ -1,9 +1,10 @@
-//! Zeal's own footprint while it runs four fake zebrads, wired the way the app's `start`
-//! (`src-tauri/src/lib.rs`) wires them: the registry with production intervals, the
-//! computer's sampler, the history recorder and the herd, plus a model of
-//! `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event, tick
-//! and log batch the bridge would send, and every reply to the Dashboard's asks (the shown
-//! node's peer list every 15 s, its series of the stored history every 30 s), and counts them.
+//! Zeal's own footprint while it runs four fake zebrads (`ZEAL_FOOTPRINT_FAKES` sets how many),
+//! wired the way the app's `start` (`src-tauri/src/lib.rs`) wires them: the registry with
+//! production intervals, the computer's sampler, the history recorder and the herd, plus a
+//! model of `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every
+//! event, tick and log batch the bridge would send, and every reply to the Dashboard's asks
+//! (the shown node's peer list every 15 s, its series of the stored history every 30 s), and
+//! counts them.
 //! The window is shown for the first half of the measured time and hidden for the second. This
 //! test process stands in for Zeal's backend: its CPU, memory, threads and I/O are the
 //! figures, the recorder's history files included, and the nodes are its children.
@@ -67,8 +68,9 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 mod support;
 use support::{fake_zebrad, free_ports, within_limit};
 
-/// The fake nodes, all on Mainnet, so the herd compares them.
-const FAKES: usize = 4;
+/// The fake nodes when `ZEAL_FOOTPRINT_FAKES` is not set, all on Mainnet, so the herd compares
+/// them.
+const DEFAULT_FAKES: usize = 4;
 /// Time for the first polls, reads and log replays before the window opens.
 const WARM_UP: Duration = Duration::from_secs(15);
 /// The window when `ZEAL_FOOTPRINT_SECS` is not set.
@@ -170,6 +172,15 @@ async fn measure(reads: TreeReads) {
             .expect("ZEAL_FOOTPRINT_SECS is a whole number of seconds")
     });
     assert!(secs > 0, "ZEAL_FOOTPRINT_SECS is above 0");
+    let fakes = std::env::var("ZEAL_FOOTPRINT_FAKES").map_or(DEFAULT_FAKES, |fakes| {
+        fakes
+            .parse()
+            .expect("ZEAL_FOOTPRINT_FAKES is a whole number of nodes")
+    });
+    assert!(
+        fakes > 0,
+        "ZEAL_FOOTPRINT_FAKES is above 0: the first fake is the node on screen"
+    );
     let real = std::env::var_os("ZEAL_FOOTPRINT_ZEBRAD").map(from_root);
     let fake_env = fake_env();
 
@@ -180,7 +191,7 @@ async fn measure(reads: TreeReads) {
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("the launcher's folders");
     let settings = SettingsStore::open(&paths).expect("settings");
-    let mut ports = free_ports(3 * (FAKES + usize::from(real.is_some()))).into_iter();
+    let mut ports = free_ports(3 * (fakes + usize::from(real.is_some()))).into_iter();
     let mut node_ports = || {
         [PortRole::P2p, PortRole::Rpc, PortRole::Metrics]
             .into_iter()
@@ -246,7 +257,7 @@ async fn measure(reads: TreeReads) {
         asks_idle_tx,
     );
 
-    for i in 2..=FAKES {
+    for i in 2..=fakes {
         add(
             &registry,
             Network::Mainnet,
@@ -1698,12 +1709,13 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         .map(|(key, value)| format!("`{}={}`", key.to_string_lossy(), value.to_string_lossy()))
         .collect::<Vec<_>>()
         .join(", ");
+    let count = t1.requests.len();
     let nodes = match real {
         Some(path) => format!(
-            "{FAKES} fake zebrads on Mainnet and a real zebrad on Testnet ({})",
+            "{count} fake zebrads on Mainnet and a real zebrad on Testnet ({})",
             path.display()
         ),
-        None => format!("{FAKES} fake zebrads on Mainnet"),
+        None => format!("{count} fake zebrads on Mainnet"),
     };
     let mut out = format!(
         "### Zeal's footprint: {nodes}, {secs:.0} s, shown {shown_secs:.0} s then hidden \

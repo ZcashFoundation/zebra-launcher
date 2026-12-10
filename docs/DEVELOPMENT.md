@@ -323,8 +323,9 @@ so plain `cargo test` still needs no zebrad.
 ## Footprint
 
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
-four fake zebrads on Mainnet, wired the way the app wires them: the registry with production
-intervals, the computer's sampler, the history recorder, the herd, and a model of
+four fake zebrads on Mainnet (`ZEAL_FOOTPRINT_FAKES` sets how many), wired the way the app
+wires them: the registry with production intervals, the computer's sampler, the history
+recorder, the herd, and a model of
 `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event and log
 batch the bridge would send (each node's status, a tick every 5 s with what changed of the
 nodes' statistics, details, RPC problems, metrics, resources and log counts, the computer's
@@ -387,6 +388,7 @@ app, which on Linux counts the WebKitGTK helpers too.
 |---|---|
 | `ZEAL_FOOTPRINT_SECS` | The measured window in seconds (default 180), half shown and half hidden. |
 | `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file, once the run has passed its fairness checks (below), even when it misses a target. A relative path is taken from the workspace root. |
+| `ZEAL_FOOTPRINT_FAKES` | How many fake zebrads run (default 4, at least 1: the first is the node on screen). |
 | `ZEAL_FOOTPRINT_ZEBRAD` | Adds a real zebrad, the binary at this path, on Testnet; it syncs into the test's folder. Its requests are not counted. |
 | `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. |
 
