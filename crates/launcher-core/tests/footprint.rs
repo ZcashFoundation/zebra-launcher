@@ -534,16 +534,6 @@ impl Kind {
         // A fieldless enum's discriminant: 0 to 6, its place in `ALL`.
         self as usize
     }
-
-    /// Whether it is an event, not a reply to an ask or a log batch.
-    fn is_event(self) -> bool {
-        matches!(self, Kind::Nodes | Kind::Status | Kind::Tick | Kind::Herd)
-    }
-
-    /// Whether it is a reply to one of the Dashboard's asks.
-    fn is_reply(self) -> bool {
-        matches!(self, Kind::Peers | Kind::Series)
-    }
 }
 
 /// The bridge model's counters, shared by its tasks.
@@ -1600,11 +1590,9 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         ],
     );
     row(&mut kinds, &vec!["---".to_string(); 5]);
-    // Per minute and KB per minute, shown then hidden: everything, the events alone, the
-    // replies to the Dashboard's asks alone, and both.
+    // Per minute and KB per minute, shown then hidden: everything, and all but the log batches.
     let mut sent = [0.0; 4];
-    let mut events = [0.0; 4];
-    let mut replies = [0.0; 4];
+    let mut both = [0.0; 4];
     for kind in Kind::ALL {
         let i = kind.index();
         let mut cells = vec![format!("`{}`", kind.name())];
@@ -1617,16 +1605,9 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
             let size = fig(float(b.bytes[i].saturating_sub(a.bytes[i])) / 1000.0 / half_min);
             sent[2 * half] += count;
             sent[2 * half + 1] += size;
-            let into = if kind.is_event() {
-                Some(&mut events)
-            } else if kind.is_reply() {
-                Some(&mut replies)
-            } else {
-                None
-            };
-            if let Some(into) = into {
-                into[2 * half] += count;
-                into[2 * half + 1] += size;
+            if !matches!(kind, Kind::Logs) {
+                both[2 * half] += count;
+                both[2 * half + 1] += size;
             }
             cells.extend([format!("{count:.1}"), format!("{size:.1}")]);
         }
@@ -1635,7 +1616,6 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     let mut cells = vec!["total".to_string()];
     cells.extend(sent.iter().map(|total| format!("**{total:.1}**")));
     row(&mut kinds, &cells);
-    let both: [f64; 4] = std::array::from_fn(|i| events[i] + replies[i]);
     let halves = |x: [f64; 4]| {
         format!(
             "shown {:.1}/min, {:.1} KB/min; hidden {:.1}/min, {:.1} KB/min",
@@ -1696,11 +1676,6 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         (
             "Sent to the UI in all: events, replies and log batches",
             halves(sent),
-        ),
-        ("Events alone", halves(events)),
-        (
-            "Replies to the Dashboard's asks: `get_node_peers` every 15 s, `get_series` every 30 s",
-            halves(replies),
         ),
         ("Events and replies, log batches left out", halves(both)),
         ("Log lines delivered while shown", format!("{lines:.1}/min")),
