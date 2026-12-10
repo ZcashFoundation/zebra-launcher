@@ -23,8 +23,7 @@ use launcher_core::{
     supervisor::LogSubscription,
     tick::{TICK_INTERVAL, TickBuilder, Visibility, emit_every},
 };
-use launcher_types::{LogLine, NodeEvent, NodeId, NodeInfo, events};
-use serde::Serialize;
+use launcher_types::{LogLine, NodeEvent, NodeInfo, events};
 use tauri::{AppHandle, Emitter, Runtime, async_runtime::JoinHandle, ipc::Channel};
 use tokio::sync::watch;
 
@@ -61,14 +60,26 @@ pub fn forward_nodes<R: Runtime>(app: AppHandle<R>, registry: RegistryHandle) {
     });
 }
 
-/// Starts the forwarder of one node's status.
+/// Starts the forwarder of one node's status: [`events::STATUS`] now and on
+/// every change, until its supervisor ends.
 fn forward_status<R: Runtime>(app: &AppHandle<R>, node: &NodeHandle) -> JoinHandle<()> {
-    tauri::async_runtime::spawn(forward_watch(
-        app.clone(),
-        events::STATUS,
-        node.id.clone(),
-        node.supervisor.watch_status(),
-    ))
+    let app = app.clone();
+    let id = node.id.clone();
+    let mut rx = node.supervisor.watch_status();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let payload = NodeEvent {
+                node: id.clone(),
+                value: rx.borrow_and_update().clone(),
+            };
+            if let Err(err) = app.emit(events::STATUS, payload) {
+                tracing::warn!(%err, "could not emit a node's status to the UI");
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// Emits [`events::TICK`] every [`TICK_INTERVAL`] with what changed since
@@ -138,27 +149,6 @@ pub fn forward_herd<R: Runtime>(app: AppHandle<R>, herd: &HerdHandle, visibility
                 }
             },
         ));
-    }
-}
-
-async fn forward_watch<R: Runtime, T: Clone + Serialize>(
-    app: AppHandle<R>,
-    event: &'static str,
-    node: NodeId,
-    mut rx: watch::Receiver<T>,
-) {
-    loop {
-        let value = rx.borrow_and_update().clone();
-        let payload = NodeEvent {
-            node: node.clone(),
-            value,
-        };
-        if let Err(err) = app.emit(event, payload) {
-            tracing::warn!(%err, event, "could not emit an event to the UI");
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
     }
 }
 

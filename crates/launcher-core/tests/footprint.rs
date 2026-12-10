@@ -808,7 +808,7 @@ async fn forward_list(ipc: Arc<Ipc>, mut summaries: watch::Receiver<Vec<NodeSumm
     }
 }
 
-/// `forward_watch` for a node's status: the value now and on every change, counting the
+/// The bridge's `forward_status`: the node's status now and on every change, counting the
 /// changes of phase.
 async fn forward_status(ipc: Arc<Ipc>, node: NodeId, mut rx: watch::Receiver<Status>) {
     let mut phase = None;
