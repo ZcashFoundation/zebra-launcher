@@ -43,11 +43,6 @@ impl Visibility {
         self.0.send_replace(visible);
     }
 
-    /// Whether the UI is shown now.
-    pub fn is_visible(&self) -> bool {
-        *self.0.borrow()
-    }
-
     /// The receiver [`emit_every`] and [`throttle`](crate::stream::throttle) follow: it
     /// changes on every [`set`](Self::set), whether or not the value does.
     pub fn watch(&self) -> watch::Receiver<bool> {
@@ -752,7 +747,6 @@ mod tests {
         let (_list, nodes) = watch::channel(list(&[&a]));
         let (machine_tx, _zeal_tx, builder) = with_nodes(nodes);
         let visibility = Visibility::default();
-        assert!(visibility.is_visible(), "the window opens shown");
         let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
         let start = tokio::time::Instant::now();
         let task = tokio::spawn(emit_every(
@@ -767,7 +761,6 @@ mod tests {
 
         // Hidden: the values change on, and no tick goes out, however long it stays hidden.
         visibility.set(false);
-        assert!(!visibility.is_visible());
         a.stats.send_replace(Some(stats(101)));
         machine_tx.send_replace(Some(machine(2)));
         tokio::time::sleep(TICK_INTERVAL * 4).await;
