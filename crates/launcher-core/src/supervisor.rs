@@ -483,11 +483,10 @@ mod tests {
         .expect("the supervisor starts")
     }
 
-    #[tokio::test]
-    async fn history_keeps_two_thousand_lines() {
-        let handle = idle_supervisor();
-        for n in 0..2_500 {
-            // Through the queue, waiting for room: `note` would drop a line once 64 wait.
+    /// Logs `note 0` to `note {count - 1}` through the queue, waiting for room: `note` would
+    /// drop a line once 64 wait.
+    async fn send_notes(handle: &SupervisorHandle, count: u64) {
+        for n in 0..count {
             let note = Note {
                 at: SystemTime::now(),
                 level: LogLevel::Info,
@@ -496,6 +495,12 @@ mod tests {
             };
             handle.send(Cmd::Note(note)).await.expect("the actor runs");
         }
+    }
+
+    #[tokio::test]
+    async fn history_keeps_two_thousand_lines() {
+        let handle = idle_supervisor();
+        send_notes(&handle, 2_500).await;
 
         let history = handle.history_since(0).await.expect("the actor runs");
         assert_eq!(history.len(), 2_000, "the newest 2,000 lines");
@@ -517,15 +522,7 @@ mod tests {
     #[tokio::test]
     async fn a_subscription_from_a_line_replays_only_the_lines_from_it() {
         let handle = idle_supervisor();
-        for n in 0..100 {
-            let note = Note {
-                at: SystemTime::now(),
-                level: LogLevel::Info,
-                target: "zeal::test".to_string(),
-                message: format!("note {n}"),
-            };
-            handle.send(Cmd::Note(note)).await.expect("the actor runs");
-        }
+        send_notes(&handle, 100).await;
         let seqs = |subscription: LogSubscription| -> Vec<u64> {
             subscription.history.iter().map(|line| line.seq).collect()
         };
