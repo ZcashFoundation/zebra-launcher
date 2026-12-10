@@ -9,51 +9,18 @@
 //!                       watch<Option<NodeResources>> per node, and HubHandle::zeal
 //! ```
 //!
-//! - A node's new run is read at once, alone. After that it is read on the shared tick, every
-//!   `every`, in one [`Reader::trees`] call with the runs of every other node.
-//! - A tick leaves out a run whose last reading was read less than half an interval before
-//!   it: a new run read just before the tick joins the next one. Two readings milliseconds
-//!   apart would give a rate of a clock tick or two of CPU, or a burst of I/O, over those
-//!   milliseconds.
-//! - Every [`DESCRIPTORS_EVERY`]th tick asks for the open files. Between those ticks the
-//!   Linux reader lists no `fd` folder, and the fold keeps the last count.
-//! - The actor awaits each read before it takes anything else, so a slow reader delays the
-//!   next tick instead of piling reads up.
-//! - A reading that spans a change of its node's probe belongs to a run that is over: it is
-//!   dropped.
-//! - A failed read logs one warning per run, then debug lines, and is tried again on the next
-//!   tick. A reader panic stops that node's reads until its next run: when a call for several
-//!   nodes panics, each node is read alone to find which.
-//! - A node is dropped when its probe's sender closes or every receiver of its samples is
-//!   gone.
-//! - The final reading of a run (Linux): once a run's process has exited, and before it is
-//!   reaped, its supervisor asks for it through the node's [`FinalReadings`]. The hub reads
-//!   that run's tree at once, without the open files, gives the exited root the I/O its exit
-//!   reported ([`ExitIo`]), folds and publishes the reading, then answers. It takes one final
-//!   reading per run, and only while the probe names the run. The run is still read on the
-//!   ticks until its probe changes, for what outlives the root.
-//! - A run's last sample is kept for those who read the samples only now and then: when the
-//!   hub withdraws a node's sample (its run ended, or its reader panicked) or replaces it with
-//!   a newer run's, it first publishes that sample as the run's last
-//!   (`ended`, [`HubHandle::track`]). The bridge's tick reads the samples every 5 s, and the final
-//!   reading is followed by the run's `None` within milliseconds.
-//! - What the hub logs about a node goes in a `node` span built as it logs, from the node's
-//!   spec as it is then, so a renamed node's lines carry its new id. The hub logs in no span
-//!   of its caller.
-//! - Zeal's own row (docs/RESOURCES.md, "Zeal's own row") is read like a node's run that
-//!   starts with the hub and never ends: run 0 of Zeal's own process, read at once and then
-//!   on every tick with the nodes. Its reading leaves out the trees of the nodes, which have
-//!   rows of their own, and the CPU time of the children Zeal reaped ([`without_nodes`]). Its
-//!   first sample has no rate. On Windows it is not measured.
-//! - The history Recorder (`crate::recorder`), when the hub has its sender: once per run of a
-//!   node, the hub sends [`RecMsg::RunClosed`] with the run's last sample. `exact` is true
-//!   after the run's final reading, and false when the run ends without one (the probe
-//!   changed first, the final read failed, or the platform takes none). It is sent before the
-//!   hub publishes any reading of the node's next run, so the Recorder, which reads the
-//!   channel after the samples, finds a run's close before any sample of the next run, and
-//!   no lifetime counter of its falls. After each read that publishes
-//!   samples, the hub sends their memory in one [`RecMsg::Memory`], so the Recorder's `mx` is
-//!   the highest of every sample, not only of those it borrows every 10 s.
+//! - A node's new run is read at once, alone, then on the shared tick in one
+//!   [`Reader::trees`] call with every other node's run. A tick leaves out a run read less
+//!   than half an interval before it. Every [`DESCRIPTORS_EVERY`]th tick lists open files.
+//! - A reading that spans a change of its node's probe is dropped: its run is over.
+//! - The final reading of a run (Linux), asked through [`FinalReadings`] once its process
+//!   exited and before it is reaped, is published before the answer.
+//! - What the hub logs about a node goes in a `node` span built from the node's spec as it is
+//!   then, never in a span of its caller.
+//! - Zeal's own row is run 0 of Zeal's process, read with the nodes, without their trees
+//!   ([`without_nodes`]); it is not measured on Windows.
+//! - With the Recorder's sender, each node run's [`RecMsg::RunClosed`] goes before any sample
+//!   of the node's next run, and the memory each read publishes in one [`RecMsg::Memory`].
 
 #[cfg(not(windows))]
 use std::time::{Instant, SystemTime};
@@ -197,12 +164,9 @@ impl HubHandle {
         samples
     }
 
-    /// Zeal's own row (docs/RESOURCES.md, "Zeal's own row"): Zeal's process and those of its
-    /// descendants that are in no node's tree, read from the hub's start as run 0, at once
-    /// and then on every tick with the nodes. Its CPU and I/O leave out what the nodes Zeal
-    /// reaped used. Its first sample has no `cpu_cores`, since Zeal's CPU before the hub
-    /// started is not one interval. `None` before the first reading, on Windows, where it is
-    /// not measured, and after a reader panic.
+    /// Zeal's own row (docs/RESOURCES.md, "Zeal's own row"): Zeal's process and its descendants
+    /// in no node's tree. Its first sample has no `cpu_cores`. `None` before the first reading,
+    /// on Windows, where it is not measured, and after a reader panic.
     pub fn zeal(&self) -> watch::Receiver<Option<NodeResources>> {
         self.zeal.clone()
     }

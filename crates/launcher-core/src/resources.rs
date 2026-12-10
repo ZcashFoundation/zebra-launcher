@@ -1,14 +1,8 @@
 //! Resource monitoring (docs/RESOURCES.md): what each node's process tree uses, and what the
 //! computer has.
 //!
-//! - [`spawn_hub`] starts the ResourceHub (`resources/hub.rs`), one actor for every node. It
-//!   follows each tracked node's [`TreeProbe`] watch: from the spawn until the run is finalized
-//!   it reads the tree every [`INTERVAL`], with one [`Reader::trees`] call per tick for all the
-//!   nodes, and publishes the node's `watch<Option<NodeResources>>`; between runs it publishes
-//!   `None`. On Linux it also takes each run's final reading when the node's supervisor asks
-//!   ([`FinalReadings`]), after the run's process exits and before it is reaped. In the same
-//!   call as the nodes it reads Zeal's own process, without the nodes' trees
-//!   ([`HubHandle::zeal`]).
+//! - [`spawn_hub`] starts the ResourceHub (`resources/hub.rs`), one actor that reads every
+//!   node's process tree, and Zeal's own, in one [`Reader::trees`] call every [`INTERVAL`].
 //! - [`MachineSampler`] reads the computer's CPU and memory every [`INTERVAL`], and the volumes
 //!   that hold the nodes' data folders every [`VOLUME_INTERVAL`], and publishes
 //!   `watch<Option<MachineResources>>`.
