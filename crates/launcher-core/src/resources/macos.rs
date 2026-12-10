@@ -319,8 +319,8 @@ fn root_at_spawn(infos: &HashMap<u32, Info>, probe: &TreeProbe) -> Option<Identi
 }
 
 /// The root when the probe names Zeal's own process (docs/RESOURCES.md, "Zeal's own row"),
-/// which no run spawned: the process as it is, without the spawn check. The default `trees`
-/// passes `tree` no `own_process`, and no node has Zeal's pid.
+/// which no run spawned: the process as it is, without the spawn check. No node has Zeal's
+/// pid.
 fn own_root(infos: &HashMap<u32, Info>, probe: &TreeProbe) -> Option<Identity> {
     if probe.pid != std::process::id() {
         return None;

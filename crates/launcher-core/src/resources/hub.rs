@@ -519,7 +519,6 @@ impl Node {
             probe: run.probe.clone(),
             sticky: run.fold.sticky(),
             descriptors,
-            own_process: self.who.is_zeal(),
         })
     }
 
@@ -1554,7 +1553,7 @@ mod tests {
         let (reader, mut calls) = Fake::new({
             let zeal_reads = Arc::clone(&zeal_reads);
             move |n, request| {
-                if !request.own_process {
+                if request.probe.run != 0 {
                     return steady(n, request);
                 }
                 let k = zeal_reads.fetch_add(1, Ordering::SeqCst);

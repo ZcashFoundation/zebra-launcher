@@ -185,11 +185,6 @@ pub struct TreeRequest {
     /// Whether to count the open files. The Linux reader lists the `fd` folders only when it
     /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
-    /// Whether the tree is Zeal's own (docs/RESOURCES.md, "Zeal's own row"), which no run
-    /// spawned. The Linux reader then takes the root as it is, without the spawn check, and
-    /// reads the root's I/O without what Zeal's reaped children did. The macOS reader, through
-    /// the default `trees`, knows its own process by its pid; Windows does not read Zeal.
-    pub own_process: bool,
 }
 
 /// Reads a node's process tree.

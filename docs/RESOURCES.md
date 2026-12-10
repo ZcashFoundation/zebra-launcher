@@ -258,8 +258,8 @@ starttime ÷ CLK_TCK must be within 5 s of the spawn time. After that the root i
 
 **Boot time.** The kernel derives `/proc/stat`'s btime from the wall clock, so a clock step
 moves it. The reader reads btime once, when it is made, and dates every member's
-`started_at` from that value (if it cannot be read then, each scan reads its own), so a
-step never moves a member's start. The UI's per-process rates match a process by pid and
+`started_at` from that value (if it cannot be read then, no tree is read), so a step
+never moves a member's start. The UI's per-process rates match a process by pid and
 start: a moved start would make a process look new for one sample, rated by its lifetime
 total. The root check is the exception: the supervisor
 dates the spawn on the wall clock as it reads at the spawn, so a run whose root is still
@@ -365,7 +365,7 @@ Windows needs none of this: the job keeps the totals.
 | `runtime.rs` | `spawn` gives a new `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe on the hub with the node's spec watch and that channel's requests. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree (`own_process`) without the spawn check, and its I/O without its reaped children's. |
+| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree, by its pid, without the spawn check, and its I/O without its reaped children's. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
@@ -569,10 +569,9 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
 
 - **Probe.** `spawn_hub` tracks Zeal before any node, as run 0 of `std::process::id()`,
   dated at the hub's start. Zeal is read at once, then on every tick in the same `trees`
-  call as the nodes, as a `TreeRequest` with `own_process` set. No run spawned it, so its
-  root is taken as it is: the Linux reader skips the spawn check for an `own_process`
-  request, and the macOS reader for its own pid, since the default `trees` passes `tree` no
-  request flags. The group passed to `fold::select` is Zeal's pid; the nodes lead groups of
+  call as the nodes. No run spawned it, so its root is taken as it is: the Linux and macOS
+  readers skip the spawn check for a probe that names their own pid, which no node has.
+  The group passed to `fold::select` is Zeal's pid; the nodes lead groups of
   their own, so none is selected by group.
 - **Without the nodes.** Before the fold, on every platform, the hub drops from Zeal's
   reading each node's process, and that process's descendants. It knows a node's process by
@@ -1226,9 +1225,6 @@ pub struct TreeRequest {
     /// Whether to count the open files: the Linux reader lists the `fd` folders only when it
     /// is set, and its members then carry no count; the other readers count them every time.
     pub descriptors: bool,
-    /// Whether the tree is Zeal's own (Zeal's own row): no spawn check, and on Linux the
-    /// root's I/O without its reaped children's.
-    pub own_process: bool,
 }
 
 pub trait Reader: Send + Sync + 'static {
