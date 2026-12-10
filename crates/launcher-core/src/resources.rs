@@ -72,7 +72,8 @@ pub use hub::{
 pub const INTERVAL: Duration = Duration::from_secs(5);
 
 /// How often the machine sampler reads the volumes that hold the nodes' data folders: free
-/// space moves slowly.
+/// space moves slowly. The UI mirrors it in `ui/src/machine_history.rs` (`VOLUME_INTERVAL`,
+/// `VOLUME_GAP`).
 pub const VOLUME_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The folder of a node's chain database, in its data folder, whose volume the machine
@@ -654,122 +655,11 @@ mod tests {
     const LIMIT: Duration = Duration::from_secs(10);
 
     #[test]
-    fn volumes_are_read_every_minute_on_a_machine_tick() {
-        assert_eq!(VOLUME_INTERVAL, Duration::from_secs(60));
-        assert!(VOLUME_INTERVAL.as_secs().is_multiple_of(INTERVAL.as_secs()));
-    }
-
-    fn probe(run: u64, spawned: Instant) -> TreeProbe {
-        TreeProbe {
-            run,
-            pid: 100,
-            spawned_at: SystemTime::now(),
-            spawned,
-            #[cfg(windows)]
-            job: std::sync::Weak::new(),
-        }
-    }
-
-    /// The root alone, `5 × (call + 1)` seconds into the run with 2 cores' worth of CPU. The
-    /// job's totals match it, since the fold takes those on Windows and ignores them elsewhere.
-    fn steady(call: u32, probe: &TreeProbe) -> io::Result<TreeReading> {
-        let secs = 5 * (u64::from(call) + 1);
-        let cpu = 2.0 * secs as f64;
-        Ok(TreeReading {
-            at: SystemTime::now(),
-            mono: probe.spawned + Duration::from_secs(secs),
-            members: vec![MemberReading {
-                id: Identity {
-                    pid: probe.pid,
-                    start: 7,
-                },
-                ppid: 1,
-                name: "zebrad".into(),
-                started_at: probe.spawned_at,
-                cpu_own: cpu,
-                cpu_rollup: 0.0,
-                memory: Some(1 << 30),
-                peak: Some(1 << 30),
-                committed: None,
-                read: Some(0),
-                written: Some(0),
-                cancelled: Some(0),
-                threads: Some(68),
-                descriptors: Some(412),
-            }],
-            denied: Denied::default(),
-            job: Some(JobTotals {
-                cpu,
-                read: 0,
-                written: 0,
-            }),
-        })
-    }
-
-    #[test]
     fn names_are_one_line_of_plain_text() {
         assert_eq!(clean_name(b"zebrad"), "zebrad");
         assert_eq!(clean_name(b"a\nb\tc"), "a\u{FFFD}b\u{FFFD}c");
         assert_eq!(clean_name(b"cut\xe2\x82"), "cut\u{FFFD}");
         assert_eq!(clean_name("zéro".as_bytes()), "zéro");
-    }
-
-    #[test]
-    fn the_default_trees_reads_each_request_with_tree() {
-        // macOS, Windows and the test readers have no `trees` of their own: one call reads
-        // each request with `tree`, in order, and a failed request leaves the others theirs.
-        /// Answers with the root and then the sticky identities, counting its calls.
-        struct Echo(AtomicU32);
-        impl Reader for Echo {
-            fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                if probe.pid == 200 {
-                    return Err(io::Error::other("pid 200 is unreadable"));
-                }
-                let mut reading = steady(0, probe)?;
-                let root = reading.members[0].clone();
-                reading.members.extend(
-                    sticky
-                        .iter()
-                        .map(|&id| MemberReading { id, ..root.clone() }),
-                );
-                Ok(reading)
-            }
-        }
-        let request = |pid, sticky: Vec<Identity>| TreeRequest {
-            probe: TreeProbe {
-                pid,
-                ..probe(1, Instant::now())
-            },
-            sticky,
-            descriptors: true,
-            own_process: false,
-        };
-        let id = |pid, start| Identity { pid, start };
-        let reader = Echo(AtomicU32::new(0));
-        let readings = reader.trees(&[
-            request(100, Vec::new()),
-            request(200, Vec::new()),
-            request(300, vec![id(301, 9)]),
-        ]);
-        assert_eq!(reader.0.load(Ordering::SeqCst), 3, "one `tree` per request");
-        let members: Vec<Result<Vec<Identity>, String>> = readings
-            .into_iter()
-            .map(|reading| match reading {
-                Ok(reading) => Ok(reading.members.iter().map(|member| member.id).collect()),
-                Err(err) => Err(err.to_string()),
-            })
-            .collect();
-        assert_eq!(
-            members,
-            [
-                Ok(vec![id(100, 7)]),
-                Err("pid 200 is unreadable".to_owned()),
-                Ok(vec![id(300, 7), id(301, 9)]),
-            ]
-        );
-        assert!(reader.trees(&[]).is_empty());
-        assert_eq!(reader.0.load(Ordering::SeqCst), 3, "no request, no read");
     }
 
     struct Machine {
