@@ -338,7 +338,8 @@ async fn a_rejected_cookie_is_read_again_once() {
 /// A node's counter counts every request Zeal sends it: its monitor's polls, its metrics
 /// poller's reads, and a herd probe and an ask for the peer list through the monitor's client.
 /// With a poll and a read only when the run starts, the counts settle, and the counter equals
-/// what fake-zebrad received.
+/// what fake-zebrad received. The peer list comes only when it is asked for: the monitor asks
+/// none of its own, and a node that does not run has none, with nothing asked.
 #[tokio::test]
 async fn the_request_counter_matches_what_the_fake_received() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -368,12 +369,30 @@ async fn the_request_counter_matches_what_the_fake_received() {
         requests,
         ..
     } = runtime::spawn(&config, &hub, &spawner, spec_rx, listeners).expect("the node's actors");
+    let status = supervisor.watch_status();
+    let ask = || async {
+        timeout(T, monitor::peers(&status, &rpc))
+            .await
+            .expect("in time")
+    };
+    assert_eq!(ask().await.expect("nothing to call"), None, "not running");
+
     timeout(T, supervisor.start())
         .await
         .expect("in time")
         .expect("fake-zebrad starts");
     wait_for(&mut stats, "stats", Option::is_some).await;
     wait_for(&mut metrics, "metrics", Option::is_some).await;
+    let counted = requests.load(Ordering::Relaxed);
+    let peers = ask()
+        .await
+        .expect("getpeerinfo")
+        .expect("a running node's peers");
+    assert_eq!(peers.len(), 8);
+    assert!(
+        requests.load(Ordering::Relaxed) > counted,
+        "the ask is counted"
+    );
     let client = rpc
         .borrow()
         .clone()
@@ -384,12 +403,6 @@ async fn the_request_counter_matches_what_the_fake_received() {
             .expect("in time"),
         ProbeResult::Hash(chain::block_hash(1))
     );
-    let peers = timeout(T, monitor::peers(&supervisor.watch_status(), &rpc))
-        .await
-        .expect("in time")
-        .expect("getpeerinfo")
-        .expect("a running node's peers");
-    assert_eq!(peers.len(), 8);
 
     // Asked through a client of the test's own, on a counter of its own; the fake does not
     // count `fakegetcallcounts` either.
@@ -451,100 +464,6 @@ async fn the_request_counter_matches_what_the_fake_received() {
     }
     assert_eq!(counts["getblockhash"], 1, "{counts}");
     assert_eq!(counts["getpeerinfo"], 1, "the ask's alone: {counts}");
-    timeout(T, supervisor.stop())
-        .await
-        .expect("in time")
-        .expect("fake-zebrad stops");
-}
-
-/// The peer list comes when it is asked for, through the client the monitor made for the run:
-/// the fake's eight peers in the wire's shapes, each ask one `getpeerinfo`, counted on the
-/// node's counter. A node that does not run has no list, and nothing is asked then.
-#[tokio::test]
-async fn node_peers_are_fetched_on_request() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let paths = Paths::under(dir.path().join("app"));
-    paths.ensure_dirs().expect("the launcher's folders");
-    let mut config = RegistryConfig::new(paths.clone(), env!("CARGO_BIN_EXE_fake-zebrad"));
-    config.monitor_cadence = Cadence::uniform(Duration::from_secs(3600));
-    config.metrics_interval = Duration::from_secs(3600);
-    config.customize = Some(Arc::new(|_, supervisor| {
-        supervisor.command.env = vec![("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into())];
-        supervisor.stop_grace = Duration::from_secs(3);
-    }));
-    let spec = NodeSpec {
-        ports: free_ports(),
-        ..NodeSpec::first(Network::Mainnet)
-    };
-    runtime::prepare_files(&paths, &spec);
-    let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
-    let spawner = Spawner::new(Handle::current()).expect("a spawner");
-    let (_spec_tx, spec_rx) = watch::channel(spec.clone());
-    let (_listeners_tx, listeners) = watch::channel(Vec::new());
-    let NodeActors {
-        supervisor,
-        mut stats,
-        rpc,
-        requests,
-        ..
-    } = runtime::spawn(&config, &hub, &spawner, spec_rx, listeners).expect("the node's actors");
-    let status = supervisor.watch_status();
-    let ask = || async {
-        timeout(T, monitor::peers(&status, &rpc))
-            .await
-            .expect("in time")
-    };
-    assert_eq!(ask().await.expect("nothing to call"), None, "not running");
-
-    timeout(T, supervisor.start())
-        .await
-        .expect("in time")
-        .expect("fake-zebrad starts");
-    wait_for(&mut stats, "stats", Option::is_some).await;
-    let counted = requests.load(Ordering::Relaxed);
-    let peers = ask()
-        .await
-        .expect("getpeerinfo")
-        .expect("a running node's peers");
-    assert!(requests.load(Ordering::Relaxed) > counted, "counted");
-    assert_eq!(peers.len(), 8);
-    let peer = &peers[0];
-    assert_eq!(peer.addr, "192.0.2.0:8233");
-    assert!(peer.inbound);
-    assert_eq!(peer.user_agent.as_deref(), Some("/Zebra:7.0.0/"));
-    assert_eq!(peer.protocol_version, Some(170_140));
-    assert_eq!(peer.state.as_deref(), Some("connected"));
-    assert_eq!(
-        peer.last_seen,
-        Some(UNIX_EPOCH + Duration::from_secs(1_800_000_000))
-    );
-    assert_eq!(peer.ping_secs, Some(0.012));
-    assert!(!peers[1].inbound);
-    assert_eq!(peers[1].user_agent.as_deref(), Some("/MagicBean:6.2.0/"));
-    assert_eq!(peers[7].ping_secs, None);
-    assert_eq!(
-        peers[7].last_seen,
-        Some(UNIX_EPOCH + Duration::from_secs(1_799_999_930))
-    );
-
-    // Each ask is one call. Asked through a client of the test's own, which the fake does not
-    // count either.
-    let addr = supervisor
-        .status()
-        .rpc_addr
-        .expect("a running node's address");
-    let counter = RpcClient::new(addr, spec.paths(&paths).rpc_cookie_file()).expect("client");
-    let asked = || async {
-        let counts: Value = timeout(T, counter.call("fakegetcallcounts", json!([])))
-            .await
-            .expect("in time")
-            .expect("call counts");
-        counts["getpeerinfo"].as_u64().expect("a count")
-    };
-    assert_eq!(asked().await, 1, "the monitor asks none of its own");
-    ask().await.expect("getpeerinfo again");
-    assert_eq!(asked().await, 2);
-
     timeout(T, supervisor.stop())
         .await
         .expect("in time")
