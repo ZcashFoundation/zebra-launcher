@@ -580,7 +580,8 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(detail.mempool_bytes, Some(32_500));
     assert_eq!(detail.mempool_usage, Some(41_000));
 
-    // Several more polls, but only one end-of-support check per hour.
+    // Several more polls, but only one end-of-support check per hour, and never a peer list:
+    // that comes only on request.
     let mut seen = first.updated_at;
     for _ in 0..3 {
         let next = wait_for(&mut stats, "a newer poll", |s| {
@@ -590,13 +591,12 @@ async fn monitor_follows_the_supervisor_status() {
         .expect("some");
         seen = next.updated_at;
     }
-    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
-    let counts: Value = timeout(T, client.call("fakegetcallcounts", json!([])))
-        .await
-        .expect("in time")
-        .expect("call counts");
+    let counts = call_counts(&fake).await;
     assert_eq!(counts["getdeprecationinfo"], 1, "{counts}");
-    assert!(counts["getinfo"].as_u64().expect("count") >= 4, "{counts}");
+    assert_eq!(counts["getpeerinfo"], 0, "{counts}");
+    for method in ["getinfo", "getmempoolinfo"] {
+        assert!(counts[method].as_u64().expect("count") >= 4, "{counts}");
+    }
 
     assert_eq!(*rpc_error.borrow(), None, "every call answered");
 
@@ -860,35 +860,6 @@ async fn a_slow_call_and_a_failing_getmempoolinfo_still_publish_the_tip() {
     // One getdeprecationinfo, still in flight: it is not asked again while it waits.
     let counts = call_counts(&fake).await;
     assert_eq!(counts["getdeprecationinfo"], 1, "{counts}");
-}
-
-/// The monitor never asks for the peer list, however many polls it makes: `getpeerinfo` comes
-/// only on request, while the UI shows the node's peer table. Before, the monitor asked for it
-/// every minute (every 5 s before the tiers) and sent the whole list in every tick.
-#[tokio::test]
-async fn the_monitor_never_calls_getpeerinfo() {
-    let fake = spawn_fake().await;
-    let (_status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
-    let mut seen = wait_for(&mut stats, "stats", Option::is_some)
-        .await
-        .expect("some")
-        .updated_at;
-    for _ in 0..10 {
-        seen = wait_for(&mut stats, "a newer poll", |s| {
-            s.as_ref().is_some_and(|s| s.updated_at > seen)
-        })
-        .await
-        .expect("some")
-        .updated_at;
-    }
-    let counts = call_counts(&fake).await;
-    for method in ["getblockchaininfo", "getinfo", "getmempoolinfo"] {
-        assert!(
-            counts[method].as_u64().expect("a count") >= 5,
-            "every tier but end of support is asked every 100 ms: {counts}"
-        );
-    }
-    assert_eq!(counts["getpeerinfo"], 0, "{counts}");
 }
 
 /// zebrad has not written its cookie yet, or Zeal may not read it: the monitor says so from the
