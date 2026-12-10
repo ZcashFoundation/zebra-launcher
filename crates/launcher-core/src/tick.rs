@@ -95,6 +95,13 @@ impl From<&NodeHandle> for NodeWatches {
     }
 }
 
+/// Lets a list of bare watches, without a registry, feed a [`TickBuilder`].
+impl From<&NodeWatches> for NodeWatches {
+    fn from(node: &NodeWatches) -> Self {
+        node.clone()
+    }
+}
+
 impl NodeWatches {
     /// These watches, with every value marked unseen.
     fn all_unseen(mut self) -> Self {
@@ -323,15 +330,6 @@ mod tests {
         watches: NodeWatches,
     }
 
-    /// What the tests put in the node list: [`NodeHandle`] needs a running registry.
-    struct Listed(NodeWatches);
-
-    impl From<&Listed> for NodeWatches {
-        fn from(node: &Listed) -> Self {
-            node.0.clone()
-        }
-    }
-
     fn id(name: &str) -> NodeId {
         NodeId::new(name).expect("the test's ids are valid")
     }
@@ -371,13 +369,8 @@ mod tests {
         }
     }
 
-    fn list(nodes: &[&Node]) -> Arc<Vec<Listed>> {
-        Arc::new(
-            nodes
-                .iter()
-                .map(|node| Listed(node.watches.clone()))
-                .collect(),
-        )
+    fn list(nodes: &[&Node]) -> Arc<Vec<NodeWatches>> {
+        Arc::new(nodes.iter().map(|node| node.watches.clone()).collect())
     }
 
     fn stats(height: u64) -> NodeStats {
@@ -497,11 +490,11 @@ mod tests {
 
     /// The machine's and Zeal's senders, and a builder over `nodes` and them.
     fn with_nodes(
-        nodes: watch::Receiver<Arc<Vec<Listed>>>,
+        nodes: watch::Receiver<Arc<Vec<NodeWatches>>>,
     ) -> (
         watch::Sender<Option<MachineResources>>,
         watch::Sender<Option<NodeResources>>,
-        TickBuilder<Listed>,
+        TickBuilder<NodeWatches>,
     ) {
         let (machine, machine_rx) = watch::channel(Some(machine(1)));
         let (zeal, zeal_rx) = watch::channel(Some(resources(0)));
@@ -663,12 +656,12 @@ mod tests {
 
         // The first run gives `a` its network's id: a new handle on the same watches, whole
         // under its new id.
-        let renamed = Listed(NodeWatches {
+        let renamed = NodeWatches {
             id: id("zebrad-testnet-2"),
             serial: 4,
             ..a.watches.clone()
-        });
-        list_tx.send_replace(Arc::new(vec![renamed, Listed(c.watches.clone())]));
+        };
+        list_tx.send_replace(Arc::new(vec![renamed, c.watches.clone()]));
         let tick = builder.build(false).expect("a handle came");
         assert_eq!(
             tick.nodes,

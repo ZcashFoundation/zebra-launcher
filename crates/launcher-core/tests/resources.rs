@@ -348,15 +348,6 @@ async fn the_tick_after_a_run_ended_carries_its_final_reading() {
     use launcher_core::tick::{NodeWatches, TickBuilder};
     use launcher_types::NodeId;
 
-    /// The node list's item: a bare node's watches, without a registry.
-    struct Listed(NodeWatches);
-
-    impl From<&Listed> for NodeWatches {
-        fn from(node: &Listed) -> Self {
-            node.0.clone()
-        }
-    }
-
     let mut live = Live::start(
         &[
             ("FAKE_ZEBRAD_BURN_MS", "1500"),
@@ -377,7 +368,7 @@ async fn the_tick_after_a_run_ended_carries_its_final_reading() {
         ended: live.ended.clone(),
         logs: watch::channel(launcher_types::LogCounts::default()).1,
     };
-    let (_list, nodes) = watch::channel(Arc::new(vec![Listed(node)]));
+    let (_list, nodes) = watch::channel(Arc::new(vec![node]));
     let mut builder = TickBuilder::new(nodes, watch::channel(None).1, watch::channel(None).1);
     let first = live.until(LIMIT, "a sample", |_| {}, |_| true).await;
     builder
