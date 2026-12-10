@@ -829,18 +829,10 @@ mod tests {
     };
 
     use launcher_types::{Network, NodeId};
-    use tracing::{
-        Event, Level, Subscriber,
-        field::{Field, Visit},
-        span,
-    };
-    use tracing_subscriber::{
-        Layer,
-        layer::{Context, SubscriberExt},
-        registry::LookupSpan,
-    };
+    use tracing::Level;
 
     use super::*;
+    use crate::log_span::testing::{Routed, capture};
     use crate::resources::{Identity, JobTotals, MemberReading};
 
     /// Long enough for any wait here; the paused clock skips it at once.
@@ -1026,57 +1018,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn three_nodes_cost_one_trees_call_per_tick() {
-        let (reader, mut calls) = Fake::new(steady);
-        let hub = nodes_only(reader, EVERY);
-        let mut nodes = [
-            track(&hub, "zebrad-mainnet", 100, 1),
-            track(&hub, "zebrad-testnet", 200, 1),
-            track(&hub, "zakura-mainnet", 300, 1),
-        ];
-        for node in &mut nodes {
-            assert_eq!(next(&mut node.rx).await.expect("a sample").run, 1);
-        }
-        assert_eq!(
-            pids(&mut calls),
-            [vec![100], vec![200], vec![300]],
-            "each new run is read at once"
-        );
-        for _ in 0..4 {
-            for node in &mut nodes {
-                next(&mut node.rx).await.expect("a sample");
-            }
-        }
-        assert_eq!(pids(&mut calls), vec![vec![100, 200, 300]; 4]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_node_without_a_run_has_no_sample_and_is_not_read() {
-        let (reader, mut calls) = Fake::new(steady);
-        let hub = nodes_only(reader, EVERY);
-        let (_probe, probe_rx) = watch::channel(None);
-        let mut rx = hub.track(spec("zebrad-mainnet"), probe_rx, None).0;
-        tokio::time::sleep(EVERY * 3).await;
-        assert!(!rx.has_changed().expect("the hub is alive"));
-        assert_eq!(*rx.borrow_and_update(), None);
-        assert!(drain(&mut calls).is_empty(), "no run, no read");
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_new_run_is_read_at_once_then_on_the_shared_tick() {
         let start = tokio::time::Instant::now();
         let (reader, mut calls) = Fake::new(steady);
         let hub = nodes_only(reader, EVERY);
+        // Without Zeal's row, as on Windows, the row is `None` and its receiver closed.
+        assert!(hub.zeal().has_changed().is_err());
+        assert_eq!(*hub.zeal().borrow(), None);
         let mut a = track(&hub, "zebrad-mainnet", 100, 1);
         next(&mut a.rx).await.expect("a sample");
         assert_eq!(start.elapsed(), Duration::ZERO, "at once");
         tokio::time::sleep(Duration::from_secs(2)).await;
         let mut b = track(&hub, "zebrad-testnet", 200, 1);
+        let mut c = track(&hub, "zakura-mainnet", 300, 1);
         next(&mut b.rx).await.expect("a sample");
-        assert_eq!(start.elapsed(), Duration::from_secs(2), "at once");
-        // Both on the hub's tick, in one call.
+        next(&mut c.rx).await.expect("a sample");
+        assert_eq!(start.elapsed(), Duration::from_secs(2), "each at once");
+        // All three on the hub's tick, in one call.
         next(&mut a.rx).await.expect("a sample");
         next(&mut b.rx).await.expect("a sample");
+        next(&mut c.rx).await.expect("a sample");
         assert_eq!(start.elapsed(), EVERY);
         tokio::time::sleep(Duration::from_secs(2)).await;
         a.probe.send_replace(Some(probe(100, 2)));
@@ -1089,9 +1050,18 @@ mod tests {
             [
                 vec![asked(100, 1, true)],
                 vec![asked(200, 1, true)],
-                vec![asked(100, 1, false), asked(200, 1, false)],
+                vec![asked(300, 1, true)],
+                vec![
+                    asked(100, 1, false),
+                    asked(200, 1, false),
+                    asked(300, 1, false)
+                ],
                 vec![asked(100, 2, true)],
-                vec![asked(100, 2, false), asked(200, 1, false)],
+                vec![
+                    asked(100, 2, false),
+                    asked(200, 1, false),
+                    asked(300, 1, false)
+                ],
             ]
         );
     }
@@ -1264,13 +1234,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn descriptors_are_listed_every_sixth_tick_and_kept_between() {
+    async fn descriptors_are_listed_every_sixth_tick() {
+        // Between those ticks the fold keeps the last count (fold.rs,
+        // the_open_files_are_kept_when_a_reading_lists_none).
         let (reader, mut calls) = Fake::new(steady);
         let hub = nodes_only(reader, EVERY);
         let mut node = track(&hub, "zebrad-mainnet", 100, 1);
-        let mut counts = Vec::new();
         for _ in 0..=2 * DESCRIPTORS_EVERY {
-            counts.push(next(&mut node.rx).await.expect("a sample").descriptors);
+            next(&mut node.rx).await.expect("a sample");
         }
         let listed: Vec<bool> = drain(&mut calls)
             .iter()
@@ -1282,18 +1253,6 @@ mod tests {
             (1..=2 * DESCRIPTORS_EVERY).map(|tick: u64| tick.is_multiple_of(DESCRIPTORS_EVERY)),
         );
         assert_eq!(listed, expected);
-        let kept = |count| vec![Some(count); 5];
-        assert_eq!(
-            counts,
-            [
-                vec![Some(400)],
-                kept(400),
-                vec![Some(406)],
-                kept(406),
-                vec![Some(412)]
-            ]
-            .concat()
-        );
     }
 
     /// Windows is left out: there the fold takes the job's totals, not the root's.
@@ -1387,8 +1346,9 @@ mod tests {
         let (finals, requests) = FinalReadings::channel();
         let (probe_tx, probe_rx) = watch::channel(None);
         let (mut rx, _) = hub.track(spec("zebrad-mainnet"), probe_rx, Some(requests));
-        // The hub takes the track, and finds no run.
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        // The hub takes the track, and finds no run: no sample, and no read on its ticks.
+        tokio::time::sleep(EVERY * 5 / 2).await;
+        assert!(!rx.has_changed().expect("the hub is alive"));
         // The run starts and ends before the hub wakes: the request comes with the new probe.
         probe_tx.send_replace(Some(probe(100, 1)));
         assert!(finals.read(1, None, LIMIT).await);
@@ -1601,58 +1561,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_hub_without_zeals_row_closes_it() {
-        // Without Zeal's row, as on Windows, the row is `None` and its receiver closed.
-        let (reader, _calls) = Fake::new(steady);
-        let blind = nodes_only(reader, EVERY);
-        assert!(blind.zeal().has_changed().is_err());
-        assert_eq!(*blind.zeal().borrow(), None);
-    }
-
-    /// Sends, for each warning, the `node` of the innermost span that has one.
-    struct WarningNodes(mpsc::UnboundedSender<Option<String>>);
-
-    /// A span's `node` field.
-    struct NodeField(String);
-
-    #[derive(Default)]
-    struct NodeVisitor(Option<String>);
-
-    impl Visit for NodeVisitor {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "node" {
-                self.0 = Some(format!("{value:?}"));
-            }
-        }
-    }
-
-    impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for WarningNodes {
-        fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-            let mut node = NodeVisitor::default();
-            attrs.record(&mut node);
-            if let (Some(node), Some(span)) = (node.0, ctx.span(id)) {
-                span.extensions_mut().insert(NodeField(node));
-            }
-        }
-
-        fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-            if *event.metadata().level() != Level::WARN {
-                return;
-            }
-            let node = ctx.event_scope(event).and_then(|mut scope| {
-                scope.find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
-            });
-            let _ = self.0.send(node);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn the_hubs_warnings_name_the_nodes_current_id() {
         // A first run renames its node when it moves the network (bugs-deferred row 21): the
         // hub's lines about the node must carry the id it has when they are logged.
-        let (tx, mut warnings) = mpsc::unbounded_channel();
-        let _default =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(WarningNodes(tx)));
+        let (_capture, mut events) = capture();
         let (reader, _calls) = Fake::new(|_, _| Err(io::Error::other("malformed /proc text")));
         // Started in another node's span: the hub's lines still name their own node.
         let hub = tracing::info_span!("node", node = "zakura-mainnet")
@@ -1662,12 +1574,12 @@ mod tests {
         let _rx = hub.track(spec_rx, probe_rx, None);
         let mut runs = 0;
         assert_eq!(
-            warning_of_a_new_run(&probe_tx, &mut runs, &mut warnings).await,
+            warning_of_a_new_run(&probe_tx, &mut runs, &mut events).await,
             Some("zebrad-mainnet".to_owned())
         );
         spec_tx.send_replace(spec_named("zebrad-testnet"));
         assert_eq!(
-            warning_of_a_new_run(&probe_tx, &mut runs, &mut warnings).await,
+            warning_of_a_new_run(&probe_tx, &mut runs, &mut events).await,
             Some("zebrad-testnet".to_owned())
         );
     }
@@ -1680,7 +1592,7 @@ mod tests {
     async fn warning_of_a_new_run(
         probe: &watch::Sender<Option<TreeProbe>>,
         runs: &mut u64,
-        warnings: &mut mpsc::UnboundedReceiver<Option<String>>,
+        events: &mut mpsc::UnboundedReceiver<Routed>,
     ) -> Option<String> {
         let mut node = None;
         for _ in 0..3 {
@@ -1688,8 +1600,16 @@ mod tests {
             *runs += 1;
             probe.send_replace(Some(self::probe(100, *runs)));
             // The paused clock moves only once the read has ended and the hub has logged.
-            if let Ok(seen) = tokio::time::timeout(Duration::from_secs(1), warnings.recv()).await {
-                node = seen.expect("the layer is alive");
+            let warning = async {
+                loop {
+                    let event = events.recv().await.expect("the capture is alive");
+                    if event.level == Level::WARN {
+                        return event;
+                    }
+                }
+            };
+            if let Ok(seen) = tokio::time::timeout(Duration::from_secs(1), warning).await {
+                node = seen.node;
                 if node.is_some() {
                     break;
                 }

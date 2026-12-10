@@ -1713,22 +1713,22 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - A reading that lists no member's open files, with none refused, keeps the last count.
   - The peak follows its rule.
 - **`resources.rs`, the machine sampler with a scripted `MachineReader`.**
-  - The default `Reader::trees` reads each request with `tree`, in order.
   - The machine's busy cores come from two readings.
   - A hung volume read does not block the CPU and memory ticks, nor the other folders'
     volumes, also after its folder leaves the list.
   - Volumes are grouped by device and list their nodes.
 - **`resources/hub.rs`, the hub with a fake `Reader`.**
-  - A node without a run has no sample and is not read.
-  - Three nodes cost one `trees` call per tick.
-  - A new run is read at once, alone, then on the shared tick.
+  - A node without a run has no sample and is not read; a run that ends before the hub
+    follows it is read once, by its final reading.
+  - A new run is read at once, alone, then on the shared tick, where three nodes cost one
+    `trees` call. A hub without Zeal's row closes it.
   - A run read a millisecond before a tick waits for the next one: its first two readings
     are at least half an interval apart.
   - A new run starts a new fold.
   - A read that spans a probe change is dropped.
   - A slow reader does not pile up reads.
   - Errors do not end sampling; a panic stops only its node, until the node's next run.
-  - The open files are listed every 6th tick and kept between.
+  - The open files are listed every 6th tick (the fold's tests keep the count between).
   - A node whose probe closes, or whose receivers are gone, is dropped.
   - The hub's warnings name the node's current id.
 - **Supervisor** (`tests/supervisor.rs`).
