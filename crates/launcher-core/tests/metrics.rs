@@ -134,8 +134,10 @@ async fn spawn_fake() -> Fake {
     }
 }
 
+/// The published snapshot holds only the families the UI reads, and consecutive failed reads
+/// withdraw it.
 #[tokio::test]
-async fn consecutive_failed_reads_withdraw_the_snapshot() {
+async fn the_snapshot_holds_only_the_kept_families_until_reads_fail() {
     let mut fake = spawn_fake().await;
     let (status_tx, status_rx) = watch::channel(Status {
         phase: Phase::Running,
@@ -144,44 +146,6 @@ async fn consecutive_failed_reads_withdraw_the_snapshot() {
     });
     let interval = Duration::from_millis(100);
     let mut metrics = poller::spawn(status_rx, interval, LogSpan::Current, Arc::default());
-    let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
-        .await
-        .expect("some");
-    assert_eq!(snapshot.gauge(names::READY_PEERS), Some(0.0));
-
-    // The endpoint goes away while the status still says Running: the
-    // snapshot is kept through the first failures, then withdrawn.
-    fake.child.kill().await.expect("kill fake-zebrad");
-    let started = std::time::Instant::now();
-    wait_for(
-        &mut metrics,
-        LIMIT,
-        "the withdrawn snapshot",
-        Option::is_none,
-    )
-    .await;
-    assert!(
-        started.elapsed() >= interval * (FAILURE_LIMIT - 1),
-        "withdrawn after {:?}, before {FAILURE_LIMIT} reads could fail",
-        started.elapsed()
-    );
-    drop(status_tx);
-}
-
-#[tokio::test]
-async fn the_published_snapshot_holds_only_the_kept_families() {
-    let fake = spawn_fake().await;
-    let (status_tx, status_rx) = watch::channel(Status {
-        phase: Phase::Running,
-        metrics_addr: Some(fake.metrics_addr),
-        ..Status::default()
-    });
-    let mut metrics = poller::spawn(
-        status_rx,
-        Duration::from_millis(100),
-        LogSpan::Current,
-        Arc::default(),
-    );
     let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
         .await
         .expect("some");
@@ -207,9 +171,25 @@ async fn the_published_snapshot_holds_only_the_kept_families() {
         peers.samples[0].labels,
         [("network".to_owned(), "regtest".to_owned())]
     );
-
     // What the UI gets every read: under 2 KB of JSON.
     let json = serde_json::to_vec(&snapshot).expect("a snapshot serializes");
     assert!(json.len() < 2048, "{} bytes", json.len());
+
+    // The endpoint goes away while the status still says Running: the
+    // snapshot is kept through the first failures, then withdrawn.
+    fake.child.kill().await.expect("kill fake-zebrad");
+    let started = std::time::Instant::now();
+    wait_for(
+        &mut metrics,
+        LIMIT,
+        "the withdrawn snapshot",
+        Option::is_none,
+    )
+    .await;
+    assert!(
+        started.elapsed() >= interval * (FAILURE_LIMIT - 1),
+        "withdrawn after {:?}, before {FAILURE_LIMIT} reads could fail",
+        started.elapsed()
+    );
     drop(status_tx);
 }
