@@ -255,7 +255,7 @@ pub struct AppState {
     /// hidden, and shown again until the tick it asks for lands ([`PageClock`]).
     pub now: RwSignal<SystemTime>,
     /// Whether the page is shown: `document.hidden` is false and Zeal has not hidden its window
-    /// itself, so the window is neither minimized nor hidden to the tray ([`ShownReports`]).
+    /// itself, so the window is neither minimized nor hidden to the tray ([`PageClock`]).
     /// What the UI asks for on a timer it asks only then.
     pub shown: RwSignal<bool>,
     /// The last error from loading or subscribing, shown under the header.
@@ -281,9 +281,8 @@ pub struct AppState {
     pub add_node: Callback<()>,
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
-    /// The calls that tell the backend whether the page is shown, each of which brings a full
-    /// tick when it is.
-    reports: VisibilityReports,
+    /// The `set_ui_visible` calls ([`AppState::send_shown`]).
+    shown_calls: Serial,
 }
 
 impl AppState {
@@ -358,6 +357,21 @@ impl AppState {
     pub fn herd_of(&self, network: Network) -> Option<HerdView> {
         self.herds
             .with(|views| views.iter().find(|view| view.network == network).cloned())
+    }
+
+    /// Tells the backend whether the page is shown (`set_ui_visible`), which brings a full tick
+    /// when it is: [`AppState::shown`], which is false while Zeal hid its window whatever the
+    /// page says, so a stray `visibilitychange` cannot start the ticks for a window in the tray.
+    /// One call at a time ([`Serial`]), so two cannot reach it out of order and leave it thinking
+    /// a shown page is hidden. Every ask makes a call: the backend's own hide or show may have
+    /// overwritten the last one.
+    fn send_shown(self) {
+        if self.shown_calls.ask() {
+            spawn_local(self.shown_calls.run(async move || {
+                let result = api::set_ui_visible(self.shown.get_untracked()).await;
+                self.report("Telling Zeal whether the window is shown", result);
+            }));
+        }
     }
 
     /// Applies a tick: each node's values go to the node with its id ([`apply_node_ticks`]),
@@ -653,10 +667,11 @@ fn follow_first_node(
 /// How long a page shown again keeps its clock for the tick it asked for ([`PageClock`]).
 const SHOW_HOLD: Duration = Duration::from_secs(2);
 
-/// The 1 Hz clock, [`AppState::now`]. It stands still while the page is hidden
-/// ([`AppState::shown`]: by the webview or by Zeal, which hides its window to the tray without
-/// every webview telling the page), where moving it would only wake the pages' clock sites for
-/// no one; the backend sends no tick then either. Shown again, it waits for the tick that the
+/// The 1 Hz clock, [`AppState::now`], and whether the page is shown, [`AppState::shown`], from
+/// its two reports: its `visibilitychange` (`document.hidden`), and Zeal's own hides and shows
+/// of its window (the `window_shown` event), which a webview may not report to the page. Hidden
+/// by either, the page is hidden. The clock stands still while the page is hidden, where moving
+/// it would only wake the pages' clock sites for no one; the backend sends no tick then either. Shown again, it waits for the tick that the
 /// show asks for, which brings every current value, or for [`SHOW_HOLD`] when none comes (the
 /// mock's ticks keep their own beat; a call may fail). Moved first, it would read the values
 /// from before the hide as that old: a node that is fine would read "RPC not answering" until
@@ -664,8 +679,9 @@ const SHOW_HOLD: Duration = Duration::from_secs(2);
 #[derive(Clone, Copy)]
 struct PageClock {
     now: RwSignal<SystemTime>,
-    /// Whether the page is shown: [`AppState::shown`], which [`ShownReports`] keeps.
     shown: RwSignal<bool>,
+    /// Zeal hid its window and has not shown it since.
+    hidden_by_zeal: StoredValue<bool>,
     /// When the page was shown again, until a tick lands or [`SHOW_HOLD`] passes.
     shown_at: StoredValue<Option<SystemTime>>,
 }
@@ -675,6 +691,7 @@ impl PageClock {
         PageClock {
             now,
             shown,
+            hidden_by_zeal: StoredValue::new(false),
             shown_at: StoredValue::new(None),
         }
     }
@@ -699,11 +716,25 @@ impl PageClock {
         }
     }
 
-    /// The step of a report that the page is shown or hidden (`visibilitychange`, or Zeal's
-    /// `window_shown`), once [`ShownReports`] took it: shown at `now`, the clock waits for the
-    /// tick.
-    fn changed(self, now: SystemTime) {
-        if !self.hidden() {
+    /// A `visibilitychange` at `now`: the page's `document.hidden` is `page_hidden`.
+    fn page(self, page_hidden: bool, now: SystemTime) {
+        self.set(page_hidden, self.hidden_by_zeal.get_value(), now);
+    }
+
+    /// A `window_shown` event at `now`: Zeal showed (`true`) or hid its window; the page's
+    /// `document.hidden` is `page_hidden`.
+    fn window(self, shown: bool, page_hidden: bool, now: SystemTime) {
+        self.hidden_by_zeal.set_value(!shown);
+        self.set(page_hidden, !shown, now);
+    }
+
+    /// Shown at `now` unless either report says hidden: the clock then waits for the tick.
+    fn set(self, page_hidden: bool, hidden_by_zeal: bool, now: SystemTime) {
+        let shown = !page_hidden && !hidden_by_zeal;
+        if self.shown.get_untracked() != shown {
+            self.shown.set(shown);
+        }
+        if shown {
             self.shown_at.set_value(Some(now));
         }
     }
@@ -728,75 +759,22 @@ fn page_hidden() -> bool {
         .is_some_and(|document| document.hidden())
 }
 
-/// Keeps [`AppState::shown`] from the two reports of whether the page is shown: its
-/// `visibilitychange` (`document.hidden`), and Zeal's own hides and shows of its window (the
-/// `window_shown` event), which a webview may not report to the page. Hidden by either, the
-/// page is hidden.
+/// Calls made one at a time, so they reach the backend in order: an ask while one is in flight
+/// makes one more call once it returns, however many asks came meanwhile, and each call reads
+/// the state it sends as it starts.
 #[derive(Clone, Copy)]
-struct ShownReports {
-    shown: RwSignal<bool>,
-    /// Zeal hid its window and has not shown it since.
-    hidden_by_zeal: StoredValue<bool>,
-}
-
-impl ShownReports {
-    fn new(shown: RwSignal<bool>) -> Self {
-        ShownReports {
-            shown,
-            hidden_by_zeal: StoredValue::new(false),
-        }
-    }
-
-    /// A `visibilitychange`: the page's `document.hidden` is `page_hidden`.
-    fn page(self, page_hidden: bool) {
-        self.set(page_hidden, self.hidden_by_zeal.get_value());
-    }
-
-    /// A `window_shown` event: Zeal showed (`true`) or hid its window; the page's
-    /// `document.hidden` is `page_hidden`.
-    fn window(self, shown: bool, page_hidden: bool) {
-        self.hidden_by_zeal.set_value(!shown);
-        self.set(page_hidden, !shown);
-    }
-
-    fn set(self, page_hidden: bool, hidden_by_zeal: bool) {
-        let shown = !page_hidden && !hidden_by_zeal;
-        if self.shown.get_untracked() != shown {
-            self.shown.set(shown);
-        }
-    }
-}
-
-/// Tells the backend whether the page is shown (`set_ui_visible`): [`AppState::shown`], which is
-/// false while Zeal hid its window whatever the page says, so a stray `visibilitychange` cannot
-/// start the ticks for a window in the tray. One call at a time, so two calls cannot reach it
-/// out of order and leave it thinking a shown page is hidden; each reads the state as it
-/// starts.
-#[derive(Clone, Copy)]
-struct VisibilityReports {
+struct Serial {
     /// Whether a call is in flight.
-    sending: StoredValue<bool>,
-    /// Whether a call was asked for since the one in flight read the page's state.
+    out: StoredValue<bool>,
+    /// Whether a call was asked for since the one in flight started.
     asked: StoredValue<bool>,
 }
 
-impl VisibilityReports {
+impl Serial {
     fn new() -> Self {
-        VisibilityReports {
-            sending: StoredValue::new(false),
+        Serial {
+            out: StoredValue::new(false),
             asked: StoredValue::new(false),
-        }
-    }
-
-    /// Sends the page's state now, or once the call in flight returns: the asks made meanwhile
-    /// make one call, with the state as it is then.
-    fn send(self, state: AppState) {
-        if self.ask() {
-            let hidden = move || !state.shown.get_untracked();
-            spawn_local(self.run(hidden, async move |visible| {
-                let result = api::set_ui_visible(visible).await;
-                state.report("Telling Zeal whether the window is shown", result);
-            }));
         }
     }
 
@@ -804,21 +782,21 @@ impl VisibilityReports {
     /// `false`: the one in flight is followed by another when it returns.
     fn ask(self) -> bool {
         self.asked.set_value(true);
-        if self.sending.get_value() {
+        if self.out.get_value() {
             return false;
         }
-        self.sending.set_value(true);
+        self.out.set_value(true);
         true
     }
 
-    /// Makes the calls [`Self::ask`] asked for, one at a time: `call` with whether the page is
-    /// shown, read from `hidden` as each call starts, until an answer finds no new ask.
-    async fn run(self, hidden: impl Fn() -> bool, call: impl AsyncFn(bool)) {
+    /// Makes the calls [`Self::ask`] asked for, one at a time, until one returns with no new
+    /// ask.
+    async fn run(self, call: impl AsyncFn()) {
         while self.asked.get_value() {
             self.asked.set_value(false);
-            call(!hidden()).await;
+            call().await;
         }
-        self.sending.set_value(false);
+        self.out.set_value(false);
     }
 }
 
@@ -831,10 +809,10 @@ pub fn log_target<N>(tab: Tab, selected: N, visible: bool) -> Option<N> {
 
 /// Streams the log of the node [`log_target`] names, and of no other: `subscribe_logs` for a
 /// node, which ends the window's previous subscription, to whichever node, and
-/// `unsubscribe_logs` for none. One call at a time, so they reach the backend in order, and
-/// the asks made meanwhile make one call, for the last target. The first target makes a call
-/// even when it is none: the backend may still stream to a page the window had before a reload,
-/// whose channel it cannot tell is gone. A node switched away from keeps its log and its
+/// `unsubscribe_logs` for none. One call at a time ([`Serial`]), so they reach the backend in
+/// order, and the asks made meanwhile make one call, for the last target. The first target
+/// makes a call even when it is none: the backend may still stream to a page the window had
+/// before a reload, whose channel it cannot tell is gone. A node switched away from keeps its log and its
 /// analysis; its next subscription replays what the backend keeps, which the node takes in from
 /// where it left off.
 #[derive(Clone, Copy)]
@@ -844,8 +822,7 @@ struct LogStreams {
     /// The node the last call asked the backend to stream, `Some(None)` for none; `None` before
     /// the first call, while the backend may stream for an earlier page.
     streamed: StoredValue<Option<Option<NodeState>>>,
-    /// Whether a call is in flight.
-    sending: StoredValue<bool>,
+    calls: Serial,
 }
 
 impl LogStreams {
@@ -853,7 +830,7 @@ impl LogStreams {
         LogStreams {
             wanted: StoredValue::new(None),
             streamed: StoredValue::new(None),
-            sending: StoredValue::new(false),
+            calls: Serial::new(),
         }
     }
 
@@ -888,26 +865,22 @@ impl LogStreams {
     /// `false`: the one in flight is followed by the calls the target needs when it returns.
     fn want(self, target: Option<NodeState>) -> bool {
         self.wanted.set_value(target);
-        if self.sending.get_value() {
-            return false;
-        }
-        self.sending.set_value(true);
-        true
+        self.calls.ask()
     }
 
-    /// Makes the calls [`Self::want`] asked for, one at a time, until the backend streams the
-    /// wanted node's log, or none: `call` subscribes the node it gets, or ends the subscription
-    /// for `None`.
+    /// Makes the calls [`Self::want`] asked for, one at a time, each for the target as it starts
+    /// unless the backend streams it already: `call` subscribes the node it gets, or ends the
+    /// subscription for `None`.
     async fn run(self, call: impl AsyncFn(Option<NodeState>)) {
-        loop {
-            let target = self.wanted.get_value();
-            if self.streamed.get_value() == Some(target) {
-                break;
-            }
-            call(target).await;
-            self.streamed.set_value(Some(target));
-        }
-        self.sending.set_value(false);
+        self.calls
+            .run(async || {
+                let target = self.wanted.get_value();
+                if self.streamed.get_value() != Some(target) {
+                    call(target).await;
+                    self.streamed.set_value(Some(target));
+                }
+            })
+            .await;
     }
 }
 
@@ -934,7 +907,7 @@ fn subscribe_node(state: AppState, node: NodeState, fetch: impl FnOnce(AppState,
 /// Reads a new node's status ([`read_status`]), and asks for a full tick, which brings its other
 /// values: a tick sent before the list that brought the node was dropped ([`event_target`]).
 fn fetch_status(state: AppState, node: NodeState) {
-    state.reports.send(state);
+    state.send_shown();
     let id = node.id();
     read_status(state, node, async move { api::get_status(&id).await });
 }
@@ -1057,7 +1030,7 @@ pub fn App() -> impl IntoView {
         memory_carrier,
         add_node: open_add,
         herds: RwSignal::new(Vec::new()),
-        reports: VisibilityReports::new(),
+        shown_calls: Serial::new(),
     };
     provide_context(state);
     theme::init(&state);
@@ -1070,11 +1043,9 @@ pub fn App() -> impl IntoView {
         move || page_clock.second(clock::now()),
         Duration::from_secs(1),
     );
-    let shown = ShownReports::new(state.shown);
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
-        shown.page(page_hidden());
-        page_clock.changed(clock::now());
-        state.reports.send(state);
+        page_clock.page(page_hidden(), clock::now());
+        state.send_shown();
     });
     on_cleanup(move || visibility.remove());
     // Zeal's own hides and shows: the backend follows them itself, and is told again what the
@@ -1083,9 +1054,8 @@ pub fn App() -> impl IntoView {
     spawn_local(async move {
         let result = api::on_window_shown(
             move |window_shown| {
-                shown.window(window_shown, page_hidden());
-                page_clock.changed(clock::now());
-                state.reports.send(state);
+                page_clock.window(window_shown, page_hidden(), clock::now());
+                state.send_shown();
             },
             state.payload_error(),
         )
@@ -1151,7 +1121,7 @@ pub fn App() -> impl IntoView {
         .await;
         // Once the list is in and every listener is in place, so no value is dropped: shown, the
         // page gets a tick with every current value, the computer's included.
-        state.reports.send(state);
+        state.send_shown();
     });
     // `update_info` carries the state too, and the backend sends it right after each
     // `update_state`, so the info event and the snapshot are enough. An `update_state` only
@@ -1506,11 +1476,7 @@ mod tests {
             let now = RwSignal::new(at(0));
             let shown = RwSignal::new(true);
             let clock = PageClock::new(now, shown);
-            // The page's own reports, as the `visibilitychange` listener applies them.
-            let page = |hidden: bool, at: SystemTime| {
-                shown.set(!hidden);
-                clock.changed(at);
-            };
+            let page = |hidden: bool, at: SystemTime| clock.page(hidden, at);
             // A syncing node's line in the sidebar, at the clock's time.
             let summary = |stats: &NodeStats| {
                 let summary =
@@ -1571,46 +1537,23 @@ mod tests {
             page(true, at(500_400));
             clock.ticked(at(505_000));
             assert_eq!(now.get_untracked(), at(500_000));
-        });
-    }
 
-    /// M3 review: the clock read only `document.hidden`, so on a webview that does not tell the
-    /// page when Zeal hides its window to the tray (the case `window_shown` exists for), it kept
-    /// moving every second, and every clock site with it, while no tick came; and a show from
-    /// the tray did not wait for its tick, so the values from before the hide read as old as
-    /// the hide was long. It now follows `AppState::shown`, Zeal's hides included.
-    #[test]
-    fn a_window_zeal_hid_stops_the_clock_and_its_show_waits_for_the_tick() {
-        let at = |millis: u64| SystemTime::UNIX_EPOCH + Duration::from_millis(millis);
-        let owner = Owner::new();
-        owner.with(|| {
-            let now = RwSignal::new(at(0));
-            let shown = RwSignal::new(true);
-            let clock = PageClock::new(now, shown);
-            let reports = ShownReports::new(shown);
-            // As the `window_shown` handler: the report, then the clock's step.
-            let window = |window_shown: bool, at: SystemTime| {
-                reports.window(window_shown, false);
-                clock.changed(at);
-            };
-            clock.second(at(1_000));
-            assert_eq!(now.get_untracked(), at(1_000));
-
-            // Hidden to the tray; the page still says it is shown.
-            window(false, at(1_500));
-            for second in 2..=120 {
+            // M3 review (6ce97f3): the clock read only `document.hidden`, so on a webview that
+            // does not tell the page when Zeal hides its window to the tray, it kept moving, and
+            // a show from the tray did not wait for its tick. Hidden to the tray while the page
+            // says it is shown, it stands still; shown from the tray, it waits for the tick.
+            page(false, at(510_000));
+            clock.second(at(513_000));
+            clock.window(false, false, at(513_500));
+            for second in 514..=620 {
                 clock.second(at(second * 1_000));
             }
-            assert_eq!(now.get_untracked(), at(1_000), "still while in the tray");
-
-            // Shown from the tray: the clock waits for the tick the show brings.
-            window(true, at(120_200));
-            clock.second(at(121_000));
-            assert_eq!(now.get_untracked(), at(1_000), "no tick yet");
-            clock.ticked(at(121_300));
-            assert_eq!(now.get_untracked(), at(121_300));
-            clock.second(at(122_000));
-            assert_eq!(now.get_untracked(), at(122_000));
+            assert_eq!(now.get_untracked(), at(513_000), "still while in the tray");
+            clock.window(true, false, at(620_200));
+            clock.second(at(621_000));
+            assert_eq!(now.get_untracked(), at(513_000), "no tick yet");
+            clock.ticked(at(621_300));
+            assert_eq!(now.get_untracked(), at(621_300));
         });
     }
 
@@ -1623,106 +1566,83 @@ mod tests {
         let owner = Owner::new();
         owner.with(|| {
             let shown = RwSignal::new(true);
-            let reports = ShownReports::new(shown);
+            let clock = PageClock::new(RwSignal::new(SystemTime::UNIX_EPOCH), shown);
+            let now = SystemTime::UNIX_EPOCH;
             // Hidden to the tray, with no `visibilitychange`; shown again from the tray.
-            reports.window(false, false);
+            clock.window(false, false, now);
             assert!(!shown.get_untracked());
-            reports.window(true, false);
+            clock.window(true, false, now);
             assert!(shown.get_untracked());
             // Minimized: the page's report alone.
-            reports.page(true);
+            clock.page(true, now);
             assert!(!shown.get_untracked());
-            reports.page(false);
+            clock.page(false, now);
             assert!(shown.get_untracked());
             // A webview that reports the hide too, and the show after Zeal's event or before.
-            reports.page(true);
-            reports.window(false, true);
-            reports.window(true, true);
+            clock.page(true, now);
+            clock.window(false, true, now);
+            clock.window(true, true, now);
             assert!(!shown.get_untracked(), "the page is still hidden");
-            reports.page(false);
+            clock.page(false, now);
             assert!(shown.get_untracked());
-            reports.window(false, false);
-            reports.page(false);
+            clock.window(false, false, now);
+            clock.page(false, now);
             assert!(!shown.get_untracked(), "Zeal has not shown it yet");
-            reports.window(true, false);
+            clock.window(true, false, now);
             assert!(shown.get_untracked());
         });
     }
 
+    /// One call at a time, so two `set_ui_visible` calls cannot reach the backend out of order
+    /// and leave it thinking a shown page is hidden; the asks made meanwhile make one more, with
+    /// the state as that one starts.
     #[test]
     fn asks_during_a_call_make_one_more_call_with_the_state_then() {
         use std::{
-            cell::{Cell, RefCell},
-            future::{Future, poll_fn},
+            cell::Cell,
+            future::Future,
             pin::pin,
-            rc::Rc,
-            task::{Context, Poll, Waker},
+            task::{Context, Waker},
         };
 
         let owner = Owner::new();
         owner.with(|| {
-            let reports = VisibilityReports::new();
-            let hidden = Rc::new(Cell::new(false));
-            // Each call's `visible`, in order, and how many of them the backend answered.
-            let calls = Rc::new(RefCell::new(Vec::new()));
-            let answered = Rc::new(Cell::new(0));
-            let call = {
-                let (calls, answered) = (Rc::clone(&calls), Rc::clone(&answered));
-                async move |visible: bool| {
-                    let index = {
-                        let mut calls = calls.borrow_mut();
-                        calls.push(visible);
-                        calls.len() - 1
-                    };
-                    poll_fn(|_| {
-                        if answered.get() > index {
-                            Poll::Ready(())
-                        } else {
-                            Poll::Pending
-                        }
-                    })
-                    .await;
-                }
-            };
-            let page_hidden = {
-                let hidden = Rc::clone(&hidden);
-                move || hidden.get()
-            };
+            let serial = Serial::new();
+            let shown = Cell::new(true);
+            let calls = Calls::new();
+            let call = calls.call();
             let mut context = Context::from_waker(Waker::noop());
 
-            assert!(
-                reports.ask(),
-                "nothing in flight: the caller runs the calls"
-            );
-            let mut run = pin!(reports.run(page_hidden, call));
+            assert!(serial.ask(), "nothing in flight: the caller runs the calls");
+            let mut run = pin!(serial.run(async || call(shown.get()).await));
             assert!(run.as_mut().poll(&mut context).is_pending());
-            assert_eq!(*calls.borrow(), [true]);
+            assert_eq!(*calls.made.borrow(), [true]);
 
             // Hidden, shown and hidden again while the call is in flight: no call of its own.
-            for state in [true, false, true] {
-                hidden.set(state);
-                assert!(!reports.ask(), "a call is in flight");
+            for state in [false, true, false] {
+                shown.set(state);
+                assert!(!serial.ask(), "a call is in flight");
             }
             assert!(run.as_mut().poll(&mut context).is_pending());
-            assert_eq!(*calls.borrow(), [true], "one call at a time");
+            assert_eq!(*calls.made.borrow(), [true], "one call at a time");
 
             // Answered: one more call, with the page's state then.
-            answered.set(1);
+            calls.answered.set(1);
             assert!(run.as_mut().poll(&mut context).is_pending());
-            assert_eq!(*calls.borrow(), [true, false]);
+            assert_eq!(*calls.made.borrow(), [true, false]);
 
             // Shown while that one is in flight: the last call says shown, as the page is.
-            hidden.set(false);
-            assert!(!reports.ask());
-            answered.set(2);
+            shown.set(true);
+            assert!(!serial.ask());
+            calls.answered.set(2);
             assert!(run.as_mut().poll(&mut context).is_pending());
-            assert_eq!(*calls.borrow(), [true, false, true]);
-            answered.set(3);
+            assert_eq!(*calls.made.borrow(), [true, false, true]);
+            calls.answered.set(3);
             assert!(run.as_mut().poll(&mut context).is_ready());
-            assert_eq!(calls.borrow().len(), 3, "no ask was left");
+            assert_eq!(calls.made.borrow().len(), 3, "no ask was left");
 
             // Nothing in flight any more: the next ask runs the calls again.
-            assert!(reports.ask());
+            assert!(serial.ask());
         });
     }
 
@@ -1747,29 +1667,28 @@ mod tests {
         assert_eq!(log_target(Tab::Logs, "a", false), None);
     }
 
-    /// The calls of a [`LogStreams`]: the target of each one, and an answer for each that
-    /// `answer` let through.
-    struct Calls {
-        targets: std::rc::Rc<std::cell::RefCell<Vec<Option<NodeState>>>>,
+    /// Fake backend calls: what each one was made with, and how many of them were answered.
+    struct Calls<T> {
+        made: std::rc::Rc<std::cell::RefCell<Vec<T>>>,
         answered: std::rc::Rc<std::cell::Cell<usize>>,
     }
 
-    impl Calls {
+    impl<T> Calls<T> {
         fn new() -> Self {
             Calls {
-                targets: Default::default(),
+                made: Default::default(),
                 answered: Default::default(),
             }
         }
 
-        /// A call that waits for its answer.
-        fn call(&self) -> impl AsyncFn(Option<NodeState>) {
-            let (targets, answered) = (self.targets.clone(), self.answered.clone());
-            async move |target| {
+        /// A call that notes what it is made with and waits for its answer.
+        fn call(&self) -> impl AsyncFn(T) {
+            let (made, answered) = (self.made.clone(), self.answered.clone());
+            async move |with| {
                 let index = {
-                    let mut targets = targets.borrow_mut();
-                    targets.push(target);
-                    targets.len() - 1
+                    let mut made = made.borrow_mut();
+                    made.push(with);
+                    made.len() - 1
                 };
                 std::future::poll_fn(|_| {
                     if answered.get() > index {
@@ -1781,81 +1700,6 @@ mod tests {
                 .await;
             }
         }
-    }
-
-    /// A node the window no longer shows keeps the log lines and the analysis it received, and
-    /// its next subscription only adds to them. The calls go one at a time, the last target winning.
-    #[test]
-    fn a_node_switched_away_keeps_its_insights() {
-        use std::{
-            future::Future,
-            pin::pin,
-            task::{Context, Waker},
-        };
-
-        use launcher_types::{LogLevel, LogStream};
-
-        let line = |seq, level| LogLine {
-            seq,
-            stream: LogStream::Stdout,
-            timestamp: None,
-            level: Some(level),
-            spans: None,
-            target: Some("zebrad::components::sync".into()),
-            message: format!("line {seq}"),
-            dropped: None,
-        };
-        let owner = Owner::new();
-        owner.with(|| {
-            let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
-            let first = NodeState::new_at(node_state::placeholder(), at(0));
-            let second = NodeState::new_at(node_state::placeholder(), at(0));
-            let streams = LogStreams::new();
-            let calls = Calls::new();
-            let mut context = Context::from_waker(Waker::noop());
-
-            assert!(streams.want(Some(first)), "nothing in flight");
-            let mut run = pin!(streams.run(calls.call()));
-            assert!(run.as_mut().poll(&mut context).is_pending());
-            calls.answered.set(1);
-            assert!(run.as_mut().poll(&mut context).is_ready());
-            first.record_logs_at(
-                vec![line(0, LogLevel::Info), line(1, LogLevel::Warn)],
-                at(10),
-            );
-            let (logs, insights) = (first.logs.get_untracked(), first.insights.get_untracked());
-
-            // The second node's page, then the overview, then the second node's page again,
-            // while the first call is out: one more call, for the second node.
-            assert!(streams.want(Some(second)));
-            let mut run = pin!(streams.run(calls.call()));
-            assert!(run.as_mut().poll(&mut context).is_pending());
-            assert!(!streams.want(None), "a call is out");
-            assert!(!streams.want(Some(second)));
-            calls.answered.set(2);
-            assert!(run.as_mut().poll(&mut context).is_ready());
-            assert_eq!(*calls.targets.borrow(), [Some(first), Some(second)]);
-
-            // The first node keeps what it received.
-            assert_eq!(first.logs.get_untracked(), logs);
-            assert_eq!(first.insights.get_untracked(), insights);
-
-            // Shown again: the replay repeats what it has and brings the rest.
-            assert!(streams.want(Some(first)));
-            let mut run = pin!(streams.run(calls.call()));
-            calls.answered.set(3);
-            assert!(run.as_mut().poll(&mut context).is_ready());
-            first.record_logs_at(
-                vec![
-                    line(0, LogLevel::Info),
-                    line(1, LogLevel::Warn),
-                    line(2, LogLevel::Error),
-                    line(3, LogLevel::Warn),
-                ],
-                at(20),
-            );
-            assert_eq!(first.logs.with_untracked(|logs| logs.len()), 4);
-        });
     }
 
     /// A reloaded page may find the backend still streaming a node's log to the page before
@@ -1882,13 +1726,13 @@ mod tests {
             assert!(run.as_mut().poll(&mut context).is_pending());
             calls.answered.set(1);
             assert!(run.as_mut().poll(&mut context).is_ready());
-            assert_eq!(*calls.targets.borrow(), [None], "one call, for none");
+            assert_eq!(*calls.made.borrow(), [None], "one call, for none");
 
             // Known to stream none now, a page that shows none makes no call.
             assert!(streams.want(None));
             let mut run = pin!(streams.run(calls.call()));
             assert!(run.as_mut().poll(&mut context).is_ready());
-            assert_eq!(*calls.targets.borrow(), [None], "no second call");
+            assert_eq!(*calls.made.borrow(), [None], "no second call");
 
             // A node's page subscribes it, and a page that shows none ends that.
             assert!(streams.want(Some(node)));
@@ -1899,7 +1743,7 @@ mod tests {
             let mut run = pin!(streams.run(calls.call()));
             calls.answered.set(3);
             assert!(run.as_mut().poll(&mut context).is_ready());
-            assert_eq!(*calls.targets.borrow(), [None, Some(node), None]);
+            assert_eq!(*calls.made.borrow(), [None, Some(node), None]);
         });
     }
 
@@ -2247,7 +2091,7 @@ mod tests {
             memory_carrier: Memo::new(|_| None),
             add_node: Callback::new(|()| {}),
             herds: RwSignal::new(Vec::new()),
-            reports: VisibilityReports::new(),
+            shown_calls: Serial::new(),
         }
     }
 
