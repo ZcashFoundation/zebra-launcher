@@ -664,7 +664,7 @@ async fn forward_shown_logs(
             Some(node) if streamed != Some(node.serial) => {
                 streamed = Some(node.serial);
                 let turn = registry.new_log_subscription();
-                tokio::spawn(forward_logs(ipc.clone(), turn, node, visible.clone()));
+                tokio::spawn(forward_logs(ipc.clone(), turn, node));
             }
             None if streamed.is_some() => {
                 streamed = None;
@@ -835,13 +835,8 @@ async fn forward_status(ipc: Arc<Ipc>, node: NodeId, mut rx: watch::Receiver<Sta
 
 /// The `subscribe_logs` command and the bridge's `forward_logs`, around the app's own
 /// `pump_logs`: the history, then live lines in batches, a gap marker for lines the feed
-/// dropped, nothing while `visible` says the window is hidden.
-async fn forward_logs(
-    ipc: Arc<Ipc>,
-    turn: LogTurn,
-    node: NodeHandle,
-    visible: watch::Receiver<bool>,
-) {
+/// dropped.
+async fn forward_logs(ipc: Arc<Ipc>, turn: LogTurn, node: NodeHandle) {
     let Ok(subscription) = node.supervisor.subscribe().await else {
         return;
     };
@@ -857,11 +852,7 @@ async fn forward_logs(
     let idle = || {
         ipc.idle_ticks.fetch_add(1, Ordering::Relaxed);
     };
-    let history = |since| {
-        let supervisor = node.supervisor.clone();
-        async move { supervisor.history_since(since).await.unwrap_or_default() }
-    };
-    pump_logs(subscription, visible, history, send, active, replaced, idle).await;
+    pump_logs(subscription, send, active, replaced, idle).await;
 }
 
 /// Adds up the hub's tree reads from the debug event each `Reader::trees` call logs ("read the

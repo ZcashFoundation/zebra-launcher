@@ -9,11 +9,10 @@
 //! `tauri::ipc::Channel` in batches, for the one node whose log the UI shows: a new
 //! subscription ends the one before ([`RegistryHandle::new_log_subscription`]).
 //! Each network's herd is an event too ([`events::HERD`]), at most once a second per
-//! network. While the window is hidden ([`Visibility`]) no tick is built, the
-//! herd's changes wait and the log channels send nothing; once it is shown, a
-//! full tick, the latest herd of each network that changed and, on each log
-//! channel that held lines back, those its node's ring still keeps go out at
-//! once.
+//! network. While the window is hidden ([`Visibility`]) no tick is built and
+//! the herd's changes wait; once it is shown, a full tick and the latest herd
+//! of each network that changed go out at once. The UI ends its log
+//! subscription while hidden and subscribes again on show.
 
 use std::time::Duration;
 
@@ -21,7 +20,7 @@ use launcher_core::{
     herd::{self, HerdHandle},
     registry::{LogTurn, NodeHandle, NodeSummary, RegistryHandle},
     stream::{pump_logs, throttle},
-    supervisor::{LogSubscription, SupervisorHandle},
+    supervisor::LogSubscription,
     tick::{TICK_INTERVAL, TickBuilder, Visibility, emit_every},
 };
 use launcher_types::{LogLine, NodeEvent, NodeId, NodeInfo, events};
@@ -167,24 +166,10 @@ async fn forward_watch<R: Runtime, T: Clone + Serialize>(
 /// `channel` until the supervisor ends. Once `turn` is no longer current (a
 /// newer subscription replaced this one, or the UI shows no node's log), it
 /// ends at once, with no line to send too ([`LogTurn::replaced`]), and lets go
-/// of `channel` and its JavaScript callback, as [`pump_logs`] does. While
-/// `visible` says the window is hidden it sends nothing, and once it is shown,
-/// the lines it held back that `supervisor`'s ring still keeps
-/// ([`SupervisorHandle::history_since`]).
-pub fn forward_logs(
-    subscription: LogSubscription,
-    supervisor: SupervisorHandle,
-    visible: watch::Receiver<bool>,
-    channel: Channel<Vec<LogLine>>,
-    turn: LogTurn,
-) {
+/// of `channel` and its JavaScript callback, as [`pump_logs`] does.
+pub fn forward_logs(subscription: LogSubscription, channel: Channel<Vec<LogLine>>, turn: LogTurn) {
     let replaced = turn.clone().replaced();
     let current = move || turn.is_current();
-    // Its only error is a supervisor that is gone, whose feed closes too.
-    let history = move |since| {
-        let supervisor = supervisor.clone();
-        async move { supervisor.history_since(since).await.unwrap_or_default() }
-    };
     tauri::async_runtime::spawn(async move {
         let send = |batch: Vec<LogLine>| match channel.send(batch) {
             Ok(()) => true,
@@ -193,15 +178,6 @@ pub fn forward_logs(
                 false
             }
         };
-        pump_logs(
-            subscription,
-            visible,
-            history,
-            send,
-            current,
-            replaced,
-            || (),
-        )
-        .await;
+        pump_logs(subscription, send, current, replaced, || ()).await;
     });
 }

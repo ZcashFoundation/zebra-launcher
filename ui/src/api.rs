@@ -309,8 +309,6 @@ pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
 /// subscribes again, to any node, or calls [`unsubscribe_logs`]: the window streams one node's
 /// log. When the backend fell behind, a gap marker (`LogLine::gap_marker`, with `dropped` set)
 /// takes the place of those lines, which [`log_history`] returns while the backend keeps them.
-/// The lines it held back while the page was hidden come on show instead, those it still
-/// keeps, in order.
 pub async fn subscribe_logs(
     node: &NodeId,
     since: Option<u64>,

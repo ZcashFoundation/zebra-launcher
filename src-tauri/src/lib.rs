@@ -74,7 +74,7 @@ impl StartupError {
 
 /// Builds and runs the app. Returns when the app exits.
 pub fn run() {
-    // Whether the window is shown, for the ticks, the herd events and the log channels. Managed
+    // Whether the window is shown, for the ticks and the herd events. Managed
     // from the start: `set_ui_visible` and the window's hides and shows reach it whether startup
     // succeeded or not.
     let visibility = Visibility::default();
@@ -163,11 +163,11 @@ pub(crate) fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// Notes that Zeal itself showed or hid the main window, for the ticks, the
-/// herd events and the log channels ([`Visibility`]), and tells the UI
+/// Notes that Zeal itself showed or hid the main window, for the ticks and
+/// the herd events ([`Visibility`]), and tells the UI
 /// ([`events::WINDOW_SHOWN`]), whose own asks on a timer (the Dashboard's
-/// peer lists) and 1 Hz clock wait while it is hidden: a webview may not
-/// report it to the page.
+/// peer lists), log subscription and 1 Hz clock wait while it is hidden: a
+/// webview may not report it to the page.
 pub(crate) fn window_shown<R: tauri::Runtime>(app: &AppHandle<R>, shown: bool) {
     if let Some(visibility) = app.try_state::<Visibility>() {
         visibility.set(shown);

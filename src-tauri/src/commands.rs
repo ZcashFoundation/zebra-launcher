@@ -124,16 +124,13 @@ pub fn get_status(state: State<'_, AppState>, node: NodeId) -> Result<Status, St
 /// does not hold yet ([`launcher_core::supervisor::LogSubscription::from_seq`];
 /// all of it without), then live lines in batches, each sent 100 ms after its
 /// first line or once it holds 1,000
-/// ([`launcher_core::stream::pump_logs`]). While the window is hidden
-/// ([`Visibility`]) nothing is sent, and once it is shown, the lines held back
-/// that the ring still keeps, in order, as a replay. The window streams one
-/// node's log: a newer subscription, to any node, ends this one, and so does
+/// ([`launcher_core::stream::pump_logs`]). The window streams one node's log:
+/// a newer subscription, to any node, ends this one, and so does
 /// `unsubscribe_logs`. The subscription before this one ends even when this
 /// one fails: the UI no longer shows that node.
 #[tauri::command]
 pub async fn subscribe_logs(
     state: State<'_, AppState>,
-    visibility: State<'_, Visibility>,
     node: NodeId,
     since: Option<u64>,
     channel: Channel<Vec<LogLine>>,
@@ -144,13 +141,7 @@ pub async fn subscribe_logs(
     if let Some(since) = since {
         subscription = subscription.from_seq(since);
     }
-    bridge::forward_logs(
-        subscription,
-        node.supervisor.clone(),
-        visibility.watch(),
-        channel,
-        turn,
-    );
+    bridge::forward_logs(subscription, channel, turn);
     Ok(())
 }
 
@@ -454,11 +445,10 @@ pub fn get_herd(state: State<'_, AppState>) -> Vec<HerdView> {
 }
 
 /// Whether the UI's page is shown, from its `visibilitychange` events and
-/// once as it starts ([`Visibility`]). While it is hidden no `tick` is built,
-/// the `herd` events wait and the log channels send nothing; each call that
-/// says shown brings a `tick` with every current value at once, the latest
-/// `herd` of a network that changed while hidden, and on each log channel
-/// that held lines back those its node's ring still keeps.
+/// once as it starts ([`Visibility`]). While it is hidden no `tick` is built
+/// and the `herd` events wait; each call that says shown brings a `tick` with
+/// every current value at once and the latest `herd` of a network that
+/// changed while hidden.
 #[tauri::command]
 pub fn set_ui_visible(visibility: State<'_, Visibility>, visible: bool) {
     visibility.set(visible);

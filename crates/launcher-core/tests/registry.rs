@@ -32,7 +32,6 @@ use launcher_core::{
     settings::{SettingsHandle, SettingsStore},
     stream::pump_logs,
     supervisor::{Note, StartOptions, SupervisorError},
-    tick::Visibility,
     updates::EosStats,
 };
 use launcher_types::{
@@ -2656,7 +2655,7 @@ async fn a_note_for_a_node_reaches_only_its_log() {
 
 /// The bridge's log forwarder for `node`, as `subscribe_logs` starts it in a new subscription
 /// of the registry's: the messages of the lines it sends go to the receiver, and the task ends
-/// with its pump. The window stays shown.
+/// with its pump.
 fn forward_logs(
     registry: &RegistryHandle,
     node: &registry::NodeHandle,
@@ -2668,14 +2667,9 @@ fn forward_logs(
         let subscription = supervisor.subscribe().await.expect("the supervisor runs");
         let send =
             |batch: Vec<LogLine>| batch.into_iter().all(|line| tx.send(line.message).is_ok());
-        let shown = Visibility::default().watch();
-        let history = |since| {
-            let supervisor = supervisor.clone();
-            async move { supervisor.history_since(since).await.unwrap_or_default() }
-        };
         let replaced = turn.clone().replaced();
         let current = move || turn.is_current();
-        pump_logs(subscription, shown, history, send, current, replaced, || ()).await;
+        pump_logs(subscription, send, current, replaced, || ()).await;
     });
     (rx, task)
 }
