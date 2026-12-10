@@ -2617,6 +2617,8 @@ fn log_file(node: &registry::NodeHandle) -> String {
     fs::read_to_string(node.paths.zebrad_log()).expect("the supervisor wrote its notes there")
 }
 
+/// A launcher note about a node reaches that node's log and no other, and one about no node,
+/// about Zeal, reaches no node's log: the launcher log has it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_note_for_a_node_reaches_only_its_log() {
     let fx = fixture().await;
@@ -2625,55 +2627,30 @@ async fn a_note_for_a_node_reaches_only_its_log() {
         .expect("add");
     let first = fx.registry.first().expect("first");
     let second = fx.registry.node(&second.id).expect("lookup");
+    // Sent before the first node's own note: by the time its ring holds that, it would hold
+    // these too.
+    fx.registry.note(None, launcher_note("about no node"));
     fx.registry
         .note(Some(&second.id), launcher_note("about the second node"));
     fx.registry
         .note(Some(&first.id), launcher_note("about the first node"));
     let ring = ring_once_noted(&first, "about the first node").await;
-    assert!(
-        !contains(&ring, "about the second node"),
-        "{:#?}",
-        messages(&ring)
-    );
-    ring_once_noted(&second, "about the second node").await;
+    for other in ["about the second node", "about no node"] {
+        assert!(!contains(&ring, other), "{:#?}", messages(&ring));
+    }
+    let ring = ring_once_noted(&second, "about the second node").await;
+    assert!(!contains(&ring, "about no node"), "{:#?}", messages(&ring));
     // The shutdown follows the notes, so the files hold every note they get.
     within(fx.registry.shutdown()).await;
-    let (file_a, file_b) = (log_file(&first), log_file(&second));
-    assert!(file_a.contains("about the first node"), "{file_a}");
-    assert!(!file_a.contains("about the second node"), "{file_a}");
-    assert!(file_b.contains("about the second node"), "{file_b}");
-    assert!(!file_b.contains("about the first node"), "{file_b}");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_note_without_a_node_reaches_no_nodes_log() {
-    let fx = fixture().await;
-    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
-        .await
-        .expect("add");
-    let nodes = [
-        fx.registry.first().expect("first"),
-        fx.registry.node(&second.id).expect("lookup"),
-    ];
-    // About Zeal, not a node: the launcher log has it.
-    fx.registry.note(None, launcher_note("about no node"));
-    for node in &nodes {
-        fx.registry.note(Some(&node.id), launcher_note("after it"));
-    }
-    for node in &nodes {
-        let ring = ring_once_noted(node, "after it").await;
-        assert!(
-            !contains(&ring, "about no node"),
-            "{}: {:#?}",
-            node.id,
-            messages(&ring)
-        );
-    }
-    within(fx.registry.shutdown()).await;
-    for node in &nodes {
+    for (node, own, other) in [
+        (&first, "about the first node", "about the second node"),
+        (&second, "about the second node", "about the first node"),
+    ] {
         let file = log_file(node);
-        assert!(file.contains("after it"), "{}: {file}", node.id);
-        assert!(!file.contains("about no node"), "{}: {file}", node.id);
+        assert!(file.contains(own), "{}: {file}", node.id);
+        for absent in [other, "about no node"] {
+            assert!(!file.contains(absent), "{}: {file}", node.id);
+        }
     }
 }
 
