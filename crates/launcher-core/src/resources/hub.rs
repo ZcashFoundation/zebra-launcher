@@ -23,8 +23,7 @@
 //!   dropped.
 //! - A failed read logs one warning per run, then debug lines, and is tried again on the next
 //!   tick. A reader panic stops that node's reads until its next run: when a call for several
-//!   nodes panics, each node is read alone to find which. An unsupported platform ends the
-//!   hub, and every node's samples with it.
+//!   nodes panics, each node is read alone to find which.
 //! - A node is dropped when its probe's sender closes or every receiver of its samples is
 //!   gone.
 //! - The final reading of a run (Linux): once a run's process has exited, and before it is
@@ -94,8 +93,8 @@ const FINAL_REQUESTS: usize = 2;
 
 /// Starts the hub, which reads with `reader` every `every`, which must not be zero, and reads
 /// Zeal's own process from the start ([`HubHandle::zeal`]). Must be called inside a Tokio
-/// runtime. The hub runs until the platform proves unsupported, or until every handle and
-/// every tracked node is gone, Zeal's row counting as tracked while a receiver of it lives.
+/// runtime. The hub runs until every handle and every tracked node is gone, Zeal's row
+/// counting as tracked while a receiver of it lives.
 pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
     spawn_hub_with(reader, every, None)
 }
@@ -200,7 +199,7 @@ impl HubHandle {
     /// and then on every tick with the nodes. Its CPU and I/O leave out what the nodes Zeal
     /// reaped used. Its first sample has no `cpu_cores`, since Zeal's CPU before the hub
     /// started is not one interval. `None` before the first reading, on Windows, where it is
-    /// not measured, after a reader panic, and once the hub has ended.
+    /// not measured, and after a reader panic.
     pub fn zeal(&self) -> watch::Receiver<Option<NodeResources>> {
         self.zeal.clone()
     }
@@ -235,8 +234,8 @@ impl Registration {
 
     /// Samples the tree of each run `probe` names, from its spawn until the probe is `None`,
     /// and publishes the samples to the receiver it returns. That holds `None` between runs,
-    /// after a reader panic until the next run, and once the platform proved unsupported. A
-    /// run's final reading, asked through [`Self::final_readings`], is read at once.
+    /// and after a reader panic until the next run. A run's final reading, asked through
+    /// [`Self::final_readings`], is read at once.
     ///
     /// The node is dropped when the probe's sender closes or every receiver of its samples is
     /// gone. A hub that has ended returns a closed receiver holding `None`.
@@ -350,9 +349,6 @@ impl Who {
         }
     }
 }
-
-/// This platform has no reader: the hub stops.
-struct Unsupported;
 
 /// The actor's state.
 struct Hub {
@@ -597,7 +593,7 @@ impl Hub {
         // Cleared once every handle is gone: no node can be added then.
         let mut open = true;
         loop {
-            let next = tokio::select! {
+            tokio::select! {
                 track = cmds.recv(), if open => match track {
                     Some(Track { who, probe, tx, ended, finals }) => {
                         let i = self.nodes.len();
@@ -613,10 +609,7 @@ impl Hub {
                         });
                         self.follow(i).await
                     }
-                    None => {
-                        open = false;
-                        Ok(())
-                    }
+                    None => open = false,
                 },
                 _ = ticker.tick() => self.tick().await,
                 (i, why) = next_wake(&mut self.nodes) => match why {
@@ -625,17 +618,8 @@ impl Hub {
                     Wake::Gone => {
                         self.report_closed(i, false);
                         self.nodes.swap_remove(i);
-                        Ok(())
                     }
                 },
-            };
-            if next.is_err() {
-                for i in 0..self.nodes.len() {
-                    self.report_closed(i, false);
-                    let node = &self.nodes[i];
-                    publish(&node.tx, &node.ended, None);
-                }
-                return;
             }
             if !open && self.nodes.is_empty() {
                 return;
@@ -646,7 +630,7 @@ impl Hub {
     /// Follows node `i`'s probe: `None` ends its run, and a new run gets a new fold and is
     /// read at once.
     /// The run that ends is reported to the Recorder first, unless it was already.
-    async fn follow(&mut self, i: usize) -> Result<(), Unsupported> {
+    async fn follow(&mut self, i: usize) {
         let probe = self.nodes[i].probe.borrow_and_update().clone();
         let current = self.nodes[i].run.as_ref().map(|run| run.probe.run);
         match probe {
@@ -655,9 +639,8 @@ impl Hub {
                 let node = &mut self.nodes[i];
                 node.run = None;
                 publish(&node.tx, &node.ended, None);
-                Ok(())
             }
-            Some(probe) if current == Some(probe.run) => Ok(()),
+            Some(probe) if current == Some(probe.run) => {}
             Some(probe) => {
                 self.report_closed(i, false);
                 self.nodes[i].run = Some(Run::new(probe));
@@ -716,9 +699,9 @@ impl Hub {
     /// not reaped yet, then answers. A run is closed once, and only while its probe names it: a
     /// request for a run that is over, or closed, is answered without a read. The open files
     /// are not listed: an exited process holds none, and the fold keeps the last count.
-    async fn close(&mut self, i: usize, request: FinalReq) -> Result<(), Unsupported> {
+    async fn close(&mut self, i: usize, request: FinalReq) {
         let FinalReq { run, io, ack } = request;
-        let result = self.read_final(i, run, io).await;
+        self.read_final(i, run, io).await;
         // Before the answer, which lets the supervisor reap the run and move on.
         if self.nodes[i]
             .run
@@ -729,18 +712,12 @@ impl Hub {
         }
         self.send_memory();
         let _ = ack.send(());
-        result
     }
 
-    async fn read_final(
-        &mut self,
-        i: usize,
-        run: u64,
-        io: Option<ExitIo>,
-    ) -> Result<(), Unsupported> {
+    async fn read_final(&mut self, i: usize, run: u64, io: Option<ExitIo>) {
         let node = &mut self.nodes[i];
         let Some(probe) = node.probe.borrow().clone().filter(|probe| probe.run == run) else {
-            return Ok(());
+            return;
         };
         if node.run.as_ref().map(|run| run.probe.run) != Some(run) {
             // The run ended before the hub followed its probe: its final reading is its first.
@@ -749,18 +726,19 @@ impl Hub {
         }
         let node = &mut self.nodes[i];
         let Some(state) = node.run.as_mut().filter(|state| !state.closed) else {
-            return Ok(());
+            return;
         };
         state.closed = true;
         let Some(request) = node.request(false) else {
-            return Ok(());
+            return;
         };
         let started = tokio::time::Instant::now();
         match read_trees(&self.reader, vec![request]).await {
-            Ok(readings) => match readings.into_iter().next() {
-                Some(reading) => self.take(i, Some(reading), started, Kind::Final(io)),
-                None => Ok(()),
-            },
+            Ok(readings) => {
+                if let Some(reading) = readings.into_iter().next() {
+                    self.take(i, Some(reading), started, Kind::Final(io));
+                }
+            }
             Err(_) => self.take(i, None, started, Kind::Final(io)),
         }
     }
@@ -768,7 +746,7 @@ impl Hub {
     /// Reads every node's run on the shared tick, except a run read less than half an interval
     /// ago: a new run read at once just before the tick, or while the tick was due. Its next
     /// reading waits for the following tick, so no rate is taken over a few milliseconds.
-    async fn tick(&mut self) -> Result<(), Unsupported> {
+    async fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
         let (gap, now) = (self.every / 2, tokio::time::Instant::now());
         let due: Vec<usize> = (0..self.nodes.len())
@@ -780,21 +758,19 @@ impl Hub {
 
     /// Reads the runs of the nodes `due` that have one in one call, then folds and publishes
     /// each reading.
-    async fn read(&mut self, due: &[usize], descriptors: bool) -> Result<(), Unsupported> {
+    async fn read(&mut self, due: &[usize], descriptors: bool) {
         let (due, requests): (Vec<usize>, Vec<TreeRequest>) = due
             .iter()
             .filter_map(|&i| Some((i, self.nodes[i].request(descriptors)?)))
             .unzip();
         if requests.is_empty() {
-            return Ok(());
+            return;
         }
         let started = tokio::time::Instant::now();
         let trees = requests.len();
-        let result = self
-            .read_due(&due, requests, descriptors, started, trees)
+        self.read_due(&due, requests, descriptors, started, trees)
             .await;
         self.send_memory();
-        result
     }
 
     /// [`Self::read`]'s call for `requests`, the runs of the nodes `due`, and its folds.
@@ -805,7 +781,7 @@ impl Hub {
         descriptors: bool,
         started: tokio::time::Instant,
         trees: usize,
-    ) -> Result<(), Unsupported> {
+    ) {
         match read_trees(&self.reader, requests).await {
             Ok(readings) => {
                 tracing::debug!(
@@ -814,7 +790,7 @@ impl Hub {
                     "read the nodes' process trees"
                 );
                 for (&i, reading) in due.iter().zip(readings) {
-                    self.take(i, Some(reading), started, Kind::Sample)?;
+                    self.take(i, Some(reading), started, Kind::Sample);
                 }
             }
             // A panic in the reader is a bug, which the panic hook has logged. Each node is
@@ -828,20 +804,19 @@ impl Hub {
                     match read_trees(&self.reader, vec![request]).await {
                         Ok(readings) => {
                             if let Some(reading) = readings.into_iter().next() {
-                                self.take(i, Some(reading), started, Kind::Sample)?;
+                                self.take(i, Some(reading), started, Kind::Sample);
                             }
                         }
-                        Err(_) => self.take(i, None, started, Kind::Sample)?,
+                        Err(_) => self.take(i, None, started, Kind::Sample),
                     }
                 }
             }
             Err(_) => {
                 for &i in due {
-                    self.take(i, None, started, Kind::Sample)?;
+                    self.take(i, None, started, Kind::Sample);
                 }
             }
         }
-        Ok(())
     }
 
     /// Takes node `i`'s reading of its run, from a read that started at `started`: `None` when
@@ -854,7 +829,7 @@ impl Hub {
         reading: Option<io::Result<TreeReading>>,
         started: tokio::time::Instant,
         kind: Kind,
-    ) -> Result<(), Unsupported> {
+    ) {
         let gap = self.every / 2;
         let roots = if self.nodes[i].who.is_zeal() {
             node_roots(&self.nodes)
@@ -863,12 +838,12 @@ impl Hub {
         };
         let node = &mut self.nodes[i];
         let Some(run) = node.run.as_mut() else {
-            return Ok(());
+            return;
         };
         // A read that spans a probe change belongs to a run that is over; the actor follows
         // the change next.
         if node.probe.borrow().as_ref().map(|probe| probe.run) != Some(run.probe.run) {
-            return Ok(());
+            return;
         }
         let zeal = node.who.is_zeal();
         match reading {
@@ -908,10 +883,6 @@ impl Hub {
                 run.read_at = Some(started);
                 run.final_taken |= matches!(kind, Kind::Final(_));
             }
-            Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
-                tracing::debug!(%err, "the nodes' resources are not read on this platform");
-                return Err(Unsupported);
-            }
             Some(Err(err)) => {
                 let span = node.who.span();
                 let _entered = span.enter();
@@ -942,7 +913,6 @@ impl Hub {
                 });
             }
         }
-        Ok(())
     }
 }
 
@@ -1386,27 +1356,6 @@ mod tests {
         a.probe.send_replace(Some(probe(100, 2)));
         let sample = next(&mut a.rx).await.expect("the next run is read");
         assert_eq!(sample.run, 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_unsupported_platform_stops_sampling() {
-        let (reader, mut calls) =
-            Fake::new(|_, _| Err(io::Error::from(io::ErrorKind::Unsupported)));
-        let hub = nodes_only(reader, EVERY);
-        let mut nodes = [
-            track(&hub, "zebrad-mainnet", 100, 1),
-            track(&hub, "zebrad-testnet", 200, 1),
-        ];
-        for node in &mut nodes {
-            tokio::time::timeout(LIMIT, async { while node.rx.changed().await.is_ok() {} })
-                .await
-                .expect("the node's samples ended");
-            assert_eq!(*node.rx.borrow(), None);
-        }
-        assert_eq!(pids(&mut calls), [vec![100]], "one read, then none");
-        let late = track(&hub, "zakura-mainnet", 300, 1);
-        assert!(late.rx.has_changed().is_err(), "the hub has ended");
-        assert_eq!(*late.rx.borrow(), None);
     }
 
     #[tokio::test(start_paused = true)]

@@ -495,8 +495,6 @@ impl FinalReadings {
      withdraws its sample, until its next run. A panic in a call for several nodes does not
      say whose tree it was on, so each of those nodes is then read alone: only a node whose
      own read panics stops, and the other readings are folded as usual.
-   - `io::ErrorKind::Unsupported` ends the hub. Every node's sample becomes `None` and its
-     receiver closes, and a later `track` returns a closed receiver.
 7. **Final reading (Linux).** The last seconds of a run, after its last tick, used to go
    unread (bugs-deferred row 8): a run that burned CPU or wrote a file in its last 5 s, or
    lived less than 5 s, showed none of it. Now the supervisor's exit waiter waits for the
@@ -527,8 +525,8 @@ impl FinalReadings {
    - **The run's last sample.** The supervisor finalizes the run milliseconds after the ack,
      and the hub then publishes `None`, so the final reading and the `None` fall within one
      interval of the bridge's tick, which reads only the newest value: it would carry only
-     the `None`. So whenever the hub withdraws a node's sample (the run ended, its reader
-     panicked, or the hub ends) or replaces it with a newer run's, it first publishes that
+     the `None`. So whenever the hub withdraws a node's sample (the run ended, or its reader
+     panicked) or replaces it with a newer run's, it first publishes that
      sample on the node's `ended` watch (`Registration::ended`, `NodeHandle.ended`). The tick
      carries it as `NodeTick::ended`, read after `resources`, and the UI files it in the
      node's history before the tick's `resources` (`ResourceHistory::push_ended`, which
@@ -550,8 +548,8 @@ impl FinalReadings {
     - `RecMsg::RunClosed { node, run, spawned_at, totals, exact }`, once per run, with the
       run's last published sample as `totals`. `exact: true` once its final reading is
       published, before the ack; `exact: false` when the run ends without one: its probe
-      changes or closes first, the final read fails, the platform takes none, the node is
-      dropped or the hub ends. It is sent before any reading of the node's next run is
+      changes or closes first, the final read fails, the platform takes none, or the node is
+      dropped. It is sent before any reading of the node's next run is
       published, so the Recorder, which reads its channel after the samples, finds the close
       of a run before any sample of the next one. Zeal's own row has no runs to close.
     - `RecMsg::Memory`, after each read that publishes samples (a tick, a new run's first
@@ -1740,7 +1738,6 @@ timebase path runs) and windows-2025 (`ci.yml`).
   - A read that spans a probe change is dropped.
   - A slow reader does not pile up reads.
   - Errors do not end sampling; a panic stops only its node, until the node's next run.
-  - An unsupported platform ends the hub.
   - The open files are listed every 6th tick and kept between.
   - A node whose probe closes, or whose receivers are gone, is dropped.
   - The hub's warnings name the node's current id.

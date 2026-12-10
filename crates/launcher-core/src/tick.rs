@@ -550,7 +550,7 @@ mod tests {
         );
         assert_eq!((tick.machine, tick.zeal), (None, None));
 
-        // The hub publishes `None` for Zeal's row as it ends: the last value is carried.
+        // Zeal's row withdrawn, then closed: the last value is carried.
         zeal_tx.send_replace(None);
         drop(zeal_tx);
         let tick = builder
