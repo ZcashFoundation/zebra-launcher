@@ -167,64 +167,29 @@ impl Dash {
     }
 }
 
-/// Whether the Dashboard asks for the selected node's peers: the page is on screen, in a shown
-/// window, and the node runs and has answered (it has statistics). Before its first answer the
-/// ask would fail as the monitor's calls do, an unwritten cookie among the reasons.
-pub(crate) fn asks_for_peers(tab: Tab, shown: bool, phase: &Phase, answered: bool) -> bool {
-    tab == Tab::Dashboard && shown && *phase == Phase::Running && answered
-}
-
-/// The Dashboard's asks for peer lists, apart from the browser's timer and the backend call so a
-/// native test can drive them: which node to ask about, and the interval that asks again (`H`,
-/// its handle). Each node keeps where its asks stand ([`NodeState::peer_ask`]): an ask out and
-/// a failure streak outlive the page, which is mounted only while it is shown.
+/// The Dashboard's asks for peer lists, apart from the backend call so a native test can drive
+/// them. Each node keeps where its asks stand ([`NodeState::peer_ask`]): an ask out and a
+/// failure streak outlive the page, which is mounted only while it is shown.
 #[derive(Clone, Copy)]
-struct PeerAsks<H: Send + Sync + 'static> {
-    /// The node to ask about now, tracked ([`asks_for_peers`]); `None` asks about none.
+struct PeerAsks {
+    /// The node to ask about now, tracked; `None` asks about none. The selected node, while the
+    /// page is on screen in a shown window and the node runs and has answered (it has
+    /// statistics): before its first answer the ask would fail as the monitor's calls do, an
+    /// unwritten cookie among the reasons.
     wanted: Memo<Option<NodeState>>,
-    /// The interval that asks again, while a node is wanted.
-    interval: StoredValue<Option<H>>,
 }
 
-impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
+impl PeerAsks {
     fn new(tab: RwSignal<Tab>, shown: RwSignal<bool>, selected: RwSignal<NodeState>) -> Self {
         let wanted = Memo::new(move |_| {
             let node = selected.get();
-            let answered = node.stats.with(Option::is_some);
-            let asks = node
-                .status
-                .with(|status| asks_for_peers(tab.get(), shown.get(), &status.phase, answered));
+            let asks = tab.get() == Tab::Dashboard
+                && shown.get()
+                && node.status.with(|status| status.phase == Phase::Running)
+                && node.stats.with(Option::is_some);
             asks.then_some(node)
         });
-        PeerAsks {
-            wanted,
-            interval: StoredValue::new(None),
-        }
-    }
-
-    /// The effect's step, run again whenever [`PeerAsks::wanted`] changes: clears the interval
-    /// of the asks before (`clear`), then for a `wanted` node asks at once (`ask`) and starts
-    /// the interval that asks again (`every`).
-    fn follow(
-        self,
-        wanted: Option<NodeState>,
-        clear: impl FnOnce(H),
-        ask: impl FnOnce(NodeState),
-        every: impl FnOnce(NodeState) -> Option<H>,
-    ) {
-        self.stop(clear);
-        if let Some(node) = wanted {
-            ask(node);
-            self.interval.set_value(every(node));
-        }
-    }
-
-    /// Clears the interval with `clear`, when one runs.
-    fn stop(self, clear: impl FnOnce(H)) {
-        if let Some(handle) = self.interval.get_value() {
-            clear(handle);
-            self.interval.set_value(None);
-        }
+        PeerAsks { wanted }
     }
 
     /// Asks for `node`'s peer list with `call` at `at`, unless an ask for that node is out,
@@ -238,9 +203,7 @@ impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
         at: SystemTime,
     ) -> Option<String> {
         // A page that went before its ask ran (it is mounted only while shown) asks nothing.
-        if self.interval.is_disposed() {
-            return None;
-        }
+        self.wanted.try_with_untracked(|_| ())?;
         // `None`: the node went (it was removed), and nothing is asked about it.
         let free = node
             .peer_ask
@@ -269,12 +232,32 @@ impl<H: Copy + Send + Sync + 'static> PeerAsks<H> {
     }
 }
 
+/// While `wanted` holds a value: `first` with it at once, then `again` every `every`. A change
+/// of the value, and the page going, clear the interval.
+fn ask_while<T: Clone + PartialEq + Send + Sync + 'static>(
+    wanted: Memo<Option<T>>,
+    every: Duration,
+    first: impl Fn(&T) + 'static,
+    again: impl Fn(&T) + Clone + 'static,
+) {
+    Effect::new(move |_| {
+        let Some(value) = wanted.get() else {
+            return;
+        };
+        first(&value);
+        let again = again.clone();
+        if let Ok(handle) = set_interval_with_handle(move || again(&value), every) {
+            on_cleanup(move || handle.clear());
+        }
+    });
+}
+
 /// Asks for the selected node's peer list at once, then every [`PEERS_INTERVAL`], while
-/// [`asks_for_peers`] holds ([`PeerAsks`]); the interval is cleared when it stops holding, or
-/// another node is selected, and when the page goes.
+/// [`PeerAsks::wanted`] names it.
 fn ask_for_peers_while_shown(state: AppState) {
-    let asks = PeerAsks::<IntervalHandle>::new(state.tab, state.shown, state.selected);
-    let ask = move |node: NodeState| {
+    let asks = PeerAsks::new(state.tab, state.shown, state.selected);
+    let ask = move |node: &NodeState| {
+        let node = *node;
         spawn_local(async move {
             let call = async |id: NodeId| api::get_node_peers(&id).await;
             if let Some(error) = asks.ask(node, call, clock::now()).await {
@@ -282,13 +265,7 @@ fn ask_for_peers_while_shown(state: AppState) {
             }
         });
     };
-    let clear = |handle: IntervalHandle| handle.clear();
-    Effect::new(move |_| {
-        asks.follow(asks.wanted.get(), clear, ask, |node| {
-            set_interval_with_handle(move || ask(node), PEERS_INTERVAL).ok()
-        });
-    });
-    on_cleanup(move || asks.stop(clear));
+    ask_while(asks.wanted, PEERS_INTERVAL, ask, ask);
 }
 
 /// The Dashboard's asks for its series of the stored history (`get_series`), apart from the
@@ -414,8 +391,7 @@ impl SeriesAsks {
 
 /// Asks for the shown node's series of the stored history and the computer's at once, then
 /// every [`SERIES_INTERVAL`], while the page is on screen in a shown window ([`SeriesAsks`]);
-/// another node or span starts them over, and the interval is cleared when the page is hidden
-/// and when it goes.
+/// another node or span starts them over.
 fn ask_for_series_while_shown(state: AppState, range: RwSignal<Range>) -> RwSignal<DashSeries> {
     let node = state.node().id();
     let series = RwSignal::new(DashSeries::new(
@@ -433,23 +409,11 @@ fn ask_for_series_while_shown(state: AppState, range: RwSignal<Range>) -> RwSign
             }
         });
     };
-    let interval = StoredValue::new(None::<IntervalHandle>);
-    let stop = move || {
-        if let Some(handle) = interval.try_get_value().flatten() {
-            handle.clear();
-            interval.try_set_value(None);
-        }
+    let first = move |wanted: &(String, Span)| {
+        asks.follow(wanted);
+        ask();
     };
-    Effect::new(move |_| {
-        let wanted = asks.wanted.get();
-        stop();
-        if let Some(wanted) = wanted {
-            asks.follow(&wanted);
-            ask();
-            interval.set_value(set_interval_with_handle(ask, SERIES_INTERVAL).ok());
-        }
-    });
-    on_cleanup(stop);
+    ask_while(asks.wanted, SERIES_INTERVAL, first, move |_| ask());
     series
 }
 
@@ -1058,29 +1022,6 @@ mod tests {
         assert_eq!(table.series[4].values[1], 1.0);
     }
 
-    #[test]
-    fn the_dashboard_asks_for_peers_only_while_it_shows_a_running_node() {
-        let running = Phase::Running;
-        assert!(asks_for_peers(Tab::Dashboard, true, &running, true));
-        assert!(
-            !asks_for_peers(Tab::Dashboard, false, &running, true),
-            "hidden"
-        );
-        assert!(!asks_for_peers(Tab::Logs, true, &running, true));
-        assert!(!asks_for_peers(Tab::Overview, true, &running, true));
-        assert!(
-            !asks_for_peers(Tab::Dashboard, true, &running, false),
-            "no answer yet in this run"
-        );
-        for phase in [Phase::Starting, Phase::Stopping, Phase::Stopped] {
-            assert!(
-                !asks_for_peers(Tab::Dashboard, true, &phase, true),
-                "{phase:?}"
-            );
-        }
-        assert_eq!(PEERS_INTERVAL, Duration::from_secs(15));
-    }
-
     /// What `get_node_peers` answers.
     type PeersAnswer = ApiResult<Option<Vec<PeerInfo>>>;
 
@@ -1196,7 +1137,7 @@ mod tests {
                 RwSignal::new(true),
                 RwSignal::new(node),
             );
-            let asks = PeerAsks::<u32>::new(tab, shown, selected);
+            let asks = PeerAsks::new(tab, shown, selected);
             assert_eq!(asks.wanted.get_untracked(), Some(node));
             shown.set(false);
             assert_eq!(asks.wanted.get_untracked(), None, "hidden");
@@ -1221,51 +1162,8 @@ mod tests {
             other.record_status_at(Status::default(), at(3));
             assert_eq!(asks.wanted.get_untracked(), None, "stopped");
         });
-    }
-
-    /// The effect's step: a change of the node asked about clears the interval before; a
-    /// wanted node is asked about at once and gets an interval of its own.
-    #[test]
-    fn each_change_clears_the_interval_and_a_wanted_node_starts_one() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let node = running_node("zebrad-mainnet", "Mainnet");
-            let asks = PeerAsks::<u32>::new(
-                RwSignal::new(Tab::Dashboard),
-                RwSignal::new(true),
-                RwSignal::new(node),
-            );
-            let cleared = RefCell::new(Vec::new());
-            let asked = RefCell::new(Vec::new());
-            let started = Cell::new(0);
-            let follow = |wanted| {
-                asks.follow(
-                    wanted,
-                    |handle| cleared.borrow_mut().push(handle),
-                    |node| asked.borrow_mut().push(node),
-                    |_| {
-                        started.set(started.get() + 1);
-                        Some(started.get())
-                    },
-                );
-            };
-            follow(Some(node));
-            assert_eq!((cleared.borrow().len(), asked.borrow().len()), (0, 1));
-            assert_eq!(asks.interval.get_value(), Some(1));
-            // Hidden, another tab or stopped: cleared, and nothing asks.
-            follow(None);
-            assert_eq!(*cleared.borrow(), [1]);
-            assert_eq!(asked.borrow().len(), 1);
-            assert_eq!(asks.interval.get_value(), None);
-            follow(None);
-            assert_eq!(*cleared.borrow(), [1], "nothing left to clear");
-            // Wanted again: asked at once, with a new interval; the page going clears it.
-            follow(Some(node));
-            assert_eq!(asked.borrow().len(), 2);
-            asks.stop(|handle| cleared.borrow_mut().push(handle));
-            assert_eq!(*cleared.borrow(), [1, 2]);
-            assert_eq!(asks.interval.get_value(), None);
-        });
+        // crates/launcher-core/tests/footprint.rs models the same 15 s.
+        assert_eq!(PEERS_INTERVAL, Duration::from_secs(15));
     }
 
     /// One ask at a time; the list an ask brings is the node's; a failed ask keeps it, and only
@@ -1275,7 +1173,7 @@ mod tests {
         let owner = Owner::new();
         owner.with(|| {
             let node = running_node("zebrad-mainnet", "Mainnet");
-            let asks = PeerAsks::<u32>::new(
+            let asks = PeerAsks::new(
                 RwSignal::new(Tab::Dashboard),
                 RwSignal::new(true),
                 RwSignal::new(node),
@@ -1327,7 +1225,7 @@ mod tests {
                 running_node("zebrad-mainnet", "Mainnet"),
                 running_node("zebrad-testnet", "Testnet"),
             );
-            let asks = PeerAsks::<u32>::new(
+            let asks = PeerAsks::new(
                 RwSignal::new(Tab::Dashboard),
                 RwSignal::new(true),
                 RwSignal::new(a),
@@ -1399,7 +1297,7 @@ mod tests {
             let api = FakeApi::default();
             let page = app.child();
             let (mut listed, mut refused, mut late) = page.with(|| {
-                let asks = PeerAsks::<u32>::new(
+                let asks = PeerAsks::new(
                     RwSignal::new(Tab::Dashboard),
                     RwSignal::new(true),
                     RwSignal::new(node),
@@ -1444,7 +1342,7 @@ mod tests {
             let visit = || {
                 let page = app.child();
                 let asks = page.with(|| {
-                    PeerAsks::<u32>::new(
+                    PeerAsks::new(
                         RwSignal::new(Tab::Dashboard),
                         RwSignal::new(true),
                         RwSignal::new(node),
