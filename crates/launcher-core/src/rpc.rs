@@ -415,32 +415,19 @@ impl RpcClient {
 
     /// The credentials from the cookie read again after zebrad refused `sent`, when they
     /// differ from it. Calls refused with the same credentials share one read, and one that
-    /// comes after a newer cookie was read gets that one without a read. When the file cannot
-    /// be read, the next calls send `sent` again.
+    /// comes after a newer cookie was read gets that one without a read.
     async fn reread(&self, sent: &Arc<str>) -> Option<Arc<str>> {
-        let mut cell = Arc::default();
         self.shared.authorization.send_if_modified(|current| {
             let refused = current.get() == Some(sent);
             if refused {
                 *current = Arc::default();
             }
-            cell = Arc::clone(current);
             refused
         });
-        match cell.get_or_try_init(|| self.read_cookie()).await {
-            Ok(fresh) => (fresh != sent).then(|| Arc::clone(fresh)),
-            Err(err) => {
-                tracing::debug!(%err, "could not read the RPC cookie again");
-                self.shared.authorization.send_if_modified(|current| {
-                    let unread = Arc::ptr_eq(current, &cell) && current.get().is_none();
-                    if unread {
-                        *current = Arc::new(OnceCell::from(Arc::clone(sent)));
-                    }
-                    unread
-                });
-                None
-            }
-        }
+        self.authorization()
+            .await
+            .ok()
+            .filter(|fresh| fresh != sent)
     }
 
     /// The cookie file as the `Authorization` header value, counted.

@@ -799,8 +799,7 @@ the `Authorization` header in a `watch`: the cookie file is read on the first ca
 needs it (calls that need it at once share that read) and again when zebrad answers `401`
 or an empty body (`RpcError::EmptyResponse`), or the request fails other than by timing
 out; the call is then repeated once if the cookie changed, and every clone sends the new
-one. A cookie that cannot be read again leaves the old one in place. `cookie_reads()`
-counts the reads, for tests.
+one. `cookie_reads()` counts the reads, for tests.
 
 **Resources.** `resources.rs` measures zebrad's process tree and the computer
 ([RESOURCES.md](RESOURCES.md)). One ResourceHub (`resources/hub.rs`) samples every node: the
