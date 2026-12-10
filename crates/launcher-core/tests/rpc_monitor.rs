@@ -755,24 +755,6 @@ async fn the_end_of_support_is_dated_once_the_node_has_a_tip() {
 async fn getinfo_errors_fill_the_warning() {
     const WARNING: &str = "Zebra could not find the peer list in its cache";
     let mut fake = spawn_fake_with(&[("FAKE_ZEBRAD_GETINFO_ERRORS", WARNING)]).await;
-
-    // The fake answers in zebrad's shape, with the warning 3 hours old.
-    let client = RpcClient::new(fake.addr, fake.cookie_file.clone());
-    let info: Value = timeout(T, client.call("getinfo", json!([])))
-        .await
-        .expect("in time")
-        .expect("getinfo");
-    assert_eq!(info["errors"], WARNING);
-    let now = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is past 1970")
-        .as_secs();
-    let at = info["errorstimestamp"]
-        .as_u64()
-        .expect("unix seconds, as zebrad");
-    let age = now.saturating_sub(at);
-    assert!((3 * 3600..3 * 3600 + 60).contains(&age), "{age} s old");
-
     let (
         _status_tx,
         MonitorOutput {
@@ -939,40 +921,9 @@ async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
     }
 }
 
-/// Only an answer of the tip clears the RPC problem, not the answers of the other tiers: a tip
-/// that keeps failing while getinfo answers keeps one problem, never cleared, and no statistics.
-#[tokio::test]
-async fn only_the_tips_answer_clears_the_rpc_error() {
-    let failing = spawn_fake_with(&[("FAKE_ZEBRAD_FAIL_METHOD", "getblockchaininfo")]).await;
-    let (
-        _status_tx,
-        MonitorOutput {
-            stats,
-            mut rpc_error,
-            ..
-        },
-    ) = monitor_for(&failing);
-    let first = wait_for(&mut rpc_error, "the tip's failure", Option::is_some)
-        .await
-        .expect("some");
-    let later = wait_for(&mut rpc_error, "more failures", |p| {
-        p.as_ref()
-            .is_some_and(|p| p.failures >= first.failures.saturating_add(6))
-    })
-    .await
-    .expect("some");
-    assert_eq!(later.since, first.since, "never cleared in between");
-    assert_eq!(later.kind, RpcProblemKind::Rpc(-32000));
-    let counts = call_counts(&failing).await;
-    assert!(
-        counts["getinfo"].as_u64().expect("a count") >= 3,
-        "getinfo answered meanwhile: {counts}"
-    );
-    assert_eq!(*stats.borrow(), None);
-}
-
-/// A tier that fails keeps what it last answered while the tip refreshes the rest; once the
-/// tip fails too, the statistics keep their values and the time of its last answer.
+/// A tier that fails keeps what it last answered while the tip refreshes the rest. Once the
+/// tip fails while the other tiers answer, the statistics keep their values and the time of
+/// the tip's last answer, and the RPC problem is one problem: only the tip's answers clear it.
 #[tokio::test]
 async fn each_tier_keeps_its_last_values_on_failure() {
     const FAILING: [&str; 3] = ["getinfo", "getmempoolinfo", "getdeprecationinfo"];
@@ -1003,29 +954,11 @@ async fn each_tier_keeps_its_last_values_on_failure() {
     .expect("some");
 
     // zebrad comes back on the same address and answers only the tip.
-    fake.child.kill().await.expect("kill fake-zebrad");
-    let (child, addr) = start_fake(
-        fake.dir.path(),
-        fake.addr,
-        &[("FAKE_ZEBRAD_FAIL_METHOD", &FAILING.join(","))],
-    )
-    .await;
-    fake.child = child;
-    assert_eq!(addr, fake.addr, "the fake restarts on the same address");
-    timeout(T, async {
-        loop {
-            let counts = call_counts(&fake).await;
-            if FAILING
-                .iter()
-                .all(|method| counts[method].as_u64().expect("a count") >= 2)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    restart(&mut fake, &FAILING.join(",")).await;
+    counted(&fake, "every other tier failed twice", |count| {
+        FAILING.iter().all(|method| count(method) >= 2)
     })
-    .await
-    .expect("every other tier failed twice");
+    .await;
     let since = stats.borrow().as_ref().expect("kept").updated_at;
     let kept = wait_for(&mut stats, "a newer tip", |s| {
         s.as_ref().is_some_and(|s| s.updated_at > since)
@@ -1045,27 +978,49 @@ async fn each_tier_keeps_its_last_values_on_failure() {
         "the tip refreshed them"
     );
 
-    // The tip fails too: the values stay, at the time of the tip's last answer.
-    fake.child.kill().await.expect("kill fake-zebrad");
-    let refused = wait_for(&mut rpc_error, "the refused calls", |p| {
-        p.as_ref()
-            .is_some_and(|p| p.kind == RpcProblemKind::Refused)
-    })
-    .await
-    .expect("some");
+    // zebrad comes back once more and answers all but the tip.
+    restart(&mut fake, "getblockchaininfo").await;
+    counted(&fake, "an answer of getinfo", |count| count("getinfo") >= 1).await;
     let at = stats.borrow().as_ref().expect("kept").updated_at;
-    let more = wait_for(&mut rpc_error, "more refused calls", |p| {
-        p.as_ref()
-            .is_some_and(|p| p.failures >= refused.failures.saturating_add(8))
+    let first = wait_for(&mut rpc_error, "the tip's failure", Option::is_some)
+        .await
+        .expect("some");
+    counted(&fake, "more answers of getinfo", |count| {
+        count("getinfo") >= 4
     })
-    .await
-    .expect("some");
-    assert_eq!(more.since, refused.since, "no tip answered in between");
+    .await;
+    let last = rpc_error.borrow().clone().expect("the tip fails");
+    assert_eq!(last.since, first.since, "never cleared in between");
+    assert_eq!(last.kind, RpcProblemKind::Rpc(-32000));
     let last = stats.borrow().clone().expect("kept");
     assert_eq!(last.updated_at, at, "only the tip's answers move it");
     assert_eq!(last.height, 2_500_000);
     assert_eq!(last.peers, 8);
     assert_eq!(last.mempool_transactions, 42);
+}
+
+/// Kills `fake` and starts it again on the same address, failing the methods in `failing`.
+async fn restart(fake: &mut Fake, failing: &str) {
+    fake.child.kill().await.expect("kill fake-zebrad");
+    let env = [("FAKE_ZEBRAD_FAIL_METHOD", failing)];
+    let (child, addr) = start_fake(fake.dir.path(), fake.addr, &env).await;
+    fake.child = child;
+    assert_eq!(addr, fake.addr, "the fake restarts on the same address");
+}
+
+/// Waits until the fake's call counts are `enough`, given a count by method.
+async fn counted(fake: &Fake, what: &str, enough: impl Fn(&dyn Fn(&str) -> u64) -> bool) {
+    timeout(T, async {
+        loop {
+            let counts = call_counts(fake).await;
+            if enough(&|method| counts[method].as_u64().expect("a count")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
 /// A node starting with an RPC address is asked its tip at the starting cadence for the
