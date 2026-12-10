@@ -36,6 +36,16 @@ pub async fn within<F: Future>(future: F) -> F::Output {
     within_limit(LIMIT, "the operation", future).await
 }
 
+/// `n` ports that were free a moment ago, all different: each stays bound until all are.
+pub fn free_ports(n: usize) -> Vec<u16> {
+    let held: Vec<_> = (0..n)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"))
+        .collect();
+    held.iter()
+        .map(|listener| listener.local_addr().expect("a bound address").port())
+        .collect()
+}
+
 /// The `fake-zebrad` binary Cargo built for these tests.
 pub fn fake_zebrad() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_fake-zebrad"))

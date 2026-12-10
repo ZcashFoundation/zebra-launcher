@@ -30,6 +30,9 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "support/helpers.rs"]
+mod support;
+
 const T: Duration = Duration::from_secs(20);
 
 /// How long after it is first asked fake-zebrad dates its end of support, as zebrad does from
@@ -473,16 +476,10 @@ async fn the_request_counter_matches_what_the_fake_received() {
 
 /// A node's P2P, RPC and metrics ports, free a moment ago.
 fn free_ports() -> Vec<NodePort> {
-    let held: Vec<_> = (0..3)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"))
-        .collect();
     [PortRole::P2p, PortRole::Rpc, PortRole::Metrics]
         .into_iter()
-        .zip(&held)
-        .map(|(role, listener)| NodePort {
-            role,
-            port: listener.local_addr().expect("a bound address").port(),
-        })
+        .zip(support::free_ports(3))
+        .map(|(role, port)| NodePort { role, port })
         .collect()
 }
 

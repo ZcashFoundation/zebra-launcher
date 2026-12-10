@@ -65,7 +65,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{fake_zebrad, within_limit};
+use support::{fake_zebrad, free_ports, within_limit};
 
 /// The fake nodes, all on Mainnet, so the herd compares them.
 const FAKES: usize = 4;
@@ -462,16 +462,6 @@ async fn add(
     within_limit(CALL_LIMIT, "adding a node", registry.add(draft))
         .await
         .unwrap_or_else(|err| panic!("{name} was not added: {err}"));
-}
-
-/// `n` ports that were free a moment ago, all different: each stays bound until all are.
-fn free_ports(n: usize) -> Vec<u16> {
-    let held: Vec<_> = (0..n)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("a free port"))
-        .collect();
-    held.iter()
-        .map(|listener| listener.local_addr().expect("a bound address").port())
-        .collect()
 }
 
 /// The fakes' environment: a 50 ms heartbeat (20 log lines a second), then every

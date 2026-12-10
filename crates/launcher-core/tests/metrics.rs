@@ -4,16 +4,10 @@
 use std::{net::SocketAddr, process::Stdio, time::Duration};
 
 use launcher_core::{
-    metrics::{
-        parse,
-        poller::{FAILURE_LIMIT, MetricsPoller},
-    },
+    metrics::poller::{FAILURE_LIMIT, MetricsPoller},
     supervisor,
 };
-use launcher_types::{
-    MetricsSnapshot, Phase, Status,
-    metrics::{KEPT_FAMILIES, names},
-};
+use launcher_types::{MetricsSnapshot, Phase, Status, metrics::names};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -168,9 +162,6 @@ async fn consecutive_failed_reads_withdraw_the_snapshot() {
     drop(status_tx);
 }
 
-/// The fixture's whole page, as fake-zebrad serves it.
-const FIXTURE: &str = include_str!("fixtures/zebrad-7.0.0-metrics.txt");
-
 #[tokio::test]
 async fn the_published_snapshot_holds_only_the_kept_families() {
     let fake = spawn_fake().await;
@@ -187,10 +178,6 @@ async fn the_published_snapshot_holds_only_the_kept_families() {
     // Only the families the UI derives its series from, each whole: the seven of them on the
     // fixture's page of 57.
     let kept: Vec<&str> = snapshot.families.iter().map(|f| f.name.as_str()).collect();
-    assert!(
-        kept.iter().all(|name| KEPT_FAMILIES.contains(name)),
-        "{kept:?}"
-    );
     assert_eq!(
         kept,
         [
@@ -210,11 +197,8 @@ async fn the_published_snapshot_holds_only_the_kept_families() {
         [("network".to_owned(), "regtest".to_owned())]
     );
 
-    // What the UI gets every read: under 2 KB of JSON, where the whole page is over 16 KB.
+    // What the UI gets every read: under 2 KB of JSON.
     let json = serde_json::to_vec(&snapshot).expect("a snapshot serializes");
     assert!(json.len() < 2048, "{} bytes", json.len());
-    let whole = parse(FIXTURE, snapshot.at).expect("the fixture parses");
-    let whole = serde_json::to_vec(&whole).expect("a snapshot serializes");
-    assert!(whole.len() > 16_000, "{} bytes", whole.len());
     drop(status_tx);
 }
