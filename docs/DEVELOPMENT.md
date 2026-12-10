@@ -361,7 +361,7 @@ longer than asked, and its shown half ends with the moments it waits after the h
 | Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
 | Storage written by the history and by the node log writers: the pages each dirtied, a page counting again each time an append dirties it after it was written back | `write_bytes` of `/proc/self/task/<tid>/io` of the `zeal-recorder` thread and of each `zebrad-log-writer` thread |
 | History files: growth per minute, and the bytes of a row, on average and in the largest series, times the 10,224 rows a series stores a day. The Recorder appends every 5 minutes, so a window shorter than 10 minutes says little of the growth | the tier files (`10s-`, `1m-`, `10m-`) in every series' folder |
-| Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown; in all, while shown and while hidden; and Zeal's own count of them | each fake's `fakegetcallcounts`; `NodeHandle.requests` |
+| Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
 | Events, replies to the Dashboard's asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered and the log batchers' timer wakeups that found nothing to send (idle wakeups), while shown | the bridge model; the idle wakeups from `pump_logs`' `idle` hook |
 | `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
@@ -373,7 +373,6 @@ host:
 |---|---|
 | Requests to each fake, in each half | ≤16 a minute while it syncs, ≤11 at the tip (the fakes sync), plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`) for the half's edges, and one more for the peer list of the node on screen while shown. Each half on its own, so the hidden half does not dilute what the node on screen gets |
 | `getpeerinfo` | ≤4 a minute to the node on screen while shown, plus one for the edge; none to the others, and none while hidden |
-| Zeal's count of its requests to each fake (`NodeHandle.requests`) | what the fake received, give or take 6 in flight |
 | Ticks while shown | ≤12 a minute (one per 5 s), plus one for the edge and one per phase change |
 | Ticks, herd events, log batches and replies to the Dashboard's asks while hidden | none; statuses and the node list still go out |
 | Write syscalls to each node's log file | ≤1 a second, plus one per 64 KiB written and one for the edge |

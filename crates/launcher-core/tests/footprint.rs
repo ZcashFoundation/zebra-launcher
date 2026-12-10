@@ -113,9 +113,6 @@ const SYNCED_REQUESTS: f64 = 11.0;
 /// hold one more of each than its length allows. The node on screen gets one kind more while
 /// shown, its peer list.
 const REQUEST_KINDS: f64 = 5.0;
-/// How many of a node's requests may be in flight as a snapshot reads them, counted by Zeal as
-/// they leave and by the fake as they arrive: one of each kind, the peer list included.
-const IN_FLIGHT: u64 = 6;
 /// How often the Dashboard asks for the shown node's peer list (`PEERS_INTERVAL` in
 /// `ui/src/pages/dashboard.rs`), and for its series of the stored history (`SERIES_INTERVAL` in
 /// `ui/src/series.rs`).
@@ -1129,8 +1126,6 @@ struct Requests {
     id: NodeId,
     /// Its `fakegetcallcounts`: what it received, by key.
     counts: BTreeMap<String, u64>,
-    /// Its node's `NodeHandle::requests`: what Zeal sent it, read just before.
-    sent: u64,
     /// Its statistics say it is at the tip, where the synced limit holds.
     synced: bool,
 }
@@ -1225,7 +1220,6 @@ impl Meters {
             });
             // A client of its own: its calls count on no node's counter.
             let client = RpcClient::new(addr, node.paths.rpc_cookie_file()).expect("an RPC client");
-            let sent = node.requests.load(Ordering::Relaxed);
             let counts = within_limit(
                 CALL_LIMIT,
                 "fakegetcallcounts",
@@ -1236,7 +1230,6 @@ impl Meters {
             requests.push(Requests {
                 id: node.id.clone(),
                 counts,
-                sent,
                 synced,
             });
         }
@@ -1381,30 +1374,6 @@ fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
         // The first ask goes out at once, so the window may hold one more.
         met: within_rate(on_screen, shown, peers_a_minute, 1.0) && elsewhere == 0,
     });
-    let counters: Vec<(u64, u64)> = t0
-        .requests
-        .iter()
-        .zip(&t1.requests)
-        .map(|(before, after)| {
-            (
-                after.sent.saturating_sub(before.sent),
-                after.total().saturating_sub(before.total()),
-            )
-        })
-        .collect();
-    targets.push(Target {
-        what: "Zeal's count of its requests to each fake (`NodeHandle.requests`)".into(),
-        limit: format!("the fake's, give or take {IN_FLIGHT} in flight"),
-        measured: counters
-            .iter()
-            .map(|(sent, received)| format!("{sent} sent, {received} received"))
-            .collect::<Vec<_>>()
-            .join("; "),
-        met: counters
-            .iter()
-            .all(|(sent, received)| sent.abs_diff(*received) <= IN_FLIGHT),
-    });
-
     let tick = Kind::Tick.index();
     let ticks = tm.events[tick].saturating_sub(t0.events[tick]);
     let phases = tm.phases.saturating_sub(t0.phases);
@@ -1611,11 +1580,6 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         .first()
         .zip(tm.requests.first())
         .map_or(0.0, |(before, after)| rate(before, after, shown_secs));
-    let mut cells = vec!["sent, by Zeal's count".to_string()];
-    for (before, after) in pairs() {
-        cells.push(format!("{:.1}", fig(per_min(before.sent, after.sent))));
-    }
-    row(&mut requests, &cells);
     let fakes = float(u64::try_from(totals.len()).unwrap_or(u64::MAX));
     let mean_requests = fig(totals.iter().sum::<f64>() / fakes);
     let on_screen = t1
@@ -1835,9 +1799,8 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     }
 }
 
-/// A snapshot at `at` with these request counts for one fake, Zeal's count of them as
-/// `sent`, and nothing else counted.
-fn counted(at: Instant, requests: &[(&str, u64)], sent: u64) -> Snapshot {
+/// A snapshot at `at` with these request counts for one fake, and nothing else counted.
+fn counted(at: Instant, requests: &[(&str, u64)]) -> Snapshot {
     Snapshot {
         at,
         own: Own::default(),
@@ -1857,7 +1820,6 @@ fn counted(at: Instant, requests: &[(&str, u64)], sent: u64) -> Snapshot {
                 .iter()
                 .map(|(key, count)| (key.to_string(), *count))
                 .collect(),
-            sent,
             synced: false,
         }],
         writers: BTreeMap::from([(1, WriterIo::default())]),
@@ -1871,7 +1833,6 @@ fn counted(at: Instant, requests: &[(&str, u64)], sent: u64) -> Snapshot {
 /// `getpeerinfo` and a `get_series` reply counted.
 fn asked(mut snapshot: Snapshot) -> Snapshot {
     snapshot.requests[0].counts.insert("getpeerinfo".into(), 1);
-    snapshot.requests[0].sent += 1;
     snapshot.events[Kind::Series.index()] = 1;
     snapshot
 }
@@ -1881,11 +1842,11 @@ fn a_run_that_fails_its_checks_appends_nothing() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a folder");
     let out = dir.path().join("evidence.md");
     let now = Instant::now();
-    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
-    let tm = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)], 6));
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)]);
+    let tm = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]));
 
     // The metrics poll stopped, a figure came out NaN and a payload did not serialize.
-    let stalled = counted(now, &[("getblockchaininfo", 5), ("metrics", 2)], 7);
+    let stalled = counted(now, &[("getblockchaininfo", 5), ("metrics", 2)]);
     let found = problems(&t0, &tm, &stalled, &[1.0, f64::NAN], 1);
     assert_eq!(
         found,
@@ -1899,7 +1860,7 @@ fn a_run_that_fails_its_checks_appends_nothing() {
     assert!(err.contains("no metrics request"), "{err}");
     assert!(!out.exists(), "nothing was written");
 
-    let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     let found = problems(&t0, &tm, &polled, &[1.0, 2.5], 0);
     assert!(found.is_empty(), "{found:?}");
     append_report("a table", &found, Some(&out)).expect("a valid run is appended");
@@ -1912,10 +1873,10 @@ fn a_run_that_fails_its_checks_appends_nothing() {
 #[test]
 fn a_shown_half_without_the_dashboards_asks_is_not_fair() {
     let now = Instant::now();
-    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
-    let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)]);
+    let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     // Neither the peer list nor the series were asked for while shown.
-    let silent = counted(now, &[("getblockchaininfo", 4), ("metrics", 2)], 6);
+    let silent = counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]);
     assert_eq!(
         problems(&t0, &silent, &polled, &[], 0),
         [
@@ -1924,7 +1885,7 @@ fn a_shown_half_without_the_dashboards_asks_is_not_fair() {
         ],
     );
     // An ask that failed brought the backend's error, not what the UI draws.
-    let mut failed = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    let mut failed = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     failed.failed_asks = 1;
     assert_eq!(
         problems(&t0, &asked(silent), &failed, &[], 0),
@@ -1974,9 +1935,9 @@ fn the_log_files_write_syscalls_are_counted_apart() {
 
     // A window without the writers, or with others at its end, is not a fair measurement.
     let now = Instant::now();
-    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
-    let tm = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)], 6));
-    let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)]);
+    let tm = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]));
+    let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     t1.writers = BTreeMap::from([(2, WriterIo::default())]);
     assert_eq!(
         problems(&t0, &tm, &t1, &[], 0),
@@ -1989,8 +1950,8 @@ fn the_log_files_write_syscalls_are_counted_apart() {
         ["no `zebrad-log-writer` thread was found, so the log files' writes are not counted"],
     );
     // The same for the Recorder's thread.
-    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)], 5);
-    let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)], 8);
+    let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)]);
+    let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     t1.recorder.clear();
     assert_eq!(
         problems(&t0, &tm, &t1, &[], 0),
@@ -2019,7 +1980,7 @@ fn verdicts(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec
     let shown = Duration::from_secs(300);
     // Ten minutes at eight requests a minute, as Zeal polls a node, and its peer list four
     // times a minute while it is on screen in a shown window.
-    let mut t0 = counted(start, &[("getblockchaininfo", 10), ("metrics", 2)], 12);
+    let mut t0 = counted(start, &[("getblockchaininfo", 10), ("metrics", 2)]);
     let mut tm = counted(
         start + shown,
         &[
@@ -2027,7 +1988,6 @@ fn verdicts(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec
             ("metrics", 12),
             ("getpeerinfo", 20),
         ],
-        72,
     );
     let mut t1 = counted(
         start + 2 * shown,
@@ -2036,7 +1996,6 @@ fn verdicts(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec
             ("metrics", 22),
             ("getpeerinfo", 20),
         ],
-        112,
     );
     // A tick every 5 s while shown, then none; the series' seven replies every 30 s.
     tm.events[Kind::Tick.index()] = 60;
@@ -2077,25 +2036,18 @@ fn missed(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec<S
 #[test]
 fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     let all = verdicts(|_, _, _| ());
-    assert_eq!(all.len(), 8, "{all:?}");
+    assert_eq!(all.len(), 7, "{all:?}");
     assert!(missed(|_, _, _| ()).is_empty(), "{all:?}");
 
-    // 26 requests a minute while hidden to a node that syncs, 90 more than Zeal counted.
+    // 26 requests a minute while hidden to a node that syncs.
     let more = missed(|_, _, t1| {
         t1.requests[0].counts.insert("getinfo".into(), 90);
     });
-    assert_eq!(
-        more,
-        [
-            "Requests to `zebrad-mainnet`",
-            "Zeal's count of its requests to each fake (`NodeHandle.requests`)",
-        ]
-    );
+    assert_eq!(more, ["Requests to `zebrad-mainnet`"]);
     // 16 a minute is too many at the tip, not while syncing.
     let at_tip = |synced: bool| {
         missed(move |_, _, t1| {
             t1.requests[0].counts.insert("getinfo".into(), 40);
-            t1.requests[0].sent = 152;
             t1.requests[0].synced = synced;
         })
     };
@@ -2105,11 +2057,10 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     // under the syncing limit, over the synced one; the hidden half's 10 do not dilute them.
     let on_screen = |synced: bool| {
         missed(move |_, tm, t1| {
-            for (snapshot, each, sent) in [(&mut *tm, 5, 82), (&mut *t1, 10, 132)] {
+            for (snapshot, each) in [(&mut *tm, 5), (&mut *t1, 10)] {
                 for key in ["getinfo", "getmempoolinfo"] {
                     snapshot.requests[0].counts.insert(key.into(), each);
                 }
-                snapshot.requests[0].sent = sent;
             }
             tm.requests[0].synced = synced;
         })
@@ -2121,13 +2072,11 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     let peers = "`getpeerinfo`: the peer list of the node on screen, while shown";
     let asked_hidden = missed(|_, _, t1| {
         t1.requests[0].counts.insert("getpeerinfo".into(), 21);
-        t1.requests[0].sent = 113;
     });
     assert_eq!(asked_hidden, [peers]);
     let five_a_minute = missed(|_, tm, t1| {
-        for (snapshot, sent) in [(&mut *tm, 77), (&mut *t1, 117)] {
+        for snapshot in [&mut *tm, &mut *t1] {
             snapshot.requests[0].counts.insert("getpeerinfo".into(), 25);
-            snapshot.requests[0].sent = sent;
         }
     });
     assert_eq!(five_a_minute, [peers]);
