@@ -15,7 +15,7 @@ use launcher_types::{
 };
 use tokio::{sync::watch, time::MissedTickBehavior};
 
-use crate::{registry::NodeHandle, stream::sender_gone};
+use crate::registry::NodeHandle;
 
 /// How often a tick is built: the resources are sampled every 5 s too.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(5);
@@ -248,11 +248,10 @@ where
 /// interval go out together, each value as it is at the build.
 ///
 /// While the UI is hidden nothing is built. Each time it is said to be shown, a full tick goes
-/// out at once and the interval starts again from it. Once `visible`'s sender is gone, its last
-/// value holds.
+/// out at once and the interval starts again from it.
 ///
-/// Ends after the first build that finds the node list's sender gone, or as soon as it is gone
-/// while the UI is hidden.
+/// Ends after the first build that finds the node list's sender gone, or as soon as `visible`'s
+/// sender is gone.
 pub async fn emit_every<N>(
     mut builder: TickBuilder<N>,
     every: Duration,
@@ -264,11 +263,6 @@ pub async fn emit_every<N>(
     let mut timer = tokio::time::interval(every);
     // After a suspend, one tick carries what changed, rather than a burst of them.
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // Waited on for the list's end while hidden: a clone, so the wait marks nothing seen for
-    // the builder.
-    let mut list = builder.nodes.clone();
-    // Whether `visible`'s sender is still there.
-    let mut told = true;
     // Whether the next build carries every value: the UI was said to be shown since the last.
     let mut full = false;
     loop {
@@ -282,16 +276,15 @@ pub async fn emit_every<N>(
                     return;
                 }
             }
-            said = visible.changed(), if told => match said {
+            said = visible.changed() => match said {
                 // Said to be shown, the UI gets everything at once; said to be hidden, it
                 // gets everything once it is shown again.
                 Ok(()) => {
                     full = true;
                     timer.reset_immediately();
                 }
-                Err(_) => told = false,
+                Err(_) => return,
             },
-            () = sender_gone(&mut list), if !shown => return,
         }
     }
 }
@@ -711,11 +704,15 @@ mod tests {
         let (machine_tx, _zeal_tx, builder) = with_nodes(nodes);
         let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
         let start = tokio::time::Instant::now();
-        // Its sender gone, the visibility stays as it was: shown.
-        let visible = Visibility::default().watch();
-        let task = tokio::spawn(emit_every(builder, TICK_INTERVAL, visible, move |tick| {
-            sent_tx.send(tick).expect("the test still receives");
-        }));
+        let visibility = Visibility::default();
+        let task = tokio::spawn(emit_every(
+            builder,
+            TICK_INTERVAL,
+            visibility.watch(),
+            move |tick| {
+                sent_tx.send(tick).expect("the test still receives");
+            },
+        ));
 
         // The first tick goes out at once, with everything.
         let first = sent.recv().await.expect("the first tick");
@@ -759,7 +756,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_hidden_window_gets_no_tick_and_a_full_one_on_show() {
         let a = node("zebrad-mainnet", 1, 100);
-        let (list_tx, nodes) = watch::channel(list(&[&a]));
+        let (_list, nodes) = watch::channel(list(&[&a]));
         let (machine_tx, _zeal_tx, builder) = with_nodes(nodes);
         let visibility = Visibility::default();
         assert!(visibility.is_visible(), "the window opens shown");
@@ -821,16 +818,16 @@ mod tests {
         assert_eq!(start.elapsed(), asked_at);
         assert_eq!(full.nodes, vec![whole(&a)]);
 
-        // A hide said twice is still a hide, and the registry ending while hidden ends the
-        // loop with nothing sent.
+        // A hide said twice is still a hide, and the visibility's sender going while hidden
+        // ends the loop with nothing sent.
         visibility.set(false);
         visibility.set(false);
         a.stats.send_replace(None);
         tokio::time::sleep(TICK_INTERVAL * 2).await;
-        drop(list_tx);
+        drop(visibility);
         tokio::time::timeout(TICK_INTERVAL, task)
             .await
-            .expect("the loop ends with the list, hidden or not")
+            .expect("the loop ends with the visibility")
             .expect("the loop ends without a panic");
         assert!(sent.recv().await.is_none(), "nothing went out while hidden");
     }

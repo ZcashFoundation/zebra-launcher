@@ -21,8 +21,8 @@ pub const MAX_LOG_BATCH: usize = 1000;
 /// latest value always arrives, and the ones in between may not.
 ///
 /// Nothing is sent while `visible` ([`Visibility::watch`]) says the UI is hidden: a change
-/// waits, and once the UI is shown the latest value goes out at once. Once `visible`'s sender
-/// is gone, its last value holds. Ends when `rx`'s sender is gone.
+/// waits, and once the UI is shown the latest value goes out at once. Ends when `rx`'s sender
+/// is gone, or when `visible`'s is while the UI is hidden.
 ///
 /// [`Visibility::watch`]: crate::tick::Visibility::watch
 pub async fn throttle<T: Clone>(
@@ -40,8 +40,6 @@ pub async fn throttle<T: Clone>(
             }
             tokio::select! {
                 said = visible.changed() => if said.is_err() {
-                    // Hidden for good: the value is never sent again.
-                    sender_gone(&mut rx).await;
                     return;
                 },
                 changed = rx.changed() => if changed.is_err() {
@@ -56,11 +54,6 @@ pub async fn throttle<T: Clone>(
             return;
         }
     }
-}
-
-/// Waits until the watch's sender is gone.
-pub(crate) async fn sender_gone<T>(rx: &mut watch::Receiver<T>) {
-    while rx.changed().await.is_ok() {}
 }
 
 /// The batching loop behind the bridge's `forward_logs`, independent of Tauri.
@@ -406,12 +399,11 @@ mod tests {
     async fn throttled_events_end_on_the_latest() {
         let (tx, rx) = watch::channel(0u32);
         let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
-        // Its sender gone, the visibility stays as it was: shown.
-        let visible = Visibility::default().watch();
+        let visibility = Visibility::default();
         let task = tokio::spawn(throttle(
             rx,
             Duration::from_millis(100),
-            visible,
+            visibility.watch(),
             move |value| {
                 let _ = sent_tx.send(value);
             },
