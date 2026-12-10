@@ -404,6 +404,11 @@ mod tests {
         assert_eq!(paths.launcher_log().parent(), Some(paths.log_dir()));
     }
 
+    /// A sidecar file name as the OS names the copy: `.exe` on Windows.
+    fn bin(name: &str) -> String {
+        format!("{name}{}", std::env::consts::EXE_SUFFIX)
+    }
+
     #[test]
     fn old_sidecar_copies_go_in_every_channel() {
         let root = tempfile::tempdir().expect("tempdir is writable");
@@ -411,7 +416,7 @@ mod tests {
         let copy = |channel: &str, version: &str| {
             let dir = paths.sidecar_dir().join(channel).join(version);
             std::fs::create_dir_all(&dir).expect("a copy");
-            std::fs::write(dir.join("zeal-zebrad"), b"zebrad").expect("its binary");
+            std::fs::write(dir.join(bin("zeal-zebrad")), b"zebrad").expect("its binary");
             dir
         };
         let current = "0.2.0";
@@ -427,9 +432,9 @@ mod tests {
 
         paths.remove_old_sidecar_copies(&stable);
 
-        assert!(stable.join("zeal-zebrad").is_file());
+        assert!(stable.join(bin("zeal-zebrad")).is_file());
         assert!(
-            beta.join("zeal-zebrad").is_file(),
+            beta.join(bin("zeal-zebrad")).is_file(),
             "another channel's copy stays"
         );
         for dir in old {
@@ -447,11 +452,12 @@ mod tests {
         let paths = Paths::under(root.path());
         let current = paths.sidecar_dir().join("stable").join("0.2.0");
         std::fs::create_dir_all(&current).expect("a copy");
-        std::fs::write(current.join("zeal-zebrad"), b"zebrad").expect("its binary");
+        std::fs::write(current.join(bin("zeal-zebrad")), b"zebrad").expect("its binary");
         let old = paths.sidecar_dir().join("beta").join("0.1.0");
         std::fs::create_dir_all(&old).expect("an old copy");
-        std::fs::write(old.join("zeal-zebrad-beta"), b"zebrad").expect("its binary");
-        std::fs::write(old.join(".zeal-zebrad-beta.tmp"), b"zeb").expect("a crashed copy");
+        std::fs::write(old.join(bin("zeal-zebrad-beta")), b"zebrad").expect("its binary");
+        let crashed = format!(".{}.tmp", bin("zeal-zebrad-beta"));
+        std::fs::write(old.join(crashed), b"zeb").expect("a crashed copy");
         // Data folders chosen as `sidecar/stable`, `sidecar/beta/mine`
         // and `sidecar` itself: zebrad's state goes in `<data>/state`.
         let states = [
@@ -467,7 +473,7 @@ mod tests {
 
         paths.remove_old_sidecar_copies(&current);
 
-        assert!(current.join("zeal-zebrad").is_file());
+        assert!(current.join(bin("zeal-zebrad")).is_file());
         assert!(!old.exists(), "the old copy is left behind");
         for state in &states {
             assert!(
