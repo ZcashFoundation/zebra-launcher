@@ -136,8 +136,6 @@ pub(crate) struct Dash {
     /// The node's and the computer's series of the stored history over the range's span, which
     /// the charts and sparklines draw.
     pub series: RwSignal<DashSeries>,
-    /// The samples in the range, oldest first.
-    pub window: Memo<Vec<Sample>>,
     /// The newest numbers: the published stats, or the last sample once zebrad stopped
     /// publishing, so the hero and tiles keep them.
     pub latest: Memo<Option<Sample>>,
@@ -635,16 +633,6 @@ pub(crate) fn all_at_tip(behind: &[series::Point], height: &[series::Point]) -> 
         })
 }
 
-/// What a chart's frame says with fewer than two points: the history has none in the range,
-/// or is still being collected.
-pub(crate) fn chart_empty_text(has_history: bool, window_empty: bool, range: Range) -> String {
-    if has_history && window_empty {
-        format!("No samples {}", range.phrase(None))
-    } else {
-        "Collecting samples… updates every 30 s".to_owned()
-    }
-}
-
 /// The Grafana line's sentence.
 pub(crate) fn grafana_line_text(has_url: bool) -> &'static str {
     if has_url {
@@ -711,17 +699,8 @@ pub fn Dashboard() -> impl IntoView {
         </Show>
     };
 
-    // The window slides with the clock, so it is recomputed every second.
     let range = RwSignal::new(Range::default());
     let series = ask_for_series_while_shown(state, range);
-    let window = Memo::new(move |_| {
-        let now = state.now.get();
-        let span = range.get().span();
-        state
-            .node()
-            .history
-            .with(|history| history.window(span, now).to_vec())
-    });
     let latest = Memo::new(move |_| {
         state.node().stats.with(|stats| {
             state
@@ -751,7 +730,6 @@ pub fn Dashboard() -> impl IntoView {
         state,
         range,
         series,
-        window,
         latest,
         verdict,
         metrics,
@@ -773,13 +751,7 @@ pub fn Dashboard() -> impl IntoView {
     let empty = move |kind: SeriesKind| {
         Signal::derive(move || {
             let range = range.get();
-            series.with(|series| {
-                chart_empty_text(
-                    series.has_points(kind),
-                    !series.drawn_in(kind, range),
-                    range,
-                )
-            })
+            series.with(|series| series.empty_text(&[kind], false, range, "Collecting samples"))
         })
     };
     let at_tip_note = Signal::derive(move || {
@@ -1799,18 +1771,15 @@ mod tests {
 
     #[test]
     fn frame_texts() {
+        // The resources card's tests cover the three cases of `DashSeries::empty_text`.
         assert_eq!(
-            chart_empty_text(false, true, Range::Hour1),
+            DashSeries::new("zebrad-mainnet", Span::H1).empty_text(
+                &[SeriesKind::Behind],
+                false,
+                Range::Hour1,
+                "Collecting samples"
+            ),
             "Collecting samples… updates every 30 s"
-        );
-        assert_eq!(
-            chart_empty_text(true, true, Range::Min15),
-            "No samples in the last 15 min"
-        );
-        assert_eq!(
-            chart_empty_text(true, false, Range::Hour1),
-            "Collecting samples… updates every 30 s",
-            "one point in the window is still collecting"
         );
         assert!(grafana_line_text(true).contains("Grafana tab"));
         assert!(grafana_line_text(false).starts_with("Grafana is optional"));

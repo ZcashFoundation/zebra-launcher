@@ -2190,8 +2190,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      under. Each chart's empty frame has its own text (`resource_chart_empty_text`): "CPU
      not available" when the newest sample has no CPU and the chart no computer line, "The
      system does not report disk I/O" ("I/O" on Windows) when it has neither I/O counter,
-     as the tiles above say; otherwise "Measuring… every 5 s" (`chart_empty_text` in
-     `resources.rs`, beside the dashboard's own). One text for the three, read from the
+     as the tiles above say; otherwise "Measuring… every 5 s" (now `DashSeries::empty_text`,
+     shared with the dashboard's charts). One text for the three, read from the
      Memory chart, left the Disk chart "Measuring…" for good under `?unreadable`.
    - `MachineHistory` keeps every sample whole for 4 h; a sample published again with the
      same time replaces the newest. `busy_cores(span, now)` is the mean of the samples'

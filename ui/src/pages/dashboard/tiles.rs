@@ -299,10 +299,12 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
             series.spark(kind, range)
         })
     };
-    // The mempool has no stored series: the page's own samples in the range.
-    let mempool_spark = Signal::derive(move || {
-        dash.window.with(|window| {
-            downsample(window, MAX_POINTS)
+    // The mempool has no stored series: the page's own samples in the range. A memo, so the
+    // sparkline is drawn again only when they change, not with every second of the clock.
+    let mempool_spark = Memo::new(move |_| {
+        let (span, now) = (dash.span(), state.now.get());
+        state.node().history.with(|history| {
+            downsample(history.window(span, now), MAX_POINTS)
                 .iter()
                 // A count of transactions is far below 2^53, exact in an f64.
                 .map(|s| s.get(Field::Mempool) as f64)

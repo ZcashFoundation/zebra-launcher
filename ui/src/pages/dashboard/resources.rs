@@ -314,23 +314,10 @@ impl ChartKind {
     }
 }
 
-/// What a chart's frame says with fewer than two points: the history has slid past the
-/// range, or the samples are still coming.
-pub fn chart_empty_text(has_history: bool, window_empty: bool, range: Range) -> String {
-    if has_history && window_empty {
-        format!("No samples {}", range.phrase(None))
-    } else {
-        "Measuring… updates every 30 s".to_owned()
-    }
-}
-
 /// What one of the card's charts says while it has fewer than two points to draw: that the
 /// system does not report what it plots (the newest sample has no CPU figure and the chart no
-/// computer line either, or no I/O counters at all), and otherwise [`chart_empty_text`] of the
-/// chart's node lines in the stored `series`. They have no samples in the range only once an
-/// answer brought them and none has a drawn point there, while the node has no `live` run:
-/// a live run's rows are on their way (its first rate is a gap, and the Dashboard asks again
-/// every 30 s), so it is still measuring.
+/// computer line either, or no I/O counters at all), and otherwise what the chart's node lines
+/// in the stored `series` say ([`DashSeries::empty_text`]), "Measuring" while they come.
 pub fn resource_chart_empty_text(
     kind: ChartKind,
     latest: Option<&NodeResources>,
@@ -354,15 +341,13 @@ pub fn resource_chart_empty_text(
             }
         }
         _ => {
-            let node = || {
-                kind.lines()
-                    .into_iter()
-                    .filter(|line| line.of == Of::Node)
-                    .map(|line| line.kind)
-            };
-            let has_history = !live && node().any(|kind| series.has_points(kind));
-            let window_empty = !node().any(|kind| series.drawn_in(kind, range));
-            chart_empty_text(has_history, window_empty, range)
+            let node: Vec<SeriesKind> = kind
+                .lines()
+                .into_iter()
+                .filter(|line| line.of == Of::Node)
+                .map(|line| line.kind)
+                .collect();
+            series.empty_text(&node, live, range, "Measuring")
         }
     }
 }
@@ -1160,27 +1145,6 @@ mod tests {
     }
 
     #[test]
-    fn chart_frames_say_why_they_are_empty() {
-        assert_eq!(
-            chart_empty_text(false, true, Range::Hour1),
-            "Measuring… updates every 30 s"
-        );
-        assert_eq!(
-            chart_empty_text(true, true, Range::Min15),
-            "No samples in the last 15 min"
-        );
-        assert_eq!(
-            chart_empty_text(true, false, Range::Hour1),
-            "Measuring… updates every 30 s",
-            "one point in the range is still measuring"
-        );
-        assert_eq!(
-            io_chart_subtitle(Platform::Windows),
-            "Read and written per second: files, network and devices"
-        );
-    }
-
-    #[test]
     fn a_chart_of_what_the_system_does_not_report_says_so() {
         let sample = NodeResources {
             run: 1,
@@ -1217,6 +1181,10 @@ mod tests {
         assert_eq!(
             text(ChartKind::Io, &windows, &empty),
             "The system does not report I/O"
+        );
+        assert_eq!(
+            io_chart_subtitle(Platform::Windows),
+            "Read and written per second: files, network and devices"
         );
         // No CPU and no computer line: nothing will come.
         assert_eq!(text(ChartKind::Cpu, &sample, &empty), "CPU not available");

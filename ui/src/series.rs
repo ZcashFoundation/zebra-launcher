@@ -162,15 +162,11 @@ impl DashSeries {
         self.version
     }
 
-    /// Whether these are the series of `node` over `span`, which answers asked for them fit.
-    pub fn is_for(&self, node: &str, span: Span) -> bool {
-        self.node == node && self.span == span
-    }
-
     /// Starts over for `node` over `span`, unless these are its series already: another node's
-    /// or span's points are not these. Says whether it started over.
+    /// or span's points are not these, and answers asked for them do not fit. Says whether it
+    /// started over.
     pub fn follow(&mut self, node: &str, span: Span) -> bool {
-        if self.is_for(node, span) {
+        if self.node == node && self.span == span {
             return false;
         }
         let version = self.version.wrapping_add(1);
@@ -305,16 +301,36 @@ impl DashSeries {
     }
 
     /// Whether the node's series of `kind` has a point in the span, drawn or a gap.
-    pub fn has_points(&self, kind: SeriesKind) -> bool {
+    fn has_points(&self, kind: SeriesKind) -> bool {
         self.kind(kind)
             .is_some_and(|known| !known.points(&self.node).is_empty())
     }
 
     /// Whether the node's series of `kind` has a drawn point in `range`.
-    pub fn drawn_in(&self, kind: SeriesKind, range: Range) -> bool {
+    fn drawn_in(&self, kind: SeriesKind, range: Range) -> bool {
         self.window(kind, &self.node, range)
             .iter()
             .any(|(_, y)| y.is_some())
+    }
+
+    /// What a chart of the node's series of `kinds` says while it has fewer than two points to
+    /// draw: that there are none in `range`, once an answer brought some and none is drawn
+    /// there while the node has no `live` run; otherwise that they are still `coming` (a live
+    /// run's rows are on their way: its first rate is a gap, and the Dashboard asks again
+    /// every 30 s).
+    pub fn empty_text(
+        &self,
+        kinds: &[SeriesKind],
+        live: bool,
+        range: Range,
+        coming: &str,
+    ) -> String {
+        let has_history = !live && kinds.iter().any(|&kind| self.has_points(kind));
+        if has_history && !kinds.iter().any(|&kind| self.drawn_in(kind, range)) {
+            format!("No samples {}", range.phrase(None))
+        } else {
+            format!("{coming}… updates every 30 s")
+        }
     }
 
     /// A chart of `lines` over `range`: one time axis, the times of every line's points from
