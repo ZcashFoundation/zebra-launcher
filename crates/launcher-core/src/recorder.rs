@@ -45,6 +45,7 @@ use crate::{
 mod series;
 pub mod store;
 
+pub use launcher_types::history::{MACHINE, ZEAL};
 pub use series::{CLOSE_AFTER, RING_ROWS};
 use series::{Closed, MachineSeries, NodeSeries, NodeView, ZealSeries, unix};
 use store::SeriesFiles;
@@ -78,12 +79,6 @@ pub const FORGET_WAIT: Duration = Duration::from_secs(10);
 
 /// How long [`RecorderHandle::series`] waits for the Recorder.
 pub const SERIES_WAIT: Duration = Duration::from_secs(10);
-
-/// The name of Zeal's own series in [`Latest`] and [`RecorderHandle::series`].
-pub const ZEAL: &str = "zeal";
-
-/// The name of the computer's series in [`Latest`] and [`RecorderHandle::series`].
-pub const MACHINE: &str = "machine";
 
 /// What a chart's legend calls Zeal's series.
 const ZEAL_LABEL: &str = "Zeal";

@@ -69,7 +69,7 @@ use std::{
 use launcher_types::{
     MAX_MEMBERS, MachineResources, MemoryPressure, Network, NodeId, NodeKind, NodeResources,
     NodeStats, NodeTick, Phase, Platform, ProcessUsage, Status, Tick, VolumeUsage,
-    history::{Row, Series, SeriesKind, SeriesReply, Span, series_from_rows},
+    history::{MACHINE, Row, Series, SeriesKind, SeriesReply, Span, series_from_rows},
 };
 use leptos::prelude::*;
 
@@ -1063,8 +1063,7 @@ pub(super) const ROW_INTERVAL: Duration = Duration::from_secs(10);
 /// The rows the mock keeps of each series: 6 h of them, the backend's ring.
 const HISTORY_ROWS: usize = 2_160;
 
-/// The computer's series, by the backend's name and label.
-const MACHINE: &str = "machine";
+/// The computer's series' label, as the backend's.
 const MACHINE_LABEL: &str = "Whole computer";
 
 /// `at` in Unix seconds; 0 before the epoch.

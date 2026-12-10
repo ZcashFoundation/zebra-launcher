@@ -12,16 +12,13 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use launcher_types::history::{SeriesKind, SeriesReply, Span};
+use launcher_types::history::{MACHINE, SeriesKind, SeriesReply, Span};
 use leptos::prelude::*;
 
 use crate::charts::{ChartData, MAX_POINTS, Range, Series, downsample};
 
 /// How often the Dashboard asks for its series again while it is on screen.
 pub const SERIES_INTERVAL: Duration = Duration::from_secs(30);
-
-/// The computer's series, as `get_series` names it.
-pub const MACHINE: &str = "machine";
 
 /// The seconds between the rows the backend takes. A span read at this step reads rows that
 /// never change once taken; a coarser tier's newest row stands for its step until the step ends.
@@ -247,7 +244,7 @@ impl DashSeries {
                         points.retain(|(x, _)| *x <= since);
                         // A value's gap halfway to a row read again here is the answer's to
                         // give: it comes first in it when that row is still not joined.
-                        if !is_rate(kind) && points.last().is_some_and(|(_, y)| y.is_none()) {
+                        if !kind.is_rate() && points.last().is_some_and(|(_, y)| y.is_none()) {
                             points.pop();
                         }
                         points.extend(series.points);
@@ -396,19 +393,6 @@ impl DashSeries {
             by: last - first,
         })
     }
-}
-
-/// Whether `kind` is a rate, whose points sit at their rows' times; a value's gap can sit
-/// halfway between two rows.
-fn is_rate(kind: SeriesKind) -> bool {
-    matches!(
-        kind,
-        SeriesKind::CpuCores
-            | SeriesKind::ReadRate
-            | SeriesKind::WriteRate
-            | SeriesKind::NetInRate
-            | SeriesKind::NetOutRate
-    )
 }
 
 /// The value of a line through `points` (oldest first) at `x`: its point's there, else where

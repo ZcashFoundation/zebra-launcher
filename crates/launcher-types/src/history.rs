@@ -124,10 +124,22 @@ pub enum SeriesKind {
     WrittenByHeight,
 }
 
+/// The name of Zeal's own series in the Recorder's rows and in `get_series`.
+pub const ZEAL: &str = "zeal";
+
+/// The name of the computer's series in the Recorder's rows and in `get_series`.
+pub const MACHINE: &str = "machine";
+
 impl SeriesKind {
     /// Whether the series' x is the height; otherwise it is the time, in Unix seconds.
     pub fn x_is_height(self) -> bool {
         matches!(self, Self::CpuByHeight | Self::WrittenByHeight)
+    }
+
+    /// Whether the kind is a rate, whose points sit at their rows' times; a value's gap can
+    /// sit halfway between two rows.
+    pub fn is_rate(self) -> bool {
+        matches!(self.read(), Read::Rate(_))
     }
 }
 
@@ -856,13 +868,6 @@ mod tests {
             SeriesKind::CpuByHeight,
             SeriesKind::WrittenByHeight,
         ];
-        let rates = [
-            SeriesKind::CpuCores,
-            SeriesKind::ReadRate,
-            SeriesKind::WriteRate,
-            SeriesKind::NetInRate,
-            SeriesKind::NetOutRate,
-        ];
         let mut rng = SplitMix64(0x5EED_0002);
         for _ in 0..30 {
             // Rows a stored file could hold: clock steps both ways, holes, restarts, counters
@@ -936,7 +941,7 @@ mod tests {
                         assert!(x.is_finite(), "{kind:?}: x {x}");
                         if let Some(y) = y {
                             assert!(y.is_finite(), "{kind:?}: y {y}");
-                            if rates.contains(&kind) {
+                            if kind.is_rate() {
                                 assert!(y >= 0.0, "{kind:?}: y {y}");
                             }
                         }
