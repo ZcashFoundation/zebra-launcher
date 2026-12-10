@@ -398,7 +398,11 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         Some(sample) if !running.get() => last_seen_text(sample.at, state.now.get()),
         Some(sample) => {
             let (delta, over) = delta(Field::Peers);
-            peers_detail(sample.peer_split(), delta, &over)
+            let split = state
+                .node()
+                .history
+                .with(|history| history.peer_split_at(sample.at));
+            peers_detail(split, delta, &over)
         }
         None => "—".to_owned(),
     });

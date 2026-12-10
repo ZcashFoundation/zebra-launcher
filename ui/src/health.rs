@@ -1260,7 +1260,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
             lines.push(format!("Sync: {}", parts.join(" · ")));
 
             let mut peers = vec![peers_text(sample.peers)];
-            if let Some((inbound, outbound)) = sample.peer_split() {
+            if let Some((inbound, outbound)) = input.history.peer_split_at(sample.at) {
                 peers.push(format!("{outbound} outbound · {inbound} inbound"));
             }
             if let Some(ready) = facts.ready_peers() {

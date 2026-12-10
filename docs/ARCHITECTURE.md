@@ -887,7 +887,7 @@ gaps, and a memo compared by value would tell its readers it changed every time 
 Besides, the UI keeps four histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
 monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
-was asked for (up to 4 h of the Dashboard's asks every 15 s; a sample takes the counts of the
+was asked for (up to 4 h of the Dashboard's asks every 15 s; a time reads the counts of the
 newest list at most 30 s before it). It answers, over a window, the block rate, the ETA to
 the tip, the last height change and how long the peer count has been low, and whether the
 lists of the current run cover the last 15 minutes without an inbound peer: lists at most

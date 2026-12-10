@@ -1245,14 +1245,14 @@ mod tests {
             let mut a_still = pin!(asks.ask(a, api.call(), at(13)));
             assert_eq!(poll(a_still.as_mut()), Poll::Ready(None));
             assert_eq!(api.count(), 2);
-            // A sample filed while A's ask was out takes the list's counts once it lands: the
+            // A sample filed while A's ask was out reads the list's counts once it lands: the
             // list is as of the ask, 10 s, not the landing.
             a.record_stats(Some(node_stats(20)));
             api.answer(0, Ok(Some(peer_list(2, 6))));
             assert_eq!(poll(a_slow.as_mut()), Poll::Ready(None));
             assert_eq!(
                 a.history
-                    .with_untracked(|history| history.latest().and_then(Sample::peer_split)),
+                    .with_untracked(|history| history.peer_split_at(at(20))),
                 Some((2, 6))
             );
             // Free again: A's next ask goes out.

@@ -939,7 +939,7 @@ mod tests {
             node.record_stats(Some(stats(10, 100)));
             assert_eq!(
                 node.history
-                    .with_untracked(|h| h.latest().and_then(|s| s.peer_split())),
+                    .with_untracked(|h| h.latest().and_then(|s| h.peer_split_at(s.at))),
                 Some((1, 2)),
                 "the sample after the list takes its counts"
             );
