@@ -44,13 +44,6 @@ const DAY_SECS: u64 = 86_400;
 /// The seconds the ring spans.
 const RING_SECS: u64 = 6 * 3_600;
 
-/// How much of the newest 10 s files a series reads at its start to fill its ring: more than
-/// 6 h of rows, at about 200 B each.
-const RING_TAIL: u64 = 768 * 1024;
-
-/// How much of the newest 10-minute files a series reads at its start to fill its day ring.
-const DAY_TAIL: u64 = 64 * 1024;
-
 /// Unix seconds of `at`; 0 before the epoch.
 pub(crate) fn unix(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH)
@@ -152,17 +145,16 @@ impl Series {
 
     /// Fills the rings from the stored rows of the last 6 h and the last day.
     fn fill(&mut self, now: u64) {
-        let read = |tier, since, tail| {
-            store::recent_rows(&self.files.dir, tier, since, tail).unwrap_or_else(|err| {
+        let read = |tier, since| {
+            store::rows_back_to(&self.files.dir, tier, since, now).unwrap_or_else(|err| {
                 tracing::debug!(%err, series = %self.name, "could not read the stored rows");
                 Vec::new()
             })
         };
-        let ring = read(Tier::TenSeconds, now.saturating_sub(RING_SECS), RING_TAIL);
+        let ring = read(Tier::TenSeconds, now.saturating_sub(RING_SECS));
         let day = read(
             Tier::TenMinutes,
             now.saturating_sub(DAY_SECS + Tier::TenMinutes.step_secs()),
-            DAY_TAIL,
         );
         for row in ring {
             push_ring(&mut self.ring, row);

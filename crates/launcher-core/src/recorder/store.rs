@@ -62,9 +62,6 @@ pub const RUNS_KEPT_SECS: u64 = 730 * DAY_SECS;
 
 const DAY_SECS: u64 = 86_400;
 
-/// How much of a file's end is read for its last row: many rows' worth.
-const TAIL_BYTES: u64 = 64 * 1024;
-
 /// The coarse tiers, in the order of `SeriesStore::open_rows`.
 const COARSE: [Tier; 2] = [Tier::Minute, Tier::TenMinutes];
 
@@ -784,60 +781,6 @@ pub fn read_rows(path: &Path) -> io::Result<Vec<Row>> {
     read_jsonl(path)
 }
 
-/// The whole lines among the last `tail` bytes of `path`, and whether they are the whole file.
-fn tail_lines(path: &Path, tail: u64) -> io::Result<(Vec<Vec<u8>>, bool)> {
-    let mut file = File::open(path)?;
-    let start = file.metadata()?.len().saturating_sub(tail);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(tail).read_to_end(&mut bytes)?;
-    let mut lines: Vec<Vec<u8>> = bytes
-        .split(|byte| *byte == b'\n')
-        .map(<[u8]>::to_vec)
-        .collect();
-    if start > 0 {
-        // The tail starts inside a line.
-        lines.remove(0);
-    }
-    Ok((lines, start == 0))
-}
-
-/// The last line of `path` that parses as a `T`, read from the file's end.
-fn last_jsonl<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
-    let (lines, _) = tail_lines(path, TAIL_BYTES)?;
-    Ok(lines
-        .iter()
-        .rev()
-        .find_map(|line| serde_json::from_slice(line).ok()))
-}
-
-/// The rows of a tier in `dir` taken at `since` or later, in the order they were stored. They
-/// are read from the ends of the tier's two newest files, at most `tail` bytes of each, so a
-/// row older than those bytes reach is left out: pick `tail` to hold the span asked for.
-pub fn recent_rows(dir: &Path, tier: Tier, since: u64, tail: u64) -> io::Result<Vec<Row>> {
-    let mut rows: Vec<Row> = Vec::new();
-    for path in tier_files(dir, tier)?.into_iter().rev().take(2) {
-        let (lines, whole) = match tail_lines(&path, tail) {
-            Ok(read) => read,
-            // Pruned since the listing.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        let mut older: Vec<Row> = lines
-            .iter()
-            .filter_map(|line| serde_json::from_slice(line).ok())
-            .collect();
-        let reached = !whole || older.first().is_some_and(|row| row.t <= since);
-        older.append(&mut rows);
-        rows = older;
-        if reached {
-            break;
-        }
-    }
-    rows.retain(|row| row.t >= since);
-    Ok(rows)
-}
-
 /// The rows of a tier in `dir` that a chart from `from` on reads, in the order they were
 /// stored: counting back from the newest, every row until the first taken before `from`,
 /// which is left out. Rows from before that one are older, or were taken before a backward
@@ -846,8 +789,7 @@ pub fn recent_rows(dir: &Path, tier: Tier, since: u64, tail: u64) -> io::Result<
 ///
 /// Each file is read from its end, a chunk at a time ([`FIRST_CHUNK`], doubling up to
 /// [`MAX_CHUNK`]), so a chart that refreshes with a recent `from` reads a few lines, not the
-/// month's or the year's file. A line before `from` is told by the time it starts with
-/// ([`leading_t`]), unparsed. A file of a period after `until`'s holds only rows taken after
+/// month's or the year's file. A file of a period after `until`'s holds only rows taken after
 /// it, before a backward step of the clock, and is not read; nor is one of a period before
 /// `from`'s, whose rows are all older.
 pub fn rows_back_to(dir: &Path, tier: Tier, from: u64, until: u64) -> io::Result<Vec<Row>> {
@@ -875,7 +817,7 @@ fn read_back_to(dir: &Path, tier: Tier, from: u64, until: u64) -> io::Result<(Ve
         if name.is_some_and(|name| name < first.as_str()) {
             break;
         }
-        match read_file_back(&path, from, &mut newest_first) {
+        match read_file_back(&path, from, &mut newest_first, usize::MAX) {
             Ok((reached, bytes)) => {
                 read = read.saturating_add(bytes);
                 if reached {
@@ -892,9 +834,14 @@ fn read_back_to(dir: &Path, tier: Tier, from: u64, until: u64) -> io::Result<(Ve
 }
 
 /// Reads `path` back from its end, a chunk at a time, and pushes onto `rows` (newest first)
-/// each row until one taken before `from`. Whether it found one, and the bytes it read. A line
-/// that does not parse, such as a torn last line, is skipped.
-fn read_file_back(path: &Path, from: u64, rows: &mut Vec<Row>) -> io::Result<(bool, u64)> {
+/// each row until one taken before `from`, or until `rows` holds `max`. Whether it stopped so,
+/// and the bytes it read. A line that does not parse, such as a torn last line, is skipped.
+fn read_file_back(
+    path: &Path,
+    from: u64,
+    rows: &mut Vec<Row>,
+    max: usize,
+) -> io::Result<(bool, u64)> {
     let mut file = File::open(path)?;
     let mut end = file.metadata()?.len();
     let mut chunk = FIRST_CHUNK;
@@ -917,12 +864,14 @@ fn read_file_back(path: &Path, from: u64, rows: &mut Vec<Row>) -> io::Result<(bo
             None => (bytes.len(), bytes.len()),
         };
         for line in bytes[lines..].rsplit(|byte| *byte == b'\n') {
-            if leading_t(line).is_some_and(|t| t < from) {
-                return Ok((true, read));
-            }
             match serde_json::from_slice::<Row>(line) {
                 Ok(row) if row.t < from => return Ok((true, read)),
-                Ok(row) => rows.push(row),
+                Ok(row) => {
+                    rows.push(row);
+                    if rows.len() >= max {
+                        return Ok((true, read));
+                    }
+                }
                 Err(_) => {}
             }
         }
@@ -931,14 +880,6 @@ fn read_file_back(path: &Path, from: u64, rows: &mut Vec<Row>) -> io::Result<(bo
         chunk = chunk.saturating_mul(2).min(MAX_CHUNK);
     }
     Ok((false, read))
-}
-
-/// When the row on `line` was taken, read from the line's start, `{"t":<seconds>,`: a row is
-/// written with that key first. `None` for a line that does not start so.
-fn leading_t(line: &[u8]) -> Option<u64> {
-    let digits = line.strip_prefix(br#"{"t":"#)?;
-    let end = digits.iter().position(|byte| !byte.is_ascii_digit())?;
-    std::str::from_utf8(&digits[..end]).ok()?.parse().ok()
 }
 
 /// A tier's files in `dir`, oldest first; a missing folder has none.
@@ -966,8 +907,10 @@ pub fn tier_files(dir: &Path, tier: Tier) -> io::Result<Vec<PathBuf>> {
 
 /// The newest row of a tier in `dir`: the last whole row of its newest file that has one.
 pub fn newest_row(dir: &Path, tier: Tier) -> io::Result<Option<Row>> {
+    let mut rows = Vec::new();
     for path in tier_files(dir, tier)?.into_iter().rev() {
-        if let Some(row) = last_jsonl(&path)? {
+        read_file_back(&path, 0, &mut rows, 1)?;
+        if let Some(row) = rows.pop() {
             return Ok(Some(row));
         }
     }
@@ -1205,35 +1148,17 @@ mod tests {
     }
 
     /// `rows_back_to` counts back from the newest row of the files of periods up to `until`'s,
-    /// and stops at the first row taken before `from`, told by its line's start, which is how
-    /// every row is written; a line written otherwise is parsed, and a torn one skipped.
+    /// and stops at the first row taken before `from`; a torn line is skipped.
     #[test]
     fn rows_back_to_stops_at_the_first_row_before_from() {
-        let line = json_line(&row(NEW_YEARS_EVE));
-        assert_eq!(leading_t(&line), Some(NEW_YEARS_EVE));
-        assert_eq!(leading_t(br#"{"up":true,"t":5}"#), None);
-        assert_eq!(leading_t(br#"{"t":}"#), None);
-
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path();
-        let reordered = |row: &Row| {
-            let mut value = serde_json::to_value(row).expect("a row serializes");
-            let t = value
-                .as_object_mut()
-                .and_then(|object| object.remove("t"))
-                .expect("a row has a time");
-            value["t"] = t;
-            let mut line = serde_json::to_vec(&value).expect("a row serializes");
-            line.push(b'\n');
-            line
-        };
-        // Last year's file; this year's, with a row whose time is written last and a torn row;
-        // and next year's.
+        // Last year's file; this year's, with a torn row; and next year's.
         let old = row(NEW_YEARS_EVE - 400 * DAY_SECS);
         let (before, after) = (row(NEW_YEARS_EVE - 600), row(NEW_YEARS_EVE));
         let new_year = row(NEW_YEARS_EVE + 600);
         let mut this_year = json_line(&before);
-        this_year.extend(reordered(&after));
+        this_year.extend(json_line(&after));
         this_year.extend(b"{\"t\":1798761600,\"up\":tr\n");
         for (t, lines) in [
             (old.t, json_line(&old)),
