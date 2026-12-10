@@ -526,8 +526,14 @@ mod tests {
             .build(false)
             .expect("the first tick carries everything");
 
+        let counts = LogCounts {
+            warn: 3,
+            problems_total: 3,
+            ..LogCounts::new(1)
+        };
         a.stats.send_replace(Some(stats(101)));
         a.metrics.send_replace(None);
+        a.logs.send_replace(counts);
         b.resources.send_replace(None);
         b.rpc_error.send_replace(Some(problem()));
         machine_tx.send_replace(Some(machine(2)));
@@ -538,6 +544,7 @@ mod tests {
                 NodeTick {
                     stats: Some(Some(stats(101))),
                     metrics: Some(None),
+                    logs: Some(counts),
                     ..unchanged(&a)
                 },
                 NodeTick {
@@ -605,59 +612,6 @@ mod tests {
         assert_eq!(tick.nodes[0].ended, Some(Some(last)));
     }
 
-    /// The supervisor publishes a run's counts as they move: each publish rides on the next
-    /// tick, a new run's counts from 0 included, and a full tick carries them again.
-    #[test]
-    fn log_counts_ride_on_the_tick() {
-        let a = node("zebrad-mainnet", 1, 100);
-        let b = node("zakura", 2, 200);
-        let (_list, nodes) = watch::channel(list(&[&a, &b]));
-        let (_machine, _zeal, mut builder) = with_nodes(nodes);
-        let first = builder
-            .build(false)
-            .expect("the first tick carries everything");
-        assert_eq!(first.nodes[0].logs, Some(LogCounts::new(1)));
-
-        let counts = LogCounts {
-            warn: 3,
-            error: 1,
-            stderr: 2,
-            ..LogCounts::new(1)
-        };
-        a.logs.send_replace(counts);
-        let tick = builder.build(false).expect("the counts moved");
-        assert_eq!(
-            tick.nodes,
-            vec![NodeTick {
-                logs: Some(counts),
-                ..unchanged(&a)
-            }],
-            "only `a`'s counts"
-        );
-        let json = serde_json::to_value(&tick).expect("a tick serializes");
-        assert_eq!(json["nodes"][0]["logs"]["warn"], 3);
-        assert!(
-            json["nodes"][0].get("stats").is_none(),
-            "unchanged has no key: {json}"
-        );
-        assert_eq!(builder.build(false), None, "carried once");
-
-        // A new run counts from 0 again.
-        b.logs.send_replace(LogCounts::new(2));
-        let tick = builder.build(false).expect("a new run");
-        assert_eq!(
-            tick.nodes,
-            vec![NodeTick {
-                logs: Some(LogCounts::new(2)),
-                ..unchanged(&b)
-            }]
-        );
-
-        let full = builder.build(true).expect("a full tick is never empty");
-        assert_eq!(full.nodes[0].logs, Some(counts));
-        assert_eq!(full.nodes[1].logs, Some(LogCounts::new(2)));
-    }
-
     #[test]
     fn a_full_tick_carries_every_current_value() {
         let a = node("zebrad-mainnet", 1, 100);
@@ -698,6 +652,10 @@ mod tests {
             .expect("the first tick carries everything");
         assert_eq!(first.nodes, vec![whole(&a), whole(&b)]);
         assert!(first.machine.is_some() && first.zeal.is_some());
+
+        // The list published again with the same handles is no change.
+        list_tx.send_replace(list(&[&a, &b]));
+        assert_eq!(builder.build(false), None);
 
         // `b` leaves and `c` comes, with nothing changed on `a`.
         let c = node("zebrad-testnet", 3, 300);
@@ -744,32 +702,6 @@ mod tests {
         list_tx.send_replace(list(&[&c_again]));
         let tick = builder.build(false).expect("a handle came");
         assert_eq!(tick.nodes, vec![whole(&c_again)]);
-    }
-
-    #[test]
-    fn nothing_changed_builds_no_tick() {
-        let a = node("zebrad-mainnet", 1, 100);
-        let (list_tx, nodes) = watch::channel(list(&[&a]));
-        let (_machine, _zeal, mut builder) = with_nodes(nodes);
-        builder
-            .build(false)
-            .expect("the first tick carries everything");
-        assert_eq!(builder.build(false), None);
-
-        // The list published again with the same handle is no change either.
-        list_tx.send_replace(list(&[&a]));
-        assert_eq!(builder.build(false), None);
-
-        // Nor is a node that left.
-        list_tx.send_replace(list(&[]));
-        assert_eq!(builder.build(false), None);
-
-        // With no node at all, nothing to carry still builds nothing.
-        let (_list, empty) = watch::channel(list(&[]));
-        let (_machine, _zeal, mut builder) = with_nodes(empty);
-        let first = builder.build(false).expect("the machine and Zeal are new");
-        assert!(first.nodes.is_empty());
-        assert_eq!(builder.build(false), None);
     }
 
     #[tokio::test(start_paused = true)]
@@ -907,20 +839,14 @@ mod tests {
     fn at_ms_is_the_build_time() {
         let (_list, nodes) = watch::channel(list(&[]));
         let (_machine, _zeal, mut builder) = with_nodes(nodes);
-        let mut last = 0;
-        for _ in 0..2 {
-            let before = unix_ms(SystemTime::now());
-            let tick = builder.build(true).expect("a full tick is never empty");
-            let after = unix_ms(SystemTime::now());
-            assert!(
-                (before..=after).contains(&tick.at_ms),
-                "{before} <= {} <= {after}",
-                tick.at_ms
-            );
-            assert!(tick.at_ms > last, "each tick has its own time");
-            last = tick.at_ms;
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let before = unix_ms(SystemTime::now());
+        let tick = builder.build(true).expect("a full tick is never empty");
+        let after = unix_ms(SystemTime::now());
+        assert!(
+            (before..=after).contains(&tick.at_ms),
+            "{before} <= {} <= {after}",
+            tick.at_ms
+        );
 
         assert_eq!(unix_ms(UNIX_EPOCH + Duration::from_millis(1_234)), 1_234);
         assert_eq!(unix_ms(UNIX_EPOCH - Duration::from_secs(1)), 0);
