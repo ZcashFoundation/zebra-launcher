@@ -69,18 +69,15 @@ pub struct Insights {
     /// The time of the last timestamped line. Continuation lines and stderr lines carry no
     /// timestamp and take it, since they follow the line they belong to.
     last_at: Option<SystemTime>,
-    unseen_problems: u32,
-    /// Lines were left out since [`Insights::mark_seen`]: a gap marker, or a `seq` that jumps
-    /// past the line after the last one taken in, or, for the first line taken in, past the
-    /// supervisor's first. So `unseen_problems` may miss some.
-    missed_unseen: bool,
     /// Oldest first, consecutive minutes, at most [`BUCKETS_KEPT`].
     buckets: VecDeque<MinuteBucket>,
     /// The minutes whose lines were left out ([`MinuteBucket::unknown`]), as inclusive ranges
     /// of epoch minutes, oldest first, at most [`UNKNOWN_KEPT`].
     unknown_minutes: VecDeque<(u64, u64)>,
     /// Lines were left out after the one taken in at this time (`Some(None)`: before the first
-    /// line taken in): the minutes from it to the next timestamped line are unknown.
+    /// line taken in): the minutes from it to the next timestamped line are unknown. Left out:
+    /// a gap marker, or a `seq` that jumps past the line after the last one taken in, or, for
+    /// the first line taken in, past the supervisor's first.
     left_out_after: Option<Option<SystemTime>>,
     problems: Vec<Problem>,
     sync: Option<SyncSnapshot>,
@@ -460,7 +457,6 @@ impl Insights {
             if line.is_gap_marker()
                 || line.seq > self.last_seq.map_or(0, |seen| seen.saturating_add(1))
             {
-                self.missed_unseen = true;
                 self.left_out_after.get_or_insert(self.last_at);
             }
             self.last_seq = Some(line.seq);
@@ -557,7 +553,6 @@ impl Insights {
         let Some(level) = ProblemLevel::of(line) else {
             return;
         };
-        self.unseen_problems = self.unseen_problems.saturating_add(1);
         let pattern = pattern_of(&line.message);
         let run_start = self.runs.last().map(|run| run.started_at);
         if let Some(problem) = self.problems.iter_mut().find(|p| p.pattern == pattern) {
@@ -877,24 +872,6 @@ impl Insights {
             }
         }
         self.reach(Milestone::FirstProgress, at);
-    }
-
-    /// WARN, ERROR and stderr lines since [`Insights::mark_seen`].
-    pub fn unseen_problems(&self) -> u32 {
-        self.unseen_problems
-    }
-
-    /// Whether lines were left out since [`Insights::mark_seen`] (a gap marker, or lines the
-    /// backend no longer kept when a replay came, the first one included), so that
-    /// [`Insights::unseen_problems`] may miss some of the problems that came meanwhile.
-    pub fn missed_unseen(&self) -> bool {
-        self.missed_unseen
-    }
-
-    /// The user has looked at the problems.
-    pub fn mark_seen(&mut self) {
-        self.unseen_problems = 0;
-        self.missed_unseen = false;
     }
 
     /// Lines per minute for the 60 minutes ending at `now`'s minute, oldest first. A minute
@@ -1341,41 +1318,9 @@ mod tests {
                 })
         };
         assert_eq!(counted(&insights), (1, 1, 2, 1));
-        assert_eq!(insights.unseen_problems(), 3);
-        insights.mark_seen();
-        assert_eq!(insights.unseen_problems(), 0);
         // Older lines arriving late are duplicates too.
         insights.ingest(&[line(2, LogLevel::Info, "x", "late")], now);
         assert_eq!(counted(&insights), (1, 1, 2, 1));
-    }
-
-    #[test]
-    fn lines_left_out_since_the_look_are_noted() {
-        let now = at(T0);
-        // The supervisor's first line leaves nothing out.
-        let mut insights = Insights::default();
-        insights.ingest(&[line(0, LogLevel::Warn, "t", "a")], now);
-        assert!(!insights.missed_unseen());
-        // A first line past it: the ring no longer kept the lines before, logged before the
-        // node was first shown.
-        let mut insights = Insights::default();
-        insights.ingest(&[line(40, LogLevel::Info, "t", "a")], now);
-        assert!(insights.missed_unseen());
-        insights.mark_seen();
-        insights.ingest(&[line(41, LogLevel::Warn, "t", "b")], now);
-        assert!(!insights.missed_unseen());
-        // A replay that starts past the next line: the lines between were not taken in.
-        insights.ingest(&[line(50, LogLevel::Warn, "t", "c")], now);
-        assert!(insights.missed_unseen());
-        assert_eq!(insights.unseen_problems(), 2, "only the lines taken in");
-        insights.mark_seen();
-        assert!(!insights.missed_unseen());
-        // A duplicate is no jump; a gap marker stands for lines left out.
-        insights.ingest(&[line(45, LogLevel::Info, "t", "d")], now);
-        insights.ingest(&[line(51, LogLevel::Info, "t", "e")], now);
-        assert!(!insights.missed_unseen());
-        insights.ingest(&[LogLine::gap_marker(3, 54)], now);
-        assert!(insights.missed_unseen());
     }
 
     #[test]
@@ -1384,7 +1329,6 @@ mod tests {
         insights.ingest(&[LogLine::gap_marker(7, 9)], at(T0));
         assert!(insights.buckets.is_empty());
         assert!(insights.problems(10).is_empty());
-        assert_eq!(insights.unseen_problems(), 0);
         // A launcher note that reads like a marker is an ordinary line.
         insights.ingest(&[launcher(10, "7 lines dropped")], at(T0));
         assert_eq!(
@@ -1439,6 +1383,35 @@ mod tests {
         assert_eq!((minute("18:45").info, minute("18:45").unknown), (1, false));
         // Before the first line taken in, which was the supervisor's first: quiet too.
         assert!(!minute("18:30").unknown);
+
+        // A duplicate is no jump: the next line after it leaves nothing out. A gap marker
+        // stands for lines left out.
+        insights.ingest(
+            &[info(1, "2026-10-23T18:35:30Z")],
+            at("2026-10-23T18:46:01Z"),
+        );
+        insights.ingest(
+            &[info(902, "2026-10-23T18:47:00Z")],
+            at("2026-10-23T18:47:01Z"),
+        );
+        insights.ingest(
+            &[
+                LogLine::gap_marker(3, 905),
+                info(906, "2026-10-23T18:50:00Z"),
+            ],
+            at("2026-10-23T18:50:01Z"),
+        );
+        let activity = insights.activity(at("2026-10-23T18:50:01Z"));
+        let unknown = |hhmm: &str| {
+            let start = at(&format!("2026-10-23T{hhmm}:00Z"));
+            activity
+                .iter()
+                .find(|bucket| bucket.minute_start == start)
+                .expect("the minute is shown")
+                .unknown
+        };
+        assert!(!unknown("18:46"), "after the duplicate");
+        assert!(unknown("18:48") && unknown("18:49"), "in the gap");
 
         // A first replay that starts past the supervisor's first line: unknown before it.
         let mut late = Insights::default();
@@ -1756,7 +1729,6 @@ mod tests {
         );
         assert_eq!(problems[2].level, ProblemLevel::Error);
         assert_eq!(insights.problems(1).len(), 1);
-        assert_eq!(insights.unseen_problems(), 4);
         assert_eq!(
             pick_filter(&problems[1]),
             "dropping stalled peer: exceeded FindBlocks/FindHeaders stall"

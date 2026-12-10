@@ -50,18 +50,6 @@ pub fn short_name(info: &NodeInfo) -> String {
     }
 }
 
-/// What a node item's title says of `count` unseen problems: those in its log, while the UI
-/// streams it (`streamed`), and otherwise the warnings and errors the backend counted since its
-/// Logs page was looked at ([`NodeState::unseen_problems`]).
-fn unseen_words(count: u32, streamed: bool) -> String {
-    match (streamed, count) {
-        (true, 1) => "1 new problem in the log".to_owned(),
-        (true, count) => format!("{count} new problems in the log"),
-        (false, 1) => "1 warning or error since you looked".to_owned(),
-        (false, count) => format!("{count} warnings or errors since you looked"),
-    }
-}
-
 /// A page item's icon: a 16-unit outline in `currentColor`, the only thing the folded rail
 /// shows of the item, so it carries the item's name as its title there.
 fn page_icon(path: &'static str) -> impl IntoView {
@@ -256,12 +244,12 @@ fn NodeItem(node: NodeState) -> impl IntoView {
         if let Some(part) = herd_view::title_part(state.herd_of(network).as_ref(), &id) {
             text.push_str(&format!(" · {part}"));
         }
+        // The warnings and errors since its Logs page was looked at
+        // ([`NodeState::unseen_problems`]).
         match unseen() {
             0 => {}
-            count => {
-                let words = unseen_words(count, node.streams_logs.get());
-                text.push_str(&format!(" · {words}"));
-            }
+            1 => text.push_str(" · 1 warning or error since you looked"),
+            count => text.push_str(&format!(" · {count} warnings or errors since you looked")),
         }
         text
     };
@@ -345,20 +333,6 @@ mod tests {
         // Past either end, the choice wraps.
         assert_eq!(step_network(Testnet, 1), Mainnet);
         assert_eq!(step_network(Mainnet, -1), Testnet);
-    }
-
-    #[test]
-    fn unseen_problems_are_named_by_where_they_were_counted() {
-        assert_eq!(unseen_words(1, true), "1 new problem in the log");
-        assert_eq!(unseen_words(3, true), "3 new problems in the log");
-        assert_eq!(
-            unseen_words(1, false),
-            "1 warning or error since you looked"
-        );
-        assert_eq!(
-            unseen_words(12, false),
-            "12 warnings or errors since you looked"
-        );
     }
 
     #[test]

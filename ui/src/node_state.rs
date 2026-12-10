@@ -70,11 +70,6 @@ pub struct NodeState {
     /// What the log stream says about the node, folded in as batches arrive, and kept while
     /// another node is shown.
     pub insights: RwSignal<Insights>,
-    /// Whether the UI streams the node's log: its Dashboard or Logs page is shown and
-    /// `api::subscribe_logs` answered. Its badge then counts the problems in the streamed
-    /// lines, the backend's counts too once lines were left out, and otherwise the backend's
-    /// counts ([`NodeState::unseen_problems`]).
-    pub streams_logs: RwSignal<bool>,
     /// How many WARN, ERROR and stderr lines the node's current run logged, and the warnings and
     /// errors of all its runs, from the ticks: the backend counts every line, streamed or not.
     pub log_counts: RwSignal<LogCounts>,
@@ -134,7 +129,6 @@ impl NodeState {
             rpc_error: RwSignal::new(None),
             logs: RwSignal::new(LogBuffer::default()),
             insights: RwSignal::new(Insights::default()),
-            streams_logs: RwSignal::new(false),
             log_counts: RwSignal::new(LogCounts::default()),
             log_counts_seen: RwSignal::new(LogCounts::default()),
             history: RwSignal::new(StatsHistory::default()),
@@ -337,20 +331,9 @@ impl NodeState {
     /// where `log_history` starts to fill the gaps its markers stand for, if it has any
     /// ([`gap_start`]). The insights take in only the lines after the last one they took in
     /// ([`Insights::ingest`]), so the replay of a new subscription counts no line twice.
-    /// Problems that arrive while the user is looking at this node's Logs page
-    /// (`on_logs_page`) are seen as they come, at `now`.
-    pub fn record_logs_at(
-        &self,
-        batch: Vec<LogLine>,
-        on_logs_page: bool,
-        now: SystemTime,
-    ) -> Option<u64> {
-        self.insights.update(|insights| {
-            insights.ingest(&batch, now);
-            if on_logs_page {
-                insights.mark_seen();
-            }
-        });
+    pub fn record_logs_at(&self, batch: Vec<LogLine>, now: SystemTime) -> Option<u64> {
+        self.insights
+            .update(|insights| insights.ingest(&batch, now));
         let gap = gap_start(&batch);
         self.logs.update(|logs| logs.merge(batch));
         gap
@@ -365,45 +348,21 @@ impl NodeState {
         }
     }
 
-    /// The count on the node's log badges, tracked: the problems that came since its Logs page
-    /// was looked at. While the UI streams the node's log, its WARN, ERROR and stderr lines as
-    /// the insights count them; otherwise the warnings and errors of the backend's counts
-    /// ([`unseen_since`]). Once the insights left lines out since the look
-    /// ([`Insights::missed_unseen`]: a gap marker, or lines the backend no longer kept when the
-    /// window came back or the node was shown again), the larger of the two, so the problems in
-    /// those lines stay on the badge.
+    /// The count on the node's log badges, tracked: the warnings and errors the backend counted
+    /// since its Logs page was looked at ([`unseen_since`]). The backend counts every line it
+    /// records, streamed or not, so lines the stream left out (a gap marker, a replay past what
+    /// the ring kept) lose none.
     pub fn unseen_problems(&self) -> u32 {
-        let backend = || {
-            let counts = self.log_counts.get();
-            self.log_counts_seen
-                .with(|seen| unseen_since(counts, *seen))
-        };
-        if !self.streams_logs.get() {
-            return backend();
-        }
-        let (streamed, missed) = self
-            .insights
-            .with(|insights| (insights.unseen_problems(), insights.missed_unseen()));
-        if missed {
-            streamed.max(backend())
-        } else {
-            streamed
-        }
+        unseen_since(self.log_counts.get(), self.log_counts_seen.get())
     }
 
-    /// Clears the node's count of unseen problems, the backend's counts included: the user is
-    /// looking at its Logs page. Reads the counts tracked, so an effect that calls it while the
-    /// page is shown runs again as they move, and what comes meanwhile is seen as it comes.
+    /// Clears the node's count of unseen problems: the user is looking at its Logs page. Reads
+    /// the counts tracked, so an effect that calls it while the page is shown runs again as they
+    /// move, and what comes meanwhile is seen as it comes.
     pub fn mark_problems_seen(&self) {
         let counts = self.log_counts.get();
         if self.log_counts_seen.get_untracked() != counts {
             self.log_counts_seen.set(counts);
-        }
-        if self
-            .insights
-            .with_untracked(|insights| insights.unseen_problems() > 0)
-        {
-            self.insights.update(Insights::mark_seen);
         }
     }
 }
@@ -755,8 +714,8 @@ mod tests {
         }
     }
 
-    /// A node whose log the UI does not stream takes its badge from the backend's counts: the
-    /// warnings and errors that came since its Logs page was looked at.
+    /// A node's badge comes from the backend's counts: the warnings and errors that came since
+    /// its Logs page was looked at.
     #[test]
     fn an_unshown_nodes_badge_counts_what_came_since_it_was_looked_at() {
         let owner = Owner::new();
@@ -769,7 +728,6 @@ mod tests {
                     ..unchanged()
                 })
             };
-            assert!(!node.streams_logs.get_untracked());
             assert_eq!(badge(), 0);
 
             tick(counts(1, 3, 1, 5, 4));
@@ -798,147 +756,29 @@ mod tests {
             assert_eq!(badge(), 3);
             node.mark_problems_seen();
             assert_eq!(badge(), 0);
-
-            // While its log is streamed, the badge counts the streamed problems instead.
-            let line = |seq, stream, level| LogLine {
-                seq,
-                stream,
-                timestamp: None,
-                level,
-                spans: None,
-                target: None,
-                message: "something happened".into(),
-                dropped: None,
-            };
-            node.streams_logs.set(true);
-            let batch = vec![
-                line(0, LogStream::Stdout, Some(LogLevel::Warn)),
-                line(1, LogStream::Stderr, None),
-            ];
-            // What `record_logs_at` does to the insights.
-            node.insights
-                .update(|insights| insights.ingest(&batch, at(10)));
-            tick(counts(3, 9, 9, 9, 31));
-            assert_eq!(badge(), 2, "the streamed WARN and stderr lines");
-            node.mark_problems_seen();
-            assert_eq!(badge(), 0);
-            // Looked at while streamed, the counts are seen too.
-            node.streams_logs.set(false);
-            assert_eq!(badge(), 0);
         });
     }
 
-    /// A node first shown after it logged more than the backend keeps keeps the backend's count
-    /// on its badge: the replay is the ring's newest lines, which may hold none of the
-    /// problems, and the analysis took in nothing before it.
+    /// 0f479a0 and f3a7465: a badge that counted the streamed lines lost the problems in the
+    /// lines the stream left out. The badge reads the backend's counts, which count every
+    /// line: a replay that starts past the warnings, and a gap marker, leave it as they are.
     #[test]
-    fn a_node_first_shown_after_its_ring_moved_on_keeps_its_badge() {
+    fn lines_the_stream_left_out_keep_their_problems_on_the_badge() {
         let owner = Owner::new();
         owner.with(|| {
             let node = node();
-            let badge = || untrack(|| node.unseen_problems());
-            // Another node's page is shown while this one logs 5 warnings, then 3,000 lines.
             node.apply_tick(NodeTick {
                 logs: Some(counts(1, 5, 0, 0, 5)),
                 ..unchanged()
             });
-            assert_eq!(badge(), 5, "the backend's count");
-
-            // Its Dashboard subscribes it: the replay is the ring's 2,000 lines, past the
-            // warnings, lines 0 to 4.
-            node.streams_logs.set(true);
+            // The replay is the ring's newest lines, past the 5 warnings, and then a gap marker
+            // stands for 3 more lines.
             let replay = (1005..3005)
                 .map(|seq| logged(seq, LogLevel::Info))
                 .collect();
-            node.record_logs_at(replay, false, at(20));
-            assert_eq!(node.insights.with_untracked(Insights::unseen_problems), 0);
-            assert_eq!(badge(), 5, "the warnings stay on the badge");
-            // The badge reads the same on whichever page.
-            node.streams_logs.set(false);
-            assert_eq!(badge(), 5);
-            node.streams_logs.set(true);
-
-            // Looked at: both counts are seen.
-            node.mark_problems_seen();
-            assert_eq!(badge(), 0);
-            node.record_logs_at(vec![logged(3005, LogLevel::Warn)], false, at(30));
-            assert_eq!(badge(), 1);
-        });
-    }
-
-    /// A streamed node whose insights left lines out since the look (the backend no longer
-    /// kept them when the window came back, or a gap marker) keeps the backend's count of their
-    /// problems on its badge, where the insights alone would show only those they took in.
-    #[test]
-    fn a_streamed_nodes_badge_keeps_the_problems_of_lines_left_out() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let node = node();
-            let badge = || untrack(|| node.unseen_problems());
-            let tick = |logs| {
-                node.apply_tick(NodeTick {
-                    logs: Some(logs),
-                    ..unchanged()
-                })
-            };
-            node.streams_logs.set(true);
-            tick(counts(1, 0, 0, 0, 0));
-            node.record_logs_at(
-                vec![logged(0, LogLevel::Info), logged(1, LogLevel::Warn)],
-                false,
-                at(10),
-            );
-            tick(counts(1, 1, 0, 0, 1));
-            assert_eq!(badge(), 1, "the streamed WARN line");
-            node.mark_problems_seen();
-            assert_eq!(badge(), 0);
-
-            // The window is hidden while the node logs 3,000 lines, 40 of them warnings. The
-            // replay on show is the ring's 2,000 lines, past lines 2 to 1001, and holds 5 of the
-            // warnings; the backend counted all 40.
-            tick(counts(1, 41, 0, 0, 41));
-            let replay: Vec<LogLine> = (1002..3002)
-                .map(|seq| {
-                    let level = if seq % 400 == 0 {
-                        LogLevel::Warn
-                    } else {
-                        LogLevel::Info
-                    };
-                    logged(seq, level)
-                })
-                .collect();
-            node.record_logs_at(replay, false, at(20));
-            assert_eq!(
-                node.insights.with_untracked(Insights::unseen_problems),
-                5,
-                "the insights took in what the ring kept"
-            );
-            assert_eq!(badge(), 40, "the backend's count of every warning");
-
-            // Looked at, the badge counts the streamed lines again.
-            node.mark_problems_seen();
-            assert_eq!(badge(), 0);
-            node.record_logs_at(vec![logged(3002, LogLevel::Error)], false, at(30));
-            assert_eq!(badge(), 1);
-            tick(counts(1, 41, 1, 0, 42));
-            assert_eq!(badge(), 1);
-
-            // A gap marker leaves lines out the same way: the larger count wins, either way.
-            node.record_logs_at(
-                vec![LogLine::gap_marker(6, 3008), logged(3009, LogLevel::Warn)],
-                false,
-                at(40),
-            );
-            tick(counts(1, 45, 1, 0, 46));
-            assert_eq!(badge(), 5, "the error and 4 warnings, 3 of them in the gap");
-            node.record_logs_at(
-                (3010..3020)
-                    .map(|seq| logged(seq, LogLevel::Warn))
-                    .collect(),
-                false,
-                at(50),
-            );
-            assert_eq!(badge(), 12, "the streamed lines, ahead of the next tick");
+            node.record_logs_at(replay, at(20));
+            node.record_logs_at(vec![LogLine::gap_marker(3, 3007)], at(30));
+            assert_eq!(untrack(|| node.unseen_problems()), 5);
         });
     }
 
@@ -982,11 +822,11 @@ mod tests {
             let node = node();
             // The supervisor's ring.
             let ring: Vec<LogLine> = (0..12).map(|seq| logged(seq, LogLevel::Info)).collect();
-            assert_eq!(node.record_logs_at(ring[..3].to_vec(), false, at(10)), None);
+            assert_eq!(node.record_logs_at(ring[..3].to_vec(), at(10)), None);
 
             // Lines 3 to 6 were dropped: the marker takes the seq of the last of them.
             let batch = vec![LogLine::gap_marker(4, 6), ring[7].clone()];
-            let since = node.record_logs_at(batch, false, at(11));
+            let since = node.record_logs_at(batch, at(11));
             assert_eq!(since, Some(3), "from the first line the marker stands for");
             assert_eq!(listed(&node), (vec![0, 1, 2, 7], 4));
             // `log_history(since)` brings every line kept from there, 7 again included.
@@ -1001,13 +841,13 @@ mod tests {
                 LogLine::gap_marker(1, 10),
                 ring[11].clone(),
             ];
-            assert_eq!(node.record_logs_at(batch, false, at(12)), Some(8));
+            assert_eq!(node.record_logs_at(batch, at(12)), Some(8));
             node.fill_gap(ring[9..].to_vec());
             assert_eq!(listed(&node), (vec![0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11], 1));
 
             // A marker sent alone, as the window is shown again, asks for its lines too.
             let alone = LogLine::gap_marker(5, 16);
-            assert_eq!(node.record_logs_at(vec![alone], false, at(13)), Some(12));
+            assert_eq!(node.record_logs_at(vec![alone], at(13)), Some(12));
         });
     }
 
@@ -1027,11 +867,10 @@ mod tests {
             let lines = |seqs: std::ops::Range<u64>| -> Vec<LogLine> {
                 seqs.map(|seq| logged(seq, level(seq))).collect()
             };
-            node.record_logs_at(lines(0..5), false, at(60));
-            assert_eq!(node.insights.with_untracked(Insights::unseen_problems), 1);
+            node.record_logs_at(lines(0..5), at(60));
 
             // Switched away and back: the replay repeats lines 0 to 4 and brings 5 to 7.
-            node.record_logs_at(lines(0..8), false, at(70));
+            node.record_logs_at(lines(0..8), at(70));
             let counted: u32 = node.insights.with_untracked(|insights| {
                 insights
                     .activity(at(70))
@@ -1040,11 +879,6 @@ mod tests {
                     .sum()
             });
             assert_eq!(counted, 8, "each line once");
-            assert_eq!(
-                node.insights.with_untracked(Insights::unseen_problems),
-                3,
-                "the warning before the switch, and the two after it"
-            );
             assert_eq!(listed(&node), ((0..8).collect(), 0));
         });
     }
