@@ -10,62 +10,11 @@
 //!                                                                └─▶ watch<Arc<Latest>>
 //! ```
 //!
-//! [`channel`] makes the sender first, so the registry's ResourceHub can hold it
-//! ([`crate::registry::RegistryConfig::recorder`]); [`spawn`] then starts the thread on the
-//! receiver. The thread waits on its channel until the next tick (`recv_timeout`), keeping the
-//! messages, and each tick:
-//!
-//! 1. follows the node list and borrows every node's probe, status, statistics, details,
-//!    samples, metrics and request count ([`NodeFeed`]), Zeal's row and the computer's. A
-//!    node removed with its data kept and added again since the last tick has another runtime
-//!    on the same folder: its earlier runtime's open run closes at once, with the totals of the
-//!    hub's close of it, which the channel is read for first (it was sent as that runtime
-//!    stopped), and no later close of that runtime's runs counts again;
-//! 2. takes the messages kept and those still in the channel. That comes after the borrow: the
-//!    hub sends a run's [`RecMsg::RunClosed`] before it publishes any sample of the node's
-//!    next run, so a borrowed sample of the next run always finds the close of the run before
-//!    it, and no counter falls;
-//! 3. builds one [`Row`] per series: the lifetime counters before the open run plus that run's
-//!    own, the network counters from the node's metrics and the requests from its counter;
-//!    `mx` is the most memory of every sample the hub sent ([`RecMsg::Memory`]) since the
-//!    last row;
-//! 4. keeps each row in the series' 6 h ring and buffers it for its tier files, which are
-//!    appended to every [`FLUSH_TICKS`] ticks (5 minutes) and pruned every [`PRUNE_TICKS`];
-//! 5. publishes [`Latest`]: each series' row and its rows from 1 minute, 10 minutes and a day
-//!    before, and since when a write has been failing.
-//!
-//! Every [`SIZE_TICKS`] ticks (10 minutes), the first included, it sizes every node's chain
-//! state off its thread, each node's on its own, by the space its files take
-//! ([`firstrun::dir_size`] with [`Measure::Allocated`]); a node whose last walk still runs
-//! is skipped. The rows take the sizes as
-//! `d` from the tick after the sizing ends, and repeat them until the next one. A walk that
-//! stops at [`RecorderConfig::size_limit`] entries gives a lower bound, which no row takes,
-//! and a state folder that cannot be read gives no size; a missing one is empty.
-//!
-//! [`RecMsg::Forget`], from a deletion of a node's chain state or a removal of the node with
-//! its data ([`forget`]), is handled as soon as it comes, between ticks or within one: the
-//! node's series starts again from nothing, with no write, and its files go
-//! ([`store::forget`]). A tick that borrowed the node before the forget takes no row of it. A
-//! node still listed gets a row and new files at the next tick, its counters from 0.
-//!
-//! [`RecMsg::Series`], from [`RecorderHandle::series`] (the app's `get_series`), is answered
-//! as soon as it comes, between ticks or within one: the chart series of the named nodes, of
-//! Zeal or of the computer, from the 6 h ring or a tier's files, with the time of the last
-//! tick's rows, which a chart passes back as its next `since` ([`Recorder::series`]).
-//!
-//! [`RecMsg::Flush`], sent by the exit path once the nodes stopped, takes a last row of every
-//! series, closes the runs that ended and Zeal's own, writes every file and syncs those the
-//! rows of the last flush interval went to ([`store::SeriesStore::close`]), answers and ends the
-//! thread. A write that fails is logged once per streak, for each series. A
-//! series whose files cannot be opened records nothing, and is tried again every tick.
-//!
-//! A node's history lives in its data folder ([`store::SeriesFiles::node`]). A node that
-//! leaves the list is dropped without a write, since a removal may be deleting its folder:
-//! its rows not flushed yet are lost, and a run left open is closed when it is opened again.
-//!
-//! [`store`] holds the files: each series' rows in three tiers, its `node.json` (the
-//! lifetime counters the rows count from) and its `runs.jsonl`, with their bounds and the
-//! recovery after a crash of Zeal.
+//! Each tick borrows every node's watches first and then takes the messages in its channel:
+//! the hub sends a run's [`RecMsg::RunClosed`] before it publishes any sample of the node's
+//! next run, so a borrowed sample of the next run always finds the close of the run before
+//! it, and no counter falls (DESIGN-M3-M6 §2.2). The ticks, sizing, forgetting, series and
+//! flush are described in docs/RESOURCES.md, "The Recorder thread"; [`store`] holds the files.
 
 use std::{
     collections::BTreeMap,
@@ -560,7 +509,7 @@ impl Recorder {
         }
     }
 
-    /// One tick, its rows taken at `now`: see the module's doc.
+    /// One tick, its rows taken at `now` (docs/RESOURCES.md, "The Recorder thread").
     pub fn tick_at(&mut self, now: SystemTime) {
         let t = unix(now);
         self.ticks = self.ticks.wrapping_add(1);

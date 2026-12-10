@@ -10,27 +10,9 @@
 //! | [`Tier::Minute`] | `1m-YYYY-MM.jsonl` | the last row of each minute | 31 days |
 //! | [`Tier::TenMinutes`] | `10m-YYYY.jsonl` | the last row of each 10 minutes | 2 years |
 //!
-//! A coarse row's `mx` is the most memory of the rows it stands for.
-//! [`SeriesStore::append`] only buffers. [`SeriesStore::flush`] appends what is buffered, and
-//! [`SeriesStore::close`] also writes the coarse rows still open and syncs the files it
-//! appends to and those the last flush appended to. A file goes once every row it can hold
-//! is older than its tier keeps ([`prune`]). Over [`CAP_BYTES`] for every series together,
-//! the oldest files go first, a coarser one first among files that start the same day.
-//!
-//! A row's counters are lifetime totals: `node.json`'s `base`, the totals before the open
-//! run, plus that run's own. `node.json` is replaced through a temporary file and a rename
-//! when a run starts and when it ends, and `runs.jsonl` gets one line per run. The store
-//! counts a run's start and end whatever those writes do, so the rows never fall, and a
-//! write that failed is tried again at the next one.
-//!
-//! **After a crash of Zeal**, [`SeriesStore::open`] takes each counter's base as the larger
-//! of `node.json`'s and the newest stored row's. That row already counts the run that was
-//! live, so no counter goes back. The run `node.json` still has open is closed with a
-//! `runs.jsonl` line built from that row and marked `exact: false`. The crash loses the rows
-//! not flushed yet and the coarse rows still open.
-//!
-//! Reading skips a line that does not parse, such as the torn last line of a crash. An
-//! append after a torn line starts on a new line, so the next row is whole.
+//! A coarse row's `mx` is the most memory of the rows it stands for. Writes, bounds,
+//! `node.json`, `runs.jsonl` and the recovery after a crash are described in
+//! docs/RESOURCES.md, "History on disk".
 
 use std::{
     cmp::Reverse,
