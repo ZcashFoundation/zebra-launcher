@@ -362,7 +362,7 @@ longer than asked, and its shown half ends with the moments it waits after the h
 | Storage written by the history and by the node log writers: the pages each dirtied, a page counting again each time an append dirties it after it was written back | `write_bytes` of `/proc/self/task/<tid>/io` of the `zeal-recorder` thread and of each `zebrad-log-writer` thread |
 | History files: growth per minute, and the bytes of a row, on average and in the largest series, times the 10,224 rows a series stores a day. The Recorder appends every 5 minutes, so a window shorter than 10 minutes says little of the growth | the tier files (`10s-`, `1m-`, `10m-`) in every series' folder |
 | Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
-| Events, replies to the Dashboard's asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered and the log batchers' timer wakeups that found nothing to send (idle wakeups), while shown | the bridge model; the idle wakeups from `pump_logs`' `idle` hook |
+| Events, replies to the Dashboard's asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered while shown | the bridge model |
 | `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
 
@@ -400,9 +400,9 @@ appended with the miss marked, then fails.
 **Reading it.** The busy 50 ms heartbeat shows the log path at its worst: one node's 20 lines a
 second reach the UI while shown, and each node's file still takes one write a second. A slow
 heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`, leaves the nodes nearly silent: what
-is left is Zeal's own cadence, the write syscalls are then mostly the sockets' and the
-wakeups', and the idle wakeups should stay at 0, as a log batcher arms its 100 ms deadline only
-while a batch waits. The "Events and replies, log batches left out" row is what Zeal itself
+is left is Zeal's own cadence, and the write syscalls are then mostly the sockets' and the
+wakeups'. A log batcher has no idle wakeups by construction: it polls its 100 ms deadline only
+while a batch waits (`pump_logs`). The "Events and replies, log batches left out" row is what Zeal itself
 sends the UI: the log batches' size is the shown node's logging, not Zeal's. The node on
 screen gets about 14 requests a minute while shown, its peer list four times on top of the
 polls, against 10 for the others. The four fakes share one tip, 2,500,000 of an estimated

@@ -178,6 +178,6 @@ pub fn forward_logs(subscription: LogSubscription, channel: Channel<Vec<LogLine>
                 false
             }
         };
-        pump_logs(subscription, send, current, replaced, || ()).await;
+        pump_logs(subscription, send, current, replaced).await;
     });
 }

@@ -1360,7 +1360,7 @@ one every 10 s:
 | Events and replies to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.4 ticks, 3.9 peer lists and 13.8 series replies a minute, 0.08 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
 | Anything to the UI while hidden | as when shown | nothing | nothing |
 | Log lines to the UI, busy nodes | every node's, 4,694 a minute | the shown node's, 1,116 a minute | one node's |
-| Log batcher wakeups with nothing to send, quiet nodes | 2,376 a minute | 0 | 0 |
+| Log batcher wakeups with nothing to send, quiet nodes | 2,376 a minute | 0, by construction: the deadline is polled only while a batch waits | 0 |
 | Write syscalls to the node log files, busy nodes | 4,695 a minute, one per line | 240 a minute, one a second per node | ≤1 a second per node |
 | Write syscalls in all, quiet nodes | 384 a minute | 110 a minute | — |
 | History files | none | 1.4 MB a day per series, 1.65 MB for the largest (rows of 136 to 161 B) | ≤1.8 MB a day per series: met |

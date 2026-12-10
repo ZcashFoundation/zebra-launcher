@@ -545,8 +545,6 @@ struct Ipc {
     phases: AtomicU64,
     /// Log lines in the batches, gap markers left out.
     lines: AtomicU64,
-    /// Timer wakeups of the log batchers that found no line to send (`pump_logs`' `idle`).
-    idle_ticks: AtomicU64,
     /// Payloads serde_json refused; Tauri would log each and send nothing.
     failures: AtomicU64,
     /// The Dashboard's asks that failed: the backend's error went back instead of the answer.
@@ -849,10 +847,7 @@ async fn forward_logs(ipc: Arc<Ipc>, turn: LogTurn, node: NodeHandle) {
         ipc.send(Kind::Logs, &batch);
         true
     };
-    let idle = || {
-        ipc.idle_ticks.fetch_add(1, Ordering::Relaxed);
-    };
-    pump_logs(subscription, send, active, replaced, idle).await;
+    pump_logs(subscription, send, active, replaced).await;
 }
 
 /// Adds up the hub's tree reads from the debug event each `Reader::trees` call logs ("read the
@@ -1130,7 +1125,6 @@ struct Snapshot {
     bytes: [u64; KINDS],
     phases: u64,
     lines: u64,
-    idle_ticks: u64,
     /// The Dashboard's asks that failed so far.
     failed_asks: u64,
     read_micros: u64,
@@ -1172,7 +1166,6 @@ impl Meters {
         let bytes = load(&ipc.bytes);
         let phases = ipc.phases.load(Ordering::Relaxed);
         let lines = ipc.lines.load(Ordering::Relaxed);
-        let idle_ticks = ipc.idle_ticks.load(Ordering::Relaxed);
         let failed_asks = ipc.failed_asks.load(Ordering::Relaxed);
         let read_micros = self.reads.micros.load(Ordering::Relaxed);
         let read_count = self.reads.count.load(Ordering::Relaxed);
@@ -1222,7 +1215,6 @@ impl Meters {
             bytes,
             phases,
             lines,
-            idle_ticks,
             failed_asks,
             read_micros,
             reads: read_count,
@@ -1509,7 +1501,6 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     // The log stream runs only while shown.
     let shown_minutes = shown_secs / 60.0;
     let lines = fig(float(tm.lines.saturating_sub(t0.lines)) / shown_minutes);
-    let idle_ticks = fig(float(tm.idle_ticks.saturating_sub(t0.idle_ticks)) / shown_minutes);
     let five_s = secs / 5.0;
     let read_ms = fig(float(t1.read_micros.saturating_sub(t0.read_micros)) / 1000.0 / five_s);
     let reads = fig(float(t1.reads.saturating_sub(t0.reads)) / five_s);
@@ -1671,10 +1662,6 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         ("Events and replies, log batches left out", halves(both)),
         ("Log lines delivered while shown", format!("{lines:.1}/min")),
         (
-            "Log batcher wakeups with nothing to send, while shown",
-            format!("{idle_ticks:.1}/min"),
-        ),
-        (
             "/proc tree reads",
             format!("{read_ms:.2} ms per 5 s ({reads:.1} reads)"),
         ),
@@ -1775,7 +1762,6 @@ fn counted(at: Instant, requests: &[(&str, u64)]) -> Snapshot {
         bytes: [0; KINDS],
         phases: 0,
         lines: 0,
-        idle_ticks: 0,
         failed_asks: 0,
         read_micros: 0,
         reads: 0,

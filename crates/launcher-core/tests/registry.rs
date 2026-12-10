@@ -2669,7 +2669,7 @@ fn forward_logs(
             |batch: Vec<LogLine>| batch.into_iter().all(|line| tx.send(line.message).is_ok());
         let replaced = turn.clone().replaced();
         let current = move || turn.is_current();
-        pump_logs(subscription, send, current, replaced, || ()).await;
+        pump_logs(subscription, send, current, replaced).await;
     });
     (rx, task)
 }
