@@ -69,7 +69,6 @@ use std::{
 use launcher_types::NodeResources;
 use tokio::{
     sync::{mpsc, oneshot, watch},
-    task::JoinError,
     time::MissedTickBehavior,
 };
 
@@ -554,15 +553,6 @@ fn unlogged(denied: Denied, logged: Denied) -> bool {
         || (denied.descriptors && !logged.descriptors)
 }
 
-/// Runs one [`Reader::trees`] call on a blocking thread.
-async fn read_trees(
-    reader: &Arc<dyn Reader>,
-    requests: Vec<TreeRequest>,
-) -> Result<Vec<io::Result<TreeReading>>, JoinError> {
-    let reader = Arc::clone(reader);
-    tokio::task::spawn_blocking(move || reader.trees(&requests)).await
-}
-
 impl Node {
     /// The request for its run, if it has one that is read.
     fn request(&self, descriptors: bool) -> Option<TreeRequest> {
@@ -644,7 +634,8 @@ impl Hub {
             Some(probe) => {
                 self.report_closed(i, false);
                 self.nodes[i].run = Some(Run::new(probe));
-                self.read(&[i], true).await
+                self.read(&[i], true, Kind::Sample).await;
+                self.send_memory();
             }
         }
     }
@@ -729,18 +720,7 @@ impl Hub {
             return;
         };
         state.closed = true;
-        let Some(request) = node.request(false) else {
-            return;
-        };
-        let started = tokio::time::Instant::now();
-        match read_trees(&self.reader, vec![request]).await {
-            Ok(readings) => {
-                if let Some(reading) = readings.into_iter().next() {
-                    self.take(i, Some(reading), started, Kind::Final(io));
-                }
-            }
-            Err(_) => self.take(i, None, started, Kind::Final(io)),
-        }
+        self.read(&[i], false, Kind::Final(io)).await;
     }
 
     /// Reads every node's run on the shared tick, except a run read less than half an interval
@@ -752,13 +732,14 @@ impl Hub {
         let due: Vec<usize> = (0..self.nodes.len())
             .filter(|&i| !self.nodes[i].read_within(gap, now))
             .collect();
-        self.read(&due, self.ticks.is_multiple_of(DESCRIPTORS_EVERY))
-            .await
+        let descriptors = self.ticks.is_multiple_of(DESCRIPTORS_EVERY);
+        self.read(&due, descriptors, Kind::Sample).await;
+        self.send_memory();
     }
 
     /// Reads the runs of the nodes `due` that have one in one call, then folds and publishes
-    /// each reading.
-    async fn read(&mut self, due: &[usize], descriptors: bool) {
+    /// each reading as `kind`.
+    async fn read(&mut self, due: &[usize], descriptors: bool, kind: Kind) {
         let (due, requests): (Vec<usize>, Vec<TreeRequest>) = due
             .iter()
             .filter_map(|&i| Some((i, self.nodes[i].request(descriptors)?)))
@@ -768,21 +749,8 @@ impl Hub {
         }
         let started = tokio::time::Instant::now();
         let trees = requests.len();
-        self.read_due(&due, requests, descriptors, started, trees)
-            .await;
-        self.send_memory();
-    }
-
-    /// [`Self::read`]'s call for `requests`, the runs of the nodes `due`, and its folds.
-    async fn read_due(
-        &mut self,
-        due: &[usize],
-        requests: Vec<TreeRequest>,
-        descriptors: bool,
-        started: tokio::time::Instant,
-        trees: usize,
-    ) {
-        match read_trees(&self.reader, requests).await {
+        let reader = Arc::clone(&self.reader);
+        match tokio::task::spawn_blocking(move || reader.trees(&requests)).await {
             Ok(readings) => {
                 tracing::debug!(
                     trees,
@@ -790,30 +758,19 @@ impl Hub {
                     "read the nodes' process trees"
                 );
                 for (&i, reading) in due.iter().zip(readings) {
-                    self.take(i, Some(reading), started, Kind::Sample);
+                    self.take(i, Some(reading), started, kind);
                 }
             }
             // A panic in the reader is a bug, which the panic hook has logged. Each node is
-            // read alone, to stop only the one whose tree it was on.
+            // read alone, by this same method, to stop only the one whose tree it was on.
             Err(_) if due.len() > 1 => {
-                for &i in due {
-                    let Some(request) = self.nodes[i].request(descriptors) else {
-                        continue;
-                    };
-                    let started = tokio::time::Instant::now();
-                    match read_trees(&self.reader, vec![request]).await {
-                        Ok(readings) => {
-                            if let Some(reading) = readings.into_iter().next() {
-                                self.take(i, Some(reading), started, Kind::Sample);
-                            }
-                        }
-                        Err(_) => self.take(i, None, started, Kind::Sample),
-                    }
+                for &i in &due {
+                    Box::pin(self.read(&[i], descriptors, kind)).await;
                 }
             }
             Err(_) => {
-                for &i in due {
-                    self.take(i, None, started, Kind::Sample);
+                for &i in &due {
+                    self.take(i, None, started, kind);
                 }
             }
         }
