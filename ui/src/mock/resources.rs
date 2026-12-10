@@ -1097,22 +1097,13 @@ impl Counts {
         Row {
             t,
             up,
-            height: None,
-            headers: None,
-            peers: None,
             cpu_secs: self.cpu_secs,
             rss: memory,
             rss_max: memory,
             read: self.read,
             written: self.written,
-            net_in: None,
-            net_out: None,
             up_secs: self.up_secs,
-            data: None,
-            fds: None,
-            threads: None,
-            zeal_requests: 0,
-            estimated_height: None,
+            ..Row::default()
         }
     }
 }

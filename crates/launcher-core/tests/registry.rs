@@ -1418,21 +1418,10 @@ fn earlier_history(files: SeriesFiles) {
         t: now - 60,
         up: false,
         height: Some(10),
-        headers: None,
-        peers: None,
         cpu_secs: totals.cpu_secs,
-        rss: 0,
-        rss_max: 0,
-        read: 0,
-        written: 0,
-        net_in: None,
-        net_out: None,
         up_secs: totals.up_secs,
-        data: None,
-        fds: None,
-        threads: None,
         zeal_requests: totals.zeal_requests,
-        estimated_height: None,
+        ..Default::default()
     };
     stored.append(&row);
     row.t = now - 50;

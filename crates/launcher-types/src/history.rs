@@ -511,22 +511,9 @@ mod tests {
         Row {
             t,
             up: true,
-            height: None,
-            headers: None,
-            peers: None,
             cpu_secs,
-            rss: 0,
-            rss_max: 0,
-            read: 0,
             written,
-            net_in: None,
-            net_out: None,
-            up_secs: 0,
-            data: None,
-            fds: None,
-            threads: None,
-            zeal_requests: 0,
-            estimated_height: None,
+            ..Row::default()
         }
     }
 

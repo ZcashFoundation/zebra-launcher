@@ -479,14 +479,8 @@ mod tests {
             rss_max: 1 << 30,
             read: written / 2,
             written,
-            net_in: None,
-            net_out: None,
-            up_secs: 0,
-            data: None,
-            fds: None,
-            threads: None,
-            zeal_requests: 0,
             estimated_height: Some(3_000_000),
+            ..Row::default()
         }
     }
 

@@ -871,22 +871,16 @@ impl ZealSeries {
         Some(Row {
             t,
             up: true,
-            height: None,
-            headers: None,
-            peers: None,
             cpu_secs: total.cpu_secs,
             rss,
             rss_max: self.series.take_memory(rss),
             read: total.read,
             written: total.written,
-            net_in: None,
-            net_out: None,
             up_secs: total.up_secs,
-            data: None,
             fds: sample.as_ref().and_then(|sample| sample.descriptors),
             threads: sample.as_ref().and_then(|sample| sample.threads),
             zeal_requests: total.zeal_requests,
-            estimated_height: None,
+            ..Row::default()
         })
     }
 
@@ -970,23 +964,15 @@ impl MachineSeries {
         Some(Row {
             t,
             up: true,
-            height: None,
-            headers: None,
-            peers: None,
             cpu_secs: base.cpu_secs + self.cpu_secs,
             rss,
             rss_max: self.series.take_memory(rss),
             read: base.read,
             written: base.written,
-            net_in: None,
-            net_out: None,
             // Finite and not negative: `as` rounds the seconds down.
             up_secs: base.up_secs.saturating_add(self.up_secs as u64),
-            data: None,
-            fds: None,
-            threads: None,
             zeal_requests: base.zeal_requests,
-            estimated_height: None,
+            ..Row::default()
         })
     }
 }
