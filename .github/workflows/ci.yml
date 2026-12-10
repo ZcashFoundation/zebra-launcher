@@ -43,7 +43,8 @@ jobs:
       - name: Install fake-zebrad as all channel sidecars
         run: scripts/dev-sidecar.sh
       - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one failing test binary must not hide the others.
+      - run: cargo test --workspace --locked --no-fail-fast
       # The UI as it ships: compiled for wasm32 (rust-toolchain.toml installs the
       # target), then built by trunk with the pinned wasm-bindgen and wasm-opt.
       # setup-tauri without its bundler half: no tauri-cli, no second toolchain.
@@ -180,4 +181,5 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/dev-sidecar.sh
       - run: cargo clippy --workspace --all-targets --locked
-      - run: cargo test --workspace --locked
+      # --no-fail-fast: one failing test binary must not hide the others.
+      - run: cargo test --workspace --locked --no-fail-fast

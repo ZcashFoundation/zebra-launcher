@@ -709,7 +709,9 @@ async fn an_add_whose_node_cannot_run_leaves_the_list_as_it_was() {
     within(fx.registry.shutdown()).await;
 }
 
-#[cfg(unix)]
+// Linux only: macOS refuses to create a folder whose name is not UTF-8
+// (EILSEQ), so there a zebrad.toml can never fail this way.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_add_whose_zebrad_toml_cannot_be_written_leaves_no_folder_behind() {
     use std::os::unix::ffi::OsStrExt;
