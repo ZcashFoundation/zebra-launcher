@@ -33,8 +33,8 @@ use launcher_core::{
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
 };
 use launcher_types::{
-    ExitClass, ExitInfo, MachineResources, MetricFamily, MetricKind, MetricSample, MetricsSnapshot,
-    Network, NodeDetails, NodeId, NodeResources, NodeStats, Platform, Status,
+    ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
+    NodeDetails, NodeId, NodeResources, NodeStats, Platform, Status,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
 };
@@ -247,9 +247,8 @@ fn recorder(
     };
     let feed = node.feed();
     let sources = Sources {
-        nodes: Box::new(move || vec![feed.clone()]),
         zeal: zeal.subscribe(),
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
+        ..sources(move || vec![feed.clone()])
     };
     (Recorder::new(config, rx, sources), tx, zeal)
 }
@@ -265,6 +264,53 @@ fn node_row(recorder: &Recorder) -> Recent {
 
 fn runs(files: &SeriesFiles) -> Vec<RunRecord> {
     store::read_jsonl(&files.runs_jsonl).expect("runs.jsonl reads")
+}
+
+/// The hub's close of the node's run `run`, spawned at `spawned`, with `totals`.
+fn closed(run: u64, spawned: u64, totals: NodeResources, exact: bool) -> RecMsg {
+    RecMsg::RunClosed {
+        node: NodeId::new(NODE).expect("a valid id"),
+        run,
+        spawned_at: at(spawned),
+        totals: Some(Box::new(totals)),
+        exact,
+    }
+}
+
+/// A status whose last exit came at `at_secs`, of `class`, with `code`.
+fn exited(at_secs: u64, class: ExitClass, code: i32) -> Status {
+    Status {
+        last_exit: Some(ExitInfo {
+            code: Some(code),
+            class,
+            detail: None,
+            at: at(at_secs),
+            requested: true,
+        }),
+        ..Status::default()
+    }
+}
+
+/// The Recorder's sources: `nodes`, and no readings of Zeal or of the computer.
+fn sources(nodes: impl Fn() -> Vec<NodeFeed> + Send + 'static) -> Sources {
+    Sources {
+        nodes: Box::new(nodes),
+        zeal: watch::Sender::new(None).subscribe(),
+        machine: watch::Sender::new(None).subscribe(),
+    }
+}
+
+/// Ticks `recorder` 10 s after the last of `rows` (`T0` before the first), and returns the
+/// node's row, once it is checked that no lifetime counter fell since that last row.
+fn tick(recorder: &mut Recorder, rows: &mut Vec<Row>) -> Row {
+    let t = rows.last().map_or(T0, |row| row.t) + 10;
+    recorder.tick_at(at(t));
+    let row = node_row(recorder).now;
+    if let Some(before) = rows.last() {
+        assert_not_lower(before, &row);
+    }
+    rows.push(row);
+    row
 }
 
 /// Every lifetime counter of `after` is at least that of `before`.
@@ -293,18 +339,13 @@ async fn rows_follow_the_watches_every_tick() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
     let node = FakeNode::new(&paths);
-    let zeal = watch::Sender::new(None);
     let config = RecorderConfig {
         every: Duration::from_millis(50),
         flush_ticks: 1,
         ..RecorderConfig::new(paths.clone())
     };
     let feed = node.feed();
-    let sources = Sources {
-        nodes: Box::new(move || vec![feed.clone()]),
-        zeal: zeal.subscribe(),
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
-    };
+    let sources = sources(move || vec![feed.clone()]);
     let handle = recorder::spawn(config, recorder::channel(), sources).expect("the thread");
     let mut latest = handle.latest();
 
@@ -394,15 +435,10 @@ async fn rows_follow_the_watches_every_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorder_that_ended_without_its_flush_did_not_flush() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let sources = Sources {
-        nodes: Box::new(|| panic!("a bug in the node list, to end the Recorder's thread")),
-        zeal: watch::Sender::new(None).subscribe(),
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
-    };
     let handle = recorder::spawn(
         RecorderConfig::new(Paths::under(dir.path())),
         recorder::channel(),
-        sources,
+        sources(|| panic!("a bug in the node list, to end the Recorder's thread")),
     )
     .expect("the thread");
     let mut latest = handle.latest();
@@ -420,17 +456,6 @@ fn lifetime_counters_never_fall_across_runs() {
     let node = FakeNode::new(&paths);
     let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
     let mut rows: Vec<Row> = Vec::new();
-    let mut t = T0;
-    let mut tick = |recorder: &mut Recorder, rows: &mut Vec<Row>| {
-        t += 10;
-        recorder.tick_at(at(t));
-        let row = node_row(recorder).now;
-        if let Some(before) = rows.last() {
-            assert_not_lower(before, &row);
-        }
-        rows.push(row);
-        row
-    };
 
     // Run 1: three samples, its metrics and requests.
     node.probe.send_replace(Some(probe(1, T0)));
@@ -450,36 +475,26 @@ fn lifetime_counters_never_fall_across_runs() {
         tick(&mut recorder, &mut rows);
     }
     // The hub's final reading closes it, exactly, while the supervisor still holds it.
-    tx.send(RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run: 1,
-        spawned_at: at(T0),
-        totals: Some(Box::new(sample(1, T0, T0 + 35, 35.0, 3_500, GIB))),
-        exact: true,
-    })
+    tx.send(closed(
+        1,
+        T0,
+        sample(1, T0, T0 + 35, 35.0, 3_500, GIB),
+        true,
+    ))
     .expect("the recorder's channel");
     let closing = tick(&mut recorder, &mut rows);
     assert_eq!(closing.cpu_secs, 35.0);
     assert!(closing.up);
     // A late duplicate of the close changes nothing.
-    tx.send(RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run: 1,
-        spawned_at: at(T0),
-        totals: Some(Box::new(sample(1, T0, T0 + 40, 99.0, 9_900, GIB))),
-        exact: false,
-    })
+    tx.send(closed(
+        1,
+        T0,
+        sample(1, T0, T0 + 40, 99.0, 9_900, GIB),
+        false,
+    ))
     .expect("the recorder's channel");
-    node.status.send_replace(Status {
-        last_exit: Some(ExitInfo {
-            code: Some(0),
-            class: ExitClass::Clean,
-            detail: None,
-            at: at(T0 + 36),
-            requested: true,
-        }),
-        ..Status::default()
-    });
+    node.status
+        .send_replace(exited(T0 + 36, ExitClass::Clean, 0));
     node.stop();
     let stopped = tick(&mut recorder, &mut rows);
     assert_eq!(stopped.cpu_secs, 35.0);
@@ -509,13 +524,12 @@ fn lifetime_counters_never_fall_across_runs() {
 
     // Run 2 ends and run 3 starts between two ticks. The hub sent run 2's close before run
     // 3's first sample; the recorder borrows run 3's sample before it reads its channel.
-    tx.send(RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run: 2,
-        spawned_at: at(spawned),
-        totals: Some(Box::new(sample(2, spawned, spawned + 20, 9.0, 25, GIB))),
-        exact: false,
-    })
+    tx.send(closed(
+        2,
+        spawned,
+        sample(2, spawned, spawned + 20, 9.0, 25, GIB),
+        false,
+    ))
     .expect("the recorder's channel");
     let third = spawned + 21;
     node.probe.send_replace(Some(probe(3, third)));
@@ -524,21 +538,19 @@ fn lifetime_counters_never_fall_across_runs() {
     assert_eq!(switched.cpu_secs, 35.0 + 9.0 + 1.0);
     // A run no sample of reached the recorder still counts, once its close comes.
     node.stop();
-    tx.send(RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run: 3,
-        spawned_at: at(third),
-        totals: Some(Box::new(sample(3, third, third + 2, 2.0, 2, GIB))),
-        exact: true,
-    })
+    tx.send(closed(
+        3,
+        third,
+        sample(3, third, third + 2, 2.0, 2, GIB),
+        true,
+    ))
     .expect("the recorder's channel");
-    tx.send(RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run: 4,
-        spawned_at: at(third + 5),
-        totals: Some(Box::new(sample(4, third + 5, third + 6, 0.5, 0, GIB))),
-        exact: true,
-    })
+    tx.send(closed(
+        4,
+        third + 5,
+        sample(4, third + 5, third + 6, 0.5, 0, GIB),
+        true,
+    ))
     .expect("the recorder's channel");
     let last = tick(&mut recorder, &mut rows);
     assert_eq!(last.cpu_secs, 35.0 + 9.0 + 2.0 + 0.5);
@@ -568,23 +580,13 @@ fn runs_count_while_their_lines_cannot_be_written() {
     let node = FakeNode::new(&paths);
     let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
     let mut rows: Vec<Row> = Vec::new();
-    let mut t = T0;
-    let mut tick = |recorder: &mut Recorder, rows: &mut Vec<Row>| {
-        t += 10;
-        recorder.tick_at(at(t));
-        let row = node_row(recorder).now;
-        if let Some(before) = rows.last() {
-            assert_not_lower(before, &row);
-        }
-        rows.push(row);
-        row
-    };
-    let closed = |run: u64, spawned: u64, cpu: f64| RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run,
-        spawned_at: at(spawned),
-        totals: Some(Box::new(sample(run, spawned, spawned + 30, cpu, 100, GIB))),
-        exact: true,
+    let close = |run: u64, spawned: u64, cpu: f64| {
+        closed(
+            run,
+            spawned,
+            sample(run, spawned, spawned + 30, cpu, 100, GIB),
+            true,
+        )
     };
 
     // The history opens, then a folder takes the name of its `runs.jsonl`.
@@ -595,7 +597,7 @@ fn runs_count_while_their_lines_cannot_be_written() {
     node.probe.send_replace(Some(probe(1, T0)));
     node.sample(sample(1, T0, T0 + 10, 900.0, 100, GIB));
     assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 900.0);
-    tx.send(closed(1, T0, 1_000.0))
+    tx.send(close(1, T0, 1_000.0))
         .expect("the recorder's channel");
     node.stop();
     assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_000.0);
@@ -606,7 +608,7 @@ fn runs_count_while_their_lines_cannot_be_written() {
     node.probe.send_replace(Some(probe(2, spawned)));
     node.sample(sample(2, spawned, spawned + 5, 5.0, 10, GIB));
     assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_005.0);
-    tx.send(closed(2, spawned, 7.0))
+    tx.send(close(2, spawned, 7.0))
         .expect("the recorder's channel");
     node.stop();
     assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_007.0);
@@ -693,11 +695,9 @@ async fn mx_takes_every_sample_the_hub_reads() {
     let mut feed = node.feed();
     feed.resources = samples.clone();
     feed.ended = ended;
-    let zeal = hub.zeal();
     let sources = Sources {
-        nodes: Box::new(move || vec![feed.clone()]),
-        zeal,
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
+        zeal: hub.zeal(),
+        ..sources(move || vec![feed.clone()])
     };
     let mut recorder = Recorder::new(RecorderConfig::new(paths), rx, sources);
 
@@ -900,25 +900,15 @@ fn a_close_sent_before_the_borrow_reaches_the_same_tick() {
         let (node, tx, switch) = (Arc::clone(&node), tx.clone(), Arc::clone(&switch));
         move || {
             if switch.swap(false, Ordering::SeqCst) {
-                tx.send(RecMsg::RunClosed {
-                    node: NodeId::new(NODE).expect("an id"),
-                    run: 1,
-                    spawned_at: at(T0),
-                    totals: Some(Box::new(sample(1, T0, T0 + 15, 15.0, 150, GIB))),
-                    exact: true,
-                })
-                .expect("the recorder's channel");
+                tx.send(closed(1, T0, sample(1, T0, T0 + 15, 15.0, 150, GIB), true))
+                    .expect("the recorder's channel");
                 node.probe.send_replace(Some(probe(2, T0 + 16)));
                 node.sample(sample(2, T0 + 16, T0 + 17, 1.0, 10, GIB));
             }
             vec![node.feed()]
         }
     };
-    let sources = Sources {
-        nodes: Box::new(nodes),
-        zeal: watch::Sender::new(None).subscribe(),
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
-    };
+    let sources = sources(nodes);
     let config = RecorderConfig {
         flush_ticks: 1,
         ..RecorderConfig::new(paths.clone())
@@ -970,23 +960,12 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
             }
         }
     };
-    let sources = Sources {
-        nodes: Box::new(nodes),
-        zeal: watch::Sender::new(None).subscribe(),
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
-    };
+    let sources = sources(nodes);
     let config = RecorderConfig {
         flush_ticks: 1,
         ..RecorderConfig::new(paths.clone())
     };
     let mut recorder = Recorder::new(config, rx, sources);
-    let close = |run: u64, spawned: u64, totals: NodeResources, exact: bool| RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run,
-        spawned_at: at(spawned),
-        totals: Some(Box::new(totals)),
-        exact,
-    };
 
     // The old runtime's run 3, seen live.
     old.probe.send_replace(Some(probe(3, T0)));
@@ -997,18 +976,10 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
 
     // Removed with its data kept: the hub's final reading closes run 3, the supervisor
     // publishes its exit and the run stops. Added again on the same folder before the tick.
-    tx.send(close(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), true))
+    tx.send(closed(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), true))
         .expect("the recorder's channel");
-    old.status.send_replace(Status {
-        last_exit: Some(ExitInfo {
-            code: Some(0),
-            class: ExitClass::Clean,
-            detail: None,
-            at: at(T0 + 16),
-            requested: true,
-        }),
-        ..Status::default()
-    });
+    old.status
+        .send_replace(exited(T0 + 16, ExitClass::Clean, 0));
     old.stop();
     added_again.store(true, Ordering::SeqCst);
     recorder.tick_at(at(T0 + 20));
@@ -1032,7 +1003,7 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     new.probe.send_replace(Some(probe(1, T0 + 25)));
     new.sample(sample(1, T0 + 25, T0 + 30, 2.0, 20, GIB));
     recorder.tick_at(at(T0 + 30));
-    tx.send(close(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), false))
+    tx.send(closed(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), false))
         .expect("the recorder's channel");
     new.sample(sample(1, T0 + 25, T0 + 40, 3.0, 30, GIB));
     recorder.tick_at(at(T0 + 40));
@@ -1042,23 +1013,15 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     assert_eq!(runs(&new.files).len(), 1, "run 1 is still open");
 
     // Run 1 ends: the base holds run 3 once and run 1.
-    tx.send(close(
+    tx.send(closed(
         1,
         T0 + 25,
         sample(1, T0 + 25, T0 + 45, 4.0, 40, GIB),
         true,
     ))
     .expect("the recorder's channel");
-    new.status.send_replace(Status {
-        last_exit: Some(ExitInfo {
-            code: Some(0),
-            class: ExitClass::Clean,
-            detail: None,
-            at: at(T0 + 46),
-            requested: true,
-        }),
-        ..Status::default()
-    });
+    new.status
+        .send_replace(exited(T0 + 46, ExitClass::Clean, 0));
     new.stop();
     recorder.tick_at(at(T0 + 50));
     assert_eq!(node_row(&recorder).now.cpu_secs, 19.0);
@@ -1082,34 +1045,17 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
     let paths = Paths::under(dir.path());
     let node = FakeNode::new(&paths);
     let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
-    let exit = |at_secs: u64, class: ExitClass, code: i32| Status {
-        last_exit: Some(ExitInfo {
-            code: Some(code),
-            class,
-            detail: None,
-            at: at(at_secs),
-            requested: false,
-        }),
-        ..Status::default()
-    };
-    let close = |run: u64, spawned: u64, totals: NodeResources| RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("an id"),
-        run,
-        spawned_at: at(spawned),
-        totals: Some(Box::new(totals)),
-        exact: true,
-    };
 
     // Run 1 ended clean; run 2 runs.
     node.status
-        .send_replace(exit(T0 - 100, ExitClass::Clean, 0));
+        .send_replace(exited(T0 - 100, ExitClass::Clean, 0));
     node.probe.send_replace(Some(probe(2, T0)));
     node.sample(sample(2, T0, T0 + 10, 10.0, 100, GIB));
     recorder.tick_at(at(T0 + 10));
 
     // Run 2 crashes. The hub's final reading closed it and its probe is gone, but the status
     // still holds run 1's exit.
-    tx.send(close(2, T0, sample(2, T0, T0 + 12, 12.0, 120, GIB)))
+    tx.send(closed(2, T0, sample(2, T0, T0 + 12, 12.0, 120, GIB), true))
         .expect("the recorder's channel");
     node.stop();
     recorder.tick_at(at(T0 + 20));
@@ -1122,7 +1068,7 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
 
     // Its exit lands: the run closes with it, its counters once.
     node.status
-        .send_replace(exit(T0 + 13, ExitClass::Crash, 101));
+        .send_replace(exited(T0 + 13, ExitClass::Crash, 101));
     recorder.tick_at(at(T0 + 30));
     let lines = runs(&node.files);
     assert_eq!(
@@ -1138,8 +1084,13 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
     node.probe.send_replace(Some(probe(3, T0 + 40)));
     node.sample(sample(3, T0 + 40, T0 + 45, 1.0, 10, GIB));
     recorder.tick_at(at(T0 + 50));
-    tx.send(close(3, T0 + 40, sample(3, T0 + 40, T0 + 52, 2.0, 20, GIB)))
-        .expect("the recorder's channel");
+    tx.send(closed(
+        3,
+        T0 + 40,
+        sample(3, T0 + 40, T0 + 52, 2.0, 20, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
     node.stop();
     let mut t = T0 + 50;
     for _ in 1..recorder::CLOSE_AFTER {
@@ -1168,24 +1119,8 @@ fn latest_holds_the_rows_from_one_and_ten_minutes_and_a_day_ago() {
     let (mut stored, _) =
         SeriesStore::open(node.files.clone(), T0).expect("the node's history opens");
     let mut row = Row {
-        t: 0,
-        up: false,
         height: Some(1),
-        headers: None,
-        peers: None,
-        cpu_secs: 0.0,
-        rss: 0,
-        rss_max: 0,
-        read: 0,
-        written: 0,
-        net_in: None,
-        net_out: None,
-        up_secs: 0,
-        data: None,
-        fds: None,
-        threads: None,
-        zeal_requests: 0,
-        estimated_height: None,
+        ..Row::default()
     };
     for t in (T0 - 25 * 3_600..T0).step_by(10) {
         row.t = t;
@@ -1252,22 +1187,10 @@ fn live_row(t: u64, cpu: f64) -> Row {
     Row {
         t,
         up: true,
-        height: None,
-        headers: None,
-        peers: None,
         cpu_secs: cpu,
         rss: GIB,
         rss_max: GIB,
-        read: 0,
-        written: 0,
-        net_in: None,
-        net_out: None,
-        up_secs: 0,
-        data: None,
-        fds: None,
-        threads: None,
-        zeal_requests: 0,
-        estimated_height: None,
+        ..Row::default()
     }
 }
 
@@ -1710,11 +1633,7 @@ async fn machine_and_zeal_series_come_from_their_folders() {
         ..RecorderConfig::new(paths.clone())
     };
     let feed = node.feed();
-    let sources = Sources {
-        nodes: Box::new(move || vec![feed.clone()]),
-        zeal: watch::Sender::<Option<NodeResources>>::new(None).subscribe(),
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
-    };
+    let sources = sources(move || vec![feed.clone()]);
     let handle = recorder::spawn(config, recorder::channel(), sources).expect("the thread");
     let mut latest = handle.latest();
     within_limit(
@@ -1921,11 +1840,7 @@ async fn a_partial_data_size_is_not_recorded() {
         write_incompressible(&node.state.join(name), 0, 4096);
     }
     let feed = node.feed();
-    let sources = Sources {
-        nodes: Box::new(move || vec![feed.clone()]),
-        zeal: watch::Sender::<Option<NodeResources>>::new(None).subscribe(),
-        machine: watch::Sender::<Option<MachineResources>>::new(None).subscribe(),
-    };
+    let sources = sources(move || vec![feed.clone()]);
     let (_tx, rx) = recorder::channel();
     let config = RecorderConfig {
         size_limit: 2,
@@ -2020,13 +1935,12 @@ fn a_node_forgotten_within_a_tick_gets_no_row_then_counts_from_zero() {
     }
 
     // The hub's close of the old run comes late.
-    tx.send(RecMsg::RunClosed {
-        node: NodeId::new(NODE).expect("a valid id"),
-        run: 1,
-        spawned_at: at(spawned),
-        totals: Some(Box::new(sample(1, spawned, T0 + 5, 60.0, 2_000, GIB))),
-        exact: true,
-    })
+    tx.send(closed(
+        1,
+        spawned,
+        sample(1, spawned, T0 + 5, 60.0, 2_000, GIB),
+        true,
+    ))
     .expect("the recorder listens");
     recorder.tick_at(at(T0 + 20));
     let row = node_row(&recorder).now;

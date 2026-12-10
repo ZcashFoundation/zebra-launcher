@@ -23,7 +23,7 @@ pub const GAP_STEPS: u64 = 3;
 /// of the line, not written as `null`, and reads as `None`: Zeal's and the computer's rows
 /// have no height, peers or network, and every row of a stored series is written, so each
 /// byte counts (docs/RESOURCES.md, "History on disk").
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// When the row was taken, in seconds since the Unix epoch on the backend's clock. Rows
     /// are stored in the order they were taken, so after the clock steps back a row can be
