@@ -688,10 +688,8 @@ async fn mx_takes_every_sample_the_hub_reads() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
     let node = FakeNode::new(&paths);
-    let registration = hub.register(watch::channel(spec()).1);
-    let ended = registration.ended();
     node.probe.send_replace(Some(probe(1, now())));
-    let mut samples = registration.track(node.probe.subscribe());
+    let (mut samples, ended) = hub.track(watch::channel(spec()).1, node.probe.subscribe(), None);
     let mut feed = node.feed();
     feed.resources = samples.clone();
     feed.ended = ended;
@@ -796,10 +794,9 @@ async fn a_run_is_closed_once_and_before_the_next_runs_readings() {
     let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
     let (tx, rx) = recorder::channel();
     let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
-    let registration = hub.register(watch::channel(spec()).1);
-    let finals = registration.final_readings();
+    let (finals, requests) = resources::FinalReadings::channel();
     let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
-    let samples = registration.track(probe_rx);
+    let (samples, _) = hub.track(watch::channel(spec()).1, probe_rx, Some(requests));
     run_shows(&samples, Some(1)).await;
 
     // Run 1 exits: its final reading closes it, exactly, before the answer.
@@ -840,9 +837,8 @@ async fn a_run_replaced_without_a_final_reading_closes_before_the_next_runs_read
     let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
     let (tx, rx) = recorder::channel();
     let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
-    let registration = hub.register(watch::channel(spec()).1);
     let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
-    let samples = registration.track(probe_rx);
+    let samples = hub.track(watch::channel(spec()).1, probe_rx, None).0;
     run_shows(&samples, Some(1)).await;
     let mut messages: Vec<RecMsg> = rx.try_iter().collect();
     assert_eq!(closes(&messages), []);
@@ -865,10 +861,9 @@ async fn a_final_reading_of_a_run_not_followed_yet_closes_the_run_before_it_firs
     let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
     let (tx, rx) = recorder::channel();
     let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
-    let registration = hub.register(watch::channel(spec()).1);
-    let finals = registration.final_readings();
+    let (finals, requests) = resources::FinalReadings::channel();
     let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
-    let samples = registration.track(probe_rx);
+    let (samples, _) = hub.track(watch::channel(spec()).1, probe_rx, Some(requests));
     run_shows(&samples, Some(1)).await;
     let mut messages: Vec<RecMsg> = rx.try_iter().collect();
 

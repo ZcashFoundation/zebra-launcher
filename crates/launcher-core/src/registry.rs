@@ -301,7 +301,7 @@ pub struct NodeHandle {
     pub resources: watch::Receiver<Option<NodeResources>>,
     /// The last sample of the node's newest run whose sample was withdrawn:
     /// on Linux its final reading, which `resources` turns into `None`
-    /// milliseconds later ([`resources::Registration::ended`]).
+    /// milliseconds later (`ended`, [`resources::HubHandle::track`]).
     pub ended: watch::Receiver<Option<NodeResources>>,
     /// How many WARN, ERROR and stderr lines the node's current run logged, and WARN and ERROR
     /// lines all its runs logged, from its supervisor

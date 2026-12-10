@@ -360,9 +360,9 @@ Windows needs none of this: the job keeps the totals.
 | File | What it holds |
 | --- | --- |
 | `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `ExitIo`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (60 s). |
-| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub` and `spawn_hub_with` (with the history Recorder's sender), `HubHandle::register` and `Registration::track` (`HubHandle::track` for a node without final readings), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; each run's close and every sample's memory to the Recorder; the pure filter of Zeal's reading (`without_nodes`). |
+| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub` and `spawn_hub_with` (with the history Recorder's sender), `HubHandle::track` (a node's samples and `ended`), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; each run's close and every sample's memory to the Recorder; the pure filter of Zeal's reading (`without_nodes`). |
 | `registry.rs` | `RegistryConfig.reader` (this platform's by default), `RegistryConfig.hub` and `RegistryConfig.recorder`; `spawn` starts a hub when none is given, with the Recorder's sender; `RegistryHandle::hub`. |
-| `runtime.rs` | `spawn` registers the node on the hub with its spec watch, gives the registration's `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe. |
+| `runtime.rs` | `spawn` gives a new `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe on the hub with the node's spec watch and that channel's requests. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
 | `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call; btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree (`own_process`) without the spawn check, and its I/O without its reaped children's. |
@@ -419,49 +419,40 @@ its own, on ticks that were not aligned.
 **Wiring.** `registry::spawn` takes `RegistryConfig::hub`, or when it is `None` starts a hub
 with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) every
 `RegistryConfig::resource_interval` (5 s); `RegistryHandle::hub` returns it. For each node,
-`Actor::new_runtime` makes the node's spec watch first. `runtime::spawn` calls
-`hub.register(spec_rx)` before it starts the supervisor, sets
-`SupervisorConfig::final_readings` to the registration's `FinalReadings`, and once the
-supervisor exists calls `registration.track(supervisor.watch_probe())`.
-`NodeHandle.resources` is the receiver that returns, and `NodeHandle.ended` is
-`registration.ended()`, taken before the track.
+`Actor::new_runtime` makes the node's spec watch first. `runtime::spawn` makes a
+`FinalReadings::channel()` before it starts the supervisor, sets
+`SupervisorConfig::final_readings` to its sender, and once the supervisor exists calls
+`hub.track(spec_rx, supervisor.watch_probe(), Some(final_requests))`.
+`NodeHandle.resources` and `NodeHandle.ended` are the two receivers that returns. A
+request sent before the track waits in the channel.
 
 ```rust
 /// Starts the hub, which reads with `reader` every `every` (5 s), and Zeal's own process.
 pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle;
 
 impl HubHandle {
-    /// Before the supervisor exists: holds the node's final-reading channel.
-    pub fn register(&self, spec: watch::Receiver<NodeSpec>) -> Registration;
-    /// `register(spec).track(probe)`: a node whose runs get no final reading.
+    /// Sync: one command over an unbounded channel. Returns the samples, and the last
+    /// sample of the newest run whose sample was withdrawn or replaced (`ended`).
     pub fn track(
         &self,
         spec: watch::Receiver<NodeSpec>,
         probe: watch::Receiver<Option<TreeProbe>>,
-    ) -> watch::Receiver<Option<NodeResources>>;
+        finals: Option<mpsc::Receiver<FinalReq>>,
+    ) -> (watch::Receiver<Option<NodeResources>>, watch::Receiver<Option<NodeResources>>);
     /// Zeal's own row (see below).
     pub fn zeal(&self) -> watch::Receiver<Option<NodeResources>>;
 }
 
-impl Registration {
-    /// For `SupervisorConfig::final_readings`; cheap to clone.
-    pub fn final_readings(&self) -> FinalReadings;
-    /// The last sample of the newest run whose sample was withdrawn or replaced.
-    pub fn ended(&self) -> watch::Receiver<Option<NodeResources>>;
-    /// Sync: one command over an unbounded channel.
-    pub fn track(
-        self,
-        probe: watch::Receiver<Option<TreeProbe>>,
-    ) -> watch::Receiver<Option<NodeResources>>;
-}
-
 impl FinalReadings {
+    /// A sender, for `SupervisorConfig::final_readings` (cheap to clone), and its requests.
+    pub fn channel() -> (Self, mpsc::Receiver<FinalReq>);
     /// Sends `FinalReq { run, io, ack }` and waits at most `limit` for the ack.
     pub async fn read(&self, run: u64, io: Option<ExitIo>, limit: Duration) -> bool;
 }
 ```
 
-1. **Track.** `track` sends the node to the actor and returns the receiver of its samples.
+1. **Track.** `track` sends the node to the actor and returns the receivers of its samples
+   and of `ended`.
    The channel is unbounded, so `track` needs no await: each node's runtime tracks its node
    once and the actor takes each track as it comes, so at most `MAX_NODES` + 1 wait (the
    nodes, and Zeal's own row, which `spawn_hub` tracks first).
@@ -527,7 +518,7 @@ impl FinalReadings {
      interval of the bridge's tick, which reads only the newest value: it would carry only
      the `None`. So whenever the hub withdraws a node's sample (the run ended, or its reader
      panicked) or replaces it with a newer run's, it first publishes that
-     sample on the node's `ended` watch (`Registration::ended`, `NodeHandle.ended`). The tick
+     sample on the node's `ended` watch (`HubHandle::track`, `NodeHandle.ended`). The tick
      carries it as `NodeTick::ended`, read after `resources`, and the UI files it in the
      node's history before the tick's `resources` (`ResourceHistory::push_ended`, which
      skips the sample it took last, since a tick with every value carries it again). A run
@@ -1755,8 +1746,8 @@ timebase path runs) and windows-2025 (`ci.yml`).
 
 They use `support/helpers.rs`, a 200 ms interval and `watch::Receiver::wait_for`. Each test
 samples its fake-zebrad through a hub of its own (`spawn_hub` with `platform_reader()`),
-registered before the supervisor as a node's runtime does it, so the hub takes each run's
-final reading.
+with a `FinalReadings` channel made before the supervisor, as a node's runtime does it, so
+the hub takes each run's final reading.
 
 New fake-zebrad modes, documented in its mode table:
 

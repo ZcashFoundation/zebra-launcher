@@ -75,14 +75,14 @@ impl Live {
             .extend(env.iter().map(|(key, value)| (key.into(), value.into())));
         let hub = resources::spawn_hub(platform_reader(), interval);
         let spec = watch::channel(NodeSpec::first(Network::Mainnet)).1;
-        let registration = hub.register(spec);
+        let (finals, requests) = resources::FinalReadings::channel();
         let mut config = fast_supervisor_config(command);
-        config.final_readings = Some(registration.final_readings());
+        config.final_readings = Some(finals);
         configure(&mut config);
         let handle = supervisor::spawn(config).expect("supervisor");
-        #[cfg(target_os = "linux")]
-        let ended = registration.ended();
-        let samples = registration.track(handle.watch_probe());
+        let (samples, ended) = hub.track(spec, handle.watch_probe(), Some(requests));
+        #[cfg(not(target_os = "linux"))]
+        drop(ended);
         within(handle.start()).await.expect("start");
         Live {
             _dir: dir,

@@ -79,7 +79,8 @@ async fn a_reaped_child_does_not_count_in_zeals_row() {
         spawned_at: SystemTime::now(),
         spawned: Instant::now(),
     }));
-    let mut node = hub.track(watch::channel(NodeSpec::first(Network::Mainnet)).1, probe);
+    let spec = watch::channel(NodeSpec::first(Network::Mainnet)).1;
+    let mut node = hub.track(spec, probe, None).0;
     // Its spin is over once its rate falls; on a loaded computer the spin may get less than
     // its 1.5 s, but at least 1 s, which Zeal's row must not gain.
     let lived = until(&mut node, "the child's spin and write", |sample| {

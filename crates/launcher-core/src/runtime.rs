@@ -22,7 +22,7 @@ use crate::{
     paths::Paths,
     process::{Spawner, ZebradCommand},
     registry::RegistryConfig,
-    resources::HubHandle,
+    resources::{FinalReadings, HubHandle},
     rpc::RpcClient,
     supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
 };
@@ -52,7 +52,7 @@ pub struct NodeActors {
     /// while it has no run or on a platform that is not measured yet.
     pub resources: watch::Receiver<Option<NodeResources>>,
     /// The last sample of the node's newest run whose sample the hub
-    /// withdrew ([`Registration::ended`](crate::resources::Registration::ended)).
+    /// withdrew (`ended`, [`HubHandle::track`]).
     pub ended: watch::Receiver<Option<NodeResources>>,
 }
 
@@ -152,8 +152,8 @@ pub fn spawn(
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));
     supervisor_config.listeners = listeners;
     supervisor_config.log_span = log_span.clone();
-    let registration = hub.register(spec);
-    supervisor_config.final_readings = Some(registration.final_readings());
+    let (finals, final_requests) = FinalReadings::channel();
+    supervisor_config.final_readings = Some(finals);
     supervisor_config.spawner = Some(spawner.clone());
     if let Some(customize) = &config.customize {
         customize(&current, &mut supervisor_config);
@@ -180,8 +180,7 @@ pub fn spawn(
         log_span,
         Arc::clone(&requests),
     );
-    let ended = registration.ended();
-    let resources = registration.track(supervisor.watch_probe());
+    let (resources, ended) = hub.track(spec, supervisor.watch_probe(), Some(final_requests));
     Ok(NodeActors {
         supervisor,
         stats,

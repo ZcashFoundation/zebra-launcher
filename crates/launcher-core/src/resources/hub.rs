@@ -35,7 +35,7 @@
 //! - A run's last sample is kept for those who read the samples only now and then: when the
 //!   hub withdraws a node's sample (its run ended, or its reader panicked) or replaces it with
 //!   a newer run's, it first publishes that sample as the run's last
-//!   ([`Registration::ended`]). The bridge's tick reads the samples every 5 s, and the final
+//!   (`ended`, [`HubHandle::track`]). The bridge's tick reads the samples every 5 s, and the final
 //!   reading is followed by the run's `None` within milliseconds.
 //! - What the hub logs about a node goes in a `node` span built as it logs, from the node's
 //!   spec as it is then, so a renamed node's lines carry its new id. The hub logs in no span
@@ -134,21 +134,20 @@ fn start(
     recorder: Option<RecorderSender>,
 ) -> HubHandle {
     // Unbounded, so `track` needs no await: each node's runtime tracks its node once, and the
-    // actor takes each track as it comes, so at most MAX_NODES + 1 (the nodes and Zeal) wait.
+    // actor takes each node as it comes, so at most MAX_NODES + 1 (the nodes and Zeal) wait.
     let (cmds, rx) = mpsc::unbounded_channel();
-    // Without `own`, the sender goes at once: the row stays `None`, and its receiver closed.
-    let (tx, zeal) = watch::channel(None);
-    if let Some(probe) = own {
-        let (probe_tx, probe) = watch::channel(Some(probe));
-        // The first track the actor takes: Zeal is read at once, as a node's new run is.
-        let _ = cmds.send(Track {
-            who: Who::Zeal { _probe: probe_tx },
-            probe,
-            tx,
-            ended: watch::Sender::new(None),
-            finals: None,
-        });
-    }
+    // Without `own`, the row stays `None`, and its receiver closed.
+    let zeal = match own {
+        Some(probe) => {
+            let (probe_tx, probe) = watch::channel(Some(probe));
+            let node = Node::new(Who::Zeal { _probe: probe_tx }, probe, None);
+            let zeal = node.tx.subscribe();
+            // The first node the actor takes: Zeal is read at once, as a node's new run is.
+            let _ = cmds.send(node);
+            zeal
+        }
+        None => watch::channel(None).1,
+    };
     let hub = Hub {
         reader,
         every,
@@ -164,33 +163,42 @@ fn start(
 /// Tracks nodes on the hub, and gives Zeal's own row. Cheap to clone.
 #[derive(Clone, Debug)]
 pub struct HubHandle {
-    cmds: mpsc::UnboundedSender<Track>,
+    cmds: mpsc::UnboundedSender<Node>,
     zeal: watch::Receiver<Option<NodeResources>>,
 }
 
 impl HubHandle {
-    /// Registers the node whose spec `spec` follows, before its supervisor exists: the
-    /// supervisor takes the registration's [`FinalReadings`], and [`Registration::track`]
-    /// then follows the supervisor's probe. What the hub logs about the node carries `spec`'s
-    /// id as it is then.
-    pub fn register(&self, spec: watch::Receiver<NodeSpec>) -> Registration {
-        let (finals, requests) = FinalReadings::channel();
-        Registration {
-            cmds: self.cmds.clone(),
-            spec,
-            finals,
-            requests,
-            ended: watch::Sender::new(None),
-        }
-    }
-
-    /// [`Registration::track`] for a node registered now, whose runs get no final reading.
+    /// Samples the tree of each run `probe` names, from its spawn until the probe is `None`.
+    /// What the hub logs about the node carries `spec`'s id as it is then. A run's final
+    /// reading, asked through the [`FinalReadings`] whose requests are `finals`, is read at
+    /// once; a request sent before this call waits in the channel.
+    ///
+    /// Returns, in this order:
+    /// - the samples: `None` between runs, and after a reader panic until the next run;
+    /// - `ended`: the last sample of the node's newest run whose sample the hub withdrew (the
+    ///   run ended, or its reader panicked) or replaced with a newer run's, published just
+    ///   before that. The samples hold only the newest, so one who reads them now and then,
+    ///   as the bridge's tick does every 5 s, would see a run's final reading turn into `None`
+    ///   within milliseconds and miss it; this keeps it. `None` until a run's sample is
+    ///   withdrawn.
+    ///
+    /// The node is dropped when the probe's sender closes or every receiver of its samples is
+    /// gone, and both receivers close with it. A hub that has ended returns closed receivers
+    /// holding `None`.
     pub fn track(
         &self,
         spec: watch::Receiver<NodeSpec>,
         probe: watch::Receiver<Option<TreeProbe>>,
-    ) -> watch::Receiver<Option<NodeResources>> {
-        self.register(spec).track(probe)
+        finals: Option<mpsc::Receiver<FinalReq>>,
+    ) -> (
+        watch::Receiver<Option<NodeResources>>,
+        watch::Receiver<Option<NodeResources>>,
+    ) {
+        let node = Node::new(Who::Node(spec), probe, finals);
+        let samples = (node.tx.subscribe(), node.ended.subscribe());
+        // A hub that has ended drops the node, and with it the senders.
+        let _ = self.cmds.send(node);
+        samples
     }
 
     /// Zeal's own row (docs/RESOURCES.md, "Zeal's own row"): Zeal's process and those of its
@@ -204,60 +212,8 @@ impl HubHandle {
     }
 }
 
-/// A node on the hub before its supervisor exists ([`HubHandle::register`]). Its supervisor
-/// takes [`Self::final_readings`], and [`Self::track`] then follows the supervisor's probe.
-#[derive(Debug)]
-pub struct Registration {
-    cmds: mpsc::UnboundedSender<Track>,
-    spec: watch::Receiver<NodeSpec>,
-    finals: FinalReadings,
-    requests: mpsc::Receiver<FinalReq>,
-    ended: watch::Sender<Option<NodeResources>>,
-}
-
-impl Registration {
-    /// Where the node's supervisor asks for the final reading of each run.
-    pub fn final_readings(&self) -> FinalReadings {
-        self.finals.clone()
-    }
-
-    /// The last sample of the node's newest run whose sample the hub withdrew (the run ended,
-    /// or its reader panicked) or replaced with a newer run's, published just before that.
-    /// The samples of [`Self::track`] hold only the newest, so one who reads them now and
-    /// then, as the bridge's tick does every 5 s, would see a run's final reading turn into
-    /// `None` within milliseconds and miss it; this keeps it. `None` until a run's sample is
-    /// withdrawn; closed when the node is dropped.
-    pub fn ended(&self) -> watch::Receiver<Option<NodeResources>> {
-        self.ended.subscribe()
-    }
-
-    /// Samples the tree of each run `probe` names, from its spawn until the probe is `None`,
-    /// and publishes the samples to the receiver it returns. That holds `None` between runs,
-    /// and after a reader panic until the next run. A run's final reading, asked through
-    /// [`Self::final_readings`], is read at once.
-    ///
-    /// The node is dropped when the probe's sender closes or every receiver of its samples is
-    /// gone. A hub that has ended returns a closed receiver holding `None`.
-    pub fn track(
-        self,
-        probe: watch::Receiver<Option<TreeProbe>>,
-    ) -> watch::Receiver<Option<NodeResources>> {
-        let (tx, rx) = watch::channel(None);
-        // A hub that has ended drops the track, and with it the sender.
-        let _ = self.cmds.send(Track {
-            who: Who::Node(self.spec),
-            probe,
-            tx,
-            ended: self.ended,
-            finals: Some(self.requests),
-        });
-        rx
-    }
-}
-
 /// Where a node's supervisor asks the hub for the final reading of a run: on Linux, once the
-/// run's process has exited and before it is reaped. One per node
-/// ([`Registration::final_readings`]); cheap to clone.
+/// run's process has exited and before it is reaped. One per node; cheap to clone.
 #[derive(Clone, Debug)]
 pub struct FinalReadings(mpsc::Sender<FinalReq>);
 
@@ -274,9 +230,8 @@ pub struct FinalReq {
 }
 
 impl FinalReadings {
-    /// A sender and the receiver of its requests, not tied to a hub:
-    /// [`HubHandle::register`] gives the receiver to the hub, and a test can answer the
-    /// requests itself.
+    /// A sender and the receiver of its requests, not tied to a hub: [`HubHandle::track`]
+    /// gives the receiver to the hub, and a test can answer the requests itself.
     pub fn channel() -> (Self, mpsc::Receiver<FinalReq>) {
         let (tx, rx) = mpsc::channel(FINAL_REQUESTS);
         (Self(tx), rx)
@@ -294,17 +249,6 @@ impl FinalReadings {
         .await
         .unwrap_or(false)
     }
-}
-
-/// A tree to sample.
-struct Track {
-    who: Who,
-    probe: watch::Receiver<Option<TreeProbe>>,
-    tx: watch::Sender<Option<NodeResources>>,
-    /// Its runs' last samples ([`Registration::ended`]); nobody reads Zeal's.
-    ended: watch::Sender<Option<NodeResources>>,
-    /// The requests for its runs' final readings; `None` for Zeal's own process.
-    finals: Option<mpsc::Receiver<FinalReq>>,
 }
 
 /// Whose tree a tracked entry is.
@@ -367,11 +311,12 @@ struct Node {
     who: Who,
     probe: watch::Receiver<Option<TreeProbe>>,
     tx: watch::Sender<Option<NodeResources>>,
-    /// Its runs' last samples, published through [`publish`].
+    /// Its runs' last samples, published through [`publish`]; nobody reads Zeal's.
     ended: watch::Sender<Option<NodeResources>>,
     /// Wakes the actor for this node; armed when it is polled, and spent when it wakes.
     wake: Option<WakeFuture>,
-    /// The requests for its runs' final readings, until every sender is gone.
+    /// The requests for its runs' final readings, until every sender is gone; `None` for
+    /// Zeal's own process.
     finals: Option<mpsc::Receiver<FinalReq>>,
     /// The run the probe names, from the probe's `Some` until it changes.
     run: Option<Run>,
@@ -526,7 +471,7 @@ fn without_nodes(reading: &mut TreeReading, own: u32, roots: &[u32]) {
 
 /// Publishes `next` on `tx`, a node's samples. A sample of another run that it replaces, with
 /// `None` or with a newer run's sample, goes on `ended` first, as that run's last
-/// ([`Registration::ended`]). `None` over `None` wakes no receiver.
+/// ([`HubHandle::track`]). `None` over `None` wakes no receiver.
 fn publish(
     tx: &watch::Sender<Option<NodeResources>>,
     ended: &watch::Sender<Option<NodeResources>>,
@@ -554,6 +499,23 @@ fn unlogged(denied: Denied, logged: Denied) -> bool {
 }
 
 impl Node {
+    fn new(
+        who: Who,
+        probe: watch::Receiver<Option<TreeProbe>>,
+        finals: Option<mpsc::Receiver<FinalReq>>,
+    ) -> Self {
+        Node {
+            who,
+            probe,
+            tx: watch::Sender::new(None),
+            ended: watch::Sender::new(None),
+            wake: None,
+            finals,
+            run: None,
+            logged: Denied::default(),
+        }
+    }
+
     /// The request for its run, if it has one that is read.
     fn request(&self, descriptors: bool) -> Option<TreeRequest> {
         let run = self.run.as_ref().filter(|run| !run.stopped)?;
@@ -575,7 +537,7 @@ impl Node {
 }
 
 impl Hub {
-    async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Track>) {
+    async fn run(mut self, mut cmds: mpsc::UnboundedReceiver<Node>) {
         // The first tick is one interval in: a node tracked at the start is read at once.
         let mut ticker =
             tokio::time::interval_at(tokio::time::Instant::now() + self.every, self.every);
@@ -584,19 +546,10 @@ impl Hub {
         let mut open = true;
         loop {
             tokio::select! {
-                track = cmds.recv(), if open => match track {
-                    Some(Track { who, probe, tx, ended, finals }) => {
+                node = cmds.recv(), if open => match node {
+                    Some(node) => {
                         let i = self.nodes.len();
-                        self.nodes.push(Node {
-                            who,
-                            probe,
-                            tx,
-                            ended,
-                            wake: None,
-                            finals,
-                            run: None,
-                            logged: Denied::default(),
-                        });
+                        self.nodes.push(node);
                         self.follow(i).await
                     }
                     None => open = false,
@@ -1052,7 +1005,7 @@ mod tests {
 
     fn track(hub: &HubHandle, id: &str, pid: u32, run: u64) -> Tracked {
         let (probe, probe_rx) = watch::channel(Some(self::probe(pid, run)));
-        let rx = hub.track(spec(id), probe_rx);
+        let rx = hub.track(spec(id), probe_rx, None).0;
         Tracked { probe, rx }
     }
 
@@ -1107,7 +1060,7 @@ mod tests {
         let (reader, mut calls) = Fake::new(steady);
         let hub = nodes_only(reader, EVERY);
         let (_probe, probe_rx) = watch::channel(None);
-        let mut rx = hub.track(spec("zebrad-mainnet"), probe_rx);
+        let mut rx = hub.track(spec("zebrad-mainnet"), probe_rx, None).0;
         tokio::time::sleep(EVERY * 3).await;
         assert!(!rx.has_changed().expect("the hub is alive"));
         assert_eq!(*rx.borrow_and_update(), None);
@@ -1374,10 +1327,9 @@ mod tests {
             }
         });
         let hub = nodes_only(reader, EVERY);
-        let registration = hub.register(spec("zebrad-mainnet"));
-        let finals = registration.final_readings();
+        let (finals, requests) = FinalReadings::channel();
         let (probe_tx, probe_rx) = watch::channel(Some(probe(100, 1)));
-        let mut rx = registration.track(probe_rx);
+        let (mut rx, _) = hub.track(spec("zebrad-mainnet"), probe_rx, Some(requests));
         let first = next(&mut rx).await.expect("run 1, read at once");
         let io = ExitIo {
             read: 5_000,
@@ -1437,10 +1389,9 @@ mod tests {
     async fn a_run_that_ends_before_the_hub_follows_it_is_read_once() {
         let (reader, mut calls) = Fake::new(steady);
         let hub = nodes_only(reader, EVERY);
-        let registration = hub.register(spec("zebrad-mainnet"));
-        let finals = registration.final_readings();
+        let (finals, requests) = FinalReadings::channel();
         let (probe_tx, probe_rx) = watch::channel(None);
-        let mut rx = registration.track(probe_rx);
+        let (mut rx, _) = hub.track(spec("zebrad-mainnet"), probe_rx, Some(requests));
         // The hub takes the track, and finds no run.
         tokio::time::sleep(Duration::from_millis(1)).await;
         // The run starts and ends before the hub wakes: the request comes with the new probe.
@@ -1461,11 +1412,9 @@ mod tests {
     async fn a_runs_last_sample_is_kept_when_it_is_withdrawn_or_replaced() {
         let (reader, _calls) = Fake::new(steady);
         let hub = nodes_only(reader, EVERY);
-        let registration = hub.register(spec("zebrad-mainnet"));
-        let finals = registration.final_readings();
-        let mut ended = registration.ended();
+        let (finals, requests) = FinalReadings::channel();
         let (probe_tx, probe_rx) = watch::channel(Some(probe(100, 1)));
-        let mut rx = registration.track(probe_rx);
+        let (mut rx, mut ended) = hub.track(spec("zebrad-mainnet"), probe_rx, Some(requests));
         next(&mut rx).await.expect("run 1, read at once");
         next(&mut rx).await.expect("run 1 on the tick");
         assert_eq!(*ended.borrow_and_update(), None, "no run ended yet");
@@ -1715,7 +1664,7 @@ mod tests {
             .in_scope(|| nodes_only(reader, EVERY));
         let (spec_tx, spec_rx) = watch::channel(spec_named("zebrad-mainnet"));
         let (probe_tx, probe_rx) = watch::channel(None);
-        let _rx = hub.track(spec_rx, probe_rx);
+        let _rx = hub.track(spec_rx, probe_rx, None);
         let mut runs = 0;
         assert_eq!(
             warning_of_a_new_run(&probe_tx, &mut runs, &mut warnings).await,
