@@ -201,16 +201,9 @@ pub(super) struct Actor {
     logs: broadcast::Sender<Arc<LogLine>>,
     history: VecDeque<Arc<LogLine>>,
     next_seq: u64,
-    /// The current run's counts, moved by `record` and started again by `install_run`, which
-    /// carries their total of every run on.
-    log_counts: LogCounts,
-    /// Where `log_counts` go out, at most every [`SupervisorConfig::log_counts_every`].
+    /// The current run's counts, published as `record` moves them and started again by
+    /// `install_run`, which carries their total of every run on.
     log_counts_tx: watch::Sender<LogCounts>,
-    /// When the counts that moved since they last went out go out: `None` while the published
-    /// counts are current. On tokio's clock, so a test can pause it.
-    log_counts_due: Option<tokio::time::Instant>,
-    /// When the counts last went out; `None` before the first time.
-    log_counts_sent: Option<tokio::time::Instant>,
     /// The thread that spawns zebrad: [`SupervisorConfig::spawner`], or one of its own.
     spawner: Spawner,
     log_file: Option<LogFileWriter>,
@@ -274,10 +267,7 @@ impl Actor {
             probe,
             logs,
             next_seq: 0,
-            log_counts: LogCounts::default(),
             log_counts_tx,
-            log_counts_due: None,
-            log_counts_sent: None,
             spawner,
             log_file,
             child_tx,
@@ -324,10 +314,6 @@ impl Actor {
                 _ = sleep_until_or_never(deadline) => self.on_timer().await,
             }
         }
-        // The last counts go out before the sender closes.
-        if self.log_counts_due.is_some() {
-            self.publish_log_counts(tokio::time::Instant::now());
-        }
         // zebrad's last lines are on disk, and the file closed, before the
         // shutdown is answered: Zeal may exit, or delete the node's folder.
         if let Some(log_file) = self.log_file.take() {
@@ -351,9 +337,6 @@ impl Actor {
             if let Some(run_deadline) = run_deadline {
                 deadline = Some(deadline.map_or(run_deadline, |d| d.min(run_deadline)));
             }
-        }
-        if let Some(due) = self.log_counts_due.map(tokio::time::Instant::into_std) {
-            deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         deadline
     }
@@ -679,14 +662,8 @@ impl Actor {
             started_at: spawned,
             tasks,
         });
-        // The ending run's counts that wait for their deadline go out now, past the rate limit
-        // once per run: the new run's would replace them before that deadline. The new run's
-        // then wait their turn, so the old run's last counts stay out until then.
-        if self.log_counts_due.is_some() {
-            self.publish_log_counts(tokio::time::Instant::now());
-        }
-        self.log_counts = self.log_counts.next_run(id);
-        self.log_counts_moved();
+        self.log_counts_tx
+            .send_modify(|counts| *counts = counts.next_run(id));
         self.probe.send_replace(Some(probe));
         self.status.send_modify(|s| {
             s.phase = Phase::Starting;
@@ -790,10 +767,6 @@ impl Actor {
     }
 
     async fn on_timer(&mut self) {
-        let tokio_now = tokio::time::Instant::now();
-        if self.log_counts_due.is_some_and(|due| tokio_now >= due) {
-            self.publish_log_counts(tokio_now);
-        }
         let now = Instant::now();
         if let Some(run) = self.run.as_mut() {
             // zebrad has exited, held for its final reading: the stop is done.
@@ -1089,9 +1062,8 @@ impl Actor {
         }
         self.history.push_back(line.clone());
         let _ = self.logs.send(line.clone());
-        if self.log_counts.count(&line) {
-            self.log_counts_moved();
-        }
+        self.log_counts_tx
+            .send_if_modified(|counts| counts.count(&line));
 
         if let Some(run) = self.run.as_mut()
             && let Some(event) = run.detector.detect(&line)
@@ -1140,34 +1112,6 @@ impl Actor {
             }
             _ => {}
         }
-    }
-
-    /// The run's log counts moved: they go out now when they last went out
-    /// [`SupervisorConfig::log_counts_every`] ago or never, and otherwise once that has passed,
-    /// a deadline of [`Self::next_deadline`]. A due time that has passed is checked here as well
-    /// as on the timer: a flood of lines keeps the actor's loop on its child events, ahead of
-    /// the timer.
-    fn log_counts_moved(&mut self) {
-        let now = tokio::time::Instant::now();
-        let due = match (self.log_counts_due, self.log_counts_sent) {
-            (Some(due), _) => due,
-            (None, Some(sent)) => sent
-                .checked_add(self.config.log_counts_every)
-                .unwrap_or(now),
-            (None, None) => now,
-        };
-        if now >= due {
-            self.publish_log_counts(now);
-        } else {
-            self.log_counts_due = Some(due);
-        }
-    }
-
-    /// Publishes the run's log counts, as of `now`.
-    fn publish_log_counts(&mut self, now: tokio::time::Instant) {
-        self.log_counts_tx.send_replace(self.log_counts);
-        self.log_counts_sent = Some(now);
-        self.log_counts_due = None;
     }
 
     /// Adds the actor's own note to the log stream: what it did, at INFO.

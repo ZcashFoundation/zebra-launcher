@@ -893,7 +893,6 @@ async fn late_subscriber_gets_history_then_contiguous_live_lines() {
 async fn stderr_flood_does_not_block_and_history_is_bounded() {
     let mut fx = fixture("stderr-flood");
     fx.config.history_capacity = 500;
-    fx.config.log_counts_every = Duration::from_millis(100);
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
     let mut counts = handle.watch_log_counts();
     let started = std::time::Instant::now();
@@ -943,8 +942,7 @@ async fn wait_counts(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn log_counts_follow_a_run() {
     // eos-warn: zebrad's end-of-support WARN on every 50 ms heartbeat, nothing on stderr.
-    let mut fx = fixture("eos-warn");
-    fx.config.log_counts_every = Duration::from_millis(100);
+    let fx = fixture("eos-warn");
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
     let mut counts = handle.watch_log_counts();
     assert_eq!(
@@ -962,75 +960,10 @@ async fn log_counts_follow_a_run() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-/// A count that moves goes out at once when the last publish is 5 s old, and otherwise once it
-/// is, with whatever moved meanwhile.
-#[tokio::test(start_paused = true)]
-async fn log_counts_are_published_at_most_every_five_seconds() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let config = SupervisorConfig::new(fake_zebrad_command("ok", &dir.path().join("zebrad.toml")));
-    assert_eq!(supervisor::LOG_COUNTS_EVERY, Duration::from_secs(5));
-    assert_eq!(config.log_counts_every, supervisor::LOG_COUNTS_EVERY);
-    // Never started: the launcher's notes are the lines counted, under run 0.
-    let handle = supervisor::spawn(config).expect("spawn supervisor");
-    let mut counts = handle.watch_log_counts();
-    let note = |level| assert!(handle.note(level, "zeal::test", "a line"), "queued");
-    let start = tokio::time::Instant::now();
-
-    note(LogLevel::Warn);
-    within(counts.changed()).await.expect("published");
-    assert_eq!(
-        start.elapsed(),
-        Duration::ZERO,
-        "the first goes out at once"
-    );
-    assert_eq!(
-        *counts.borrow_and_update(),
-        LogCounts {
-            warn: 1,
-            problems_total: 1,
-            ..LogCounts::new(0)
-        }
-    );
-
-    // What moves within the next 5 s waits for them; an INFO line moves nothing.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    note(LogLevel::Error);
-    note(LogLevel::Info);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    note(LogLevel::Warn);
-    tokio::time::sleep(Duration::from_millis(1_999)).await;
-    assert!(!counts.has_changed().expect("open"), "nothing before 5 s");
-    within(counts.changed()).await.expect("published");
-    assert_eq!(start.elapsed(), Duration::from_secs(5));
-    assert_eq!(
-        *counts.borrow_and_update(),
-        LogCounts {
-            warn: 2,
-            error: 1,
-            problems_total: 3,
-            ..LogCounts::new(0)
-        }
-    );
-
-    // Quiet for longer than 5 s, the next count goes out at once again.
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    note(LogLevel::Error);
-    within(counts.changed()).await.expect("published");
-    assert_eq!(start.elapsed(), Duration::from_secs(15));
-    assert_eq!(counts.borrow_and_update().error, 2);
-
-    // Lines that count nothing publish nothing.
-    note(LogLevel::Info);
-    tokio::time::sleep(supervisor::LOG_COUNTS_EVERY * 2).await;
-    assert!(!counts.has_changed().expect("open"), "nothing moved");
-    within(handle.shutdown()).await.expect("shutdown");
-}
-
-/// A run that crashes and restarts before its counts' deadline goes out with its last counts as
-/// the next run starts, and they stay out until the next run's turn: the lines it logged since
-/// its last publish are not lost to the next run's 0s.
+/// A run that crashes and restarts: the next run counts from 0, and its total keeps the crashed
+/// run's warnings, so the UI's badge does not lose them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_crashed_runs_last_counts_go_out_before_its_restart_counts_from_0() {
+async fn a_restarted_run_counts_from_0_and_keeps_the_crashed_runs_total() {
     let mut fx = fixture("crash");
     // Each run lives through the startup delay, then crashes. The first crash restarts zebrad
     // after 50 ms; the second gives up.
@@ -1039,36 +972,17 @@ async fn a_crashed_runs_last_counts_go_out_before_its_restart_counts_from_0() {
         "1500".to_string().into(),
     ));
     fx.config.restart.max_crashes = 2;
-    // Longer than the test: once run 1's 0s are out, nothing goes out on the deadline.
-    fx.config.log_counts_every = Duration::from_secs(600);
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    let mut counts = handle.watch_log_counts();
+    let counts = handle.watch_log_counts();
     within(handle.start()).await.expect("start");
-    assert_eq!(
-        *counts.borrow_and_update(),
-        LogCounts::new(1),
-        "run 1's 0s go out as it starts, so what it counts next waits"
-    );
     assert!(
-        handle.note(LogLevel::Warn, "zeal::test", "a warning inside the window"),
+        handle.note(LogLevel::Warn, "zeal::test", "a warning of run 1"),
         "queued"
     );
 
     let status = wait_phase(&handle, |p| matches!(p, Phase::Failed { .. })).await;
     assert_eq!(status.restarts, 1, "{status:?}");
-    // Run 1 went out as run 2 started, with the WARN and the crash's stderr line, and stays
-    // out: run 2's counts wait for its turn.
-    assert_eq!(
-        *counts.borrow_and_update(),
-        LogCounts {
-            warn: 1,
-            stderr: 1,
-            problems_total: 1,
-            ..LogCounts::new(1)
-        }
-    );
-
-    // Run 2's counts go out as the supervisor shuts down, with run 1's WARN in their total.
+    // Run 2's counts: its crash's stderr line, with run 1's WARN in their total.
     within(handle.shutdown()).await.expect("shutdown");
     assert_eq!(
         *counts.borrow(),

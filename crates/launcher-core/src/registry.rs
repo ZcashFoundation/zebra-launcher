@@ -304,7 +304,7 @@ pub struct NodeHandle {
     /// milliseconds later ([`resources::Registration::ended`]).
     pub ended: watch::Receiver<Option<NodeResources>>,
     /// How many WARN, ERROR and stderr lines the node's current run logged, and WARN and ERROR
-    /// lines all its runs logged, from its supervisor at most every 5 s
+    /// lines all its runs logged, from its supervisor
     /// ([`supervisor::SupervisorHandle::watch_log_counts`]).
     pub log_counts: watch::Receiver<LogCounts>,
     /// Keeps the node's starts, data changes and config writes apart.

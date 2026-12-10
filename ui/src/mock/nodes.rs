@@ -205,8 +205,7 @@ pub(super) fn queue_stats(node: &NodeId, stats: Option<NodeStats>) {
     queue(node, |tick| tick.stats = Some(stats));
 }
 
-/// Notes `node`'s new log counts for the next tick, which carries the newest: the backend's
-/// supervisor publishes them at most every 5 s, as often as the ticks go out.
+/// Notes `node`'s new log counts for the next tick, which carries the newest.
 pub(super) fn queue_logs(node: &NodeId, counts: LogCounts) {
     queue(node, |tick| tick.logs = Some(counts));
 }

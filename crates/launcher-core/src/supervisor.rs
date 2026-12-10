@@ -17,8 +17,7 @@
 //!
 //! The actor counts the WARN, ERROR and stderr lines of the current run as it records them
 //! ([`LogCounts`]), with a total of the warnings and errors of all its runs, and publishes the
-//! counts at most every [`SupervisorConfig::log_counts_every`], so a node whose log nobody
-//! streams still has its problems counted.
+//! counts as they move, so a node whose log nobody streams still has its problems counted.
 //!
 //! The probe watch tells the ResourceHub which process tree to read: `Some` from the spawn
 //! until the run is finalized, after its exit drain. On Linux, with
@@ -64,9 +63,6 @@ const MIN_SHUTDOWN_CAP: Duration = Duration::from_secs(70);
 /// How long the exit waiter holds an exited zebrad, unreaped, for the ResourceHub's final
 /// reading of its run ([`SupervisorConfig::final_readings`]).
 pub const FINAL_READING_WAIT: Duration = Duration::from_secs(2);
-/// How often, at most, a supervisor publishes its run's [`LogCounts`]
-/// ([`SupervisorConfig::log_counts_every`]).
-pub const LOG_COUNTS_EVERY: Duration = Duration::from_secs(5);
 
 /// How long to wait for zebrad to stop, given the stop grace period, before
 /// giving up on a clean shutdown. Callers of a running supervisor use
@@ -122,11 +118,6 @@ pub struct SupervisorConfig {
     /// lives as long as the registry. Without it the supervisor starts a thread of its own,
     /// which lives as long as the supervisor.
     pub spawner: Option<Spawner>,
-    /// How often, at most, the run's [`LogCounts`] are published
-    /// ([`SupervisorHandle::watch_log_counts`]): a count that moves goes out at once when the
-    /// last publish is that old, and otherwise once it is. A run that ends goes out with its
-    /// last counts as the next one starts, whatever the time; the next run's 0s then wait.
-    pub log_counts_every: Duration,
 }
 
 /// An address zebrad will listen on ([`SupervisorConfig::listeners`]).
@@ -167,8 +158,8 @@ impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), 2,000 lines of history, the default
     /// restart policy, no pid file, no log file, no listeners to check, logs
-    /// in the span current at [`spawn`], no final readings, a spawner thread
-    /// of its own, and log counts published at most every [`LOG_COUNTS_EVERY`].
+    /// in the span current at [`spawn`], no final readings and a spawner thread
+    /// of its own.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
@@ -183,7 +174,6 @@ impl SupervisorConfig {
             log_span: LogSpan::Current,
             final_readings: None,
             spawner: None,
-            log_counts_every: LOG_COUNTS_EVERY,
         }
     }
 }
@@ -364,12 +354,10 @@ impl SupervisorHandle {
     }
 
     /// A receiver of the current run's [`LogCounts`]: its WARN, ERROR and stderr lines, the
-    /// launcher's notes included, published at most every
-    /// [`SupervisorConfig::log_counts_every`]. A new run counts from 0 under its own id, once
-    /// the run before it went out with its last counts, and carries on the total of every
-    /// run's warnings and errors ([`LogCounts::problems_total`]); before the first, the counts
-    /// are run 0's. The sender closes when the actor ends, once it has published its last
-    /// counts.
+    /// launcher's notes included, published as they move. A new run counts from 0 under its
+    /// own id, and carries on the total of every run's warnings and errors
+    /// ([`LogCounts::problems_total`]); before the first, the counts are run 0's. The sender
+    /// closes when the actor ends.
     pub fn watch_log_counts(&self) -> watch::Receiver<LogCounts> {
         self.log_counts.clone()
     }

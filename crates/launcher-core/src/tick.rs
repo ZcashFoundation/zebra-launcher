@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(tick.nodes[0].ended, Some(Some(last)));
     }
 
-    /// The supervisor publishes a run's counts at most every 5 s: each publish rides on the next
+    /// The supervisor publishes a run's counts as they move: each publish rides on the next
     /// tick, a new run's counts from 0 included, and a full tick carries them again.
     #[test]
     fn log_counts_ride_on_the_tick() {

@@ -63,7 +63,7 @@ pub struct NodeTick {
     #[serde(default, skip_serializing_if = "Option::is_none", with = "change")]
     pub ended: Option<Option<NodeResources>>,
     /// How many WARN, ERROR and stderr lines its current run logged, and WARN and ERROR lines
-    /// all its runs logged ([`LogCounts`]), which its supervisor publishes at most every 5 s.
+    /// all its runs logged ([`LogCounts`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<LogCounts>,
 }
