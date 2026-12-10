@@ -40,20 +40,12 @@ use launcher_types::{
     NodeProgram, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
 };
 use tokio::sync::{mpsc, watch};
-use tracing::{
-    Event, Level, Subscriber,
-    field::{Field, Visit},
-    span,
-};
-use tracing_subscriber::{
-    Layer,
-    layer::{Context, SubscriberExt},
-    registry::LookupSpan,
-};
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt;
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{LIMIT, contains, fake_zebrad, messages, within};
+use support::{LIMIT, Line, Lines, contains, fake_zebrad, messages, within};
 
 /// The ports [`free_ports`] has handed out in this test binary, a bit each: a
 /// port one test freed again is never another test's, as the system may hand
@@ -2193,69 +2185,6 @@ impl resources::Reader for Unreadable {
         _sticky: &[resources::Identity],
     ) -> std::io::Result<resources::TreeReading> {
         Err(std::io::Error::other("malformed /proc text"))
-    }
-}
-
-/// An event: its message, and the node it is about: its own `node` field, or else that of the
-/// innermost span in its scope that has one.
-#[derive(Debug)]
-struct Line {
-    message: String,
-    node: Option<String>,
-}
-
-/// Sends each event at `level` from a target under `target`, with its node found the way the
-/// app's log routing (`src-tauri/src/logging.rs`) finds the node a line is about.
-struct Lines {
-    target: &'static str,
-    level: Level,
-    tx: mpsc::UnboundedSender<Line>,
-}
-
-/// A span's `node` field.
-struct NodeField(String);
-
-/// The `node` and `message` fields of a span or an event.
-#[derive(Default)]
-struct FieldVisitor {
-    node: Option<String>,
-    message: Option<String>,
-}
-
-impl Visit for FieldVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        match field.name() {
-            "node" => self.node = Some(format!("{value:?}")),
-            "message" => self.message = Some(format!("{value:?}")),
-            _ => {}
-        }
-    }
-}
-
-impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Lines {
-    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-        let mut fields = FieldVisitor::default();
-        attrs.record(&mut fields);
-        if let (Some(node), Some(span)) = (fields.node, ctx.span(id)) {
-            span.extensions_mut().insert(NodeField(node));
-        }
-    }
-
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let meta = event.metadata();
-        if *meta.level() != self.level || !meta.target().starts_with(self.target) {
-            return;
-        }
-        let mut fields = FieldVisitor::default();
-        event.record(&mut fields);
-        let node = fields.node.take().or_else(|| {
-            ctx.event_scope(event)?
-                .find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
-        });
-        let _ = self.tx.send(Line {
-            message: fields.message.unwrap_or_default(),
-            node,
-        });
     }
 }
 

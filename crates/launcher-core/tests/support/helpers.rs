@@ -18,7 +18,13 @@ use launcher_core::{
     supervisor::{SupervisorConfig, SupervisorHandle},
 };
 use launcher_types::{LogLine, Status};
-use tokio::time::timeout;
+use tokio::{sync::mpsc, time::timeout};
+use tracing::{
+    Event, Level, Subscriber,
+    field::{Field, Visit},
+    span,
+};
+use tracing_subscriber::{Layer, layer::Context, registry::LookupSpan};
 
 /// The limit on every await of the fake-zebrad tests.
 pub const LIMIT: Duration = Duration::from_secs(20);
@@ -105,4 +111,67 @@ pub async fn wait_status(
     within_limit(limit, what, handle.wait_until(predicate))
         .await
         .expect("supervisor is alive")
+}
+
+/// An event: its message, and the node it is about: its own `node` field, or else that of the
+/// innermost span in its scope that has one.
+#[derive(Debug)]
+pub struct Line {
+    pub message: String,
+    pub node: Option<String>,
+}
+
+/// Sends each event at `level` from a target under `target`, with its node found the way the
+/// app's log routing (`src-tauri/src/logging.rs`) finds the node a line is about.
+pub struct Lines {
+    pub target: &'static str,
+    pub level: Level,
+    pub tx: mpsc::UnboundedSender<Line>,
+}
+
+/// A span's `node` field.
+struct NodeField(String);
+
+/// The `node` and `message` fields of a span or an event.
+#[derive(Default)]
+struct FieldVisitor {
+    node: Option<String>,
+    message: Option<String>,
+}
+
+impl Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "node" => self.node = Some(format!("{value:?}")),
+            "message" => self.message = Some(format!("{value:?}")),
+            _ => {}
+        }
+    }
+}
+
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Lines {
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        let mut fields = FieldVisitor::default();
+        attrs.record(&mut fields);
+        if let (Some(node), Some(span)) = (fields.node, ctx.span(id)) {
+            span.extensions_mut().insert(NodeField(node));
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let meta = event.metadata();
+        if *meta.level() != self.level || !meta.target().starts_with(self.target) {
+            return;
+        }
+        let mut fields = FieldVisitor::default();
+        event.record(&mut fields);
+        let node = fields.node.take().or_else(|| {
+            ctx.event_scope(event)?
+                .find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
+        });
+        let _ = self.tx.send(Line {
+            message: fields.message.unwrap_or_default(),
+            node,
+        });
+    }
 }
