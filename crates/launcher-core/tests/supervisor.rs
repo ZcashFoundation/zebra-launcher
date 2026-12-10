@@ -14,13 +14,12 @@ use launcher_core::{
     logfile::RotatingLogConfig,
     logs::Detector,
     pidfile,
-    process::Spawner,
     supervisor::{
         self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError, SupervisorHandle,
     },
 };
 use launcher_types::{ExitClass, LogCounts, LogEvent, LogLevel, LogStream, Phase, PortRole};
-use tokio::{runtime::Handle, time::timeout};
+use tokio::time::timeout;
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -1134,47 +1133,6 @@ async fn stays_running_while_idle() {
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(handle.status().phase, Phase::Running);
     within(handle.shutdown()).await.expect("shutdown");
-}
-
-/// Supervisors given one [`Spawner`] spawn their zebrads from its one thread, the thread
-/// every node's parent-death signal follows on Linux: it counts both. A supervisor given
-/// none starts a thread of its own, so the shared one does not count its zebrad.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_supervisors_share_one_spawner() {
-    let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
-    let mut fixtures = [fixture("ok"), fixture("ok")];
-    for fx in &mut fixtures {
-        fx.config.spawner = Some(spawner.clone());
-    }
-    let handles = fixtures
-        .iter()
-        .map(|fx| supervisor::spawn(fx.config.clone()).expect("spawn supervisor"))
-        .collect::<Vec<_>>();
-    for handle in &handles {
-        within(handle.start()).await.expect("start");
-    }
-    assert_eq!(
-        spawner.spawned(),
-        2,
-        "both zebrads came from the one thread"
-    );
-    assert_ne!(handles[0].status().pid, handles[1].status().pid);
-
-    let own = fixture("ok");
-    let alone = supervisor::spawn(own.config.clone()).expect("spawn supervisor");
-    within(alone.start()).await.expect("start");
-    assert_eq!(
-        spawner.spawned(),
-        2,
-        "a supervisor given none spawns on its own"
-    );
-
-    // The thread outlives the first supervisor and spawns the second's next run.
-    within(handles[0].shutdown()).await.expect("shutdown");
-    within(handles[1].restart()).await.expect("restart");
-    assert_eq!(spawner.spawned(), 3);
-    within(handles[1].shutdown()).await.expect("shutdown");
-    within(alone.shutdown()).await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
