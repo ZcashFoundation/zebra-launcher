@@ -23,7 +23,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, RecvTimeoutError, TryRecvError},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -425,9 +425,6 @@ pub struct Recorder {
     prune_failing: bool,
     /// The sizings of the nodes' chain states that run, one per node at most.
     sizings: Vec<Sizing>,
-    /// The Tokio runtime the Recorder was made in, whose blocking pool sizes the chain states;
-    /// `None` outside one, where each sizing gets a thread of its own.
-    runtime: Option<tokio::runtime::Handle>,
 }
 
 /// A walk of one node's chain state, running off the thread.
@@ -445,9 +442,7 @@ struct Sizing {
 }
 
 impl Recorder {
-    /// A Recorder on `rx` that reads `sources`. Nothing is opened before the first tick. The
-    /// chain states are sized on the blocking pool of the Tokio runtime this is called in, or
-    /// on a thread of their own outside one.
+    /// A Recorder on `rx` that reads `sources`. Nothing is opened before the first tick.
     pub fn new(config: RecorderConfig, rx: RecorderReceiver, sources: Sources) -> Self {
         Self {
             zeal: ZealSeries::new(SeriesFiles::zeal(&config.paths)),
@@ -463,7 +458,6 @@ impl Recorder {
             ticks: 0,
             prune_failing: false,
             sizings: Vec::new(),
-            runtime: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -526,7 +520,7 @@ impl Recorder {
 
         // 2. The messages, after the borrow, and the sizes of a sizing that ended.
         self.drain();
-        self.poll_sizes();
+        self.wait_for_sizes(Duration::ZERO);
         let mut closed: Vec<Vec<Closed>> = vec![Vec::new(); self.nodes.len()];
         for message in std::mem::take(&mut self.pending) {
             match message {
@@ -622,30 +616,35 @@ impl Recorder {
         }
     }
 
-    /// Waits up to `limit` for the sizings of the chain states that run, and takes their sizes
-    /// for the next rows. Whether none runs any more. The thread takes the sizes at its ticks;
-    /// this is for callers that drive the ticks with [`Recorder::tick_at`], such as tests.
+    /// Waits up to `limit` for the sizings of the chain states that run, and takes the sizes
+    /// of those that ended for the next rows. Whether none runs any more. The thread takes
+    /// the sizes at its ticks without waiting; a wait is for callers that drive the ticks with
+    /// [`Recorder::tick_at`], such as tests.
     pub fn wait_for_sizes(&mut self, limit: Duration) -> bool {
         let started = Instant::now();
-        while let Some(sizing) = self.sizings.pop() {
+        let mut index = 0;
+        while let Some(sizing) = self.sizings.get(index) {
             match sizing
                 .size
                 .recv_timeout(limit.saturating_sub(started.elapsed()))
             {
-                Ok(size) => self.take_size(&sizing, size),
-                Err(RecvTimeoutError::Disconnected) => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    self.sizings.push(sizing);
-                    return false;
+                Ok(size) => {
+                    let sizing = self.sizings.swap_remove(index);
+                    self.take_size(&sizing, size);
                 }
+                // It ended without a size: its walk could not start.
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.sizings.swap_remove(index);
+                }
+                Err(RecvTimeoutError::Timeout) => index += 1,
             }
         }
-        true
+        self.sizings.is_empty()
     }
 
-    /// Starts a walk of each node's chain state off the thread, each on its own, so a folder
-    /// that hangs (a network mount that dropped) holds up only its node's size. A node whose
-    /// last walk still runs is skipped.
+    /// Starts a walk of each node's chain state on a thread of its own, so a folder that hangs
+    /// (a network mount that dropped) holds up only its node's size. A node whose last walk
+    /// still runs is skipped.
     fn size_states(&mut self) {
         for node in &self.nodes {
             let dir = &node.series.files.dir;
@@ -666,15 +665,9 @@ impl Recorder {
                     let _ = tx.send(firstrun::dir_size(&state, limit, Measure::Allocated));
                 }
             };
-            match &self.runtime {
-                // The task runs detached. On a runtime that shut down it never runs, and its
-                // sender goes with it, which ends the sizing.
-                Some(runtime) => drop(runtime.spawn_blocking(walk)),
-                None => {
-                    if let Err(err) = thread::Builder::new().name("zeal-sizer".into()).spawn(walk) {
-                        tracing::warn!(%err, "could not start a thread to size a chain state");
-                    }
-                }
+            // Detached. One that cannot start drops its sender, which ends the sizing.
+            if let Err(err) = thread::Builder::new().name("zeal-sizer".into()).spawn(walk) {
+                tracing::warn!(%err, "could not start a thread to size a chain state");
             }
             self.sizings.push(Sizing {
                 dir: dir.clone(),
@@ -682,24 +675,6 @@ impl Recorder {
                 state,
                 size,
             });
-        }
-    }
-
-    /// Takes the sizes of the walks that ended.
-    fn poll_sizes(&mut self) {
-        let mut index = 0;
-        while index < self.sizings.len() {
-            match self.sizings[index].size.try_recv() {
-                Ok(size) => {
-                    let sizing = self.sizings.swap_remove(index);
-                    self.take_size(&sizing, size);
-                }
-                // It ended without a size: its walk could not start.
-                Err(TryRecvError::Disconnected) => {
-                    self.sizings.swap_remove(index);
-                }
-                Err(TryRecvError::Empty) => index += 1,
-            }
         }
     }
 

@@ -172,7 +172,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | Meaning | How much space the node's chain data takes. |
 | Unit | Bytes, decimal. |
 | Linux, macOS, Windows | The Disk tile: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty, and so does a state folder that cannot be read (no permission, a network mount that dropped); a missing one is 0. |
-| Cost | The gauge: none (it is on the metrics page). `d`: a walk of each node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, each on its own blocking task; a node whose walk still runs skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
+| Cost | The gauge: none (it is on the metrics page). `d`: a walk of each node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, each on its own thread; a node whose walk still runs skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
 | Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. `d` is up to 10 minutes old, and empty until the first walk ends. |
 
 ## Process trees
@@ -831,8 +831,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
      it counts the jump.
 - **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the
-  thread starts a walk of each node's state folder, each on its own task of Tokio's blocking
-  pool (a thread of its own outside a runtime), and goes on ticking. A folder that hangs, on
+  thread starts a walk of each node's state folder, each on a thread of its own
+  (`zeal-sizer`), and goes on ticking. A folder that hangs, on
   a network mount that dropped, so holds up only its node's size; a node whose walk still
   runs skips the next. A walk measures the space the files take
   ([chain data size](#chain-data-size)) and sends the size on a channel of its own, which
