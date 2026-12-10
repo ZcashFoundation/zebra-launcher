@@ -731,53 +731,26 @@ status. The monitor makes one `RpcClient` for each run and publishes it as
 `NodeHandle.rpc` (`watch<Option<RpcClient>>`, `None` while the node is not running); the
 herd's probes use its clones. Every request Zeal sends a node, the metrics poller's reads
 included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's runs.
-`rpc.rs` and `monitor.rs` poll zebrad's cookie-authenticated RPC in tiers, each on its own
-`Cadence`: the tip (`getblockchaininfo`) every 10 s, or every 2 s for the first 2 minutes of
-`Starting` with an RPC address (dormant until readiness comes from RPC: the supervisor learns
-the address only once zebrad runs); `getinfo` and `getmempoolinfo` every minute;
-`getdeprecationinfo` hourly, on Mainnet only, and again with the next tip after a failure
-that may pass. zebrad dates its end of support from its own tip, so for a node that is behind
-(a first sync, or a restart after downtime) its date is late by the node's whole lag: right
-before asking it the check asks `getblockchaininfo` once more, and `eos_from` moves zebrad's
-date earlier by the target spacing of the blocks from that tip to the estimated network height
-(each at its own height's spacing, `launcher_herd::herd::spacing::duration_between`). zebrad
-dates from that tip or a later one, so the date is right, or a few blocks early for a node that
-syncs fast, and a node that catches up needs no new check; the correction never moves it before
-the answer, and a synced node keeps zebrad's date. A node with no tip yet (a new node before it
-has fetched genesis) answers an estimated height of 0, and zebrad then dates from its highest
-compiled-in checkpoint instead, which Zeal does not know: the check shows no date, raises no
-RPC problem, skips `getdeprecationinfo` and comes again with the next tip, until the node has a
-tip. The dashboard's countdown, the health verdict's end-of-support rules and the updater's
-`eos_within` read the corrected date. A tier is due its interval after its last call started,
-and is not called
-again while a call is in flight. A call of the tip may take 5 s, the others 10 s, and each
-runs apart, so a slow or failing call holds up no other tier. `getpeerinfo` is no tier: the
-peer list comes only on request (below). That is about 8 requests a minute per node, where
-the 5 s poll of all four sent 48. The monitor publishes
-`watch<Option<NodeStats>>` (with `best`, the best block's height and hash from the same
-`getblockchaininfo` state read, which the herd compares; `peers` from `getinfo.connections`;
-`warning`, zebrad's own `getinfo.errors` when it reports one; and `ready`, which stays `None`
-since Zeal does not ask zebrad's `/ready` yet) and, from the same tiers,
-`watch<Option<NodeDetails>>`: the best block hash, headers, difficulty, size on disk, the
-chain supply and value pools in ZEC, the active network upgrade, zebrad's user agent and
-protocol version, and the mempool's bytes and memory. Only the tip is asked until it answers,
-as it does once zebrad has written its cookie; both appear once `getinfo` and
-`getmempoolinfo`, asked then, have come back. A tier that fails keeps the values it last
-answered, and only the tip's answers refresh `updated_at`. The first failed
-call of any tier, an unreadable cookie and the calls before the first answer included, sets
-`watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's text and kind, such
-as `cookie`, `refused`, `timeout` or `rpc(-32601)`, since when, and how many calls failed),
-which the next answer of the tip clears. The two stay apart: the status strip ("RPC error"),
-the verdict's RPC rules (its kind: "Waiting for zebrad's RPC · cannot read the RPC cookie",
-"Connection refused · no answer for 1 min"), the summary's "Last RPC error" line and the
-diagnostics' "RPC problem" section read the problem, while zebrad's `warning` shows as
-"zebrad reports: …" in the Node card and the summary, never as an RPC error.
+`monitor.rs` polls zebrad's RPC in tiers, each on its own `Cadence` and time limit and apart
+from the others, so a slow or failing call holds up no other tier (`Cadence::default`: the
+tip every 10 s, every 2 s early in a start; `getinfo` and `getmempoolinfo` every minute;
+`getdeprecationinfo` hourly, on Mainnet only). zebrad dates its end of support from its own
+tip, so `eos_from` moves the date earlier by the node's lag, and a node with no tip yet gets
+no date (`end_of_support`); the dashboard's countdown, the health verdict and the updater's
+`eos_within` read the corrected date. The monitor publishes `watch<Option<NodeStats>>`
+(`best`, the best block's height and hash from one state read, which the herd compares;
+`warning`, zebrad's own `getinfo.errors`; `ready`, `None` until Zeal asks zebrad's `/ready`)
+and `watch<Option<NodeDetails>>`. Only the tip is asked until it answers; both appear once
+`getinfo` and `getmempoolinfo`, asked then, have come back. A tier that fails keeps the
+values it last answered, and only the tip's answers refresh `updated_at`. The first failed
+call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's
+text and kind, since when, and how many calls failed), which the next answer of the tip
+clears. The status strip, the verdict's RPC rules, the summary and the diagnostics read the
+problem, while zebrad's `warning` shows as zebrad's own, never as an RPC error.
 `monitor::peers`, which `NodeHandle::peers` and the `get_node_peers` command call, asks a
-running node for its peer list (address, direction, user agent, protocol version, state, last
-seen, ping) now, through the run's client (so the call shares its cookie and its
-connections, and counts on `NodeHandle.requests`): `None` while the node is not `Running`, or
-once it stopped while the call was out. Nothing polls it, and no tick carries it: the
-Dashboard asks every 15 s while it shows a running node in a visible window (below).
+running node for its peer list now, through the run's client: `None` while the node is not
+`Running`. Nothing polls it, and no tick carries it: the Dashboard asks every 15 s while it
+shows a running node in a visible window (below).
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
 `launcher_types::metrics`, which the Disk tile's "every 30 s" is built from), publishing

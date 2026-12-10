@@ -1,28 +1,15 @@
 //! Polls zebrad's RPC interface in tiers while it runs, and publishes [`NodeStats`],
 //! [`NodeDetails`], the [`RpcProblem`] of its failing calls, and the run's [`RpcClient`] for
-//! the node's other callers.
+//! the node's other callers. It polls while the supervisor's status is [`Phase::Starting`] or
+//! [`Phase::Running`] with an RPC address, publishes `None` on every output otherwise, and
+//! stops when the status sender or every receiver of every output is dropped.
 //!
-//! The monitor follows the supervisor's `watch<Status>`: while the phase is
-//! [`Phase::Starting`] or [`Phase::Running`] and an RPC address is known, it makes one client
-//! for the run, publishes it, and polls each [`Tier`] on its own [`Cadence`]; otherwise it
-//! publishes `None` on every output and waits for the next status change. It stops when the
-//! status sender is dropped, or when every receiver of every output is.
-//!
-//! Each tier's call has its own time limit and runs apart from the others, so a slow or
-//! failing call holds up no other tier, and a tier that fails keeps what it last answered.
-//! Only the tip is asked until it answers, as it does once zebrad has written its cookie. The
-//! statistics and details appear once `getinfo` and `getmempoolinfo` have then come back; only
-//! the tip's answers refresh their `updated_at`. The first failed call of any tier sets the RPC
-//! problem, which the next answer of the tip clears.
-//!
-//! zebrad dates its end of support from its own tip, so the monitor moves the date earlier by
-//! the node's lag ([`eos_from`]), with the heights read right before zebrad's answer. A node
-//! with no tip yet, in its first moments, gets no date: zebrad dates it from its highest
-//! checkpoint then, a height the monitor does not know, so the check waits for the tip and is
-//! made again at the tip's interval.
-//!
-//! The peer list is no tier: [`peers`] asks for it on request, while the UI shows the node's
-//! peer table.
+//! Each [`Tier`] runs apart, on its own [`Cadence`] and time limit, and keeps what it last
+//! answered when it fails. Only the tip is asked until it answers; the statistics and details
+//! appear once `getinfo` and `getmempoolinfo` have then come back, and only the tip's answers
+//! refresh their `updated_at`. The first failed call of any tier sets the RPC problem, which
+//! the next answer of the tip clears. The end of support is dated by the node's lag
+//! (`end_of_support`); the peer list is no tier ([`peers`]).
 
 use std::{
     future::Future,
@@ -229,8 +216,8 @@ impl MonitorConfig {
 #[derive(Clone, Debug)]
 pub struct MonitorOutput {
     /// The statistics for the status strip and the dashboard, sent to the UI
-    /// in its ticks. Published once the tip has answered, and refreshed by
-    /// each answer of any tier that changes them.
+    /// in its ticks. Published once the tip, `getinfo` and `getmempoolinfo`
+    /// have come back, and refreshed by each answer that changes them.
     pub stats: watch::Receiver<Option<NodeStats>>,
     /// The details behind them, sent to the UI in its ticks. Published and
     /// refreshed with the statistics.
@@ -669,16 +656,12 @@ pub async fn peers(
     }
 }
 
-/// The node's end of support: the heights of a `getblockchaininfo`, then `getdeprecationinfo`
-/// dated by the node's lag from them ([`eos_from`]), each call within `timeout`. zebrad dates
-/// its answer from the tip read first, or from one that came while the second call was out (a
-/// tip only moves on), so the date is right or, for a node that syncs fast, a few blocks early.
-///
-/// Without a tip zebrad answers an estimated height of 0 (it estimates the network's height
-/// from its tip) and dates its end of support from its highest compiled-in checkpoint, a height
-/// Zeal does not know: [`EosCheck::NoTip`], without asking. Asked the other way round, a tip
-/// that came between the calls would have had the checkpoint's date corrected from height 0,
-/// years early.
+/// The node's end of support: `getdeprecationinfo` dated by the node's lag ([`eos_from`]) from
+/// the heights of a `getblockchaininfo` asked right before, so zebrad dates from that tip or a
+/// later one and the date is at worst a few blocks early. Without a tip (an estimated height of
+/// 0) zebrad dates from its highest checkpoint, a height Zeal does not know: [`EosCheck::NoTip`],
+/// without asking. Asked the other way round, a tip that came between the calls would have had
+/// the checkpoint's date corrected from height 0, years early.
 async fn end_of_support(client: &RpcClient, timeout: Duration) -> Result<EosCheck, RpcError> {
     let chain: BlockchainInfo = client
         .call_timeout("getblockchaininfo", json!([]), timeout)
@@ -695,12 +678,10 @@ async fn end_of_support(client: &RpcClient, timeout: Duration) -> Result<EosChec
     })))
 }
 
-/// zebrad's end of support, its date corrected by the node's lag. zebrad dates the halt from
-/// its own tip, `blocks`, at the target spacing; the network is already at `estimated_height`,
-/// so a node that is behind gets there sooner, by the target spacing of the blocks in between
-/// (Mainnet's, where end of support is enforced). A synced node keeps zebrad's date. The
-/// correction saturates and never moves the date before `at`, when zebrad answered; a date
-/// zebrad itself gives before then stays.
+/// zebrad's end of support, dated from its own tip `blocks`, moved earlier by the Mainnet
+/// target spacing of the blocks up to `estimated_height`, where the network already is. The
+/// correction never moves the date before `at`, when zebrad answered; a date zebrad itself
+/// gives before then stays.
 fn eos_from(
     end_of_service: &EndOfService,
     blocks: u64,
