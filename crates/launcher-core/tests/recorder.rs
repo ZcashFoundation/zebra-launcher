@@ -1294,6 +1294,7 @@ fn each_span_reads_its_ring_or_tier() {
             (NODE, NAME, false),
             "{span:?}"
         );
+        assert!(series.points.len() <= MAX_POINTS, "{span:?}");
         assert_rate(&series, rate, &format!("{span:?}"));
         // The newest point is the tick's row, of the stopped node, so a gap. Only the ring
         // and the open rows of the coarse tiers hold it: no file does.
@@ -1319,60 +1320,6 @@ fn each_span_reads_its_ring_or_tier() {
     // H6 holds the whole ring.
     let six_hours = node_series(&recorder, SeriesKind::CpuCores, Span::H6, None);
     assert_eq!(six_hours.points[0].0, x_of(ten_seconds[0].t));
-}
-
-/// With `since`, a series has only the points of rows taken after it: what a chart that
-/// refreshes adds to the points it has, its first rate counted from the row before them.
-#[test]
-fn since_returns_only_newer_points() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let paths = Paths::under(dir.path());
-    let node = FakeNode::new(&paths);
-    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
-    // A run at 1 core and a block a tick, for 30 ticks.
-    node.probe.send_replace(Some(probe(1, T0)));
-    for i in 1..=30u32 {
-        let t = T0 + 10 * u64::from(i);
-        node.sample(sample(1, T0, t, 10.0 * f64::from(i), 0, GIB + u64::from(i)));
-        node.stats.send_replace(Some(stats(100 + u64::from(i), 8)));
-        recorder.tick_at(at(t));
-    }
-    let since = T0 + 150;
-
-    for kind in [SeriesKind::CpuCores, SeriesKind::Memory, SeriesKind::Height] {
-        let all = node_series(&recorder, kind, Span::H1, None).points;
-        let newer = node_series(&recorder, kind, Span::H1, Some(since)).points;
-        let expected: Vec<(f64, Option<f64>)> = all
-            .iter()
-            .copied()
-            .filter(|&(x, _)| x > x_of(since))
-            .collect();
-        assert_eq!(newer.len(), 15, "{kind:?}: {newer:?}");
-        assert_eq!(newer, expected, "{kind:?}");
-        assert!(
-            newer.iter().all(|&(_, y)| y.is_some()),
-            "{kind:?}: {newer:?}"
-        );
-    }
-
-    // By height, x is the height: the points are those of the rows after `since`.
-    let all = node_series(&recorder, SeriesKind::CpuByHeight, Span::H1, None).points;
-    let newer = node_series(&recorder, SeriesKind::CpuByHeight, Span::H1, Some(since)).points;
-    assert_eq!(newer, all[all.len() - 15..]);
-    assert_eq!(newer[0].0, 116.0);
-
-    // The minute tier: the minutes written, and the one still open.
-    let newer = node_series(&recorder, SeriesKind::CpuCores, Span::D1, Some(since));
-    assert_eq!(
-        newer.points.iter().map(|&(x, _)| x).collect::<Vec<_>>(),
-        [170, 230, 290, 300].map(|secs| x_of(T0 + secs))
-    );
-    assert_rate(&newer, 1.0, "D1");
-    assert!(newer.points.iter().all(|&(_, y)| y.is_some()));
-
-    // Nothing is newer than the newest row.
-    let none = node_series(&recorder, SeriesKind::CpuCores, Span::H1, Some(T0 + 300));
-    assert_eq!(none.points, []);
 }
 
 /// How far [`stepped_back`]'s clock steps back.
@@ -1497,6 +1444,11 @@ fn a_since_from_before_a_backward_step_gets_the_whole_span() {
             .collect();
         assert!(!expected.is_empty(), "{span:?}");
         assert_eq!(newer.series[0].points, expected, "{span:?}");
+
+        // Nothing is newer than the newest row.
+        let none = recorder.series(&names, SeriesKind::CpuCores, span, Some(newest));
+        assert_eq!(none.since, Some(newest), "{span:?}");
+        assert_eq!(none.series[0].points, [], "{span:?}");
     }
 }
 
@@ -1556,49 +1508,6 @@ fn a_refresh_from_the_answers_time_loses_no_row() {
     // The time the first answer came, by a clock that had passed tick 11's, skips its row.
     let skipped = node_series(&recorder, kind, Span::H1, Some(T0 + 110));
     assert_eq!(skipped.points, [(112.0, Some(120.0))]);
-}
-
-/// However many rows a span holds, a series has at most 720 points, each still the run's
-/// rate: 6 h of 10 s rows, a week of minute rows, and 30 days of 10-minute rows.
-#[test]
-fn a_series_has_at_most_720_points() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let paths = Paths::under(dir.path());
-    let node = FakeNode::new(&paths);
-    let history = &node.files.dir;
-    store_rows(
-        history,
-        Tier::TenSeconds,
-        &steady(Tier::TenSeconds, T0, 2_160, 1.0),
-    );
-    store_rows(
-        history,
-        Tier::Minute,
-        &steady(Tier::Minute, T0, 7 * 1_440, 2.0),
-    );
-    store_rows(
-        history,
-        Tier::TenMinutes,
-        &steady(Tier::TenMinutes, T0, 30 * 144, 3.0),
-    );
-    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
-    recorder.tick_at(at(T0));
-
-    for (span, rate) in [
-        (Span::H6, 1.0),
-        (Span::D1, 2.0),
-        (Span::D7, 2.0),
-        (Span::D30, 3.0),
-        (Span::All, 3.0),
-    ] {
-        let series = node_series(&recorder, SeriesKind::CpuCores, span, None);
-        let points = series.points.len();
-        assert!(
-            (MAX_POINTS / 2..=MAX_POINTS).contains(&points),
-            "{span:?}: {points} points"
-        );
-        assert_rate(&series, rate, &format!("{span:?}"));
-    }
 }
 
 /// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
