@@ -16,7 +16,7 @@ use launcher_core::{
     process::Spawner,
     registry::RegistryConfig,
     resources,
-    rpc::{RpcClient, RpcError},
+    rpc::{BlockchainInfo, DeprecationInfo, Info, MempoolInfo, RpcClient, RpcError},
     runtime::{self, NodeActors},
 };
 use launcher_herd::herd::ProbeResult;
@@ -139,7 +139,7 @@ async fn rpc_client_calls_every_method() {
     assert!(cookie.starts_with("__cookie__:"), "{cookie}");
 
     let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
-    let chain = timeout(T, client.get_blockchain_info())
+    let chain: BlockchainInfo = timeout(T, client.call("getblockchaininfo", json!([])))
         .await
         .expect("in time")
         .expect("getblockchaininfo");
@@ -158,7 +158,7 @@ async fn rpc_client_calls_every_method() {
     assert_eq!(chain.value_pools.len(), 6);
     assert_eq!(chain.upgrades.len(), 5);
 
-    let info = timeout(T, client.get_info())
+    let info: Info = timeout(T, client.call("getinfo", json!([])))
         .await
         .expect("in time")
         .expect("getinfo");
@@ -169,7 +169,7 @@ async fn rpc_client_calls_every_method() {
     assert_eq!(info.release(), "7.0.0");
     assert_eq!(info.last_error(), None);
 
-    let mempool = timeout(T, client.get_mempool_info())
+    let mempool: MempoolInfo = timeout(T, client.call("getmempoolinfo", json!([])))
         .await
         .expect("in time")
         .expect("getmempoolinfo");
@@ -194,12 +194,15 @@ async fn rpc_client_calls_every_method() {
     assert_eq!(peers[7].pingtime, None);
 
     let before = SystemTime::now();
-    let eos = timeout(T, client.get_deprecation_info())
-        .await
-        .expect("in time")
-        .expect("getdeprecationinfo")
-        .end_of_service
-        .expect("Mainnet reports end of service");
+    let eos = timeout(
+        T,
+        client.call::<DeprecationInfo>("getdeprecationinfo", json!([])),
+    )
+    .await
+    .expect("in time")
+    .expect("getdeprecationinfo")
+    .end_of_service
+    .expect("Mainnet reports end of service");
     assert_eq!(eos.block_height, 3_706_000);
     let date = UNIX_EPOCH
         + Duration::from_secs(u64::try_from(eos.estimated_time).expect("a time after 1970"));
@@ -227,14 +230,14 @@ async fn rpc_client_requires_the_cookie() {
     let wrong_cookie = dir.path().join(".cookie");
     std::fs::write(&wrong_cookie, "__cookie__:not-the-cookie").expect("write");
     let client = RpcClient::new(fake.addr, wrong_cookie).expect("client");
-    let err = timeout(T, client.get_info())
+    let err = timeout(T, client.call::<Value>("getinfo", json!([])))
         .await
         .expect("in time")
         .expect_err("wrong cookie");
     assert!(matches!(err, RpcError::Status(401)), "{err:?}");
 
     let client = RpcClient::new(fake.addr, dir.path().join("missing")).expect("client");
-    let err = timeout(T, client.get_info())
+    let err = timeout(T, client.call::<Value>("getinfo", json!([])))
         .await
         .expect("in time")
         .expect_err("missing cookie");

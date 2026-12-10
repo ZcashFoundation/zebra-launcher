@@ -366,11 +366,6 @@ impl RpcClient {
         self.shared.addr
     }
 
-    /// The cookie file this client reads.
-    pub fn cookie_file(&self) -> &Path {
-        &self.shared.cookie_file
-    }
-
     /// How often this client and its clones read the cookie file, for tests.
     pub fn cookie_reads(&self) -> u64 {
         self.shared.cookie_reads.load(Ordering::Relaxed)
@@ -381,29 +376,9 @@ impl RpcClient {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
-    /// `getblockchaininfo`.
-    pub async fn get_blockchain_info(&self) -> Result<BlockchainInfo, RpcError> {
-        self.call("getblockchaininfo", json!([])).await
-    }
-
-    /// `getinfo`.
-    pub async fn get_info(&self) -> Result<Info, RpcError> {
-        self.call("getinfo", json!([])).await
-    }
-
-    /// `getmempoolinfo`.
-    pub async fn get_mempool_info(&self) -> Result<MempoolInfo, RpcError> {
-        self.call("getmempoolinfo", json!([])).await
-    }
-
     /// `getpeerinfo`: one entry per peer; the count is the length.
     pub async fn get_peer_info(&self) -> Result<Vec<Peer>, RpcError> {
         self.call("getpeerinfo", json!([])).await
-    }
-
-    /// `getdeprecationinfo`.
-    pub async fn get_deprecation_info(&self) -> Result<DeprecationInfo, RpcError> {
-        self.call("getdeprecationinfo", json!([])).await
     }
 
     /// Calls `method` with `params` and decodes the result, within [`REQUEST_TIMEOUT`].
