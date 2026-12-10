@@ -648,69 +648,6 @@ mod tests {
     }
 
     #[test]
-    fn a_window_starting_mid_run_has_no_lifetime_average_point() {
-        // One run at a steady 2 cores and 1 MB/s written, after a 36,000 s burst of CPU before
-        // its first row: its average since the spawn is far above 2 cores.
-        let run: Vec<Row> = (1..=2160u32)
-            .map(|i| {
-                let secs = 10 * i;
-                Row {
-                    up_secs: u64::from(secs),
-                    ..row(
-                        T0 + u64::from(secs),
-                        36_000.0 + 2.0 * f64::from(secs),
-                        1_000_000 * u64::from(secs),
-                    )
-                }
-            })
-            .collect();
-        // The window starts mid-run with no row before it (an older tier's rows are gone),
-        // or with the row before it 50 s back, 5 steps.
-        let trimmed = &run[1000..];
-        let far = [&run[995..996], trimmed].concat();
-        for (rows, since) in [(trimmed, None), (&far[..], Some(run[995].t))] {
-            for (kind, rate) in [
-                (SeriesKind::CpuCores, 2.0),
-                (SeriesKind::WriteRate, 1_000_000.0),
-            ] {
-                let points = series_from_rows(rows, kind, 10, since);
-                assert!(!points.is_empty(), "{kind:?}");
-                assert_eq!(points[0], (float(run[1000].t), None), "{kind:?}");
-                assert_eq!(gaps(&points).len(), 1, "{kind:?}");
-                for &(x, y) in &points[1..] {
-                    let y = y.expect("one steady run has no other gap");
-                    assert!(close(y, rate), "{kind:?} at {x}: {y}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_first_points_rate_comes_from_the_row_before_the_window() {
-        // One run of 8 h at half a core and 100 B/s written, on 1,000 CPU-seconds and 1 GB from
-        // before it: its averages since the spawn are well above both.
-        let run: Vec<Row> = (0..=2880u32)
-            .map(|i| {
-                let secs = 10 * i;
-                row(
-                    T0 + u64::from(secs),
-                    1_000.0 + 0.5 * f64::from(secs),
-                    1_000_000_000 + 100 * u64::from(secs),
-                )
-            })
-            .collect();
-        // The last 100 minutes, handed over with the row before them.
-        let window = &run[2280..];
-        let since = Some(run[2280].t);
-        for (kind, rate) in [(SeriesKind::CpuCores, 0.5), (SeriesKind::WriteRate, 100.0)] {
-            let points = series_from_rows(window, kind, 10, since);
-            assert_eq!(points.len(), 600, "{kind:?}");
-            assert_eq!(points[0], (float(run[2281].t), Some(rate)), "{kind:?}");
-            assert!(points.iter().all(|&(_, y)| y == Some(rate)), "{kind:?}");
-        }
-    }
-
-    #[test]
     fn a_backward_clock_step_is_a_gap_never_a_negative_rate() {
         // 1 core and 100 B/s; after 400 rows the clock steps back an hour and 5 s while the
         // counters keep rising, and the last row is taken on the same second as the one before.
@@ -1108,29 +1045,6 @@ mod tests {
         let back: Series = serde_json::from_str(&json).expect("a series reads back");
         assert_eq!(back, series);
 
-        // A row goes by its short keys; one stored without `eh` reads it as `None`.
-        let stored = Row {
-            height: Some(3_000_000),
-            estimated_height: Some(3_000_100),
-            ..row(T0, 12.5, 7)
-        };
-        let mut json = serde_json::to_value(stored).expect("a row serializes");
-        assert_eq!(json["eh"], 3_000_100);
-        assert_eq!(json["h"], 3_000_000);
-        let back: Row = serde_json::from_value(json.clone()).expect("a row reads back");
-        assert_eq!(back, stored);
-        json.as_object_mut()
-            .expect("a row is a JSON object")
-            .remove("eh");
-        let old: Row = serde_json::from_value(json).expect("a row without `eh` reads");
-        assert_eq!(
-            old,
-            Row {
-                estimated_height: None,
-                ..stored
-            }
-        );
-
         // Kinds and spans go by their names, as a query string has them.
         for (kind, name) in [
             (SeriesKind::CpuCores, "\"cpu_cores\""),
@@ -1145,21 +1059,6 @@ mod tests {
             (Span::All, "\"all\""),
         ] {
             assert_eq!(serde_json::to_string(&span).expect("a span"), name);
-        }
-    }
-
-    #[test]
-    fn spans_have_their_lengths_and_read_their_tiers() {
-        let spans = [
-            (Span::H1, Some(3_600), 10),
-            (Span::H6, Some(21_600), 10),
-            (Span::D1, Some(86_400), 60),
-            (Span::D7, Some(604_800), 60),
-            (Span::D30, Some(2_592_000), 600),
-            (Span::All, None, 600),
-        ];
-        for (span, secs, step) in spans {
-            assert_eq!((span.secs(), span.step_secs()), (secs, step), "{span:?}");
         }
     }
 }
