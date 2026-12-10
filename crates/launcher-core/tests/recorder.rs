@@ -684,7 +684,7 @@ async fn mx_takes_every_sample_the_hub_reads() {
         |n, _run| if n == 1 { 3 * GIB } else { GIB },
     ));
     let (tx, rx) = recorder::channel();
-    let hub = resources::spawn_hub_with(reader.clone(), Duration::from_millis(30), Some(tx));
+    let hub = resources::spawn_hub(reader.clone(), Duration::from_millis(30), Some(tx));
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
     let node = FakeNode::new(&paths);
@@ -793,7 +793,7 @@ async fn until_memory_of(rx: &mpsc::Receiver<RecMsg>, messages: &mut Vec<RecMsg>
 async fn a_run_is_closed_once_and_before_the_next_runs_readings() {
     let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
     let (tx, rx) = recorder::channel();
-    let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
+    let hub = resources::spawn_hub(reader, Duration::from_millis(30), Some(tx));
     let (finals, requests) = resources::FinalReadings::channel();
     let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
     let (samples, _) = hub.track(watch::channel(spec()).1, probe_rx, Some(requests));
@@ -836,7 +836,7 @@ async fn a_run_is_closed_once_and_before_the_next_runs_readings() {
 async fn a_run_replaced_without_a_final_reading_closes_before_the_next_runs_readings() {
     let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
     let (tx, rx) = recorder::channel();
-    let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
+    let hub = resources::spawn_hub(reader, Duration::from_millis(30), Some(tx));
     let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
     let samples = hub.track(watch::channel(spec()).1, probe_rx, None).0;
     run_shows(&samples, Some(1)).await;
@@ -860,7 +860,7 @@ async fn a_run_replaced_without_a_final_reading_closes_before_the_next_runs_read
 async fn a_final_reading_of_a_run_not_followed_yet_closes_the_run_before_it_first() {
     let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
     let (tx, rx) = recorder::channel();
-    let hub = resources::spawn_hub_with(reader, Duration::from_millis(30), Some(tx));
+    let hub = resources::spawn_hub(reader, Duration::from_millis(30), Some(tx));
     let (finals, requests) = resources::FinalReadings::channel();
     let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
     let (samples, _) = hub.track(watch::channel(spec()).1, probe_rx, Some(requests));

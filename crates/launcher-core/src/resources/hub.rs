@@ -93,14 +93,10 @@ const FINAL_REQUESTS: usize = 2;
 /// Starts the hub, which reads with `reader` every `every`, which must not be zero, and reads
 /// Zeal's own process from the start ([`HubHandle::zeal`]). Must be called inside a Tokio
 /// runtime. The hub runs until every handle and every tracked node is gone, Zeal's row
-/// counting as tracked while a receiver of it lives.
-pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle {
-    spawn_hub_with(reader, every, None)
-}
-
-/// [`spawn_hub`], which also tells `recorder`, when it is set, of each node's closed runs and
-/// of the memory it reads ([`RecMsg::RunClosed`], [`RecMsg::Memory`]).
-pub fn spawn_hub_with(
+/// counting as tracked while a receiver of it lives. It tells `recorder`, when it is set, of
+/// each node's closed runs and of the memory it reads ([`RecMsg::RunClosed`],
+/// [`RecMsg::Memory`]).
+pub fn spawn_hub(
     reader: Arc<dyn Reader>,
     every: Duration,
     recorder: Option<RecorderSender>,

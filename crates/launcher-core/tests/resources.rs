@@ -73,7 +73,7 @@ impl Live {
         command
             .env
             .extend(env.iter().map(|(key, value)| (key.into(), value.into())));
-        let hub = resources::spawn_hub(platform_reader(), interval);
+        let hub = resources::spawn_hub(platform_reader(), interval, None);
         let spec = watch::channel(NodeSpec::first(Network::Mainnet)).1;
         let (finals, requests) = resources::FinalReadings::channel();
         let mut config = fast_supervisor_config(command);

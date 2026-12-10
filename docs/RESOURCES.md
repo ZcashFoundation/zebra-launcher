@@ -360,7 +360,7 @@ Windows needs none of this: the job keeps the totals.
 | File | What it holds |
 | --- | --- |
 | `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `ExitIo`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (60 s). |
-| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub` and `spawn_hub_with` (with the history Recorder's sender), `HubHandle::track` (a node's samples and `ended`), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; each run's close and every sample's memory to the Recorder; the pure filter of Zeal's reading (`without_nodes`). |
+| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub` (with the history Recorder's sender, when it is set), `HubHandle::track` (a node's samples and `ended`), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; each run's close and every sample's memory to the Recorder; the pure filter of Zeal's reading (`without_nodes`). |
 | `registry.rs` | `RegistryConfig.reader` (this platform's by default), `RegistryConfig.hub` and `RegistryConfig.recorder`; `spawn` starts a hub when none is given, with the Recorder's sender; `RegistryHandle::hub`. |
 | `runtime.rs` | `spawn` gives a new `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe on the hub with the node's spec watch and that channel's requests. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
@@ -416,8 +416,7 @@ actor, with one `Reader::trees` call per tick, so on Linux one `/proc` scan serv
 node. It replaced a `ResourceSampler` per node, which read each tree with a `/proc` scan of
 its own, on ticks that were not aligned.
 
-**Wiring.** `registry::spawn` takes `RegistryConfig::hub`, or when it is `None` starts a hub
-with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) every
+**Wiring.** `registry::spawn` starts a hub with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) every
 `RegistryConfig::resource_interval` (5 s); `RegistryHandle::hub` returns it. For each node,
 `Actor::new_runtime` makes the node's spec watch first. `runtime::spawn` makes a
 `FinalReadings::channel()` before it starts the supervisor, sets
@@ -428,7 +427,11 @@ request sent before the track waits in the channel.
 
 ```rust
 /// Starts the hub, which reads with `reader` every `every` (5 s), and Zeal's own process.
-pub fn spawn_hub(reader: Arc<dyn Reader>, every: Duration) -> HubHandle;
+pub fn spawn_hub(
+    reader: Arc<dyn Reader>,
+    every: Duration,
+    recorder: Option<RecorderSender>,
+) -> HubHandle;
 
 impl HubHandle {
     /// Sync: one command over an unbounded channel. Returns the samples, and the last
@@ -533,7 +536,7 @@ impl FinalReadings {
    `a_renamed_first_nodes_warnings_name_its_new_id` checks it. The node's other
    actors follow its spec the same way (docs/ARCHITECTURE.md, "Launcher lines"). Zeal's own lines go
    in no span, so they reach the launcher's log. The hub logs in no span of its caller.
-10. **The history Recorder.** With the Recorder's sender (`spawn_hub_with`, which
+10. **The history Recorder.** With the Recorder's sender (`spawn_hub`, which
     `registry::spawn` calls with `RegistryConfig::recorder`), the hub tells the
     [Recorder](#the-recorder-thread) of each node's runs:
     - `RecMsg::RunClosed { node, run, spawned_at, totals, exact }`, once per run, with the

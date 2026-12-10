@@ -104,9 +104,6 @@ pub struct RegistryConfig {
     /// What the hub [`spawn`] starts reads the trees with: this platform's reader
     /// ([`resources::platform_reader`]), or a test's.
     pub reader: Arc<dyn Reader>,
-    /// The hub that samples every node's process tree. `None` has [`spawn`] start one with
-    /// `reader`, every `resource_interval`.
-    pub hub: Option<HubHandle>,
     /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
     /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
     pub recorder: Option<RecorderSender>,
@@ -137,7 +134,6 @@ impl RegistryConfig {
             metrics_interval: poller::DEFAULT_INTERVAL,
             resource_interval: resources::INTERVAL,
             reader: resources::platform_reader(),
-            hub: None,
             recorder: None,
             port_in_use: Arc::new(port_in_use),
             sizes: Arc::new(SizeCache::default()),
@@ -589,9 +585,8 @@ impl LinkCheck {
 }
 
 /// Starts a runtime for every node in `settings` and the registry actor.
-/// Must be called inside a Tokio runtime. Every node is tracked on
-/// [`RegistryConfig::hub`], or, when it is `None`, on a hub started here
-/// ([`RegistryHandle::hub`]), and spawns its zebrad from the one spawner
+/// Must be called inside a Tokio runtime. Every node is tracked on a hub
+/// started here ([`RegistryHandle::hub`]), and spawns its zebrad from the one spawner
 /// thread started here ([`RegistryHandle::spawner`]).
 ///
 /// Before a node's runtime starts, a configuration change that a launcher
@@ -604,13 +599,11 @@ impl LinkCheck {
 pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<RegistryHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let (events_tx, events_rx) = mpsc::channel(64);
-    let hub = config.hub.clone().unwrap_or_else(|| {
-        resources::spawn_hub_with(
-            Arc::clone(&config.reader),
-            config.resource_interval,
-            config.recorder.clone(),
-        )
-    });
+    let hub = resources::spawn_hub(
+        Arc::clone(&config.reader),
+        config.resource_interval,
+        config.recorder.clone(),
+    );
     let spawner = Spawner::new(tokio::runtime::Handle::current())?;
     let mut actor = Actor {
         config,

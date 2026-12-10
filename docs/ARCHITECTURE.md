@@ -808,7 +808,7 @@ counts the reads, for tests.
 
 **Resources.** `resources.rs` measures zebrad's process tree and the computer
 ([RESOURCES.md](RESOURCES.md)). One ResourceHub (`resources/hub.rs`) samples every node: the
-registry starts it (or takes `RegistryConfig::hub`; `RegistryHandle::hub` returns it), and
+registry starts it (`RegistryHandle::hub` returns it), and
 each node's runtime tracks the node on it with the node's spec watch and its supervisor's
 probe watch. From a run's spawn until the run is finalized, the hub reads that tree at once,
 then on its shared tick every 5 s, when one `Reader::trees` call reads every node's tree (on

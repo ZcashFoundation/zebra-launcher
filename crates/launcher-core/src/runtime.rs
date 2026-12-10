@@ -335,7 +335,7 @@ mod tests {
         let _default =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
         let (_listeners, listeners) = watch::channel(Vec::new());
-        let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+        let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
         let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
         let actors = spawn(&config, &hub, &spawner, spec_rx, listeners).expect("spawn");

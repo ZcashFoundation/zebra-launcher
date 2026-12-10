@@ -64,7 +64,7 @@ mod procfs;
 #[cfg(windows)]
 mod windows;
 
-pub use hub::{DESCRIPTORS_EVERY, FinalReadings, FinalReq, HubHandle, spawn_hub, spawn_hub_with};
+pub use hub::{DESCRIPTORS_EVERY, FinalReadings, FinalReq, HubHandle, spawn_hub};
 
 /// How often the hub and the machine sampler read: the RPC monitor's cadence.
 pub const INTERVAL: Duration = Duration::from_secs(5);

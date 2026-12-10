@@ -49,7 +49,7 @@ async fn until(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reaped_child_does_not_count_in_zeals_row() {
-    let hub = resources::spawn_hub(platform_reader(), INTERVAL);
+    let hub = resources::spawn_hub(platform_reader(), INTERVAL, None);
     let mut zeal = hub.zeal();
     let before = until(&mut zeal, "Zeal's first sample", |_| true).await;
     assert_eq!(before.run, 0);

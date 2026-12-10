@@ -360,7 +360,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
         ..NodeSpec::first(Network::Mainnet)
     };
     runtime::prepare_files(&paths, &spec);
-    let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval);
+    let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
     let spawner = Spawner::new(Handle::current()).expect("a spawner");
     let (_spec_tx, spec_rx) = watch::channel(spec.clone());
     let (_listeners_tx, listeners) = watch::channel(Vec::new());
