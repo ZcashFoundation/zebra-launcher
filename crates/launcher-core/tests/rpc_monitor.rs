@@ -275,104 +275,64 @@ async fn clones_of_a_client_read_the_cookie_once() {
     );
 }
 
-/// Clones keep the cookie the client read, in spawned tasks that outlive the client and after
-/// the file is gone.
-#[tokio::test]
-async fn clones_of_a_client_serve_spawned_tasks() {
-    let fake = spawn_fake().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cookie_file = dir.path().join(".cookie");
-    std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
-    let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
-    timeout(T, client.get_info())
-        .await
-        .expect("in time")
-        .expect("getinfo");
-    std::fs::remove_file(&cookie_file).expect("remove cookie");
-    let tasks: Vec<_> = (0..3)
-        .map(|_| {
-            let client = client.clone();
-            tokio::spawn(async move { client.call::<Value>("getinfo", json!([])).await })
-        })
-        .collect();
-    let reads = client.cookie_reads();
-    drop(client);
-    for task in tasks {
-        let info = timeout(T, task)
-            .await
-            .expect("in time")
-            .expect("the task did not panic")
-            .expect("getinfo");
-        assert_eq!(info["subversion"], "/Zebra:7.0.0/");
-    }
-    assert_eq!(reads, 1);
-}
-
+/// A cookie the client kept is refused, with a `401` or, as zebrad 7.0.0 and Zakura do, by
+/// closing the connection: the client reads the file again, once. Once zebrad's new cookie is in
+/// the file, the client carries on, and its clones keep the cookie in spawned tasks that outlive
+/// the client, even once the file is gone.
 #[tokio::test]
 async fn a_rejected_cookie_is_read_again_once() {
-    let fake = spawn_fake().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cookie_file = dir.path().join(".cookie");
-    std::fs::write(&cookie_file, "__cookie__:from-the-last-start").expect("write");
-    let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
+    for close in [false, true] {
+        let fake = if close {
+            spawn_fake_with(&[("FAKE_ZEBRAD_MODE", "close-on-wrong-cookie")]).await
+        } else {
+            spawn_fake().await
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cookie_file = dir.path().join(".cookie");
+        std::fs::write(&cookie_file, "__cookie__:from-the-last-start").expect("write");
+        let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
 
-    // The file still holds the stale cookie: one attempt, a read again that finds the same
-    // cookie, and the refusal.
-    let err = timeout(T, client.call::<Value>("getinfo", json!([])))
-        .await
-        .expect("in time")
-        .expect_err("stale cookie");
-    assert!(matches!(err, RpcError::Status(401)), "{err:?}");
-    assert_eq!(client.cookie_reads(), 2);
+        // The file still holds the stale cookie: one attempt, a read again that finds the same
+        // cookie, and the refusal.
+        let err = timeout(T, client.call::<Value>("getinfo", json!([])))
+            .await
+            .expect("in time")
+            .expect_err("stale cookie");
+        let refused = match &err {
+            RpcError::Status(401) => !close,
+            RpcError::Http(err) => close && !err.is_timeout(),
+            _ => false,
+        };
+        assert!(refused, "closing {close}: {err:?}");
+        assert_eq!(client.cookie_reads(), 2);
 
-    // zebrad wrote a new cookie: the client reads it and carries on, and its clones keep it for
-    // the next calls, even once the file is gone.
-    std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
-    let info: Value = timeout(T, client.call("getinfo", json!([])))
-        .await
-        .expect("in time")
-        .expect("getinfo after a re-read");
-    assert_eq!(info["subversion"], "/Zebra:7.0.0/");
-    std::fs::remove_file(&cookie_file).expect("remove cookie");
-    let clone = client.clone();
-    let info: Value = timeout(T, clone.call("getinfo", json!([])))
-        .await
-        .expect("in time")
-        .expect("getinfo with the kept cookie");
-    assert_eq!(info["subversion"], "/Zebra:7.0.0/");
-    assert_eq!(client.cookie_reads(), 3);
-    let counts = call_counts(&fake).await;
-    assert_eq!(counts["unauthorized"], 2, "{counts}");
-}
-
-/// zebrad restarts on the same address with a new cookie: the cookie the client kept is
-/// refused with a `401`, the client reads the new one and the call succeeds with it.
-#[tokio::test]
-async fn a_new_cookie_is_read_after_a_refusal() {
-    let mut fake = spawn_fake().await;
-    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
-    timeout(T, client.get_info())
-        .await
-        .expect("in time")
-        .expect("getinfo");
-    let before = std::fs::read_to_string(&fake.cookie_file).expect("the first cookie");
-
-    fake.child.kill().await.expect("kill fake-zebrad");
-    let (child, addr) = start_fake(fake.dir.path(), fake.addr, &[]).await;
-    fake.child = child;
-    assert_eq!(addr, fake.addr, "the fake restarts on the same address");
-    let after = std::fs::read_to_string(&fake.cookie_file).expect("the new cookie");
-    assert_ne!(before, after, "a restart writes a new cookie");
-
-    let info = timeout(T, client.get_info())
-        .await
-        .expect("in time")
-        .expect("getinfo with the new cookie");
-    assert_eq!(info.release(), "7.0.0");
-    assert_eq!(client.cookie_reads(), 2);
-    let counts = call_counts(&fake).await;
-    assert_eq!(counts["unauthorized"], 1, "{counts}");
-    assert_eq!(counts["getinfo"], 1, "{counts}");
+        // zebrad wrote a new cookie: the client reads it and carries on.
+        std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
+        let info: Value = timeout(T, client.call("getinfo", json!([])))
+            .await
+            .expect("in time")
+            .expect("getinfo after a re-read");
+        assert_eq!(info["subversion"], "/Zebra:7.0.0/");
+        std::fs::remove_file(&cookie_file).expect("remove cookie");
+        let clone = client.clone();
+        drop(client);
+        let task = tokio::spawn(async move {
+            let info = clone.call::<Value>("getinfo", json!([])).await;
+            (info, clone.cookie_reads())
+        });
+        let (info, reads) = timeout(T, task)
+            .await
+            .expect("in time")
+            .expect("the task did not panic");
+        assert_eq!(
+            info.expect("getinfo with the kept cookie")["subversion"],
+            "/Zebra:7.0.0/"
+        );
+        assert_eq!(reads, 3);
+        let counts = call_counts(&fake).await;
+        assert_eq!(counts["unauthorized"], 2, "{counts}");
+        assert_eq!(counts["getinfo"], 2, "refusals reach no method: {counts}");
+    }
 }
 
 /// A node's counter counts every request Zeal sends it: its monitor's polls, its metrics
@@ -1388,41 +1348,4 @@ async fn a_wrong_cookie_is_refused_by_401_or_by_closing() {
         .expect("in time")
         .expect("the right cookie still gets answers");
     assert_eq!(info["blocks"], 2_500_000);
-}
-
-/// zebrad 7.0.0 and Zakura refuse a stale cookie by closing the connection: the client reads
-/// the cookie again after that as after a `401`, and carries on once zebrad's new cookie is in
-/// the file.
-#[tokio::test]
-async fn a_new_cookie_is_read_after_a_closed_connection() {
-    let fake = spawn_fake_with(&[("FAKE_ZEBRAD_MODE", "close-on-wrong-cookie")]).await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cookie_file = dir.path().join(".cookie");
-    std::fs::write(&cookie_file, "__cookie__:stale").expect("write");
-    let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
-
-    // The file still holds the stale cookie: one attempt, a read again that finds the same
-    // cookie, and the closed connection.
-    let err = timeout(T, client.get_info())
-        .await
-        .expect("in time")
-        .expect_err("stale cookie");
-    assert!(
-        matches!(&err, RpcError::Http(err) if !err.is_timeout()),
-        "{err:?}"
-    );
-    assert_eq!(client.cookie_reads(), 2);
-
-    // zebrad wrote a new cookie: the kept one is refused once more, the client reads the new
-    // one and the call succeeds with it.
-    std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
-    let info = timeout(T, client.get_info())
-        .await
-        .expect("in time")
-        .expect("getinfo after a re-read");
-    assert_eq!(info.release(), "7.0.0");
-    assert_eq!(client.cookie_reads(), 3);
-    let counts = call_counts(&fake).await;
-    assert_eq!(counts["unauthorized"], 2, "{counts}");
-    assert_eq!(counts["getinfo"], 1, "{counts}");
 }
