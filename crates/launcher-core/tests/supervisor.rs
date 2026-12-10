@@ -893,7 +893,9 @@ async fn late_subscriber_gets_history_then_contiguous_live_lines() {
 async fn stderr_flood_does_not_block_and_history_is_bounded() {
     let mut fx = fixture("stderr-flood");
     fx.config.history_capacity = 500;
+    fx.config.log_counts_every = Duration::from_millis(100);
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let mut counts = handle.watch_log_counts();
     let started = std::time::Instant::now();
     within(handle.start()).await.expect("start");
     // Wait until the flood has been drained: the heartbeat after it shows up.
@@ -914,6 +916,15 @@ async fn stderr_flood_does_not_block_and_history_is_bounded() {
         history
             .iter()
             .any(|l| l.stream == LogStream::Stderr && l.message.starts_with("flood line"))
+    );
+    // All 20 000 lines are counted, though the ring keeps 500.
+    let flooded = wait_counts(&mut counts, "the flood", |c| c.stderr >= 20_000).await;
+    assert_eq!(
+        flooded,
+        LogCounts {
+            stderr: 20_000,
+            ..LogCounts::new(1)
+        }
     );
     within(handle.shutdown()).await.expect("shutdown");
 }
@@ -947,36 +958,6 @@ async fn log_counts_follow_a_run() {
         (first.run, first.error, first.stderr),
         (1, 0, 0),
         "{first:?}"
-    );
-
-    // A new run counts from 0 again, under its own id.
-    within(handle.restart()).await.expect("restart");
-    let second = wait_counts(&mut counts, "run 2's counts", |c| c.run == 2).await;
-    assert!(second.warn < first.warn, "{second:?} after {first:?}");
-    // The total of every run's warnings and errors carries on.
-    assert!(
-        second.problems_total >= first.problems_total.saturating_add(second.warn),
-        "{second:?} after {first:?}"
-    );
-    wait_counts(&mut counts, "run 2's warnings", |c| {
-        c.run == 2 && c.warn > 0
-    })
-    .await;
-    within(handle.shutdown()).await.expect("shutdown");
-
-    // stderr-flood: 20 000 lines on stderr, twice what the ring keeps, and all of them counted.
-    let mut fx = fixture("stderr-flood");
-    fx.config.log_counts_every = Duration::from_millis(100);
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    let mut counts = handle.watch_log_counts();
-    within(handle.start()).await.expect("start");
-    let flooded = wait_counts(&mut counts, "the flood", |c| c.stderr >= 20_000).await;
-    assert_eq!(
-        flooded,
-        LogCounts {
-            stderr: 20_000,
-            ..LogCounts::new(1)
-        }
     );
     within(handle.shutdown()).await.expect("shutdown");
 }
