@@ -1193,7 +1193,7 @@ impl Meters {
                 )
             });
             // A client of its own: its calls count on no node's counter.
-            let client = RpcClient::new(addr, node.paths.rpc_cookie_file()).expect("an RPC client");
+            let client = RpcClient::new(addr, node.paths.rpc_cookie_file());
             let counts = within_limit(
                 CALL_LIMIT,
                 "fakegetcallcounts",

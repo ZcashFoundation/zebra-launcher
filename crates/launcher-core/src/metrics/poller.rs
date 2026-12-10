@@ -90,12 +90,13 @@ impl MetricsPoller {
 
 /// A client for zebrad's loopback endpoint: short timeout, no proxy. Its pool
 /// keeps the connection alive between reads where the node allows it.
-pub fn client() -> Result<reqwest::Client, reqwest::Error> {
+pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         // zebrad is always on loopback; never route through a system proxy.
         .no_proxy()
         .build()
+        .expect(crate::rpc::BUILDS)
 }
 
 /// Reads and parses `http://<addr>/metrics` once, and keeps only the families
@@ -125,13 +126,7 @@ async fn run(
     tx: watch::Sender<Option<MetricsSnapshot>>,
     requests: Arc<AtomicU64>,
 ) {
-    let client = match client() {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::error!(%err, "could not create the metrics HTTP client; metrics stay off");
-            return;
-        }
-    };
+    let client = client();
     let mut failures = 0u32;
     loop {
         let metrics_addr = {
@@ -272,7 +267,7 @@ mod tests {
                 stream.shutdown().await.expect("shutdown");
             }
         });
-        let client = client().expect("client");
+        let client = client();
         let err = fetch(&client, addr).await.expect_err("404");
         assert!(matches!(err, MetricsError::Status(404)), "{err}");
         let err = fetch(&client, addr).await.expect_err("html");

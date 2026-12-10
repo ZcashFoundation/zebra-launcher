@@ -35,6 +35,9 @@ use tokio::sync::{OnceCell, watch};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The HTTP status of a refused cookie.
 const UNAUTHORIZED: u16 = 401;
+/// Why building a loopback HTTP client cannot fail.
+pub(crate) const BUILDS: &str = "reqwest 0.12 is built without TLS (workspace Cargo.toml), so a \
+    client with a timeout and no proxy has no setting that can fail";
 
 /// A call to zebrad failed.
 #[derive(Debug, thiserror::Error)]
@@ -332,23 +335,20 @@ impl std::fmt::Debug for RpcClient {
 impl RpcClient {
     /// A client for the zebrad listening on `addr` that authenticates with the
     /// cookie in `cookie_file`, counting its requests on a counter of its own.
-    pub fn new(addr: SocketAddr, cookie_file: PathBuf) -> Result<Self, RpcError> {
+    pub fn new(addr: SocketAddr, cookie_file: PathBuf) -> Self {
         Self::counted(addr, cookie_file, Arc::default())
     }
 
     /// Like [`RpcClient::new`], adding each request it sends to `requests`: the node's
     /// counter, kept across its runs.
-    pub fn counted(
-        addr: SocketAddr,
-        cookie_file: PathBuf,
-        requests: Arc<AtomicU64>,
-    ) -> Result<Self, RpcError> {
+    pub fn counted(addr: SocketAddr, cookie_file: PathBuf, requests: Arc<AtomicU64>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             // zebrad is always on loopback; never route through a system proxy.
             .no_proxy()
-            .build()?;
-        Ok(Self {
+            .build()
+            .expect(BUILDS);
+        Self {
             shared: Arc::new(Shared {
                 http,
                 addr,
@@ -358,7 +358,7 @@ impl RpcClient {
                 cookie_reads: AtomicU64::new(0),
                 requests,
             }),
-        })
+        }
     }
 
     /// The address of the zebrad this client calls.
@@ -611,7 +611,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cookie_file = dir.path().join(".cookie");
         std::fs::write(&cookie_file, "__cookie__:x").expect("write");
-        let client = RpcClient::new(addr, cookie_file).expect("client");
+        let client = RpcClient::new(addr, cookie_file);
         (client, dir)
     }
 
@@ -620,8 +620,7 @@ mod tests {
         let client = RpcClient::new(
             "127.0.0.1:8232".parse().expect("an address"),
             PathBuf::from("/nonexistent/.cookie"),
-        )
-        .expect("client");
+        );
         client
             .shared
             .authorization
@@ -692,8 +691,7 @@ mod tests {
         assert_eq!(client.cookie_reads(), 2);
         server.abort();
 
-        let client =
-            RpcClient::new(refused, PathBuf::from("/nonexistent/.cookie")).expect("client");
+        let client = RpcClient::new(refused, PathBuf::from("/nonexistent/.cookie"));
         let err = client
             .call::<Value>("getinfo", json!([]))
             .await

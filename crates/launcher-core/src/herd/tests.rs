@@ -88,7 +88,6 @@ fn addr(index: usize) -> SocketAddr {
 /// answer instead of it, so it never calls the node.
 fn client(index: usize) -> RpcClient {
     RpcClient::new(addr(index), PathBuf::from("/nonexistent/.cookie"))
-        .expect("an HTTP client without TLS builds")
 }
 
 /// The spawn time of the fixture's run number `run`, as the supervisor stamps a run.

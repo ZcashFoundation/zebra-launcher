@@ -138,7 +138,7 @@ async fn rpc_client_calls_every_method() {
     let cookie = std::fs::read_to_string(&fake.cookie_file).expect("cookie written");
     assert!(cookie.starts_with("__cookie__:"), "{cookie}");
 
-    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone());
     let chain: BlockchainInfo = timeout(T, client.call("getblockchaininfo", json!([])))
         .await
         .expect("in time")
@@ -229,14 +229,14 @@ async fn rpc_client_requires_the_cookie() {
 
     let wrong_cookie = dir.path().join(".cookie");
     std::fs::write(&wrong_cookie, "__cookie__:not-the-cookie").expect("write");
-    let client = RpcClient::new(fake.addr, wrong_cookie).expect("client");
+    let client = RpcClient::new(fake.addr, wrong_cookie);
     let err = timeout(T, client.call::<Value>("getinfo", json!([])))
         .await
         .expect("in time")
         .expect_err("wrong cookie");
     assert!(matches!(err, RpcError::Status(401)), "{err:?}");
 
-    let client = RpcClient::new(fake.addr, dir.path().join("missing")).expect("client");
+    let client = RpcClient::new(fake.addr, dir.path().join("missing"));
     let err = timeout(T, client.call::<Value>("getinfo", json!([])))
         .await
         .expect("in time")
@@ -296,7 +296,7 @@ async fn a_rejected_cookie_is_read_again_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cookie_file = dir.path().join(".cookie");
         std::fs::write(&cookie_file, "__cookie__:from-the-last-start").expect("write");
-        let client = RpcClient::new(fake.addr, cookie_file.clone()).expect("client");
+        let client = RpcClient::new(fake.addr, cookie_file.clone());
 
         // The file still holds the stale cookie: one attempt, a read again that finds the same
         // cookie, and the refusal.
@@ -416,7 +416,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
         .status()
         .rpc_addr
         .expect("a running node's address");
-    let counter = RpcClient::new(addr, spec.paths(&paths).rpc_cookie_file()).expect("client");
+    let counter = RpcClient::new(addr, spec.paths(&paths).rpc_cookie_file());
     let received = || async {
         let counts: Value = timeout(T, counter.call("fakegetcallcounts", json!([])))
             .await
@@ -628,7 +628,7 @@ async fn monitor_follows_the_supervisor_status() {
 
 /// What the fake counted so far (`fakegetcallcounts`).
 async fn call_counts(fake: &Fake) -> Value {
-    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone());
     timeout(T, client.call("fakegetcallcounts", json!([])))
         .await
         .expect("in time")
@@ -757,7 +757,7 @@ async fn getinfo_errors_fill_the_warning() {
     let mut fake = spawn_fake_with(&[("FAKE_ZEBRAD_GETINFO_ERRORS", WARNING)]).await;
 
     // The fake answers in zebrad's shape, with the warning 3 hours old.
-    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone());
     let info: Value = timeout(T, client.call("getinfo", json!([])))
         .await
         .expect("in time")
@@ -1112,7 +1112,7 @@ mod chain;
 #[tokio::test]
 async fn getblockhash_answers_up_to_the_tip() {
     let fake = spawn_fake().await;
-    let client = RpcClient::new(fake.addr, fake.cookie_file.clone()).expect("client");
+    let client = RpcClient::new(fake.addr, fake.cookie_file.clone());
     for height in [0, 1, chain::TIP] {
         let hash: String = timeout(T, client.call("getblockhash", json!([height])))
             .await
@@ -1178,7 +1178,7 @@ async fn a_wrong_cookie_is_refused_by_401_or_by_closing() {
             .is_empty()
     );
     assert!(raw_request(closing.addr, None).await.is_empty());
-    let client = RpcClient::new(closing.addr, closing.cookie_file.clone()).expect("client");
+    let client = RpcClient::new(closing.addr, closing.cookie_file.clone());
     let info: Value = timeout(T, client.call("getinfo", json!([])))
         .await
         .expect("in time")

@@ -1157,7 +1157,7 @@ HeavyGate: an Arc<Semaphore> in the registry; each NodeRuntime holds its OwnedSe
   concurrently in a `JoinSet`, each taking its node's permit, each with a 3 s timeout.
 - `TipSource` is a trait with three calls (`hash_at`, answering a hash, not found or above
   the tip; `chain_tips`, `None` where the kind has no `getchaintips`; `header_time`), so tests
-  use a scripted `FakeChain`, the way the monitor takes `new_client`. `RpcTipSource` wraps a
+  use a scripted `FakeChain`. `RpcTipSource` wraps a
   clone of the `RpcClient` the node's monitor made for its run (`NodeHandle.rpc`), so the
   probes share its cookie, read once per run, its kept-alive connections and the node's
   request counter, and is rebuilt when the monitor publishes a new client. The tip itself

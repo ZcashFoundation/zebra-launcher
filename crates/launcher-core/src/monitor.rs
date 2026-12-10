@@ -341,13 +341,7 @@ impl Monitor {
             rpc_error: rpc_error_tx,
             rpc: rpc_tx,
         };
-        let new_client = |addr, config: &MonitorConfig| {
-            RpcClient::counted(addr, config.cookie_file.clone(), config.requests.clone())
-        };
-        tokio::spawn(
-            span.here()
-                .instrument(run(status, config, outputs, new_client)),
-        );
+        tokio::spawn(span.here().instrument(run(status, config, outputs)));
         MonitorOutput {
             stats,
             details,
@@ -677,14 +671,8 @@ fn next_answer(
     })
 }
 
-/// The monitor task. `new_client` builds the client for each run; it is a
-/// parameter so tests can make it fail.
-async fn run(
-    mut status: watch::Receiver<Status>,
-    config: MonitorConfig,
-    out: Outputs,
-    new_client: impl Fn(SocketAddr, &MonitorConfig) -> Result<RpcClient, RpcError>,
-) {
+/// The monitor task.
+async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Outputs) {
     let cadence = config.cadence;
     let mut current: Option<Run> = None;
     let mut problem: Option<RpcProblem> = None;
@@ -711,25 +699,12 @@ async fn run(
         // Keep the run for the same address; a new address is a new run.
         let run = match current.take() {
             Some(run) if run.addr == addr => current.insert(run),
-            _ => match new_client(addr, &config) {
-                Ok(client) => {
-                    out.rpc.send_replace(Some(client.clone()));
-                    current.insert(Run::new(addr, client))
-                }
-                Err(err) => {
-                    // Keep the task (and the outputs) alive; try again after the tip's
-                    // interval. The last run's client is for another address.
-                    tracing::warn!(%err, "could not create the RPC client");
-                    out.rpc.send_if_modified(|rpc| rpc.take().is_some());
-                    out.failed(Tier::Tip, &err, &mut problem);
-                    tokio::select! {
-                        () = tokio::time::sleep(cadence.tip) => {}
-                        changed = status.changed() => if changed.is_err() { return },
-                        () = out.closed() => return,
-                    }
-                    continue;
-                }
-            },
+            _ => {
+                let requests = Arc::clone(&config.requests);
+                let client = RpcClient::counted(addr, config.cookie_file.clone(), requests);
+                out.rpc.send_replace(Some(client.clone()));
+                current.insert(Run::new(addr, client))
+            }
         };
 
         let now = Instant::now();
@@ -846,16 +821,7 @@ fn unix_time(secs: i64) -> SystemTime {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        net::Ipv4Addr,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
-
-    use launcher_types::RpcProblemKind;
+    use std::{collections::HashMap, net::Ipv4Addr};
 
     use super::*;
 
@@ -1031,8 +997,7 @@ mod tests {
     /// A run of a node at a made-up address, and the receiver of its statistics.
     fn run_and_outputs() -> (Run, Outputs, watch::Receiver<Option<NodeStats>>) {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
-        let client = RpcClient::new(addr, PathBuf::from("/nonexistent/.cookie"))
-            .expect("a client of a loopback address builds without a runtime");
+        let client = RpcClient::new(addr, PathBuf::from("/nonexistent/.cookie"));
         let (stats, stats_rx) = watch::channel(None);
         let outputs = Outputs {
             stats,
@@ -1221,78 +1186,6 @@ mod tests {
             cadence.eos,
             "then hourly"
         );
-    }
-
-    #[tokio::test]
-    async fn a_failing_client_is_retried_and_the_outputs_stay_open() {
-        let (status_tx, status_rx) = watch::channel(Status::default());
-        let (stats_tx, mut stats) = watch::channel(None);
-        let (details_tx, mut details) = watch::channel(None);
-        let (rpc_error_tx, mut rpc_error) = watch::channel(None);
-        let (rpc_tx, mut rpc) = watch::channel(None);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let config = MonitorConfig::new(
-            PathBuf::from("/nonexistent/.cookie"),
-            Cadence::uniform(Duration::from_millis(10)),
-        );
-        let counter = attempts.clone();
-        let outputs = Outputs {
-            stats: stats_tx,
-            details: details_tx,
-            rpc_error: rpc_error_tx,
-            rpc: rpc_tx,
-        };
-        let task = tokio::spawn(run(status_rx, config, outputs, move |_, _| {
-            counter.fetch_add(1, Ordering::Relaxed);
-            Err(RpcError::InvalidResponse("no client".to_string()))
-        }));
-        status_tx.send_modify(|s| {
-            s.phase = Phase::Running;
-            s.rpc_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
-        });
-
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while attempts.load(Ordering::Relaxed) < 3 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the client is retried");
-        assert!(!task.is_finished());
-        assert!(stats.has_changed().is_ok(), "the stats sender is alive");
-        assert!(details.has_changed().is_ok(), "the details sender is alive");
-        assert!(rpc.borrow().is_none(), "no client is published");
-        // Each failed attempt counts on one problem.
-        let problem = rpc_error
-            .borrow()
-            .clone()
-            .expect("a client that cannot be made is a problem");
-        assert_eq!(problem.kind, RpcProblemKind::Invalid);
-        assert!(problem.failures >= 2, "{problem:?}");
-        assert!(stats.borrow().is_none(), "no statistics without an answer");
-
-        drop(status_tx);
-        tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("the monitor stops in time")
-            .expect("the monitor task did not panic");
-        // A value sent before the end may still be unseen: `changed` gives it first.
-        async fn closes<T>(output: &mut watch::Receiver<T>) -> bool {
-            for _ in 0..2 {
-                if output.changed().await.is_err() {
-                    return true;
-                }
-            }
-            false
-        }
-        for closed in [
-            closes(&mut stats).await,
-            closes(&mut details).await,
-            closes(&mut rpc_error).await,
-            closes(&mut rpc).await,
-        ] {
-            assert!(closed, "every output closes with the monitor");
-        }
     }
 
     #[tokio::test]
