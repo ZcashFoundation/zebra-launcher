@@ -541,7 +541,7 @@ impl FinalReadings {
    (`log_span::node_span(id)`, `info_span!("node", node = %id)` with no parent), built when
    it logs from the node's spec watch as it is then. A node that the first run's network
    switch renames (bugs-deferred row 21) logs under its new id; the registry's
-   `a_renamed_first_nodes_resource_warnings_name_its_new_id` checks it. The node's other
+   `a_renamed_first_nodes_warnings_name_its_new_id` checks it. The node's other
    actors follow its spec the same way (docs/ARCHITECTURE.md, "Launcher lines"). Zeal's own lines go
    in no span, so they reach the launcher's log. The hub logs in no span of its caller.
 10. **The history Recorder.** With the Recorder's sender (`spawn_hub_with`, which

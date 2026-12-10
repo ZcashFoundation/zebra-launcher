@@ -2188,102 +2188,29 @@ impl resources::Reader for Unreadable {
     }
 }
 
-/// bugs-deferred row 21: the first run's switch to Testnet renames the first node from
-/// zebrad-mainnet to zebrad-testnet, and the node keeps its runtime. What Zeal logs about the
-/// node's resources then names zebrad-testnet: a line naming zebrad-mainnet would land in the
-/// log of a Mainnet node added later, which gets that id.
+/// bugs-deferred rows 21 and 22: the first run's switch to Testnet renames the first node from
+/// zebrad-mainnet to zebrad-testnet, and the node keeps its runtime: the ResourceHub's watch of
+/// it, its supervisor, the supervisor's log-file writer, its RPC monitor and its metrics poller.
+/// What they log then names zebrad-testnet: the app routes a line naming zebrad-mainnet to no
+/// node, so it never reaches the renamed node's log, and once a Mainnet node is added under that
+/// id it lands in that node's log and counts as its problem. Here the reader fails, and the pid
+/// file is a directory, which can be neither read nor written nor removed: each start and stop
+/// warns, in the hub and in the supervisor.
 #[tokio::test]
-async fn a_renamed_first_nodes_resource_warnings_name_its_new_id() {
+async fn a_renamed_first_nodes_warnings_name_its_new_id() {
     // The runtime has one thread, so this subscriber sees what every task logs.
     let (tx, mut warnings) = mpsc::unbounded_channel();
     let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
-        target: "launcher_core::resources",
+        target: "launcher_core",
         level: Level::WARN,
         tx,
     }));
-    let fx = fixture_from(false, |paths| {
-        let mut config = config(paths, nothing_in_use);
-        config.reader = Arc::new(Unreadable);
-        let fake = config.customize.take().expect("the fake's settings");
-        config.customize = Some(Arc::new(move |spec, supervisor| {
-            fake(spec, supervisor);
-            // Testnet's default ports may be another program's: the fake waits before it binds
-            // any, and the supervisor checks none.
-            supervisor
-                .command
-                .env
-                .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "60000".into()));
-            supervisor.listeners = watch::channel(Vec::new()).1;
-        }));
-        config
-    })
-    .await;
-    let first = fx.registry.first().expect("the first node");
-    assert_eq!(first.id.as_str(), "zebrad-mainnet");
-    let to_testnet = NodeUpdate {
-        network: Some(Network::Testnet),
-        ..NodeUpdate::default()
-    };
-    let info = within(fx.registry.update(&first.id, to_testnet))
-        .await
-        .expect("the first run picks Testnet");
-    assert_eq!(info.id.as_str(), "zebrad-testnet");
-    let node = fx.registry.node(&info.id).expect("the new id");
-
-    // Other tests log from the same callsites on other threads, and one that registers a
-    // callsite while this subscriber is being set can leave it out of the callsite's interest:
-    // the line is lost. So the cache is rebuilt, and up to 3 runs are tried.
-    let mut seen = Vec::new();
-    for _ in 0..3 {
-        tracing::callsite::rebuild_interest_cache();
-        // The fake waits, so the run never reaches Running: the start is sent, not awaited.
-        // The run's first read fails, and warns.
-        drop(
-            within(node.supervisor.send_start(StartOptions::default()))
-                .await
-                .expect("the start is sent"),
-        );
-        if let Ok(warning) = tokio::time::timeout(Duration::from_secs(10), warnings.recv()).await {
-            seen.push(warning.expect("the layer is alive").node);
-        }
-        within(node.supervisor.stop()).await.expect("stop");
-        seen.extend(std::iter::from_fn(|| {
-            warnings.try_recv().ok().map(|w| w.node)
-        }));
-        if seen.iter().any(Option::is_some) {
-            break;
-        }
-    }
-    let testnet = Some("zebrad-testnet".to_owned());
-    assert!(seen.contains(&testnet), "{seen:?}");
-    assert!(
-        !seen.contains(&Some("zebrad-mainnet".to_owned())),
-        "a warning names the node's old id: {seen:?}"
-    );
-    within(fx.registry.shutdown()).await;
-}
-
-/// bugs-deferred row 22: the rename of row 21 keeps the node's supervisor, the supervisor's
-/// log-file writer, its RPC monitor and its metrics poller too. What they log then names
-/// zebrad-testnet: the app routes a line naming zebrad-mainnet to no node, so it never
-/// reaches the renamed node's log, and once a Mainnet node is added under that id it lands in
-/// that node's log and counts as its problem.
-#[tokio::test]
-async fn a_renamed_first_nodes_supervisor_warnings_name_its_new_id() {
-    // The runtime has one thread, so this subscriber sees what every task logs.
-    let (tx, mut warnings) = mpsc::unbounded_channel();
-    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
-        target: "launcher_core::supervisor",
-        level: Level::WARN,
-        tx,
-    }));
-    // A pid file that is a directory can be neither read nor written nor removed: each start
-    // and stop warns.
     let files = tempfile::tempdir().expect("tempdir");
     let pidfile = files.path().join("pid");
     fs::create_dir(&pidfile).expect("mkdir");
     let fx = fixture_from(false, move |paths| {
         let mut config = config(paths, nothing_in_use);
+        config.reader = Arc::new(Unreadable);
         let fake = config.customize.take().expect("the fake's settings");
         config.customize = Some(Arc::new(move |spec, supervisor| {
             fake(spec, supervisor);
@@ -2311,35 +2238,57 @@ async fn a_renamed_first_nodes_supervisor_warnings_name_its_new_id() {
     assert_eq!(info.id.as_str(), "zebrad-testnet");
     let node = fx.registry.node(&info.id).expect("the new id");
 
-    // As in the test above: the interest cache is rebuilt, and up to 3 runs are tried.
+    // The hub's warnings about a node's process tree, and the supervisor's.
+    let in_hub = |line: &Line| line.target.starts_with("launcher_core::resources");
+    let in_supervisor = |line: &Line| line.target.starts_with("launcher_core::supervisor");
+    let both = |seen: &[Line]| {
+        seen.iter().any(|line| in_hub(line) && line.node.is_some())
+            && seen
+                .iter()
+                .any(|line| line.message.contains("could not read the zebrad pid file"))
+    };
+    // Other tests log from the same callsites on other threads, and one that registers a
+    // callsite while this subscriber is being set can leave it out of the callsite's interest:
+    // the line is lost. So the cache is rebuilt, and up to 3 runs are tried.
     let mut seen = Vec::new();
     for _ in 0..3 {
         tracing::callsite::rebuild_interest_cache();
         // The fake waits, so the run never reaches Running: the start is sent, not awaited.
+        // The pid file warns before the launch, and the run's first read fails after it.
         drop(
             within(node.supervisor.send_start(StartOptions::default()))
                 .await
                 .expect("the start is sent"),
         );
-        if let Ok(warning) = tokio::time::timeout(Duration::from_secs(10), warnings.recv()).await {
-            seen.push(warning.expect("the layer is alive"));
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while !both(&seen) {
+                seen.push(warnings.recv().await.expect("the layer is alive"));
+            }
+        })
+        .await;
         within(node.supervisor.stop()).await.expect("stop");
         seen.extend(std::iter::from_fn(|| warnings.try_recv().ok()));
-        if seen.iter().any(|w| w.message.contains("pid file")) {
+        if both(&seen) {
             break;
         }
     }
+    assert!(both(&seen), "{seen:?}");
     assert!(
         seen.iter()
-            .any(|w| w.message.contains("could not read the zebrad pid file")),
+            .any(|line| in_hub(line) && line.node.as_deref() == Some("zebrad-testnet")),
         "{seen:?}"
     );
-    for warning in &seen {
+    assert!(
+        !seen
+            .iter()
+            .any(|line| in_hub(line) && line.node.as_deref() == Some("zebrad-mainnet")),
+        "a hub warning names the node's old id: {seen:?}"
+    );
+    for line in seen.iter().filter(|line| in_supervisor(line)) {
         assert_eq!(
-            warning.node.as_deref(),
+            line.node.as_deref(),
             Some("zebrad-testnet"),
-            "a warning names the node's old id, or none: {seen:?}"
+            "a supervisor warning names the node's old id, or none: {seen:?}"
         );
     }
     within(fx.registry.shutdown()).await;

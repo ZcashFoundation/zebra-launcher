@@ -113,10 +113,11 @@ pub async fn wait_status(
         .expect("supervisor is alive")
 }
 
-/// An event: its message, and the node it is about: its own `node` field, or else that of the
-/// innermost span in its scope that has one.
+/// An event: its target, its message, and the node it is about: its own `node` field, or else
+/// that of the innermost span in its scope that has one.
 #[derive(Debug)]
 pub struct Line {
+    pub target: String,
     pub message: String,
     pub node: Option<String>,
 }
@@ -170,6 +171,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Lines {
                 .find_map(|span| span.extensions().get::<NodeField>().map(|n| n.0.clone()))
         });
         let _ = self.tx.send(Line {
+            target: meta.target().to_owned(),
             message: fields.message.unwrap_or_default(),
             node,
         });
