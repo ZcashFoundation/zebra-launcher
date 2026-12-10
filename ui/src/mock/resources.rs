@@ -1049,22 +1049,11 @@ impl super::Mock {
     }
 }
 
-/// The main zebrad's newest sample; [`super::nodes`] sends its changes to the UI.
-pub async fn get_node_resources() -> Option<NodeResources> {
-    sleep(50).await;
-    mock().resources.get_untracked()
-}
-
 /// Queues every change of the computer's resources for the next tick, starting with the
 /// current value.
 pub(super) fn report_machine() {
     let machine = mock().machine;
     Effect::new(move |_| nodes::queue_machine(machine.get().map(as_published)));
-}
-
-pub async fn get_machine_resources() -> Option<MachineResources> {
-    sleep(50).await;
-    mock().machine.get_untracked().map(as_published)
 }
 
 /// How often the mock takes a row of every node and of the computer for `get_series`, as the

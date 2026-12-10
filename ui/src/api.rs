@@ -5,9 +5,9 @@ use std::{cell::Cell, fmt};
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft,
-    NodeEvent, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo,
-    Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, events,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeUpdate, OpenTarget,
+    PeerInfo, Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo,
+    UpdateState, events,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -462,27 +462,6 @@ pub async fn set_settings(settings: Settings) -> ApiResult<Settings> {
     .await?)
 }
 
-pub async fn get_node_stats(node: &NodeId) -> ApiResult<Option<NodeStats>> {
-    if !is_tauri() {
-        return Ok(wire(
-            mock::nodes::get_node_stats(node).await.map_err(ApiError)?,
-        )?);
-    }
-    Ok(tauri::invoke("get_node_stats", &NodeArgs { node }).await?)
-}
-
-/// The details behind a node's statistics, `None` whenever `get_node_stats` is.
-pub async fn get_node_details(node: &NodeId) -> ApiResult<Option<NodeDetails>> {
-    if !is_tauri() {
-        return Ok(wire(
-            mock::nodes::get_node_details(node)
-                .await
-                .map_err(ApiError)?,
-        )?);
-    }
-    Ok(tauri::invoke("get_node_details", &NodeArgs { node }).await?)
-}
-
 /// A node's peers, asked of zebrad now: `None` while it does not run. Nothing else asks for
 /// them, and no event brings them.
 pub async fn get_node_peers(node: &NodeId) -> ApiResult<Option<Vec<PeerInfo>>> {
@@ -492,36 +471,6 @@ pub async fn get_node_peers(node: &NodeId) -> ApiResult<Option<Vec<PeerInfo>>> {
         )?);
     }
     Ok(tauri::invoke("get_node_peers", &NodeArgs { node }).await?)
-}
-
-/// The newest reading of a node's metrics page, if it runs and answered.
-pub async fn get_metrics(node: &NodeId) -> ApiResult<Option<MetricsSnapshot>> {
-    if !is_tauri() {
-        return Ok(wire(
-            mock::nodes::get_metrics(node).await.map_err(ApiError)?,
-        )?);
-    }
-    Ok(tauri::invoke("get_metrics", &NodeArgs { node }).await?)
-}
-
-/// The newest sample of a node's processes, `None` while it has no run.
-pub async fn get_node_resources(node: &NodeId) -> ApiResult<Option<NodeResources>> {
-    if !is_tauri() {
-        return Ok(wire(
-            mock::nodes::get_node_resources(node)
-                .await
-                .map_err(ApiError)?,
-        )?);
-    }
-    Ok(tauri::invoke("get_node_resources", &NodeArgs { node }).await?)
-}
-
-/// The newest sample of the computer's CPU and memory, `None` before the first one.
-pub async fn get_machine_resources() -> ApiResult<Option<MachineResources>> {
-    if !is_tauri() {
-        return Ok(wire(mock::get_machine_resources().await)?);
-    }
-    Ok(tauri::invoke0("get_machine_resources").await?)
 }
 
 #[derive(Serialize)]

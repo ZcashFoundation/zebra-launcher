@@ -86,8 +86,8 @@ use crate::{clock, format};
 use config::SAMPLE_CONFIG;
 use log_lines::{sample_line, startup_left};
 use metrics::MetricsInput;
+pub use resources::get_series;
 use resources::{LowDisk, LowMemory, MockTree, OsFlag};
-pub use resources::{get_machine_resources, get_series};
 use updates::{MOCK_RELEASES_URL, MOCK_VERSION, UpdateFlag, health_failure};
 pub use updates::{
     cancel_update, check_for_update, get_update_info, install_update, on_update_health_failed,
@@ -989,11 +989,6 @@ async fn sleep(millis: i32) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
-async fn get_node_details() -> Option<NodeDetails> {
-    sleep(50).await;
-    mock().details.get_untracked()
-}
-
 async fn get_status() -> Status {
     sleep(50).await;
     mock().status.get_untracked()
@@ -1105,11 +1100,6 @@ pub async fn set_settings(settings: Settings) -> Settings {
         mock.update.update(|info| info.mode = mode);
     }
     stored
-}
-
-async fn get_node_stats() -> Option<NodeStats> {
-    sleep(50).await;
-    mock().stats.get_untracked()
 }
 
 pub async fn get_first_run_info() -> FirstRunInfo {
@@ -1266,8 +1256,14 @@ pub async fn open_path(target: OpenTarget, node: Option<&NodeId>) {
     leptos::logging::log!("(mock) open_path({target:?}, {node:?})");
 }
 
-/// A no-op: the mock sends its ticks and herd events whether the page is shown or not.
-pub fn set_ui_visible(_visible: bool) {}
+/// Shown, the page gets what changed since the last tick at once, as the backend sends a full
+/// tick then: a value's first state is queued as the value starts, a new node's included. The
+/// mock sends its ticks and herd events whether the page is shown or not.
+pub fn set_ui_visible(visible: bool) {
+    if visible {
+        nodes::send_tick();
+    }
+}
 
 #[cfg(test)]
 mod tests {

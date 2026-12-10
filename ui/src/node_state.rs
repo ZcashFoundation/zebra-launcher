@@ -21,18 +21,6 @@ use crate::{
     stats_history::StatsHistory,
 };
 
-/// Which of a node's values have arrived in a `status` event or a tick: a snapshot fetched
-/// while one was on its way is older than it, so it is not applied over it
-/// ([`NodeState::apply_snapshot`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Seen {
-    pub status: bool,
-    pub stats: bool,
-    pub details: bool,
-    pub metrics: bool,
-    pub resources: bool,
-}
-
 /// Where the Dashboard's asks for a node's peer list stand. The node keeps it, not the page:
 /// the Dashboard is mounted only while it is shown, and an ask and a failure streak outlive a
 /// switch of tabs.
@@ -51,8 +39,8 @@ pub struct PeerAsk {
 pub struct NodeState {
     /// Who the node is: id, name, kind, network, folder, ports.
     pub info: RwSignal<NodeInfo>,
-    /// The values that have arrived for the node in events and ticks, for its snapshots.
-    pub seen: StoredValue<Seen>,
+    /// Whether a `status` event arrived for the node ([`NodeState::apply_status_read`]).
+    pub status_seen: StoredValue<bool>,
     pub status: RwSignal<Status>,
     /// Whether a status has arrived from the backend: until then `status` is the default
     /// (Stopped) and the dashboard is still connecting.
@@ -112,21 +100,10 @@ pub struct NodeState {
     /// it.
     pub config_changed: RwSignal<u64>,
     /// The reactive owner of the signals above, and of what the shell makes for the node under
-    /// it ([`NodeState::within`]: its effect and its snapshot reads), which go with the node
+    /// it ([`NodeState::within`]: its effect and its status read), which go with the node
     /// when it leaves the list ([`NodeState::dispose`]). Kept here, inside it: an owner that is
     /// dropped disposes of what it owns.
     owner: StoredValue<Owner>,
-}
-
-/// One of the snapshots a node new to the UI reads: what the backend holds now, for each value
-/// that otherwise comes only when it changes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Snapshot {
-    Status(Status),
-    Stats(Option<NodeStats>),
-    Details(Option<NodeDetails>),
-    Metrics(Option<MetricsSnapshot>),
-    Resources(Option<NodeResources>),
 }
 
 impl NodeState {
@@ -146,7 +123,7 @@ impl NodeState {
         owner.with(|| NodeState {
             owner: StoredValue::new(owner.clone()),
             info: RwSignal::new(info),
-            seen: StoredValue::new(Seen::default()),
+            status_seen: StoredValue::new(false),
             status: RwSignal::new(Status::default()),
             status_loaded: RwSignal::new(false),
             stats: RwSignal::new(None),
@@ -193,8 +170,8 @@ impl NodeState {
         self.info.is_disposed()
     }
 
-    /// Applies the node's part of a tick: each value it carries is marked seen, so a snapshot
-    /// read before it is not applied over it, and recorded. A value it leaves out is unchanged.
+    /// Applies the node's part of a tick: each value it carries is recorded, and a value it
+    /// leaves out is unchanged.
     /// The last sample of a run that ended goes into the history before the newest sample: it
     /// is older, and usually the run's final reading, which the newest (`None`) replaced
     /// within the tick's interval.
@@ -214,22 +191,18 @@ impl NodeState {
                 .update(|history| history.push_ended(&last));
         }
         if let Some(stats) = stats {
-            self.mark_seen(|seen| &mut seen.stats);
             self.record_stats(stats);
         }
         if let Some(details) = details {
-            self.mark_seen(|seen| &mut seen.details);
             self.record_details(details);
         }
         if let Some(problem) = rpc_error {
             self.rpc_error.set(problem);
         }
         if let Some(metrics) = metrics {
-            self.mark_seen(|seen| &mut seen.metrics);
             self.record_metrics(metrics);
         }
         if let Some(resources) = resources {
-            self.mark_seen(|seen| &mut seen.resources);
             self.record_resources(resources);
         }
         if let Some(counts) = logs
@@ -239,17 +212,11 @@ impl NodeState {
         }
     }
 
-    /// Applies a snapshot, unless a value of its kind arrived since its read was sent (a
-    /// `status` event, or a tick): that value is newer.
-    pub fn apply_snapshot(&self, snapshot: Snapshot) {
-        let seen = self.seen.get_value();
-        match snapshot {
-            Snapshot::Status(status) if !seen.status => self.record_status(status),
-            Snapshot::Stats(stats) if !seen.stats => self.record_stats(stats),
-            Snapshot::Details(details) if !seen.details => self.record_details(details),
-            Snapshot::Metrics(metrics) if !seen.metrics => self.record_metrics(metrics),
-            Snapshot::Resources(sample) if !seen.resources => self.record_resources(sample),
-            _ => {}
+    /// Applies the status read for the node as it came, unless a `status` event arrived since
+    /// the read was sent: that one is newer.
+    pub fn apply_status_read(&self, status: Status) {
+        if !self.status_seen.get_value() {
+            self.record_status(status);
         }
     }
 
@@ -510,11 +477,6 @@ impl NodeState {
     pub async fn restart(self) -> api::ApiResult<()> {
         api::restart_node(&self.id()).await
     }
-
-    /// Notes that a value of the kind `pick` names arrived in an event or a tick.
-    pub fn mark_seen(&self, pick: fn(&mut Seen) -> &mut bool) {
-        self.seen.update_value(|seen| *pick(seen) = true);
-    }
 }
 
 #[cfg(test)]
@@ -637,14 +599,6 @@ mod tests {
             assert_eq!(node.details.get_untracked(), None);
             assert_eq!(node.metrics.get_untracked(), None);
             assert_eq!(node.resources.get_untracked(), None);
-            assert_eq!(
-                node.seen.get_value(),
-                Seen {
-                    stats: true,
-                    ..Seen::default()
-                },
-                "only what the tick carried is seen"
-            );
 
             let problem = RpcProblem {
                 message: "RPC request failed".into(),
@@ -777,39 +731,17 @@ mod tests {
         });
     }
 
+    /// A new node's status read is on its way when a `status` event brings a newer status:
+    /// the read's answer is not applied over it.
     #[test]
-    fn a_snapshot_fetched_after_a_tick_is_not_applied_over_it() {
+    fn a_status_read_answered_after_a_status_event_is_not_applied() {
         let owner = Owner::new();
         owner.with(|| {
             let node = node();
-            // The snapshot reads are on their way when a tick brings newer values.
-            node.apply_tick(NodeTick {
-                stats: Some(Some(stats(20, 200))),
-                resources: Some(Some(resources(20))),
-                ..unchanged()
-            });
-            // They answer with what the backend held before the tick: not applied.
-            node.apply_snapshot(Snapshot::Stats(Some(stats(15, 150))));
-            node.apply_snapshot(Snapshot::Resources(None));
-            assert_eq!(node.stats.get_untracked(), Some(stats(20, 200)));
-            assert_eq!(
-                node.history
-                    .with_untracked(|h| h.latest().map(|s| s.height)),
-                Some(200),
-                "the older statistics are not filed either"
-            );
-            assert_eq!(node.resources.get_untracked(), Some(resources(20)));
-
-            // The kinds the tick did not carry take their snapshots.
-            node.apply_snapshot(Snapshot::Details(Some(details(15))));
-            node.apply_snapshot(Snapshot::Metrics(Some(metrics(15))));
-            assert_eq!(node.details.get_untracked(), Some(details(15)));
-            assert_eq!(node.metrics.get_untracked(), Some(metrics(15)));
-
-            // A status event counts the same way for the status snapshot.
-            node.mark_seen(|seen| &mut seen.status);
-            node.apply_snapshot(Snapshot::Status(status(Phase::Running, Some(0))));
-            assert!(!node.status_loaded.get_untracked());
+            node.status_seen.set_value(true);
+            node.record_status_at(status(Phase::Stopping, Some(0)), at(5));
+            node.apply_status_read(status(Phase::Running, Some(0)));
+            assert_eq!(node.status.get_untracked().phase, Phase::Stopping);
         });
     }
 
@@ -1190,7 +1122,7 @@ mod tests {
 
     /// Review of S33 (43d1c4d): the node keeps its last details for the Chain card, which the
     /// Dashboard kept before and lost on every switch of tabs once it was mounted only while
-    /// shown. Details that go (a tick, a snapshot) leave them; newer ones replace them, and a
+    /// shown. Details that go leave them; newer ones replace them, and a
     /// new run keeps them until its first.
     #[test]
     fn the_last_details_stay_once_the_details_go() {
@@ -1215,9 +1147,15 @@ mod tests {
             assert_eq!(node.last_details.get_untracked(), Some(details(20)));
 
             let fresh = NodeState::new_at(node.info.get_untracked(), at(0));
-            fresh.apply_snapshot(Snapshot::Details(None));
+            fresh.apply_tick(NodeTick {
+                details: Some(None),
+                ..unchanged()
+            });
             assert_eq!(fresh.last_details.get_untracked(), None, "none yet");
-            fresh.apply_snapshot(Snapshot::Details(Some(details(30))));
+            fresh.apply_tick(NodeTick {
+                details: Some(Some(details(30))),
+                ..unchanged()
+            });
             assert_eq!(fresh.last_details.get_untracked(), Some(details(30)));
 
             node.record_status_at(status(Phase::Starting, Some(40)), at(40));

@@ -20,9 +20,9 @@ use std::{
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogCounts,
-    LogLine, MAX_NODES, MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails,
-    NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats,
-    NodeTick, NodeUpdate, PeerInfo, STOP_GRACE_SECS, Status, Tick, node_ports,
+    LogLine, MAX_NODES, MachineResources, NodeDataDirChoice, NodeDraft, NodeEvent, NodeId,
+    NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, NodeUpdate, PeerInfo,
+    STOP_GRACE_SECS, Status, Tick, node_ports,
 };
 use leptos::prelude::*;
 
@@ -233,7 +233,7 @@ pub(super) fn queue_machine(machine: Option<MachineResources>) {
 
 /// Sends what changed since the last tick to the `tick` handlers, as the backend does: only
 /// the nodes in the list, in its order, and nothing when nothing changed.
-fn send_tick() {
+pub(super) fn send_tick() {
     let Pending { mut nodes, machine } = PENDING.take();
     let order: Vec<NodeId> = list().into_iter().map(|info| info.id).collect();
     nodes.retain(|tick| order.contains(&tick.id));
@@ -331,25 +331,6 @@ pub async fn get_status(node: &NodeId) -> Result<Status, String> {
     herd::status(node).ok_or_else(|| not_found(node))
 }
 
-pub async fn get_node_stats(node: &NodeId) -> Result<Option<NodeStats>, String> {
-    if is_main(node) {
-        return Ok(super::get_node_stats().await);
-    }
-    sleep(50).await;
-    herd::stats(node).ok_or_else(|| not_found(node))
-}
-
-/// The herd's nodes are light simulations: no details and no metrics page.
-pub async fn get_node_details(node: &NodeId) -> Result<Option<NodeDetails>, String> {
-    if is_main(node) {
-        return Ok(super::get_node_details().await);
-    }
-    sleep(50).await;
-    herd::status(node)
-        .map(|_| None)
-        .ok_or_else(|| not_found(node))
-}
-
 /// The main node's peers as zebrad lists them now, built from its statistics: `None` while it
 /// has none (it does not run, or its RPC fails with `?rpcfail`). The herd's light nodes list
 /// none either.
@@ -368,24 +349,6 @@ pub async fn get_node_peers(node: &NodeId) -> Result<Option<Vec<PeerInfo>>, Stri
     herd::status(node)
         .map(|_| None)
         .ok_or_else(|| not_found(node))
-}
-
-pub async fn get_metrics(node: &NodeId) -> Result<Option<MetricsSnapshot>, String> {
-    if is_main(node) {
-        return Ok(super::metrics::get_metrics().await);
-    }
-    sleep(50).await;
-    herd::status(node)
-        .map(|_| None)
-        .ok_or_else(|| not_found(node))
-}
-
-pub async fn get_node_resources(node: &NodeId) -> Result<Option<NodeResources>, String> {
-    if is_main(node) {
-        return Ok(super::resources::get_node_resources().await);
-    }
-    sleep(50).await;
-    herd::resources(node).ok_or_else(|| not_found(node))
 }
 
 /// The ring of `node`.

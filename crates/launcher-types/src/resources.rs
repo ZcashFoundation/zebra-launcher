@@ -11,8 +11,7 @@ use crate::NodeId;
 pub const MAX_MEMBERS: usize = 32;
 
 /// A node's process tree, read every 5 s from the spawn until the supervisor finalizes the
-/// run, or until a reader panics: [`NodeTick::resources`](crate::NodeTick::resources) and
-/// `get_node_resources`.
+/// run, or until a reader panics: [`NodeTick::resources`](crate::NodeTick::resources).
 /// `None` on the wire while the node has no run, and after a reader panic until the next run.
 /// Counters are cumulative since the spawn. Zeal's own row has this type too: run 0, counters
 /// since Zeal started, and `spawned_at` and `run_secs` since the ResourceHub started.
@@ -130,8 +129,7 @@ impl Platform {
     }
 }
 
-/// The computer, read every 5 s: [`Tick::machine`](crate::Tick::machine) and
-/// `get_machine_resources`.
+/// The computer, read every 5 s: [`Tick::machine`](crate::Tick::machine).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineResources {
     /// When it was read.

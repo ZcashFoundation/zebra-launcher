@@ -316,8 +316,7 @@ marker. What stays missing, together with any `seq` jump before a marker, shows 
 Commands (`src-tauri/src/commands.rs`) return `launcher-types` structs; errors are strings,
 except `apply_config`, which rejects with an `ApplyError {kind, message}`. Every command
 about one node takes its id as `node`: `start_node`, `start_node_killing_stale`,
-`stop_node`, `restart_node`, `read_config`, `apply_config`, `reset_config`, the snapshot
-commands `get_status`, `get_node_stats`, `get_node_details` and `get_metrics`,
+`stop_node`, `restart_node`, `read_config`, `apply_config`, `reset_config`, `get_status`,
 `subscribe_logs`, `log_history`, `get_node_peers` (the node's peer list, asked of zebrad
 now), `choose_data_dir`, `delete_node_data`, and `open_path` for a node's folders and
 metrics page; `unsubscribe_logs` ends the window's log subscription, whichever node it
@@ -373,9 +372,8 @@ appears and stopped when it leaves (by handle serial, so a node that gets a new 
 the first run gets a new one), and one task that builds a tick every 5 s with a
 `TickBuilder` over the registry's node list, the computer's sampler and the hub's Zeal row
 (`emit_every`). A node new to the builder is carried whole, and a node that left is
-dropped. Each value has a snapshot command: `get_status`, `get_node_stats`,
-`get_node_details`, `get_metrics` and `get_node_resources {node}`, `get_machine_resources`,
-`get_herd` and `get_update_info`.
+dropped. The values a tick carries have no snapshot command: a full tick brings them (below).
+The others have one: `get_status {node}`, `get_herd` and `get_update_info`.
 
 A hidden page shows nothing, so the ticks and the herd events wait while it is hidden
 (`launcher_core::tick::Visibility`, a `watch<bool>` that is shown at start). The UI sets it
@@ -387,8 +385,7 @@ the macOS dock), since a webview may not report that, and tells the UI with the
 while either the page or Zeal says hidden. While hidden, `tick::emit_every`
 builds nothing. Each time the page is said to be shown, even when it already was, a tick
 with every current value goes out at once and the 5 s interval starts again from it, so the
-UI's call at startup brings every value, Zeal's row included, which has no snapshot
-command. `stream::throttle` holds a network's herd change while hidden and sends the latest
+UI's call at startup brings every value. `stream::throttle` holds a network's herd change while hidden and sends the latest
 at once on show; a show with nothing changed sends nothing. The UI ends its log subscription
 while hidden and subscribes again with `since` on show. The UI's 1 Hz clock
 (`AppState::now`, `PageClock`) stands still while `AppState.shown` is false: the page hidden
@@ -400,11 +397,11 @@ until the tick landed. `set_ui_visible` carries `AppState.shown` too, from the p
 `visibilitychange` and from Zeal's `window_shown`, so a stray `visibilitychange` while the
 window is in the tray does not start the ticks, and the last call has the state of now.
 
-At startup the UI listens first and then fetches the node list (`list_nodes`), then
-`get_machine_resources` and `get_update_info`, so no change falls between the two; each
-node, once the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
-`get_node_details`, `get_metrics`, `get_node_resources`). A node that leaves the list takes
-its UI state with it: its signals, its effect and its snapshot reads still out live under a
+At startup the UI listens first and then fetches the node list (`list_nodes`) and
+`get_update_info`, so no change falls between the two, and calls `set_ui_visible`; each
+node, once the list brings it, fetches its status (`get_status`) and calls `set_ui_visible`
+again, since a tick that came before the list was dropped. A node that leaves the list takes
+its UI state with it: its signals, its effect and its status read still out live under a
 reactive owner of its own, a root that no view's cleanup reaches, wherever the node was made
 (a Leptos `on:` handler runs under its view's owner), and `AppState::apply_nodes` disposes of
 it once the list, the selection and the tab no longer name the node (`NodeState::dispose`);
@@ -419,11 +416,10 @@ return to its page does not bring the whole ring again; the analysis takes in on
 a `seq` above the last one it took in (`Insights::ingest`), so none counts twice. Once the
 list is in, the UI calls `set_ui_visible` with whether the page is shown, which, shown, brings a tick
 with every value. A status or a tick for a node the list has not brought yet is dropped;
-that node's snapshots cover it. A value that arrives while a snapshot request is in flight
-is newer than the snapshot, so the UI drops a node's snapshot once a `status` event or a
-tick has brought a value of the same kind for that node, the list snapshot once a `nodes`
-event has, and the computer's snapshot once a tick has brought the computer's resources
-(for the updater: `update_info`; an `update_state` that arrives before any `update_info`
+that node's status read and its `set_ui_visible` cover it. A value that arrives while a
+snapshot request is in flight is newer than the snapshot, so the UI drops a node's status
+read once a `status` event has come for that node, and the list snapshot once a `nodes`
+event has (for the updater: `update_info`; an `update_state` that arrives before any `update_info`
 replaces the snapshot's state). Log batches are merged by `seq`, so their order does not matter.
 `stale_process` may be emitted before the UI listens, so the stale-process banner is
 driven by `status.stale`, which the snapshot carries; likewise `update_health_failed`

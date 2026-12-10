@@ -5,12 +5,10 @@
 
 use std::time::SystemTime;
 
+use super::Scenario;
 use launcher_types::{
     MetricFamily, MetricKind, MetricSample, MetricsSnapshot, NodeStats, metrics::METRICS_INTERVAL,
 };
-use leptos::prelude::*;
-
-use super::{Scenario, mock};
 
 /// The final checkpoint of zebrad 7.0.0 on Mainnet: full validation runs above it.
 const FINAL_CHECKPOINT: f64 = 2_900_000.0;
@@ -191,11 +189,6 @@ pub(super) fn snapshot(input: &MetricsInput<'_>) -> MetricsSnapshot {
         ));
     }
     snapshot
-}
-
-pub async fn get_metrics() -> Option<MetricsSnapshot> {
-    super::sleep(50).await;
-    mock().metrics.get_untracked()
 }
 
 #[cfg(test)]

@@ -25,9 +25,8 @@ use launcher_core::{
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft, NodeId,
-    NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, PeerInfo, Settings, Status,
-    ZebradChannel,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeUpdate, OpenTarget, PeerInfo,
+    Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -338,27 +337,6 @@ pub async fn set_settings(
         .map_err(message)
 }
 
-/// The node's latest statistics, `None` while it is not running or has not
-/// answered yet. Every change also goes out in the next `tick`.
-#[tauri::command]
-pub fn get_node_stats(
-    state: State<'_, AppState>,
-    node: NodeId,
-) -> Result<Option<NodeStats>, String> {
-    Ok(state.node(&node)?.stats.borrow().clone())
-}
-
-/// The details behind the node's statistics (the best block, chain supply,
-/// the active network upgrade, ...), from the same polls; `None` whenever
-/// `get_node_stats` is. Every change also goes out in the next `tick`.
-#[tauri::command]
-pub fn get_node_details(
-    state: State<'_, AppState>,
-    node: NodeId,
-) -> Result<Option<NodeDetails>, String> {
-    Ok(state.node(&node)?.details.borrow().clone())
-}
-
 /// The node's peers, asked of zebrad now (`getpeerinfo`) through its RPC
 /// client: nothing polls them, and the UI asks every 15 s while it shows the
 /// node's peer table. `None` while the node is not running.
@@ -381,36 +359,6 @@ pub async fn get_node_docs<R: Runtime>(
 ) -> Result<NodeDocs, String> {
     let channel = state.node(&node)?.spec().program.channel();
     on_node(&node, blocking(move || docs::load(&app, channel))).await?
-}
-
-/// The latest read of the node's Prometheus metrics page, `None` while it is
-/// not running, has not answered yet, or stopped answering. Every change
-/// also goes out in the next `tick`.
-#[tauri::command]
-pub fn get_metrics(
-    state: State<'_, AppState>,
-    node: NodeId,
-) -> Result<Option<MetricsSnapshot>, String> {
-    Ok(state.node(&node)?.metrics.borrow().clone())
-}
-
-/// The newest sample of the node's process tree (CPU, memory, disk I/O and
-/// processes), `None` while it has no run or on a platform that is not
-/// measured yet. Every change also goes out in the next `tick`.
-#[tauri::command]
-pub fn get_node_resources(
-    state: State<'_, AppState>,
-    node: NodeId,
-) -> Result<Option<NodeResources>, String> {
-    Ok(state.node(&node)?.resources.borrow().clone())
-}
-
-/// The newest sample of the computer's CPU and memory, `None` before the
-/// first reading and on a platform that is not measured yet. Every change
-/// also goes out in the next `tick`.
-#[tauri::command]
-pub fn get_machine_resources(state: State<'_, AppState>) -> Option<MachineResources> {
-    state.machine.borrow().clone()
 }
 
 /// The chart series of `nodes` from the stored history: each a node's id,

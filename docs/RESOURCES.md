@@ -670,15 +670,10 @@ impl MachineSampler {
   changed, beside the nodes' other values (`bridge::forward_ticks`, see
   [ARCHITECTURE.md](ARCHITECTURE.md#ui-and-backend-ipc)), with the last sample of each
   node's newest run that ended (`NodeTick::ended`, see "The run's last sample" under
-  [The ResourceHub](#the-resourcehub)). The snapshot commands stay for the
-  first load. A zebrad sample is about 0.6 kB, a three-process tree about 1 kB.
-- **Command lists.** The commands go into three lists: `COMMANDS` in `build.rs`,
-  `generate_handler!` in `lib.rs`, and `capabilities/main.json` (`allow-get-node-resources`,
-  `allow-get-machine-resources`). `check_command_lists` fails the build if they disagree.
+  [The ResourceHub](#the-resourcehub)). The snapshot commands are gone too: the full tick
+  the UI asks for as it starts, and for each new node, brings every value. A zebrad sample is about 0.6 kB, a three-process tree about 1 kB.
 - **App state.** `AppState` holds the `machine` receiver and Zeal's row (`zeal`, from the
   hub); each node's receiver is in the registry, with its other handles.
-- **UI subscription.** The UI listens to the ticks before it reads the snapshots (`app.rs`),
-  so a tick that arrives while a snapshot is in flight wins.
 - **Wiring in `start`** (`src-tauri/src/lib.rs`): the registry tracks every node on its hub
   ([The ResourceHub](#the-resourcehub)), and `start` starts the machine sampler on the
   registry's data folders:
@@ -2370,8 +2365,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      `machine_resources` and `get_machine_resources` are unchanged. The bridge starts and
      stops a node's resource forwarder with its other forwarders. M3 replaced the
      `node_resources` and `machine_resources` events with the `tick` event, every 5 s with
-     what changed, so the bridge has no resource forwarder any more; the snapshot commands
-     stay.
+     what changed, so the bridge has no resource forwarder any more, and the M3
+     simplification dropped the snapshot commands, which a full tick replaces.
    - The app keeps one `MachineSampler`, and `AppState` only its receiver: each node's
      samples are in the registry. Since phase 5 it is fed the registry's data folders.
    - Copy diagnostics gives each node's newest sample, with one line per process, in a

@@ -5,7 +5,8 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     ApplyError, ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo,
-    NodeTick, Settings, Theme, Tick, UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
+    NodeTick, Settings, Status, Theme, Tick, UpdateHealthFailure, UpdateInfo, UpdateState,
+    herd::HerdView,
 };
 use leptos::{
     ev,
@@ -33,7 +34,7 @@ use crate::{
         },
     },
     machine_history::MachineHistory,
-    node_state::{self, NodeState, Snapshot},
+    node_state::{self, NodeState},
     pages::{
         configure::Configure,
         dashboard::Dashboard,
@@ -280,6 +281,9 @@ pub struct AppState {
     pub add_node: Callback<()>,
     /// Each network's herd, as its latest `herd` event or the snapshot gave it.
     pub herds: RwSignal<Vec<HerdView>>,
+    /// The calls that tell the backend whether the page is shown, each of which brings a full
+    /// tick when it is.
+    reports: VisibilityReports,
 }
 
 impl AppState {
@@ -356,23 +360,18 @@ impl AppState {
             .with(|views| views.iter().find(|view| view.network == network).cloned())
     }
 
-    /// Publishes a sample of the computer and keeps it in the history.
-    fn record_machine(&self, machine: Option<MachineResources>) {
-        if let Some(machine) = &machine {
-            self.machine_history.update(|history| history.push(machine));
-        }
-        self.machine.set(machine);
-    }
-
     /// Applies a tick: each node's values go to the node with its id ([`apply_node_ticks`]),
-    /// the computer's to [`AppState::machine`]. Zeal's own row is not shown yet.
+    /// the computer's to [`AppState::machine`] and its history. Zeal's own row is not shown yet.
     fn apply_tick(&self, tick: Tick) {
         let loaded = self.nodes_loaded.get_untracked();
         // A copy of the list, so recording holds no borrow of it.
         let nodes = self.nodes.get_untracked();
         apply_node_ticks(loaded, &nodes, tick.nodes);
         if let Some(machine) = tick.machine {
-            self.record_machine(machine);
+            if let Some(machine) = &machine {
+                self.machine_history.update(|history| history.push(machine));
+            }
+            self.machine.set(machine);
         }
     }
 
@@ -442,17 +441,17 @@ impl AppState {
 
     /// Brings the node list in line with the backend's `list`. A node keeps its state (its
     /// histories, log and analysis) by id; a node whose id the first run changed keeps it by
-    /// its place in the list; a new node gets a fresh state, its snapshots and its log; a node
-    /// that left the list leaves, and its state is disposed of ([`NodeState::dispose`]). The
-    /// first list fills the placeholder. It may run under any owner, a Leptos `on:` handler's
+    /// its place in the list; a new node gets a fresh state, its status, a full tick and its
+    /// log ([`fetch_status`]); a node that left the list leaves, and its state is disposed of
+    /// ([`NodeState::dispose`]). The first list fills the placeholder. It may run under any owner, a Leptos `on:` handler's
     /// view's included: a new node's owner is a root of its own ([`NodeState::new_at`]), which
     /// no view's cleanup takes along.
     pub fn apply_nodes(self, list: Vec<NodeInfo>) {
-        self.apply_nodes_at(list, clock::now(), fetch_snapshots);
+        self.apply_nodes_at(list, clock::now(), fetch_status);
     }
 
-    /// [`AppState::apply_nodes`] with a new node's state started at `now`, and its snapshots
-    /// read by `fetch`: a native test has neither JavaScript's clock nor the backend.
+    /// [`AppState::apply_nodes`] with a new node's state started at `now`, and its values
+    /// asked for by `fetch`: a native test has neither JavaScript's clock nor the backend.
     fn apply_nodes_at(
         self,
         list: Vec<NodeInfo>,
@@ -584,7 +583,8 @@ impl AppState {
 /// (`loaded`). Until then the only node is the placeholder, whose id is a guess
 /// (`zebrad-mainnet`) that another node may carry; the first list hands the placeholder to
 /// the first node whatever its id, so an event kept in it would show under another node. A
-/// node's snapshots are read after the list, so what is dropped here is covered.
+/// node's status is read, and a full tick asked for, once the list brings it, so what is
+/// dropped here is covered ([`fetch_status`]).
 fn event_target(loaded: bool, mut ids: impl Iterator<Item = NodeId>, id: &NodeId) -> Option<usize> {
     if !loaded {
         return None;
@@ -935,10 +935,10 @@ fn shown_network(state: AppState, herd: bool) -> Network {
     }
 }
 
-/// Feeds a node's state: its snapshots (unless a newer value arrived meanwhile, see
-/// [`NodeState::apply_snapshot`]; the listeners for the `status` events and the ticks are
-/// already in place) and the run events that a replaced config adds. Its log streams while
-/// its page is shown ([`LogStreams`]). Both under the node's owner, so they go with it.
+/// Feeds a node's state: its status and its other values ([`fetch_status`]; the listeners for
+/// the `status` events and the ticks are already in place) and the run events that a replaced
+/// config adds. Its log streams while its page is shown ([`LogStreams`]). Both under the node's
+/// owner, so they go with it.
 fn subscribe_node(state: AppState, node: NodeState, fetch: impl FnOnce(AppState, NodeState)) {
     node.within(|| {
         fetch(state, node);
@@ -946,55 +946,26 @@ fn subscribe_node(state: AppState, node: NodeState, fetch: impl FnOnce(AppState,
     });
 }
 
-/// One of a node's snapshot reads ([`read_snapshots`]): what its failure is reported as, and
-/// the read, which starts when the task awaits it.
-type SnapshotRead = (
-    &'static str,
-    std::pin::Pin<Box<dyn Future<Output = api::ApiResult<Snapshot>>>>,
-);
-
-/// Reads a node's snapshots from the backend ([`read_snapshots`]).
-fn fetch_snapshots(state: AppState, node: NodeState) {
+/// Reads a new node's status ([`read_status`]), and asks for a full tick, which brings its other
+/// values: a tick sent before the list that brought the node was dropped ([`event_target`]).
+fn fetch_status(state: AppState, node: NodeState) {
+    state.reports.send(state);
     let id = node.id();
-    let reads: [SnapshotRead; 5] = [
-        ("Reading status", {
-            let id = id.clone();
-            Box::pin(async move { api::get_status(&id).await.map(Snapshot::Status) })
-        }),
-        ("Reading node stats", {
-            let id = id.clone();
-            Box::pin(async move { api::get_node_stats(&id).await.map(Snapshot::Stats) })
-        }),
-        ("Reading node details", {
-            let id = id.clone();
-            Box::pin(async move { api::get_node_details(&id).await.map(Snapshot::Details) })
-        }),
-        ("Reading metrics", {
-            let id = id.clone();
-            Box::pin(async move { api::get_metrics(&id).await.map(Snapshot::Metrics) })
-        }),
-        (
-            "Reading node resources",
-            Box::pin(async move { api::get_node_resources(&id).await.map(Snapshot::Resources) }),
-        ),
-    ];
-    read_snapshots(state, node, reads);
+    read_status(state, node, async move { api::get_status(&id).await });
 }
 
-/// Runs a node's snapshot `reads` one after the other, each answer applied unless a newer
-/// value arrived meanwhile ([`NodeState::apply_snapshot`]). Run under the node's owner, the
-/// reads stop when the node is disposed of: one that lands after a removal has nowhere to go.
-fn read_snapshots(
+/// Applies the status `read` answers ([`NodeState::apply_status_read`]). Run under the node's
+/// owner, the read stops when the node is disposed of: one that lands after a removal has
+/// nowhere to go.
+fn read_status(
     state: AppState,
     node: NodeState,
-    reads: impl IntoIterator<Item = SnapshotRead> + 'static,
+    read: impl Future<Output = api::ApiResult<Status>> + 'static,
 ) {
     spawn_local_scoped_with_cancellation(async move {
-        for (reading, read) in reads {
-            match read.await {
-                Ok(snapshot) => node.apply_snapshot(snapshot),
-                Err(error) => state.report(reading, Err(error)),
-            }
+        match read.await {
+            Ok(status) => node.apply_status_read(status),
+            Err(error) => state.report("Reading status", Err(error)),
         }
     });
 }
@@ -1041,19 +1012,6 @@ async fn subscribe_then_fetch<T, F>(
 {
     let seen = EventSeen::new();
     subscribe(seen).await;
-    fetch_unless_seen(state, seen, fetch, reading, apply).await;
-}
-
-/// The fetch of [`subscribe_then_fetch`], once the listener that marks `seen` is in place.
-async fn fetch_unless_seen<T, F>(
-    state: AppState,
-    seen: EventSeen,
-    fetch: impl FnOnce() -> F,
-    reading: &'static str,
-    apply: impl FnOnce(T),
-) where
-    F: Future<Output = api::ApiResult<T>>,
-{
     match fetch().await {
         Ok(snapshot) if !seen.0.get_value() => apply(snapshot),
         Ok(_) => {}
@@ -1114,6 +1072,7 @@ pub fn App() -> impl IntoView {
         memory_carrier,
         add_node: open_add,
         herds: RwSignal::new(Vec::new()),
+        reports: VisibilityReports::new(),
     };
     provide_context(state);
     theme::init(&state);
@@ -1126,12 +1085,11 @@ pub fn App() -> impl IntoView {
         move || page_clock.second(clock::now()),
         Duration::from_secs(1),
     );
-    let reports = VisibilityReports::new();
     let shown = ShownReports::new(state.shown);
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
         shown.page(page_hidden());
         page_clock.changed(clock::now());
-        reports.send(state);
+        state.reports.send(state);
     });
     on_cleanup(move || visibility.remove());
     // Zeal's own hides and shows: the backend follows them itself, and is told again what the
@@ -1142,7 +1100,7 @@ pub fn App() -> impl IntoView {
             move |window_shown| {
                 shown.window(window_shown, page_hidden());
                 page_clock.changed(clock::now());
-                reports.send(state);
+                state.reports.send(state);
             },
             state.payload_error(),
         )
@@ -1154,10 +1112,8 @@ pub fn App() -> impl IntoView {
     // list (with its own snapshot, see `subscribe_then_fetch`), each node's status, and the
     // ticks, which carry each node's statistics, details, metrics and resources to the node
     // they name, and the computer's resources. A value for a node the list has not brought
-    // yet is dropped: that node's snapshots are read once it appears. The computer's own
-    // snapshot is read once the tick listener is in place.
+    // yet is dropped: that node's status is read, and a full tick asked for, once it appears.
     spawn_local(async move {
-        let machine_seen = EventSeen::new();
         subscribe_then_fetch(
             state,
             async move |seen| {
@@ -1173,7 +1129,7 @@ pub fn App() -> impl IntoView {
                 let result = api::on_status(
                     move |event| {
                         if let Some(node) = state.find(&event.node) {
-                            node.mark_seen(|seen| &mut seen.status);
+                            node.status_seen.set_value(true);
                             node.record_status(event.value);
                         }
                     },
@@ -1195,9 +1151,6 @@ pub fn App() -> impl IntoView {
                 state.report("Listening for stale processes", result);
                 let result = api::on_tick(
                     move |tick| {
-                        if tick.machine.is_some() {
-                            machine_seen.mark();
-                        }
                         state.apply_tick(tick);
                         page_clock.ticked(clock::now());
                     },
@@ -1211,17 +1164,9 @@ pub fn App() -> impl IntoView {
             move |list| state.apply_nodes(list),
         )
         .await;
-        // Once the list is in, so no node's values are dropped: shown, the page gets a tick with
-        // every current value, the values without a snapshot of their own included.
-        reports.send(state);
-        fetch_unless_seen(
-            state,
-            machine_seen,
-            api::get_machine_resources,
-            "Reading the computer's resources",
-            move |machine| state.record_machine(machine),
-        )
-        .await;
+        // Once the list is in and every listener is in place, so no value is dropped: shown, the
+        // page gets a tick with every current value, the computer's included.
+        state.reports.send(state);
     });
     // `update_info` carries the state too, and the backend sends it right after each
     // `update_state`, so the info event and the snapshot are enough. An `update_state` only
@@ -2149,7 +2094,6 @@ mod tests {
             // it to another node.
             apply_node_ticks(false, &[main], vec![tick("zebrad-mainnet", 100)]);
             assert_eq!(main.stats.get_untracked(), None);
-            assert_eq!(main.seen.get_value(), node_state::Seen::default());
 
             // Then each node gets its own, and a node not in the list nothing, nor anyone else.
             apply_node_ticks(
@@ -2159,7 +2103,6 @@ mod tests {
             );
             assert_eq!(main.stats.get_untracked(), Some(stats(101)));
             assert_eq!(test.stats.get_untracked(), None);
-            assert_eq!(test.seen.get_value(), node_state::Seen::default());
         });
     }
 
@@ -2341,6 +2284,7 @@ mod tests {
             memory_carrier: Memo::new(|_| None),
             add_node: Callback::new(|()| {}),
             herds: RwSignal::new(Vec::new()),
+            reports: VisibilityReports::new(),
         }
     }
 
@@ -2441,10 +2385,11 @@ mod tests {
         });
     }
 
-    /// The snapshot reads still out for a node that leaves the list end with it: an answer
-    /// that lands later applies nothing (applying it reads the node's disposed state, which
-    /// panics, and in wasm stops the whole UI). In the mock each read sleeps 50 ms; follow
-    /// mode (D1) will let the backend remove a node on its own.
+    /// The status read still out for a node that leaves the list ends with it: an answer that
+    /// lands later applies nothing (applying it reads the node's disposed state, which panics,
+    /// and in wasm stops the whole UI). In the mock each read sleeps 50 ms; follow mode (D1)
+    /// will let the backend remove a node on its own. The reads fail here, which shows where an
+    /// answer went without JavaScript's clock, which a status needs.
     #[test]
     fn a_removed_nodes_snapshot_reads_end_with_it() {
         use std::{
@@ -2454,7 +2399,7 @@ mod tests {
         };
 
         /// Where the test puts a read's answer.
-        type Answer = Rc<Cell<Option<Snapshot>>>;
+        type Answer = Rc<Cell<Option<api::ApiError>>>;
 
         let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         test_tasks();
@@ -2467,14 +2412,11 @@ mod tests {
                 move |state: AppState, node: NodeState| {
                     let answer: Answer = Rc::default();
                     answers.borrow_mut().push(answer.clone());
-                    let read: SnapshotRead = (
-                        "Reading node stats",
-                        Box::pin(std::future::poll_fn(move |_| match answer.take() {
-                            Some(snapshot) => Poll::Ready(Ok(snapshot)),
-                            None => Poll::Pending,
-                        })),
-                    );
-                    read_snapshots(state, node, [read]);
+                    let read = std::future::poll_fn(move |_| match answer.take() {
+                        Some(error) => Poll::Ready(Err(error)),
+                        None => Poll::Pending,
+                    });
+                    read_status(state, node, read);
                 }
             };
             let state = shell_state(at(0));
@@ -2483,24 +2425,17 @@ mod tests {
                 at(1),
                 &fetch,
             );
-            let (a, b) = (
-                listed(state, "zebrad-mainnet"),
-                listed(state, "zebrad-mainnet-2"),
-            );
+            let b = listed(state, "zebrad-mainnet-2");
             let (answer_a, answer_b) = {
                 let answers = answers.borrow();
                 (answers[0].clone(), answers[1].clone())
             };
             assert_eq!(run_tasks(), 4, "each node's effect and its read");
 
-            answer_a.set(Some(Snapshot::Stats(Some(tip(100, at(2))))));
+            answer_a.set(Some(api::ApiError("a".into())));
             assert_eq!(run_tasks(), 3, "a's read ended with its answer");
-            assert_eq!(
-                a.stats
-                    .with_untracked(|stats| stats.as_ref().map(|stats| stats.height)),
-                Some(100),
-                "a's answer was applied"
-            );
+            let reported = Some("Reading status: a".to_owned());
+            assert_eq!(state.backend_error.get_untracked(), reported);
 
             state.apply_nodes_at(vec![node_info("zebrad-mainnet")], at(3), &fetch);
             assert_eq!(
@@ -2509,15 +2444,11 @@ mod tests {
                 "b's read ended with b, and so did its effect"
             );
 
-            // b's answer lands after b left: there is no task left to apply it.
-            answer_b.set(Some(Snapshot::Stats(Some(tip(200, at(4))))));
+            // b's answer lands after b left: there is no task left to take it.
+            answer_b.set(Some(api::ApiError("b".into())));
             assert_eq!(run_tasks(), 1);
             assert!(b.is_disposed());
-            assert_eq!(
-                a.stats
-                    .with_untracked(|stats| stats.as_ref().map(|stats| stats.height)),
-                Some(100)
-            );
+            assert_eq!(state.backend_error.get_untracked(), reported);
         });
     }
 
