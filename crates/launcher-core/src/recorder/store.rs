@@ -1708,46 +1708,4 @@ mod tests {
             ["10m-2026.jsonl", "10s-2026-12-09.jsonl", "1m-2026-12.jsonl"]
         );
     }
-
-    #[test]
-    fn node_json_is_replaced_through_a_temporary_file() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let files = SeriesFiles::in_dir(root.path().join("history"));
-        let (mut store, _) = open(&files, NEW_YEARS_EVE);
-        let run = OpenRun {
-            started_at: NEW_YEARS_EVE,
-            h0: None,
-        };
-        store.start_run(run).expect("the run opens");
-        // A second name for the file as it is now: rewriting the file in place would change
-        // what it holds too, while a rename leaves it alone.
-        let before = root.path().join("before.json");
-        fs::hard_link(&files.node_json, &before).expect("a hard link");
-
-        store
-            .end_run(ClosedRun {
-                ended: NEW_YEARS_EVE + 60,
-                class: None,
-                code: None,
-                h1: None,
-                totals: Counters {
-                    cpu_secs: 1.5,
-                    ..Counters::default()
-                },
-                exact: true,
-            })
-            .expect("the run closes");
-
-        let read = |path: &Path| -> NodeJson {
-            serde_json::from_slice(&fs::read(path).expect("the file reads"))
-                .expect("node.json parses")
-        };
-        assert_eq!(read(&before).open_run, Some(run));
-        let now = read(&files.node_json);
-        assert_eq!(now.open_run, None);
-        assert_eq!(now.base.cpu_secs, 1.5);
-        assert_eq!(now.v, NODE_JSON_VERSION);
-        // No temporary file is left beside it.
-        assert_eq!(names(&files.dir), ["node.json", "runs.jsonl"]);
-    }
 }

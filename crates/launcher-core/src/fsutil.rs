@@ -65,13 +65,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("file.txt");
         write_atomic(&path, b"one").expect("first write");
+        // A second name for the file as it is now: rewriting the file in place would change
+        // what it holds too, while a rename leaves it alone.
+        let before = dir.path().join("before.txt");
+        fs::hard_link(&path, &before).expect("a hard link");
         write_atomic(&path, b"two").expect("second write");
         assert_eq!(fs::read(&path).expect("read"), b"two");
-        let names: Vec<_> = fs::read_dir(dir.path())
+        assert_eq!(fs::read(&before).expect("read"), b"one");
+        let mut names: Vec<_> = fs::read_dir(dir.path())
             .expect("list")
             .map(|e| e.expect("entry").file_name())
             .collect();
-        assert_eq!(names, [std::ffi::OsString::from("file.txt")]);
+        names.sort();
+        assert_eq!(names, ["before.txt", "file.txt"]);
     }
 
     #[test]
