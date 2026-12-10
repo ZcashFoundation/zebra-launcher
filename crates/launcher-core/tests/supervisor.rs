@@ -546,17 +546,40 @@ fn proc_state(pid: u32) -> Option<char> {
 
 /// Linux: once zebrad exits, the exit waiter asks the ResourceHub for the run's final reading
 /// while zebrad is a zombie, with the I/O its exit reported, and reaps it once the hub answers.
-/// A hub that never answers holds the exit for at most 2 s.
+/// A hub that never answers holds the exit for at most 2 s. The exit waiter is a task of its
+/// own, which does not inherit the actor's span: it runs in the node's, so its line about the
+/// hub that never answered names the node, as the actor's lines do (bugs-deferred rows 21 and
+/// 22).
 #[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
+    use launcher_core::{log_span::LogSpan, nodes::NodeSpec, resources::FinalReadings};
+    use launcher_types::Network;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use crate::support::Lines;
+
+    // The runtime has one thread, so this subscriber sees what every task logs.
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+        target: "launcher_core::supervisor",
+        level: tracing::Level::DEBUG,
+        tx,
+    }));
+    // With one dispatcher registered, tracing-core asks only the default of the thread that
+    // first reaches a callsite whether it is interested, and keeps the answer. Another test
+    // reaches the line this test waits for, on a thread without a subscriber, which would leave
+    // it out. With a second dispatcher, idle, it asks every one registered.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let mut fx = fixture("ok");
     fx.config
         .command
         .env
         .push(("FAKE_ZEBRAD_EXIT_AFTER_MS".into(), "300".into()));
-    let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
+    let (finals, mut requests) = FinalReadings::channel();
     fx.config.final_readings = Some(finals);
+    let (_spec, spec) = tokio::sync::watch::channel(NodeSpec::first(Network::Mainnet));
+    fx.config.log_span = LogSpan::Node(spec);
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
     within(handle.start()).await.expect("start");
     let pid = handle.status().pid.expect("zebrad runs");
@@ -593,6 +616,11 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
         request.ack.is_closed(),
         "the supervisor stopped waiting for the answer"
     );
+    // Logged before the reaping.
+    let seen = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|line| line.message.contains("no final reading of the run"))
+        .expect("the exit waiter's line");
+    assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
     within(handle.shutdown()).await.expect("shutdown");
 }
 
@@ -1697,62 +1725,5 @@ async fn a_multi_line_note_continues_like_a_multi_line_zebrad_message() {
         }
         assert!(std::time::Instant::now() < deadline, "log file: {log:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// Linux: what the exit waiter logs goes in the span of the node it is about.
-#[cfg(target_os = "linux")]
-mod exit_waiter_span {
-    use launcher_core::{log_span::LogSpan, nodes::NodeSpec, resources::FinalReadings, supervisor};
-    use launcher_types::Network;
-    use tokio::sync::{mpsc, watch};
-    use tracing::Level;
-    use tracing_subscriber::layer::SubscriberExt;
-
-    use super::{fixture, support::Lines, within};
-
-    /// The exit waiter is a task of its own, which does not inherit the actor's span: it runs
-    /// in the node's, so its line about a hub that never answered names the node, as the
-    /// actor's lines do (bugs-deferred rows 21 and 22).
-    #[tokio::test]
-    async fn the_exit_waiter_logs_in_the_nodes_span() {
-        // The runtime has one thread, so this subscriber sees what every task logs.
-        let (tx, mut events) = mpsc::unbounded_channel();
-        let _default =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
-                target: "launcher_core::supervisor",
-                level: Level::DEBUG,
-                tx,
-            }));
-        // With one dispatcher registered, tracing-core asks only the default of the thread that
-        // first reaches a callsite whether it is interested, and keeps the answer. Two other
-        // tests reach the line this test waits for, on threads without a subscriber, which
-        // would leave it out. With a second dispatcher, idle, it asks every one registered.
-        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
-        let mut fx = fixture("ok");
-        fx.config
-            .command
-            .env
-            .push(("FAKE_ZEBRAD_EXIT_AFTER_MS".into(), "300".into()));
-        let (finals, mut requests) = FinalReadings::channel();
-        fx.config.final_readings = Some(finals);
-        let (_spec, spec) = watch::channel(NodeSpec::first(Network::Mainnet));
-        fx.config.log_span = LogSpan::Node(spec);
-        let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-        within(handle.start()).await.expect("start");
-
-        // Kept and never answered.
-        let _request = within(requests.recv()).await.expect("the final request");
-        let seen = within(async {
-            loop {
-                let seen = events.recv().await.expect("the layer is alive");
-                if seen.message.contains("no final reading of the run") {
-                    break seen;
-                }
-            }
-        })
-        .await;
-        assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
-        within(handle.shutdown()).await.expect("shutdown");
     }
 }
