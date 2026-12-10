@@ -16,8 +16,8 @@ use crate::{
     config::{self, ConfigError, Recovered},
     log_span::{self, LogSpan},
     logfile::RotatingLogConfig,
-    metrics::poller::MetricsPoller,
-    monitor::{Monitor, MonitorConfig, MonitorOutput},
+    metrics::poller,
+    monitor::{self, MonitorConfig, MonitorOutput},
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
     process::{Spawner, ZebradCommand},
@@ -166,15 +166,15 @@ pub fn spawn(
         details,
         rpc_error,
         rpc,
-    } = Monitor::spawn_in(
+    } = monitor::spawn(
         supervisor.watch_status(),
         MonitorConfig {
             requests: Arc::clone(&requests),
+            span: log_span.clone(),
             ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_cadence)
         },
-        log_span.clone(),
     );
-    let metrics = MetricsPoller::spawn_in(
+    let metrics = poller::spawn(
         supervisor.watch_status(),
         config.metrics_interval,
         log_span,
@@ -377,12 +377,13 @@ mod tests {
         let interval = Duration::from_millis(10);
         let span = tracing::info_span!("node", node = "zebrad-mainnet");
         let _stats = span.in_scope(|| {
-            Monitor::spawn_with(
+            monitor::spawn(
                 status.clone(),
                 MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval)),
             )
         });
-        let _metrics = span.in_scope(|| MetricsPoller::spawn_with(status, interval));
+        let _metrics =
+            span.in_scope(|| poller::spawn(status, interval, LogSpan::Current, Arc::default()));
 
         for seen in wait_for(
             &mut events,
@@ -413,13 +414,14 @@ mod tests {
         let first = NodeSpec::first(Network::Mainnet);
         let (spec_tx, spec) = watch::channel(first.clone());
         let interval = Duration::from_millis(10);
-        let _stats = Monitor::spawn_in(
+        let _stats = monitor::spawn(
             status.clone(),
-            MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval)),
-            LogSpan::Node(spec.clone()),
+            MonitorConfig {
+                span: LogSpan::Node(spec.clone()),
+                ..MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval))
+            },
         );
-        let _metrics =
-            MetricsPoller::spawn_in(status, interval, LogSpan::Node(spec), Arc::default());
+        let _metrics = poller::spawn(status, interval, LogSpan::Node(spec), Arc::default());
         let needles = ["polling zebrad failed", "reading zebrad's metrics failed"];
         for seen in wait_for(&mut events, &needles).await {
             assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");

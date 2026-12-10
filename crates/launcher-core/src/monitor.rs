@@ -209,7 +209,7 @@ impl Polled {
     }
 }
 
-/// How the monitor polls.
+/// How the monitor polls, and where it logs.
 #[derive(Clone, Debug)]
 pub struct MonitorConfig {
     /// zebrad's RPC cookie file.
@@ -219,15 +219,20 @@ pub struct MonitorConfig {
     /// The node's request counter, kept across its runs: every request of
     /// the clients the monitor makes adds to it.
     pub requests: Arc<AtomicU64>,
+    /// Where the task logs: a node's runtime gives the node's spec, so the lines of a renamed
+    /// node name its new id.
+    pub span: LogSpan,
 }
 
 impl MonitorConfig {
-    /// Polls on `cadence`, counting the requests on a counter of its own.
+    /// Polls on `cadence`, counting the requests on a counter of its own and logging in the
+    /// span current where it starts.
     pub fn new(cookie_file: PathBuf, cadence: Cadence) -> Self {
         Self {
             cookie_file,
             cadence,
             requests: Arc::default(),
+            span: LogSpan::Current,
         }
     }
 }
@@ -304,50 +309,26 @@ impl Outputs {
     }
 }
 
-/// Starts the polling task.
-pub struct Monitor;
-
-impl Monitor {
-    /// Polls on `cadence` while zebrad runs. Must be called inside a Tokio
-    /// runtime.
-    pub fn spawn(
-        status: watch::Receiver<Status>,
-        cookie_file: PathBuf,
-        cadence: Cadence,
-    ) -> MonitorOutput {
-        Self::spawn_with(status, MonitorConfig::new(cookie_file, cadence))
-    }
-
-    /// Like [`Monitor::spawn`], with every parameter configurable. The task
-    /// logs inside the span that is current here.
-    pub fn spawn_with(status: watch::Receiver<Status>, config: MonitorConfig) -> MonitorOutput {
-        Self::spawn_in(status, config, LogSpan::Current)
-    }
-
-    /// Like [`Monitor::spawn_with`], logging in `span`: a node's runtime
-    /// gives the node's spec, so the lines of a renamed node name its new id.
-    pub fn spawn_in(
-        status: watch::Receiver<Status>,
-        config: MonitorConfig,
-        span: LogSpan,
-    ) -> MonitorOutput {
-        let (stats_tx, stats) = watch::channel(None);
-        let (details_tx, details) = watch::channel(None);
-        let (rpc_error_tx, rpc_error) = watch::channel(None);
-        let (rpc_tx, rpc) = watch::channel(None);
-        let outputs = Outputs {
-            stats: stats_tx,
-            details: details_tx,
-            rpc_error: rpc_error_tx,
-            rpc: rpc_tx,
-        };
-        tokio::spawn(span.here().instrument(run(status, config, outputs)));
-        MonitorOutput {
-            stats,
-            details,
-            rpc_error,
-            rpc,
-        }
+/// Starts the polling task, which polls while zebrad runs. Must be called inside a Tokio
+/// runtime.
+pub fn spawn(status: watch::Receiver<Status>, mut config: MonitorConfig) -> MonitorOutput {
+    let (stats_tx, stats) = watch::channel(None);
+    let (details_tx, details) = watch::channel(None);
+    let (rpc_error_tx, rpc_error) = watch::channel(None);
+    let (rpc_tx, rpc) = watch::channel(None);
+    let outputs = Outputs {
+        stats: stats_tx,
+        details: details_tx,
+        rpc_error: rpc_error_tx,
+        rpc: rpc_tx,
+    };
+    let span = std::mem::take(&mut config.span).here();
+    tokio::spawn(span.instrument(run(status, config, outputs)));
+    MonitorOutput {
+        stats,
+        details,
+        rpc_error,
+        rpc,
     }
 }
 
@@ -1196,7 +1177,7 @@ mod tests {
             details,
             rpc_error,
             rpc,
-        } = Monitor::spawn_with(
+        } = spawn(
             status_rx,
             MonitorConfig::new(
                 PathBuf::from("/nonexistent/.cookie"),

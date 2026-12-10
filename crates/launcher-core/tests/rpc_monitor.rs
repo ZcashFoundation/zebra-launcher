@@ -10,7 +10,7 @@ use std::{
 
 use launcher_core::{
     herd::tips::{RpcTipSource, TipSource},
-    monitor::{self, Cadence, Monitor, MonitorConfig, MonitorOutput},
+    monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     nodes::NodeSpec,
     paths::Paths,
     process::Spawner,
@@ -507,7 +507,7 @@ async fn monitor_follows_the_supervisor_status() {
         mut details,
         mut rpc_error,
         ..
-    } = Monitor::spawn_with(
+    } = monitor::spawn(
         status_rx,
         MonitorConfig::new(
             fake.cookie_file.clone(),
@@ -658,7 +658,7 @@ fn monitor_with(
     cadence: Cadence,
 ) -> (watch::Sender<Status>, MonitorOutput) {
     let (status_tx, status_rx) = watch::channel(Status::default());
-    let output = Monitor::spawn_with(status_rx, MonitorConfig::new(cookie_file, cadence));
+    let output = monitor::spawn(status_rx, MonitorConfig::new(cookie_file, cadence));
     status_tx.send_modify(|s| {
         s.phase = Phase::Running;
         s.rpc_addr = Some(fake.addr);
@@ -1079,7 +1079,7 @@ async fn a_starting_node_is_asked_its_tip_more_often_at_first() {
         ..Cadence::uniform(Duration::from_secs(3600))
     };
     let (status_tx, status_rx) = watch::channel(Status::default());
-    let MonitorOutput { mut stats, .. } = Monitor::spawn_with(
+    let MonitorOutput { mut stats, .. } = monitor::spawn(
         status_rx,
         MonitorConfig::new(fake.cookie_file.clone(), cadence),
     );

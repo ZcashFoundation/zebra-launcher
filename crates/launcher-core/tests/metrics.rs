@@ -1,10 +1,11 @@
 //! The metrics poller against fake-zebrad's `/metrics` endpoint, which serves
 //! the `zebrad-7.0.0-metrics.txt` fixture.
 
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
 
 use launcher_core::{
-    metrics::poller::{FAILURE_LIMIT, MetricsPoller},
+    log_span::LogSpan,
+    metrics::poller::{self, FAILURE_LIMIT},
     supervisor,
 };
 use launcher_types::{MetricsSnapshot, Phase, Status, metrics::names};
@@ -46,7 +47,12 @@ async fn a_snapshot_appears_while_running_and_clears_on_stop() {
     std::fs::write(&config_path, METRICS_CONFIG).expect("write config");
     let config = fast_supervisor_config(fake_zebrad_command("ok", &config_path));
     let handle = supervisor::spawn(config).expect("spawn supervisor");
-    let mut metrics = MetricsPoller::spawn_with(handle.watch_status(), Duration::from_millis(200));
+    let mut metrics = poller::spawn(
+        handle.watch_status(),
+        Duration::from_millis(200),
+        LogSpan::Current,
+        Arc::default(),
+    );
     assert_eq!(*metrics.borrow(), None);
 
     within(handle.start()).await.expect("start");
@@ -137,7 +143,7 @@ async fn consecutive_failed_reads_withdraw_the_snapshot() {
         ..Status::default()
     });
     let interval = Duration::from_millis(100);
-    let mut metrics = MetricsPoller::spawn_with(status_rx, interval);
+    let mut metrics = poller::spawn(status_rx, interval, LogSpan::Current, Arc::default());
     let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
         .await
         .expect("some");
@@ -170,7 +176,12 @@ async fn the_published_snapshot_holds_only_the_kept_families() {
         metrics_addr: Some(fake.metrics_addr),
         ..Status::default()
     });
-    let mut metrics = MetricsPoller::spawn_with(status_rx, Duration::from_millis(100));
+    let mut metrics = poller::spawn(
+        status_rx,
+        Duration::from_millis(100),
+        LogSpan::Current,
+        Arc::default(),
+    );
     let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
         .await
         .expect("some");

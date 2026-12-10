@@ -20,19 +20,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{
-    MetricsSnapshot, Phase, Status,
-    metrics::{KEPT_FAMILIES, METRICS_INTERVAL},
-};
+use launcher_types::{MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES};
 use tokio::sync::watch;
 
 use super::{ParseError, parse};
 use crate::log_span::LogSpan;
 
-/// The default polling interval, [`METRICS_INTERVAL`], which the UI's words
-/// follow. The page's gauges move slowly (zebrad refreshes its database sizes
-/// every 30 s), and the UI derives its rates over a minute or more.
-pub const DEFAULT_INTERVAL: Duration = METRICS_INTERVAL;
 /// How long one read may take. zebrad answers from memory, on loopback.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Consecutive failed reads after which the snapshot is withdrawn.
@@ -52,40 +45,19 @@ pub enum MetricsError {
     Parse(#[from] ParseError),
 }
 
-/// Starts the polling task.
-pub struct MetricsPoller;
-
-impl MetricsPoller {
-    /// Polls every [`DEFAULT_INTERVAL`] while zebrad runs. Must be called
-    /// inside a Tokio runtime.
-    pub fn spawn(status: watch::Receiver<Status>) -> watch::Receiver<Option<MetricsSnapshot>> {
-        Self::spawn_with(status, DEFAULT_INTERVAL)
-    }
-
-    /// Like [`MetricsPoller::spawn`], polling every `interval`. The task logs
-    /// inside the span that is current here, and counts its reads on a
-    /// counter of its own.
-    pub fn spawn_with(
-        status: watch::Receiver<Status>,
-        interval: Duration,
-    ) -> watch::Receiver<Option<MetricsSnapshot>> {
-        Self::spawn_in(status, interval, LogSpan::Current, Arc::default())
-    }
-
-    /// Like [`MetricsPoller::spawn_with`], logging in `span` and adding each
-    /// read to `requests`. A node's runtime gives the node's spec, so the
-    /// lines of a renamed node name its new id, and the node's request
-    /// counter, which its RPC clients add to as well.
-    pub fn spawn_in(
-        status: watch::Receiver<Status>,
-        interval: Duration,
-        span: LogSpan,
-        requests: Arc<AtomicU64>,
-    ) -> watch::Receiver<Option<MetricsSnapshot>> {
-        let (tx, rx) = watch::channel(None);
-        tokio::spawn(span.here().instrument(run(status, interval, tx, requests)));
-        rx
-    }
+/// Starts the polling task, which reads the page every `interval` while zebrad runs, logging in
+/// `span` and adding each read to `requests`. A node's runtime gives the node's spec, so the
+/// lines of a renamed node name its new id, and the node's request counter, which its RPC
+/// clients add to as well. Must be called inside a Tokio runtime.
+pub fn spawn(
+    status: watch::Receiver<Status>,
+    interval: Duration,
+    span: LogSpan,
+    requests: Arc<AtomicU64>,
+) -> watch::Receiver<Option<MetricsSnapshot>> {
+    let (tx, rx) = watch::channel(None);
+    tokio::spawn(span.here().instrument(run(status, interval, tx, requests)));
+    rx
 }
 
 /// A client for zebrad's loopback endpoint: short timeout, no proxy. Its pool
@@ -191,16 +163,11 @@ mod tests {
         listener.local_addr().expect("addr")
     }
 
-    #[test]
-    fn the_default_interval_is_thirty_seconds() {
-        assert_eq!(DEFAULT_INTERVAL, Duration::from_secs(30));
-        assert!(REQUEST_TIMEOUT < DEFAULT_INTERVAL);
-    }
-
     #[tokio::test]
     async fn nothing_is_polled_until_running_with_an_address() {
         let (status_tx, status_rx) = watch::channel(Status::default());
-        let mut metrics = MetricsPoller::spawn_with(status_rx, Duration::from_millis(10));
+        let ten_ms = Duration::from_millis(10);
+        let mut metrics = spawn(status_rx, ten_ms, LogSpan::Current, Arc::default());
         assert_eq!(*metrics.borrow(), None);
 
         // Starting with the address known, then Running without it: still nothing.
@@ -234,7 +201,8 @@ mod tests {
             metrics_addr: Some(closed_port()),
             ..Status::default()
         });
-        let metrics = MetricsPoller::spawn_with(status_rx, Duration::from_millis(10));
+        let ten_ms = Duration::from_millis(10);
+        let metrics = spawn(status_rx, ten_ms, LogSpan::Current, Arc::default());
         // Well past FAILURE_LIMIT reads.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!metrics.has_changed().expect("the poller is alive"));
