@@ -89,13 +89,9 @@ pub struct Row {
 /// Writes CPU-seconds to the hundredth of a second, which is finer than any rate a chart draws
 /// from them (a row every 10 s) and keeps a line free of a float's noise digits
 /// (`3.7900000000000005`). Rounding to the nearest keeps a growing counter from falling.
-/// A value that is not finite is written as it is.
+/// A value that is not finite stays as it is.
 fn hundredths<S: serde::Serializer>(secs: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-    if secs.is_finite() {
-        serializer.serialize_f64((secs * 100.0).round() / 100.0)
-    } else {
-        serializer.serialize_f64(*secs)
-    }
+    serializer.serialize_f64((secs * 100.0).round() / 100.0)
 }
 
 /// What a series shows. On the wire it is the snake_case name (`cpu_cores`, ...).

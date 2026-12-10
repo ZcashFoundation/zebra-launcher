@@ -109,19 +109,9 @@ impl Tier {
     fn parse(name: &str) -> Option<(Self, &str)> {
         let (prefix, period) = name.strip_suffix(".jsonl")?.split_once('-')?;
         let tier = Self::ALL.into_iter().find(|tier| tier.prefix() == prefix)?;
-        let shape = match tier {
-            Self::TenSeconds => "0000-00-00",
-            Self::Minute => "0000-00",
-            Self::TenMinutes => "0000",
-        };
-        let fits = period.len() == shape.len()
-            && period.bytes().zip(shape.bytes()).all(|(byte, want)| {
-                if want == b'0' {
-                    byte.is_ascii_digit()
-                } else {
-                    byte == want
-                }
-            });
+        // As long as a period of the tier, of digits and dashes.
+        let fits = period.len() == tier.period(0).len()
+            && period.bytes().all(|b| b.is_ascii_digit() || b == b'-');
         fits.then_some((tier, period))
     }
 
@@ -450,11 +440,6 @@ impl SeriesStore {
             open_rows: [None, None],
         };
         Ok((store, closed))
-    }
-
-    /// The series' files.
-    pub fn files(&self) -> &SeriesFiles {
-        &self.files
     }
 
     /// The lifetime counters before the open run, or all of them when no run is open.
@@ -1277,7 +1262,6 @@ mod tests {
                 .node_folder(&launcher_types::NodeId::new("zebrad-mainnet").expect("an id")),
         );
         let (mut store, _) = open(&files, NEW_YEARS_EVE);
-        assert_eq!(store.files(), &files);
 
         // A first run that Zeal saw end.
         let first_totals = Counters {

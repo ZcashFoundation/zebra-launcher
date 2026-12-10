@@ -354,11 +354,6 @@ impl RecorderHandle {
         self.flushed.load(Ordering::Acquire)
     }
 
-    /// Has the Recorder forget a node's history: see [`forget`].
-    pub async fn forget(&self, files: SeriesFiles) -> Option<Result<(), (PathBuf, io::Error)>> {
-        forget(&self.tx, files).await
-    }
-
     /// The chart series of `nodes` from the stored history, as [`Recorder::series`] builds
     /// them, answered by the Recorder's thread over a oneshot as soon as the message comes.
     /// `None` when it does not answer within [`SERIES_WAIT`]: it ended, or its disk stalls.
@@ -621,11 +616,6 @@ impl Recorder {
         }
         self.zeal.finish(t);
         self.for_each_series(|series| series.close(t));
-        let latest = Latest {
-            failing_since: self.failing_since(),
-            ..Latest::clone(&self.latest.borrow())
-        };
-        self.latest.send_replace(Arc::new(latest));
         self.flushed.store(true, Ordering::Release);
         for done in self.flushes.drain(..) {
             let _ = done.send(());
