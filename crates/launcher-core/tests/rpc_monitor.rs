@@ -864,32 +864,41 @@ async fn a_slow_call_and_a_failing_getmempoolinfo_still_publish_the_tip() {
 
 /// zebrad has not written its cookie yet, or Zeal may not read it: the monitor says so from the
 /// first failed call, before any statistics, and counts the failures on one problem
-/// (bugs-deferred row 5). Before, such failures reached only a DEBUG line.
+/// (bugs-deferred row 5); before, such failures reached only a DEBUG line. At the production
+/// cadence, zebrad then writes its cookie after the first calls failed: the tip's answer clears
+/// the problem, and the first statistics wait for `getinfo` and `getmempoolinfo`, asked again as
+/// soon as the tip answers. Before, those early failures let the statistics out with 0 peers, no
+/// version and an empty mempool until the next minute's calls.
 #[tokio::test]
 async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
     let fake = spawn_fake().await;
     let dir = tempfile::tempdir().expect("tempdir");
+    let cookie_file = dir.path().join(".cookie");
+    let cadence = Cadence {
+        tip: Duration::from_millis(100),
+        ..Cadence::default()
+    };
+    assert_eq!(cadence.info, Duration::from_secs(60));
+    assert_eq!(cadence.mempool, Duration::from_secs(60));
     let (
         _status_tx,
         MonitorOutput {
-            stats,
+            mut stats,
             details,
             mut rpc_error,
             rpc,
         },
-    ) = monitor_with(
-        &fake,
-        dir.path().join(".cookie"),
-        Cadence::uniform(Duration::from_millis(100)),
-    );
+    ) = monitor_with(&fake, cookie_file.clone(), cadence);
     let first = wait_for(&mut rpc_error, "the first failure", Option::is_some)
         .await
         .expect("some");
     assert_eq!(first.kind, RpcProblemKind::Cookie, "{first:?}");
     assert!(first.message.contains(".cookie"), "{}", first.message);
+    // The first calls of the tip, getinfo and getmempoolinfo all failed, and the tip failed
+    // again since.
     let later = wait_for(&mut rpc_error, "more failures", |p| {
         p.as_ref()
-            .is_some_and(|p| p.failures >= first.failures.saturating_add(3))
+            .is_some_and(|p| p.failures >= first.failures.saturating_add(3).max(5))
     })
     .await
     .expect("some");
@@ -903,44 +912,37 @@ async fn an_unreadable_cookie_shows_rpc_error_before_any_stats() {
         counts["getblockchaininfo"], 0,
         "no cookie, no request: {counts}"
     );
-}
 
-/// The next answer of the tip clears the RPC problem; the answers of the other tiers do not.
-#[tokio::test]
-async fn a_tip_success_clears_the_rpc_error() {
-    let fake = spawn_fake().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cookie_file = dir.path().join(".cookie");
-    let (
-        _status_tx,
-        MonitorOutput {
-            mut stats,
-            mut rpc_error,
-            ..
-        },
-    ) = monitor_with(
-        &fake,
-        cookie_file.clone(),
-        Cadence::uniform(Duration::from_millis(100)),
-    );
-    wait_for(&mut rpc_error, "the cookie's problem", Option::is_some).await;
-
-    // zebrad writes its cookie: the tip answers and the problem is gone.
-    std::fs::copy(&fake.cookie_file, &cookie_file).expect("copy cookie");
+    // Written whole, as zebrad does.
+    let written = dir.path().join(".cookie.tmp");
+    std::fs::copy(&fake.cookie_file, &written).expect("copy cookie");
+    std::fs::rename(&written, &cookie_file).expect("move cookie");
     let first = wait_for(&mut stats, "stats", Option::is_some)
         .await
         .expect("some");
-    assert_eq!(first.height, 2_500_000);
     wait_for(&mut rpc_error, "a cleared problem", Option::is_none).await;
-    let answered = wait_for(&mut stats, "a later answer of the tip", |s| {
-        s.as_ref().is_some_and(|s| s.updated_at > first.updated_at)
-    })
-    .await
-    .expect("some");
-    assert_eq!(answered.height, 2_500_000);
+    assert_eq!(first.peers, 8);
+    assert_eq!(first.zebrad_version, "7.0.0");
+    assert_eq!(first.mempool_transactions, 42);
+    let detail = details
+        .borrow()
+        .clone()
+        .expect("the details come with the statistics");
+    assert_eq!(detail.mempool_bytes, Some(32_500));
+    assert_eq!(detail.subversion.as_deref(), Some("/Zebra:7.0.0/"));
+    let counts = call_counts(&fake).await;
+    for method in ["getinfo", "getmempoolinfo"] {
+        assert_eq!(
+            counts[method], 1,
+            "asked once the cookie was there: {counts}"
+        );
+    }
+}
 
-    // A tip that keeps failing while getinfo answers: one problem, never cleared, and no
-    // statistics.
+/// Only an answer of the tip clears the RPC problem, not the answers of the other tiers: a tip
+/// that keeps failing while getinfo answers keeps one problem, never cleared, and no statistics.
+#[tokio::test]
+async fn only_the_tips_answer_clears_the_rpc_error() {
     let failing = spawn_fake_with(&[("FAKE_ZEBRAD_FAIL_METHOD", "getblockchaininfo")]).await;
     let (
         _status_tx,
@@ -967,62 +969,6 @@ async fn a_tip_success_clears_the_rpc_error() {
         "getinfo answered meanwhile: {counts}"
     );
     assert_eq!(*stats.borrow(), None);
-}
-
-/// At the production cadence, zebrad writes its cookie after the first calls failed: the first
-/// statistics wait for `getinfo` and `getmempoolinfo`, asked again as soon as the tip answers.
-/// Before, those early failures let the statistics out with 0 peers, no version and an empty
-/// mempool until the next minute's calls.
-#[tokio::test]
-async fn a_cookie_written_late_gives_full_first_statistics() {
-    let fake = spawn_fake().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cookie_file = dir.path().join(".cookie");
-    let cadence = Cadence {
-        tip: Duration::from_millis(100),
-        ..Cadence::default()
-    };
-    assert_eq!(cadence.info, Duration::from_secs(60));
-    assert_eq!(cadence.mempool, Duration::from_secs(60));
-    let (
-        _status_tx,
-        MonitorOutput {
-            mut stats,
-            details,
-            mut rpc_error,
-            ..
-        },
-    ) = monitor_with(&fake, cookie_file.clone(), cadence);
-    // The first calls of the tip, getinfo and getmempoolinfo all failed, and the tip failed
-    // again since.
-    wait_for(&mut rpc_error, "the first calls' failures", |p| {
-        p.as_ref().is_some_and(|p| p.failures >= 5)
-    })
-    .await;
-
-    // Written whole, as zebrad does.
-    let written = dir.path().join(".cookie.tmp");
-    std::fs::copy(&fake.cookie_file, &written).expect("copy cookie");
-    std::fs::rename(&written, &cookie_file).expect("move cookie");
-    let first = wait_for(&mut stats, "stats", Option::is_some)
-        .await
-        .expect("some");
-    assert_eq!(first.peers, 8);
-    assert_eq!(first.zebrad_version, "7.0.0");
-    assert_eq!(first.mempool_transactions, 42);
-    let detail = details
-        .borrow()
-        .clone()
-        .expect("the details come with the statistics");
-    assert_eq!(detail.mempool_bytes, Some(32_500));
-    assert_eq!(detail.subversion.as_deref(), Some("/Zebra:7.0.0/"));
-    let counts = call_counts(&fake).await;
-    for method in ["getinfo", "getmempoolinfo"] {
-        assert_eq!(
-            counts[method], 1,
-            "asked once the cookie was there: {counts}"
-        );
-    }
 }
 
 /// A tier that fails keeps what it last answered while the tip refreshes the rest; once the
