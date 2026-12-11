@@ -3,7 +3,8 @@
 //! counts the call on the node's counter. It keeps each node's latest list, checked and sorted by
 //! address, counts the run's joins and departures in each direction, and publishes a
 //! [`PeerSample`] per node. `get_node_peers` answers from the list, and `get_peers` compares
-//! a network's lists ([`report`]): neither asks a node anything.
+//! a network's lists or books ([`report`]): neither waits on a node, and only a book report
+//! starts the book fetches that are due.
 //!
 //! The task sleeps until the earliest poll due, and wakes when the registry's list or a node's
 //! phase changes. A node's first poll comes a share of `every` after it turns Running, from a

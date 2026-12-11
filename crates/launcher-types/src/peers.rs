@@ -78,14 +78,15 @@ pub struct PeersReport {
 pub struct NodePeers {
     pub node: NodeId,
     pub source: SetSource,
-    /// Its last list's entries left out for an unusable address.
+    /// Its last list's entries left out for an unusable address; for a book, also its IPs
+    /// whose agent found no room among the 256 a book keeps.
     pub dropped: u32,
     /// It listed more peers than Zeal keeps.
     pub truncated: bool,
     pub counts: PeerCounts,
     /// Its whole address book by state, for a full book only; desktop only.
     pub book: Option<BookCounts>,
-    /// Its last poll's failure; `None` once a poll succeeds.
+    /// Its last poll's failure, or for a book its last fetch's; `None` once one succeeds.
     pub problem: Option<RpcProblemKind>,
 }
 

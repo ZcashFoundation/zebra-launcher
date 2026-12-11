@@ -42,8 +42,9 @@ outbound apart:
 ## Comparing nodes
 
 `get_peers` compares the connected sets of a network's Running nodes, the first 8 in the node
-list's order, from PeerWatch's latest lists: it asks no node. Its answer is a `PeersReport`
-(`launcher_types::peers`).
+list's order, from PeerWatch's latest lists: a connected report asks no node, and a book report
+starts the fetches that are due ([Address books](#address-books)). Its answer is a
+`PeersReport` (`launcher_types::peers`).
 
 - **Overlap, keyed by IP.** Each IP gets a mask of the nodes whose lists hold it, and the report
   counts the IPs of each mask, most first; the counts add up to the union of the sets. Ports
