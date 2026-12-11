@@ -679,8 +679,9 @@ impl Task {
         let (sha256, size) = tokio::task::spawn_blocking(move || -> Result<_, ReleaseError> {
             let program = verify::extract(fs::File::open(&archive)?, member, &dir)?;
             fs::remove_file(&archive)?;
-            let mut hasher = Sha256::new();
-            let size = io::copy(&mut fs::File::open(program)?, &mut hasher)?;
+            let (mut hasher, mut program) = (Sha256::new(), fs::File::open(program)?);
+            let size = io::copy(&mut program, &mut hasher)?;
+            program.sync_all()?;
             Ok((format!("{:x}", hasher.finalize()), size))
         })
         .await
@@ -695,7 +696,16 @@ impl Task {
             verified_at: unix_now(),
         };
         let json = serde_json::to_vec_pretty(&verified).expect("plain data serializes");
-        fs::write(temp.path().join(VERIFIED_FILE), json)?;
+        // The program, verified.json and the folder's entries are on disk before the rename,
+        // so a power cut leaves a temporary folder or a whole release, never a short program
+        // Zeal would take as verified.
+        let (record, dir) = (temp.path().join(VERIFIED_FILE), temp.path().to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            fsutil::write_atomic(&record, &json)?;
+            fs::File::open(dir)?.sync_all()
+        })
+        .await
+        .map_err(|err| ReleaseError::Failed(err.to_string()))??;
         fs::create_dir_all(programs.join(kind.slug()))?;
         let dest = programs.join(kind.slug()).join(tag);
         // A folder there without a readable `verified.json` is not a kept release.

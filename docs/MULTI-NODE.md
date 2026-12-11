@@ -225,8 +225,9 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   10 minutes for all of the release's files; its sha256 must be the signed one. Only the
   program is extracted, and it must answer `--version` with the tag's version (one that
   does not run on this computer is Unsupported, one too slow to answer Failed). Zeal writes
-  `verified.json` beside it and renames the folder to `programs/<kind>/<tag>/`. A failure
-  removes the temporary folder, and Zeal removes any a crash left when it starts.
+  `verified.json` beside it, syncs both and the folder to disk, and renames the folder to
+  `programs/<kind>/<tag>/`, so a power cut leaves a whole release or a temporary folder. A
+  failure removes the temporary folder, and Zeal removes any a crash left when it starts.
 - **States.** Each release is Listed, Downloading (bytes done, of the total when known),
   Verified, Failed (tried again after 5 minutes, then 30 minutes, then every 2 hours, and at
   once when asked again), Rejected (it failed verification: never run, nor downloaded again
