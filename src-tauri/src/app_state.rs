@@ -17,6 +17,7 @@ use launcher_core::{
     herd::HerdHandle,
     instance::InstanceLock,
     paths::Paths,
+    peers::PeerWatchHandle,
     recorder::RecorderHandle,
     registry::{NodeHandle, RegistryHandle},
     settings::SettingsHandle,
@@ -43,6 +44,8 @@ pub struct AppState {
     pub zeal: watch::Receiver<Option<NodeResources>>,
     /// Each network's herd: whether the nodes agree on one chain.
     pub herd: HerdHandle,
+    /// Each Running node's peers, polled once a minute: `get_node_peers` answers from it.
+    pub peers: PeerWatchHandle,
     /// The history recorder: a row of every node, of Zeal and of the computer every 10 s.
     /// The exit flow flushes it once the nodes stopped.
     pub recorder: RecorderHandle,
@@ -74,6 +77,7 @@ impl AppState {
         sizes: Arc<SizeCache>,
         machine: watch::Receiver<Option<MachineResources>>,
         herd: HerdHandle,
+        peers: PeerWatchHandle,
         recorder: RecorderHandle,
         instance: Option<InstanceLock>,
         #[cfg(target_os = "linux")] releases: ReleasesHandle,
@@ -86,6 +90,7 @@ impl AppState {
             machine,
             zeal,
             herd,
+            peers,
             recorder,
             exit: Arc::new(ExitGuard::default()),
             tray_ready: Arc::new(AtomicBool::new(false)),

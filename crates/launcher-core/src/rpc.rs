@@ -376,7 +376,9 @@ impl From<Peer> for PeerInfo {
             user_agent: (!peer.subver.is_empty()).then_some(peer.subver),
             protocol_version: (peer.version != 0).then_some(peer.version),
             state: (!peer.connection_state.is_empty()).then_some(peer.connection_state),
-            last_seen: (last_seen != 0).then(|| UNIX_EPOCH + Duration::from_secs(last_seen)),
+            last_seen: (last_seen != 0)
+                .then(|| UNIX_EPOCH.checked_add(Duration::from_secs(last_seen)))
+                .flatten(),
             ping_secs: peer.pingtime,
         }
     }

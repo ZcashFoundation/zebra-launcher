@@ -365,10 +365,9 @@ async fn a_rejected_cookie_is_read_again_once() {
 }
 
 /// A node's counter counts every request Zeal sends it: its monitor's polls, its metrics
-/// poller's reads, and a herd probe and an ask for the peer list through the monitor's client.
+/// poller's reads, and a herd probe and a peer list (PeerWatch's) through the monitor's client.
 /// With a poll and a read only when the run starts, the counts settle, and the counter equals
-/// what fake-zebrad received. The peer list comes only when it is asked for: the monitor asks
-/// none of its own, and a node that does not run has none, with nothing asked.
+/// what fake-zebrad received. The monitor asks no peer list of its own.
 #[tokio::test]
 async fn the_request_counter_matches_what_the_fake_received() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -408,14 +407,6 @@ async fn the_request_counter_matches_what_the_fake_received() {
         Arc::new(Semaphore::new(1)),
     )
     .expect("the node's actors");
-    let status = supervisor.watch_status();
-    let ask = || async {
-        timeout(T, monitor::peers(&status, &rpc))
-            .await
-            .expect("in time")
-    };
-    assert_eq!(ask().await.expect("nothing to call"), None, "not running");
-
     // Started on the supervisor, not through a node: the program a node would resolve.
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-zebrad"));
     timeout(T, supervisor.set_command(Ok((fake, NodeProgram::Bundled))))
@@ -431,20 +422,20 @@ async fn the_request_counter_matches_what_the_fake_received() {
     })
     .await;
     wait_for(&mut metrics, "metrics", Option::is_some).await;
-    let counted = requests.load(Ordering::Relaxed);
-    let peers = ask()
-        .await
-        .expect("getpeerinfo")
-        .expect("a running node's peers");
-    assert_eq!(peers.len(), 8);
-    assert!(
-        requests.load(Ordering::Relaxed) > counted,
-        "the ask is counted"
-    );
     let client = rpc
         .borrow()
         .clone()
         .expect("the monitor publishes its client while zebrad runs");
+    let counted = requests.load(Ordering::Relaxed);
+    let peers = timeout(T, client.get_peer_info())
+        .await
+        .expect("in time")
+        .expect("getpeerinfo");
+    assert_eq!(peers.items.len(), 8);
+    assert!(
+        requests.load(Ordering::Relaxed) > counted,
+        "the call is counted"
+    );
     assert_eq!(
         timeout(T, RpcTipSource::new(client).hash_at(1, T))
             .await
@@ -512,12 +503,11 @@ async fn the_request_counter_matches_what_the_fake_received() {
         );
     }
     assert_eq!(counts["getblockhash"], 1, "{counts}");
-    assert_eq!(counts["getpeerinfo"], 1, "the ask's alone: {counts}");
+    assert_eq!(counts["getpeerinfo"], 1, "the test's alone: {counts}");
     timeout(T, supervisor.stop())
         .await
         .expect("in time")
         .expect("fake-zebrad stops");
-    assert_eq!(ask().await.expect("nothing to call"), None, "stopped");
 }
 
 /// A node's P2P, RPC, metrics and health ports, free a moment ago.

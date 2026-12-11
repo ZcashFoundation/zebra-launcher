@@ -349,14 +349,14 @@ network error, worth a re-run first.
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
 four fake zebrads on Mainnet (`ZEAL_FOOTPRINT_FAKES` sets how many), wired the way the app
 wires them: the registry with production intervals, the computer's sampler, the history
-recorder, the herd, and a model of
+recorder, the herd, PeerWatch, and a model of
 `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event and log
 batch the bridge would send (each node's status, a tick every 5 s with what changed of the
 nodes' statistics, details, RPC problems, metrics, resources and log counts, the computer's
 and Zeal's own row, the herd at most once a second per network, the node list, and the log of
 the one node the UI shows, the first node's Dashboard). It also asks what that Dashboard asks
 while it is shown, and counts each reply as what the command sends back: the node's peer list
-(`get_node_peers`, through `NodeHandle::peers`) every 15 s, and its series of the stored
+(`get_node_peers`, which PeerWatch answers) every 15 s, and its series of the stored
 history with the computer's (`get_series`, one call for each of the seven series the
 Dashboard draws, over the last hour, then only the rows since the last answer) every 30 s.
 The ticks, the herd's throttle and the log batches run the app's own `emit_every` and
@@ -396,8 +396,8 @@ host:
 
 | Check | Limit |
 |---|---|
-| Requests to each fake, in each half | ≤11 a minute, syncing or synced, and ≤15 for the node on screen while shown (its peer list four times a minute), plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`, `/ready`) for the half's edges, and one more for the peer list of the node on screen while shown. Each half on its own, so the hidden half does not dilute what the node on screen gets |
-| `getpeerinfo` | ≤4 a minute to the node on screen while shown, plus one for the edge; none to the others, and none while hidden |
+| Requests to each fake, in each half | ≤12 a minute, syncing or synced, the node on screen included, plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`, `/ready`, `getpeerinfo`) for the half's edges. Each half on its own, so the hidden half does not dilute what the node on screen gets |
+| `getpeerinfo` | ≤1 a minute to each fake over the window (PeerWatch's poll), plus one for the edge: the Dashboard's peer list asks the node nothing |
 | Ticks while shown | ≤12 a minute (one per 5 s), plus one for the edge and one per phase change |
 | Ticks, herd events, log batches and replies to the Dashboard's asks while hidden | none; statuses and the node list still go out |
 | Write syscalls to each node's log file | ≤1 a second, plus one per 64 KiB written and one for the edge |
@@ -417,8 +417,8 @@ app, which on Linux counts the WebKitGTK helpers too.
 | `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. |
 
 The run fails, and appends nothing, when the window is not a fair measurement: a fake got no
-`getblockchaininfo` or no `/metrics` request in it, the node on screen got no `getpeerinfo` or
-the Dashboard no `get_series` reply while shown, one of the Dashboard's asks failed, a figure
+`getblockchaininfo` or no `/metrics` request in it, the Dashboard got no `get_node_peers` or
+no `get_series` reply while shown, one of the Dashboard's asks failed, a figure
 is not finite, a payload did not serialize, or no `zebrad-log-writer` thread ran through the
 whole window. Its tables are printed but are not evidence. A fair run that misses a check is
 appended with the miss marked, then fails.
@@ -429,10 +429,9 @@ heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`, leaves the nodes nearly
 is left is Zeal's own cadence, and the write syscalls are then mostly the sockets' and the
 wakeups'. A log batcher has no idle wakeups by construction: it polls its 100 ms deadline only
 while a batch waits (`pump_logs`). The "Events and replies, log batches left out" row is what Zeal itself
-sends the UI: the log batches' size is the shown node's logging, not Zeal's. The node on
-screen gets about 15 requests a minute while shown, its peer list four times on top of the
-polls, against 11 for the others, `/ready` once a minute included (each fake has a health
-port). The four fakes share one tip, 2,500,000 of an estimated 3,000,000, so the herd never
+sends the UI: the log batches' size is the shown node's logging, not Zeal's. Every node, the
+one on screen included, gets about 12 requests a minute, `/ready` and PeerWatch's
+`getpeerinfo` once a minute included (each fake has a health port). The four fakes share one tip, 2,500,000 of an estimated 3,000,000, so the herd never
 asks them for a block hash (`getblockhash` stays 0): the figures leave out the herd's probes
 of nodes at different heights. Compare runs only on a quiet
 machine; the load average shows what else ran. [ARCHITECTURE.md](ARCHITECTURE.md#footprint)

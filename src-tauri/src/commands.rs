@@ -348,16 +348,16 @@ pub async fn set_settings(
         .map_err(message)
 }
 
-/// The node's peers, asked of zebrad now (`getpeerinfo`) through its RPC
-/// client: nothing polls them, and the UI asks every 15 s while it shows the
-/// node's peer table. `None` while the node is not running.
+/// The node's latest peer list from PeerWatch, which asks each Running node
+/// once a minute (`getpeerinfo`): this asks the node nothing. `None` while the
+/// node is not running and before its run's first list.
 #[tauri::command]
 pub async fn get_node_peers(
     state: State<'_, AppState>,
     node: NodeId,
 ) -> Result<Option<Vec<PeerInfo>>, String> {
-    let handle = state.node(&node)?;
-    on_node(&node, handle.peers()).await.map_err(message)
+    state.node(&node)?;
+    state.peers.node_peers(&node).await.map_err(message)
 }
 
 /// The offline book, configuration and changes pages for the node's bundled

@@ -31,6 +31,7 @@ use launcher_core::{
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
     instance::{self, ClaimError},
+    peers::{self, PeerWatchConfig},
     pidfile::StaleProcess,
     recorder::{self, RecorderConfig, Sources},
     registry::{self, NodeHandle, RegistryConfig, StartError},
@@ -363,6 +364,8 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
+    // Each Running node's peers, asked once a minute through its own RPC.
+    let peers = peers::spawn(&registry, PeerWatchConfig::default());
     Ok(AppState::new(
         paths,
         registry,
@@ -370,6 +373,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         sizes,
         machine,
         herd,
+        peers,
         recorder,
         instance,
         #[cfg(target_os = "linux")]

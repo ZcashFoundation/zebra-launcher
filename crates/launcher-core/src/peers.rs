@@ -1,0 +1,554 @@
+//! PeerWatch (docs/PEERS.md): one task asks each Running node for its connected peers
+//! (`getpeerinfo`) every [`PeerWatchConfig::every`] through the run's shared [`RpcClient`], which
+//! counts the call on the node's counter. It keeps each node's latest list, checked and sorted by
+//! address, counts the run's joins and departures in each direction, and publishes a
+//! [`PeerSample`] per node. `get_node_peers` answers from the list and asks the node nothing.
+//!
+//! The task sleeps until the earliest poll due, and wakes when the registry's list or a node's
+//! phase changes. A node's first poll comes a share of `every` after it turns Running, from a
+//! hash of its id, and each later one `every` after the last; at most one call per node is in
+//! flight. Peer addresses and agents stay in this task's memory and never reach a log: errors are
+//! logged by kind, and the task runs under [`panics::catch_expected`], so no panic message is
+//! logged either. After a panic a new actor starts, `every` later, as the herd's does.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    net::{IpAddr, SocketAddr},
+    panic::AssertUnwindSafe,
+    pin::pin,
+    sync::Arc,
+    task::Poll,
+    time::{Duration, SystemTime},
+};
+
+use launcher_types::{NodeId, PeerInfo, RpcProblemKind, peers::PEERS_EVERY};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+    time::Instant,
+};
+
+use crate::{
+    herd::{MemberInput, members_of},
+    panics,
+    registry::{NodeSummary, RegistryHandle},
+    rpc::{Bounded, Peer, RpcClient},
+};
+
+/// How long a caller waits for PeerWatch's answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(5);
+/// Failed polls in a row after which a node's counts are stale and its list is dropped.
+const STALE_AFTER: u32 = 3;
+/// The longest user agent kept, in bytes: zebrad's own limit.
+const MAX_AGENT: usize = 256;
+
+/// How PeerWatch runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerWatchConfig {
+    /// How often each Running node is asked for its peers.
+    pub every: Duration,
+}
+
+impl Default for PeerWatchConfig {
+    fn default() -> Self {
+        PeerWatchConfig { every: PEERS_EVERY }
+    }
+}
+
+/// A Running node's peers in counts only, as of its last good poll: what PeerWatch publishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerSample {
+    /// The node's registry serial, which tells apart a node removed and added again.
+    pub serial: u64,
+    /// The run the counts are of ([`launcher_types::Status::run`]).
+    pub run: u64,
+    /// When the last good list came.
+    pub at: SystemTime,
+    /// The list's inbound peers.
+    pub inbound: u16,
+    /// The list's outbound peers.
+    pub outbound: u16,
+    /// This run's peers that were in a list and not in the one before, `[inbound, outbound]`.
+    /// The run's first list, and the first after a stale one, count none.
+    pub joined: [u32; 2],
+    /// This run's peers that were in a list and not in the next one, `[inbound, outbound]`.
+    pub left: [u32; 2],
+    /// The last [`STALE_AFTER`] polls failed: the counts are old, and the list is dropped.
+    pub stale: bool,
+}
+
+/// Every Running node's sample.
+pub type Samples = Arc<BTreeMap<NodeId, PeerSample>>;
+
+/// What PeerWatch is asked.
+enum PeersCmd {
+    /// The node's latest list.
+    NodePeers(NodeId, oneshot::Sender<Option<Vec<PeerInfo>>>),
+}
+
+/// PeerWatch did not answer in time.
+#[derive(Debug, thiserror::Error)]
+#[error("the peer watch did not answer within 5 s")]
+pub struct NoAnswer;
+
+/// PeerWatch's samples and commands. Cheap to clone; the task stops when every receiver of the
+/// samples is gone.
+#[derive(Clone, Debug)]
+pub struct PeerWatchHandle {
+    /// Every Running node's sample, following its changes.
+    pub samples: watch::Receiver<Samples>,
+    cmds: mpsc::Sender<PeersCmd>,
+}
+
+impl PeerWatchHandle {
+    /// `node`'s latest list of connected peers, sorted by address, without asking the node:
+    /// `None` while it is not Running, before its run's first good poll, and once it is stale.
+    pub async fn node_peers(&self, node: &NodeId) -> Result<Option<Vec<PeerInfo>>, NoAnswer> {
+        let (reply, answer) = oneshot::channel();
+        let ask = async {
+            let cmd = PeersCmd::NodePeers(node.clone(), reply);
+            self.cmds.send(cmd).await.ok()?;
+            answer.await.ok()
+        };
+        let answered = tokio::time::timeout(ANSWER_WITHIN, ask).await;
+        answered.ok().flatten().ok_or(NoAnswer)
+    }
+}
+
+/// Starts PeerWatch over the registry's nodes. Must be called inside a Tokio runtime.
+pub fn spawn(registry: &RegistryHandle, config: PeerWatchConfig) -> PeerWatchHandle {
+    let (out, samples) = watch::channel(Samples::default());
+    let (cmds, rx) = mpsc::channel(16);
+    let (members, phases) = (members_of(registry), registry.watch_summaries());
+    tokio::spawn(supervise(members, phases, config, out, rx));
+    PeerWatchHandle { samples, cmds }
+}
+
+/// Runs the actor, and a new one `every` after a panic, so a panic at each poll does not spin.
+async fn supervise(
+    members: watch::Receiver<Vec<MemberInput>>,
+    phases: watch::Receiver<Vec<NodeSummary>>,
+    config: PeerWatchConfig,
+    out: watch::Sender<Samples>,
+    mut cmds: mpsc::Receiver<PeersCmd>,
+) {
+    loop {
+        let actor = Actor {
+            members: members.clone(),
+            phases: phases.clone(),
+            config: config.clone(),
+            out: &out,
+            cmds: &mut cmds,
+            nodes: BTreeMap::new(),
+            busy: BTreeSet::new(),
+            calls: JoinSet::new(),
+        };
+        if expected(actor.run()).await.is_some() {
+            return;
+        }
+        tracing::error!("the peer watch panicked; it starts again");
+        tokio::select! {
+            () = tokio::time::sleep(config.every) => {}
+            () = out.closed() => return,
+        }
+    }
+}
+
+/// A poll's answer for the node's `(serial, run)`: `None` if it panicked. A failure carries its
+/// kind only, since an error's text can quote the answer.
+struct Polled {
+    node: NodeId,
+    run: (u64, u64),
+    answer: Option<Result<Bounded<Peer, 1_000>, RpcProblemKind>>,
+}
+
+struct Actor<'a> {
+    members: watch::Receiver<Vec<MemberInput>>,
+    /// Changes when the list or a node's phase does.
+    phases: watch::Receiver<Vec<NodeSummary>>,
+    config: PeerWatchConfig,
+    out: &'a watch::Sender<Samples>,
+    cmds: &'a mut mpsc::Receiver<PeersCmd>,
+    /// Each Running node's client, when its next poll is due, and its run's peers.
+    nodes: BTreeMap<NodeId, (RpcClient, Instant, RunPeers)>,
+    /// The nodes with a call in flight, whichever run it is of.
+    busy: BTreeSet<NodeId>,
+    calls: JoinSet<Polled>,
+}
+
+impl Actor<'_> {
+    async fn run(mut self) {
+        loop {
+            self.reconcile();
+            self.publish();
+            let due = self.due();
+            tokio::select! {
+                changed = self.members.changed() => if changed.is_err() { return },
+                changed = self.phases.changed() => if changed.is_err() { return },
+                Some(polled) = self.calls.join_next() => self.take(
+                    polled.expect("a poll catches its panics, and the set aborts none while it lives"),
+                ),
+                () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                    self.poll_due();
+                }
+                Some(cmd) = self.cmds.recv() => self.answer(cmd),
+                () = self.out.closed() => return,
+            }
+        }
+    }
+
+    /// Follows each member's run: a Running node with a client is watched, first polled a share
+    /// of `every` from now, and a new run starts over. A node that stopped or left loses its
+    /// list, and no departures are counted.
+    fn reconcile(&mut self) {
+        let members = self.members.borrow();
+        let mut running = BTreeSet::new();
+        for member in members.iter().filter(|member| member.runs()) {
+            let Some(client) = member.rpc.borrow().clone() else {
+                continue;
+            };
+            let (serial, run) = (member.serial, member.status.borrow().run);
+            let first = Instant::now() + first_poll(&member.id, self.config.every);
+            let (current, next, peers) = self
+                .nodes
+                .entry(member.id.clone())
+                .or_insert_with(|| (client.clone(), first, RunPeers::new(serial, run)));
+            if peers.follow(serial, run) {
+                *next = first;
+            }
+            *current = client;
+            running.insert(member.id.clone());
+        }
+        drop(members);
+        self.nodes.retain(|id, _| running.contains(id));
+    }
+
+    /// When the next poll is due: `None` while no node without a call in flight is watched.
+    fn due(&self) -> Option<Instant> {
+        let idle = self.nodes.iter().filter(|(id, _)| !self.busy.contains(*id));
+        idle.map(|(_, (_, next, _))| *next).min()
+    }
+
+    /// Polls each node that is due and has no call in flight.
+    fn poll_due(&mut self) {
+        let now = Instant::now();
+        for (node, (client, next, peers)) in &mut self.nodes {
+            if *next > now || !self.busy.insert(node.clone()) {
+                continue;
+            }
+            *next = now + self.config.every;
+            let (node, client, run) = (node.clone(), client.clone(), (peers.serial, peers.run));
+            self.calls.spawn(async move {
+                let answer = expected(client.get_peer_info()).await;
+                let answer = answer.map(|answer| answer.map_err(|err| err.kind()));
+                Polled { node, run, answer }
+            });
+        }
+    }
+
+    /// Takes a poll's answer if it is of the node's current run. Its checks and diff run under
+    /// [`panics::catch_expected`], so a panic fails that poll alone.
+    fn take(&mut self, Polled { node, run, answer }: Polled) {
+        self.busy.remove(&node);
+        let Some((_, _, peers)) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        if (peers.serial, peers.run) != run {
+            return;
+        }
+        let read = match answer {
+            Some(Ok(list)) => panics::catch_expected(AssertUnwindSafe(|| {
+                let (list, dropped) = validate(list.items);
+                peers.good(list, SystemTime::now());
+                dropped
+            })),
+            Some(Err(kind)) => {
+                tracing::debug!(%node, ?kind, "asking a node for its peers failed");
+                peers.failed();
+                return;
+            }
+            None => Err(String::new()),
+        };
+        match read {
+            Ok(0) => {}
+            Ok(dropped) => tracing::debug!(%node, dropped, "left out peers with no usable address"),
+            Err(_) => {
+                tracing::warn!(%node, "reading a node's peers panicked");
+                peers.failed();
+            }
+        }
+    }
+
+    /// Answers `cmd` from the members' current runs.
+    fn answer(&mut self, PeersCmd::NodePeers(node, reply): PeersCmd) {
+        self.reconcile();
+        let list = self.nodes.get(&node).and_then(|(_, _, peers)| peers.list());
+        // The caller may have stopped waiting.
+        let _ = reply.send(list);
+    }
+
+    /// Publishes every watched node's sample; receivers hear of it when one changed.
+    fn publish(&self) {
+        let samples: BTreeMap<NodeId, PeerSample> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, (_, _, peers))| Some((id.clone(), peers.sample()?)))
+            .collect();
+        self.out.send_if_modified(|current| {
+            let changed = **current != samples;
+            if changed {
+                *current = Arc::new(samples);
+            }
+            changed
+        });
+    }
+}
+
+/// Runs `call` under [`panics::catch_expected`] at each poll: `None` if it panicked, a message
+/// that could quote a peer and that the panic hook therefore does not log.
+async fn expected<T>(call: impl Future<Output = T>) -> Option<T> {
+    let mut call = pin!(call);
+    std::future::poll_fn(move |cx| {
+        match panics::catch_expected(AssertUnwindSafe(|| call.as_mut().poll(cx))) {
+            Ok(Poll::Ready(value)) => Poll::Ready(Some(value)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(_) => Poll::Ready(None),
+        }
+    })
+    .await
+}
+
+/// How long after PeerWatch sees `node` Running it polls it first: a share of `every` from a
+/// hash of its id, so the nodes' polls spread out.
+fn first_poll(node: &NodeId, every: Duration) -> Duration {
+    let mut hasher = DefaultHasher::new();
+    node.hash(&mut hasher);
+    let every = u64::try_from(every.as_nanos()).unwrap_or(u64::MAX);
+    Duration::from_nanos(hasher.finish().checked_rem(every).unwrap_or(0))
+}
+
+/// Peers sorted by address, each once.
+type List = Vec<(SocketAddr, PeerInfo)>;
+
+/// One run's latest list and what changed in it.
+#[derive(Default)]
+struct RunPeers {
+    serial: u64,
+    run: u64,
+    /// The last good list; `None` before the run's first and once it is stale.
+    list: Option<List>,
+    /// Failed polls since the last good one.
+    failures: u32,
+    /// When the last good list came, with its inbound and outbound sizes.
+    last: Option<(SystemTime, u16, u16)>,
+    joined: [u32; 2],
+    left: [u32; 2],
+}
+
+impl RunPeers {
+    fn new(serial: u64, run: u64) -> Self {
+        RunPeers {
+            serial,
+            run,
+            ..RunPeers::default()
+        }
+    }
+
+    /// Starts over, counting no departures, when `serial` and `run` name another run; whether it
+    /// did.
+    fn follow(&mut self, serial: u64, run: u64) -> bool {
+        let other = (self.serial, self.run) != (serial, run);
+        if other {
+            *self = RunPeers::new(serial, run);
+        }
+        other
+    }
+
+    /// Takes a good list: its peers that the last list lacked joined, and the last list's that it
+    /// lacks left. With no last list, nothing is counted.
+    fn good(&mut self, list: List, at: SystemTime) {
+        if let Some(last) = &self.list {
+            let (joined, left) = (missing(&list, last), missing(last, &list));
+            for (total, more) in [(&mut self.joined, joined), (&mut self.left, left)] {
+                *total = [
+                    total[0].saturating_add(more[0]),
+                    total[1].saturating_add(more[1]),
+                ];
+            }
+        }
+        let inbound = list.iter().filter(|(_, peer)| peer.inbound).count();
+        let outbound = list.len().saturating_sub(inbound);
+        let size = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
+        self.last = Some((at, size(inbound), size(outbound)));
+        self.list = Some(list);
+        self.failures = 0;
+    }
+
+    /// Takes a failed poll: after [`STALE_AFTER`] in a row the counts are stale, and the list is
+    /// dropped without counting departures.
+    fn failed(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= STALE_AFTER {
+            self.list = None;
+        }
+    }
+
+    fn list(&self) -> Option<Vec<PeerInfo>> {
+        let list = self.list.as_ref()?;
+        Some(list.iter().map(|(_, peer)| peer.clone()).collect())
+    }
+
+    /// The sample: `None` before the run's first good list.
+    fn sample(&self) -> Option<PeerSample> {
+        let (at, inbound, outbound) = self.last?;
+        Some(PeerSample {
+            serial: self.serial,
+            run: self.run,
+            at,
+            inbound,
+            outbound,
+            joined: self.joined,
+            left: self.left,
+            stale: self.failures >= STALE_AFTER,
+        })
+    }
+}
+
+/// The peers of `from` that `within` lacks, `[inbound, outbound]`.
+fn missing(from: &List, within: &List) -> [u32; 2] {
+    let mut counts = [0u32; 2];
+    for (addr, peer) in from {
+        if within
+            .binary_search_by_key(addr, |(other, _)| *other)
+            .is_err()
+        {
+            let slot = &mut counts[usize::from(!peer.inbound)];
+            *slot = slot.saturating_add(1);
+        }
+    }
+    counts
+}
+
+/// The peers of an answer with a usable address, sorted by it, each once, the address canonical
+/// and the user agent [`printable`]; and how many were left out: an address that does not parse
+/// as `ip:port` or `[ip]:port`, is unspecified, or has port 0. An IPv4-mapped IPv6 address
+/// becomes the IPv4 one.
+fn validate(peers: Vec<Peer>) -> (List, u32) {
+    let mut dropped = 0u32;
+    let mut list: List = peers
+        .into_iter()
+        .filter_map(|peer| {
+            let addr: Option<SocketAddr> = peer.addr.parse().ok();
+            let addr = addr.and_then(|addr| {
+                let ip = match addr.ip() {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                    ip => ip,
+                };
+                (!ip.is_unspecified() && addr.port() != 0).then(|| SocketAddr::new(ip, addr.port()))
+            });
+            let Some(addr) = addr else {
+                dropped = dropped.saturating_add(1);
+                return None;
+            };
+            let mut info = PeerInfo::from(peer);
+            info.addr = addr.to_string();
+            info.user_agent = info.user_agent.as_deref().map(printable);
+            Some((addr, info))
+        })
+        .collect();
+    list.sort_by_key(|(addr, _)| *addr);
+    list.dedup_by_key(|(addr, _)| *addr);
+    (list, dropped)
+}
+
+/// A peer-written user agent as printable ASCII, anything else as `?`, then cut to
+/// [`MAX_AGENT`] bytes: bidi and zero-width characters cannot disguise it, and the cut cannot
+/// split a character.
+fn printable(agent: &str) -> String {
+    let ascii = |c: char| if (' '..='~').contains(&c) { c } else { '?' };
+    agent.chars().map(ascii).take(MAX_AGENT).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A `getpeerinfo` entry.
+    fn peer(addr: &str, inbound: bool, agent: &str) -> Peer {
+        serde_json::from_value(json!({ "addr": addr, "inbound": inbound, "subver": agent }))
+            .expect("a getpeerinfo entry")
+    }
+
+    #[test]
+    fn answers_keep_usable_addresses_and_printable_agents() {
+        let wide = format!("{}\u{1F600}tail", "a".repeat(254));
+        let (list, dropped) = validate(vec![
+            peer("[2001:db8::1]:8233", false, "/Zebra\u{202E}:7.3.0\u{200B}/"),
+            peer("[::ffff:192.0.2.9]:8233", true, &wide),
+            peer("0.0.0.0:8233", false, ""),
+            peer("[::]:8233", false, ""),
+            peer("192.0.2.1:0", false, ""),
+            peer("192.0.2.1", false, ""),
+            peer("192.0.2.9:8233", false, ""),
+        ]);
+        assert_eq!(dropped, 4, "unspecified, port 0 and no port");
+        let addrs: Vec<&str> = list.iter().map(|(_, peer)| peer.addr.as_str()).collect();
+        // The mapped address is the IPv4 one, listed once, and IPv4 sorts first.
+        assert_eq!(addrs, ["192.0.2.9:8233", "[2001:db8::1]:8233"]);
+        let agents: Vec<Option<&str>> = list
+            .iter()
+            .map(|(_, peer)| peer.user_agent.as_deref())
+            .collect();
+        // The 4-byte character across byte 256 is one `?`, and the cut keeps 256 bytes.
+        let cut = format!("{}?t", "a".repeat(254));
+        assert_eq!(agents, [Some(cut.as_str()), Some("/Zebra?:7.3.0?/")]);
+    }
+
+    #[test]
+    fn a_run_counts_joins_and_departures_by_direction_after_its_first_list() {
+        let at = SystemTime::UNIX_EPOCH;
+        let list = |peers: &[(u8, bool)]| {
+            let peers = peers.iter().map(|&(host, inbound)| {
+                peer(&format!("192.0.2.{host}:8233"), inbound, "/Zebra:7.3.0/")
+            });
+            validate(peers.collect()).0
+        };
+        let counts = |run: &RunPeers| {
+            let sample = run.sample().expect("a good list came");
+            (sample.joined, sample.left, sample.stale)
+        };
+        let mut run = RunPeers::new(1, 1);
+        run.good(list(&[(1, true), (2, false)]), at);
+        assert_eq!(
+            counts(&run),
+            ([0, 0], [0, 0], false),
+            "the first list joins none"
+        );
+        run.good(list(&[(2, false), (3, true), (4, false)]), at);
+        assert_eq!(counts(&run), ([1, 1], [1, 0], false));
+        let sample = run.sample().expect("a good list came");
+        assert_eq!((sample.inbound, sample.outbound), (1, 2));
+
+        // Two failures keep the list; the third drops it, and the next list counts nothing.
+        run.failed();
+        run.failed();
+        assert!(run.list().is_some());
+        run.failed();
+        assert_eq!(run.list(), None);
+        assert_eq!(counts(&run), ([1, 1], [1, 0], true));
+        run.good(list(&[(5, true)]), at);
+        assert_eq!(counts(&run), ([1, 1], [1, 0], false));
+
+        // A new run, or the node added again, starts over without departures.
+        assert!(!run.follow(1, 1));
+        assert!(run.follow(1, 2));
+        assert_eq!(run.sample(), None);
+        run.good(list(&[(6, false)]), at);
+        assert_eq!(counts(&run), ([0, 0], [0, 0], false));
+        assert!(run.follow(2, 2));
+        assert_eq!(run.list(), None);
+    }
+}

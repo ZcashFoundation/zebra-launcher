@@ -718,6 +718,14 @@ in [ARCHITECTURE.md](ARCHITECTURE.md#footprint).
 | History files, six series (four nodes, Zeal, the computer) | 5.6 to 5.7 KB a minute in all; 136 to 137 B a row on average and 155 to 161 B in the largest series, so 1.4 MB a day per series and 1.6 MB for the largest, at 10,224 rows a day | none |
 | Storage the history dirties (the Recorder thread's `write_bytes`, quiet nodes) | 16.4 KB a minute for the six series, about 3.9 MB a day each: an append dirties a 4 KiB page of each tier file again, so it is about three times the rows' bytes with appends every 5 minutes (about twelve times when they came every minute) | none |
 
+Requests to each node: the monitor polls the tip every 10 s (every 2 s in the first 2
+minutes of a start), `getinfo`, `getmempoolinfo` and `/ready` once a minute and the end of
+support hourly, the metrics poller reads `/metrics` every 30 s, and PeerWatch asks
+`getpeerinfo` once a minute ([PEERS.md](PEERS.md)): 12 a minute. The budget is ≤17 a minute
+while a node syncs and ≤12 once it is synced, for every node, whether it is shown or not:
+`get_node_peers`, the Dashboard's peer table, answers from PeerWatch's latest list and makes
+no node request.
+
 These are from the M3 review's runs (2026-12-09, 600 s each), after the rows lost their empty
 fields and the appends went to every 5 minutes; the first runs measured 181 to 195 B a row,
 larger than the 170 B the 1.8 MB a day estimate assumed. On a host with

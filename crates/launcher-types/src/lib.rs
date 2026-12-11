@@ -20,6 +20,7 @@ pub mod herd;
 pub mod history;
 pub mod metrics;
 mod nodes;
+pub mod peers;
 mod resources;
 mod tick;
 mod zebrad;
@@ -838,7 +839,7 @@ pub enum RpcProblemKind {
 /// interface: [`NodeTick::details`] in the `tick` event
 /// ([`events::TICK`]). `None` on the wire while zebrad is not running. Every field but `updated_at` is optional, so a field a
 /// zebrad release does not report cannot fail the poll. The peer list is not
-/// among them: it is asked for on request ([`PeerInfo`]).
+/// among them: the core's PeerWatch polls it apart ([`PeerInfo`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDetails {
     /// The hash of the best block, hex.
@@ -879,10 +880,10 @@ pub struct NodeDetails {
     pub updated_at: SystemTime,
 }
 
-/// One peer, from `getpeerinfo`: the `get_node_peers` command asks a running
-/// node for its list, which nothing polls. The UI asks while it shows the
-/// node's peer table. Its `Debug` prints neither the address nor the user agent, so no log line
-/// can hold one.
+/// One peer, from `getpeerinfo`, which the core's PeerWatch asks each Running node once a minute
+/// ([`peers::PEERS_EVERY`]); the `get_node_peers` command answers its latest list. The address is
+/// canonical and the user agent printable ASCII. Its `Debug` prints neither the address nor the
+/// user agent, so no log line can hold one.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     /// The peer's address, `ip:port`.

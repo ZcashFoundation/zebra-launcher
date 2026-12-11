@@ -66,11 +66,12 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the bridge |
 | Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
 | Spawner, one | the thread `zebrad-spawner` | every node's spawn; on Linux `PDEATHSIG` follows that thread, which lives as long as the registry | — | the supervisors |
-| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers | `stats`, `details`, `rpc_error` and `rpc` (the client); every request adds to `NodeHandle.requests` | the herd, the Recorder, the bridge's tick, `get_node_peers` |
+| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers | `stats`, `details`, `rpc_error` and `rpc` (the client); every request adds to `NodeHandle.requests` | the herd, PeerWatch, the Recorder, the bridge's tick |
 | Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the bridge's tick |
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the bridge's tick |
 | Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the bridge's tick |
 | Herd, one per network | a task, started again by the task beside it after a panic | its agreement engine | `watch<HerdView>` | the bridge, `get_herd` |
+| PeerWatch, one | a task, which starts its actor again after a panic | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only | `get_node_peers` |
 | Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series answers | `get_series` |
 | Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
 | Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
@@ -373,9 +374,9 @@ Commands (`src-tauri/src/commands.rs`) return `launcher-types` structs; errors a
 except `apply_config`, which rejects with an `ApplyError {kind, message}`. Every command
 about one node takes its id as `node`: `start_node`, `start_node_killing_stale`,
 `stop_node`, `restart_node`, `read_config`, `apply_config`, `reset_config`, `get_status`,
-`subscribe_logs`, `log_history`, `get_node_peers` (the node's peer list, asked of zebrad
-now), `choose_data_dir`, `delete_node_data`, and `open_path` for a node's folders and
-metrics page; `unsubscribe_logs` ends the window's log subscription, whichever node it
+`subscribe_logs`, `log_history`, `get_node_peers` (the node's latest peer list from
+PeerWatch, which asks the node nothing), `choose_data_dir`, `delete_node_data`, and
+`open_path` for a node's folders and metrics page; `unsubscribe_logs` ends the window's log subscription, whichever node it
 streams. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list.
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
@@ -869,10 +870,18 @@ call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the n
 text and kind, since when, and how many calls failed), which the next answer of the tip
 clears. The status strip, the verdict's RPC rules, the summary and the diagnostics read the
 problem, while zebrad's `warning` shows as zebrad's own, never as an RPC error.
-`monitor::peers`, which `NodeHandle::peers` and the `get_node_peers` command call, asks a
-running node for its peer list now, through the run's client: `None` while the node is not
-`Running`. Nothing polls it, and no tick carries it: the Dashboard asks every 15 s while it
-shows a running node in a visible window (below).
+The peer list is no tier: PeerWatch (`peers.rs`, [PEERS.md](PEERS.md)) asks every `Running`
+node for it (`getpeerinfo`) once a minute through the run's client, so the call counts on
+`NodeHandle.requests`. It keeps each node's latest list, its addresses canonical and its user
+agents printable ASCII, sorted by address, and publishes a `PeerSample` per node: the list's
+inbound and outbound sizes and the run's joins and departures in each direction, counted from
+one list to the next. The first list of a run counts no joins; a node that stops loses its
+list without counting departures; after three failed polls in a row the counts are marked
+stale and the list is dropped. `get_node_peers` answers from the list within 5 s, `None`
+while the node is not `Running` and before its run's first list, and no tick carries it: the
+Dashboard asks every 15 s while it shows a running node in a visible window (below). Peer
+addresses and agents are never logged: errors are logged by kind, and the actor and each
+call run under `panics::catch_expected`, so the panic hook logs no message of theirs.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
 zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
 `launcher_types::metrics`, which the Disk tile's "every 30 s" is built from), publishing
@@ -1091,7 +1100,8 @@ holds. `activity.rs` is the activity row: Recent problems and This run (views fr
 `ui/src/components/log_insights.rs`) and the Peers card with its caption, the table of
 connected peers and the handshake and obsolete-peer counters from the metrics. The table and
 the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
-page asks for it with `get_node_peers` at once and every 15 s (`PEERS_INTERVAL`) while it is
+page asks for it with `get_node_peers`, which PeerWatch answers from its latest list, at
+once and every 15 s (`PEERS_INTERVAL`) while it is
 the shown tab, the window is visible (`AppState.shown`, from `visibilitychange` and
 `window_shown`) and the node
 is `Running` and has answered in this run (it has statistics), one ask at a time per node
@@ -1471,12 +1481,18 @@ line's way through the backend, from the node's pipe to its ring and its file, a
 line at 80 lines a second, not in what reaches the UI. The hour beside a real zebrad adds to
 that load, so the target is likely missed there too.
 
+Since PeerWatch, every Running node gets `getpeerinfo` once a minute, shown or not, and the
+Dashboard's peer list reads PeerWatch instead of the node: the target is ≤17 a minute while a
+node syncs and ≤12 once it is synced, for every node, the one on screen included (decision P1
+of the peers design), and the footprint test checks 12. The figures above and below were
+measured before it.
+
 The Dashboard asks for the node it shows: its peer list every 15 s and its stored history
-every 30 s. The peer list takes that node from Zeal's 10 requests a minute to 14 while the
+every 30 s. The peer list took that node from Zeal's 10 requests a minute to 14 while the
 page is shown, above the ≤11 a synced node is allowed: the target's arithmetic counts only
 the polls. M4's `/ready`, once a minute, makes it 11 a minute for every node not on screen,
 syncing or synced (the ≤16 for a syncing node had allowed `/ready` every 10 s until its first
-200), and 15 for the node on screen while shown; the footprint test checks both. A 180 s run
+200), and 15 for the node on screen while shown; the footprint test checked both. A 180 s run
 on 2026-12-11 measured 11.0 a minute to each of the three fakes not on screen (`/ready` 1.0)
 and 13.0 to the node on screen. The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while
 its page is shown. The fakes share one tip, so the herd's block hash probes of nodes at

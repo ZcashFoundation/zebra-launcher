@@ -1,17 +1,17 @@
 //! Zeal's own footprint while it runs four fake zebrads (`ZEAL_FOOTPRINT_FAKES` sets how many),
 //! wired the way the app's `start` (`src-tauri/src/lib.rs`) wires them: the registry with
-//! production intervals, the computer's sampler, the history recorder and the herd, plus a
-//! model of `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every
+//! production intervals, the computer's sampler, the history recorder, the herd and PeerWatch,
+//! plus a model of `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every
 //! event, tick and log batch the bridge would send, and every reply to the Dashboard's asks
-//! (the shown node's peer list every 15 s, its series of the stored history every 30 s), and
-//! counts them.
+//! (the shown node's peer list every 15 s, which PeerWatch answers, its series of the stored
+//! history every 30 s), and counts them.
 //! The window is shown for the first half of the measured time and hidden for the second. This
 //! test process stands in for Zeal's backend: its CPU, memory, threads and I/O are the
 //! figures, the recorder's history files included, and the nodes are its children.
 //!
 //! Besides the figures, the run checks the footprint targets that depend only on Zeal's
-//! cadence ([`targets`]: requests to each node in each half, the peer list only for the node
-//! on screen, ticks while shown, nothing while hidden, log file writes), that Zeal's own row
+//! cadence ([`targets`]: requests to each node in each half, PeerWatch's `getpeerinfo` once a
+//! minute, ticks while shown, nothing while hidden, log file writes), that Zeal's own row
 //! agrees with `getrusage`, and that each node's request counter agrees with what its fake
 //! received. CPU and memory are reported, not checked: they depend on the host.
 //!
@@ -36,6 +36,7 @@ use launcher_core::{
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
     paths::Paths,
+    peers::{self, PeerWatchConfig, PeerWatchHandle},
     recorder::{self, MACHINE, RecorderConfig, RecorderHandle, Sources},
     registry::{self, LogTurn, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
@@ -49,6 +50,7 @@ use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
     NodeProgram, NodeResources, Phase, PortRole, Status, events,
     history::{SeriesKind, Span},
+    peers::PEERS_EVERY,
 };
 use nix::sys::{
     resource::{UsageWho, getrusage},
@@ -108,15 +110,14 @@ const REQUEST_KEYS: [&str; 10] = [
     "unauthorized",
     "unknown",
 ];
-/// The most requests a minute Zeal may send a node not on screen, syncing or synced: the tip 6,
-/// `/metrics` 2, `getinfo`, `getmempoolinfo` and `/ready` 1 each. The node on screen gets its
-/// peer list on top while shown ([`PEERS_INTERVAL`]).
-const NODE_REQUESTS: f64 = 11.0;
+/// The most requests a minute Zeal may send a node, on screen or not, syncing or synced: the tip
+/// 6, `/metrics` 2, `getinfo`, `getmempoolinfo`, `/ready` and PeerWatch's `getpeerinfo` 1 each.
+/// The Dashboard's peer list asks the node nothing: PeerWatch answers it.
+const NODE_REQUESTS: f64 = 12.0;
 /// The kinds of request a node gets on a schedule (the tip, `getinfo`, `getmempoolinfo`, end of
-/// support, `/metrics` and `/ready`): one of each may fall on either edge of a window, so a
-/// window may hold one more of each than its length allows. The node on screen gets one kind
-/// more while shown, its peer list.
-const REQUEST_KINDS: f64 = 6.0;
+/// support, `/metrics`, `/ready` and `getpeerinfo`): one of each may fall on either edge of a
+/// window, so a window may hold one more of each than its length allows.
+const REQUEST_KINDS: f64 = 7.0;
 /// How often the Dashboard asks for the shown node's peer list (`PEERS_INTERVAL` in
 /// `ui/src/pages/dashboard.rs`), and for its series of the stored history (`SERIES_INTERVAL` in
 /// `ui/src/series.rs`).
@@ -252,6 +253,7 @@ async fn measure(reads: TreeReads) {
     )
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());
+    let peers = peers::spawn(&registry, PeerWatchConfig::default());
     let ipc = Arc::new(Ipc::default());
     // The window opens shown; the UI's `set_ui_visible` sets it.
     let visibility = Visibility::default();
@@ -261,6 +263,7 @@ async fn measure(reads: TreeReads) {
         &registry,
         machine,
         &herd,
+        &peers,
         &recorder,
         &visibility,
         asks_idle_tx,
@@ -378,8 +381,8 @@ async fn measure(reads: TreeReads) {
 }
 
 /// Why the window from `t0` to `t1`, shown until `tm`, is not a fair measurement, empty when it
-/// is: each fake was polled for its status and its metrics, the Dashboard asked for the shown
-/// node's peer list and for its series while shown and none of its asks failed, every figure
+/// is: each fake was polled for its status and its metrics, the Dashboard got the shown node's
+/// peer list and its series while shown and none of its asks failed, every figure
 /// is finite, every payload serialized (`failures` counts the ones that did not), and the same
 /// log-file writer threads ran at both ends.
 fn problems(
@@ -397,16 +400,13 @@ fn problems(
             }
         }
     }
-    // The first fake is the node on screen.
-    if let (Some(before), Some(after)) = (t0.requests.first(), tm.requests.first()) {
-        let key = "getpeerinfo";
-        if after.received(key).saturating_sub(before.received(key)) == 0 {
-            problems.push(format!("{} got no {key} request while shown", after.id));
+    for (kind, name) in [
+        (Kind::Peers, "get_node_peers"),
+        (Kind::Series, "get_series"),
+    ] {
+        if tm.events[kind.index()].saturating_sub(t0.events[kind.index()]) == 0 {
+            problems.push(format!("the Dashboard got no {name} reply while shown"));
         }
-    }
-    let series = Kind::Series.index();
-    if tm.events[series].saturating_sub(t0.events[series]) == 0 {
-        problems.push("the Dashboard got no get_series reply while shown".to_string());
     }
     let failed = t1.failed_asks.saturating_sub(t0.failed_asks);
     if failed > 0 {
@@ -592,11 +592,14 @@ impl Ipc {
 /// following `visibility`, with what the UI asks for the node it shows (the first node's
 /// Dashboard) while the window is shown: its log subscription, its peer list and its series of
 /// the stored history ([`dashboard_asks`], which says on `asks_idle` when no ask is out).
+// One argument per handle `start` makes, as `AppState::new` takes them.
+#[allow(clippy::too_many_arguments)]
 fn bridge(
     ipc: &Arc<Ipc>,
     registry: &RegistryHandle,
     machine: watch::Receiver<Option<MachineResources>>,
     herd: &HerdHandle,
+    peers: &PeerWatchHandle,
     recorder: &RecorderHandle,
     visibility: &Visibility,
     asks_idle: watch::Sender<bool>,
@@ -611,6 +614,7 @@ fn bridge(
     tokio::spawn(dashboard_asks(
         ipc.clone(),
         registry.clone(),
+        peers.clone(),
         recorder.clone(),
         visibility.watch(),
         asks_idle,
@@ -709,8 +713,8 @@ enum Ask {
 
 /// The Dashboard's asks while it shows the first node in a shown window
 /// (`ask_for_peers_while_shown` and `ask_for_series_while_shown` in
-/// `ui/src/pages/dashboard.rs`): the node's peer list (`get_node_peers`, through
-/// `NodeHandle::peers`) while it runs, and its series of the stored history with the
+/// `ui/src/pages/dashboard.rs`): the node's peer list (`get_node_peers`, which PeerWatch
+/// answers) while it runs, and its series of the stored history with the
 /// computer's (`get_series`, a call for each of [`SERIES_KINDS`] over [`SERIES_SPAN`], one
 /// after the other), each at once when the window is shown, then every [`PEERS_INTERVAL`] and
 /// [`SERIES_INTERVAL`] until it is hidden. After the series' first answers, each asks only for
@@ -720,6 +724,7 @@ enum Ask {
 async fn dashboard_asks(
     ipc: Arc<Ipc>,
     registry: RegistryHandle,
+    peer_watch: PeerWatchHandle,
     recorder: RecorderHandle,
     mut visible: watch::Receiver<bool>,
     idle: watch::Sender<bool>,
@@ -751,7 +756,7 @@ async fn dashboard_asks(
             let first = registry.nodes().first().cloned();
             if let Some(node) = first.filter(|_| *visible.borrow()) {
                 match ask {
-                    Ask::Peers => ask_for_peers(&ipc, &node).await,
+                    Ask::Peers => ask_for_peers(&ipc, &peer_watch, &node).await,
                     Ask::Series => ask_for_series(&ipc, &recorder, &node, &mut series_of).await,
                 }
             }
@@ -760,12 +765,13 @@ async fn dashboard_asks(
     }
 }
 
-/// `get_node_peers` for `node`, as the Dashboard asks it: only while the node runs.
-async fn ask_for_peers(ipc: &Ipc, node: &NodeHandle) {
+/// `get_node_peers` for `node`, as the Dashboard asks it: only while the node runs. PeerWatch
+/// answers from its latest list, so the node is asked nothing.
+async fn ask_for_peers(ipc: &Ipc, peers: &PeerWatchHandle, node: &NodeHandle) {
     if node.supervisor.status().phase != Phase::Running {
         return;
     }
-    match node.peers().await {
+    match peers.node_peers(&node.id).await {
         Ok(peers) => ipc.send(Kind::Peers, &peers),
         Err(err) => {
             ipc.failed_asks.fetch_add(1, Ordering::Relaxed);
@@ -1279,86 +1285,58 @@ struct Target {
     met: bool,
 }
 
-/// The requests a fake got from `a` to `b`, `secs` apart, a minute, the limit, and whether
-/// they kept to it; `on_screen` for the node on screen while shown, which gets its peer list
-/// too.
-fn requests_in(a: &Requests, b: &Requests, secs: f64, on_screen: bool) -> (f64, String, bool) {
+/// The requests a fake got from `a` to `b`, `secs` apart, a minute, and whether they kept to
+/// [`NODE_REQUESTS`].
+fn requests_in(a: &Requests, b: &Requests, secs: f64) -> (f64, bool) {
     let count = b.total().saturating_sub(a.total());
-    let (limit, edge) = if on_screen {
-        (
-            NODE_REQUESTS + 60.0 / PEERS_INTERVAL.as_secs_f64(),
-            REQUEST_KINDS + 1.0,
-        )
-    } else {
-        (NODE_REQUESTS, REQUEST_KINDS)
-    };
     (
         float(count) / secs * 60.0,
-        format!("≤{limit:.0}/min"),
-        within_rate(count, secs, limit, edge),
+        within_rate(count, secs, NODE_REQUESTS, REQUEST_KINDS),
     )
 }
 
 /// The targets of the window from `t0` to `t1`, shown until `tm` and hidden from it: requests
-/// to each fake in each half, the peer list only for the node on screen while shown, ticks
-/// while shown, nothing but statuses while hidden, the log files' writes, Zeal's request
-/// counters against the fakes', and Zeal's own row against `getrusage`.
+/// to each fake in each half, `getpeerinfo` once a minute to each, ticks while shown, nothing
+/// but statuses while hidden, the log files' writes, Zeal's request counters against the
+/// fakes', and Zeal's own row against `getrusage`.
 fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
     let whole = secs_between(t0, t1);
     let (shown, hidden) = (secs_between(t0, tm), secs_between(tm, t1));
     let mut targets = Vec::new();
 
     // Each half on its own, so the hidden half does not dilute what the node on screen, the
-    // first fake, gets while shown.
-    for (i, ((before, middle), after)) in t0
-        .requests
-        .iter()
-        .zip(&tm.requests)
-        .zip(&t1.requests)
-        .enumerate()
-    {
-        let (shown_rate, shown_limit, shown_met) = requests_in(before, middle, shown, i == 0);
-        let (hidden_rate, hidden_limit, hidden_met) = requests_in(middle, after, hidden, false);
-        let limit = if shown_limit == hidden_limit {
-            format!("{shown_limit} in each half")
-        } else {
-            format!("{shown_limit} shown, {hidden_limit} hidden")
-        };
+    // first fake, gets while shown: no more than the others.
+    for ((before, middle), after) in t0.requests.iter().zip(&tm.requests).zip(&t1.requests) {
+        let (shown_rate, shown_met) = requests_in(before, middle, shown);
+        let (hidden_rate, hidden_met) = requests_in(middle, after, hidden);
         targets.push(Target {
             what: format!("Requests to `{}`", after.id),
-            limit,
+            limit: format!("≤{NODE_REQUESTS:.0}/min in each half"),
             measured: format!("{shown_rate:.1}/min shown, {hidden_rate:.1}/min hidden"),
             met: shown_met && hidden_met,
         });
     }
-    let peer_lists = |a: &Snapshot, b: &Snapshot| -> Vec<u64> {
-        a.requests
-            .iter()
-            .zip(&b.requests)
-            .map(|(x, y)| {
-                y.received("getpeerinfo")
-                    .saturating_sub(x.received("getpeerinfo"))
-            })
-            .collect()
-    };
-    let (asked_shown, asked_hidden) = (peer_lists(t0, tm), peer_lists(tm, t1));
-    let on_screen = asked_shown.first().copied().unwrap_or(0);
-    let elsewhere: u64 = asked_shown.iter().skip(1).chain(&asked_hidden).sum();
-    let peers_a_minute = 60.0 / PEERS_INTERVAL.as_secs_f64();
+    // PeerWatch's poll, shown or hidden; the Dashboard's asks would add to the node on screen's.
+    let polled: Vec<u64> = t0
+        .requests
+        .iter()
+        .zip(&t1.requests)
+        .map(|(a, b)| {
+            b.received("getpeerinfo")
+                .saturating_sub(a.received("getpeerinfo"))
+        })
+        .collect();
+    let peers_a_minute = 60.0 / PEERS_EVERY.as_secs_f64();
     targets.push(Target {
-        what: "`getpeerinfo`: the peer list of the node on screen, while shown".into(),
-        limit: format!(
-            "≤{peers_a_minute:.0}/min to the node on screen while shown, plus one; none otherwise"
-        ),
+        what: "`getpeerinfo`: PeerWatch's, to each node".into(),
+        limit: format!("≤{peers_a_minute:.0}/min, plus one; the Dashboard's asks add none"),
         measured: format!(
-            "{:.1}/min to `{}` while shown; {elsewhere} otherwise",
-            float(on_screen) / shown * 60.0,
-            t1.requests
-                .first()
-                .map_or("no fake", |fake| fake.id.as_str()),
+            "{:.1}/min at most",
+            float(polled.iter().copied().max().unwrap_or(0)) / whole * 60.0
         ),
-        // The first ask goes out at once, so the window may hold one more.
-        met: within_rate(on_screen, shown, peers_a_minute, 1.0) && elsewhere == 0,
+        met: polled
+            .iter()
+            .all(|&count| within_rate(count, whole, peers_a_minute, 1.0)),
     });
     let tick = Kind::Tick.index();
     let ticks = tm.events[tick].saturating_sub(t0.events[tick]);
@@ -1546,7 +1524,7 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
     let mut cells = vec!["total received".to_string()];
     cells.extend(totals.iter().map(|total| format!("**{total:.1}**")));
     row(&mut requests, &cells);
-    // Each half's total: the node on screen, the first, gets its peer list while shown.
+    // Each half's total.
     let rate = |a: &Requests, b: &Requests, half_secs: f64| {
         float(b.total().saturating_sub(a.total())) / half_secs * 60.0
     };
@@ -1795,9 +1773,9 @@ fn counted(at: Instant, requests: &[(&str, u64)]) -> Snapshot {
 }
 
 /// `snapshot` once the Dashboard asked for the node's peer list and its series: a
-/// `getpeerinfo` and a `get_series` reply counted.
+/// `get_node_peers` and a `get_series` reply counted.
 fn asked(mut snapshot: Snapshot) -> Snapshot {
-    snapshot.requests[0].counts.insert("getpeerinfo".into(), 1);
+    snapshot.events[Kind::Peers.index()] = 1;
     snapshot.events[Kind::Series.index()] = 1;
     snapshot
 }
@@ -1845,7 +1823,7 @@ fn a_shown_half_without_the_dashboards_asks_is_not_fair() {
     assert_eq!(
         problems(&t0, &silent, &polled, &[], 0),
         [
-            "zebrad-mainnet got no getpeerinfo request while shown",
+            "the Dashboard got no get_node_peers reply while shown",
             "the Dashboard got no get_series reply while shown",
         ],
     );
@@ -1943,15 +1921,15 @@ fn writer(syscw: u64, wchar: u64) -> BTreeMap<u32, WriterIo> {
 fn verdicts(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec<(String, bool)> {
     let start = Instant::now();
     let shown = Duration::from_secs(300);
-    // Ten minutes at eight requests a minute, as Zeal polls a node, and its peer list four
-    // times a minute while it is on screen in a shown window.
+    // Ten minutes at nine requests a minute, as Zeal polls a node: the tip, `/metrics` and
+    // PeerWatch's `getpeerinfo`, whether it is on screen or not.
     let mut t0 = counted(start, &[("getblockchaininfo", 10), ("metrics", 2)]);
     let mut tm = counted(
         start + shown,
         &[
             ("getblockchaininfo", 40),
             ("metrics", 12),
-            ("getpeerinfo", 20),
+            ("getpeerinfo", 5),
         ],
     );
     let mut t1 = counted(
@@ -1959,7 +1937,7 @@ fn verdicts(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec
         &[
             ("getblockchaininfo", 70),
             ("metrics", 22),
-            ("getpeerinfo", 20),
+            ("getpeerinfo", 10),
         ],
     );
     // A tick every 5 s while shown, then none; the series' seven replies every 30 s.
@@ -2004,13 +1982,13 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     assert_eq!(all.len(), 7, "{all:?}");
     assert!(missed(|_, _, _| ()).is_empty(), "{all:?}");
 
-    // 26 requests a minute while hidden to a node that syncs.
+    // 27 requests a minute while hidden to a node that syncs.
     let more = missed(|_, _, t1| {
         t1.requests[0].counts.insert("getinfo".into(), 90);
     });
     assert_eq!(more, ["Requests to `zebrad-mainnet`"]);
-    // A node not on screen, syncing or synced, gets eleven a minute: the eight of the tip and
-    // `/metrics`, and `getinfo`, `getmempoolinfo` and `/ready` once a minute. More is a miss.
+    // A node, syncing or synced, gets twelve a minute: the eight of the tip and `/metrics`, and
+    // `getinfo`, `getmempoolinfo`, `/ready` and `getpeerinfo` once a minute. More is a miss.
     let hidden = |getinfo: u64| {
         missed(move |_, _, t1| {
             for (key, count) in [("getinfo", getinfo), ("getmempoolinfo", 5), ("ready", 5)] {
@@ -2018,10 +1996,9 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
             }
         })
     };
-    assert!(hidden(5).is_empty());
-    assert_eq!(hidden(12), ["Requests to `zebrad-mainnet`"]);
-    // The node on screen gets its peer list four times a minute on top while shown: 15. The
-    // hidden half's 11 do not dilute it.
+    assert!(hidden(12).is_empty());
+    assert_eq!(hidden(13), ["Requests to `zebrad-mainnet`"]);
+    // The node on screen gets no more while shown, and the hidden half does not dilute it.
     let on_screen = |getinfo: u64| {
         missed(move |_, tm, t1| {
             for (snapshot, later) in [(&mut *tm, 0), (&mut *t1, 5)] {
@@ -2036,18 +2013,18 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     assert!(on_screen(5).is_empty());
     assert_eq!(on_screen(13), ["Requests to `zebrad-mainnet`"]);
 
-    // The peer list: four a minute and one more, while shown, and none while hidden.
-    let peers = "`getpeerinfo`: the peer list of the node on screen, while shown";
+    // `getpeerinfo`: once a minute and one more, shown or hidden.
+    let peers = "`getpeerinfo`: PeerWatch's, to each node";
     let asked_hidden = missed(|_, _, t1| {
         t1.requests[0].counts.insert("getpeerinfo".into(), 21);
     });
     assert_eq!(asked_hidden, [peers]);
-    let five_a_minute = missed(|_, tm, t1| {
+    let asked_shown = missed(|_, tm, t1| {
         for snapshot in [&mut *tm, &mut *t1] {
             snapshot.requests[0].counts.insert("getpeerinfo".into(), 25);
         }
     });
-    assert_eq!(five_a_minute, [peers]);
+    assert_eq!(asked_shown, [peers]);
 
     // A tick more than one every 5 s, unless a phase changed meanwhile.
     let ticks = |phases: u64| {

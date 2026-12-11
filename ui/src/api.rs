@@ -465,8 +465,8 @@ pub async fn set_settings(settings: Settings) -> ApiResult<Settings> {
     .await?)
 }
 
-/// A node's peers, asked of zebrad now: `None` while it does not run. Nothing else asks for
-/// them, and no event brings them.
+/// A node's latest peers, from the backend's PeerWatch, which asks each Running node once a
+/// minute: `None` while it does not run and before its first list. No event brings them.
 pub async fn get_node_peers(node: &NodeId) -> ApiResult<Option<Vec<PeerInfo>>> {
     if !is_tauri() {
         return Ok(wire(

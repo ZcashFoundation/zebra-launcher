@@ -23,6 +23,7 @@ pub mod monitor;
 pub mod nodes;
 pub mod panics;
 pub mod paths;
+pub mod peers;
 pub mod pidfile;
 pub mod policy;
 pub mod process;
