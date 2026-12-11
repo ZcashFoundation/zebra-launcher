@@ -150,8 +150,13 @@ impl ProgramChoice {
         }
     }
 
-    /// Takes `path` as the file, and has the backend check it as a program of `kind`.
-    fn pick_file(&self, kind: NodeKind, path: String) {
+    /// Takes `path` as the file for the picker showing `kind`, and has the backend check it.
+    /// The system's chooser leaves the window usable, so the picker may have gone (`kind` with
+    /// it) by the time the file comes: the step it was picked for has gone, and so does the pick.
+    fn pick_file(&self, kind: Signal<NodeKind>, path: String) {
+        let Some(kind) = kind.try_get_untracked() else {
+            return;
+        };
         self.file.set(Some(path.clone()));
         self.check.set(None);
         let (file, check) = (self.file, self.check);
@@ -273,7 +278,7 @@ pub fn ProgramPicker(
         failure.set(None);
         spawn_local(async move {
             match api::pick_program().await {
-                Ok(Some(path)) => choice.pick_file(kind.get_untracked(), path),
+                Ok(Some(path)) => choice.pick_file(kind, path),
                 Ok(None) => {}
                 Err(why) => {
                     failure.try_set(Some(format!("Could not open the file picker: {why}")));
@@ -476,5 +481,17 @@ mod tests {
         for (state, text) in cases {
             assert_eq!(release_state_text(&state, now), text, "{state:?}");
         }
+    }
+
+    #[test]
+    fn a_file_picked_after_the_picker_went_is_dropped() {
+        let owner = Owner::new();
+        let (choice, kind) = owner.with(|| (ProgramChoice::new(), RwSignal::new(NodeKind::Zakura)));
+        let picker = owner.child();
+        let shown = picker.with(|| Signal::from(kind));
+        // The chooser is still open when the dialog goes Back, or closes.
+        picker.cleanup();
+        choice.pick_file(shown, "/usr/local/bin/zakurad".into());
+        assert_eq!(choice.file.get_untracked(), None);
     }
 }
