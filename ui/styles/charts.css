@@ -1,7 +1,7 @@
 /* Dashboard: the status card, range row, stat tiles, the inline SVG charts, the activity and
    details rows and the Grafana line (see ui/src/pages/dashboard.rs, ui/src/charts.rs). The
-   grid, axis, tooltip, key and table classes are shared with the log activity chart
-   (ui/src/components/log_insights.rs). Colours come from the tokens in styles.css only. No
+   grid, axis, tooltip, key and table classes are shared with the column chart that draws the
+   log activity (ui/src/charts/activity.rs). Colours come from the tokens in styles.css only. No
    transitions: data changes must not move. Widths in the breakpoints are the page's
    (`@container page`, set on .app-main in styles.css), so the sidebar of several nodes narrows
    them as it narrows the page; with one node the page is as wide as the window. */
