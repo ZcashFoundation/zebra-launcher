@@ -1,9 +1,9 @@
 //! Cards that show what the log stream says: sync stage, recent problems, activity, the
 //! startup timeline and the dashboard's This run list. Backed by [`crate::insights::Insights`].
 //!
-//! The chart geometry ([`crate::charts::activity`]) and the sentences
-//! ([`crate::insights::text`] and the helpers here) are pure functions, tested natively; the
-//! components only wire them to signals.
+//! The chart geometry ([`crate::charts::activity`], whose tests cover [`log_columns`] too)
+//! and the sentences ([`crate::insights::text`] and the helpers here) are pure functions,
+//! tested natively; the components only wire them to signals.
 
 use std::time::SystemTime;
 
@@ -11,15 +11,18 @@ use leptos::prelude::*;
 
 use crate::{
     app::AppState,
-    charts::{activity::LogActivityChart, hhmm, hhmmss, tz_offset_min_at},
+    charts::{
+        activity::{ColumnChart, Columns, Layer},
+        hhmm, hhmmss, tz_offset_min_at,
+    },
     components::{
         icons::{check_icon, clock_icon, cross_icon, warning_icon},
         rows::{Rows, text_rows},
     },
     format::{named, percent, relative, thousands},
     insights::{
-        Problem, ProblemLevel, Run, RunEvent, SyncSnapshot, Tone, elapsed_text, order_problems,
-        pick_filter,
+        MinuteBucket, Problem, ProblemLevel, Run, RunEvent, SyncSnapshot, Tone, elapsed_text,
+        order_problems, pick_filter,
         text::{
             checkpoints_line, earlier_runs_line, mempool_line, peers_line, run_head, shutdown_line,
         },
@@ -98,6 +101,54 @@ fn tone_icon(tone: Tone) -> AnyView {
         Tone::Neutral => clock_icon().into_any(),
         Tone::Warning => warning_icon().into_any(),
         Tone::Critical => cross_icon().into_any(),
+    }
+}
+
+/// `buckets` (oldest first) as the chart's columns: four solid layers above zero, INFO at the
+/// bottom, each minute named by `name`, and a minute whose lines were not received unknown.
+pub fn log_columns(buckets: &[MinuteBucket], name: impl Fn(SystemTime) -> String) -> Columns {
+    let layer = |label, fill, count: fn(&MinuteBucket) -> u32| Layer {
+        label,
+        fill,
+        pattern: "chart-pattern-solid",
+        below: false,
+        values: buckets.iter().map(count).collect(),
+    };
+    Columns {
+        names: buckets.iter().map(|b| name(b.minute_start)).collect(),
+        unknown: buckets.iter().map(|b| b.unknown).collect(),
+        layers: vec![
+            layer("INFO", "insight-seg-info", |b| b.info),
+            layer("Other", "insight-seg-other", |b| b.other),
+            layer("WARN", "insight-seg-warn", |b| b.warn),
+            layer("ERROR and stderr", "insight-seg-error", |b| b.error),
+        ],
+    }
+}
+
+/// The lines per minute over the last hour: INFO, WARN, ERROR (with stderr) and other lines
+/// stacked.
+#[component]
+pub fn LogActivityChart() -> impl IntoView {
+    let state = AppState::get();
+    let buckets = Memo::new(move |_| {
+        let now = state.now.get();
+        state
+            .node()
+            .insights
+            .with(|insights| insights.activity(now))
+    });
+    // Named again only when a minute changes, not on the 1 s clock.
+    let data = Memo::new(move |_| buckets.with(|buckets| log_columns(buckets, local_hhmm)));
+    view! {
+        <ColumnChart
+            data
+            title="Log lines per minute over the last 60 minutes"
+            axis="Minute"
+            unknown="Not received: the log was not shown then"
+            empty="No lines yet"
+            total="lines"
+        />
     }
 }
 
