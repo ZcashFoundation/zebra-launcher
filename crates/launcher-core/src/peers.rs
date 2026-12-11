@@ -529,8 +529,32 @@ fn known_state(state: &str) -> String {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use tracing::{
+        Event, Subscriber,
+        field::{Field, Visit},
+    };
+    use tracing_subscriber::{Layer, layer::Context, layer::SubscriberExt};
 
     use super::*;
+
+    /// Sends each event of this thread as one line of its fields, `name=value`.
+    struct Lines(std::sync::mpsc::Sender<String>);
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0 += &format!(" {}={value:?}", field.name());
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for Lines {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            let _ = self.0.send(line.0);
+        }
+    }
 
     /// A `getpeerinfo` entry.
     fn peer(addr: &str, inbound: bool, agent: &str) -> Peer {
@@ -613,6 +637,55 @@ mod tests {
         // A poll that panicked counts as an answer Zeal could not read.
         actor.take(polled(None));
         assert_eq!(sample(&actor).problem, Some(RpcProblemKind::Invalid));
+    }
+
+    /// No peer address or agent reaches the log: a poll whose decode panics with one in its
+    /// message is caught before the panic hook logs it, and a list, a failed poll and that
+    /// panic are logged with fixed texts and kinds.
+    #[tokio::test]
+    async fn no_peer_address_or_agent_reaches_the_log() {
+        panics::install_hook();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines(tx)));
+        let (out, _samples) = watch::channel(Samples::default());
+        let (_cmds, mut cmds) = mpsc::channel(1);
+        let node = NodeId::new("a").expect("a valid id");
+        let mut actor = actor(&out, &mut cmds, &node);
+        let polled = |answer| Polled {
+            node: node.clone(),
+            run: (1, 1),
+            answer,
+        };
+        let agent = "/Zebra:198.51.100.9/";
+        let items = vec![
+            peer("198.51.100.9:8233", true, agent),
+            peer("198.51.100.10:0", false, agent),
+        ];
+        actor.take(polled(Some(Ok(Bounded {
+            items,
+            truncated: false,
+        }))));
+        actor.take(polled(Some(Err(RpcProblemKind::Invalid))));
+        let decode = async { panic!("invalid type at 198.51.100.9:8233, agent {agent}") };
+        let answer = expected(decode).await;
+        assert!(answer.is_none(), "the panic is caught");
+        actor.take(polled(answer));
+        drop(guard);
+
+        let lines: Vec<String> = rx.try_iter().collect();
+        for text in [
+            "left out peers with no usable address",
+            "asking a node for its peers failed",
+            "reading a node's peers panicked",
+        ] {
+            assert!(
+                lines.iter().any(|line| line.contains(text)),
+                "{text}: {lines:?}"
+            );
+        }
+        let quoted = |line: &&String| line.contains("198.51.") || line.contains("Zebra");
+        assert_eq!(lines.iter().find(quoted), None, "{lines:?}");
     }
 
     #[test]
