@@ -229,7 +229,8 @@ picks.
 
 **Editing.** `update_node` takes new ports, checked as an add's are: one for each role the
 kind listens on, none 0, none twice, none another node's and none in use. A port the node
-holds already is not probed, so a running node's ports can be edited. The node takes them at
+has already is not probed, nor one its running zebrad holds, so a running node's ports can be
+edited, and an edit undone before the node restarts. The node takes them at
 its next start. Zeal writes them into its `zebrad.toml` at once while it is stopped or failed
 and nothing starts it, as for a new network; otherwise its next spawn, a crash restart's
 included, writes them and checks and records the ports from the same reading of the node.

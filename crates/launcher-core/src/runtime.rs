@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use launcher_types::{MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, RpcProblem};
+use launcher_types::{
+    MetricsSnapshot, NodeDetails, NodeId, NodePort, NodeResources, NodeStats, RpcProblem,
+};
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
@@ -55,6 +57,9 @@ pub struct NodeActors {
     /// The last sample of the node's newest run whose sample the hub
     /// withdrew (`ended`, [`HubHandle::track`]).
     pub ended: watch::Receiver<Option<NodeResources>>,
+    /// The ports of the node's newest spawn ([`prepare_spawn`]): those its zebrad listens on
+    /// while it runs, which an edit of the node's ports since may have left out of its spec.
+    pub launched: watch::Receiver<Vec<NodePort>>,
 }
 
 /// Logs what [`config::recover`] found for `node`'s files: the rollback,
@@ -127,16 +132,18 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 /// is skipped while another writer holds `config_writer` (a config apply writing the file),
 /// except in the apply's own starts ([`StartOptions::holds_config`]), which write nothing
 /// meanwhile. What fails is logged, and zebrad starts all the same: it reports a broken file,
-/// and the editor can fix it.
+/// and the editor can fix it. The reading's ports go to `launched`.
 fn prepare_spawn(
     launcher: &Paths,
     files: &NodePaths,
     spec: &watch::Receiver<NodeSpec>,
     config_writer: &Semaphore,
+    launched: &watch::Sender<Vec<NodePort>>,
     options: StartOptions,
 ) -> Vec<Listener> {
     let (id, keys, listeners) = {
         let spec = spec.borrow();
+        launched.send_replace(spec.ports.clone());
         let listeners = registry::listeners(&spec);
         (spec.id.clone(), spec.managed_keys(launcher), listeners)
     };
@@ -188,8 +195,16 @@ pub fn spawn(
     let mut supervisor_config = SupervisorConfig::new(command);
     supervisor_config.unresolved = Some("the node's program is resolved when it starts".into());
     let (launcher, files, keys_of) = (config.paths.clone(), node.clone(), spec.clone());
+    let (launched_tx, launched) = watch::channel(Vec::new());
     supervisor_config.before_spawn = Some(BeforeSpawn(Arc::new(move |options| {
-        prepare_spawn(&launcher, &files, &keys_of, &config_writer, options)
+        prepare_spawn(
+            &launcher,
+            &files,
+            &keys_of,
+            &config_writer,
+            &launched_tx,
+            options,
+        )
     })));
     supervisor_config.stop_grace = Duration::from_secs(current.stop_grace_secs);
     supervisor_config.pidfile = Some(node.pidfile());
@@ -236,6 +251,7 @@ pub fn spawn(
         metrics,
         resources,
         ended,
+        launched,
     })
 }
 

@@ -1352,10 +1352,11 @@ fn an_ipv6_only_listener_holds_a_p2p_port() {
 
 /// Seed 1: a node's ports were fixed once it was added. An edit is checked as an add is, with
 /// the real probe: a port another program holds is refused, while the ports the running node
-/// holds are not probed. The run and its zebrad.toml keep the port it started with: the next
-/// spawn writes the new one and records it from the same reading of the node. The edit wrote
-/// the file at once and the spec only after the save, so a spawn meanwhile (a crash restart)
-/// ran the new file and recorded the old port.
+/// holds are not probed, nor, when an edit is undone before a restart, the one its zebrad still
+/// listens on, which was refused as in use. The run and its zebrad.toml keep the port it started
+/// with: the next spawn writes the new one and records it from the same reading of the node. The
+/// edit wrote the file at once and the spec only after the save, so a spawn meanwhile (a crash
+/// restart) ran the new file and recorded the old port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_next_start() {
     let fx = fixture_with(true, registry::port_in_use).await;
@@ -1401,6 +1402,13 @@ async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_n
     let old = running.rpc_addr.expect("the run's RPC address").to_string();
     assert!(toml().contains(&rpc_key(old)), "{}", toml());
     assert_eq!(node.supervisor.status().rpc_addr, running.rpc_addr);
+    let own = running.rpc_addr.expect("the run's RPC address").port();
+    within(fx.registry.update(&node.id, with_rpc(own)))
+        .await
+        .expect("the port the run holds, undoing the edit");
+    within(fx.registry.update(&node.id, with_rpc(rpc)))
+        .await
+        .expect("and the free one again");
 
     within(node.supervisor.stop()).await.expect("stop");
     within(node.start(&done(), StartOptions::default()))

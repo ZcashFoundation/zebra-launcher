@@ -686,8 +686,9 @@ pub fn data_dir_clash<'a>(
 /// a stop grace within bounds, a new program this release offers (taken at
 /// the next start), for a new network the ports [`assign_free_ports`] gives
 /// on it, with a default name following the network, and new ports that
-/// [`check_ports`] accepts. A port the node holds already is not probed
-/// (`in_use`), so a running node can be changed. With `rename`, a node in the
+/// [`check_ports`] accepts. A port the node has already is not probed
+/// (`in_use`), so a running node can be changed; the caller leaves the ports its
+/// running zebrad holds out of `in_use` too. With `rename`, a node in the
 /// launcher's directories also takes the network's id (the first run, before
 /// anything ran or could depend on the node).
 pub fn plan_update(

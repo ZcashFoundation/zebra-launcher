@@ -37,8 +37,8 @@ use std::{
 
 use launcher_types::{
     ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeKind,
-    NodeProgram, NodeResources, NodeStats, NodeUpdate, PeerInfo, Phase, PortRole, RpcProblem,
-    Settings, ZebradChannel,
+    NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, PeerInfo, Phase, PortRole,
+    RpcProblem, Settings, ZebradChannel,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -531,6 +531,8 @@ enum Event {
 struct Runtime {
     handle: NodeHandle,
     spec: watch::Sender<NodeSpec>,
+    /// The ports of the node's newest spawn ([`NodeActors::launched`]).
+    launched: watch::Receiver<Vec<NodePort>>,
     /// A removal is under way.
     removing: bool,
 }
@@ -890,7 +892,8 @@ impl RegistryHandle {
     }
 
     /// Changes a node ([`nodes::plan_update`], probed with
-    /// [`RegistryConfig::port_in_use`]). A new network moves its ports and
+    /// [`RegistryConfig::port_in_use`], but for the ports its zebrad holds while it runs, its
+    /// newest spawn's, so an edit can be undone before the restart). A new network moves its ports and
     /// rewrites the managed keys of its `zebrad.toml` right away, only while
     /// the node is stopped or failed and nothing starts it; new ports rewrite them
     /// right away then too, and otherwise at the node's next spawn, a crash restart's
@@ -1329,6 +1332,7 @@ impl Actor {
             metrics,
             resources,
             ended,
+            launched,
         } = runtime::spawn(
             &self.config,
             &self.hub,
@@ -1374,6 +1378,7 @@ impl Actor {
                 ended,
             },
             spec: spec_tx,
+            launched,
             removing: false,
         })
     }
@@ -1638,8 +1643,21 @@ impl Actor {
             .filter(|spec| &spec.id != id)
             .collect();
         let rename = !self.settings.current().first_run_done;
-        let probe = &*self.config.port_in_use;
-        let next = nodes::plan_update(&current, &update, &others, rename, probe)?;
+        // The ports the node's own zebrad may hold, which an earlier edit took out of its spec:
+        // its newest spawn's, until it is stopped or failed.
+        let own: Vec<u16> = if runtime.handle.supervisor.status().phase.is_settled() {
+            Vec::new()
+        } else {
+            runtime
+                .launched
+                .borrow()
+                .iter()
+                .map(|port| port.port)
+                .collect()
+        };
+        let in_use = &*self.config.port_in_use;
+        let probe = |role: PortRole, port: u16| !own.contains(&port) && in_use(role, port);
+        let next = nodes::plan_update(&current, &update, &others, rename, &probe)?;
         if next == current {
             return Ok(runtime.handle.info());
         }
