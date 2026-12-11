@@ -311,8 +311,9 @@ const OTHERS: [Connected; 4] = [
 /// connection made it, and how many seconds ago its last message came (0: none).
 type Entry = (u8, &'static str, bool, u64);
 
-/// The full book, each entry with the state Zeal reads for it.
-const FULL: [(Entry, BookState); 7] = [
+/// The full book, each entry with the state Zeal reads for it; the last in a state Zeal does
+/// not know.
+const FULL: [(Entry, BookState); 8] = [
     ((1, "connected", false, 10), BookState::Live),
     ((2, "connected", false, 1_000), BookState::Stale),
     ((3, "connecting", false, 0), BookState::Pending),
@@ -320,6 +321,7 @@ const FULL: [(Entry, BookState); 7] = [
     ((5, "failed", true, 300), BookState::Failed),
     ((6, "failed", false, 0), BookState::Failed),
     ((7, "connected", true, 5), BookState::Live),
+    ((8, "banned", false, 0), BookState::Other),
 ];
 
 /// The other nodes' books. The refusing and the ignoring node gossip their entries that are
