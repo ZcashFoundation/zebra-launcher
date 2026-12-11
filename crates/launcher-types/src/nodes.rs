@@ -296,8 +296,6 @@ pub enum PortRole {
     Rpc,
     /// The Prometheus metrics page.
     Metrics,
-    /// A gRPC interface, such as an indexer's lightwalletd-compatible one.
-    Grpc,
     /// The health endpoint, whose `/ready` says whether the node is near the network's tip.
     Health,
     /// Zakura's QUIC listener for other Zakura nodes, on UDP.
@@ -310,7 +308,6 @@ impl PortRole {
             PortRole::P2p => "P2P",
             PortRole::Rpc => "RPC",
             PortRole::Metrics => "metrics",
-            PortRole::Grpc => "gRPC",
             PortRole::Health => "health",
             PortRole::Quic => "QUIC",
         }
