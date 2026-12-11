@@ -1,13 +1,14 @@
 //! The implementations Zeal runs, as data: what differs between zebrad and Zakura when a node is
 //! started, configured, read and measured (docs/MULTI-NODE.md, The kinds). A node's kind picks
-//! its [`Impl`] with [`of`].
+//! its [`Impl`] with [`of`]. Its program and its ports' roles are the kind's own
+//! ([`NodeKind::program`], [`NodeKind::default_ports`]).
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
 };
 
-use launcher_types::{LogDialect, NodeKind, PortRole, metrics::names};
+use launcher_types::{LogDialect, NodeKind, metrics::names};
 
 use crate::config::ManagedKeys;
 
@@ -15,8 +16,6 @@ use crate::config::ManagedKeys;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Impl {
     pub kind: NodeKind,
-    /// Its binary: the first word of its `--version` answer.
-    pub program: &'static str,
     /// The file it is started with (`-c`), in the node's folder, whose keys Zeal manages.
     pub config_file: &'static str,
     /// The variables removed from its environment, by prefix, ignoring ASCII case: zebrad reads
@@ -31,8 +30,6 @@ pub struct Impl {
     /// every family it starts, any other the one family it names. A family renamed onto one the
     /// page has adds its value to it.
     pub metric_renames: &'static [(&'static str, &'static str)],
-    /// The roles of its ports: what [`NodeKind::default_ports`] gives the kind.
-    pub roles: &'static [PortRole],
     /// Whether a node of it can keep only the recent blocks' transactions.
     pub prunable: bool,
 }
@@ -42,7 +39,6 @@ const SCRUB_ENV: &[&str] = &["ZEBRA_", "ZAKURA_", "ZEAL_"];
 
 pub static ZEBRAD: Impl = Impl {
     kind: NodeKind::Zebrad,
-    program: "zebrad",
     config_file: "zebrad.toml",
     scrub_env: SCRUB_ENV,
     set_env: &[
@@ -51,18 +47,11 @@ pub static ZEBRAD: Impl = Impl {
     ],
     dialect: LogDialect::ZEBRAD,
     metric_renames: &[],
-    roles: &[
-        PortRole::P2p,
-        PortRole::Rpc,
-        PortRole::Metrics,
-        PortRole::Health,
-    ],
     prunable: false,
 };
 
 pub static ZAKURA: Impl = Impl {
     kind: NodeKind::Zakura,
-    program: "zakurad",
     config_file: "zakura.toml",
     scrub_env: SCRUB_ENV,
     set_env: &[
@@ -76,13 +65,6 @@ pub static ZAKURA: Impl = Impl {
         ("zakura_quic_bytes_received_total", names::NET_IN_BYTES),
         ("zakura_quic_bytes_sent", names::NET_OUT_BYTES),
         ("zakura_quic_bytes_sent_total", names::NET_OUT_BYTES),
-    ],
-    roles: &[
-        PortRole::P2p,
-        PortRole::Rpc,
-        PortRole::Metrics,
-        PortRole::Health,
-        PortRole::Quic,
     ],
     prunable: true,
 };
@@ -105,28 +87,6 @@ impl Impl {
             keys.identity_dir = Some(folder.join("identity"));
             keys.quic_addr = quic.map(|port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
             keys.pruned = prune && self.prunable;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use launcher_types::Network;
-
-    use super::*;
-
-    /// The ports a node gets are its implementation's roles, on both networks.
-    #[test]
-    fn each_kinds_default_ports_have_its_roles() {
-        for kind in NodeKind::ALL {
-            for network in [Network::Mainnet, Network::Testnet] {
-                let roles: Vec<PortRole> = kind
-                    .default_ports(network)
-                    .iter()
-                    .map(|port| port.role)
-                    .collect();
-                assert_eq!(roles, of(kind).roles, "{kind:?} on {network:?}");
-            }
         }
     }
 }

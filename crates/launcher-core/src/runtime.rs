@@ -179,7 +179,7 @@ pub fn spawn(
     let imp = impls::of(current.kind);
     let command = ZebradCommand {
         imp,
-        ..ZebradCommand::new(imp.program, node.zebrad_config())
+        ..ZebradCommand::new(current.kind.program(), node.zebrad_config())
     };
     let mut supervisor_config = SupervisorConfig::new(command);
     supervisor_config.unresolved = Some("the node's program is resolved when it starts".into());

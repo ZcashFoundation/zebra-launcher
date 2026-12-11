@@ -436,11 +436,8 @@ pub fn add_missing_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) 
     let mut added = false;
     for index in 0..nodes.len() {
         let node = &nodes[index];
-        if impls::of(node.kind)
-            .roles
-            .iter()
-            .all(|&role| node.port(role).is_some())
-        {
+        let roles = node.kind.default_ports(node.network);
+        if roles.iter().all(|port| node.port(port.role).is_some()) {
             continue;
         }
         let free = assign_free_ports(node.kind, node.network, nodes, in_use);
@@ -454,18 +451,19 @@ pub fn add_missing_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) 
     added
 }
 
-/// Refuses `ports` for a node of `kind` that leave out a role the kind listens
-/// on, or give a port that is zero, given twice, one of the `others`' or held
-/// by another program on this computer (`in_use`).
+/// Refuses `ports` for a node of `kind` on `network` that leave out a role the
+/// kind listens on, or give a port that is zero, given twice, one of the
+/// `others`' or held by another program on this computer (`in_use`).
 fn check_ports(
     kind: NodeKind,
+    network: Network,
     ports: &[NodePort],
     others: &[NodeSpec],
     in_use: &dyn Fn(PortRole, u16) -> bool,
 ) -> Result<(), NodeError> {
-    for &role in impls::of(kind).roles {
-        if !ports.iter().any(|port| port.role == role) {
-            return Err(NodeError::MissingPort(role));
+    for wanted in kind.default_ports(network) {
+        if !ports.iter().any(|port| port.role == wanted.role) {
+            return Err(NodeError::MissingPort(wanted.role));
         }
     }
     for (index, port) in ports.iter().enumerate() {
@@ -552,7 +550,7 @@ pub fn plan_new_node(
     let ports = match &draft.ports {
         None => assign_free_ports(draft.kind, draft.network, nodes, in_use),
         Some(ports) => {
-            check_ports(draft.kind, ports, nodes, in_use)?;
+            check_ports(draft.kind, draft.network, ports, nodes, in_use)?;
             ports.clone()
         }
     };
