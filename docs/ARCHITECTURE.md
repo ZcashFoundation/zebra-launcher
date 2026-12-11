@@ -671,7 +671,7 @@ launcher yet (except with its network), so the user frees the port
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#a-port-is-already-in-use)). The RPC monitor polls
 the node's RPC address (`Status.rpc_addr`, from its port), which is the managed one.
 
-Launcher settings live in `launcher.json` (schema version 3), owned by a settings actor
+Launcher settings live in `launcher.json` (schema version 5), owned by a settings actor
 that is the file's only writer: the launcher's own settings (updates, close to tray,
 Grafana, appearance, the first-run marker) at the top level and the nodes in a `nodes`
 list, which the registry saves through it (`SettingsHandle::save_nodes`; a list that
@@ -679,7 +679,12 @@ breaks the rules of `nodes::check_list`, such as a repeated id, is refused, and 
 with one counts as corrupt). A file from a newer Zeal, with a `schema_version` above this
 one's, is not read at all: `SettingsStore::open` fails with `SettingsError::Newer`, the startup
 dialog says so, and the file stays as it is, so going back to an older Zeal never resets the
-node list. Unknown top-level keys are ignored, so the `public` section
+node list. This build writes its own version whatever it loaded, so the version rises whenever
+a save may hold a value an older Zeal cannot parse: 4 for the release and picked-file programs,
+5 for the health port every node gets. Before that first save, `SettingsStore::open` keeps a
+file of an older version as it was, as `launcher.json.v<version>` (replacing a copy from an
+earlier upgrade from that version), for going back to a Zeal that cannot read the new one
+([TROUBLESHOOTING.md](TROUBLESHOOTING.md#going-back-to-an-older-zeal)). Unknown top-level keys are ignored, so the `public` section
 of a development build's file still loads and is dropped by the next save. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the

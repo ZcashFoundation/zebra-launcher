@@ -182,7 +182,9 @@ impl SettingsStore {
     /// network, data directory, start at launch and stop grace become the
     /// first node ([`NodeSpec::first`]), whose files stay where they are.
     /// A migrated file is written back; if the write fails the migrated
-    /// settings are still used and saved on the next update.
+    /// settings are still used and saved on the next update. Every file of an
+    /// older schema version is first kept as it was, as `launcher.json.v<version>`,
+    /// for going back to the Zeal that wrote it.
     ///
     /// A node saved before Zeal set its `network.cache_dir` gets a peer cache
     /// of its own, or keeps the value its `zebrad.toml` gives
@@ -423,7 +425,12 @@ fn load(
         return Err(SettingsError::Newer { path, found });
     }
     match parse(&bytes, paths, zebra_cache_dir) {
-        Ok(loaded) => Ok(loaded),
+        Ok(loaded) => {
+            if found < u64::from(Settings::SCHEMA_VERSION) {
+                keep_older(&path, found, &bytes);
+            }
+            Ok(loaded)
+        }
         Err(err) => {
             let backup = corrupt_path(&path);
             tracing::warn!(
@@ -487,6 +494,25 @@ fn corrupt_path(path: &std::path::Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".corrupt");
     PathBuf::from(name)
+}
+
+/// Keeps `bytes`, a file of the older schema version `found`, as `launcher.json.v<found>`
+/// before this build writes its own version over it: an older Zeal reads values this build
+/// adds as corrupt (and one from before [`SettingsError::Newer`] resets the node list), so
+/// going back to one needs the file as it was. A copy from an earlier upgrade from the same
+/// version is replaced. A copy that cannot be written is logged and the load goes on.
+fn keep_older(path: &Path, found: u64, bytes: &[u8]) {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".v{found}"));
+    let copy = PathBuf::from(name);
+    match fsutil::write_atomic(&copy, bytes) {
+        Ok(()) => tracing::info!(copy = %copy.display(), "kept the older launcher.json"),
+        Err(err) => tracing::warn!(
+            %err,
+            copy = %copy.display(),
+            "could not keep a copy of the older launcher.json"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -975,6 +1001,36 @@ mod tests {
             newer
         );
         assert!(!corrupt_path(&paths.settings_file()).exists());
+    }
+
+    /// A file of version 4, the last without the health port every node now gets: an older
+    /// Zeal cannot read the file once this build has saved its nodes, so it is kept as it was,
+    /// as `launcher.json.v4`. A file of this build's version gets no copy.
+    #[tokio::test]
+    async fn a_launcher_json_from_an_older_zeal_is_kept_before_it_is_written_over() {
+        let (_dir, paths) = paths();
+        let mut node = NodeSpec::first(Network::Mainnet);
+        node.ports.retain(|port| port.role != PortRole::Health);
+        let older =
+            serde_json::json!({ "schema_version": 4, "first_run_done": true, "nodes": [node] })
+                .to_string();
+        version_2_install(&paths, &older, None);
+        let store = SettingsStore::open(&paths).expect("open");
+        let copy = paths.config_dir().join("launcher.json.v4");
+        assert_eq!(fs::read_to_string(&copy).expect("the copy"), older);
+        timeout(T, store.save_nodes(vec![NodeSpec::first(Network::Mainnet)]))
+            .await
+            .expect("in time")
+            .expect("save");
+        drop(store);
+        SettingsStore::open(&paths).expect("reopen");
+        let copies = fs::read_dir(paths.config_dir())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy().starts_with("launcher.json.v"))
+            .count();
+        assert_eq!(copies, 1, "only the older file is kept");
+        assert_eq!(fs::read_to_string(&copy).expect("the copy"), older);
     }
 
     #[tokio::test]

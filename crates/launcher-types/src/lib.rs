@@ -583,7 +583,8 @@ pub struct Settings {
     /// `first_run_done` and are migrated when loaded (see
     /// [`Settings::first_run_done`]); files older than version 3 ran a single
     /// node, whose settings become the first node of the node list. Version 4
-    /// added the release and picked-file programs ([`NodeProgram`]). A file
+    /// added the release and picked-file programs ([`NodeProgram`]), version 5
+    /// the health port ([`PortRole::Health`]), which every node gets. A file
     /// newer than this build's version is not read.
     pub schema_version: u32,
     /// How launcher updates are handled.
@@ -607,7 +608,7 @@ pub struct Settings {
 
 impl Settings {
     /// The current [`Settings::schema_version`].
-    pub const SCHEMA_VERSION: u32 = 4;
+    pub const SCHEMA_VERSION: u32 = 5;
 }
 
 /// The stop grace period a node gets unless the user sets another, in seconds.

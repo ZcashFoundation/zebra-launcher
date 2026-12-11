@@ -129,6 +129,16 @@ report the channel and launcher version rather than looking for a proxy or
 connectivity fix. Development builds use small fallback resources until the
 `zebra-docs` artifact is generated.
 
+## Going back to an older Zeal
+
+A Zeal refuses a `launcher.json` written by a newer one and leaves it as it is; the error
+names the file. A Zeal from before that check moves a file it cannot read to
+`launcher.json.corrupt` instead and starts again with one node. Before a newer Zeal first writes over the file, it
+keeps it as it was next to it, as `launcher.json.v<version>` (`launcher.json.v4` for the
+last Zeal without health ports). To go back: quit Zeal, move `launcher.json` aside, rename the
+copy to `launcher.json`, and open the older Zeal. Nodes added after the upgrade are not in the
+copy; their data folders stay where they are.
+
 ## Blank window on Linux
 
 Some GPU drivers (often NVIDIA, or VMs) leave the WebKitGTK window blank. Start the
