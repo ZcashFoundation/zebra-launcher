@@ -1441,7 +1441,7 @@ pub fn App() -> impl IntoView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use launcher_types::NodeStats;
 
     use super::*;
@@ -2031,7 +2031,7 @@ mod tests {
     }
 
     /// Makes [`TestTasks`] the executor, and drops what an earlier test on this thread left.
-    fn test_tasks() {
+    pub(crate) fn test_tasks() {
         // `Err`: another test set it already, and every test sets this one.
         let _ = any_spawner::Executor::init_custom_executor(TestTasks);
         drop(TASKS.take());
@@ -2040,7 +2040,7 @@ mod tests {
     /// Polls each of this thread's tasks a few times (an effect runs on the poll after the
     /// change that woke it; its first run on its first poll) and returns how many are left:
     /// an effect's task ends once the effect is disposed of.
-    fn run_tasks() -> usize {
+    pub(crate) fn run_tasks() -> usize {
         use std::task::{Context, Waker};
 
         let mut context = Context::from_waker(Waker::noop());

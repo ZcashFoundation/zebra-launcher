@@ -104,8 +104,9 @@ pub fn ports_line(ports: &[NodePort]) -> String {
         .join(" · ")
 }
 
-/// A kind starts with its own program and no pruning, and the suggested ports follow the
-/// kind and the network.
+/// Another kind starts with its own program and no pruning, and the ports suggested for
+/// another kind or network replace the edited ones. A click on the kind or network picked
+/// already sets it again, and keeps what was picked.
 fn follow_kind(
     kind: RwSignal<NodeKind>,
     network: RwSignal<Network>,
@@ -113,14 +114,16 @@ fn follow_kind(
     prune: RwSignal<bool>,
     edited_ports: RwSignal<Option<Vec<NodePort>>>,
 ) {
-    Effect::new(move |_| {
-        let kind = kind.get();
-        choice.start_over(kind);
-        prune.set(false);
-    });
-    Effect::new(move |_| {
-        let _ = (kind.get(), network.get());
-        edited_ports.set(None);
+    Effect::new(move |previous: Option<(NodeKind, Network)>| {
+        let now = (kind.get(), network.get());
+        if let Some(previous) = previous.filter(|previous| *previous != now) {
+            if previous.0 != now.0 {
+                choice.start_over(now.0);
+                prune.set(false);
+            }
+            edited_ports.set(None);
+        }
+        now
     });
 }
 
@@ -165,6 +168,8 @@ pub fn AddNode(
             kind.set(NodeKind::Zebrad);
             network.set(state.network.get_untracked());
             name_edited.set(false);
+            edited_ports.set(None);
+            prune.set(false);
             chosen_dir.set(None);
             error.set(None);
         }
@@ -704,6 +709,7 @@ mod tests {
     use launcher_types::{NodeProgram, PortRole};
 
     use super::*;
+    use crate::app::tests::{run_tasks, test_tasks};
 
     #[test]
     fn ports_read_as_one_line() {
@@ -760,6 +766,45 @@ mod tests {
             None,
             "Testnet next to Mainnet"
         );
+    }
+
+    #[test]
+    fn a_click_on_the_kind_or_network_picked_keeps_what_was_picked() {
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let kind = RwSignal::new(NodeKind::Zebrad);
+            let network = RwSignal::new(Network::Testnet);
+            let choice = ProgramChoice::new();
+            let (prune, edited_ports) = (RwSignal::new(false), RwSignal::new(None));
+            follow_kind(kind, network, choice, prune, edited_ports);
+            run_tasks();
+            choice.show(&NodeProgram::BundledNightly);
+            prune.set(true);
+            let ports = node_ports(NodeKind::Zebrad, Network::Testnet, &[18_233]);
+            edited_ports.set(Some(ports.clone()));
+            // The kind cards and the network buttons set what they show, picked or not.
+            kind.set(NodeKind::Zebrad);
+            network.set(Network::Testnet);
+            run_tasks();
+            let nightly = Ok(NodeProgram::BundledNightly);
+            assert_eq!(choice.program(NodeKind::Zebrad), nightly);
+            assert!(prune.get_untracked());
+            assert_eq!(edited_ports.get_untracked(), Some(ports));
+            // Another network has ports of its own.
+            network.set(Network::Mainnet);
+            run_tasks();
+            assert_eq!(edited_ports.get_untracked(), None);
+            assert_eq!(choice.program(NodeKind::Zebrad), nightly);
+            // Another kind starts over. (Natively, only Zebra's start needs no window.)
+            let zakura = RwSignal::new(NodeKind::Zakura);
+            follow_kind(zakura, network, choice, prune, edited_ports);
+            run_tasks();
+            zakura.set(NodeKind::Zebrad);
+            run_tasks();
+            assert_eq!(choice.program(NodeKind::Zebrad), Ok(NodeProgram::Bundled));
+            assert!(!prune.get_untracked());
+        });
     }
 
     #[test]
