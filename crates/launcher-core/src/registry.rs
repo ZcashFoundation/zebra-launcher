@@ -504,6 +504,18 @@ impl NodeHandle {
         None
     }
 
+    /// Before a config apply restarts the node, which goes through its supervisor and not
+    /// [`Self::start`]: while it runs, gives the supervisor the node's program, so the restart
+    /// runs the one saved since it started, a release downloaded first. One that cannot be had
+    /// is the error, and the supervisor keeps the program it runs. The caller holds the node's
+    /// start permit.
+    pub async fn program_for_restart(&self) -> Result<(), StartError> {
+        if !self.supervisor.status().phase.is_active() {
+            return Ok(());
+        }
+        self.set_program(true).await
+    }
+
     /// zebrad runs or will without the user: its phase is active
     /// ([`Phase::is_active`]), or it is stopping on the way to a start, which
     /// holds a start permit ([`NodeGates::start_in_flight`]): a restart, a

@@ -276,7 +276,10 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 /// answers, or at most `START_REPLY_WAIT` (30 s) with zebrad still starting:
 /// both are `applied`. Any other start failure keeps the new file (zebrad got
 /// past loading it): the outcome is `not_started`, and the status shows the
-/// rest. Rejections leave the file unchanged.
+/// rest. Rejections leave the file unchanged. A running node's program saved since it started
+/// is given to its supervisor first ([`launcher_core::registry::NodeHandle::program_for_restart`]), so the restart runs
+/// it: one that cannot be had (a release that does not download) refuses the save (error
+/// `busy`).
 #[tauri::command]
 pub async fn apply_config(
     state: State<'_, AppState>,
@@ -308,6 +311,13 @@ pub async fn apply_config(
         )
     })?;
 
+    // The restart runs a program saved while the node ran, or nothing is written.
+    on_node(&node, handle.program_for_restart())
+        .await
+        .map_err(|err| {
+            let why = format!("the node's program is not ready, so nothing was saved: {err}");
+            apply_error(ApplyErrorKind::Busy, why)
+        })?;
     let keys = handle.managed_keys();
     on_node(
         &node,

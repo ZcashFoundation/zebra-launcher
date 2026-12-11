@@ -5,7 +5,8 @@
 //! cleanup; `window` over random lists; and the registry's
 //! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
 //! a stop, not spawned again when the program changed since but downloaded again by a start,
-//! kept running when a restart's release cannot be had, removed with its release, and retiring
+//! kept running when a restart's release cannot be had, given the release saved while it ran
+//! before a config apply's restart, removed with its release, and retiring
 //! it at their end of support. Linux only, as releases are. The server plays Zakura's v1.9.1
 //! from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key, whose
 //! program runs fake-zebrad, or from a folder beside it whose program does not.
@@ -787,6 +788,50 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("restarted on v1.9.1");
     assert_eq!(node.supervisor.status().program, Some(on_release()));
+    within(registry.shutdown()).await;
+}
+
+/// M4 review: a config apply restarts the node through its supervisor, which ran the program it
+/// had, so a release saved while the node ran was not taken, and between the apply's stop and
+/// start the old release was no node's, for cleanup to delete. The apply now gives the
+/// supervisor the saved program first, as the app's `apply_config` does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_apply_restarts_into_the_release_saved_while_the_node_ran() {
+    let (addr, _) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    // A picked Zakura program first: fake-zebrad, named so it answers as zakurad.
+    let picked = root.path().join("zakurad");
+    std::os::unix::fs::symlink(fake_zebrad(), &picked).expect("linked");
+    let file = NodeProgram::File {
+        path: picked.display().to_string(),
+    };
+    let to = |program| NodeUpdate {
+        program: Some(program),
+        ..NodeUpdate::default()
+    };
+    within(registry.update(&node.id, to(file.clone())))
+        .await
+        .expect("a Zakura program");
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    assert_eq!(node.supervisor.status().program, Some(file));
+    within(registry.update(&node.id, to(on_release())))
+        .await
+        .expect("taken at the next start");
+
+    within(node.program_for_restart())
+        .await
+        .expect("downloaded");
+    within(node.supervisor.restart()).await.expect("restarted");
+    assert_eq!(node.supervisor.status().program, Some(on_release()));
+    let log = within(node.supervisor.history_since(0)).await.expect("log");
+    assert!(
+        contains(&log, "fake zakurad v1.9.1 runs"),
+        "the release ran"
+    );
     within(registry.shutdown()).await;
 }
 
