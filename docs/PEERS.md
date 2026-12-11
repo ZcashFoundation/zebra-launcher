@@ -22,7 +22,9 @@ outbound apart:
 
 - A run's first list counts no joins: those peers came before Zeal looked.
 - A failed poll keeps the last list. After three failures in a row the counts are marked stale
-  and the list is dropped, and the next good list again counts no joins.
+  and the list is dropped, and the next good list again counts no joins. The Dashboard then
+  shows the failure's kind (a timeout, an RPC error code, an answer too large) instead of the
+  list.
 - A node that stops, restarts or is removed drops its list without counting departures.
 
 ## What `getpeerinfo` lists
@@ -49,5 +51,6 @@ Answers are checked before they are kept. An address must parse as `ip:port` or
 `[ip]:port`; an IPv4-mapped IPv6 address becomes the IPv4 one, and an unspecified address or
 port 0 is left out and counted. A user agent is mapped to printable ASCII, anything else
 becoming `?` (so bidi overrides and zero-width characters cannot disguise it), then cut to
-256 bytes. A connection state other than zebrad's (`connected`, `never_connected`, `failed`,
+256 bytes. How many entries were left out, whether the node listed more than the 1,000 peers
+kept, and the last poll's failure are kept with the counts. A connection state other than zebrad's (`connected`, `never_connected`, `failed`,
 `connecting`, or `responded` and `attempt_pending`) reads `other`.

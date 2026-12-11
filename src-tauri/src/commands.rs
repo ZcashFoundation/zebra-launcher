@@ -351,7 +351,8 @@ pub async fn set_settings(
 
 /// The node's latest peer list from PeerWatch, which asks each Running node
 /// once a minute (`getpeerinfo`): this asks the node nothing. `None` while the
-/// node is not running and before its run's first list.
+/// node is not running and before its run's first list; an error naming the
+/// failure's kind once 3 polls in a row failed.
 #[tauri::command]
 pub async fn get_node_peers(
     state: State<'_, AppState>,

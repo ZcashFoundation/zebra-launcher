@@ -225,6 +225,9 @@ impl FakeNode {
             joined,
             left,
             stale: false,
+            dropped: 0,
+            truncated: false,
+            problem: None,
         };
         self.peer_samples
             .send_replace(Arc::new([(id, sample)].into()));

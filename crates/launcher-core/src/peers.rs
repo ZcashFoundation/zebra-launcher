@@ -85,6 +85,13 @@ pub struct PeerSample {
     pub left: [u32; 2],
     /// The last [`STALE_AFTER`] polls failed: the counts are old, and the list is dropped.
     pub stale: bool,
+    /// The list's entries left out for an unusable address.
+    pub dropped: u32,
+    /// The node listed more than the 1,000 peers kept.
+    pub truncated: bool,
+    /// The last poll's failure; `None` once a poll succeeds. A panic while reading the answer
+    /// counts as [`RpcProblemKind::Invalid`].
+    pub problem: Option<RpcProblemKind>,
 }
 
 /// Every Running node's sample.
@@ -92,14 +99,22 @@ pub type Samples = Arc<BTreeMap<NodeId, PeerSample>>;
 
 /// What PeerWatch is asked.
 enum PeersCmd {
-    /// The node's latest list.
-    NodePeers(NodeId, oneshot::Sender<Option<Vec<PeerInfo>>>),
+    /// The node's latest list, or once it is stale the last poll's failure.
+    NodePeers(NodeId, oneshot::Sender<Answer>),
 }
 
-/// PeerWatch did not answer in time.
+type Answer = Result<Option<Vec<PeerInfo>>, RpcProblemKind>;
+
+/// Why PeerWatch gives no list.
 #[derive(Debug, thiserror::Error)]
-#[error("the peer watch did not answer within 5 s")]
-pub struct NoAnswer;
+pub enum PeersError {
+    /// PeerWatch did not answer in time.
+    #[error("the peer watch did not answer within 5 s")]
+    NoAnswer,
+    /// The node's last [`STALE_AFTER`] polls failed, the newest of them this way.
+    #[error("getpeerinfo failed 3 times in a row ({0:?})")]
+    Failing(RpcProblemKind),
+}
 
 /// PeerWatch's samples and commands. Cheap to clone; the task stops when every receiver of the
 /// samples is gone.
@@ -112,8 +127,9 @@ pub struct PeerWatchHandle {
 
 impl PeerWatchHandle {
     /// `node`'s latest list of connected peers, sorted by address, without asking the node:
-    /// `None` while it is not Running, before its run's first good poll, and once it is stale.
-    pub async fn node_peers(&self, node: &NodeId) -> Result<Option<Vec<PeerInfo>>, NoAnswer> {
+    /// `None` while it is not Running and before its run's first good poll, and
+    /// [`PeersError::Failing`] once it is stale.
+    pub async fn node_peers(&self, node: &NodeId) -> Result<Option<Vec<PeerInfo>>, PeersError> {
         let (reply, answer) = oneshot::channel();
         let ask = async {
             let cmd = PeersCmd::NodePeers(node.clone(), reply);
@@ -121,7 +137,8 @@ impl PeerWatchHandle {
             answer.await.ok()
         };
         let answered = tokio::time::timeout(ANSWER_WITHIN, ask).await;
-        answered.ok().flatten().ok_or(NoAnswer)
+        let answer = answered.ok().flatten().ok_or(PeersError::NoAnswer)?;
+        answer.map_err(PeersError::Failing)
     }
 }
 
@@ -268,13 +285,14 @@ impl Actor<'_> {
         }
         let read = match answer {
             Some(Ok(list)) => panics::catch_expected(AssertUnwindSafe(|| {
-                let (list, dropped) = validate(list.items);
-                peers.good(list, SystemTime::now());
+                let (items, dropped) = validate(list.items);
+                peers.good(items, SystemTime::now());
+                (peers.dropped, peers.truncated) = (dropped, list.truncated);
                 dropped
             })),
             Some(Err(kind)) => {
                 tracing::debug!(%node, ?kind, "asking a node for its peers failed");
-                peers.failed();
+                peers.failed(kind);
                 return;
             }
             None => Err(String::new()),
@@ -284,7 +302,7 @@ impl Actor<'_> {
             Ok(dropped) => tracing::debug!(%node, dropped, "left out peers with no usable address"),
             Err(_) => {
                 tracing::warn!(%node, "reading a node's peers panicked");
-                peers.failed();
+                peers.failed(RpcProblemKind::Invalid);
             }
         }
     }
@@ -292,9 +310,12 @@ impl Actor<'_> {
     /// Answers `cmd` from the members' current runs.
     fn answer(&mut self, PeersCmd::NodePeers(node, reply): PeersCmd) {
         self.reconcile();
-        let list = self.nodes.get(&node).and_then(|(_, _, peers)| peers.list());
+        let answer = self
+            .nodes
+            .get(&node)
+            .map_or(Ok(None), |(_, _, peers)| peers.list());
         // The caller may have stopped waiting.
-        let _ = reply.send(list);
+        let _ = reply.send(answer);
     }
 
     /// Publishes every watched node's sample; receivers hear of it when one changed.
@@ -353,6 +374,11 @@ struct RunPeers {
     last: Option<(SystemTime, u16, u16)>,
     joined: [u32; 2],
     left: [u32; 2],
+    /// The last good list's [`PeerSample::dropped`] and [`PeerSample::truncated`].
+    dropped: u32,
+    truncated: bool,
+    /// [`PeerSample::problem`].
+    problem: Option<RpcProblemKind>,
 }
 
 impl RunPeers {
@@ -392,20 +418,28 @@ impl RunPeers {
         self.last = Some((at, size(inbound), size(outbound)));
         self.list = Some(list);
         self.failures = 0;
+        self.problem = None;
     }
 
-    /// Takes a failed poll: after [`STALE_AFTER`] in a row the counts are stale, and the list is
-    /// dropped without counting departures.
-    fn failed(&mut self) {
+    /// Takes a poll that failed with `kind`: after [`STALE_AFTER`] in a row the counts are stale,
+    /// and the list is dropped without counting departures.
+    fn failed(&mut self, kind: RpcProblemKind) {
         self.failures = self.failures.saturating_add(1);
+        self.problem = Some(kind);
         if self.failures >= STALE_AFTER {
             self.list = None;
         }
     }
 
-    fn list(&self) -> Option<Vec<PeerInfo>> {
-        let list = self.list.as_ref()?;
-        Some(list.iter().map(|(_, peer)| peer.clone()).collect())
+    /// The last good list, or once it is stale the last failure.
+    fn list(&self) -> Answer {
+        match self.problem.filter(|_| self.failures >= STALE_AFTER) {
+            Some(kind) => Err(kind),
+            None => Ok(self
+                .list
+                .as_ref()
+                .map(|list| list.iter().map(|(_, peer)| peer.clone()).collect())),
+        }
     }
 
     /// The sample: `None` before the run's first good list.
@@ -420,6 +454,9 @@ impl RunPeers {
             joined: self.joined,
             left: self.left,
             stale: self.failures >= STALE_AFTER,
+            dropped: self.dropped,
+            truncated: self.truncated,
+            problem: self.problem,
         })
     }
 }
@@ -501,6 +538,26 @@ mod tests {
             .expect("a getpeerinfo entry")
     }
 
+    /// An actor watching `node`'s run 1 of serial 1, publishing on `out`.
+    fn actor<'a>(
+        out: &'a watch::Sender<Samples>,
+        cmds: &'a mut mpsc::Receiver<PeersCmd>,
+        node: &NodeId,
+    ) -> Actor<'a> {
+        let client = RpcClient::new(SocketAddr::from(([127, 0, 0, 1], 1)), Default::default());
+        let peers = (client, Instant::now(), RunPeers::new(1, 1));
+        Actor {
+            members: watch::channel(Vec::new()).1,
+            phases: watch::channel(Vec::new()).1,
+            config: PeerWatchConfig::default(),
+            out,
+            cmds,
+            nodes: [(node.clone(), peers)].into(),
+            busy: BTreeSet::new(),
+            calls: JoinSet::new(),
+        }
+    }
+
     #[test]
     fn answers_keep_usable_addresses_and_printable_agents() {
         let wide = format!("{}\u{1F600}tail", "a".repeat(254));
@@ -524,6 +581,38 @@ mod tests {
         // The 4-byte character across byte 256 is one `?`, and the cut keeps 256 bytes.
         let cut = format!("{}?t", "a".repeat(254));
         assert_eq!(agents, [Some(cut.as_str()), Some("/Zebra?:7.3.0?/")]);
+    }
+
+    #[test]
+    fn a_poll_keeps_what_it_left_out_and_how_it_failed() {
+        let (out, _samples) = watch::channel(Samples::default());
+        let (_cmds, mut cmds) = mpsc::channel(1);
+        let node = NodeId::new("a").expect("a valid id");
+        let mut actor = actor(&out, &mut cmds, &node);
+        let polled = |answer| Polled {
+            node: node.clone(),
+            run: (1, 1),
+            answer,
+        };
+        let items = vec![
+            peer("192.0.2.1:8233", true, ""),
+            peer("192.0.2.2:0", true, ""),
+        ];
+        let list = Bounded {
+            items,
+            truncated: true,
+        };
+        actor.take(polled(Some(Ok(list))));
+        actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
+        let sample = |actor: &Actor| actor.nodes[&node].2.sample().expect("a good list came");
+        let found = |sample: PeerSample| (sample.dropped, sample.truncated, sample.problem);
+        assert_eq!(
+            found(sample(&actor)),
+            (1, true, Some(RpcProblemKind::Timeout))
+        );
+        // A poll that panicked counts as an answer Zeal could not read.
+        actor.take(polled(None));
+        assert_eq!(sample(&actor).problem, Some(RpcProblemKind::Invalid));
     }
 
     #[test]
@@ -573,15 +662,19 @@ mod tests {
         let sample = run.sample().expect("a good list came");
         assert_eq!((sample.inbound, sample.outbound), (1, 2));
 
-        // Two failures keep the list; the third drops it, and the next list counts nothing.
-        run.failed();
-        run.failed();
-        assert!(run.list().is_some());
-        run.failed();
-        assert_eq!(run.list(), None);
+        // Two failures keep the list; the third drops it and answers the failure instead, and
+        // the next list counts nothing and clears it.
+        run.failed(RpcProblemKind::Timeout);
+        run.failed(RpcProblemKind::Rpc(-32601));
+        assert!(matches!(run.list(), Ok(Some(_))));
+        run.failed(RpcProblemKind::TooLarge);
+        assert_eq!(run.list(), Err(RpcProblemKind::TooLarge));
         assert_eq!(counts(&run), ([1, 1], [1, 0], true));
+        let problem = run.sample().and_then(|sample| sample.problem);
+        assert_eq!(problem, Some(RpcProblemKind::TooLarge));
         run.good(list(&[(5, true)]), at);
         assert_eq!(counts(&run), ([1, 1], [1, 0], false));
+        assert_eq!(run.sample().and_then(|sample| sample.problem), None);
 
         // A new run, or the node added again, starts over without departures.
         assert!(!run.follow(1, 1));
@@ -590,6 +683,6 @@ mod tests {
         run.good(list(&[(6, false)]), at);
         assert_eq!(counts(&run), ([0, 0], [0, 0], false));
         assert!(run.follow(2, 2));
-        assert_eq!(run.list(), None);
+        assert_eq!(run.list(), Ok(None));
     }
 }
