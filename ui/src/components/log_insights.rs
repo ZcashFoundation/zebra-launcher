@@ -138,7 +138,7 @@ pub fn LogActivityChart() -> impl IntoView {
             .insights
             .with(|insights| insights.activity(now))
     });
-    // Named again only when a minute changes, not on the 1 s clock.
+    // Named again only when the counts change, not on a clock tick that leaves them equal.
     let data = Memo::new(move |_| buckets.with(|buckets| log_columns(buckets, local_hhmm)));
     view! {
         <ColumnChart
