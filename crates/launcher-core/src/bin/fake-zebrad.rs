@@ -59,7 +59,7 @@
 //! canned values in zebrad's shapes (see [`canned`]: supply and value pools,
 //! network upgrades, eight peers with user agents and ping times),
 //! `getblockhash` with a hash derived from the height up to its tip
-//! (`fake/chain.rs`, which fake-zingod shares) and zebrad's `-8` above it,
+//! (`fake/chain.rs`) and zebrad's `-8` above it,
 //! `fakegetcallcounts` with the number of calls per method so far, and
 //! `-32601` to anything else.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`

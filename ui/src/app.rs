@@ -16,13 +16,11 @@ use crate::{
         add_node::AddNode,
         herd_header::HerdHeader,
         nav::Nav,
-        public_services::PublicBanner,
         sidebar::Sidebar,
         stale_banner::StaleBanner,
         status_strip::StatusStrip,
         updates::{HealthFailureBanner, UpdateBanner},
     },
-    explorer::Explorer,
     health::{machine_history, memory_carrier},
     insights::{
         RunEvent,
@@ -45,14 +43,13 @@ use crate::{
     update_text::update_needs_attention,
 };
 
-/// The pages: the seven of the tab bar, and the overview and a node's settings of a launcher
+/// The pages: the six of the tab bar, and the overview and a node's settings of a launcher
 /// that runs several nodes, which the sidebar and the node header show instead of the tab bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Overview,
     Dashboard,
     Logs,
-    Explorer,
     Grafana,
     Configure,
     Docs,
@@ -89,10 +86,9 @@ impl Badge {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Dashboard,
         Tab::Logs,
-        Tab::Explorer,
         Tab::Grafana,
         Tab::Configure,
         Tab::Docs,
@@ -102,10 +98,9 @@ impl Tab {
     /// The pages about the selected node, as opposed to the overview and the launcher's own.
     /// Node settings has a tab in the node header of several nodes only: with one node,
     /// Settings holds what it would.
-    pub const NODE: [Tab; 6] = [
+    pub const NODE: [Tab; 5] = [
         Tab::Dashboard,
         Tab::Logs,
-        Tab::Explorer,
         Tab::Configure,
         Tab::Docs,
         Tab::NodeSettings,
@@ -120,7 +115,6 @@ impl Tab {
             Tab::Overview => "Overview",
             Tab::Dashboard => "Dashboard",
             Tab::Logs => "Logs",
-            Tab::Explorer => "Explorer",
             Tab::Grafana => "Grafana",
             Tab::Configure => "Configure",
             Tab::Docs => "Docs",
@@ -129,7 +123,7 @@ impl Tab {
         }
     }
 
-    /// The tab's position, 1 to 7: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
+    /// The tab's position, 1 to 6: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
     pub fn number(self) -> usize {
         Tab::ALL.iter().position(|tab| *tab == self).unwrap_or(0) + 1
     }
@@ -148,7 +142,6 @@ impl Tab {
             Tab::Overview => "overview",
             Tab::Dashboard => "dashboard",
             Tab::Logs => "logs",
-            Tab::Explorer => "explorer",
             Tab::Grafana => "grafana",
             Tab::Configure => "configure",
             Tab::Docs => "docs",
@@ -167,8 +160,8 @@ impl Tab {
         format!("page-{}", self.slug())
     }
 
-    /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `7`, or the
-    /// layout-independent `Digit1` to `Digit7`. The caller checks the modifier.
+    /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `6`, or the
+    /// layout-independent `Digit1` to `Digit6`. The caller checks the modifier.
     pub fn from_shortcut(key: &str, code: &str) -> Option<Tab> {
         let digit = if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             key
@@ -199,7 +192,6 @@ impl Tab {
             }
             Tab::Overview
             | Tab::Dashboard
-            | Tab::Explorer
             | Tab::Grafana
             | Tab::Configure
             | Tab::Docs
@@ -694,7 +686,6 @@ pub fn App() -> impl IntoView {
         herds: RwSignal::new(Vec::new()),
     };
     provide_context(state);
-    crate::public_state::PublicContext::provide();
     theme::init(&state);
 
     set_interval(move || state.now.set(clock::now()), Duration::from_secs(1));
@@ -877,7 +868,7 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Ctrl (or Cmd) + 1..7 switch tabs. The modifier keeps the shortcut out of the way of typing,
+    // Ctrl (or Cmd) + 1..6 switch tabs. The modifier keeps the shortcut out of the way of typing,
     // so it works while an input has focus too; a handler that already claimed the key wins.
     let shortcuts = window_event_listener(ev::keydown, move |event| {
         if event.default_prevented() || !(event.ctrl_key() || event.meta_key()) || event.alt_key() {
@@ -989,7 +980,6 @@ pub fn App() -> impl IntoView {
                 <StaleBanner />
                 <UpdateBanner />
                 <HealthFailureBanner />
-                <PublicBanner />
                 {move || {
                     state
                         .backend_error
@@ -1036,15 +1026,6 @@ pub fn App() -> impl IntoView {
                     hidden=hidden(Tab::Logs)
                 >
                     <Logs />
-                </section>
-                <section
-                    class="page page-explorer"
-                    role="tabpanel"
-                    id=Tab::Explorer.page_id()
-                    aria-labelledby=Tab::Explorer.button_id()
-                    hidden=hidden(Tab::Explorer)
-                >
-                    <Explorer />
                 </section>
                 <section
                     class="page page-grafana"
@@ -1204,22 +1185,22 @@ mod tests {
     #[test]
     fn tabs_are_numbered_in_order() {
         assert_eq!(Tab::Dashboard.number(), 1);
-        assert_eq!(Tab::Explorer.number(), 3);
-        assert_eq!(Tab::Docs.number(), 6);
-        assert_eq!(Tab::Settings.number(), 7);
+        assert_eq!(Tab::Grafana.number(), 3);
+        assert_eq!(Tab::Docs.number(), 5);
+        assert_eq!(Tab::Settings.number(), 6);
     }
 
     #[test]
     fn steps_wrap_around_the_tab_bar() {
         assert_eq!(Tab::Dashboard.step(1), Tab::Logs);
-        assert_eq!(Tab::Grafana.step(-1), Tab::Explorer);
+        assert_eq!(Tab::Grafana.step(-1), Tab::Logs);
         assert_eq!(Tab::Docs.step(1), Tab::Settings);
         // Past either end, the bar wraps.
         assert_eq!(Tab::Settings.step(1), Tab::Dashboard);
         assert_eq!(Tab::Dashboard.step(-1), Tab::Settings);
         assert_eq!(Tab::Logs.step(0), Tab::Logs);
-        assert_eq!(Tab::Logs.step(7), Tab::Logs);
-        assert_eq!(Tab::Logs.step(-8), Tab::Dashboard);
+        assert_eq!(Tab::Logs.step(6), Tab::Logs);
+        assert_eq!(Tab::Logs.step(-7), Tab::Dashboard);
     }
 
     #[test]
@@ -1238,13 +1219,13 @@ mod tests {
     #[test]
     fn shortcuts_map_digits_to_tabs() {
         assert_eq!(Tab::from_shortcut("1", "Digit1"), Some(Tab::Dashboard));
-        assert_eq!(Tab::from_shortcut("3", "Digit3"), Some(Tab::Explorer));
-        assert_eq!(Tab::from_shortcut("6", "Digit6"), Some(Tab::Docs));
-        assert_eq!(Tab::from_shortcut("7", "Digit7"), Some(Tab::Settings));
+        assert_eq!(Tab::from_shortcut("3", "Digit3"), Some(Tab::Grafana));
+        assert_eq!(Tab::from_shortcut("5", "Digit5"), Some(Tab::Docs));
+        assert_eq!(Tab::from_shortcut("6", "Digit6"), Some(Tab::Settings));
         // Layouts where Ctrl changes the key: the code still names the digit.
         assert_eq!(Tab::from_shortcut("&", "Digit1"), Some(Tab::Dashboard));
         assert_eq!(Tab::from_shortcut("0", "Digit0"), None);
-        assert_eq!(Tab::from_shortcut("8", "Digit8"), None);
+        assert_eq!(Tab::from_shortcut("7", "Digit7"), None);
         assert_eq!(Tab::from_shortcut("a", "KeyA"), None);
         assert_eq!(Tab::from_shortcut("Enter", "Enter"), None);
         assert_eq!(Tab::from_shortcut("1", "Numpad1"), Some(Tab::Dashboard));

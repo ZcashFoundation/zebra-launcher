@@ -487,10 +487,6 @@ impl<'a> Facts<'a> {
                     Action::ShowInLogs(log_filter(detail, "zebrad")),
                 ]
             }
-            // zingod's classes: a node never ends with them.
-            ExitClass::DiskFull | ExitClass::IndexBroken => {
-                vec![Action::ShowInLogs(log_filter(detail, "Error:"))]
-            }
             ExitClass::Crash => vec![
                 Action::Start,
                 Action::ShowInLogs(log_filter(detail, "panicked")),
@@ -1288,7 +1284,6 @@ mod tests {
             started_at: Some(t(0)),
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: "127.0.0.1:9999".parse().ok(),
-            lightwalletd_addr: None,
             last_exit: None,
             stale: None,
             stop_is_graceful: true,

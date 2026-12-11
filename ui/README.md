@@ -186,89 +186,13 @@ every node command and event carries a node's id, and the mock's zebrad below is
     lost touch with the network, or they disagree about the rules";
   - `otherchain`: Zakura · Mainnet catches up on another chain: "… is on another chain while
     it catches up: another network or a damaged database" (a problem).
-- the Explorer (Ctrl/Cmd+3, or Ctrl+K, Cmd+K on macOS, for its search): as in the backend it
-  serves the first node, the mock's own zebrad, over a synthetic chain from explorer-model,
-  answered with the backend's own page builders, and the dashboard's best block, pools,
-  supply, difficulty and upgrades read the same chain. A Block page lists its transactions as
-  rows on a virtual list, with their kinds, pools and fees; a Transaction page shows where its
-  value went (V6) with its conservation line, the outputs its inputs spend, and a fee card;
-  links to blocks and transactions have hover cards. Amounts are in ZEC, or TAZ on Testnet;
-  the source line's toggles switch amounts to zatoshis and times to UTC or Unix seconds, and
-  Show RPC lists under each page the reads it took; the browser's localStorage keeps the
-  choices (`explorer.unit`, `explorer.time`, `explorer.rpc`). The default mock syncs, so the Explorer shows what the
-  node has and does not follow the tip. `?attip` puts zebrad at the tip near block 3,551,000
-  (past NU7, a block every 25 s), so Ironwood, the burn and the shielded budget show;
-  `?tip=<h>` does the same at height `h`. `?explorer=slow` makes every answer take 300 to
-  800 ms, `?explorer=empty` gives a chain of ten blocks, `?explorer=nobi` takes zebrad's
-  value-pool row from every seventh block, so that block and the next show their fees as
-  unknown and that block, of a size zebrad does not report, reads its rows one by one, and
-  `?explorer=big` gives every tenth block (heights ending in 0) 4,600 more
-  transactions, nearly 2 MB, whose rows the Block page reads one by one as they scroll into
-  view, their fees after them. Every synthetic transaction pays at least zebrad's
-  conventional fee but the first transparent payment of every hundredth block (heights
-  ending in 00), whose Transaction page shows "Paid less than zebrad's conventional fee".
-  With `?attip&explorer=big`, a transaction of block 3,550,670 spends from 17 earlier ones:
-  its page reads 16 and offers "Read them all".
-  The mock reads as the backend does (a small block whole, a
-  transaction's earlier ones, a coinbase's block) and remembers what it read as the backend's
-  cache would, so Show RPC lists the same reads, made-up times included, and "from memory"
-  the second time. `?rowsfail` (with `?explorer=big`) fails the first read of rows 25 to 49
-  of a big block, and of every fifth page after them, as when zebrad does not answer in time:
-  the table shows the failure until it scrolls back and the page reads. `?reorg` replaces the
-  main node's top two blocks about every 90 s at the tip (with
-  `?attip`), and the Explorer shows the banner. With `?herd` the other nodes' Explorer tabs
-  say that the Explorer reads only the node that was first when Zeal started: each node gets
-  its own in P6. The mock's zebrad runs on its node's network as it was when it started, as
-  zebrad does: change the network in Settings or Node settings while it runs and the Explorer
-  shows the "zebrad still runs on Mainnet" banner with no tip; restart the node and it shows a
-  Testnet chain, in TAZ with the unit toggle in the warning tone. `?firstrun` with Testnet
-  starts there.
-
-- the light client server (docs/PUBLIC-SERVICES.md), in Settings → Public services, with a card
-  on the dashboard and a banner on the node's pages. The mock runs launcher-herd's real rules
-  over fake facts, and moves the setup along after short delays as the backend would. Without a
-  flag nothing is set up: the switch starts the setup at the consent screen, and "Check my
-  connection" shows a public router address. `?public=…` starts in a state:
-  - `setup`: set up to the router forward, with Zebra still syncing (a warning on the endpoint
-    step); "I've done it: check" leads through the firewall, the certificate and the test on
-    this computer to Open;
-  - `serving`: open and reachable from outside (a connection 4 minutes ago), with the panel's
-    connections, certificate and this month's upload;
-  - `unconfirmed`: open, with no evidence from outside yet;
-  - `cgnat`: stopped at the network step, behind carrier-grade NAT;
-  - `expiring`: open, with a certificate that expires in 10 days and a failed renewal: the
-    header banner on the node's pages;
-  - `keychain`: open, with a keychain that will not delete the token: "Turn off and forget"
-    says the token may still be there;
-  - `consent`: open, with a consent an earlier Zeal asked for: paused, with the consent screen
-    to agree again.
-
-  With zingod as the backend, on a Testnet first node built from the `/status` answers
-  captured from zingod 1.1.0. The window shows Testnet, in the warning tone:
-  - `zingod-choose`: the consent screen with both servers; choosing zingod and agreeing
-    starts its index build at the Service step, whose checks list each line, and the setup
-    goes on while it builds;
-  - `zingod`: open and serving from zingod, with the Server card (version, state, heights,
-    index, memory and CPU, Open the log, Rebuild…), "Server software…" beside "Turn off and
-    forget…", whose box deletes zingod's index, and "zingod reads this node" in the zebrad
-    strip;
-  - one state for each row of docs/PUBLIC-SERVICES.md's failure table, with the panel's first
-    line and its buttons: `zingod-building` (block 1,204,331 of 4,612,019 with an ETA),
-    `zingod-building-early` (no target yet), `zingod-catchup` (syncing at the tip while
-    zebrad's mempool is off), `zingod-restarting`, `zingod-waiting` (for zebrad's tip),
-    `zingod-booting`, `zingod-nozebra` (paused), `zingod-unreachable`, `zingod-down`,
-    `zingod-behind`, `zingod-wallet` (a wrong answer to the wallet check), `zingod-stuck`
-    (Open the log), `zingod-backoff`, `zingod-crashloop` (Open the log, Try again),
-    `zingod-config` (Copy diagnostics), `zingod-cookie`,
-    `zingod-port`, `zingod-locked` and `zingod-folder` (Try again), `zingod-disk`,
-    `zingod-room` (switched to zingod without the room for its first build), `zingod-broken`
-    and `zingod-mismatch` (Rebuild…), `zingod-tooold` (paused), `zingod-untested`;
-  - `zingod-mainnet`: the consent screen on Mainnet, with zingod disabled: "being tested on
-    Testnet first";
-  - `zingod-absent`: the consent screen with no `zeal-zingod` bundled: "Linux only for now".
-
-  Try again brings a failed zingod back, Rebuild… builds the index again, and choosing Zebra's
-  built-in server under "Server software…" keeps the index with Delete beside it.
+- the chain: the default mock syncs and does not follow the tip. `?attip` puts zebrad at the
+  tip near block 3,551,000 (past NU7, a block every 25 s); `?tip=<h>` does the same at height
+  `h`. The dashboard's best block is the node's own, and its pools, supply, difficulty and
+  active upgrade come from a rough model of the chain at the node's height
+  (`src/mock/details.rs`).
+  The mock's zebrad runs on its node's network as it was when it started, as zebrad does, until
+  the node restarts.
 
 The flags are read from the query string once, when the page loads; the table at the top of
 [`src/mock.rs`](src/mock.rs) lists every one.
@@ -345,7 +269,6 @@ to the CSP when it serves the bundled assets.
 | `src/tauri.rs` | `#[wasm_bindgen]` externs to `window.__TAURI__`, JSON-compatible (de)serialization |
 | `src/api.rs` | One typed function per backend command or event, Tauri or mock; the node commands and events carry the node's id |
 | `src/mock.rs`, `src/mock/` | The fake backend for `trunk serve`; its values go through the same JSON round trip as Tauri payloads. `nodes.rs` is the node-scoped API and the node list's rules, `herd.rs` the light simulation of every node but the first, and `resources.rs` the resource samples, pure and tested natively |
-| `src/mock/explorer.rs`, `src/mock/explorer/` | The mock's block explorers: one synthetic chain per zebrad or Zakura node, answered with explorer-model's views, and the chain facts the mock's dashboard details read; `reads.rs` names each read as the backend's RPC call and remembers it as its cache would |
 | `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions, the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, and the first-run wizard |
 | `src/node_state.rs` | One node's state: what the backend reports about it and the histories and log analysis the UI keeps for it |
 | `src/node_summary.rs` | A node's state in a few words, for the sidebar and the overview. Pure, tested natively |
@@ -355,10 +278,6 @@ to the CSP when it serves the bundled assets.
 | `src/clock.rs` | The current time from JavaScript's `Date` (`SystemTime::now()` panics on wasm) |
 | `src/clipboard.rs` | Copying text to the system clipboard |
 | `src/format.rs` | Display helpers: numbers, durations, relative times, exit classes. Pure, tested natively |
-| `src/public_text.rs` | Every sentence of the light client server's screens, from the typed facts of its status. Pure, tested natively |
-| `src/public_state.rs` | The public services' status as a context: the `public_status` event and its snapshot |
-| `src/api/public.rs`, `src/mock/public.rs` | The public services' commands, to Tauri or to the mock, which runs launcher-herd's rules over fake facts |
-| `src/components/public_services.rs` | Settings → Public services (the switch, the setup with its consent screen, the status panel), the dashboard card and the header banner |
 | `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers, level and text filters. Pure, tested natively |
 | `src/insights.rs`, `src/insights/fields.rs` | Log analysis: sync stage, problems, startup milestones and activity counts folded from the log stream; tolerant readers for the fields of a zebrad line. Pure, tested natively |
 | `src/stats_history.rs` | The `NodeStats` samples since the launcher opened, for the dashboard's charts and rates. Pure, tested natively |
@@ -369,8 +288,6 @@ to the CSP when it serves the bundled assets.
 | `src/config_view.rs` | Helpers for the Configure page's file pane: changed lines, where a key is written, how far to scroll. Pure, tested natively |
 | `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
 | `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs` with several nodes, `settings.rs`) and the first-run wizard (`first_run.rs`) |
-| `src/explorer.rs`, `src/explorer/` | The Explorer tab: the shell (back and forward, the search box, the source line, the banner, the hover card) and the Chain, Block, Transaction and Search pages, with their shared parts, text (pure, tested natively), navigation history, per-node state, the unit, time and Show RPC choices (`prefs.rs`, kept in localStorage), the virtual list of a block's transactions (`virtual_list.rs`), a transaction's flow, V6 (`flow_diagram.rs`) and hover cards (`cards.rs`) |
-| `styles/explorer.css` | The Explorer's styles, with the `--pool-*` colour tokens from `styles.css` |
 
 The crate also compiles natively so `cargo clippy --workspace --all-targets` and
 `cargo test --workspace` cover it; the native binary only prints a hint. Check the wasm build with

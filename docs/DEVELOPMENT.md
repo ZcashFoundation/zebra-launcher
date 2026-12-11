@@ -54,20 +54,14 @@ The Tauri build needs all three sidecar files for the host target triple:
 `src-tauri/binaries/zeal-zebrad-<triple>`,
 `zeal-zebrad-beta-<triple>` and `zeal-zebrad-nightly-<triple>` (with `.exe` on
 Windows). This lets Stable, Beta and Nightly nodes run without downloading a
-binary. On Linux it also needs `zeal-zingod-<triple>`
-([`tauri.linux.conf.json`](../src-tauri/tauri.linux.conf.json)), which the light
-client server runs when zingod is its backend. Binaries are never committed.
+binary. Binaries are never committed.
 
 - **Fake sidecars:** `scripts/dev-sidecar.sh` (Windows: `scripts/dev-sidecar.ps1`) builds
   `fake-zebrad` and copies it into the channel sidecar locations. It takes no arguments.
   fake-zebrad starts fast, needs no chain state, and can be scripted into failure modes
   with the `FAKE_ZEBRAD_MODE` environment variable (`ok`, `crash`, `config-error`,
   `eos-warn`, `eos-halt`, `port-in-use`, `db-locked`, `hang-on-signal`, `stderr-flood`,
-  `non-utf8`), which it inherits from the launcher. On a Linux host the script also
-  installs `fake-zingod` as `zeal-zingod-<triple>`, which a light client server on zingod
-  runs in `cargo tauri dev`: its `FAKE_ZINGOD_MODE` scenarios come from
-  `fake-zingod.env` beside `<app data>/public/zingod-<network>.toml`, since Zeal clears
-  zingod's environment.
+  `non-utf8`), which it inherits from the launcher.
 - **Real zebrads:** Stable uses [`ZEBRAD_VERSION`](../ZEBRAD_VERSION),
   [`ZEBRAD_COMMIT`](../ZEBRAD_COMMIT) and [`ZEBRAD_DATE`](../ZEBRAD_DATE). Stable and
   Beta are fetched on Linux with `scripts/fetch-zebrad-linux.sh` or built with
@@ -75,11 +69,6 @@ client server runs when zingod is its backend. Binaries are never committed.
   pinned commit. The `ZEBRAD_BETA_*` and `ZEBRAD_NIGHTLY_*` pins select the matching
   sidecar names; see [SIDECARS.md](SIDECARS.md). Install all three before a full Tauri
   build, even when exercising only one channel.
-- **Real zingod (Linux):** `scripts/build-zingod.sh` builds the pinned
-  [`ZINGOD_VERSION`](../ZINGOD_VERSION) inside `ubuntu:22.04` and installs it as
-  `zeal-zingod-<triple>`; on a newer host it builds but installs nothing, since the binary
-  fails the glibc floor. See
-  [SIDECARS.md](SIDECARS.md#local-development-with-zingod).
 
 Then, from the repository root:
 
@@ -191,7 +180,7 @@ shellcheck scripts/*.sh docs/observability/*.sh && actionlint   # CI pins their 
 ```
 
 Run `scripts/dev-sidecar.sh` first: the app crate's build script fails without the
-three channel sidecar files, and on Linux without `zeal-zingod`. On Linux the app also needs the WebKitGTK packages listed
+three channel sidecar files. On Linux the app also needs the WebKitGTK packages listed
 above; without them, check everything else with `--exclude zeal`, and the app with
 [`scripts/check-windows.sh`](../scripts/check-windows.sh), which type-checks it for
 Windows (`cargo clippy -p zeal --target x86_64-pc-windows-msvc --all-targets`).
@@ -303,19 +292,14 @@ Re-capture them when the pinned zebrad changes its log wording, normally as part
 5. Run `cargo test -p launcher-core`. A failing classifier test means zebrad changed a
    line the supervisor relies on: update the classifier and `fake-zebrad` together.
 
-The zingod fixtures (`zingod-<version>-*`) come from `real_zingod.rs`'s capture mode instead:
-run it with `ZINGOD_CAPTURE=<folder>` ([zingod](#zingod)), copy the files over the old ones
-and rename them for the new version, then run `cargo test --workspace`. A failing test means
-zingod changed a line, a text or a `/status` shape Zeal reads: update the reader, the
-configuration writer and `fake-zingod` together.
-
 ## Real-zebrad contract tests
 
 `crates/launcher-core/tests/real_zebrad.rs` runs a real zebrad through the supervisor
 on Regtest, with every listener on loopback and all state in a temporary directory. It
 checks the startup events in order, the reported RPC and metrics addresses, the RPC
-cookie file, a clean `SIGTERM` stop with zebrad's shutdown lines, and that a second
-zebrad on the same state fails as `DbLocked` and is not retried.
+cookie file, a clean `SIGTERM` stop with zebrad's shutdown lines, that a second zebrad
+on the same state fails as `DbLocked` and is not retried, and that a light wallet endpoint
+(`rpc.lightwalletd_listen_addr`, set by hand) on a taken port fails as `PortInUse`.
 
 The tests are skipped (they pass after printing a note) unless `ZEBRAD_BIN` names a
 zebrad binary, so `cargo test` needs no zebrad and no network. Run them locally against
@@ -331,80 +315,6 @@ them too (the `real-zebrad` job of `ci.yml`): on every push to `main`, and on pu
 requests that change `ZEBRAD_VERSION` or `ZEBRAD_COMMIT`, with the release binary
 fetched and verified by `scripts/fetch-zebrad-linux.sh`. Other pull requests skip them,
 so plain `cargo test` still needs no zebrad.
-
-### The light wallet endpoint and the front door
-
-`crates/launcher-public/tests/real_light_server.rs` is the same kind of opt-in test for the
-light client server (docs/PUBLIC-SERVICES.md): a real zebrad on Regtest with
-`rpc.lightwalletd_listen_addr` on loopback, `GetLightdInfo` straight to the endpoint over
-HTTP/2 with prior knowledge and through the front door over TLS, `GetLatestBlock` through it,
-and the front door's own `UNAVAILABLE`. It prints the `LightdInfo` bytes, which
-`tests/fixtures/zebrad-7.0.0-regtest-lightdinfo.hex` pins:
-
-```sh
-ZEBRAD_BIN=/path/to/zebrad cargo test -p launcher-public --test real_light_server -- --include-ignored --nocapture
-```
-
-launcher-core's `real_zebrad.rs` also checks the endpoint's log line, that an HTTP/1.1
-request to it gets no gRPC answer, and the failure on a taken port. CI's `real-zebrad` job
-runs both.
-
-### zingod
-
-`crates/launcher-public/tests/real_zingod.rs` runs a real zingod against a real zebrad on
-Regtest (docs/PUBLIC-SERVICES.md, "Tests for zingod"): zebrad through the supervisor, zingod
-through `ZingodRunner` with the configuration Zeal writes, and the front door with a test
-certificate. It needs both binaries:
-
-```sh
-ZEBRAD_BIN=/path/to/zebrad ZINGOD_BIN=/path/to/zingod \
-  cargo test -p launcher-public --test real_zingod -- --include-ignored --nocapture
-```
-
-It takes about 40 s. `PREV_ZINGOD_BIN`, the previous pin's zingod, also checks that the index
-it wrote opens with this one; run it so at every `ZINGOD_VERSION` bump.
-`ZINGOD_CAPTURE=<folder>` also writes the zingod fixtures there (see
-[Log fixtures](#log-fixtures)).
-
-For `ZINGOD_BIN`, `scripts/build-zingod.sh` in `ubuntu:22.04` builds the binary Zeal
-ships ([SIDECARS.md](SIDECARS.md#local-development-with-zingod)). On a newer host, build the
-pinned checkout with plain cargo instead, with `protoc` installed and the target folder
-outside the checkout:
-
-```sh
-CARGO_TARGET_DIR=/somewhere/else cargo build --locked --release -p zingod --bin zingod
-```
-
-That binary is for this test and for trying zingod out only: it fails the glibc floor, and
-only `build-zingod.sh`'s output is ever installed as `zeal-zingod`. CI's `real-zingod` job
-runs the test on `ubuntu-24.04` and `ubuntu-24.04-arm` with the zingod its
-`zingod-sidecars` build made and the release zebrad, on pushes to `main` and on pull requests
-that change the pins or zingod's adapter, runner or contract test, or the front door.
-
-The plain `cargo test --workspace` runs the zingod tests against the fakes:
-`launcher-core/tests/fake_zingod.rs`, `supervisor_zingod.rs` and `zingod_env.rs`, and
-launcher-public's `zingod_runner.rs`. The last finds launcher-core's `fake-zingod` and
-`fake-zebrad` in its own target folder, where the workspace build puts them; alone, it needs
-`cargo build -p launcher-core --bins` first.
-
-## Certificates against Pebble
-
-`crates/launcher-public/tests/pebble.rs` gets certificates from
-[Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test ACME server, through
-the real front door: TLS-ALPN-01 on the front door's port, staging then production, the chain
-verified, stored and loaded again without a new order. It needs the `pebble` and
-`pebble-challtestsrv` release binaries, at the version pinned in
-[`.github/tool-versions.env`](../.github/tool-versions.env), and passes with a note without
-them:
-
-```sh
-PEBBLE=/path/to/pebble PEBBLE_CHALLTESTSRV=/path/to/pebble-challtestsrv \
-  cargo test -p launcher-public --test pebble -- --nocapture
-```
-
-pebble-challtestsrv answers every A query with 127.0.0.1, so no name needs to resolve; the
-test makes its own CA for Pebble's HTTPS. CI's `pebble` job downloads both binaries, checks
-their sha256 pins and sets `PEBBLE_REQUIRED=1`, which makes the test fail instead of skipping.
 
 ## Observability stack
 

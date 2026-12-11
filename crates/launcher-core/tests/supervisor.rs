@@ -184,11 +184,7 @@ async fn the_probe_names_each_run_until_it_is_finalized() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stdin_close_mode_stops_gracefully_on_every_platform() {
     let mut fx = fixture("ok");
-    fx.config
-        .command
-        .zebrad_mut()
-        .expect("zebrad")
-        .shutdown_on_stdin_close = true;
+    fx.config.command.shutdown_on_stdin_close = true;
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
     assert!(handle.status().stop_is_graceful);
     within(handle.start()).await.expect("start");
@@ -218,8 +214,6 @@ async fn hanging_child_is_killed_after_the_grace_period() {
     // shutdown requests from the start.
     fx.config
         .command
-        .zebrad_mut()
-        .expect("zebrad")
         .env
         .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "5000".into()));
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
@@ -266,11 +260,7 @@ async fn hanging_child_is_killed_after_the_grace_period() {
 async fn a_crash_during_a_graceful_stop_is_not_clean() {
     let mut fx = fixture("crash-on-stop");
     // The graceful path on every platform, so the stop is never forced.
-    fx.config
-        .command
-        .zebrad_mut()
-        .expect("zebrad")
-        .shutdown_on_stdin_close = true;
+    fx.config.command.shutdown_on_stdin_close = true;
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
     within(handle.start()).await.expect("start");
     within(handle.stop()).await.expect("stop");
@@ -309,7 +299,7 @@ async fn a_crash_during_a_graceful_stop_is_not_clean() {
 fn draining_crash_fixture(linger: Duration) -> Fixture {
     let mut fx = fixture("crash");
     fx.config.exit_drain = Duration::from_millis(1500);
-    fx.config.command.zebrad_mut().expect("zebrad").env.push((
+    fx.config.command.env.push((
         "FAKE_ZEBRAD_LINGER_MS".into(),
         linger.as_millis().to_string().into(),
     ));
@@ -426,7 +416,7 @@ async fn config_error_fails_without_restarting() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-/// fake-zebrad in `ok` mode with its light wallet endpoint at `addr`.
+/// fake-zebrad in `ok` mode with its light wallet endpoint, a key the user may set, at `addr`.
 fn light_fixture(addr: std::net::SocketAddr) -> Fixture {
     let fx = fixture("ok");
     let config_path = fx._dir.path().join("zebrad.toml");
@@ -436,21 +426,6 @@ fn light_fixture(addr: std::net::SocketAddr) -> Fixture {
     )
     .expect("write config");
     fx
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_light_wallet_endpoint_address_is_reported_and_cleared() {
-    let fx = light_fixture("127.0.0.1:0".parse().unwrap());
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    within(handle.start()).await.expect("start");
-    let status = within(handle.wait_until(|s| s.lightwalletd_addr.is_some()))
-        .await
-        .expect("endpoint opened");
-    let addr = status.lightwalletd_addr.expect("address");
-    assert!(addr.ip().is_loopback() && addr.port() != 0, "{addr}");
-    within(handle.stop()).await.expect("stop");
-    assert_eq!(handle.status().lightwalletd_addr, None);
-    within(handle.shutdown()).await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -779,13 +754,7 @@ async fn stale_pidfile_blocks_start_unless_killed() {
     let mut orphan = Command::new(fake_zebrad())
         .args([
             "-c",
-            &fx.config
-                .command
-                .zebrad()
-                .expect("zebrad")
-                .config
-                .display()
-                .to_string(),
+            &fx.config.command.config.display().to_string(),
             "start",
         ])
         .env("FAKE_ZEBRAD_MODE", "ok")
@@ -835,13 +804,7 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     let mut orphan = Command::new(fake_zebrad())
         .args([
             "-c",
-            &fx.config
-                .command
-                .zebrad()
-                .expect("zebrad")
-                .config
-                .display()
-                .to_string(),
+            &fx.config.command.config.display().to_string(),
             "start",
         ])
         .env("FAKE_ZEBRAD_MODE", "hang-on-signal")
@@ -962,8 +925,6 @@ async fn stop_during_startup_and_restart() {
     let mut fx = fixture("ok");
     fx.config
         .command
-        .zebrad_mut()
-        .expect("zebrad")
         .env
         .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "1500".into()));
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");

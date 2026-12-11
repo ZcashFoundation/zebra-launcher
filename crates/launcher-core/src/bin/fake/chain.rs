@@ -1,7 +1,5 @@
-//! The chain fake-zebrad and fake-zingod agree on: a tip, and a hash for each height up to
-//! it. Included by both with `#[path]`, and by tests that compare their answers.
-
-#![allow(dead_code)]
+//! fake-zebrad's chain: a tip, and a hash for each height up to it. Included by fake-zebrad
+//! with `#[path]`, and by tests that compare its answers.
 
 /// fake-zebrad's height (`getblockchaininfo`'s `blocks`).
 pub const TIP: u64 = 2_500_000;
@@ -20,27 +18,14 @@ pub fn block_hash(height: u64) -> String {
         .collect()
 }
 
-/// The same hash in internal byte order, as a light wallet server sends it in a `BlockID`.
-pub fn block_hash_bytes(height: u64) -> Vec<u8> {
-    let hex = block_hash(height);
-    let mut bytes: Vec<u8> = (0..32)
-        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap_or_default())
-        .collect();
-    bytes.reverse();
-    bytes
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hashes_differ_and_reverse() {
+    fn hashes_differ() {
         assert_eq!(block_hash(7).len(), 64);
         assert_ne!(block_hash(7), block_hash(8));
         assert_eq!(block_hash(7), block_hash(7));
-        let bytes = block_hash_bytes(7);
-        assert_eq!(bytes.len(), 32);
-        assert_eq!(format!("{:02x}", bytes[31]), block_hash(7)[..2]);
     }
 }

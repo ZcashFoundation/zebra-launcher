@@ -27,8 +27,6 @@
 //! | `?stalled` | The sync stalls: the height stops moving while the tip estimate creeps on, no blocks are committed, and zebrad's progress lines report the stall (the verdict's "Sync stalled"). |
 //! | `?nopeers` | zebrad finds no peers: 0 peers in every sample and gauge, an empty peer list, the initial connections fail and the log waits for ready peers (the verdict's "No peers" once two minutes of samples agree). |
 //! | `?crashloop` | zebrad panics about 15 s after every start and the launcher restarts it after a backoff that doubles (5, 10, 20 s): "zebrad crashed", then "Crash loop" from the third crash, with the exits and restarts in the log and on the timeline. |
-//! | `?public=setup`, `serving`, `unconfirmed`, `cgnat`, `expiring`, `keychain`, `consent` | The light client server starts in that state: set up to the router forward while Zebra syncs, open and reachable, open without evidence from outside, stopped at carrier-grade NAT, open with a certificate whose renewal failed, open with a keychain that will not delete the token, or open with a consent an earlier Zeal asked for ([`public`], docs/PUBLIC-SERVICES.md). Without the flag nothing is set up. |
-//! | `?public=zingod-choose`, `zingod`, `zingod-building`, `zingod-building-early`, `zingod-catchup`, `zingod-restarting`, `zingod-waiting`, `zingod-booting`, `zingod-nozebra`, `zingod-unreachable`, `zingod-down`, `zingod-behind`, `zingod-wallet`, `zingod-stuck`, `zingod-backoff`, `zingod-crashloop`, `zingod-config`, `zingod-cookie`, `zingod-port`, `zingod-locked`, `zingod-folder`, `zingod-disk`, `zingod-room`, `zingod-broken`, `zingod-mismatch`, `zingod-tooold`, `zingod-mainnet`, `zingod-untested`, `zingod-absent` | The light client server with zingod as the backend, on a Testnet first node (`zingod-mainnet`: Mainnet): the consent screen's choice, serving, and one state for each row of the failure table, from zingod's captured `/status` answers over the real rules ([`public`]). |
 //! | `?os=macos`, `?os=windows` | The resource samples report that platform's figures: memory pressure on macOS; commit, handles, and no thread counts or parent links on Windows ([`resources`]). Linux is the default. |
 //! | `?children` | zebrad runs a `block_notify_command` in cycles of three resource samples: an `sh` with `notify-block` under it, then also 40 `curl`s, more than a sample lists ("and 11 more"), then `notify-block` alone, orphaned ([`resources::block_notify`]). |
 //! | `?unreadable` | The resource samples report CPU and I/O as refused by the OS: the CPU tile reads "not available" and the Disk tile "the system does not report them". |
@@ -44,14 +42,8 @@
 //! | `?leftover` | Removing a node with its chain state deleted takes it off the list but leaves its folder behind, as when the backend cannot delete a file: the error banner names the folder. |
 //! | `?herd` | Five more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura, Zaino and the zcashd compatibility build on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). |
 //! | `?beta=unavailable` | Beta is disabled in the add-node picker and mock `add_node` rejects a Beta draft, even when its pin is newer than Stable. Without this mock-only override, channel availability follows the actual pins. |
-//! | `?attip` | zebrad is at the tip near 3,551,000 (past NU7) and mines a block every 25 s, so the Explorer shows Ironwood, the burn and the shielded budget. The end of support keeps its distance above the tip. |
+//! | `?attip` | zebrad is at the tip near 3,551,000 (past NU7) and mines a block every 25 s. The end of support keeps its distance above the tip. |
 //! | `?tip=<h>` | Like `?attip`, at height `h`, a block per the era's target spacing. |
-//! | `?explorer=slow` | Every Explorer answer takes 300 to 800 ms ([`explorer`]). |
-//! | `?explorer=empty` | A chain of ten blocks: zebrad at height 9, at the tip. |
-//! | `?explorer=nobi` | Every seventh block lacks zebrad's value-pool row, so its successor shows the zero-diff case, and it has no size, so its rows are read one by one. |
-//! | `?explorer=big` | Every tenth block holds 4,600 more transactions (nearly 2 MB): the Block page reads its rows one by one as they scroll into view, and their fees after them. |
-//! | `?reorg` | About every 90 s at the tip, the main node's top two blocks are replaced. |
-//! | `?rowsfail` | The second of every five pages of a Block table's rows (rows 25 to 49, 150 to 174, ...) fails its first read, as when zebrad does not answer in time: the table shows the failure until the page, asked again as the table scrolls back to it, reads. With `?explorer=big`. |
 //! | `?herd&agree` | The herd's agreement ([`agreement`], docs/HERD.md): Zebra · Mainnet 2 joins, zebrad and Zakura · Mainnet are at the tip, and the three agree. Implies `?herd` and `?attip`. |
 //! | `&agree=behind`, `stall`, `fork`, `race`, `split`, `impl`, `channels`, `restart`, `deepfork`, `silent`, `herdstall`, `replaced`, `pair`, `otherchain` | A scenario: a node lagging, stuck, on a chain of its own, racing; a split without a majority; Zakura on its own chain (implementations disagree); Zebra · Mainnet 3 on Beta on its own chain (channels disagree); a node restarting; a fork past the rollback window; a node that does not answer probes; no new block on any node (the herd stalls); a node stuck on a block the others replaced; zebrad and Zakura alone, each on a chain of its own; Zakura catching up on another chain ([`agreement`]). |
 //!
@@ -68,10 +60,8 @@ mod updates;
 
 pub mod agreement;
 pub mod docs;
-pub mod explorer;
 pub mod herd;
 pub mod nodes;
-pub mod public;
 
 use std::{
     sync::{
@@ -198,12 +188,6 @@ struct Flags {
     crash_loop: bool,
     /// `?attip` or `?tip=<h>`: zebrad at the tip at that height.
     tip: Option<u64>,
-    /// `?explorer=…`.
-    explorer: ExplorerFlag,
-    /// `?reorg`.
-    reorg: bool,
-    /// `?rowsfail`.
-    rows_fail: bool,
     /// `?os=…`.
     os: OsFlag,
     /// `?children`.
@@ -282,18 +266,6 @@ impl Flags {
             tip: value("tip")
                 .and_then(|tip| tip.parse().ok())
                 .or_else(|| (flag("attip") || flag("agree")).then_some(AT_TIP_HEIGHT)),
-            explorer: ExplorerFlag::parse(value("explorer")),
-            reorg: flag("reorg"),
-            rows_fail: flag("rowsfail"),
-        }
-    }
-
-    /// The height zebrad sits at the tip at, with `?attip`, `?tip=` or `?explorer=empty`.
-    fn at_tip(self) -> Option<u64> {
-        if self.explorer == ExplorerFlag::Empty {
-            Some(9)
-        } else {
-            self.tip
         }
     }
 
@@ -321,33 +293,6 @@ pub(crate) enum Scenario {
     Stalled,
     /// `?nopeers`: no peer answers.
     NoPeers,
-}
-
-/// What `?explorer=…` simulates ([`explorer`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum ExplorerFlag {
-    #[default]
-    Normal,
-    /// `slow`: every answer takes 300 to 800 ms.
-    Slow,
-    /// `empty`: a chain of ten blocks.
-    Empty,
-    /// `nobi`: blocks without zebrad's value-pool row.
-    NoBlockInfo,
-    /// `big`: every tenth block holds 4,600 more transactions.
-    Big,
-}
-
-impl ExplorerFlag {
-    fn parse(value: Option<&str>) -> Self {
-        match value {
-            Some("slow") => ExplorerFlag::Slow,
-            Some("empty") => ExplorerFlag::Empty,
-            Some("nobi") => ExplorerFlag::NoBlockInfo,
-            Some("big") => ExplorerFlag::Big,
-            _ => ExplorerFlag::Normal,
-        }
-    }
 }
 
 /// What `?eos=…` simulates.
@@ -455,7 +400,7 @@ impl Mock {
                 } else {
                     DEFAULT_DATA_DIR
                 },
-                public::first_network(),
+                Network::Mainnet,
             )),
             status: ArcRwSignal::new(Status::default()),
             stats: ArcRwSignal::new(None),
@@ -478,7 +423,7 @@ impl Mock {
             }),
             next_seq: Arc::new(AtomicU64::new(0)),
             run_first_seq: Arc::new(AtomicU64::new(0)),
-            height_base: Arc::new(AtomicU64::new(flags.at_tip().unwrap_or(FIRST_HEIGHT))),
+            height_base: Arc::new(AtomicU64::new(flags.tip.unwrap_or(FIRST_HEIGHT))),
             notes: ArcRwSignal::new(Vec::new()),
             crashes: Arc::new(AtomicU32::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
@@ -815,7 +760,7 @@ impl Mock {
             41
         };
         let height_base = self.height_base.load(Ordering::Relaxed);
-        let at_tip = self.flags.at_tip();
+        let at_tip = self.flags.tip;
         // A run starts on the node's network and keeps it until zebrad stops, as zebrad does.
         let network = self.info.with_untracked(|info| info.network);
         let mut stats = self.stats.get_untracked().unwrap_or_else(|| NodeStats {
@@ -848,7 +793,11 @@ impl Mock {
             }),
             updated_at: clock::now(),
         });
-        let network = explorer::network_of(&stats.chain).unwrap_or(network);
+        let network = match stats.chain.as_str() {
+            "main" => Network::Mainnet,
+            "test" => Network::Testnet,
+            _ => network,
+        };
         let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
         match scenario {
             Scenario::Normal if at_tip.is_some() => {
@@ -898,16 +847,13 @@ impl Mock {
                 at: clock::now(),
             })));
         }
-        // The best block, the pools and the upgrades come from the chain the Explorer shows.
-        if let Some(chain) = explorer::primary_facts(&stats) {
-            self.details.set(Some(details::details(
-                &stats,
-                tick,
-                state_bytes,
-                scenario,
-                &chain,
-            )));
-        }
+        self.details.set(Some(details::details(
+            &stats,
+            network,
+            tick,
+            state_bytes,
+            scenario,
+        )));
         self.stats.set(Some(stats));
     }
 
@@ -960,7 +906,7 @@ impl Mock {
 
 /// The target seconds between blocks on `network` at `height`.
 fn target_spacing(network: Network, height: u64) -> u64 {
-    let heights = explorer_model::upgrades::UpgradeHeights::defaults(network);
+    let heights = launcher_herd::herd::upgrades::UpgradeHeights::defaults(network);
     u64::from(heights.target_spacing(u32::try_from(height).unwrap_or(u32::MAX)))
 }
 
@@ -1262,7 +1208,7 @@ mod tests {
         // Every flag in the module doc's table, combined.
         assert_eq!(
             Flags::parse(
-                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&crashloop&attip&explorer=nobi&reorg&rowsfail&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable"
+                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable"
             ),
             Flags {
                 first_run: true,
@@ -1278,9 +1224,6 @@ mod tests {
                 no_peers: true,
                 crash_loop: true,
                 tip: Some(AT_TIP_HEIGHT),
-                explorer: ExplorerFlag::NoBlockInfo,
-                reorg: true,
-                rows_fail: true,
                 os: OsFlag::Windows,
                 children: true,
                 unreadable: true,
@@ -1300,12 +1243,9 @@ mod tests {
         assert!(agree.herd);
         assert_eq!(agree.agree, Some(agreement::Agree::Agreed));
         assert_eq!(agree.tip, Some(AT_TIP_HEIGHT));
-        assert_eq!(Flags::parse("?tip=3100000").at_tip(), Some(3_100_000));
-        assert_eq!(Flags::parse("?tip=3100000&attip").at_tip(), Some(3_100_000));
-        assert_eq!(Flags::parse("?explorer=empty&attip").at_tip(), Some(9));
-        assert_eq!(Flags::parse("?explorer=slow").explorer, ExplorerFlag::Slow);
-        assert_eq!(Flags::parse("?explorer=big").explorer, ExplorerFlag::Big);
-        assert_eq!(Flags::parse("?tip=lots").at_tip(), None);
+        assert_eq!(Flags::parse("?tip=3100000").tip, Some(3_100_000));
+        assert_eq!(Flags::parse("?tip=3100000&attip").tip, Some(3_100_000));
+        assert_eq!(Flags::parse("?tip=lots").tip, None);
         assert_eq!(target_spacing(Network::Mainnet, 3_543_405), 25);
         assert_eq!(target_spacing(Network::Mainnet, 3_100_000), 75);
         assert_eq!(target_spacing(Network::Testnet, 3_543_405), 75);

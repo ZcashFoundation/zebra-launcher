@@ -193,12 +193,6 @@ impl NodeKind {
         self == NodeKind::Zebrad
     }
 
-    /// Whether the node gets an Explorer: it keeps the chain and answers zebrad's RPC
-    /// methods. The zcashd compatibility build waits until its RPC has been checked.
-    pub fn has_explorer(self) -> bool {
-        matches!(self, NodeKind::Zebrad | NodeKind::Zakura)
-    }
-
     /// Whether this Zeal can add a node of the kind: zebrad only, for now. The other kinds
     /// come in later releases (docs/MULTI-NODE.md).
     pub fn addable(self) -> bool {
@@ -338,8 +332,6 @@ pub enum PortRole {
     Metrics,
     /// A gRPC interface, such as an indexer's lightwalletd-compatible one.
     Grpc,
-    /// The front door of a public service: TLS, reachable from the internet.
-    PublicTls,
 }
 
 impl PortRole {
@@ -349,7 +341,6 @@ impl PortRole {
             PortRole::Rpc => "RPC",
             PortRole::Metrics => "metrics",
             PortRole::Grpc => "gRPC",
-            PortRole::PublicTls => "public TLS",
         }
     }
 }
@@ -741,11 +732,6 @@ mod tests {
             }
         }
         assert!(NodeKind::Zebrad.bundled());
-        let explorers: Vec<NodeKind> = NodeKind::ALL
-            .into_iter()
-            .filter(|kind| kind.has_explorer())
-            .collect();
-        assert_eq!(explorers, [NodeKind::Zebrad, NodeKind::Zakura]);
         assert_eq!(
             NodeKind::ALL.iter().filter(|kind| kind.bundled()).count(),
             1

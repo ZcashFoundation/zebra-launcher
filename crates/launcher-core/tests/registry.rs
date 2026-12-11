@@ -116,7 +116,7 @@ fn configure_fake(
     mode: fn(&NodeSpec) -> &'static str,
 ) -> RegistryConfig {
     config.customize = Some(Arc::new(move |spec, supervisor| {
-        supervisor.command.zebrad_mut().expect("zebrad").env = vec![
+        supervisor.command.env = vec![
             ("FAKE_ZEBRAD_MODE".into(), mode(spec).into()),
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "50".into()),
         ];
@@ -243,13 +243,11 @@ async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
             fast(spec, supervisor);
             let (channel, _) = binaries
                 .iter()
-                .find(|(_, binary)| binary == supervisor.command.binary())
+                .find(|(_, binary)| binary == &supervisor.command.binary)
                 .expect("the supervisor uses a resolved channel binary");
             let version = format!("{}+{}", channel.version(), channel.as_str());
             supervisor
                 .command
-                .zebrad_mut()
-                .expect("zebrad")
                 .env
                 .push(("FAKE_ZEBRAD_VERSION".into(), version.into()));
         }));
@@ -437,8 +435,6 @@ async fn each_node_samples_its_own_process_tree() {
             if spec.network == Network::Testnet {
                 supervisor
                     .command
-                    .zebrad_mut()
-                    .expect("zebrad")
                     .env
                     .push(("FAKE_ZEBRAD_ALLOC_MB".into(), "128".into()));
             }
@@ -1218,168 +1214,6 @@ async fn the_updater_follows_the_herd_and_the_mainnet_nodes_statistics() {
     within(eos.wait_for(Option::is_none))
         .await
         .expect("no statistics while it is stopped");
-    within(fx.registry.shutdown()).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_network_change_removes_the_light_wallet_endpoint_in_the_same_write() {
-    let fx = fixture().await;
-    let first = fx.registry.first().expect("first");
-    let mut spec = launcher_types::public::PublicServiceSpec::new_light_server(
-        first.id.clone(),
-        Network::Mainnet,
-    );
-    spec.backend_port = Some(9067);
-    within(fx.settings.update(move |s| s.public.services.push(spec)))
-        .await
-        .expect("a light client server");
-    let mut keys = first.managed_keys();
-    keys.lightwalletd = config::LightwalletdKey::Listen(9067);
-    config::ensure(&first.paths, &keys).expect("the endpoint key");
-    let toml = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
-    assert!(toml.contains("lightwalletd_listen_addr"), "{toml}");
-
-    within(fx.registry.update(
-        &first.id,
-        NodeUpdate {
-            network: Some(Network::Testnet),
-            ..NodeUpdate::default()
-        },
-    ))
-    .await
-    .expect("to Testnet");
-    let toml = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
-    assert!(toml.contains("network = \"Testnet\""), "{toml}");
-    assert!(!toml.contains("lightwalletd_listen_addr"), "{toml}");
-    within(fx.registry.shutdown()).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_first_nodes_watches_follow_the_node_that_is_first() {
-    let fx = fixture().await;
-    let first = fx.registry.first().expect("first");
-    let mut follow = fx.registry.follow_first().expect("a node");
-    assert_eq!(follow.spec.borrow().id, first.id);
-    let other = within(fx.registry.add(draft(Network::Testnet, "Other")))
-        .await
-        .expect("add");
-    let other = fx.registry.node(&other.id).expect("lookup");
-    within(other.start(&done(), StartOptions::default()))
-        .await
-        .expect("start");
-    assert_eq!(
-        follow.status.borrow().phase,
-        Phase::Stopped,
-        "still the first node's"
-    );
-
-    within(fx.registry.remove(&first.id, false))
-        .await
-        .expect("remove the first");
-    within(follow.spec.wait_for(|spec| spec.id == other.id))
-        .await
-        .expect("follows");
-    within(follow.status.wait_for(|status| status.phase.is_active()))
-        .await
-        .expect("the new first node's status");
-    within(follow.details.wait_for(|details| {
-        details
-            .as_ref()
-            .is_some_and(|details| !details.upgrades.is_empty())
-    }))
-    .await
-    .expect("its details, with the network upgrades zingod's gate reads");
-    // The removed node's closed watches end nothing: changes of the new first node come
-    // through.
-    within(other.supervisor.stop()).await.expect("stop");
-    within(
-        follow
-            .status
-            .wait_for(|status| status.phase == Phase::Stopped),
-    )
-    .await
-    .expect("its later changes too");
-    within(fx.registry.shutdown()).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_node_a_light_client_server_serves_from_stays() {
-    let fx = fixture().await;
-    let first = fx.registry.first().expect("first");
-    within(fx.registry.add(draft(Network::Testnet, "Other")))
-        .await
-        .expect("add");
-    let spec = launcher_types::public::PublicServiceSpec::new_light_server(
-        first.id.clone(),
-        Network::Mainnet,
-    );
-    within(fx.settings.update(move |s| s.public.services.push(spec)))
-        .await
-        .expect("a light client server");
-    assert!(matches!(
-        within(fx.registry.remove(&first.id, false)).await,
-        Err(NodeError::ServesPublic(_))
-    ));
-    assert!(fx.registry.node(&first.id).is_ok(), "still listed");
-    // Forgotten, it may go.
-    within(fx.settings.update(|s| s.public.services.clear()))
-        .await
-        .expect("forgotten");
-    within(fx.registry.remove(&first.id, false))
-        .await
-        .expect("removed");
-    within(fx.registry.shutdown()).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(
-    windows,
-    ignore = "Windows ends zebrad's job at once, so the first node does not stay stopping"
-)]
-async fn a_light_client_server_set_up_while_its_node_stops_for_removal_keeps_it() {
-    // The first node ignores the stop request: its removal waits out the stop grace.
-    let fx = fixture_from(true, |paths| {
-        config_with_modes(paths, nothing_in_use, |spec| {
-            if spec.network == Network::Mainnet {
-                "hang-on-signal"
-            } else {
-                "ok"
-            }
-        })
-    })
-    .await;
-    let first = fx.registry.first().expect("first");
-    within(fx.registry.add(draft(Network::Testnet, "Other")))
-        .await
-        .expect("add");
-    within(first.start(&done(), StartOptions::default()))
-        .await
-        .expect("start");
-    let removal = tokio::spawn({
-        let registry = fx.registry.clone();
-        let id = first.id.clone();
-        async move { registry.remove(&id, false).await }
-    });
-    wait_for(&fx.registry, &first.id, "the removal's stop", |s| {
-        s.phase == Phase::Stopping
-    })
-    .await;
-
-    // The service is set up for the first node while it stops, after the removal's check.
-    let spec = launcher_types::public::PublicServiceSpec::new_light_server(
-        first.id.clone(),
-        Network::Mainnet,
-    );
-    within(fx.settings.update(move |s| s.public.services.push(spec)))
-        .await
-        .expect("the node is still first");
-    assert!(matches!(
-        within(removal).await.expect("join"),
-        Err(NodeError::ServesPublic(_))
-    ));
-    assert!(fx.registry.node(&first.id).is_ok(), "still listed");
-    assert_eq!(fx.registry.first().expect("first").id, first.id);
-    assert_eq!(fx.settings.nodes()[0].id, first.id, "and saved first");
     within(fx.registry.shutdown()).await;
 }
 

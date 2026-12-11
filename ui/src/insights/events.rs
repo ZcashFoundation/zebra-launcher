@@ -84,8 +84,6 @@ fn exit_class_named(name: &str) -> Option<ExitClass> {
         "DbLocked" => ExitClass::DbLocked,
         "PortInUse" => ExitClass::PortInUse,
         "SpawnFailed" => ExitClass::SpawnFailed,
-        "DiskFull" => ExitClass::DiskFull,
-        "IndexBroken" => ExitClass::IndexBroken,
         "Crash" => ExitClass::Crash,
         _ => return None,
     })
@@ -100,8 +98,6 @@ pub fn exit_words(class: ExitClass) -> &'static str {
         ExitClass::DbLocked => "state database locked",
         ExitClass::PortInUse => "port in use",
         ExitClass::SpawnFailed => "could not start",
-        ExitClass::DiskFull => "disk full",
-        ExitClass::IndexBroken => "index damaged",
         ExitClass::Crash => "crash",
     }
 }
@@ -641,8 +637,6 @@ mod tests {
             ExitClass::DbLocked,
             ExitClass::PortInUse,
             ExitClass::SpawnFailed,
-            ExitClass::DiskFull,
-            ExitClass::IndexBroken,
             ExitClass::Crash,
         ] {
             assert_eq!(exit_class_named(&format!("{class:?}")), Some(class));
@@ -800,7 +794,6 @@ mod tests {
             started_at: Some(at(10)),
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: None,
-            lightwalletd_addr: None,
             last_exit: None,
             stale: None,
             stop_is_graceful: true,

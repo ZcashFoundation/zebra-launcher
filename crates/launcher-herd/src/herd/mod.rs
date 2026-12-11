@@ -13,6 +13,7 @@ pub mod search;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod spacing;
+pub mod upgrades;
 pub mod verdict;
 
 #[cfg(test)]

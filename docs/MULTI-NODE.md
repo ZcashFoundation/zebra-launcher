@@ -28,9 +28,7 @@ adapter. This document proposes how.
 - Nodes on other machines. Every node is a child process of Zeal on this computer.
 - Containers. Docker images exist for some kinds; a container runtime would be a later
   "where it runs" option, not a node kind.
-- Building or downloading binaries other than the bundled zebrad and, on Linux, the bundled
-  zingod, which only the light client server runs
-  ([PUBLIC-SERVICES.md](PUBLIC-SERVICES.md#zingod-as-the-backend)). Other kinds use a binary
+- Building or downloading binaries other than the bundled zebrad. Other kinds use a binary
   the user already has; verified downloads are a later phase (see [Phases](#phases)).
 - Being a wallet. Zeal supervises Zallet; it does not show balances or send funds.
 
@@ -185,11 +183,8 @@ zainod.toml` (`zainod generate-config` writes one).
 - No release binaries for 0.10.2 (crates.io and an amd64 Docker image). Releases up to 0.10.2
   stop syncing at the NU7 activation height, and no release follows NU7 (zaino#1731, as of
   2026-11-16). Zeal reads the version and warns while it predates NU7 support.
-- Zingo Labs no longer work on Zaino. Their fork, zingod, follows NU7, and Zeal bundles it on
-  Linux for the light client server, which owns and runs it; it is not a node kind
-  ([PUBLIC-SERVICES.md](PUBLIC-SERVICES.md#zingod-as-the-backend)). A zainod the user picks
-  stays possible through this kind. A zingod node kind can follow in phase 5, reusing that
-  design's supervisor reader and `IndexerStatus`.
+- Zingo Labs no longer work on Zaino. Their fork, zingod, follows NU7. A zainod the user
+  picks stays possible through this kind, and a zingod node kind can follow in phase 5.
 
 ### Zallet
 
@@ -342,7 +337,7 @@ A sidebar replaces the top tab bar once there is more than one node:
 
 - Mainnet and Testnet tabs at the top of the sidebar, each with its node count, scope the
   whole window to one network: the sidebar, the overview, the node pages, and later the
-  explorer, the herd's health and the wallet. Testnet is marked everywhere in the warning
+  herd's health. Testnet is marked everywhere in the warning
   tone (a band over the page, the tab, the network chips), so Testnet coins are never
   mistaken for real ones; a single Testnet node, which keeps the tab bar, gets the band too.
   The window shows the backend node's network and moves with it when that changes; the
@@ -445,8 +440,7 @@ Settings → Nodes.
 4. **The generic adapter** and fake-zebrad's mode that behaves like a zcashd-compatible
    binary for tests; Zebend as a preset once it can be built elsewhere.
 5. **Zaino, Zallet and the zcashd sidecar**, with dependencies, Zallet's wallet setup and
-   a zebrad built with the `indexer` feature. zingod comes through PUBLIC-SERVICES.md's
-   phases Z1 to Z5 instead, and can become a node kind here.
+   a zebrad built with the `indexer` feature. zingod can become a node kind here.
 6. **Later**: verified downloads of other projects' releases, tailored dashboards for kinds
    other than zebrad, containers.
 
@@ -456,10 +450,7 @@ Decided on 2026-11-03, for phase 2:
 
 1. Zeal bundles only zebrad. Every other kind comes through a program the user picks, in
    the phase that adds it; Zakura's signed release sums make it the first candidate for a
-   verified download later. Revised on 2026-11-16, at the maintainer's request: on Linux
-   Zeal also bundles `zeal-zingod`, which only the light client server runs
-   ([PUBLIC-SERVICES.md](PUBLIC-SERVICES.md#zingod-as-the-backend),
-   [SIDECARS.md](SIDECARS.md#the-bundled-zingod-linux)).
+   verified download later.
 2. Zallet's zebrad with the `indexer` feature: decided with Zaino, Zallet and the zcashd
    sidecar, which come later (phase 5).
 3. zcashd as its own node or zebrad's `[zcashd_compat]` supervision: also phase 5.
@@ -506,8 +497,7 @@ Where phase 2a's code differs from the design above:
   upgraded node's `zebrad.toml` stays as it is.
 - **The port check names the port, not its owner.** A port held by another program fails
   the start as `PortInUse` with the address; the owning process is not looked up.
-- **Removing.** The last node cannot be removed, nor the first while a light client server,
-  which serves from it, is set up. The node leaves the list before anything is
+- **Removing.** The last node cannot be removed. The node leaves the list before anything is
   deleted, so a quit during a long deletion leaves no listed node with part of its state
   gone; what cannot be deleted is named in the error. Deleting a node's data removes its
   chain state with `delete_node_data`'s rules and then the rest of its own folder; for the

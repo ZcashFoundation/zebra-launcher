@@ -43,8 +43,6 @@ pub fn exit_class_text(class: ExitClass) -> &'static str {
         ExitClass::DbLocked => "another zebrad is using the state database",
         ExitClass::PortInUse => "a port zebrad needs is already in use",
         ExitClass::SpawnFailed => "zebrad could not be started",
-        ExitClass::DiskFull => "the disk is full",
-        ExitClass::IndexBroken => "the index is damaged",
         ExitClass::Crash => "zebrad crashed",
     }
 }
@@ -251,7 +249,8 @@ pub fn data_change_allowed(phase: &Phase) -> bool {
     matches!(phase, Phase::Stopped | Phase::Failed { .. })
 }
 
-/// The shortcut for the tab at `number` (1 to 5), as a tooltip: `Ctrl+1`, or `⌘1` on a Mac.
+/// The shortcut for the tab at `number` ([`Tab::number`](crate::app::Tab::number)), as a
+/// tooltip: `Ctrl+1`, or `⌘1` on a Mac.
 pub fn shortcut_label(number: usize, mac: bool) -> String {
     if mac {
         format!("\u{2318}{number}")

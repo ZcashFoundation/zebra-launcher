@@ -15,14 +15,11 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-pub mod explorer;
 mod health;
 pub mod herd;
 mod nodes;
-pub mod public;
 mod resources;
 mod zebrad;
-pub mod zingod;
 
 pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
 pub use nodes::{
@@ -69,12 +66,6 @@ pub mod events {
     /// ([`MetricsSnapshot`](crate::MetricsSnapshot)): zebrad's Prometheus
     /// metrics, read every 10 s while it runs.
     pub const METRICS: &str = "metrics";
-    /// A public service's state changed: one
-    /// [`PublicStatus`](crate::public::PublicStatus), counters coalesced.
-    pub const PUBLIC_STATUS: &str = "public_status";
-    /// A node's explorer changed what it publishes on its own: an
-    /// [`ExplorerLiveEvent`](crate::explorer::ExplorerLiveEvent), at most four a second.
-    pub const EXPLORER_LIVE: &str = "explorer_live";
     /// Every `Option<NodeResources>` change of a node
     /// ([`NodeResources`](crate::NodeResources)): what its processes use, read
     /// every 5 s from the spawn until the run ends.
@@ -111,9 +102,6 @@ pub enum OpenTarget {
     /// zebrad's Prometheus metrics page, `http://<metrics_addr>/metrics`, in
     /// the browser. Fails while zebrad is not running.
     MetricsEndpoint,
-    /// zingod's log, `zingod-<network>.log` in the log directory, for the light client
-    /// server's network. Fails while zingod hasn't run.
-    ZingodLog,
 }
 
 /// Where a log line came from.
@@ -237,7 +225,7 @@ impl LogLine {
     }
 }
 
-/// A notable event detected in a supervised program's output: zebrad's, or zingod's.
+/// A notable event detected in zebrad's output.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LogEvent {
@@ -251,8 +239,6 @@ pub enum LogEvent {
     RpcCookieWritten,
     /// The JSON-RPC listener is bound.
     RpcOpened { addr: SocketAddr },
-    /// The light wallet listener (`rpc.lightwalletd_listen_addr`) is bound.
-    LightwalletdOpened { addr: SocketAddr },
     /// `Starting zebrad`: the configuration loaded and the components initialised.
     StartingZebrad,
     /// A shutdown was requested; `reason` is `SIGTERM`, `SIGINT`, `Ctrl-C`, or similar.
@@ -275,12 +261,6 @@ pub enum LogEvent {
     PortInUse { message: String },
     /// Any other panic.
     Panic { message: String },
-    /// zingod's gRPC listener is bound (`Listening` with `component=Grpc`): its configuration
-    /// loaded, and it answers at `addr`.
-    IndexerListening { addr: SocketAddr },
-    /// zingod's last words, an `Error:` line or a panic, with the class its reader gave them.
-    /// A deterministic class decides the run's exit class.
-    Failure { class: ExitClass, message: String },
 }
 
 /// Why a zebrad run ended, derived from its exit status and the detected events.
@@ -300,11 +280,6 @@ pub enum ExitClass {
     PortInUse,
     /// The process could not be started at all, for example because the binary is missing.
     SpawnFailed,
-    /// zingod: an index's disk or quota is full. Waits for space, or for the user.
-    DiskFull,
-    /// zingod: an index is damaged, of another chain or of a format this build can't read.
-    /// Only a rebuild of the index helps.
-    IndexBroken,
     /// An unexpected exit: a non-zero code, a signal, or a panic with no known cause.
     Crash,
 }
@@ -319,8 +294,6 @@ impl ExitClass {
                 | ExitClass::DbLocked
                 | ExitClass::PortInUse
                 | ExitClass::SpawnFailed
-                | ExitClass::DiskFull
-                | ExitClass::IndexBroken
         )
     }
 }
@@ -410,10 +383,6 @@ pub struct Status {
     pub rpc_addr: Option<SocketAddr>,
     /// The metrics address zebrad reported as opened in this run.
     pub metrics_addr: Option<SocketAddr>,
-    /// The light wallet endpoint zebrad reported as opened in this run. A
-    /// status from a backend without the field reads as none.
-    #[serde(default)]
-    pub lightwalletd_addr: Option<SocketAddr>,
     /// How the previous run ended.
     pub last_exit: Option<ExitInfo>,
     /// A zebrad from an earlier launcher run that is still alive, if detected.
@@ -466,7 +435,6 @@ impl Default for Status {
             started_at: None,
             rpc_addr: None,
             metrics_addr: None,
-            lightwalletd_addr: None,
             last_exit: None,
             stale: None,
             stop_is_graceful: true,
@@ -571,11 +539,6 @@ pub struct Settings {
     /// The light or dark look, or following the operating system. Files
     /// without it follow the system.
     pub theme: Theme,
-    /// The public services (docs/PUBLIC-SERVICES.md). Only the public-services
-    /// commands change it: `set_settings` keeps the stored section and
-    /// `get_settings` leaves it out.
-    #[serde(skip_serializing_if = "public::PublicConfig::is_empty")]
-    pub public: public::PublicConfig,
 }
 
 impl Settings {
@@ -604,7 +567,6 @@ impl Default for Settings {
             grafana_url: None,
             first_run_done: false,
             theme: Theme::System,
-            public: public::PublicConfig::default(),
         }
     }
 }
@@ -718,14 +680,6 @@ pub struct NodeDetails {
     /// `getblockchaininfo.upgrades` with the highest activation height.
     #[serde(default)]
     pub active_upgrade: Option<String>,
-    /// Every network upgrade zebrad knows for its network, by activation height: the
-    /// explorer keys its rules to these heights.
-    #[serde(default)]
-    pub upgrades: Vec<NetworkUpgrade>,
-    /// The consensus branches of the tip and of the next block, which differ when the next
-    /// block activates an upgrade.
-    #[serde(default)]
-    pub consensus: Option<ConsensusBranches>,
     /// zebrad's P2P user agent, such as `/Zebra:7.0.0/`.
     #[serde(default)]
     pub subversion: Option<String>,
@@ -740,41 +694,6 @@ pub struct NodeDetails {
     pub mempool_usage: Option<u64>,
     /// When these details were last refreshed.
     pub updated_at: SystemTime,
-}
-
-/// A network upgrade as zebrad reports it in `getblockchaininfo.upgrades`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkUpgrade {
-    /// zebrad's name for it, such as `NU6.1`.
-    pub name: String,
-    /// Its consensus branch id in hex, such as `4dec4df0`.
-    pub branch_id: String,
-    /// The height of its first block.
-    pub activation_height: u64,
-    /// Whether it is active yet.
-    pub status: UpgradeStatus,
-}
-
-/// Whether a network upgrade is active ([`NetworkUpgrade::status`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UpgradeStatus {
-    /// Activated at or below the tip.
-    Active,
-    /// It has an activation height above the tip.
-    Pending,
-    /// It has no activation height on this network.
-    Disabled,
-}
-
-/// The consensus branch ids of the tip and of the next block, in hex
-/// (`getblockchaininfo.consensus`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsensusBranches {
-    /// The branch the tip was validated with.
-    pub chain_tip: String,
-    /// The branch the next block is validated with.
-    pub next_block: String,
 }
 
 /// One peer, from `getpeerinfo`.
@@ -1220,17 +1139,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zingods_exit_classes_are_deterministic() {
-        for (class, wire) in [
-            (ExitClass::DiskFull, "disk_full"),
-            (ExitClass::IndexBroken, "index_broken"),
-        ] {
-            assert!(class.is_deterministic(), "{class:?}");
-            assert_eq!(serde_json::to_value(class).unwrap(), wire);
-        }
-    }
-
-    #[test]
     fn eos_window_bounds() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         let day = Duration::from_secs(86_400);
@@ -1526,8 +1434,6 @@ mod tests {
         assert_eq!(details.chain_supply_zec, None);
         assert!(details.value_pools.is_empty());
         assert_eq!(details.active_upgrade, None);
-        assert!(details.upgrades.is_empty());
-        assert_eq!(details.consensus, None);
         assert_eq!(details.mempool_usage, None);
         assert_eq!(
             details.updated_at,
@@ -1547,21 +1453,11 @@ mod tests {
                 zec: 0.5,
             }],
             active_upgrade: Some("NU6".into()),
-            upgrades: vec![NetworkUpgrade {
-                name: "NU6".into(),
-                branch_id: "c8e71055".into(),
-                activation_height: 2_726_400,
-                status: UpgradeStatus::Active,
-            }],
-            consensus: Some(ConsensusBranches {
-                chain_tip: "c8e71055".into(),
-                next_block: "c8e71055".into(),
-            }),
             ..details
         };
         let json = serde_json::to_value(&full).unwrap();
-        assert_eq!(json["upgrades"][0]["status"], "active");
-        assert_eq!(json["consensus"]["next_block"], "c8e71055");
+        assert_eq!(json["active_upgrade"], "NU6");
+        assert_eq!(json["value_pools"][0]["id"], "sapling");
         let round_trip: NodeDetails =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
         assert_eq!(round_trip, full);
