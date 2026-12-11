@@ -1740,9 +1740,9 @@ async fn a_new_program_runs_from_the_next_spawn_a_crash_restart_too() {
     within(fx.registry.shutdown()).await;
 }
 
-/// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v30`) into its
-/// own `v31`, so a Zakura node is kept off a folder that holds one: added there or, as here,
-/// moved there.
+/// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v29`) into its
+/// own format, so a Zakura node is kept off a folder that holds one: added there or, as here,
+/// moved there. A folder with Zakura 1.8's own database (`v30`) was refused as a zebrad one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1764,9 +1764,14 @@ async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
         .await
         .expect("the node list");
     let registry = registry::spawn(config(&paths, nothing_in_use), settings).expect("registry");
+    let own = dir.path().join("zakura-1.8");
+    fs::create_dir_all(own.join("state/state/v30/mainnet")).expect("a Zakura 1.8 database");
+    within(registry.choose_data_dir(&zakura.id, &own.display().to_string()))
+        .await
+        .expect("Zakura's own database");
     let chain = dir.path().join("chain");
-    let zebrads = chain.join("state").join("state").join("v30");
-    fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad database");
+    let zebrads = chain.join("state").join("state").join("v29");
+    fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad 7 database");
     let err = within(registry.choose_data_dir(&zakura.id, &chain.display().to_string()))
         .await
         .expect_err("Zakura would take it over");

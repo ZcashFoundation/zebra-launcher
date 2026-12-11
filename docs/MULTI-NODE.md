@@ -133,9 +133,11 @@ A Zcash full node forked from Zebra by Valar Group and Project Tachyon
   transactions), one way only. Pruned snapshots (about 12 GiB) and archive ones (256 GiB) are
   published with a `latest.json` and SHA-256 sums but no signature: Zeal can offer "start
   from a snapshot", saying it is checked against the published checksum only.
-- Its database format (v30 in 1.8.0) differs from zebrad 7's (v29): a Zakura node never
-  reuses a Zebra state folder. Like zebrad it halts at its end of support (1.8.0 at height
-  3,643,309, early December 2026).
+- Its database formats are its own: `v30` in 1.8 and `v32` in 1.9.1, where zebrad's are `v27`
+  (2 to 5), `v28` (6) and `v29` (7). It reuses an older database in its state folder, a
+  zebrad one included: it renames the newest one older than its own format into it and
+  upgrades it, and zebrad cannot read it again. Like zebrad it halts at its end of support
+  (1.8.0 at height 3,643,309, early December 2026).
 
 ### What this means for the design
 
@@ -235,8 +237,9 @@ takes the ports at its next start.
 
 Each node has its own data folder; adding a node that points at another node's folder is
 refused, and zebrad's `DbLocked` class still catches anything outside Zeal. Zakura renames a
-zebrad database it finds in its chain state (`state/v27` to `v30`) into its own `v31`, so a
-Zakura node is not added on, or moved to, a folder that holds one. The add-node
+zebrad database it finds in its chain state (`state/v27` to `v29`) into its own format, so a
+Zakura node is not added on, or moved to, a folder that holds one. A folder with a Zakura
+database (`v30` and up) is accepted: Zakura upgrades its own. The add-node
 flow shows the free space of the chosen folder and an estimate for the kind and network;
 when several nodes share a disk, the overview sums their estimates against the free space
 and warns before the disk fills, not after.
