@@ -1828,7 +1828,8 @@ async fn a_program_saved_while_a_start_resolves_the_old_one_is_the_one_it_runs()
 
 /// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v29`) into its
 /// own format, so a Zakura node is kept off a folder that holds one: added there or, as here,
-/// moved there. A folder with Zakura 1.8's own database (`v30`) was refused as a zebrad one.
+/// moved there. A folder with Zakura 1.9's own database (`v32`) is accepted. M4 review: a zebrad
+/// 8 database (`v30`) was taken for Zakura 1.8's and accepted, so Zakura would convert it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1850,18 +1851,20 @@ async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
         .await
         .expect("the node list");
     let registry = registry::spawn(config(&paths, nothing_in_use), settings).expect("registry");
-    let own = dir.path().join("zakura-1.8");
-    fs::create_dir_all(own.join("state/state/v30/mainnet")).expect("a Zakura 1.8 database");
+    let own = dir.path().join("zakura-1.9");
+    fs::create_dir_all(own.join("state/state/v32/mainnet")).expect("a Zakura 1.9 database");
     within(registry.choose_data_dir(&zakura.id, &own.display().to_string()))
         .await
         .expect("Zakura's own database");
-    let chain = dir.path().join("chain");
-    let zebrads = chain.join("state").join("state").join("v29");
-    fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad 7 database");
-    let err = within(registry.choose_data_dir(&zakura.id, &chain.display().to_string()))
-        .await
-        .expect_err("Zakura would take it over");
-    assert_eq!(err, NodeError::ZebradState(zebrads.display().to_string()));
+    for (folder, version) in [("chain-7", "v29"), ("chain-8", "v30")] {
+        let chain = dir.path().join(folder);
+        let zebrads = chain.join("state").join("state").join(version);
+        fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad database");
+        let err = within(registry.choose_data_dir(&zakura.id, &chain.display().to_string()))
+            .await
+            .expect_err("Zakura would take it over");
+        assert_eq!(err, NodeError::ZebradState(zebrads.display().to_string()));
+    }
     within(registry.shutdown()).await;
 }
 

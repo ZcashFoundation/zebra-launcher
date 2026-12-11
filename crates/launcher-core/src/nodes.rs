@@ -353,7 +353,9 @@ pub enum NodeError {
     DataDirDeleting { dir: String, holder: String },
     /// A Zakura node's chain state folder holds zebrad's database ([`check_zakura_state`]).
     #[error(
-        "{0} holds a zebrad database, which Zakura would convert into its own: choose another folder"
+        "{0} holds a zebrad database{or_zakura}, which Zakura would convert into its own: choose \
+         another folder",
+        or_zakura = if .0.ends_with("v30") { " (or a Zakura 1.8 one: both are v30)" } else { "" }
     )]
     ZebradState(String),
     /// The stop grace period is out of bounds.
@@ -672,15 +674,16 @@ pub fn check_data_dir_with(
 }
 
 /// Refuses a Zakura node whose chain state folder holds a zebrad database: `state/v27` (zebrad 2
-/// to 5), `v28` (6) or `v29` (7). Zakura renames the newest database older than its own format
-/// into it (1.9.1's `v32`), and zebrad could not read it again. `v30` and up are Zakura's own
-/// (1.8 wrote `v30`), which it upgrades. Reads the disk.
+/// to 5), `v28` (6), `v29` (7) or `v30` (8). Zakura renames the newest database older than its
+/// own format into it (1.9.1's `v32`), and zebrad could not read it again. Zakura 1.8 wrote
+/// `v30` too, so its folder is refused as well: the smaller harm. Zakura's later ones (`v31` and
+/// up) are its own, which it upgrades. Reads the disk.
 pub fn check_zakura_state(node: &NodeSpec, paths: &Paths) -> Result<(), NodeError> {
     if node.kind != NodeKind::Zakura {
         return Ok(());
     }
     let databases = node.state_dir(paths).join("state");
-    let mut zebrads = (27..=29).map(|version| databases.join(format!("v{version}")));
+    let mut zebrads = (27..=30).map(|version| databases.join(format!("v{version}")));
     match zebrads.find(|db| db.exists()) {
         Some(db) => Err(NodeError::ZebradState(db.display().to_string())),
         None => Ok(()),
