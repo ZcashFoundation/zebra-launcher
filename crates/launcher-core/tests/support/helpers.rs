@@ -20,7 +20,7 @@ use launcher_core::{
     monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     policy::RestartPolicy,
     process::ZebradCommand,
-    supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
+    supervisor::{self, BeforeSpawn, Listener, SupervisorConfig, SupervisorHandle},
 };
 use launcher_types::{LogLine, PortRole, Status};
 use tokio::{sync::mpsc, time::timeout};
@@ -90,6 +90,12 @@ pub fn rpc_endpoint(cookie_dir: &Path) -> (String, Listener) {
             addr,
         },
     )
+}
+
+/// A step before each spawn that writes nothing and gives `listeners`, which the spawn checks
+/// and its run records, as a node's runtime gives its ports.
+pub fn listening(listeners: Vec<Listener>) -> Option<BeforeSpawn> {
+    Some(BeforeSpawn(Arc::new(move |_| listeners.clone())))
 }
 
 /// A supervisor with the RPC monitor a node's runtime gives it, which marks each run ready

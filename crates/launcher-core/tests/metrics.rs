@@ -58,7 +58,7 @@ async fn a_snapshot_appears_while_running_and_clears_on_stop() {
     );
     std::fs::write(&config_path, toml).expect("write config");
     let mut config = fast_supervisor_config(fake_zebrad_command("ok", &config_path));
-    config.listeners = watch::channel(vec![rpc, endpoint]).1;
+    config.before_spawn = support::listening(vec![rpc, endpoint]);
     let handle = spawn_monitored(config, cookie_dir.join(".cookie"));
     let mut metrics = poller::spawn(
         handle.watch_status(),

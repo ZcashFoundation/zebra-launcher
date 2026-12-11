@@ -278,8 +278,8 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | Channel | Direction | Carries |
 | --- | --- | --- |
 | `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`), `Ready{run}` (the RPC monitor's: that run's RPC answered) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
-| `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`); the RPC, metrics and health ones are each run's `Status.rpc_addr`, `metrics_addr` and `health_addr` |
-| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `run` (the current or last run's id), `pid`, `started_at`, the run's `rpc_addr`, `metrics_addr` and `health_addr`, set from the node's listeners at the spawn, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
+| `BeforeSpawn` | in | the step run before every spawn (`SupervisorConfig::before_spawn`), given the start's `StartOptions`: a node's runtime writes its managed keys there and returns the addresses zebrad will listen on, from one reading of the node, which the spawn tries; the RPC, metrics and health ones are the run's `Status.rpc_addr`, `metrics_addr` and `health_addr` |
+| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `run` (the current or last run's id), `pid`, `started_at`, the run's `rpc_addr`, `metrics_addr` and `health_addr`, set from the addresses the spawn's step gave, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
 | `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (a `FinalReadings` whose requests the hub takes): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
@@ -636,7 +636,8 @@ it on save.
 
 The managed keys are launcher-owned: the supervisor and the RPC monitor rely on them.
 `config::ensure` brings them up to date for every node at launch, before every spawn
-of zebrad (below), and when the node's network, ports or data folder change, and `config::begin_apply_with_managed` overrides
+of zebrad (below), and when the node's network or data folder changes, or its ports while it
+is stopped, and `config::begin_apply_with_managed` overrides
 any edit to them before saving, so the editor cannot change them; they change only
 through the launcher (the network and the data folder chosen at first run or in
 Settings, the ports given to a node when it is added).
@@ -733,17 +734,20 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 No node is started before the first run is complete: `firstrun::start_allowed` is the
 one rule, checked at launch, by the tray (whose Start item stays disabled until then) and
 by every start (`NodeHandle::start`: `start_node`, `start_node_killing_stale`,
-`restart_node`). A start then takes a start permit and, for a moment, the config permit
-(a config apply in flight refuses it: "try again"), and resolves the node's program with
+`restart_node`). A start then takes a start permit, is refused while a config apply holds
+the config permit ("try again"), and resolves the node's program with
 the registry's resolver. The result goes to the supervisor
 (`SupervisorHandle::set_command`), which runs it from the next spawn on, crash restarts
 and the restart of `apply_config` included; a program that does not resolve fails the
 spawn as `SpawnFailed`, marked as never run, with the reason. Right before every spawn,
 crash restarts included, the supervisor runs the step its runtime gave it
-(`SupervisorConfig::before_spawn`), which writes the managed keys of `zebrad.toml` again
-(`config::ensure`), so a key edited on disk, even while zebrad ran, does not reach zebrad.
-It takes the config permit for that and skips the write while another writer holds it:
-a config apply restarts zebrad with the file it wrote. A node's runtime is
+(`SupervisorConfig::before_spawn`). It reads the node's spec once, writes its managed keys
+into `zebrad.toml` again (`config::ensure`), so a key edited on disk, even while zebrad ran,
+does not reach zebrad, and returns the addresses zebrad will listen on: the supervisor checks
+them and the run records them, so a run never pairs a file with another reading's ports. It
+takes the config permit for the write and skips it while another writer holds it (a config
+apply writing the file), except in the apply's own starts (`StartOptions::holds_config`),
+which write nothing meanwhile. A node's runtime is
 made without resolving anything, so a release not downloaded yet does not keep Zeal from
 opening. The data commands run only while their node is `Stopped` or `Failed`.
 Each node's gates (`launcher_core::gates::NodeGates`) keep them apart from starts: each

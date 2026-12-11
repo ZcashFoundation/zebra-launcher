@@ -78,6 +78,7 @@ enum ChildEvent {
 /// [`Actor::terminate_stale`].
 struct PendingStale {
     stale: StaleProcess,
+    options: StartOptions,
     start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
 }
 
@@ -426,7 +427,7 @@ impl Actor {
             match pidfile::check(path) {
                 Ok(Some(stale)) => {
                     if options.kill_stale {
-                        self.terminate_stale(stale, start_replies);
+                        self.terminate_stale(stale, options, start_replies);
                     } else {
                         self.report_stale(&stale, start_replies);
                     }
@@ -436,7 +437,7 @@ impl Actor {
                 Err(err) => tracing::warn!(?err, "could not read the zebrad pid file"),
             }
         }
-        self.launch(start_replies).await;
+        self.launch(options, start_replies).await;
     }
 
     /// Fails `start_replies` with the stale zebrad and shows it in the status
@@ -517,6 +518,7 @@ impl Actor {
     fn terminate_stale(
         &mut self,
         stale: StaleProcess,
+        options: StartOptions,
         start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     ) {
         let pid = stale.pid;
@@ -534,6 +536,7 @@ impl Actor {
         });
         self.pending_stale = Some(PendingStale {
             stale,
+            options,
             start_replies,
         });
     }
@@ -552,20 +555,32 @@ impl Actor {
         self.note(format!(
             "terminated a zebrad left behind by an earlier run (pid {pid})"
         ));
-        self.launch(pending.start_replies).await;
+        self.launch(pending.options, pending.start_replies).await;
     }
 
-    /// Spawns zebrad; the stale check has passed. A listener address that
-    /// another program holds fails the start first, and a program that did
-    /// not resolve ([`SupervisorConfig::unresolved`]) fails it as a spawn would.
-    /// [`SupervisorConfig::before_spawn`] runs right before the spawn.
-    async fn launch(&mut self, start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>) {
+    /// Spawns zebrad for a start with `options`; the stale check has passed.
+    /// [`SupervisorConfig::before_spawn`] runs first and gives the addresses zebrad will listen
+    /// on: one that another program holds fails the start, and the run records them, so the
+    /// check, the file the step wrote and the run come from one reading of the node. A program
+    /// that did not resolve ([`SupervisorConfig::unresolved`]) fails the start as a spawn would.
+    async fn launch(
+        &mut self,
+        options: StartOptions,
+        start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
+    ) {
         self.status.send_modify(|s| s.stale = None);
         if let Some((_, task)) = self.stale_watch.take() {
             task.abort();
         }
 
-        let taken = first_taken(&self.config.listeners.borrow());
+        let listeners = match self.config.before_spawn.clone() {
+            // The step logs what fails in it; zebrad starts all the same.
+            Some(BeforeSpawn(step)) => tokio::task::spawn_blocking(move || step(options))
+                .await
+                .map_err(|err| io::Error::other(format!("the start could not be prepared: {err}"))),
+            None => Ok(Vec::new()),
+        };
+        let taken = listeners.as_deref().ok().and_then(first_taken);
         if let Some(taken) = taken {
             let detail = format!(
                 "the {} port {} is already in use by another program",
@@ -593,18 +608,17 @@ impl Actor {
             return;
         }
 
-        let spawned = match &self.config.unresolved {
-            None => {
-                if let Some(BeforeSpawn(step)) = self.config.before_spawn.clone() {
-                    // The step logs what fails in it; zebrad starts all the same.
-                    let _ = tokio::task::spawn_blocking(move || step()).await;
-                }
-                self.spawner.spawn(self.config.command.clone()).await
-            }
-            Some(why) => Err(io::Error::new(io::ErrorKind::NotFound, why.clone())),
+        let spawned = match (listeners, &self.config.unresolved) {
+            (Err(err), _) => Err(err),
+            (Ok(_), Some(why)) => Err(io::Error::new(io::ErrorKind::NotFound, why.clone())),
+            (Ok(listeners), None) => self
+                .spawner
+                .spawn(self.config.command.clone())
+                .await
+                .map(|spawned| (spawned, listeners)),
         };
         match spawned {
-            Ok(spawned) => self.install_run(spawned, start_replies),
+            Ok((spawned, listeners)) => self.install_run(spawned, &listeners, start_replies),
             Err(err) => {
                 self.note(format!("could not start zebrad: {err}"));
                 let info = ExitInfo {
@@ -631,9 +645,11 @@ impl Actor {
         }
     }
 
+    /// Makes `spawned` the current run, listening on `listeners`.
     fn install_run(
         &mut self,
         spawned: SpawnedChild,
+        listeners: &[Listener],
         start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     ) {
         let SpawnedChild {
@@ -649,15 +665,12 @@ impl Actor {
         let spawned_at = SystemTime::now();
         let spawned = Instant::now();
         let probe = handle.probe(id, spawned_at, spawned);
-        let (rpc_addr, metrics_addr, health_addr) = {
-            let listeners = self.config.listeners.borrow();
-            let addr = |role: PortRole| listeners.iter().find(|l| l.role == role).map(|l| l.addr);
-            (
-                addr(PortRole::Rpc),
-                addr(PortRole::Metrics),
-                addr(PortRole::Health),
-            )
-        };
+        let addr = |role: PortRole| listeners.iter().find(|l| l.role == role).map(|l| l.addr);
+        let (rpc_addr, metrics_addr, health_addr) = (
+            addr(PortRole::Rpc),
+            addr(PortRole::Metrics),
+            addr(PortRole::Health),
+        );
 
         // A spawned task does not inherit the actor's span: the exit waiter, which logs, runs in
         // the node's own. The pumps log nothing, so they are not entered into it on every line.

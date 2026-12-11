@@ -200,8 +200,9 @@ pub fn port_in_use(role: PortRole, port: u16) -> bool {
     supervisor::taken(&Listener { role, addr })
 }
 
-/// The addresses a node's supervisor checks before every start.
-fn listeners(spec: &NodeSpec) -> Vec<Listener> {
+/// The addresses zebrad listens on with `spec`'s ports: those a spawn checks and its run
+/// records ([`runtime`]).
+pub(crate) fn listeners(spec: &NodeSpec) -> Vec<Listener> {
     spec.ports
         .iter()
         .map(|port| Listener {
@@ -396,17 +397,18 @@ impl NodeHandle {
         unless_cancelled(self.supervisor.start_with(options).await)
     }
 
-    /// What every start does first, holding the node's config permit, so a
-    /// config apply in flight refuses it: it resolves the node's program,
-    /// which its supervisor runs from its next spawn on, crash restarts
-    /// included. A program that does not resolve fails that spawn as
-    /// `SpawnFailed` with the reason. The managed keys of `zebrad.toml` are
-    /// written again right before each spawn ([`runtime::spawn`]).
+    /// What every start does first, refused while a config apply holds the node's config
+    /// permit: it resolves the node's program, which its supervisor runs from its next spawn
+    /// on, crash restarts included. A program that does not resolve fails that spawn as
+    /// `SpawnFailed` with the reason. The managed keys of `zebrad.toml` are written again right
+    /// before each spawn ([`runtime::spawn`]), which skips them while the permit is held, so it
+    /// is not held here.
     async fn prepare(&self) -> Result<(), StartError> {
-        let _config = self
-            .gates
-            .try_config_permit()
-            .map_err(StartError::Refused)?;
+        drop(
+            self.gates
+                .try_config_permit()
+                .map_err(StartError::Refused)?,
+        );
         Ok(self.set_program().await?)
     }
 
@@ -529,7 +531,6 @@ enum Event {
 struct Runtime {
     handle: NodeHandle,
     spec: watch::Sender<NodeSpec>,
-    listeners: watch::Sender<Vec<Listener>>,
     /// A removal is under way.
     removing: bool,
 }
@@ -891,8 +892,9 @@ impl RegistryHandle {
     /// Changes a node ([`nodes::plan_update`], probed with
     /// [`RegistryConfig::port_in_use`]). A new network moves its ports and
     /// rewrites the managed keys of its `zebrad.toml` right away, only while
-    /// the node is stopped or failed and no configuration change is being
-    /// applied; new ports rewrite them too, running or not. Both take effect on
+    /// the node is stopped or failed and nothing starts it; new ports rewrite them
+    /// right away then too, and otherwise at the node's next spawn, a crash restart's
+    /// included, which checks and records the ports it writes. Both take effect on
     /// the node's next start, a new stop grace period on the next launch. A new
     /// program, a picked one run first ([`check_picked`]), is the supervisor's
     /// at once and runs from the next spawn, a crash restart too.
@@ -1313,7 +1315,6 @@ impl Actor {
     /// spawner), monitor and poller, its track on the hub, and its gates.
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
         let paths = spec.paths(&self.config.paths);
-        let (listeners_tx, listeners_rx) = watch::channel(listeners(&spec));
         // Made first: the hub names the node from it, so a rename reaches its lines.
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
         // Shared by the gates and the runtime's rewrite of the managed keys at each spawn.
@@ -1333,7 +1334,6 @@ impl Actor {
             &self.hub,
             &self.spawner,
             spec_rx.clone(),
-            listeners_rx,
             config_writer.clone(),
         )?;
         // Phase changes reach the summaries through the actor.
@@ -1374,7 +1374,6 @@ impl Actor {
                 ended,
             },
             spec: spec_tx,
-            listeners: listeners_tx,
             removing: false,
         })
     }
@@ -1644,39 +1643,36 @@ impl Actor {
         if next == current {
             return Ok(runtime.handle.info());
         }
-        // A running zebrad keeps the network it started on, so the node moves
-        // only while it is stopped or failed, as for a new data folder, and
-        // no start begins until the move is saved.
-        let _data = if next.network != current.network {
-            let permit = runtime
-                .handle
-                .gates
-                .data_change_permit()
-                .map_err(NodeError::Failed)?;
+        let new_keys =
+            next.managed_keys(&self.config.paths) != current.managed_keys(&self.config.paths);
+        // The managed keys are written now only while no spawn can begin: zebrad stopped or
+        // failed, with every start permit held until the change is saved, as for a new data
+        // folder. A running zebrad keeps the network it started on, so a new network waits for
+        // that. New ports on a node that runs or starts are written by its next spawn, which
+        // checks and records the ports it writes: a spawn meanwhile cannot pair this file with
+        // the ports of the spec before it ([`runtime::spawn`]).
+        let gates = &runtime.handle.gates;
+        let data = if next.network != current.network {
+            Some(gates.data_change_permit().map_err(NodeError::Failed)?)
+        } else if new_keys {
+            gates.data_change_permit().ok()
+        } else {
+            None
+        };
+        // Under the node's config permit, so no apply interleaves.
+        let config_permit = if new_keys && data.is_some() {
+            let permit = gates.try_config_permit().map_err(NodeError::Failed)?;
+            let files = next.paths(&self.config.paths);
+            let keys = next.managed_keys(&self.config.paths);
+            blocking(move || config::ensure(&files, &keys).map_err(io::Error::other))
+                .await
+                .map_err(|err| {
+                    NodeError::Failed(format!("zebrad.toml could not be updated: {err}"))
+                })?;
             Some(permit)
         } else {
             None
         };
-        // A new network or new ports change the managed keys: written now,
-        // under the node's config permit, so no apply interleaves.
-        let config_permit =
-            if next.managed_keys(&self.config.paths) != current.managed_keys(&self.config.paths) {
-                let permit = runtime
-                    .handle
-                    .gates
-                    .try_config_permit()
-                    .map_err(NodeError::Failed)?;
-                let files = next.paths(&self.config.paths);
-                let keys = next.managed_keys(&self.config.paths);
-                blocking(move || config::ensure(&files, &keys).map_err(io::Error::other))
-                    .await
-                    .map_err(|err| {
-                        NodeError::Failed(format!("zebrad.toml could not be updated: {err}"))
-                    })?;
-                Some(permit)
-            } else {
-                None
-            };
         let mut specs = self.specs();
         specs[index] = next.clone();
         if let Err(err) = self.save(specs).await {
@@ -1686,7 +1682,6 @@ impl Actor {
             return Err(err);
         }
         let runtime = &mut self.nodes[index];
-        runtime.listeners.send_replace(listeners(&next));
         runtime.spec.send_replace(next.clone());
         if next.id != current.id {
             // The first run gave the node its network's id: a new handle.

@@ -54,7 +54,7 @@ fn fixture_with(mode: &str, customize: impl FnOnce(&mut SupervisorConfig)) -> Fi
         role: PortRole::Rpc,
         addr: keys.rpc_addr,
     };
-    config.listeners = tokio::sync::watch::channel(vec![rpc]).1;
+    config.before_spawn = support::listening(vec![rpc]);
     customize(&mut config);
     let handle = spawn_monitored(config, paths.rpc_cookie_file());
     Fixture {

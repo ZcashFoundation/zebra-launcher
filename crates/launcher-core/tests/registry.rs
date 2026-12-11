@@ -32,7 +32,7 @@ use launcher_core::{
     resources,
     settings::{SettingsHandle, SettingsStore},
     stream::pump_logs,
-    supervisor::{Note, StartOptions, SupervisorError},
+    supervisor::{BeforeSpawn, Note, StartOptions, SupervisorError},
     updates::EosStats,
 };
 use launcher_types::{
@@ -1352,8 +1352,10 @@ fn an_ipv6_only_listener_holds_a_p2p_port() {
 
 /// Seed 1: a node's ports were fixed once it was added. An edit is checked as an add is, with
 /// the real probe: a port another program holds is refused, while the ports the running node
-/// holds are not probed. The new port is written to zebrad.toml at once, and the run keeps the
-/// one it started with until the next start.
+/// holds are not probed. The run and its zebrad.toml keep the port it started with: the next
+/// spawn writes the new one and records it from the same reading of the node. The edit wrote
+/// the file at once and the spec only after the save, so a spawn meanwhile (a crash restart)
+/// ran the new file and recorded the old port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_next_start() {
     let fx = fixture_with(true, registry::port_in_use).await;
@@ -1394,11 +1396,10 @@ async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_n
         .expect("a free port, beside the ones the node holds");
     assert_eq!(info.port(PortRole::Rpc), Some(rpc));
     assert_eq!(fx.settings.nodes()[0].port(PortRole::Rpc), Some(rpc));
-    let toml = fs::read_to_string(node.paths.zebrad_config()).expect("zebrad.toml");
-    assert!(
-        toml.contains(&format!("listen_addr = \"127.0.0.1:{rpc}\"")),
-        "{toml}"
-    );
+    let rpc_key = |addr: String| format!("listen_addr = \"{addr}\"");
+    let toml = || fs::read_to_string(node.paths.zebrad_config()).expect("zebrad.toml");
+    let old = running.rpc_addr.expect("the run's RPC address").to_string();
+    assert!(toml().contains(&rpc_key(old)), "{}", toml());
     assert_eq!(node.supervisor.status().rpc_addr, running.rpc_addr);
 
     within(node.supervisor.stop()).await.expect("stop");
@@ -1410,6 +1411,8 @@ async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_n
     })
     .await;
     assert_eq!(again.rpc_addr.map(|addr| addr.port()), Some(rpc));
+    let new = format!("127.0.0.1:{rpc}");
+    assert!(toml().contains(&rpc_key(new)), "{}", toml());
     drop(holder);
     within(fx.registry.shutdown()).await;
 }
@@ -2566,9 +2569,15 @@ async fn another_nodes_zebrad_on_a_recorded_pid_is_not_a_leftover() {
         .expect("stop the second node");
 
     recorded();
-    within(second.start(&done(), StartOptions { kill_stale: true }))
-        .await
-        .expect("the second node starts");
+    within(second.start(
+        &done(),
+        StartOptions {
+            kill_stale: true,
+            ..StartOptions::default()
+        },
+    ))
+    .await
+    .expect("the second node starts");
     first_still_runs("after a start that terminates a leftover");
     within(second.supervisor.stop())
         .await
@@ -2728,7 +2737,11 @@ async fn a_renamed_first_nodes_warnings_name_its_new_id() {
                 .command
                 .env
                 .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "60000".into()));
-            supervisor.listeners = watch::channel(Vec::new()).1;
+            let step = supervisor.before_spawn.take().expect("the node's step");
+            supervisor.before_spawn = Some(BeforeSpawn(Arc::new(move |options| {
+                (step.0)(options);
+                Vec::new()
+            })));
             supervisor.pidfile = Some(pidfile.clone());
         }));
         config

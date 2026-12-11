@@ -7,6 +7,7 @@ use std::{
     io::{BufRead, BufReader},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -17,7 +18,8 @@ use launcher_core::{
     pidfile,
     process::ZebradCommand,
     supervisor::{
-        self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError, SupervisorHandle,
+        self, BeforeSpawn, Listener, Note, StartOptions, SupervisorConfig, SupervisorError,
+        SupervisorHandle,
     },
 };
 use launcher_types::{
@@ -64,7 +66,7 @@ fn fixture_with(mode: &str, rpc_keys: &str) -> Fixture {
     let mut config = fast_supervisor_config(fake_zebrad_command(mode, &config_path));
     config.pidfile = Some(dir.path().join("zebrad.pid"));
     config.log_file = Some(RotatingLogConfig::new(dir.path().join("zebrad.log")));
-    config.listeners = tokio::sync::watch::channel(vec![rpc]).1;
+    config.before_spawn = support::listening(vec![rpc]);
     Fixture {
         _dir: dir,
         config,
@@ -924,7 +926,7 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
         role: PortRole::Rpc,
         addr: taken,
     }]);
-    fx.config.listeners = receiver;
+    fx.config.before_spawn = Some(BeforeSpawn(Arc::new(move |_| receiver.borrow().clone())));
     let handle = fx.spawn();
 
     let err = within(handle.start()).await.expect_err("the port is taken");
@@ -955,7 +957,7 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
     );
     assert!(!contains(&history, "zebrad started"));
 
-    // The ports follow the watch: with a port nobody holds the start goes
+    // The ports are the step's at each spawn: with a port nobody holds the start goes
     // ahead. (The port just freed could already be another test's.)
     listeners.send_replace(vec![fx.rpc]);
     within(handle.start())
@@ -1235,9 +1237,12 @@ async fn stale_pidfile_blocks_start_unless_killed() {
     // parent, so reap it in the background or it would linger as a zombie that
     // `is_alive` still reports.
     let reaper = tokio::task::spawn_blocking(move || orphan.wait());
-    within(handle.start_with(StartOptions { kill_stale: true }))
-        .await
-        .expect("start after kill");
+    within(handle.start_with(StartOptions {
+        kill_stale: true,
+        ..StartOptions::default()
+    }))
+    .await
+    .expect("start after kill");
     assert_eq!(handle.status().phase, Phase::Running);
     assert_eq!(handle.status().stale, None);
     // The orphan either shut down gracefully on SIGTERM (exit 0) or was killed
@@ -1425,7 +1430,14 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     let handle = fx.spawn();
     let starter = {
         let handle = handle.clone();
-        tokio::spawn(async move { handle.start_with(StartOptions { kill_stale: true }).await })
+        tokio::spawn(async move {
+            handle
+                .start_with(StartOptions {
+                    kill_stale: true,
+                    ..StartOptions::default()
+                })
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     // The actor is not blocked on the stale zebrad: on Unix it is still waiting for the

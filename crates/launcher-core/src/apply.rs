@@ -27,7 +27,7 @@ use tokio::task::{JoinError, spawn_blocking};
 use crate::{
     config::{self, ConfigEditError, ManagedKeys, PendingApply},
     paths::NodePaths,
-    supervisor::{SupervisorError, SupervisorHandle},
+    supervisor::{StartOptions, SupervisorError, SupervisorHandle},
 };
 
 /// What [`apply_and_restart`] needs from the zebrad supervisor. Implemented
@@ -40,7 +40,8 @@ pub trait ApplyNode: Sync {
     fn stop(&self) -> impl Future<Output = Result<(), SupervisorError>> + Send;
     /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
     /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT), after
-    /// which it answers `Ok` with zebrad still `Starting`.
+    /// which it answers `Ok` with zebrad still `Starting`. The caller holds the
+    /// node's config permit ([`StartOptions::holds_config`]).
     fn start(&self) -> impl Future<Output = Result<(), SupervisorError>> + Send;
 }
 
@@ -54,7 +55,11 @@ impl ApplyNode for SupervisorHandle {
     }
 
     async fn start(&self) -> Result<(), SupervisorError> {
-        SupervisorHandle::start(self).await
+        let options = StartOptions {
+            holds_config: true,
+            ..StartOptions::default()
+        };
+        self.start_with(options).await
     }
 }
 

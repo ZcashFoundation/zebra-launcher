@@ -14,11 +14,10 @@ use launcher_core::{
     nodes::NodeSpec,
     paths::Paths,
     process::Spawner,
-    registry::{self, RegistryConfig},
+    registry::RegistryConfig,
     resources,
     rpc::{BlockchainInfo, DeprecationInfo, Info, MempoolInfo, RpcClient, RpcError},
     runtime::{self, NodeActors},
-    supervisor::Listener,
 };
 use launcher_herd::herd::ProbeResult;
 use launcher_types::{Network, NodePort, Phase, PortRole, RpcProblemKind, Status};
@@ -392,11 +391,6 @@ async fn the_request_counter_matches_what_the_fake_received() {
     let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
     let spawner = Spawner::new(Handle::current()).expect("a spawner");
     let (_spec_tx, spec_rx) = watch::channel(spec.clone());
-    let node_listeners = spec.ports.iter().map(|port| Listener {
-        role: port.role,
-        addr: registry::listen_addr(port.role, port.port),
-    });
-    let (_listeners_tx, listeners) = watch::channel(node_listeners.collect());
     let NodeActors {
         supervisor,
         mut stats,
@@ -409,7 +403,6 @@ async fn the_request_counter_matches_what_the_fake_received() {
         &hub,
         &spawner,
         spec_rx,
-        listeners,
         Arc::new(Semaphore::new(1)),
     )
     .expect("the node's actors");

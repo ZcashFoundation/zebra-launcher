@@ -85,9 +85,11 @@ pub fn shutdown_cap(grace: Duration) -> Duration {
 /// the reason.
 pub type ProgramCommand = Result<PathBuf, String>;
 
-/// What [`SupervisorConfig::before_spawn`] runs before every spawn.
+/// What [`SupervisorConfig::before_spawn`] runs before every spawn: given the options of the
+/// start the spawn serves (a crash restart's are the default), it returns the addresses zebrad
+/// will listen on.
 #[derive(Clone)]
-pub struct BeforeSpawn(pub Arc<dyn Fn() + Send + Sync>);
+pub struct BeforeSpawn(pub Arc<dyn Fn(StartOptions) -> Vec<Listener> + Send + Sync>);
 
 impl std::fmt::Debug for BeforeSpawn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,9 +106,15 @@ pub struct SupervisorConfig {
     /// [`SupervisorHandle::set_command`] gives one. A node's runtime starts this way, as its
     /// node resolves the program at every start.
     pub unresolved: Option<String>,
-    /// Run on a blocking thread right before every spawn of `command`, crash restarts
-    /// included, once the ports were found free: a node's runtime writes the managed keys of
-    /// its `zebrad.toml` there. `None` runs nothing.
+    /// Run on a blocking thread before every spawn of `command`, crash restarts included: a
+    /// node's runtime writes the managed keys of its `zebrad.toml` there and returns the
+    /// addresses zebrad will listen on, from one reading of the node. Each is checked before the
+    /// spawn: one that another program holds fails the start as
+    /// [`launcher_types::ExitClass::PortInUse`] before zebrad runs. zebrad's own detection of a
+    /// port in use stays the backstop: the check binds each address briefly ([`addr_in_use`]),
+    /// which some systems allow even while another program listens there. The RPC, metrics and
+    /// health ones are the run's `Status::rpc_addr`, `metrics_addr` and `health_addr`. `None`
+    /// runs nothing and checks no address.
     pub before_spawn: Option<BeforeSpawn>,
     /// How long a requested stop may take before zebrad is killed. Fixed for
     /// the supervisor's lifetime; [`SupervisorHandle::stop_grace`] reports it.
@@ -128,16 +136,6 @@ pub struct SupervisorConfig {
     pub pidfile: Option<PathBuf>,
     /// Where to copy zebrad's output on disk, if anywhere.
     pub log_file: Option<RotatingLogConfig>,
-    /// The addresses zebrad will listen on, checked before every spawn: one
-    /// that another program holds fails the start as
-    /// [`launcher_types::ExitClass::PortInUse`] before zebrad runs. A watch,
-    /// so a node's ports can change (a new network) without a new
-    /// supervisor. zebrad's own detection of a port in use stays the
-    /// backstop: the check binds each address briefly ([`addr_in_use`]),
-    /// which some systems allow even while another program listens there.
-    /// The RPC, metrics and health ones are each run's `Status::rpc_addr`,
-    /// `metrics_addr` and `health_addr`.
-    pub listeners: watch::Receiver<Vec<Listener>>,
     /// Where the actor, its log-file writer and each run's exit waiter log. By default the span
     /// current at [`spawn`]; a node's runtime gives the node's spec, so the
     /// lines of a renamed node name its new id.
@@ -157,7 +155,7 @@ pub struct SupervisorConfig {
     pub spawner: Option<Spawner>,
 }
 
-/// An address zebrad will listen on ([`SupervisorConfig::listeners`]).
+/// An address zebrad will listen on ([`BeforeSpawn`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Listener {
     /// What the port is for, to name it in the failure.
@@ -221,8 +219,8 @@ pub fn taken(listener: &Listener) -> bool {
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), [`START_REPLY_WAIT`], 2,000 lines of history, the default
-    /// restart policy, no pid file, no log file, no listeners to check, nothing
-    /// before a spawn, logs in the span current at [`spawn`], no final readings
+    /// restart policy, no pid file, no log file, nothing before a spawn and so no
+    /// address to check, logs in the span current at [`spawn`], no final readings
     /// and a spawner thread of its own.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
@@ -237,7 +235,6 @@ impl SupervisorConfig {
             restart: RestartPolicy::default(),
             pidfile: None,
             log_file: None,
-            listeners: watch::channel(Vec::new()).1,
             log_span: LogSpan::Current,
             final_readings: None,
             spawner: None,
@@ -285,6 +282,10 @@ pub struct StartOptions {
     /// starting. Without this, such a process makes the start fail with
     /// [`SupervisorError::StaleProcess`] so the user can decide.
     pub kill_stale: bool,
+    /// The caller holds the node's config permit for the whole start and writes no file
+    /// meanwhile: a config apply's start. [`SupervisorConfig::before_spawn`] then writes the
+    /// managed keys, which it otherwise leaves to the permit's holder.
+    pub holds_config: bool,
 }
 
 /// A log subscription: what was logged so far, then a live feed.

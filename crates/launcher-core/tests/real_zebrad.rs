@@ -24,7 +24,6 @@ use launcher_core::{
     supervisor::{Listener, SupervisorConfig, SupervisorError},
 };
 use launcher_types::{ExitClass, Phase, PortRole};
-use tokio::sync::watch;
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -117,11 +116,10 @@ fn instance(zebrad: &Path, dir: &Path, state_dir: &Path) -> Instance {
     config.pidfile = Some(dir.join("zebrad.pid"));
     config.log_file = Some(RotatingLogConfig::new(dir.join("zebrad.log")));
     let listener = |role, addr| Listener { role, addr };
-    config.listeners = watch::channel(vec![
+    config.before_spawn = support::listening(vec![
         listener(PortRole::Rpc, rpc_addr),
         listener(PortRole::Metrics, metrics_addr),
-    ])
-    .1;
+    ]);
     Instance {
         rpc_addr,
         metrics_addr,

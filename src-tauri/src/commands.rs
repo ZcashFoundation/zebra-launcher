@@ -190,7 +190,13 @@ pub async fn start_node_killing_stale(
     let settings = state.settings.current();
     on_node(
         &node,
-        handle.start(&settings, StartOptions { kill_stale: true }),
+        handle.start(
+            &settings,
+            StartOptions {
+                kill_stale: true,
+                ..StartOptions::default()
+            },
+        ),
     )
     .await
     .map_err(message)

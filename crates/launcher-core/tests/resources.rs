@@ -84,7 +84,7 @@ impl Live {
         let (finals, requests) = resources::FinalReadings::channel();
         let mut config = fast_supervisor_config(command);
         config.final_readings = Some(finals);
-        config.listeners = watch::channel(vec![rpc]).1;
+        config.before_spawn = support::listening(vec![rpc]);
         configure(&mut config);
         let handle = spawn_monitored(config, cookie_dir.join(".cookie"));
         let (samples, ended) = hub.track(spec, handle.watch_probe(), Some(requests));
