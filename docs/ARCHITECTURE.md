@@ -642,7 +642,10 @@ that is the file's only writer: the launcher's own settings (updates, close to t
 Grafana, appearance, the first-run marker) at the top level and the nodes in a `nodes`
 list, which the registry saves through it (`SettingsHandle::save_nodes`; a list that
 breaks the rules of `nodes::check_list`, such as a repeated id, is refused, and a file
-with one counts as corrupt). Unknown top-level keys are ignored, so the `public` section
+with one counts as corrupt). A file from a newer Zeal, with a `schema_version` above this
+one's, is not read at all: `SettingsStore::open` fails with `SettingsError::Newer`, the startup
+dialog says so, and the file stays as it is, so going back to an older Zeal never resets the
+node list. Unknown top-level keys are ignored, so the `public` section
 of a development build's file still loads and is dropped by the next save. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the

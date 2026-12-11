@@ -40,6 +40,15 @@ pub enum SettingsError {
     /// The node list breaks a rule every saved list keeps.
     #[error("the node list cannot be saved: {0}")]
     Nodes(#[from] NodeListError),
+    /// `launcher.json` was written by a newer Zeal, whose nodes this one may not know how to
+    /// run: the file is left as it is.
+    #[error(
+        "{} was written by a newer Zeal (schema version {found}; this one reads up to {}), \
+         and was left as it is: open it with the newer Zeal, or move it aside to start afresh",
+        .path.display(),
+        Settings::SCHEMA_VERSION
+    )]
+    Newer { path: PathBuf, found: u64 },
     /// The settings task has stopped.
     #[error("the settings store has stopped")]
     Closed,
@@ -158,11 +167,13 @@ impl SettingsStore {
     /// Loads `launcher.json` and starts the actor task. Must be called inside a
     /// Tokio runtime.
     ///
-    /// A missing file gives the defaults and the first node, on Mainnet. A
-    /// corrupt file (one that does not parse, or whose node list breaks the
-    /// rules of [`nodes::check_list`]) is logged, moved to
-    /// `launcher.json.corrupt` (replacing an older backup) and replaced by the
-    /// defaults on the next update.
+    /// A missing file gives the defaults and the first node, on Mainnet. A file
+    /// from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
+    /// refused with [`SettingsError::Newer`] and left as it is. A corrupt file
+    /// (one that does not parse, or whose node list breaks the rules of
+    /// [`nodes::check_list`]) is logged, moved to `launcher.json.corrupt`
+    /// (replacing an older backup) and replaced by the defaults on the next
+    /// update.
     ///
     /// A file older than schema version 2 (or without a `schema_version`) was
     /// written by a launcher that had no first-run flow: it is migrated by
@@ -407,6 +418,10 @@ fn load(
         }
         Err(err) => return Err(err.into()),
     };
+    let found = stored_schema_version(&bytes);
+    if found > u64::from(Settings::SCHEMA_VERSION) {
+        return Err(SettingsError::Newer { path, found });
+    }
     match parse(&bytes, paths, zebra_cache_dir) {
         Ok(loaded) => Ok(loaded),
         Err(err) => {
@@ -901,6 +916,35 @@ mod tests {
             Network::Testnet,
             "the rest is kept"
         );
+    }
+
+    /// Seed 2: a file from a newer Zeal, with a program this build does not know, did not
+    /// parse, so it went to `launcher.json.corrupt` and the node list was reset. It is refused
+    /// and left where it is, and the error says why.
+    #[tokio::test]
+    async fn a_launcher_json_from_a_newer_zeal_is_refused_and_kept() {
+        let (_dir, paths) = paths();
+        let mut node = serde_json::to_value(NodeSpec::first(Network::Mainnet)).expect("json");
+        node["program"] = serde_json::json!({"from": "a_later_kind"});
+        let newer = serde_json::json!({
+            "schema_version": Settings::SCHEMA_VERSION + 1,
+            "first_run_done": true,
+            "nodes": [node]
+        })
+        .to_string();
+        version_2_install(&paths, &newer, None);
+        let err = SettingsStore::open(&paths).expect_err("a newer file");
+        assert!(
+            matches!(&err, SettingsError::Newer { found, .. }
+                if *found == u64::from(Settings::SCHEMA_VERSION) + 1),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("newer Zeal"), "{err}");
+        assert_eq!(
+            fs::read_to_string(paths.settings_file()).expect("kept"),
+            newer
+        );
+        assert!(!corrupt_path(&paths.settings_file()).exists());
     }
 
     #[tokio::test]
