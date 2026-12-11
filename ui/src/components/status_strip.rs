@@ -9,7 +9,7 @@ use crate::{
     app::AppState,
     components::node_commands::NodeCommands,
     format::{
-        self, controls, exit_class_text, is_synced, percent, phase_class, phase_label,
+        self, Controls, controls, exit_class_text, is_synced, percent, phase_class, phase_label,
         sync_percent, thousands,
     },
     health::rpc_problem_text,
@@ -49,6 +49,18 @@ pub fn strip_error(
         .or_else(|| rpc_error.map(|problem| ("RPC error", rpc_problem_text(problem))))
 }
 
+/// Which of Start, Stop and Restart the strip offers: what the phase allows (`can`), less what
+/// a command under way rules out. A start under way (`starting`) waits for zebrad's RPC, up to
+/// 30 s, so it leaves Stop free; a stop or a restart under way (`busy`) blocks all three.
+fn usable(can: Controls, starting: bool, busy: bool) -> Controls {
+    let free = !starting && !busy;
+    Controls {
+        start: can.start && free,
+        stop: can.stop && !busy,
+        restart: can.restart && free,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Command {
     Start,
@@ -69,14 +81,23 @@ impl Command {
 #[component]
 pub fn StatusStrip() -> impl IntoView {
     let state = AppState::get();
-    // Per node: the strip stays mounted while the user picks another node.
+    // Per node: the strip stays mounted while the user picks another node. The starts are kept
+    // apart from the stops and restarts, so a start under way leaves Stop free ([`usable`]).
+    let starts = RwSignal::new(NodeCommands::<String>::default());
     let commands = RwSignal::new(NodeCommands::<String>::default());
-    let busy = move || commands.with(|commands| commands.is_busy(&state.node().id()));
+    let under_way = move |kept: RwSignal<NodeCommands<String>>| {
+        kept.with(|kept| kept.is_busy(&state.node().id()))
+    };
 
     let run = move |command: Command| {
         let node = state.node_untracked();
         let id = node.id();
-        commands.update(|commands| commands.begin(&id));
+        let (kept, other) = match command {
+            Command::Start => (starts, commands),
+            Command::Stop | Command::Restart => (commands, starts),
+        };
+        other.update(|other| other.clear(&id));
+        kept.update(|kept| kept.begin(&id));
         spawn_local(async move {
             let result = match command {
                 Command::Start => node.start().await,
@@ -87,10 +108,13 @@ pub fn StatusStrip() -> impl IntoView {
                 let verb = command.verb();
                 format!("Could not {verb} zebrad: {error}")
             });
-            commands.update(|commands| commands.end(&id, failure));
+            kept.update(|kept| kept.end(&id, failure));
         });
     };
-    let can = move || state.node().status.with(|status| controls(&status.phase));
+    let can = move || {
+        let can = state.node().status.with(|status| controls(&status.phase));
+        usable(can, under_way(starts), under_way(commands))
+    };
     let stat = move |pick: fn(&NodeStats) -> String| {
         move || {
             state
@@ -186,22 +210,13 @@ pub fn StatusStrip() -> impl IntoView {
                 </div>
             </dl>
             <div class="controls">
-                <button
-                    disabled=move || busy() || !can().start
-                    on:click=move |_| run(Command::Start)
-                >
+                <button disabled=move || !can().start on:click=move |_| run(Command::Start)>
                     "Start"
                 </button>
-                <button
-                    disabled=move || busy() || !can().stop
-                    on:click=move |_| run(Command::Stop)
-                >
+                <button disabled=move || !can().stop on:click=move |_| run(Command::Stop)>
                     "Stop"
                 </button>
-                <button
-                    disabled=move || busy() || !can().restart
-                    on:click=move |_| run(Command::Restart)
-                >
+                <button disabled=move || !can().restart on:click=move |_| run(Command::Restart)>
                     "Restart"
                 </button>
             </div>
@@ -233,8 +248,10 @@ pub fn StatusStrip() -> impl IntoView {
         </div>
         {move || {
             let node = state.node();
+            let id = node.id();
             commands
-                .with(|commands| commands.outcome(&node.id()).cloned())
+                .with(|commands| commands.outcome(&id).cloned())
+                .or_else(|| starts.with(|starts| starts.outcome(&id).cloned()))
                 .map(|outcome| ("Last error", outcome))
                 .or_else(|| {
                     node.status.with(|status| {
@@ -251,5 +268,29 @@ pub fn StatusStrip() -> impl IntoView {
                     }
                 })
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use launcher_types::Phase;
+
+    use super::*;
+
+    /// S04 review: a start waits for zebrad's RPC, up to 30 s, and Stop stayed greyed out
+    /// meanwhile, while any command for the node was under way. A stop or a restart under
+    /// way still blocks all three.
+    #[test]
+    fn a_start_under_way_leaves_stop_usable() {
+        let none = Controls {
+            start: false,
+            stop: false,
+            restart: false,
+        };
+        assert_eq!(
+            usable(controls(&Phase::Starting), true, false),
+            Controls { stop: true, ..none }
+        );
+        assert_eq!(usable(controls(&Phase::Running), false, true), none);
     }
 }

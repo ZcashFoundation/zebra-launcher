@@ -374,6 +374,21 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
+    // Finish closes the wizard once the first node is starting: the start's own answer waits
+    // for zebrad's RPC, up to 30 s. A start refused before zebrad ran is answered before that.
+    let finishing = RwSignal::new(false);
+    Effect::new(move |_| {
+        let started = state.nodes.with(|nodes| {
+            nodes.first().is_some_and(|node| {
+                node.status
+                    .with(|status| matches!(status.phase, Phase::Starting | Phase::Running))
+            })
+        });
+        if finishing.get() && started {
+            open.set(false);
+        }
+    });
+
     let finish = move |_| {
         busy.set(true);
         error.set(None);
@@ -385,12 +400,16 @@ pub fn FirstRun(open: RwSignal<bool>) -> impl IntoView {
                             settings.first_run_done = true;
                         }
                     });
+                    finishing.set(true);
                     let node = state.nodes.with_untracked(|nodes| nodes[0].id());
                     match api::start_node(&node).await {
                         Ok(()) => open.set(false),
                         // Nothing starts zebrad before the first run is done, but if it runs
                         // anyway, the start failing is not a problem: the node is up.
                         Err(_) if already_running(state).await => open.set(false),
+                        // The wizard closed when the node began starting: its status shows
+                        // how the start ended.
+                        Err(_) if !open.get_untracked() => {}
                         Err(failure) => start_error.set(Some(failure.to_string())),
                     }
                 }
