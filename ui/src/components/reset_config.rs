@@ -1,5 +1,5 @@
-//! "Reset to managed defaults": replaces `zebrad.toml` with the minimal file the launcher
-//! writes, after a confirmation. Used on the Configure page and in the post-update recovery
+//! "Reset to managed defaults": replaces the node's configuration file (`zebrad.toml`, or a
+//! Zakura node's `zakura.toml`) with the minimal file the launcher writes, after a confirmation. Used on the Configure page and in the post-update recovery
 //! panel.
 
 use launcher_types::NodeId;
@@ -35,6 +35,7 @@ pub fn ResetConfigButton(
             .status
             .with(|status| data_change_allowed(&status.phase))
     };
+    let file = move || target().info.with(|info| info.kind.config_file());
     // The node the confirmation was opened for, and each node's reset and outcome.
     let confirming = RwSignal::new(None::<NodeId>);
     let commands = RwSignal::new(NodeCommands::<Result<String, String>>::default());
@@ -92,9 +93,12 @@ pub fn ResetConfigButton(
                 <span class="muted">
                     {move || {
                         if allowed() {
-                            "Replaces zebrad.toml with the launcher's minimal file; the keys you added are removed."
+                            format!(
+                                "Replaces {} with the launcher's minimal file; the keys you added are removed.",
+                                file(),
+                            )
                         } else {
-                            "Stop the node to reset its config."
+                            "Stop the node to reset its config.".to_owned()
                         }
                     }}
                 </span>
@@ -102,8 +106,13 @@ pub fn ResetConfigButton(
             <Show when=open>
                 <div class="reset-confirm banner banner-warn" role="alert">
                     <p>
-                        "This removes every key you added to zebrad.toml and keeps only the ones the launcher manages. The current file is kept as "
-                        <code>"zebrad.toml.before-reset"</code>
+                        {move || {
+                            format!(
+                                "This removes every key you added to {} and keeps only the ones the launcher manages. The current file is kept as ",
+                                file(),
+                            )
+                        }}
+                        <code>{move || format!("{}.before-reset", file())}</code>
                         ", replacing the one an earlier reset kept. Saves leave it alone, so you can take settings back from it."
                     </p>
                     <div class="buttons">
@@ -113,7 +122,9 @@ pub fn ResetConfigButton(
                             disabled=move || busy() || !allowed()
                             on:click=reset
                         >
-                            {move || if busy() { "Resetting…" } else { "Reset zebrad.toml" }}
+                            {move || {
+                                if busy() { "Resetting…".to_owned() } else { format!("Reset {}", file()) }
+                            }}
                         </button>
                         <button
                             type="button"
