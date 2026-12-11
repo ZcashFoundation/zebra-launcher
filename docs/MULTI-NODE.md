@@ -204,7 +204,9 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 - **Nodes.** A node takes a release by its tag, one of the window or any typed tag that can
   name a folder; nothing is downloaded then. Its start downloads and verifies the release
   first, unless Zeal keeps it unchanged (a kept release whose program changed or went is
-  downloaded again), and every spawn of it, a crash restart or the config editor's
+  downloaded again); meanwhile its status names the release (`Status::downloading`), the
+  strip reads "Stopped · downloading v1.9.1…" and offers Stop alone, which ends the start.
+  Every spawn of it, a crash restart or the config editor's
   restart too, checks the program's size and sha256 against `verified.json` first (about
   100 ms for 50 MB). A release that is not downloaded fails the start as `SpawnFailed`,
   "release not downloaded: <why>", and a program changed on disk since its verification as

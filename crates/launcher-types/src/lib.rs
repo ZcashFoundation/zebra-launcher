@@ -490,6 +490,10 @@ pub struct Status {
     /// reads as none.
     #[serde(default)]
     pub commit: Option<String>,
+    /// The release a start waits for while it downloads, the phase still stopped or failed: a
+    /// stop ends that start. A status from a backend without the field reads as none.
+    #[serde(default)]
+    pub downloading: Option<String>,
 }
 
 /// The binary a run executed: on Linux the file the process runs, even if its path was
@@ -544,6 +548,7 @@ impl Default for Status {
             build: None,
             program: None,
             commit: None,
+            downloading: None,
         }
     }
 }

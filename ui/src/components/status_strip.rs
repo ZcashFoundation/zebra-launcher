@@ -16,8 +16,12 @@ use crate::{
     pages::docs::DocsSection,
 };
 
-/// Extra words for the badge: the restart countdown or the failure reason.
+/// Extra words for the badge: the release a start downloads, the restart countdown or the
+/// failure reason.
 pub fn phase_detail(status: &Status, now: SystemTime) -> Option<String> {
+    if let Some(tag) = &status.downloading {
+        return Some(format!("downloading {tag}…"));
+    }
     match &status.phase {
         Phase::Backoff { until, crashes } => Some(format!(
             "{} (crash {crashes})",
@@ -49,15 +53,15 @@ pub fn strip_error(
         .or_else(|| rpc_error.map(|problem| ("RPC error", rpc_problem_text(problem))))
 }
 
-/// Which of Start, Stop and Restart the strip offers: what the phase allows (`can`), less what
-/// a command under way rules out. A start or a restart under way (`starting`) ends by waiting
-/// for zebrad's RPC, up to 30 s, so it leaves Stop free; a stop under way (`stopping`) blocks
-/// all three.
+/// Which of Start, Stop and Restart the strip offers: what the status allows (`can`), less what
+/// a command under way rules out. A start or a restart under way (`starting`) may download a
+/// release, then waits for zebrad's RPC, up to 30 s, so it offers Stop whatever the phase; a
+/// stop under way (`stopping`) blocks all three.
 fn usable(can: Controls, starting: bool, stopping: bool) -> Controls {
     let free = !starting && !stopping;
     Controls {
         start: can.start && free,
-        stop: can.stop && !stopping,
+        stop: (can.stop || starting) && !stopping,
         restart: can.restart && free,
     }
 }
@@ -113,7 +117,7 @@ pub fn StatusStrip() -> impl IntoView {
         });
     };
     let can = move || {
-        let can = state.node().status.with(|status| controls(&status.phase));
+        let can = state.node().status.with(controls);
         usable(can, under_way(starts), under_way(stops))
     };
     let stat = move |pick: fn(&NodeStats) -> String| {
@@ -288,10 +292,19 @@ mod tests {
             stop: false,
             restart: false,
         };
+        let at = |phase| Status {
+            phase,
+            ..Status::default()
+        };
         assert_eq!(
-            usable(controls(&Phase::Starting), true, false),
+            usable(controls(&at(Phase::Starting)), true, false),
             Controls { stop: true, ..none }
         );
-        assert_eq!(usable(controls(&Phase::Running), false, true), none);
+        assert_eq!(usable(controls(&at(Phase::Running)), false, true), none);
+        // M4 review: one that waits for its release to download, the phase still Stopped.
+        assert_eq!(
+            usable(controls(&at(Phase::Stopped)), true, false),
+            Controls { stop: true, ..none }
+        );
     }
 }

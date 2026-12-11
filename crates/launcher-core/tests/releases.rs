@@ -43,7 +43,7 @@ use launcher_core::{
 };
 use launcher_types::{
     ExitClass, Network, NodeDraft, NodeKind, NodePort, NodeProgram, NodeUpdate, Phase, ReleaseInfo,
-    ReleaseState, Settings,
+    ReleaseState, Settings, Status,
 };
 use support::{LIMIT, contains, fake_zebrad, free_ports, wait_status, within};
 use tokio::{
@@ -711,11 +711,15 @@ async fn a_stop_ends_a_start_whose_release_is_downloading() {
     within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && downloading(r))))
         .await
         .expect("the task runs");
+    // M4 review: the status said Stopped, nothing more, so the UI offered no Stop.
+    let shows = |s: &Status| s.phase == Phase::Stopped && s.downloading.as_deref() == Some(TAG);
+    wait_status(&node.supervisor, LIMIT, "downloading", shows).await;
 
     within(node.supervisor.stop()).await.expect("stopped");
     let started = within(start).await.expect("the start's task");
     assert!(started.is_ok(), "a stop is not a failure: {started:?}");
-    assert_eq!(node.supervisor.status().phase, Phase::Stopped);
+    let ended = |s: &Status| s.phase == Phase::Stopped && s.downloading.is_none();
+    wait_status(&node.supervisor, LIMIT, "no download", ended).await;
     within(registry.remove(&node.id, false))
         .await
         .expect("no start holds the node");

@@ -454,13 +454,18 @@ impl HerdNode {
         self.log.push(line);
     }
 
-    async fn start(self) {
-        if !matches!(self.phase(), Phase::Stopped | Phase::Failed { .. }) {
-            return;
+    async fn start(self) -> Result<(), String> {
+        let downloading = self.status.with_untracked(|s| s.downloading.is_some());
+        if !matches!(self.phase(), Phase::Stopped | Phase::Failed { .. }) || downloading {
+            return Ok(());
         }
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         let program = self.info.with_untracked(|info| info.program.clone());
+        let current = || self.generation.load(Ordering::Relaxed) == generation;
+        if !nodes::fetch_for_start(self.kind(), program.clone(), &self.status, current).await? {
+            return Ok(());
+        }
+        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         self.status.update(|status| {
             status.phase = Phase::Starting;
             status.run = status.run.saturating_add(1);
@@ -476,9 +481,16 @@ impl HerdNode {
             self.status.update(|status| status.phase = Phase::Running);
             self.tick();
         }
+        Ok(())
     }
 
     async fn stop(self) {
+        // A stop ends a start that downloads its release.
+        if self.status.with_untracked(|s| s.downloading.is_some()) {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            self.status.update(|status| status.downloading = None);
+            return;
+        }
         if !matches!(self.phase(), Phase::Starting | Phase::Running) {
             return;
         }
@@ -602,9 +614,8 @@ pub(super) fn log_ring(node: &NodeId) -> Option<nodes::LogRing> {
     find(node).map(|node| node.log)
 }
 
-pub async fn start_node(node: &NodeId) -> Option<()> {
-    find(node)?.start().await;
-    Some(())
+pub async fn start_node(node: &NodeId) -> Option<Result<(), String>> {
+    Some(find(node)?.start().await)
 }
 
 pub async fn stop_node(node: &NodeId) -> Option<()> {
@@ -615,7 +626,7 @@ pub async fn stop_node(node: &NodeId) -> Option<()> {
 pub async fn restart_node(node: &NodeId) -> Option<()> {
     let node = find(node)?;
     node.clone().stop().await;
-    node.start().await;
+    let _ = node.start().await;
     Some(())
 }
 
@@ -667,7 +678,7 @@ pub async fn apply_config(
     let restarted = matches!(found.phase(), Phase::Starting | Phase::Running);
     if restarted {
         found.clone().stop().await;
-        found.start().await;
+        let _ = found.start().await;
     }
     Ok(ApplyOutcome::Applied { restarted })
 }

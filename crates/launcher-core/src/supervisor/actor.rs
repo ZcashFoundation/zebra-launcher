@@ -423,6 +423,7 @@ impl Actor {
                 }
                 Err(why) => self.config.unresolved = Some(why),
             },
+            Cmd::Downloading(tag) => self.status.send_modify(|s| s.downloading = tag),
             Cmd::Ready { run } => self.on_ready(run),
         }
     }

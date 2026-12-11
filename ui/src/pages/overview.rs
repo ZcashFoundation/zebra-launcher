@@ -49,7 +49,7 @@ async fn run_each<Act: Future<Output = ApiResult<()>>>(
         let call = if node.is_disposed() {
             None
         } else {
-            let can = node.status.with_untracked(|status| controls(&status.phase));
+            let can = node.status.with_untracked(controls);
             let name = node.info.with_untracked(|info| info.name.clone());
             let allowed = if starting { can.start } else { can.stop };
             allowed.then(|| (name, act(node)))
@@ -210,7 +210,7 @@ fn NodeCard(node: NodeState) -> impl IntoView {
         state.selected.set(node);
         state.tab.set(Tab::Dashboard);
     };
-    let can = move || node.status.with(|status| controls(&status.phase));
+    let can = move || node.status.with(controls);
     let toggle = move |_| {
         let starting = can().start;
         spawn_local(async move {

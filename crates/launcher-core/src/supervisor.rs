@@ -371,6 +371,8 @@ enum Cmd {
     Note(Note),
     /// The program of the next spawn: see [`SupervisorHandle::set_command`].
     SetCommand(ProgramCommand),
+    /// See [`SupervisorHandle::set_downloading`].
+    Downloading(Option<String>),
     /// Run `run` is ready: see [`SupervisorHandle::mark_ready`].
     Ready {
         run: u64,
@@ -514,6 +516,12 @@ impl SupervisorHandle {
     /// or why there is none ([`ProgramCommand`]). Sent before a start, it is in place for it.
     pub async fn set_command(&self, program: ProgramCommand) -> Result<(), SupervisorError> {
         self.send(Cmd::SetCommand(program)).await
+    }
+
+    /// Shows in the status the release a start waits for while it downloads, or none once it
+    /// ends ([`Status::downloading`]).
+    pub async fn set_downloading(&self, tag: Option<String>) -> Result<(), SupervisorError> {
+        self.send(Cmd::Downloading(tag)).await
     }
 
     /// Run `run`'s RPC answered: if it is the current run and still starting, it is `Running`

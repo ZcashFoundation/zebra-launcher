@@ -739,6 +739,11 @@ impl Mock {
 
     fn stop(&self, then_start: bool) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        // A stop ends a start that downloads its release.
+        if self.status.with_untracked(|s| s.downloading.is_some()) {
+            self.status.update(|status| status.downloading = None);
+            return;
+        }
         self.status.update(|status| status.phase = Phase::Stopping);
         self.note("stop requested (stdin closed)");
         self.after(Duration::from_millis(1500), move |mock| {
@@ -1013,7 +1018,15 @@ async fn start_zebrad() -> Result<(), String> {
     if mock.flags.running && matches!(mock.phase(), Phase::Starting | Phase::Running) {
         return Err("(mock) another start is in progress".into());
     }
-    if mock.start_allowed() {
+    if !mock.start_allowed() || mock.status.with_untracked(|s| s.downloading.is_some()) {
+        return Ok(());
+    }
+    let generation = mock.generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let (kind, program) = mock
+        .info
+        .with_untracked(|info| (info.kind, info.program.clone()));
+    let current = || mock.generation.load(Ordering::Relaxed) == generation;
+    if nodes::fetch_for_start(kind, program, &mock.status, current).await? {
         mock.start();
     }
     Ok(())

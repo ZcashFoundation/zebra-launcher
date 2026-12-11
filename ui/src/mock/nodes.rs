@@ -19,10 +19,11 @@ use std::{
 };
 
 use launcher_types::{
-    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogCounts,
-    LogLine, MAX_NODES, MachineResources, NodeDataDirChoice, NodeDraft, NodeEvent, NodeId,
-    NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources, NodeStats, NodeTick, NodeUpdate,
-    PeerInfo, ReleaseInfo, ReleaseState, STOP_GRACE_SECS, Status, Tick, node_ports,
+    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass,
+    ExitInfo, LogCounts, LogLine, MAX_NODES, MachineResources, NodeDataDirChoice, NodeDraft,
+    NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources, NodeStats,
+    NodeTick, NodeUpdate, PeerInfo, Phase, ReleaseInfo, ReleaseState, STOP_GRACE_SECS, Status,
+    Tick, node_ports,
 };
 use leptos::prelude::*;
 
@@ -414,7 +415,9 @@ pub async fn start_node(node: &NodeId) -> Result<(), String> {
     if is_main(node) {
         return super::start_zebrad().await;
     }
-    herd::start_node(node).await.ok_or_else(|| not_found(node))
+    herd::start_node(node)
+        .await
+        .ok_or_else(|| not_found(node))?
 }
 
 pub async fn start_node_killing_stale(node: &NodeId) -> Result<(), String> {
@@ -422,7 +425,9 @@ pub async fn start_node_killing_stale(node: &NodeId) -> Result<(), String> {
         super::start_zebrad_killing_stale().await;
         return Ok(());
     }
-    herd::start_node(node).await.ok_or_else(|| not_found(node))
+    herd::start_node(node)
+        .await
+        .ok_or_else(|| not_found(node))?
 }
 
 pub async fn stop_node(node: &NodeId) -> Result<(), String> {
@@ -614,6 +619,56 @@ pub fn list_releases(kind: NodeKind) -> Vec<ReleaseInfo> {
             published_at,
         })
         .collect()
+}
+
+/// Whether the mock downloaded `kind`'s release `tag`.
+pub fn is_fetched(kind: NodeKind, tag: &str) -> bool {
+    FETCHED.with_borrow(|fetched| {
+        fetched
+            .iter()
+            .any(|(of, at)| (*of, at.as_str()) == (kind, tag))
+    })
+}
+
+/// A start of a node on `program`, as the backend's: a release not downloaded yet is fetched
+/// first, `status` naming it meanwhile. `Ok(false)` when `current` says a stop came meanwhile:
+/// the start ends. A release that cannot be had fails the start before anything runs.
+pub async fn fetch_for_start(
+    kind: NodeKind,
+    program: NodeProgram,
+    status: &ArcRwSignal<Status>,
+    current: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let NodeProgram::Release { tag } = program else {
+        return Ok(true);
+    };
+    if is_fetched(kind, &tag) {
+        return Ok(true);
+    }
+    status.update(|status| status.downloading = Some(tag.clone()));
+    let fetched = fetch_release(kind, tag).await;
+    if !current() {
+        return Ok(false);
+    }
+    status.update(|status| status.downloading = None);
+    let Err(why) = fetched else {
+        return Ok(true);
+    };
+    let why = format!("release not downloaded: {why}");
+    status.update(|status| {
+        status.phase = Phase::Failed {
+            class: ExitClass::SpawnFailed,
+        };
+        status.last_exit = Some(ExitInfo {
+            code: None,
+            class: ExitClass::SpawnFailed,
+            detail: Some(why.clone()),
+            at: clock::now(),
+            requested: false,
+            spawned: false,
+        });
+    });
+    Err(why)
 }
 
 /// The backend's download and verification of `kind`'s release `tag`, a fifth of the archive

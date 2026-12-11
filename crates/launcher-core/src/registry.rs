@@ -433,17 +433,45 @@ impl NodeHandle {
     /// start ends, and a download goes on without it. The managed keys of `zebrad.toml` are
     /// written again right before each spawn ([`runtime::spawn`]), which skips them while the
     /// permit is held, so it is not held here.
+    /// The status names a release it downloads first ([`Status::downloading`]).
     async fn prepare(&self, seen: u64, keep: bool) -> Result<bool, StartError> {
         drop(
             self.gates
                 .try_config_permit()
                 .map_err(StartError::Refused)?,
         );
+        let downloading = self.downloading();
+        if downloading.is_some() {
+            self.supervisor.set_downloading(downloading.clone()).await?;
+        }
         let mut stops = self.supervisor.stops();
-        tokio::select! {
+        let prepared = tokio::select! {
             set = self.set_program(keep) => set.map(|()| true),
             Ok(_) = stops.wait_for(|stops| *stops != seen) => Ok(false),
+        };
+        if downloading.is_some() {
+            self.supervisor.set_downloading(None).await?;
         }
+        prepared
+    }
+
+    /// The node's release, when it is not kept yet: a start downloads it first.
+    #[cfg(target_os = "linux")]
+    fn downloading(&self) -> Option<String> {
+        let spec = self.spec.borrow();
+        let (NodeProgram::Release { tag }, Some(releases)) = (&spec.program, &self.releases) else {
+            return None;
+        };
+        releases
+            .cached(spec.kind, tag)
+            .is_none()
+            .then(|| tag.clone())
+    }
+
+    /// Off Linux no release is downloaded.
+    #[cfg(not(target_os = "linux"))]
+    fn downloading(&self) -> Option<String> {
+        None
     }
 
     /// Resolves the node's program and gives it to its supervisor, which runs it from its next

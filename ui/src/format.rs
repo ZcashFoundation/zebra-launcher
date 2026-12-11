@@ -7,7 +7,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use launcher_types::SYNCED_PROGRESS;
-use launcher_types::{ExitClass, ExitInfo, Phase, ValuePool};
+use launcher_types::{ExitClass, ExitInfo, Phase, Status, ValuePool};
 
 use crate::charts::compact;
 
@@ -76,7 +76,7 @@ pub fn exit_code_words(code: Option<i32>, class: Option<ExitClass>) -> String {
     }
 }
 
-/// Which of Start, Stop and Restart make sense in a phase.
+/// Which of Start, Stop and Restart make sense in a status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controls {
     pub start: bool,
@@ -84,8 +84,13 @@ pub struct Controls {
     pub restart: bool,
 }
 
-pub fn controls(phase: &Phase) -> Controls {
-    let (start, stop, restart) = match phase {
+/// What the phase allows, and only Stop while a start waits for its release to download: the
+/// stop ends that start.
+pub fn controls(status: &Status) -> Controls {
+    let (start, stop, restart) = match &status.phase {
+        Phase::Stopped | Phase::Failed { .. } if status.downloading.is_some() => {
+            (false, true, false)
+        }
         Phase::Stopped | Phase::Failed { .. } => (true, false, false),
         Phase::Starting => (false, true, false),
         Phase::Running => (false, true, true),
@@ -433,8 +438,12 @@ mod tests {
             ),
         ];
         for (phase, (start, stop, restart)) in all {
+            let status = Status {
+                phase: phase.clone(),
+                ..Status::default()
+            };
             assert_eq!(
-                controls(&phase),
+                controls(&status),
                 Controls {
                     start,
                     stop,
@@ -443,6 +452,18 @@ mod tests {
                 "{phase:?}"
             );
         }
+        // M4 review: while a start waited for its release to download, the phase was Stopped
+        // or Failed, so no Stop was offered, and nothing could end the start.
+        let downloading = Status {
+            downloading: Some("v1.9.1".into()),
+            ..Status::default()
+        };
+        let stop_only = Controls {
+            start: false,
+            stop: true,
+            restart: false,
+        };
+        assert_eq!(controls(&downloading), stop_only);
     }
 
     #[test]
