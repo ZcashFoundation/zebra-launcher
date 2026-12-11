@@ -664,26 +664,15 @@ impl Actor {
                     format!("the system does not let Zeal's nodes use the {role} port {addr}")
                 }
             };
-            let program = self.program();
-            self.note(format!("not starting {program}: {detail}"));
-            let info = ExitInfo {
-                code: None,
-                class: ExitClass::PortInUse,
-                detail: Some(detail.clone()),
-                at: SystemTime::now(),
-                requested: false,
-                spawned: false,
-            };
-            self.status.send_modify(|s| {
-                s.phase = Phase::Failed {
-                    class: ExitClass::PortInUse,
-                };
-                s.last_exit = Some(info);
-            });
-            for reply in start_replies {
-                let _ = reply.send(Err(SupervisorError::PortInUse(detail.clone())));
-            }
-            return;
+            let refused = || SupervisorError::PortInUse(detail.clone());
+            let class = ExitClass::PortInUse;
+            return self.refuse(
+                class,
+                "not starting",
+                detail.clone(),
+                start_replies,
+                refused,
+            );
         }
 
         let spawned = match (prepared, &self.config.unresolved) {
@@ -700,29 +689,47 @@ impl Actor {
                 self.install_run(spawned, &listeners, commit, start_replies)
             }
             Err(err) => {
-                let program = self.program();
-                self.note(format!("could not start {program}: {err}"));
-                let info = ExitInfo {
-                    code: None,
-                    class: ExitClass::SpawnFailed,
-                    detail: Some(err.to_string()),
-                    at: SystemTime::now(),
-                    requested: false,
-                    spawned: false,
-                };
-                self.status.send_modify(|s| {
-                    s.phase = Phase::Failed {
-                        class: ExitClass::SpawnFailed,
-                    };
-                    s.last_exit = Some(info);
-                });
-                for reply in start_replies {
-                    let _ = reply.send(Err(SupervisorError::Spawn(io::Error::new(
-                        err.kind(),
-                        err.to_string(),
-                    ))));
-                }
+                let refused =
+                    || SupervisorError::Spawn(io::Error::new(err.kind(), err.to_string()));
+                let class = ExitClass::SpawnFailed;
+                self.refuse(
+                    class,
+                    "could not start",
+                    err.to_string(),
+                    start_replies,
+                    refused,
+                );
             }
+        }
+    }
+
+    /// Fails a start refused before anything ran as `class`, with `detail`, noted after `what`
+    /// ("not starting zebrad: …"): its run never spawned ([`ExitInfo::spawned`]), and each of
+    /// `start_replies` gets `refused`'s error.
+    fn refuse(
+        &mut self,
+        class: ExitClass,
+        what: &str,
+        detail: String,
+        start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
+        refused: impl Fn() -> SupervisorError,
+    ) {
+        let program = self.program();
+        self.note(format!("{what} {program}: {detail}"));
+        let info = ExitInfo {
+            code: None,
+            class,
+            detail: Some(detail),
+            at: SystemTime::now(),
+            requested: false,
+            spawned: false,
+        };
+        self.status.send_modify(|s| {
+            s.phase = Phase::Failed { class };
+            s.last_exit = Some(info);
+        });
+        for reply in start_replies {
+            let _ = reply.send(Err(refused()));
         }
     }
 
