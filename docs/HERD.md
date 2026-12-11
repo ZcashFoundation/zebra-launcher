@@ -77,7 +77,9 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   until then. The split's sentence names a kind the nodes run one build of by its kind
   ("Zebra and Zakura disagree"), and the builds of a kind with several by each node's
   program ("Zebra 7.0.0 (bundled) and v7.3.0 (verified release) disagree"), with the first 8
-  hex digits of the tag where two builds share a program's name.
+  hex digits of the tag where two builds share a program's name. That is the program its run
+  executes (`Status.program`, set at the spawn), so a program saved while the node runs
+  names it only from its next spawn; a node that never ran is named by its spec's.
   `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`; `OtherNetwork` is a node whose
   zebrad names another network (`NodeStats.chain`) than its spec, so its tips never set the
   top or the 1,000-block rule. `HerdView` carries the sentence (`headline`) and the

@@ -47,7 +47,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{ExitInfo, LogCounts, LogLevel, LogLine, PortRole, Status};
+use launcher_types::{ExitInfo, LogCounts, LogLevel, LogLine, NodeProgram, PortRole, Status};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::{
@@ -80,10 +80,11 @@ pub fn shutdown_cap(grace: Duration) -> Duration {
     (grace + SHUTDOWN_MARGIN).max(MIN_SHUTDOWN_CAP)
 }
 
-/// The program a supervisor's next spawn runs ([`SupervisorHandle::set_command`]): its binary,
-/// or why it has none, which fails the spawn as [`launcher_types::ExitClass::SpawnFailed`] with
-/// the reason.
-pub type ProgramCommand = Result<PathBuf, String>;
+/// The program a supervisor's next spawn runs ([`SupervisorHandle::set_command`]): its binary
+/// with the node's program it was resolved from, which the run's status names
+/// ([`Status::program`]), or why it has none, which fails the spawn as
+/// [`launcher_types::ExitClass::SpawnFailed`] with the reason.
+pub type ProgramCommand = Result<(PathBuf, NodeProgram), String>;
 
 /// What [`SupervisorConfig::before_spawn`] runs before every spawn: given the options of the
 /// start the spawn serves (a crash restart's are the default), it returns the addresses zebrad

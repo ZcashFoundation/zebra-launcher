@@ -185,9 +185,6 @@ impl FakeNode {
         NodeFeed {
             id: NodeId::new(NODE).expect("a valid id"),
             name: NAME.into(),
-            program: NodeProgram::File {
-                path: "/home/me/zebrad".into(),
-            },
             files: self.files.clone(),
             state: self.state.clone(),
             probe: self.probe.subscribe(),
@@ -468,6 +465,9 @@ fn lifetime_counters_never_fall_across_runs() {
         run: 1,
         build: Some(BuildId {
             sha256: sha256.clone(),
+        }),
+        program: Some(NodeProgram::File {
+            path: "/home/me/zebrad".into(),
         }),
         ..Status::default()
     });

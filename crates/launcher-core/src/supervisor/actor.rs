@@ -10,8 +10,8 @@ use std::{
 };
 
 use launcher_types::{
-    BuildId, ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase,
-    PortRole, StaleProcessInfo, Status, StopReport,
+    BuildId, ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, NodeProgram,
+    Phase, PortRole, StaleProcessInfo, Status, StopReport,
 };
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -233,6 +233,9 @@ pub(super) struct Actor {
     pending_start: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     /// `Some` once a shutdown was requested; the actor exits when zebrad is gone.
     shutdown_replies: Option<Vec<oneshot::Sender<()>>>,
+    /// The node's program the binary of `config.command` was resolved from
+    /// ([`Cmd::SetCommand`]), which each run's status names from its spawn on.
+    program: Option<NodeProgram>,
 }
 
 impl Actor {
@@ -290,6 +293,7 @@ impl Actor {
             stale_watch: None,
             pending_start: Vec::new(),
             shutdown_replies: None,
+            program: None,
         };
         if let Some(message) = unopened {
             actor.push_note(Note {
@@ -377,9 +381,10 @@ impl Actor {
             }
             Cmd::Note(note) => self.push_note(note),
             Cmd::SetCommand(program) => match program {
-                Ok(binary) => {
+                Ok((binary, program)) => {
                     self.config.command.binary = binary;
                     self.config.unresolved = None;
+                    self.program = Some(program);
                 }
                 Err(why) => self.config.unresolved = Some(why),
             },
@@ -737,6 +742,7 @@ impl Actor {
             s.metrics_addr = metrics_addr;
             s.health_addr = health_addr;
             s.build = None;
+            s.program.clone_from(&self.program);
         });
         self.note(format!("zebrad started (pid {pid})"));
     }

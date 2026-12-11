@@ -20,7 +20,7 @@ use launcher_core::{
     runtime::{self, NodeActors},
 };
 use launcher_herd::herd::ProbeResult;
-use launcher_types::{Network, NodePort, Phase, PortRole, RpcProblemKind, Status};
+use launcher_types::{Network, NodePort, NodeProgram, Phase, PortRole, RpcProblemKind, Status};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -416,7 +416,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
 
     // Started on the supervisor, not through a node: the program a node would resolve.
     let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-zebrad"));
-    timeout(T, supervisor.set_command(Ok(fake)))
+    timeout(T, supervisor.set_command(Ok((fake, NodeProgram::Bundled))))
         .await
         .expect("in time")
         .expect("the program is set");

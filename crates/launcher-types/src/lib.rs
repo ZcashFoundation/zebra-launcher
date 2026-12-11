@@ -479,6 +479,11 @@ pub struct Status {
     /// from a backend without the field reads as none.
     #[serde(default)]
     pub build: Option<BuildId>,
+    /// The program run `run` executes, as its node named it when the supervisor took it for
+    /// the spawn: a program saved while the run lives names only later runs. `None` before
+    /// the first spawn. A status from a backend without the field reads as none.
+    #[serde(default)]
+    pub program: Option<NodeProgram>,
 }
 
 /// The binary a run executed: on Linux the file the process runs, even if its path was
@@ -531,6 +536,7 @@ impl Default for Status {
             restarts: 0,
             last_stop: None,
             build: None,
+            program: None,
         }
     }
 }

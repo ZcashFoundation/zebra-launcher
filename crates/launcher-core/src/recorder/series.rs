@@ -366,12 +366,11 @@ pub struct NodeView {
     probe: Option<(u64, SystemTime)>,
     /// How the newest run that ended ended: when, its class and its code.
     exit: Option<(SystemTime, ExitClass, Option<i32>)>,
-    /// The run the status names, and the sha256 of the binary it executed once hashed.
-    build: (u64, Option<String>),
+    /// The run the status names, the sha256 of the binary it executed once hashed, and how
+    /// Zeal came by its program.
+    build: (u64, Option<String>, Option<&'static str>),
     /// The version the node reports.
     version: Option<String>,
-    /// How Zeal came by its program.
-    verification: Option<&'static str>,
     height: Option<u32>,
     estimated: Option<u32>,
     peers: Option<u16>,
@@ -405,6 +404,7 @@ impl NodeView {
             build: (
                 status.run,
                 status.build.as_ref().map(|build| build.sha256.clone()),
+                status.program.as_ref().and_then(verification),
             ),
             version: feed
                 .stats
@@ -412,7 +412,6 @@ impl NodeView {
                 .as_ref()
                 .map(|stats| stats.zebrad_version.clone())
                 .filter(|version| !version.is_empty()),
-            verification: verification(&feed.program),
             height: stats.map(|stats| stats.0),
             estimated: stats.map(|stats| stats.1),
             peers: stats.map(|stats| stats.2),
@@ -637,10 +636,11 @@ impl NodeSeries {
             }
             if view.live(live.run) {
                 live.saw(now);
-                if let (run, Some(sha256)) = &view.build
-                    && *run == live.run
-                {
-                    self.run_build.sha256 = Some(sha256.clone());
+                // While the status names the run, its hash only comes and its program stays.
+                let (run, sha256, verification) = &view.build;
+                if *run == live.run {
+                    self.run_build.sha256.clone_from(sha256);
+                    self.run_build.verification = verification.map(str::to_owned);
                 }
                 if view.version.is_some() {
                     self.run_build.version.clone_from(&view.version);
@@ -769,8 +769,9 @@ impl NodeSeries {
 
     /// Notes in `node.json` that `live` started.
     fn start(&mut self, live: &Live, now: u64) {
+        let (run, _, verification) = &self.view.build;
         self.run_build = RunBuild {
-            verification: self.view.verification.map(str::to_owned),
+            verification: verification.filter(|_| *run == live.run).map(str::to_owned),
             ..RunBuild::default()
         };
         if let Some(store) = &mut self.series.store {

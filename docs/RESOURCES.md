@@ -775,7 +775,8 @@ rows.
   and `exact`. Runs leave it 2 years after their end. A node's line also says what the run
   ran, each key only when known: `sha256`, of the binary it executed (`Status.build`);
   `version`, the one it reported (`getinfo`'s `build`); and `verification`, how Zeal came by
-  the binary: `bundled`, `picked`, or `release:<commit>` for a verified release. They are
+  the binary: `bundled`, `picked`, or `release:<commit>` for a verified release, from the
+  program the run was spawned with (`Status.program`), not one saved since. They are
   taken while the run is live, so a run Zeal did not see end has none.
 - **A run's start and end** (`start_run`, `end_run`) change the store's base and open run
   first, whatever the writes of `node.json` and `runs.jsonl` do, so the rows (the base plus

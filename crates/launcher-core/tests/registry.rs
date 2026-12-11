@@ -1720,7 +1720,8 @@ async fn a_zakura_node_added_with_a_picked_zakurad_runs_it() {
 }
 
 /// A new program is given to the node's supervisor as it is saved, so a crash restart of the
-/// running node runs it: here a picked zebrad that reports the Beta version.
+/// running node runs it: here a picked zebrad that reports the Beta version. Until then the
+/// run's status names the program it was spawned with, which the herd and `runs.jsonl` read.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_program_runs_from_the_next_spawn_a_crash_restart_too() {
@@ -1749,13 +1750,20 @@ async fn a_new_program_runs_from_the_next_spawn_a_crash_restart_too() {
         .await
         .expect("the picked zebrad is accepted");
     assert_eq!(info.program, program);
+    assert_eq!(first.program, Some(NodeProgram::Bundled));
+    assert_eq!(
+        node.supervisor.status().program,
+        first.program,
+        "the running zebrad is the bundled one until it spawns again"
+    );
     let pid = first.pid.expect("zebrad runs");
     let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zebrad");
-    wait_for(&fx.registry, &node.id, "the crash restart running", |s| {
+    let restarted = wait_for(&fx.registry, &node.id, "the crash restart running", |s| {
         s.run > first.run && s.phase == Phase::Running
     })
     .await;
+    assert_eq!(restarted.program, Some(program));
     let history = within(node.supervisor.history_since(0))
         .await
         .expect("history");
@@ -2849,9 +2857,12 @@ async fn a_renamed_first_nodes_warnings_name_its_new_id() {
     // the line is lost. So the cache is rebuilt, and up to 3 runs are tried.
     let mut seen = Vec::new();
     // Started on the supervisor, not through the node: the program the node would resolve.
-    within(node.supervisor.set_command(Ok(fake_zebrad())))
-        .await
-        .expect("the program is set");
+    within(
+        node.supervisor
+            .set_command(Ok((fake_zebrad(), NodeProgram::Bundled))),
+    )
+    .await
+    .expect("the program is set");
     for _ in 0..3 {
         tracing::callsite::rebuild_interest_cache();
         // The fake waits, so the run never reaches Running: the start is sent, not awaited.

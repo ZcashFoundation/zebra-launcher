@@ -118,18 +118,22 @@ impl MemberInput {
             .and_then(|stats| stats.best.clone())
     }
 
+    /// Its facts. The program is the one its run executes: a program saved since names only
+    /// later runs. A node that never ran is named by its spec's.
     fn facts(&self) -> MemberFacts {
         let spec = self.spec.borrow().clone();
-        let (phase, started_at, build) = {
+        let (phase, started_at, build, program) = {
             let status = self.status.borrow();
             let build = status.build.as_ref().and_then(BuildId::tag);
-            (status.phase.clone(), status.started_at, build)
+            let program = status.program.as_ref().unwrap_or(&spec.program);
+            let program = program.label(spec.kind);
+            (status.phase.clone(), status.started_at, build, program)
         };
         MemberFacts {
             id: self.id.clone(),
             name: spec.name,
             kind: spec.kind,
-            program: spec.program.label(spec.kind),
+            program,
             build,
             phase,
             started_at,

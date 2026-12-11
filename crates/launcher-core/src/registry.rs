@@ -421,9 +421,13 @@ impl NodeHandle {
             let spec = self.spec();
             let resolver = self.resolver.0.clone();
             let resolved = spec.clone();
-            let program = blocking(move || Ok(resolver(&resolved).map_err(|err| err.to_string())))
-                .await
-                .map_err(SupervisorError::Spawn)?;
+            let program = blocking(move || {
+                Ok(resolver(&resolved)
+                    .map(|binary| (binary, resolved.program))
+                    .map_err(|err| err.to_string()))
+            })
+            .await
+            .map_err(SupervisorError::Spawn)?;
             self.supervisor.set_command(program).await?;
             if *self.spec.borrow() == spec {
                 return Ok(());
