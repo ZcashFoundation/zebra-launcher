@@ -454,7 +454,8 @@ A dialog in three steps, each validated as it is filled in:
    Zakura's caveat, its CPU requirement, shows here too.
 3. **Review**: everything Zeal will set up, including the program's label ("v1.9.1 (verified
    release)", "zakurad (unverified, picked by you)") or the channel, then "Add" or "Add and
-   start". A release not downloaded yet is downloaded and verified when the node starts.
+   start". A release not downloaded yet is downloaded and verified when the node starts; one
+   that fails verification while the dialog is open is named here, and Add refuses it.
 
 ### First run
 

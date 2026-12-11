@@ -73,6 +73,11 @@ pub struct ProgramChoice {
     check: RwSignal<Option<Result<String, String>>>,
     /// The kind's releases, newest first, as the backend lists them.
     releases: RwSignal<Vec<ReleaseInfo>>,
+    /// The number of the latest read of `releases`; an older read stops. The choice owns its
+    /// reads, not the picker, so a dialog's go on through its review.
+    reads: StoredValue<u64>,
+    /// Whether "Download now" waits for its download.
+    fetching: RwSignal<bool>,
 }
 
 impl ProgramChoice {
@@ -85,13 +90,18 @@ impl ProgramChoice {
             kept: RwSignal::new(None),
             check: RwSignal::new(None),
             releases: RwSignal::new(Vec::new()),
+            reads: StoredValue::new(0),
+            fetching: RwSignal::new(false),
         }
     }
 
     /// Starts over for a new node of `kind`: Stable for Zebra; for Zakura the newest release on
-    /// Linux (picked once the list comes), a file elsewhere.
+    /// Linux (picked once the list comes), a file elsewhere. The releases are not read again
+    /// until a picker shows.
     pub fn start_over(&self, kind: NodeKind) {
         self.show(&NodeProgram::Bundled);
+        self.new_read();
+        self.fetching.set(false);
         self.releases.set(Vec::new());
         self.source.set(if kind.bundled() {
             Source::Bundled
@@ -169,49 +179,38 @@ impl ProgramChoice {
         });
     }
 
-    /// Reads `kind`'s releases, then again every [`POLL`] while one downloads or `fetching`, until
-    /// a newer read starts or the picker goes (`reads` is disposed of with it).
-    fn read_releases(self, kind: NodeKind, fetching: RwSignal<bool>, reads: StoredValue<u64>) {
-        let next = |reads: &mut u64| {
+    /// A new read's number, which stops any older read; `None` once the choice has gone.
+    fn new_read(self) -> Option<u64> {
+        self.reads.try_update_value(|reads| {
             *reads = reads.wrapping_add(1);
             *reads
-        };
-        if let Some(mine) = reads.try_update_value(next) {
-            self.poll_releases(kind, fetching, reads, mine);
+        })
+    }
+
+    /// Reads `kind`'s releases, then again every [`POLL`] while one downloads or "Download now"
+    /// waits, until a newer read starts, the choice starts over or goes.
+    fn read_releases(self, kind: NodeKind) {
+        if let Some(mine) = self.new_read() {
+            self.poll_releases(kind, mine);
         }
     }
 
     /// One read of [`read_releases`](Self::read_releases), the read `mine`.
-    fn poll_releases(
-        self,
-        kind: NodeKind,
-        fetching: RwSignal<bool>,
-        reads: StoredValue<u64>,
-        mine: u64,
-    ) {
+    fn poll_releases(self, kind: NodeKind, mine: u64) {
         spawn_local(async move {
             let Ok(list) = api::list_releases(kind).await else {
                 return;
             };
-            if self.take_releases(list, fetching, reads, mine) {
-                set_timeout(
-                    move || self.poll_releases(kind, fetching, reads, mine),
-                    POLL,
-                );
+            if self.take_releases(list, mine) {
+                set_timeout(move || self.poll_releases(kind, mine), POLL);
             }
         });
     }
 
-    /// Takes the `list` that the read `mine` gave. With no tag picked, it picks the newest
-    /// release a node can take. Whether to read again.
-    fn take_releases(
-        self,
-        list: Vec<ReleaseInfo>,
-        fetching: RwSignal<bool>,
-        reads: StoredValue<u64>,
-        mine: u64,
-    ) -> bool {
-        if reads.try_get_value() != Some(mine) {
+    /// Takes the `list` that the read `mine` gave, unless a newer read started. With no tag
+    /// picked, it picks the newest release a node can take. Whether to read again.
+    fn take_releases(self, list: Vec<ReleaseInfo>, mine: u64) -> bool {
+        if self.reads.try_get_value() != Some(mine) {
             return false;
         }
         if self.tag.with_untracked(String::is_empty)
@@ -223,13 +222,13 @@ impl ProgramChoice {
         let downloading =
             (list.iter()).any(|release| matches!(release.state, ReleaseState::Downloading { .. }));
         self.releases.set(list);
-        downloading || fetching.try_get_untracked() == Some(true)
+        downloading || self.fetching.get_untracked()
     }
 }
 
 /// The program picker: the sources a node of `kind` may take, and the pick of the one chosen.
 /// The release list is read when the picker shows and again every 2 s while a release
-/// downloads; off Linux there are no releases to pick.
+/// downloads, until the choice starts over; off Linux there are no releases to pick.
 #[component]
 pub fn ProgramPicker(
     choice: ProgramChoice,
@@ -237,14 +236,13 @@ pub fn ProgramPicker(
     beta_unavailable: bool,
 ) -> impl IntoView {
     let offered = api::releases_offered();
-    let reads = StoredValue::new(0_u64);
-    let fetching = RwSignal::new(false);
     let picking = RwSignal::new(false);
     let failure = RwSignal::new(None::<String>);
-    // A download or refresh may end after the picker went: it reads nothing then.
+    // A download or refresh may end after the picker went: it reads nothing then, and the
+    // choice's own reads go on.
     let read = move || {
         if let Some(kind) = kind.try_get_untracked() {
-            choice.read_releases(kind, fetching, reads);
+            choice.read_releases(kind);
         }
     };
     Effect::new(move |_| {
@@ -263,11 +261,11 @@ pub fn ProgramPicker(
     };
     let fetch = move |_| {
         let (tag, kind) = (untrack(picked).0, kind.get_untracked());
-        fetching.set(true);
+        choice.fetching.set(true);
         failure.set(None);
         spawn_local(async move {
             let fetched = api::fetch_release(kind, tag.clone()).await;
-            fetching.try_set(false);
+            choice.fetching.try_set(false);
             if let Err(why) = fetched {
                 failure.try_set(Some(format!("Could not download {tag}: {why}")));
             }
@@ -331,7 +329,7 @@ pub fn ProgramPicker(
     let can_fetch = move || match picked() {
         (tag, _) if tag.is_empty() => false,
         (_, Some(ReleaseState::Verified { .. } | ReleaseState::Downloading { .. })) => false,
-        _ => !fetching.get(),
+        _ => !choice.fetching.get(),
     };
     let release_pick = move || {
         view! {
@@ -492,6 +490,48 @@ mod tests {
         for (state, text) in cases {
             assert_eq!(release_state_text(&state, now), text, "{state:?}");
         }
+    }
+
+    #[test]
+    fn the_releases_are_read_past_the_picker_until_the_choice_starts_over() {
+        let owner = Owner::new();
+        let choice = owner.with(ProgramChoice::new);
+        choice.source.set(Source::Release);
+        let zakura = |state| {
+            vec![ReleaseInfo {
+                kind: NodeKind::Zakura,
+                tag: "v1.9.1".into(),
+                published_at: 1,
+                in_window: true,
+                state,
+            }]
+        };
+        let downloading = || {
+            zakura(ReleaseState::Downloading {
+                done: 1,
+                total: None,
+            })
+        };
+        let mine = choice.new_read().expect("the choice lives");
+        // "Download now", then Review at once: the picker goes, and the choice reads on while
+        // the download is not listed yet, then while it runs.
+        choice.fetching.set(true);
+        assert!(choice.take_releases(zakura(ReleaseState::Listed), mine));
+        assert!(choice.take_releases(downloading(), mine));
+        choice.fetching.set(false);
+        let rejected = ReleaseState::Rejected {
+            why: "the signature does not match".into(),
+        };
+        assert!(!choice.take_releases(zakura(rejected), mine));
+        // So Add sees the release it would add fail verification.
+        assert_eq!(
+            choice.program(NodeKind::Zakura),
+            Err("Pick another release than v1.9.1.".into())
+        );
+        // The dialog closes: a read under way is dropped and not repeated.
+        choice.start_over(NodeKind::Zebrad);
+        assert!(!choice.take_releases(downloading(), mine));
+        assert!(choice.releases.with_untracked(Vec::is_empty));
     }
 
     #[test]
