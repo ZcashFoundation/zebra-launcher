@@ -1098,7 +1098,7 @@ pub enum ApplyErrorKind {
     /// zebrad was stopped for the restart, but its start was refused before
     /// anything ran (a port taken, a zebrad from an earlier run still alive,
     /// or a program that could not be started): it never tried the new file,
-    /// so the previous one was restored.
+    /// so the previous one was restored, and zebrad is left stopped.
     NotStarted,
     /// The launcher could not finish the change for a reason that is neither
     /// the file's nor zebrad's (a task of its own failed); the launcher log

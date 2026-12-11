@@ -160,8 +160,8 @@ async fn blocking<T: Send + 'static>(
 /// restored, the new one is kept as `zebrad.toml.abandoned`, and the error
 /// is [`ApplyErrorKind::Closed`]. A start refused before anything ran
 /// ([`SupervisorError::PortInUse`], [`SupervisorError::StaleProcess`] or
-/// [`SupervisorError::Spawn`]) restores the previous file too, and the error is
-/// [`ApplyErrorKind::NotStarted`] with what refused it. Any other start
+/// [`SupervisorError::Spawn`]) restores the previous file too and leaves zebrad stopped; the
+/// error is [`ApplyErrorKind::NotStarted`] with what refused it. Any other start
 /// failure, or a start still under way when the wait runs out, keeps the new
 /// file (zebrad got past loading it): the outcome is
 /// [`ApplyOutcome::NotStarted`], and the status shows the rest. Rejections leave the file unchanged. A change an earlier
@@ -276,7 +276,9 @@ pub async fn apply_and_restart<N: ApplyNode>(
                 })?;
             Err(apply_error(
                 ApplyErrorKind::NotStarted,
-                format!("{err}; the previous configuration was restored"),
+                format!(
+                    "zebrad was stopped and did not start again: {err}. The previous configuration was restored; your edit was not saved"
+                ),
             ))
         }
         started => {
@@ -772,6 +774,11 @@ mod tests {
                 .expect_err("not started");
             assert_eq!(err.kind, ApplyErrorKind::NotStarted, "{refusal:?}: {err}");
             assert!(err.message.contains(says), "{refusal:?}: {err}");
+            // Configure shows the message as it is: it must say zebrad is down and the
+            // edit unsaved, not only that the old file is back.
+            for said in ["zebrad was stopped and did not start again", "not saved"] {
+                assert!(err.message.contains(said), "{refusal:?}: {err}");
+            }
             assert_eq!((node.stops(), node.starts()), (1, 1), "{refusal:?}");
             assert_restored(&paths, &original);
         }

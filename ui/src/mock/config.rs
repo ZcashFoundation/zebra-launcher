@@ -136,7 +136,9 @@ pub async fn apply_config(text: String, token: String) -> Result<ApplyOutcome, A
         });
         return Err(ApplyError {
             kind: ApplyErrorKind::NotStarted,
-            message: format!("{detail}; the previous configuration was restored"),
+            message: format!(
+                "zebrad was stopped and did not start again: {detail}. The previous configuration was restored; your edit was not saved"
+            ),
         });
     }
     if text.contains(BAD_KEY) {
