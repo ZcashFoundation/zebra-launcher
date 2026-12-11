@@ -61,8 +61,9 @@ list's order, from PeerWatch's latest lists: it asks no node. Its answer is a `P
 - **Desktop detail.** The largest groups' prefixes and each node's 5 most common user agents.
 
 A node with no list (before its run's first good poll, or after three failed polls in a row)
-is in the report as waiting, with the failure if there is one. Each node's sample carries the
-same counts, which the website will serve; it never gets IPs, prefixes or agents.
+is in the report as waiting, with the failure if there is one, and no counts: its inbound
+entries are unknown, not 0, and its last list's drops are not shown. Each node's sample
+carries the same counts, which the website will serve; it never gets IPs, prefixes or agents.
 
 **One connection per IP.** Nodes on one machine share its public IP, and Zebra and Zakura
 peers keep one connection per IP by default (zcashd peers have no such limit). So nodes on one

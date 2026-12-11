@@ -48,7 +48,10 @@ pub(super) fn report(
         for seen in &set {
             *masks.entry(seen.addr.ip()).or_default() |= 1 << bit;
         }
-        let (counts, labels, agents) = count(&set, query.network);
+        let (counts, labels, agents) = match out.source {
+            SetSource::Waiting | SetSource::NoBook => Tally::default(),
+            _ => count(&set, query.network),
+        };
         let gossiped = matches!(out.source, SetSource::Gossiped { .. });
         out.counts = PeerCounts {
             inbound: counts.inbound.filter(|_| !gossiped),
@@ -72,13 +75,13 @@ pub(super) fn report(
     report
 }
 
-/// The run's connected set, with its source, drops and failure in `out`.
+/// The run's connected set, with its source, failure and the list's drops in `out`.
 fn connected<'a>(out: &mut NodePeers, peers: &'a RunPeers) -> Vec<Seen<'a>> {
-    (out.dropped, out.truncated) = (peers.dropped, peers.truncated);
     out.problem = peers.problem;
     let (Some(list), Some((taken, ..))) = (&peers.list, peers.last) else {
         return Vec::new();
     };
+    (out.dropped, out.truncated) = (peers.dropped, peers.truncated);
     out.source = SetSource::Connected { at: unix(taken) };
     list.iter().map(Seen::from).collect()
 }
@@ -474,6 +477,33 @@ mod tests {
     }
 
     #[test]
+    fn a_node_with_no_set_has_no_counts_and_no_drops() {
+        use launcher_types::RpcProblemKind;
+
+        // A list that left 2 entries out and was cut, then went stale; and a node not watched.
+        let mut stale = run([peer("192.0.2.1:8233", true, None, 0, 0)]);
+        (stale.dropped, stale.truncated) = (2, true);
+        (0..crate::peers::STALE_AFTER).for_each(|_| stale.failed(RpcProblemKind::Timeout));
+        let id = |name: &str| NodeId::new(name).expect("an id");
+        let report = report(0, query(None), &[(id("a"), Some(&stale)), (id("b"), None)]);
+        let waiting = |node: &str, problem| NodePeers {
+            node: id(node),
+            source: SetSource::Waiting,
+            dropped: 0,
+            truncated: false,
+            counts: PeerCounts::default(),
+            book: None,
+            problem,
+        };
+        let want = [
+            waiting("a", Some(RpcProblemKind::Timeout)),
+            waiting("b", None),
+        ];
+        assert_eq!(report.nodes, want, "inbound is unknown, not 0");
+        assert!(report.masks.is_empty() && report.detail.agents.iter().all(Vec::is_empty));
+    }
+
+    #[test]
     fn a_book_report_filters_by_state_and_counts_each_ip_once() {
         use launcher_types::peers::{BookCounts, BookState};
         use serde_json::json;
@@ -539,6 +569,11 @@ mod tests {
             SetSource::Waiting,
         ];
         assert_eq!(sources, want);
+        assert!(
+            all.nodes[2..]
+                .iter()
+                .all(|node| node.counts == PeerCounts::default())
+        );
         assert_eq!(all.masks, [(1, 2), (2, 1), (3, 1)]);
         let mut states = [[0; 2]; 6];
         states[BookState::Live as usize] = [1, 0];
