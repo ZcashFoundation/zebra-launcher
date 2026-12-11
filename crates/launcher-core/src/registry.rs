@@ -422,10 +422,10 @@ impl NodeHandle {
     /// What every start does first, refused while a config apply holds the node's config
     /// permit: it resolves the node's program, which its supervisor runs from its next spawn
     /// on, crash restarts included ([`Self::set_program`], `keep` as there). False when a stop
-    /// was sent first, after the `seen` ones
-    /// ([`supervisor::SupervisorHandle::stops`]): the start ends, and a download goes on
-    /// without it. The managed keys of `zebrad.toml` are written again right before each spawn
-    /// ([`runtime::spawn`]), which skips them while the permit is held, so it is not held here.
+    /// was sent first, after the `seen` ones ([`supervisor::SupervisorHandle::stops`]): the
+    /// start ends, and a download goes on without it. The managed keys of `zebrad.toml` are
+    /// written again right before each spawn ([`runtime::spawn`]), which skips them while the
+    /// permit is held, so it is not held here.
     async fn prepare(&self, seen: u64, keep: bool) -> Result<bool, StartError> {
         drop(
             self.gates
@@ -444,9 +444,9 @@ impl NodeHandle {
     /// ([`Self::release`]). A program that does not resolve is given as its reason, which fails
     /// the next spawn as `SpawnFailed`, unless `keep`: then the supervisor keeps the program it
     /// has and the reason is the error, so a restart or an update does not cost a running node
-    /// its program. A start's call and an update's may run at once, so
-    /// one that resolved an older spec can send after the other: it then resolves and sends
-    /// again, until the spec it sent for is still the node's.
+    /// its program. A start's call and an update's may run at once, so one that resolved an
+    /// older spec can send after the other: it then resolves and sends again, until the spec it
+    /// sent for is still the node's.
     async fn set_program(&self, keep: bool) -> Result<(), StartError> {
         loop {
             let spec = self.spec();
