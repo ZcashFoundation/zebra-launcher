@@ -1,7 +1,8 @@
 //! The releases task against a local fake release server: a release verified and kept, its
 //! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
-//! rejected for good, a program that does not run here unsupported, failed downloads retried
-//! later, the size and time bounds, and cleanup; `window` over random lists; and the registry's
+//! rejected for good, a program that does not run here unsupported, as a release not published
+//! or not signed is, failed downloads a node uses retried later, the size and time bounds, and
+//! cleanup; `window` over random lists; and the registry's
 //! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
 //! a stop, not spawned again when the program changed since but downloaded again by a start,
 //! kept running when a restart's release cannot be had, removed with its release, and retiring
@@ -131,6 +132,9 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
             let etag = format!("ETag: {ETAG}\r\n");
             ("200 OK", etag, site.list.clone().into_bytes())
         }
+    } else if !path.contains("/v1.9.1/") {
+        // Only v1.9.1 was published.
+        ("404 Not Found", String::new(), Vec::new())
     } else if path.ends_with("/sha256sums.txt") {
         ("200 OK", String::new(), site.sums.clone())
     } else if path.ends_with("/sha256sums.txt.minisig") {
@@ -171,14 +175,17 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
 }
 
 /// GitHub's list of `releases`, each `(tag, days ago)`, with Linux archives for both
-/// architectures.
+/// architectures and the signed checksums.
 fn list(releases: &[(&str, u64)]) -> String {
     let releases: Vec<_> = (releases.iter())
         .map(|(tag, days)| {
             let published = UNIX_EPOCH + Duration::from_secs(now() - days * DAY);
-            let assets = ["x86_64", "aarch64"].map(
-                |arch| serde_json::json!({"name": format!("zakurad-{tag}-linux-{arch}.tar.gz")}),
-            );
+            let assets: Vec<_> = ["x86_64", "aarch64"]
+                .map(|arch| format!("zakurad-{tag}-linux-{arch}.tar.gz"))
+                .into_iter()
+                .chain(["SHA256SUMS.txt".into(), "SHA256SUMS.txt.minisig".into()])
+                .map(|name| serde_json::json!({ "name": name }))
+                .collect();
             serde_json::json!({
                 "tag_name": tag,
                 "draft": false,
@@ -394,8 +401,11 @@ async fn a_program_that_cannot_run_here_is_unsupported_and_one_of_another_versio
     }
 }
 
+/// M4 review: a release is fetched again by itself only while a node uses it or it is in the
+/// window. Every failed fetch was tried again for the whole session before, a tag mistyped in
+/// the program picker included.
 #[tokio::test(start_paused = true)]
-async fn a_failed_download_is_tried_again_by_itself_after_5_then_30_minutes() {
+async fn a_failed_download_a_node_uses_is_tried_again_after_5_then_30_minutes_and_no_other() {
     // A port nothing listens on any more, so each try fails at once.
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -409,8 +419,20 @@ async fn a_failed_download_is_tried_again_by_itself_after_5_then_30_minutes() {
         _ => None,
     };
 
-    let fetched = tokio::time::timeout(hour, handle.fetch(NodeKind::Zakura, TAG)).await;
-    let fetched = fetched.expect("answered");
+    let fetch = || tokio::time::timeout(hour, handle.fetch(NodeKind::Zakura, TAG));
+    // No node uses it, and no list was fetched: it is not tried again, even hours later.
+    let fetched = fetch().await.expect("answered");
+    assert!(
+        matches!(fetched, Err(ReleaseError::Failed(_))),
+        "{fetched:?}"
+    );
+    tokio::time::sleep(3 * hour).await;
+    let state = release(&handle, TAG).expect("failed").state;
+    assert!(matches!(state, ReleaseState::Failed { retry_at: None, .. }), "{state:?}");
+
+    let in_use = InUse::from([(NodeKind::Zakura, TAG.to_owned())]);
+    handle.set_in_use(in_use);
+    let fetched = fetch().await.expect("answered");
     assert!(
         matches!(fetched, Err(ReleaseError::Failed(_))),
         "{fetched:?}"
@@ -437,6 +459,42 @@ async fn a_failed_download_is_tried_again_by_itself_after_5_then_30_minutes() {
     let waited = failed.elapsed();
     let window = Duration::from_secs(5 * 60)..Duration::from_secs(6 * 60);
     assert!(window.contains(&waited), "tried again after {waited:?}");
+
+    // Once no node uses it, it is forgotten.
+    handle.set_in_use(InUse::new());
+    let forgotten = watch.wait_for(|all| all.iter().all(|release| release.tag != TAG));
+    let forgotten = tokio::time::timeout(hour, forgotten).await;
+    forgotten.expect("forgotten").expect("the task runs");
+}
+
+/// M4 review: a tag with no such release, or a listed release without its signed checksums,
+/// was a download that failed for now, tried again every 2 hours. It is unsupported, and not
+/// asked of the server again.
+#[tokio::test]
+async fn a_release_not_published_or_not_signed_is_unsupported() {
+    let mut site = site(Archive::Good);
+    let mut releases: serde_json::Value = serde_json::from_str(&site.list).expect("json");
+    let unsigned = &mut releases[1];
+    assert_eq!(unsigned["tag_name"], "v1.9.0");
+    let assets = unsigned["assets"].as_array_mut().expect("assets");
+    assets.retain(|asset| asset["name"] != "SHA256SUMS.txt.minisig");
+    site.list = releases.to_string();
+    let (addr, counts) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(config(root.path(), addr));
+    within(handle.refresh()).await;
+
+    for (tag, expected) in [
+        ("v1.9.0", "v1.9.0 is not signed"),
+        ("v1.9.3", "there is no such release, or it has no SHA256SUMS.txt"),
+    ] {
+        let fetched = within(handle.fetch(NodeKind::Zakura, tag)).await;
+        assert_eq!(fetched, Err(ReleaseError::Unsupported(expected.into())));
+        let downloads = counts.downloads.load(Ordering::SeqCst);
+        let again = within(handle.fetch(NodeKind::Zakura, tag)).await;
+        assert_eq!(again, Err(ReleaseError::Unsupported(expected.into())));
+        assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads, "{tag}");
+    }
 }
 
 #[tokio::test]

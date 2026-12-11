@@ -101,7 +101,7 @@ pub enum Verifier {
 
 impl ReleaseSource {
     /// The archive of `tag` for this computer, or why there is none: no build for its
-    /// architecture or CPU, or none in the `listed` release.
+    /// architecture or CPU, or none in the `listed` release, or no signed checksums there.
     fn asset_for(&self, tag: &str, listed: Option<&GhRelease>) -> Result<String, String> {
         let arch = std::env::consts::ARCH;
         if !matches!(arch, "x86_64" | "aarch64") {
@@ -118,11 +118,13 @@ impl ReleaseSource {
         let asset = (self.asset.replace("{tag}", tag))
             .replace("{ver}", ver)
             .replace("{arch}", arch);
-        match listed {
-            Some(release) if !release.assets.iter().any(|file| file.name == asset) => {
-                Err(format!("{tag} has no {asset}"))
-            }
-            _ => Ok(asset),
+        let has = |name: &str| listed.is_none_or(|r| r.assets.iter().any(|f| f.name == name));
+        if !has(&asset) {
+            Err(format!("{tag} has no {asset}"))
+        } else if !has(self.sums) || !has(self.signature) {
+            Err(format!("{tag} is not signed"))
+        } else {
+            Ok(asset)
         }
     }
 }
@@ -525,7 +527,9 @@ impl Task {
         let mut refresh_at = Instant::now();
         let mut in_use = self.in_use.clone();
         loop {
+            // A key no node uses any more and outside the window is not tried again.
             let retry = (self.failures.iter())
+                .filter(|(key, _)| self.wanted(key))
                 .map(|(key, (_, due))| (*due, key.clone()))
                 .min();
             let retry_at = retry.as_ref().map_or(refresh_at, |(due, _)| *due);
@@ -598,6 +602,13 @@ impl Task {
             self.states.insert((*kind, tag.clone()), state);
         }
         self.publish();
+    }
+
+    /// Whether a node uses `key` or it is in its kind's window: only those are downloaded again
+    /// by themselves.
+    fn wanted(&self, key: &Key) -> bool {
+        let used = self.in_use.borrow().as_ref().is_some_and(|in_use| in_use.contains(key));
+        used || self.window(key.0).contains(&key.1)
     }
 
     fn list(&self, kind: NodeKind) -> Option<&KindList> {
@@ -816,6 +827,14 @@ impl Task {
                 ReleaseState::Rejected { why: why.clone() }
             }
             Err(ReleaseError::Unsupported(why)) => ReleaseState::Unsupported { why: why.clone() },
+            Err(err) if !self.wanted(&key) => {
+                let why = err.to_string();
+                tracing::warn!(kind, tag, "release download failed: {why}");
+                ReleaseState::Failed {
+                    why,
+                    retry_at: None,
+                }
+            }
             Err(err) => {
                 let why = err.to_string();
                 let wait = RETRY_AFTER[failures.min(RETRY_AFTER.len() - 1)];
@@ -916,13 +935,28 @@ impl Task {
         Ok(Some((releases, etag)))
     }
 
-    /// Removes each kept release that no node uses and that is outside its kind's window. A
-    /// kind whose list was never fetched keeps all of its releases, and nothing goes before
-    /// the nodes' releases are known.
+    /// Removes each kept release that no node uses and that is outside its kind's window, and
+    /// forgets the failed or unsupported fetches of the others. A kind whose list was never
+    /// fetched keeps all of its releases, and nothing goes before the nodes' releases are known.
     fn clean_up(&mut self) {
         let Some(in_use) = self.in_use.borrow().clone() else {
             return;
         };
+        let unwanted: Vec<Key> = (self.states.iter())
+            .filter(|(_, state)| {
+                matches!(
+                    state,
+                    ReleaseState::Failed { .. } | ReleaseState::Unsupported { .. }
+                )
+            })
+            .map(|(key, _)| key.clone())
+            .chain(self.failures.keys().cloned())
+            .filter(|key| !self.wanted(key))
+            .collect();
+        for key in unwanted {
+            self.states.remove(&key);
+            self.failures.remove(&key);
+        }
         for list in &self.stored.lists {
             let window = self.window(list.kind);
             let dir = self.config.programs.join(list.kind.slug());
@@ -1004,8 +1038,15 @@ async fn body(mut response: Response, max: usize) -> Result<Vec<u8>, ReleaseErro
     Ok(body)
 }
 
+/// A release file. One that is not there is Unsupported, not tried again: the tag does not
+/// exist, or its release does not publish the file.
 async fn request(client: &Client, url: String) -> Result<Response, ReleaseError> {
-    let response = client.get(url).send().await.map_err(failed)?;
+    let response = client.get(&url).send().await.map_err(failed)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        let file = url.rsplit('/').next().unwrap_or_default();
+        let why = format!("there is no such release, or it has no {file}");
+        return Err(ReleaseError::Unsupported(why));
+    }
     response.error_for_status().map_err(failed)
 }
 

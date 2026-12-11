@@ -232,12 +232,14 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   `programs/<kind>/<tag>/`, so a power cut leaves a whole release or a temporary folder. A
   failure removes the temporary folder, and Zeal removes any a crash left when it starts.
 - **States.** Each release is Listed, Downloading (bytes done, of the total when known),
-  Verified, Failed (tried again after 5 minutes, then 30 minutes, then every 2 hours, and at
-  once when asked again), Rejected (it failed verification: never run, nor downloaded again
-  by this version of Zeal, as `releases.json` keeps it; a newer Zeal, which may know a newer
-  Sigstore root, tries once more) or Unsupported (no build for this architecture, a Zakura
-  x86-64 build on a CPU without BMI2 and ADX, or a program that does not run here, in its
-  own words: a newer C library than this computer's, say).
+  Verified, Failed (tried again after 5 minutes, then 30 minutes, then every 2 hours while a
+  node uses it or it is in the window, and at once when asked again; a failed fetch of any
+  other release is forgotten at the next cleanup), Rejected (it failed verification: never
+  run, nor downloaded again by this version of Zeal, as `releases.json` keeps it; a newer
+  Zeal, which may know a newer Sigstore root, tries once more) or Unsupported (no build for
+  this architecture, a Zakura x86-64 build on a CPU without BMI2 and ADX, a listed release
+  without its signed checksums, a tag GitHub has no such file for, or a program that does not
+  run here, in its own words: a newer C library than this computer's, say).
 - **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
   uses and that is outside its kind's window is deleted. A release a node uses, or a run of
