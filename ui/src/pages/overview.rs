@@ -308,6 +308,7 @@ fn PortsTable() -> impl IntoView {
         PortRole::Rpc,
         PortRole::Metrics,
         PortRole::Health,
+        PortRole::Quic,
     ];
     let port_of = |info: &NodeInfo, role: PortRole| {
         info.ports
