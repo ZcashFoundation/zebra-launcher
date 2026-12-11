@@ -90,7 +90,8 @@ Headless and the website never read a book.
     at once with `[0]`, and with `[0]` from then on;
   - `-32601`: the node has no such method (zebrad 7.3.0 and older, Zakura), so it is not asked
     again, and its book shows as unavailable;
-  - an empty answer decides nothing: the next fetch asks with `verbose` again.
+  - an empty answer decides nothing, so until one of these shows what the node does it is
+    not kept as a book and the node stays waiting; the next fetch asks with `verbose` again.
 
 ### The full book
 

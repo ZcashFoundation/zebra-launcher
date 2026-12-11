@@ -610,8 +610,9 @@ impl RunPeers {
 
     /// Takes a fetch's answer at `at` (Unix seconds). A refused `verbose` (`-8`) is asked
     /// again at once without it, and `-32601` marks the method missing. A book's shape decides
-    /// the support: the whole book when every entry has a state, else the gossiped set; an
-    /// empty one decides nothing.
+    /// the support: the whole book when every entry has a state, else the gossiped set. An
+    /// empty one has no shape: while the support is unknown it decides nothing and is not
+    /// kept, so the node stays waiting.
     fn took_book(&mut self, answer: BookAnswer, at: u64) {
         let verbose = self.support.verbose();
         match answer {
@@ -620,13 +621,16 @@ impl RunPeers {
             }
             Err(RpcProblemKind::Rpc(-32601)) => self.support = Support::NoMethod,
             Err(kind) => self.book_problem = Some(kind),
+            Ok(answer) if answer.items.is_empty() && self.support == Support::Unknown => {
+                self.book_problem = None;
+            }
             Ok(answer) => {
                 let states = (answer.items.iter()).all(|entry| entry.connection_state.is_some());
                 let full = verbose && states;
-                self.support = match (answer.items.is_empty(), full, self.support) {
-                    (true, ..) | (false, false, Support::Gossiped { .. }) => self.support,
-                    (false, true, _) => Support::Verbose,
-                    (false, false, _) => Support::Gossiped { refused: false },
+                self.support = match (full, self.support) {
+                    (true, _) => Support::Verbose,
+                    (false, Support::Gossiped { .. }) => self.support,
+                    (false, _) => Support::Gossiped { refused: false },
                 };
                 (self.book, self.book_problem) = (Some(Book::read(answer, at, full)), None);
             }
@@ -1143,16 +1147,18 @@ mod tests {
         let full = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected"});
         let bare = json!({"address": "192.0.2.2", "port": 8233});
         let mut run = RunPeers::new(1, 1);
-        // An empty answer decides nothing: the next fetch asks with verbose again.
+        // An empty answer decides nothing and shows no book, so neither a full book's source
+        // nor its counts: the next fetch asks with verbose again.
         run.took_book(book_answer(&[]), 7);
         assert_eq!(run.support, Support::Unknown);
-        assert_eq!(
-            run.book.as_ref().map(|book| (book.at, book.entries.len())),
-            Some((7, 0))
-        );
+        assert!(run.book.is_none());
         run.took_book(book_answer(std::slice::from_ref(&full)), 8);
         assert_eq!(run.support, Support::Verbose);
         assert!(run.book.as_ref().is_some_and(|book| book.full));
+        // Once the node lists its whole book, an empty one is its whole book.
+        run.took_book(book_answer(&[]), 8);
+        let counts = run.book.as_ref().and_then(Book::counts);
+        assert_eq!(counts.map(|counts| counts.states), Some([[0; 2]; 6]));
         // One entry without a state: the gossiped set, and verbose was ignored.
         run.took_book(book_answer(&[full, bare]), 9);
         assert_eq!(run.support, Support::Gossiped { refused: false });
@@ -1187,7 +1193,8 @@ mod tests {
             "asked before the fetch"
         );
 
-        run.took_book(book_answer(&[]), 0);
+        let entry = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "failed"});
+        run.took_book(book_answer(&[entry]), 0);
         let asked = start + BOOK_EVERY / 2;
         run.keep_book(asked + BOOK_KEEP - Duration::from_secs(1));
         assert!(run.book.is_some(), "asked within BOOK_KEEP");
