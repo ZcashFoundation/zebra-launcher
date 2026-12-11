@@ -3,8 +3,9 @@
 //! rejected for good, a program that does not run here unsupported, failed downloads retried
 //! later, the size and time bounds, and cleanup; `window` over random lists; and the registry's
 //! nodes on a release: started after its download, that start ended by a stop, not spawned
-//! again when the program changed since but downloaded again by a start, removed with its
-//! release, and retiring it at their end of support. Linux only, as releases are. The server
+//! again when the program changed since but downloaded again by a start, kept running when a
+//! restart's release cannot be had, removed with its release, and retiring it at their end of
+//! support. Linux only, as releases are. The server
 //! plays Zakura's v1.9.1 from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the
 //! test minisign key, whose program runs fake-zebrad, or from a folder beside it whose program
 //! does not.
@@ -40,7 +41,7 @@ use launcher_core::{
     supervisor::StartOptions,
 };
 use launcher_types::{
-    ExitClass, Network, NodeDraft, NodeKind, NodePort, NodeProgram, Phase, ReleaseInfo,
+    ExitClass, Network, NodeDraft, NodeKind, NodePort, NodeProgram, NodeUpdate, Phase, ReleaseInfo,
     ReleaseState, Settings,
 };
 use support::{LIMIT, contains, fake_zebrad, free_ports, wait_status, within};
@@ -639,6 +640,43 @@ async fn a_release_changed_since_its_verification_never_runs() {
         .expect("downloaded again");
     assert_eq!(node.supervisor.status().phase, Phase::Running);
     assert!(counts.downloads.load(Ordering::SeqCst) > downloads);
+    within(registry.shutdown()).await;
+}
+
+/// S12 review: a restart into a release that could not be had stopped the running node, then
+/// failed to spawn, and left the release's reason as the supervisor's program, so not even the
+/// old one could run again. The restart now fails before it stops anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
+    let (addr, _) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    let pid = node.supervisor.status().pid;
+    // The server's checksums are signed for v1.9.1, so v1.9.2 does not verify.
+    let update = NodeUpdate {
+        program: Some(NodeProgram::Release {
+            tag: "v1.9.2".into(),
+        }),
+        ..NodeUpdate::default()
+    };
+    within(registry.update(&node.id, update))
+        .await
+        .expect("updated");
+
+    let restarted = within(node.restart(&first_run_done())).await;
+    let why = restarted.expect_err("v1.9.2 does not verify").to_string();
+    assert!(why.contains("release not downloaded"), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
+    // The supervisor kept the program it runs.
+    within(node.supervisor.restart())
+        .await
+        .expect("restarted on v1.9.1");
+    assert_eq!(node.supervisor.status().program, Some(on_release()));
     within(registry.shutdown()).await;
 }
 

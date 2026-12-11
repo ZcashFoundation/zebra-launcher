@@ -409,7 +409,7 @@ impl NodeHandle {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
         let seen = *self.supervisor.stops().borrow();
-        if !self.prepare(seen).await? {
+        if !self.prepare(seen, false).await? {
             return Ok(());
         }
         let options = StartOptions {
@@ -421,12 +421,12 @@ impl NodeHandle {
 
     /// What every start does first, refused while a config apply holds the node's config
     /// permit: it resolves the node's program, which its supervisor runs from its next spawn
-    /// on, crash restarts included. A program that does not resolve fails that spawn as
-    /// `SpawnFailed` with the reason. False when a stop was sent first, after the `seen` ones
+    /// on, crash restarts included ([`Self::set_program`], `keep` as there). False when a stop
+    /// was sent first, after the `seen` ones
     /// ([`supervisor::SupervisorHandle::stops`]): the start ends, and a download goes on
     /// without it. The managed keys of `zebrad.toml` are written again right before each spawn
     /// ([`runtime::spawn`]), which skips them while the permit is held, so it is not held here.
-    async fn prepare(&self, seen: u64) -> Result<bool, StartError> {
+    async fn prepare(&self, seen: u64, keep: bool) -> Result<bool, StartError> {
         drop(
             self.gates
                 .try_config_permit()
@@ -434,17 +434,20 @@ impl NodeHandle {
         );
         let mut stops = self.supervisor.stops();
         tokio::select! {
-            set = self.set_program() => set.map(|()| true).map_err(StartError::from),
+            set = self.set_program(keep) => set.map(|()| true),
             Ok(_) = stops.wait_for(|stops| *stops != seen) => Ok(false),
         }
     }
 
     /// Resolves the node's program and gives it to its supervisor, which runs it from its next
     /// spawn on, crash restarts included: a release is downloaded first unless it is kept
-    /// ([`Self::release`]). A start's call and an update's may run at once, so
+    /// ([`Self::release`]). A program that does not resolve is given as its reason, which fails
+    /// the next spawn as `SpawnFailed`, unless `keep`: then the supervisor keeps the program it
+    /// has and the reason is the error, so a restart or an update does not cost a running node
+    /// its program. A start's call and an update's may run at once, so
     /// one that resolved an older spec can send after the other: it then resolves and sends
     /// again, until the spec it sent for is still the node's.
-    async fn set_program(&self) -> Result<(), SupervisorError> {
+    async fn set_program(&self, keep: bool) -> Result<(), StartError> {
         loop {
             let spec = self.spec();
             let binary = match self.release(&spec).await {
@@ -457,10 +460,21 @@ impl NodeHandle {
                         .map_err(SupervisorError::Spawn)?
                 }
             };
-            let program = binary.map(|binary| (binary, spec.program.clone()));
-            self.supervisor.set_command(program).await?;
+            let unresolved = match binary.map(|binary| (binary, spec.program.clone())) {
+                Err(why) if keep => Some(why),
+                program => {
+                    self.supervisor.set_command(program).await?;
+                    None
+                }
+            };
             if *self.spec.borrow() == spec {
-                return Ok(());
+                return match unresolved {
+                    None => Ok(()),
+                    Some(why) => {
+                        let why = io::Error::new(io::ErrorKind::NotFound, why);
+                        Err(SupervisorError::Spawn(why).into())
+                    }
+                };
             }
         }
     }
@@ -507,8 +521,9 @@ impl NodeHandle {
     pub async fn restart(&self, settings: &Settings) -> Result<(), StartError> {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
+        // A program that does not resolve fails the restart before it stops the node.
         let seen = *self.supervisor.stops().borrow();
-        if !self.prepare(seen).await? {
+        if !self.prepare(seen, true).await? {
             return Ok(());
         }
         let options = StartOptions {
@@ -1825,7 +1840,7 @@ impl Actor {
         // A release is downloaded and given to the supervisor by the node's next start.
         if next.program != current.program
             && !matches!(next.program, NodeProgram::Release { .. })
-            && let Err(err) = self.nodes[index].handle.set_program().await
+            && let Err(err) = self.nodes[index].handle.set_program(true).await
         {
             tracing::warn!(node = %next.id, %err, "the new program waits for the next start");
         }

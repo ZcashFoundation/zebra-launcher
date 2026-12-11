@@ -266,7 +266,10 @@ meanwhile ends the start at once and frees its permit, though the supervisor has
 stop yet: every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches
 the count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`).
 The download goes on. A failure is sent to the supervisor as the program's reason, so the
-spawn fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). Before
+spawn fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). A
+restart, and an update that changes the program, resolve it before anything else and do not
+send a failure (`set_program(keep)`): the restart fails with the reason before it stops the
+node, which runs on with its program, crash restarts included. Before
 every spawn of a release's program, crash restarts and the config editor's restarts included,
 the supervisor checks its size and sha256 against `verified.json` on the blocking thread of
 its spawn step (`check_release`): a program changed or gone since fails the spawn the same
