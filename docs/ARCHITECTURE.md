@@ -1018,8 +1018,10 @@ so a minute after a step is still one minute.
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a
 level (healthy, neutral, attention, urgent, problem), the rule that fired, a headline, a
 reason sentence and the actions that fix it (Start, Stop it and start, Start now, Restart,
-Show in logs with a filter, Open Configure, Reset the configuration, Check for updates,
-Install, Cancel, Open data folder, and the recovery actions of a failed launcher update).
+Show in logs with a filter, Open Configure, Open Node settings (a port in use, and the end of
+support of a release or a picked file, which a Zeal update does not replace), Reset the
+configuration, Check for updates, Install, Cancel, Open data folder, and the recovery actions
+of a failed launcher update).
 The 21 rules are tried in order and the first match wins, cause before symptom: a failed
 launcher update (1: on every node when the update did not complete, and only on a node
 that did not come back until it runs with RPC and its channel's zebrad); every phase but

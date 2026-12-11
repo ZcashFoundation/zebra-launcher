@@ -11,9 +11,9 @@ pub(crate) mod resources;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeStats, Phase, RecoveryAction,
-    RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateState, eos_within,
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeInfo, NodeStats, Phase,
+    RecoveryAction, RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure,
+    UpdateInfo, UpdateState, eos_within,
     metrics::{KEPT_FAMILIES, names},
 };
 pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
@@ -96,6 +96,8 @@ pub enum Action {
     /// Switch to the Logs page with this text filter (empty: no filter).
     ShowInLogs(String),
     OpenConfigure,
+    /// Node settings, where a node's ports and program change.
+    OpenNodeSettings,
     ResetConfig,
     CheckForUpdates,
     Install,
@@ -116,6 +118,7 @@ impl Action {
             Action::Restart => "Restart",
             Action::ShowInLogs(_) => "Show in logs",
             Action::OpenConfigure => "Open Configure",
+            Action::OpenNodeSettings => "Open Node settings",
             Action::ResetConfig => "Reset the configuration",
             Action::CheckForUpdates => "Check for updates",
             Action::Install => "Install",
@@ -204,6 +207,24 @@ pub struct HealthInput<'a> {
     pub now: SystemTime,
     /// When the current phase began, for "for N min" and "stop requested N s ago".
     pub phase_since: SystemTime,
+}
+
+/// What a node's end of support asks of the user: its program's name, the advice and the
+/// action. A Zeal update moves only a bundled zebrad on; a release or a picked file, of either
+/// kind, is replaced in Node settings.
+pub fn eos_advice(info: &NodeInfo) -> (&'static str, &'static str, Action) {
+    match info.program.channel() {
+        Some(_) => (
+            "zebrad",
+            "Update the launcher before then.",
+            Action::CheckForUpdates,
+        ),
+        None => (
+            info.kind.program(),
+            "Pick a newer release or file in Node settings before then.",
+            Action::OpenNodeSettings,
+        ),
+    }
 }
 
 /// Whether the post-update `failure` is the verdict of `input`'s node. An update that did not
@@ -486,17 +507,18 @@ impl<'a> Facts<'a> {
         )
     }
 
-    /// The running release's end of support and the sentence about it.
-    fn eos(&self) -> Option<(&'a EosInfo, String)> {
+    /// The running release's end of support, the sentence about it and what to do.
+    fn eos(&self) -> Option<(&'a EosInfo, String, Action)> {
         let stats = self.input.stats?;
         let eos = stats.eos.as_ref()?;
+        let (program, advice, action) = eos_advice(self.input.resources.info);
         let sentence = format!(
-            "zebrad {} stops working at block {} (about {}). Update the launcher before then.",
+            "{program} {} stops working at block {} (about {}). {advice}",
             stats.zebrad_version,
             thousands(eos.block_height),
             local_date_short(eos.estimated_time)
         );
-        Some((eos, sentence))
+        Some((eos, sentence, action))
     }
 
     fn eos_headline(&self, eos: &EosInfo) -> String {
@@ -549,8 +571,9 @@ impl<'a> Facts<'a> {
                 Action::Start,
                 Action::ShowInLogs(log_filter(detail, "state database")),
             ],
+            // The ports change in Node settings: Configure shows them read-only.
             ExitClass::PortInUse => vec![
-                Action::OpenConfigure,
+                Action::OpenNodeSettings,
                 Action::ShowInLogs(log_filter(detail, "already in use")),
             ],
             ExitClass::SpawnFailed => {
@@ -816,7 +839,7 @@ impl<'a> Facts<'a> {
 
     // Rule 11.
     fn urgent(&self) -> Option<Verdict> {
-        if let Some((eos, sentence)) = self.eos()
+        if let Some((eos, sentence, action)) = self.eos()
             && eos_within(eos.estimated_time, self.now(), EOS_URGENT)
         {
             return Some(Verdict::new(
@@ -824,7 +847,7 @@ impl<'a> Facts<'a> {
                 11,
                 self.eos_headline(eos),
                 sentence,
-                vec![Action::CheckForUpdates],
+                vec![action],
             ));
         }
         if let Some(UpdateState::ReadyToInstall {
@@ -949,14 +972,14 @@ impl<'a> Facts<'a> {
 
     // Rule 16.
     fn eos_warning(&self) -> Option<Verdict> {
-        let (eos, sentence) = self.eos()?;
+        let (eos, sentence, action) = self.eos()?;
         eos_within(eos.estimated_time, self.now(), EOS_WARNING_WINDOW).then(|| {
             Verdict::new(
                 Level::Attention,
                 16,
                 self.eos_headline(eos),
                 sentence,
-                vec![Action::CheckForUpdates],
+                vec![action],
             )
         })
     }
@@ -1305,7 +1328,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
     if !ports.is_empty() {
         lines.push(format!("Ports: {}", ports.join(" · ")));
     }
-    if let Some((eos, _)) = facts.eos() {
+    if let Some((eos, ..)) = facts.eos() {
         lines.push(format!(
             "End of support: block {}, about {} ({})",
             thousands(eos.block_height),
@@ -1936,8 +1959,9 @@ mod tests {
             (
                 ExitClass::PortInUse,
                 "A port zebrad needs is already in use",
+                // M4 review: Configure shows the ports read-only; Node settings changes them.
                 vec![
-                    Action::OpenConfigure,
+                    Action::OpenNodeSettings,
                     Action::ShowInLogs(
                         "thread 'tokio-rt-worker' panicked at zebrad/src/x.rs:38:27:".into(),
                     ),
@@ -2692,6 +2716,17 @@ mod tests {
             "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Update the launcher before then."
         );
         assert_eq!(verdict.actions, vec![Action::CheckForUpdates]);
+        // M4 review: a Zeal update does not move a node on a release or a picked file on.
+        scene.info.program = launcher_types::NodeProgram::Release {
+            tag: "v7.0.0".into(),
+        };
+        let verdict = scene.verdict();
+        assert_eq!(
+            verdict.reason,
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Pick a newer release or file in Node settings before then."
+        );
+        assert_eq!(verdict.actions, vec![Action::OpenNodeSettings]);
+        scene.info.program = launcher_types::NodeProgram::Bundled;
         // Outside the window the date is a detail row, not a verdict.
         scene.stats.as_mut().unwrap().eos = Some(EosInfo {
             block_height: 3_160_000,

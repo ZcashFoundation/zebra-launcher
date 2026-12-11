@@ -69,6 +69,7 @@ pub fn action_verb(action: &Action) -> &'static str {
         Action::OpenDataFolder => "open the data folder",
         Action::ShowInLogs(_)
         | Action::OpenConfigure
+        | Action::OpenNodeSettings
         | Action::ResetConfig
         | Action::CheckForUpdates => "do that",
     }
@@ -179,6 +180,10 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
             state.tab.set(Tab::Configure);
             return;
         }
+        Action::OpenNodeSettings => {
+            state.tab.set(Tab::NodeSettings);
+            return;
+        }
         _ => {}
     }
     let node = state.node_untracked();
@@ -196,6 +201,7 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
             Action::OpenDataFolder => api::open_path(OpenTarget::DataDir, Some(&id)).await,
             Action::ShowInLogs(_)
             | Action::OpenConfigure
+            | Action::OpenNodeSettings
             | Action::ResetConfig
             | Action::CheckForUpdates => Ok(()),
         };
