@@ -10,7 +10,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use minisign_verify::{PublicKey, Signature};
 use sigstore_verify::{
     Error as SigstoreError, IdentityMatcher, VerificationPolicy, Verifier,
@@ -148,7 +148,7 @@ pub fn sum_of(sums: &[u8], asset: &str) -> Result<String, VerifyError> {
 }
 
 /// Takes the regular file `member` (`zebrad`, `bin/zakurad`) out of the gzipped tar `archive`
-/// into `dir`, under its file name, with mode 0755. Refused, with nothing left in `dir`: an
+/// (all its gzip members, as `tar -xzf` reads them) into `dir`, under its file name, with mode 0755. Refused, with nothing left in `dir`: an
 /// archive that holds a link, a device or a path outside itself, holds `member` twice or not as a
 /// regular file, unpacks to more than [`MAX_UNPACKED`], or does not hold `member`.
 pub fn extract(archive: impl Read, member: &str, dir: &Path) -> Result<PathBuf, VerifyError> {
@@ -177,7 +177,7 @@ fn unpack(
 ) -> Result<(), VerifyError> {
     let unreadable = |e: io::Error| rejected(format!("the archive does not read: {e}"));
     // The bound covers what tar reads on its own too, such as a long name.
-    let mut archive = tar::Archive::new(GzDecoder::new(archive).take(MAX_UNPACKED));
+    let mut archive = tar::Archive::new(MultiGzDecoder::new(archive).take(MAX_UNPACKED));
     for entry in archive.entries().map_err(unreadable)? {
         let mut entry = entry.map_err(unreadable)?;
         let path = entry.path().map_err(unreadable)?.into_owned();
@@ -368,12 +368,17 @@ mod tests {
         entry(path, EntryType::Regular, data, data.len() as u64)
     }
 
+    /// `bytes` as one gzip member.
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(bytes).expect("writes to a Vec");
+        gz.finish().expect("writes to a Vec")
+    }
+
     fn tarball(entries: &[Vec<u8>]) -> Vec<u8> {
         let mut tar = entries.concat();
         tar.extend_from_slice(&[0; 1024]);
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(&tar).expect("writes to a Vec");
-        gz.finish().expect("writes to a Vec")
+        gz(&tar)
     }
 
     #[test]
@@ -402,33 +407,38 @@ mod tests {
         let good = || file("zebrad", b"x");
         let refused = [
             (
-                vec![entry("zebrad", EntryType::Symlink, b"", 0)],
+                tarball(&[entry("zebrad", EntryType::Symlink, b"", 0)]),
                 "as a Symlink",
             ),
             (
-                vec![good(), entry("LICENSE", EntryType::Link, b"", 0)],
+                tarball(&[good(), entry("LICENSE", EntryType::Link, b"", 0)]),
                 "as a Link",
             ),
             (
-                vec![good(), file("../zebrad", b"x")],
+                tarball(&[good(), file("../zebrad", b"x")]),
                 "\"../zebrad\", outside",
             ),
             (
-                vec![good(), file("/tmp/zebrad", b"x")],
+                tarball(&[good(), file("/tmp/zebrad", b"x")]),
                 "\"/tmp/zebrad\", outside",
             ),
-            (vec![good(), file("./zebrad", b"y")], "zebrad twice"),
+            (tarball(&[good(), file("./zebrad", b"y")]), "zebrad twice"),
+            // A second gzip member, which `tar -xzf` would unpack over the first zebrad.
             (
-                vec![entry("zebrad", EntryType::Regular, b"", MAX_UNPACKED)],
+                [gz(&good()), tarball(&[file("zebrad", b"y")])].concat(),
+                "zebrad twice",
+            ),
+            (
+                tarball(&[entry("zebrad", EntryType::Regular, b"", MAX_UNPACKED)]),
                 "over 512 MiB",
             ),
             (
-                vec![file("zebra", b"x"), file("bin/zebrad", b"x")],
+                tarball(&[file("zebra", b"x"), file("bin/zebrad", b"x")]),
                 "holds no zebrad",
             ),
         ];
-        for (entries, expected) in refused {
-            let why = rejects(extract(tarball(&entries).as_slice(), "zebrad", &dir));
+        for (archive, expected) in refused {
+            let why = rejects(extract(archive.as_slice(), "zebrad", &dir));
             assert!(why.contains(expected), "{expected}: {why}");
             let left: Vec<_> = fs::read_dir(outer.path())
                 .expect("temp dir")
