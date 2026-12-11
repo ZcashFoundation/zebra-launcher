@@ -922,15 +922,17 @@ async fn database_lock_and_port_conflicts_are_deterministic_failures() {
 fn the_port_probe_sees_a_socket_that_holds_the_address() {
     let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
     let taken = holder.local_addr().expect("bound address");
-    assert!(supervisor::addr_in_use(taken));
+    let refusal = |addr| {
+        let role = PortRole::Rpc;
+        supervisor::refusal(&Listener { role, addr })
+    };
+    assert_eq!(refusal(taken), Some(supervisor::Refusal::InUse));
     // A UDP socket on a port does not hold it for zebrad's TCP listeners.
     let bound = std::net::UdpSocket::bind("127.0.0.1:0").expect("a UDP socket");
     let udp = bound.local_addr().expect("bound address");
-    assert!(!supervisor::addr_in_use(udp), "only TCP counts");
+    assert_eq!(refusal(udp), None, "only TCP counts");
     // Port 0 always binds: nothing holds it.
-    assert!(!supervisor::addr_in_use(
-        "127.0.0.1:0".parse().expect("an address")
-    ));
+    assert_eq!(refusal("127.0.0.1:0".parse().expect("an address")), None);
     drop(holder);
 }
 

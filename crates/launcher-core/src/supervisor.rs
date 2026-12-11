@@ -175,9 +175,9 @@ pub enum Refusal {
     Denied,
 }
 
-/// Whether another socket holds `addr`, or the system keeps it from Zeal's
-/// nodes: binding a TCP socket to it is [`refused`]. Any other failure (no
-/// IPv6) does not count; zebrad reports it.
+/// Why binding a TCP socket to `addr` is [`refused`], if it is: another socket holds it, or
+/// the system keeps it from Zeal's nodes. Any other failure (no IPv6) does not count; zebrad
+/// reports it.
 ///
 /// The probe binds but never listens, so the launcher itself never listens
 /// on a non-loopback address: Windows Defender Firewall asks about a program
@@ -185,11 +185,6 @@ pub enum Refusal {
 /// standard library's listener, the probe allows reusing the address on
 /// Unix, so a port with connections in `TIME_WAIT` is free; on Windows that
 /// option would let the bind succeed over a live listener, so it is not set.
-pub fn addr_in_use(addr: SocketAddr) -> bool {
-    tcp_refusal(addr).is_some()
-}
-
-/// Why binding a TCP socket to `addr` is [`refused`], if it is.
 fn tcp_refusal(addr: SocketAddr) -> Option<Refusal> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),

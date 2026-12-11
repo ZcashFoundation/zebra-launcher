@@ -213,11 +213,6 @@ pub fn port_refusal(role: PortRole, port: u16) -> Option<Refusal> {
     supervisor::refusal(&Listener { role, addr })
 }
 
-/// Whether a node cannot have `port` ([`port_refusal`]).
-pub fn port_in_use(role: PortRole, port: u16) -> bool {
-    port_refusal(role, port).is_some()
-}
-
 /// The addresses zebrad listens on with `spec`'s ports: those a spawn checks and its run
 /// records ([`runtime`]).
 pub(crate) fn listeners(spec: &NodeSpec) -> Vec<Listener> {

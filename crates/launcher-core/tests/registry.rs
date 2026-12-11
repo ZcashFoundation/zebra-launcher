@@ -1300,14 +1300,14 @@ async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
 async fn a_fresh_installs_first_node_moves_off_a_taken_port_and_starts() {
     // Another program holds Mainnet's P2P port, unless one on this computer does already.
     let _holder = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 8233)).ok();
-    assert!(registry::port_in_use(PortRole::P2p, 8233));
+    let in_use = |role, port| registry::port_refusal(role, port).is_some();
+    assert!(in_use(PortRole::P2p, 8233));
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("dirs");
     let settings = SettingsStore::open(&paths).expect("a fresh install");
     assert!(!settings.current().first_run_done);
-    let registry =
-        registry::spawn(config(&paths, registry::port_in_use), settings.clone()).expect("registry");
+    let registry = registry::spawn(config(&paths, in_use), settings.clone()).expect("registry");
     let first = registry.first().expect("the first node");
     let ports = first.spec().ports;
     assert_ne!(first.spec().port(PortRole::P2p), Some(8233), "{ports:?}");
@@ -1347,7 +1347,7 @@ fn an_ipv6_only_listener_holds_a_p2p_port() {
         .as_socket()
         .expect("an IP address")
         .port();
-    assert!(registry::port_in_use(PortRole::P2p, port));
+    assert!(registry::port_refusal(PortRole::P2p, port).is_some());
 }
 
 /// Seed 1: a node's ports were fixed once it was added. An edit is checked as an add is, with
