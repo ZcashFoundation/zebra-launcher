@@ -14,6 +14,8 @@ use std::{
 use launcher_types::{LogDialect, NodeKind, metrics::names};
 use tokio::io::AsyncReadExt;
 
+#[cfg(target_os = "linux")]
+use crate::releases::{ReleaseSource, Verifier};
 use crate::{config::ManagedKeys, process};
 
 /// What Zeal needs to know to run one implementation.
@@ -36,6 +38,9 @@ pub struct Impl {
     pub metric_renames: &'static [(&'static str, &'static str)],
     /// Whether a node of it can keep only the recent blocks' transactions.
     pub prunable: bool,
+    /// Where its releases come from and how they are checked.
+    #[cfg(target_os = "linux")]
+    pub release: ReleaseSource,
 }
 
 /// Removed from every node's environment.
@@ -52,6 +57,16 @@ pub static ZEBRAD: Impl = Impl {
     dialect: LogDialect::ZEBRAD,
     metric_renames: &[],
     prunable: false,
+    #[cfg(target_os = "linux")]
+    release: ReleaseSource {
+        repo: "ZcashFoundation/zebra",
+        asset: "zebrad-{ver}-{arch}-unknown-linux-gnu.tar.gz",
+        member: "zebrad",
+        sums: "SHA256SUMS",
+        signature: "SHA256SUMS.sigstore.json",
+        verifier: Verifier::Sigstore,
+        needs_bmi2_adx: false,
+    },
 };
 
 pub static ZAKURA: Impl = Impl {
@@ -71,6 +86,18 @@ pub static ZAKURA: Impl = Impl {
         ("zakura_quic_bytes_sent_total", names::NET_OUT_BYTES),
     ],
     prunable: true,
+    #[cfg(target_os = "linux")]
+    release: ReleaseSource {
+        repo: "zakura-core/zakura",
+        asset: "zakurad-{tag}-linux-{arch}.tar.gz",
+        member: "bin/zakurad",
+        sums: "SHA256SUMS.txt",
+        signature: "SHA256SUMS.txt.minisig",
+        verifier: Verifier::Minisign {
+            key: crate::releases::verify::ZAKURA_KEY,
+        },
+        needs_bmi2_adx: true,
+    },
 };
 
 /// The implementation a node of `kind` runs.
@@ -179,7 +206,7 @@ fn what_it_is(head: &[u8]) -> &'static str {
 }
 
 /// Runs `path --version` as `imp`'s program and reads its answer ([`check_program`]).
-async fn ask_version(imp: &Impl, path: &Path) -> Result<String, String> {
+pub(crate) async fn ask_version(imp: &Impl, path: &Path) -> Result<String, String> {
     let mut child = process::version_command(imp, path)
         .spawn()
         .map_err(|err| format!("it could not be run: {err}"))?;

@@ -37,11 +37,15 @@ tracing = { workspace = true }
 nix = { workspace = true, features = ["signal", "process", "fs", "feature", "resource"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# Release verification (src/releases): Zebra and Zakura publish Linux binaries only.
+# Release downloads and verification (src/releases): Zebra and Zakura publish Linux binaries only.
 sigstore-verify = { workspace = true }
 minisign-verify = { workspace = true }
 tar = { workspace = true }
 flate2 = { workspace = true }
+reqwest-tls = { workspace = true }
+rustls = { workspace = true }
+# A download's temporary folder, removed whatever fails. Already in the tree through Tauri.
+tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already in the tree through tokio; used for `proc_pidpath`.

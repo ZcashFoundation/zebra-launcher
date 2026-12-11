@@ -115,6 +115,17 @@ impl Paths {
         self.data_dir.join("zeal").join("machine")
     }
 
+    /// The releases Zeal downloaded and verified, in `<kind>/<tag>/` (Linux only; see
+    /// `crate::releases`).
+    pub fn programs_dir(&self) -> PathBuf {
+        self.data_dir.join("programs")
+    }
+
+    /// The release lists Zeal fetched last (Linux only; see `crate::releases`).
+    pub fn releases_file(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("releases.json")
+    }
+
     /// The lock a running Zeal holds, so a second one on the same
     /// directories refuses to start; see [`crate::instance`].
     pub fn instance_lock(&self) -> PathBuf {

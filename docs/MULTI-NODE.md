@@ -192,6 +192,48 @@ restart too. The path is checked once, as it is picked: a file replaced there la
 unchecked. The UI's file picker (`pick_program`) and the check on its own (`check_program`)
 come in the add-node dialog and Node settings.
 
+### Releases
+
+Zeal downloads and verifies Zebra's and Zakura's releases itself, on Linux only: neither
+project publishes binaries for another system. No node runs a downloaded release yet. One
+task, `releases` in `launcher-core`, owns `<app data>/programs` and
+`<app data>/zeal/releases.json`, and downloads one release at a time, in the order asked.
+
+- **List.** Every 6 hours and on demand, Zeal asks GitHub for each kind's 100 newest releases
+  (`api.github.com/repos/<repo>/releases`), sending the stored ETag back, so an unchanged
+  list is a 304 that does not count against GitHub's 60 requests an hour. The answer is read
+  up to 16 MiB, and the last good list is kept in `releases.json`. Releases come from this
+  list, never from git tags.
+- **Window.** What Zeal offers of each kind: the 2 newest by version among the `vX.Y.Z` tags
+  that are not drafts or prereleases and were published in the last 120 days
+  (`releases::window`). A tag outside it, such as a Zebra beta, can still be fetched, and runs
+  if it verifies.
+- **Download.** The signed checksums come first and are verified
+  ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
+  architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB, with
+  10 minutes for all of the release's files; its sha256 must be the signed one. Only the
+  program is extracted, and it must answer `--version` with the tag's version. Zeal writes
+  `verified.json` beside it and renames the folder to `programs/<kind>/<tag>/`. A failure
+  removes the temporary folder, and Zeal removes any a crash left when it starts.
+- **States.** Each release is Listed, Downloading (bytes done, of the total when known),
+  Verified, Failed (tried again after 5 minutes, then 30 minutes, then every 2 hours, and at
+  once when asked again), Rejected (it failed verification: never run, nor downloaded again
+  while Zeal runs) or Unsupported (no build for this architecture, or a Zakura x86-64 build
+  on a CPU without BMI2 and ADX).
+- **Cleanup.** After each refresh of the lists, a kept release that no node uses and that is
+  outside its kind's window is deleted. A release a node uses is never deleted.
+
+```text
+<app data>/programs/zebrad/v7.3.0/{zebrad, verified.json}
+<app data>/programs/zakura/v1.9.1/{zakurad, verified.json}
+<app data>/programs/.tmp-<random>/       a download in progress
+<app data>/zeal/releases.json            each kind's last list and its ETag
+```
+
+`verified.json` holds the program's sha256 and size, the archive's sha256, the commit the
+release was built from (Zebra's Sigstore certificate names it), the sha256 of the signature,
+and when Zeal verified it.
+
 ### Ports
 
 Every Zcash node defaults to 8233 (P2P) and 8232 (RPC) on Mainnet, so two of them collide

@@ -18,4 +18,9 @@ Made for the tests:
 - `zakura-v1.9.1/SHA256SUMS.txt.replay.minisig`: the same file signed with the test key and
   the trusted comment `zakura v1.9.0 SHA256SUMS.txt`, as another release's signature.
 
+- `fake-zakura-v1.9.1/`, for `tests/releases.rs`'s fake release server: a tarball (Python's
+  `tarfile` and `gzip`, mtime 0) holding `./bin/zakurad`, a script that answers `--version`
+  with `zakurad 1.9.1`; the `SHA256SUMS.txt` that names it for both architectures; and that
+  file signed with the test key and the trusted comment `zakura v1.9.1 SHA256SUMS.txt`.
+
 To sign again: `minisign -S -s test-minisign.key -m SHA256SUMS.txt -x <out> -t '<comment>'`.

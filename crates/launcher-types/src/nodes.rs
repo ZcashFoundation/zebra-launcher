@@ -80,7 +80,7 @@ impl From<NodeId> for String {
 }
 
 /// The implementation a node runs: Zeal runs zebrad and Zakura (docs/MULTI-NODE.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     /// The Zcash Foundation's node, bundled with Zeal.
@@ -371,6 +371,42 @@ impl NodeProgram {
             ZebradChannel::Nightly => NodeProgram::BundledNightly,
         }
     }
+}
+
+/// A release of a kind that Zeal lists, downloads or keeps (Linux only; docs/MULTI-NODE.md,
+/// Releases).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseInfo {
+    pub kind: NodeKind,
+    /// Its tag, `v7.3.0`.
+    pub tag: String,
+    /// When it was published, in seconds since the Unix epoch; 0 when Zeal's list lacks it.
+    pub published_at: u64,
+    /// Whether it is one of the newest stable releases Zeal offers.
+    pub in_window: bool,
+    pub state: ReleaseState,
+}
+
+/// Where a release is on its way to a program Zeal runs. On the wire it is tagged by `state`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReleaseState {
+    /// Listed, not downloaded.
+    Listed,
+    /// Being downloaded: `done` bytes of the archive, of `total` when the server said.
+    Downloading { done: u64, total: Option<u64> },
+    /// Downloaded, verified and kept: the program's sha256, and the commit it was built from
+    /// when its signature names one.
+    Verified {
+        sha256: String,
+        commit: Option<String>,
+    },
+    /// The download failed; it is tried again at `retry_at` (seconds since the Unix epoch).
+    Failed { why: String, retry_at: Option<u64> },
+    /// It failed verification: never run, and not downloaded again.
+    Rejected { why: String },
+    /// There is no build of it for this computer.
+    Unsupported { why: String },
 }
 
 /// What everyone lists about a node: who it is and where it lives, not how it is doing.
