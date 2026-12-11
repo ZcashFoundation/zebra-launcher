@@ -726,6 +726,52 @@ async fn only_a_running_node_with_a_health_port_is_asked_ready() {
     assert!(call_counts(&fake).await["ready"].as_u64() >= Some(1));
 }
 
+/// A failed `/ready` keeps the last answer and is no RPC problem: only the tip clears one, so a
+/// node whose health listener is gone would show a problem until its next tip.
+#[tokio::test]
+async fn a_failed_ready_keeps_the_last_answer_and_is_no_rpc_problem() {
+    let fake = spawn_fake_with_health(&[]).await;
+    let (
+        status_tx,
+        MonitorOutput {
+            mut stats,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_for(&fake);
+    status_tx.send_modify(|s| s.health_addr = fake.health);
+    wait_for(&mut stats, "an answer of /ready", |s| {
+        s.as_ref().is_some_and(|s| s.ready == Some(true))
+    })
+    .await;
+    rpc_error.mark_unchanged();
+    // A health address that closes each connection unanswered; the run picks it up.
+    let broken = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind");
+    status_tx.send_modify(|s| s.health_addr = Some(broken.local_addr().expect("its address")));
+    // The second `/ready` is asked only once the first one's failure has been applied.
+    for _ in 0..2 {
+        let (connection, _) = timeout(T, broken.accept())
+            .await
+            .expect("a /ready in time")
+            .expect("accept");
+        drop(connection);
+    }
+    let seen = stats.borrow().as_ref().map(|s| s.updated_at);
+    let next = wait_for(&mut stats, "a newer poll", |s| {
+        s.as_ref().is_some_and(|s| Some(s.updated_at) > seen)
+    })
+    .await
+    .expect("some");
+    assert_eq!(next.ready, Some(true), "the last answer is kept");
+    assert!(
+        !rpc_error.has_changed().expect("the monitor runs"),
+        "no RPC problem: {:?}",
+        *rpc_error.borrow()
+    );
+}
+
 /// What the fake counted so far (`fakegetcallcounts`).
 async fn call_counts(fake: &Fake) -> Value {
     let client = RpcClient::new(fake.addr, fake.cookie_file.clone());
