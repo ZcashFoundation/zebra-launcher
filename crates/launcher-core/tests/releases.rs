@@ -284,7 +284,7 @@ async fn a_release_is_verified_kept_and_its_list_revalidated() {
 }
 
 #[tokio::test]
-async fn tampered_checksums_or_archive_are_rejected_and_never_fetched_again() {
+async fn tampered_checksums_or_archive_are_rejected_and_never_fetched_again_by_this_zeal() {
     let mut checksums = site(Archive::Good);
     checksums.sums[0] ^= 1;
     for (site, expected) in [
@@ -305,10 +305,30 @@ async fn tampered_checksums_or_archive_are_rejected_and_never_fetched_again() {
 
         let downloads = counts.downloads.load(Ordering::SeqCst);
         let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
-        assert_eq!(again, Err(ReleaseError::Rejected(why)));
+        assert_eq!(again, Err(ReleaseError::Rejected(why.clone())));
         assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
         // Neither a temporary folder nor `zakura/v1.9.1`.
         assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
+
+        // Nor after Zeal restarts: `releases.json` keeps the rejection.
+        drop(handle);
+        let handle = releases::spawn(config(root.path(), addr));
+        let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+        assert_eq!(again, Err(ReleaseError::Rejected(why.clone())));
+        assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
+
+        // Another Zeal, which may know a newer Sigstore root, tries once more.
+        drop(handle);
+        let file = Paths::under(root.path()).releases_file();
+        let stored = std::fs::read_to_string(&file).expect("stored");
+        let zeal = format!("\"zeal\": \"{}\"", env!("CARGO_PKG_VERSION"));
+        assert!(stored.contains(&zeal), "{stored}");
+        let older = stored.replace(&zeal, "\"zeal\": \"0.0.1\"");
+        std::fs::write(&file, older).expect("written");
+        let handle = releases::spawn(config(root.path(), addr));
+        let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+        assert_eq!(again, Err(ReleaseError::Rejected(why)));
+        assert!(counts.downloads.load(Ordering::SeqCst) > downloads);
     }
 }
 

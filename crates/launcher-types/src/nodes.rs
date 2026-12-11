@@ -403,7 +403,7 @@ pub enum ReleaseState {
     },
     /// The download failed; it is tried again at `retry_at` (seconds since the Unix epoch).
     Failed { why: String, retry_at: Option<u64> },
-    /// It failed verification: never run, and not downloaded again.
+    /// It failed verification: never run, and not downloaded again by this version of Zeal.
     Rejected { why: String },
     /// There is no build of it for this computer, or its build does not run here.
     Unsupported { why: String },

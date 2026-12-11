@@ -17,7 +17,7 @@ The app identifier is `org.zfnd.zeal`.
 | The first node's stored history (`history/`, `node.json`, `runs.jsonl`) | `<app_local_data_dir>` |
 | Zeal's own history and the computer's | `<app_local_data_dir>/zeal/history`, `<app_local_data_dir>/zeal/machine` |
 | Downloaded Zebra and Zakura releases (Linux): each verified program with its `verified.json`, in `<kind>/<tag>/` | `<app_local_data_dir>/programs` |
-| The release lists Zeal fetched last, with their ETags (Linux) | `<app_local_data_dir>/zeal/releases.json` |
+| The release lists Zeal fetched last, with their ETags, and the releases it retired or rejected (Linux) | `<app_local_data_dir>/zeal/releases.json` |
 
 A stored history holds a node's resources, heights and peers (Zeal's and the computer's
 resources): a row every 10 seconds for 2 days, every minute for 31 days and every 10 minutes

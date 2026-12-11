@@ -54,6 +54,8 @@ pub const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The record beside each verified program.
 pub const VERIFIED_FILE: &str = "verified.json";
+/// This Zeal, which keeps the releases it rejected ([`Rejection`]).
+const ZEAL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// After a release's first, second and later failed download in a row, the next try waits this
 /// many seconds.
@@ -233,7 +235,7 @@ pub enum ReleaseError {
     /// The download failed; it is tried again later.
     #[error("{0}")]
     Failed(String),
-    /// The release failed verification: it is never run, nor downloaded again.
+    /// The release failed verification: it is never run, nor downloaded again by this Zeal.
     #[error("{0}")]
     Rejected(String),
     /// There is no build of it for this computer, or its build does not run here.
@@ -466,6 +468,19 @@ struct Stored {
     /// The releases a node halted on at their end of support, out of the window for good.
     #[serde(default)]
     retired: BTreeSet<Key>,
+    #[serde(default)]
+    rejected: Vec<Rejection>,
+}
+
+/// A release that failed verification, which the Zeal that rejected it never downloads again.
+/// Another Zeal tries it once more: it may carry a newer Sigstore root.
+#[derive(Debug, Serialize, Deserialize)]
+struct Rejection {
+    kind: NodeKind,
+    tag: String,
+    why: String,
+    /// The version of the Zeal that rejected it.
+    zeal: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -532,7 +547,8 @@ impl Task {
         }
     }
 
-    /// Removes the downloads a crash or a quit cut short, and reads which releases are kept.
+    /// Removes the downloads a crash or a quit cut short, and reads which releases are kept and
+    /// which this Zeal rejected.
     fn start_up(&mut self) {
         for entry in fs::read_dir(&self.config.programs).into_iter().flatten() {
             let Ok(entry) = entry else { continue };
@@ -559,6 +575,11 @@ impl Task {
                     self.states.insert((*kind, tag.to_owned()), state);
                 }
             }
+        }
+        (self.stored.rejected).retain(|rejection| rejection.zeal == ZEAL_VERSION);
+        for Rejection { kind, tag, why, .. } in &self.stored.rejected {
+            let state = ReleaseState::Rejected { why: why.clone() };
+            self.states.insert((*kind, tag.clone()), state);
         }
         self.publish();
     }
@@ -749,6 +770,13 @@ impl Task {
             }
             Err(ReleaseError::Rejected(why)) => {
                 tracing::warn!(kind, tag, "release rejected: {why}");
+                self.stored.rejected.push(Rejection {
+                    kind: key.0,
+                    tag: key.1.clone(),
+                    why: why.clone(),
+                    zeal: ZEAL_VERSION.into(),
+                });
+                self.store();
                 ReleaseState::Rejected { why: why.clone() }
             }
             Err(ReleaseError::Unsupported(why)) => ReleaseState::Unsupported { why: why.clone() },

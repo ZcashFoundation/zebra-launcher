@@ -222,10 +222,12 @@ tag's version, run with the environment its nodes get. Only then is the folder m
 program that answers as another program or version is rejected. One that does not run on
 this computer (a newer C library, a CPU it was not built for) is marked unsupported, in its
 own words, not rejected: its archive's checksum was the signed one, so it is authentic.
-Anything that fails removes the temporary folder. A release that fails verification is not
-downloaded again while Zeal runs, and is never run. Before every start, the program's size
-and sha256 are checked against `verified.json` again: a program changed on disk since is
-not run (the start fails before anything is spawned, "does not match its verification").
+Anything that fails removes the temporary folder. A release that fails verification is never
+run, and this version of Zeal does not download it again, after a restart either
+(`releases.json` keeps it); a newer Zeal, which may know a newer Sigstore root, tries once
+more. Before every start, the program's size and sha256 are checked against `verified.json`
+again: a program changed on disk since is not run (the start fails before anything is
+spawned, "does not match its verification").
 
 The checksums, signatures and bundles are read up to 64 KiB each.
 

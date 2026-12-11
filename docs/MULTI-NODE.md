@@ -230,9 +230,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 - **States.** Each release is Listed, Downloading (bytes done, of the total when known),
   Verified, Failed (tried again after 5 minutes, then 30 minutes, then every 2 hours, and at
   once when asked again), Rejected (it failed verification: never run, nor downloaded again
-  while Zeal runs) or Unsupported (no build for this architecture, a Zakura x86-64 build
-  on a CPU without BMI2 and ADX, or a program that does not run here, in its own words:
-  a newer C library than this computer's, say).
+  by this version of Zeal, as `releases.json` keeps it; a newer Zeal, which may know a newer
+  Sigstore root, tries once more) or Unsupported (no build for this architecture, a Zakura
+  x86-64 build on a CPU without BMI2 and ADX, or a program that does not run here, in its
+  own words: a newer C library than this computer's, say).
 - **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
   uses and that is outside its kind's window is deleted. A release a node uses, or a run of
@@ -245,7 +246,7 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 <app data>/programs/zebrad/v7.3.0/{zebrad, verified.json}
 <app data>/programs/zakura/v1.9.1/{zakurad, verified.json}
 <app data>/programs/.tmp-<random>/       a download in progress
-<app data>/zeal/releases.json            each kind's last list and its ETag, retired releases
+<app data>/zeal/releases.json            each kind's last list and its ETag, retired and rejected releases
 ```
 
 `verified.json` holds the program's sha256 and size, the archive's sha256, the commit the
