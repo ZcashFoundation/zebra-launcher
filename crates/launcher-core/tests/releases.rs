@@ -2,13 +2,12 @@
 //! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
 //! rejected for good, a program that does not run here unsupported, failed downloads retried
 //! later, the size and time bounds, and cleanup; `window` over random lists; and the registry's
-//! nodes on a release: started after its download, that start ended by a stop, not spawned
-//! again when the program changed since but downloaded again by a start, kept running when a
-//! restart's release cannot be had, removed with its release, and retiring it at their end of
-//! support. Linux only, as releases are. The server
-//! plays Zakura's v1.9.1 from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the
-//! test minisign key, whose program runs fake-zebrad, or from a folder beside it whose program
-//! does not.
+//! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
+//! a stop, not spawned again when the program changed since but downloaded again by a start,
+//! kept running when a restart's release cannot be had, removed with its release, and retiring
+//! it at their end of support. Linux only, as releases are. The server plays Zakura's v1.9.1
+//! from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key, whose
+//! program runs fake-zebrad, or from a folder beside it whose program does not.
 
 #![cfg(target_os = "linux")]
 
@@ -516,17 +515,7 @@ async fn registry_with_release(
     within(settings.save_nodes(vec![first]))
         .await
         .expect("saved");
-    let mut config = RegistryConfig::new(paths, fake_zebrad());
-    config.releases = Some(releases.clone());
-    config.customize = Some(Arc::new(move |spec, supervisor| {
-        supervisor.command.env = vec![
-            ("FAKE_ZEBRAD_MODE".into(), mode.into()),
-            ("FAKE_ZEBRAD_IMPL".into(), spec.kind.slug().into()),
-            ("FAKE_ZAKURAD".into(), fake_zebrad().into()),
-        ];
-        supervisor.stop_grace = Duration::from_secs(3);
-    }));
-    config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
+    let config = registry_config(paths, releases, mode);
     let registry = registry::spawn(config, settings).expect("registry");
     let draft = NodeDraft {
         kind: NodeKind::Zakura,
@@ -544,6 +533,22 @@ async fn registry_with_release(
         .expect("a release tag is taken");
     let node = registry.node(&added.id).expect("added");
     (registry, node)
+}
+
+/// How [`registry_with_release`]'s registry runs its nodes.
+fn registry_config(paths: Paths, releases: &ReleasesHandle, mode: &'static str) -> RegistryConfig {
+    let mut config = RegistryConfig::new(paths, fake_zebrad());
+    config.releases = Some(releases.clone());
+    config.customize = Some(Arc::new(move |spec, supervisor| {
+        supervisor.command.env = vec![
+            ("FAKE_ZEBRAD_MODE".into(), mode.into()),
+            ("FAKE_ZEBRAD_IMPL".into(), spec.kind.slug().into()),
+            ("FAKE_ZAKURAD".into(), fake_zebrad().into()),
+        ];
+        supervisor.stop_grace = Duration::from_secs(3);
+    }));
+    config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
+    config
 }
 
 fn on_release() -> NodeProgram {
@@ -590,6 +595,36 @@ async fn a_node_on_a_release_starts_after_its_download_and_runs_it() {
     within(node.supervisor.restart()).await.expect("restarted");
     let commit = node.supervisor.status().commit;
     assert_eq!(commit.as_deref(), Some("9dbdddd6"));
+    within(registry.shutdown()).await;
+}
+
+/// When Zeal opens, every release a node uses is fetched in the background, so a start does
+/// not wait for it (S12 review: nothing tested it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_releases_the_nodes_use_are_fetched_when_zeal_opens() {
+    let (addr, counts) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, _) = registry_with_release(root.path(), &releases, "ok").await;
+    within(registry.shutdown()).await;
+    drop(releases);
+    assert_eq!(counts.downloads.load(Ordering::SeqCst), 0, "nothing at add");
+
+    // Zeal opens again, with the node on v1.9.1 in its list, and starts nothing.
+    let releases = releases::spawn(config(root.path(), addr));
+    let paths = Paths::under(root.path());
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let config = registry_config(paths, &releases, "ok");
+    let registry = registry::spawn(config, settings).expect("registry");
+    let verified = |r: &ReleaseInfo| matches!(r.state, ReleaseState::Verified { .. });
+    let mut watch = releases.watch();
+    within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && verified(r))))
+        .await
+        .expect("the task runs");
+    let phases: Vec<_> = (registry.nodes().iter())
+        .map(|node| node.supervisor.status().phase)
+        .collect();
+    assert_eq!(phases, [Phase::Stopped, Phase::Stopped]);
     within(registry.shutdown()).await;
 }
 
