@@ -185,6 +185,37 @@ untrusted text: it shows a plain-text excerpt (no HTML, no links), and the only 
 opens about an update is the fixed releases page (`open_path("releases_page")`), never
 a URL from the manifest.
 
+## Releases Zeal downloads
+
+Zeal will download Zebra and Zakura releases on Linux, the only system both publish binaries
+for. The checks a release must pass are in place
+([`releases/verify.rs`](../crates/launcher-core/src/releases/verify.rs)); the download that
+runs them is not wired yet. Every check fails closed: a release that does not verify, or that
+a check cannot decide on, is refused, and there is no switch to skip one.
+
+1. **The signature over the checksums.**
+   - Zebra: `SHA256SUMS` against `SHA256SUMS.sigstore.json` (keyless Sigstore, through
+     `sigstore-verify` 0.18). The certificate must name exactly
+     `https://github.com/ZcashFoundation/zebra/.github/workflows/zfnd-release-binaries.yml@refs/tags/<tag>`,
+     issued by `https://token.actions.githubusercontent.com`, and chain to Sigstore's
+     production root embedded in Zeal (no TUF: nothing about the root is fetched). Its SCT
+     and its transparency-log entry must verify too. The commit the certificate names is
+     kept. If Sigstore rotates its root or log keys, verification fails until a newer Zeal
+     carries them.
+   - Zakura: `SHA256SUMS.txt` against `SHA256SUMS.txt.minisig`, with Zakura's minisign key
+     `RWTZkHOmfhxdQf43RZJyOawUNvMSlbPH539O9Y2Sir/ZHTihqnSO1RZn`, pinned in Zeal. The signed
+     trusted comment must be exactly `zakura <tag> SHA256SUMS.txt`, so an older release's
+     signed checksums cannot pass for another release.
+2. **One checksum line.** Exactly one line of the checksums names the archive (Zakura's
+   `./` before the name is dropped); none or two are refused.
+3. **One file out of the archive.** Only the regular file `zebrad` (Zebra) or `bin/zakurad`
+   (Zakura) is written, with mode 0755, into a new temporary folder. An archive that holds a
+   symbolic or hard link, a device, an absolute path or `..`, the program twice or not as a
+   regular file, that unpacks to more than 512 MiB or lacks the program is refused, and
+   nothing it held is left behind.
+
+The checksums, signatures and bundles are read up to 64 KiB each.
+
 ## Rollback policy
 
 Roll forward only. The updater never installs an older version (`allowDowngrades =

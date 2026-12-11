@@ -36,6 +36,13 @@ tracing = { workspace = true }
 # "resource": getrusage(RUSAGE_CHILDREN), so Zeal's own row leaves out its reaped nodes' I/O.
 nix = { workspace = true, features = ["signal", "process", "fs", "feature", "resource"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Release verification (src/releases): Zebra and Zakura publish Linux binaries only.
+sigstore-verify = { workspace = true }
+minisign-verify = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already in the tree through tokio; used for `proc_pidpath`.
 libc = { workspace = true }

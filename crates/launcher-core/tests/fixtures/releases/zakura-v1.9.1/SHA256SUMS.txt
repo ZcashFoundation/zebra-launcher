@@ -1,0 +1,3 @@
+4a2f10bee6c4e17cc7149d5f2bf05221d02fa89764c9a51c6c9b0a87df6e9faf  ./zakurad-manifest-v1.9.1.json
+b8877bc005abb0659573df9d829877fe459bdb50781b791c42cf648073c36108  ./zakurad-v1.9.1-linux-aarch64.tar.gz
+1b6b62f65615459a773645720b250da8520ecec2f1f643672dda5e42fb749399  ./zakurad-v1.9.1-linux-x86_64.tar.gz

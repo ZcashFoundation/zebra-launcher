@@ -40,6 +40,15 @@ base64 = "0.23"
 dirs = "7"
 # The sha256 of the binary each run executes. Already in the tree through Tauri.
 sha2 = "0.10"
+# Release verification, Linux only (launcher-core's releases module). Zebra's keyless Sigstore
+# signatures, with the embedded production root and no TUF; aws-lc-rs is its only crypto provider.
+# Pinned to its minor (0.x): a newer one comes only with a reviewed bump.
+sigstore-verify = { version = "0.18", default-features = false, features = ["aws-lc-rs"] }
+# Zakura's minisign signatures. Already in the tree through tauri-plugin-updater.
+minisign-verify = "0.3"
+# The release archives (.tar.gz). Already in the tree through Tauri.
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 
 [workspace.lints.clippy]
 # Shared state uses channels, `watch`, atomics or semaphores. See clippy.toml.
