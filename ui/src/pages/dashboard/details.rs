@@ -19,7 +19,7 @@ use crate::{
         transient::Transient,
     },
     format::{
-        bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, pools_text,
+        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, pools_text,
         relative, rough_duration, short_hash, thousands, zec_text,
     },
     health::warning_text,
@@ -67,12 +67,12 @@ pub fn eos_text(eos: &EosInfo, date: &str, now: SystemTime) -> String {
     )
 }
 
-/// The Last exit row: `zebrad crashed (code 101), 2 h ago`.
+/// The Last exit row (Last start when nothing ran): `zebrad crashed (code 101), 2 h ago`.
 pub fn exit_text(exit: &ExitInfo, now: SystemTime) -> String {
     format!(
-        "{} ({}), {}",
+        "{}{}, {}",
         exit_class_text(exit.class),
-        exit_code_text(exit),
+        exit_code_note(exit),
         relative(exit.at, now)
     )
 }
@@ -416,7 +416,11 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
         if let Some(exit) = status.last_exit {
             let detail = exit.detail.clone();
             rows.push((
-                "Last exit",
+                if exit.spawned {
+                    "Last exit"
+                } else {
+                    "Last start"
+                },
                 (move || exit_text(&exit, state.now.get())).into_any(),
             ));
             if let Some(detail) = detail {
@@ -716,7 +720,7 @@ mod tests {
         };
         assert_eq!(
             exit_text(&not_spawned, now),
-            "zebrad could not be started (did not start), 2 h ago"
+            "zebrad could not be started, 2 h ago"
         );
         assert_eq!(restarts_text(0), None);
         assert_eq!(restarts_text(2), Some("2 this session".into()));

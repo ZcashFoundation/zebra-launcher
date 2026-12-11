@@ -127,13 +127,16 @@ fn exit_tone(class: Option<ExitClass>, code: Option<i32>, requested: bool) -> To
 }
 
 /// The row for how the last run ended, from the status: `zebrad exited: crash (code 101)`, or
-/// `zebrad did not start: port in use` for a start refused before the spawn.
+/// `zebrad did not start: port in use` for a start refused before the spawn
+/// (`zebrad could not be started` when the program could not be started).
 pub fn exit_event(exit: &ExitInfo) -> RunEvent {
     let text = if exit.spawned {
         format!(
             "zebrad exited: {}",
             ending_words(Some(exit.class), exit.code)
         )
+    } else if exit.class == ExitClass::SpawnFailed {
+        exit_class_text(exit.class).to_owned()
     } else {
         format!("zebrad did not start: {}", exit_words(exit.class))
     };
@@ -953,6 +956,20 @@ mod tests {
         };
         let events = status_events(&stopped, &refused, now);
         assert_eq!(events[0].text, "zebrad did not start: port in use");
+        let not_spawned = Status {
+            phase: Phase::Failed {
+                class: ExitClass::SpawnFailed,
+            },
+            last_exit: Some(ExitInfo {
+                code: None,
+                class: ExitClass::SpawnFailed,
+                spawned: false,
+                ..crashed(99)
+            }),
+            ..Status::default()
+        };
+        let events = status_events(&stopped, &not_spawned, now);
+        assert_eq!(events[0].text, "zebrad could not be started");
         // A clean, requested stop.
         let clean = Status {
             last_exit: Some(ExitInfo {

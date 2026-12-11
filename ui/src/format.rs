@@ -56,6 +56,15 @@ pub fn exit_code_text(exit: &ExitInfo) -> String {
     exit_code_words(exit.code, Some(exit.class))
 }
 
+/// [`exit_code_text`] in brackets, to follow the class text: ` (code 101)`, ` (did not start)`.
+/// Empty for a program that could not be started, whose class text already says it did not.
+pub fn exit_code_note(exit: &ExitInfo) -> String {
+    if !exit.spawned && exit.class == ExitClass::SpawnFailed {
+        return String::new();
+    }
+    format!(" ({})", exit_code_text(exit))
+}
+
 /// [`exit_code_text`] from what a log note gives: the code and, when the note named it, the
 /// class. Without a class, a missing code reads `no exit code`: nothing says a signal did it.
 pub fn exit_code_words(code: Option<i32>, class: Option<ExitClass>) -> String {

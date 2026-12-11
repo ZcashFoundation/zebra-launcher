@@ -494,7 +494,8 @@ little). `ExitClass` has these variants:
 
 `ExitInfo.spawned` is false for the two starts refused before anything ran, so the UI
 reads them as "did not start": the class and the missing code alone would read like
-zebrad's own port panic, which aborts it ("killed by a signal").
+zebrad's own port panic, which aborts it ("killed by a signal"). `SpawnFailed` drops that
+note, since its class text, "zebrad could not be started", already says it.
 
 The end-of-support warning (`Your Zebra release is too old`) is a log event
 (`LogEvent::EosWarn`), not an exit class: zebrad keeps running and the UI shows a banner.

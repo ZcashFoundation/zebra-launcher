@@ -17,7 +17,7 @@ use crate::{
         widgets::{RangeControl, StatTile, Tone},
     },
     clock,
-    format::{bytes, exit_class_text, exit_code_text, local_datetime_short, relative, thousands},
+    format::{bytes, exit_class_text, exit_code_note, local_datetime_short, relative, thousands},
     health::STALE_AFTER,
     machine_history::volume_fresh,
     series::{self, Change, DashSeries},
@@ -204,10 +204,10 @@ pub fn uptime_detail(since: &str, restarts: usize) -> String {
 pub fn stopped_detail(exit: Option<&ExitInfo>, now: SystemTime) -> String {
     match exit {
         Some(exit) => format!(
-            "{} {} ({})",
+            "{} {}{}",
             exit_class_text(exit.class),
             relative(exit.at, now),
-            exit_code_text(exit)
+            exit_code_note(exit)
         ),
         None => "not started in this session".to_owned(),
     }
@@ -850,7 +850,7 @@ mod tests {
         };
         assert_eq!(
             stopped_detail(Some(&not_spawned), now),
-            "zebrad could not be started 12 min ago (did not start)"
+            "zebrad could not be started 12 min ago"
         );
         assert_eq!(stopped_detail(None, now), "not started in this session");
     }

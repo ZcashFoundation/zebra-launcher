@@ -22,7 +22,7 @@ pub use resources::{ResourceInput, machine_history, memory_carrier};
 use crate::{
     charts::{eta_text, percent_1},
     format::{
-        bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, relative,
+        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, relative,
         rough_duration, thousands,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
@@ -526,10 +526,10 @@ impl<'a> Facts<'a> {
         }
         parts.push(match exit {
             Some(exit) => format!(
-                "{} {} ({})",
+                "{} {}{}",
                 if exit.spawned { "exited" } else { "tried" },
                 relative(exit.at, self.now()),
-                exit_code_text(exit)
+                exit_code_note(exit)
             ),
             None => for_text(self.phase_for()),
         });
@@ -629,9 +629,9 @@ impl<'a> Facts<'a> {
         }
         let reason = match &status.last_exit {
             Some(exit) => format!(
-                "{} ({}), {}",
+                "{}{}, {}",
                 sentence(exit_class_text(exit.class)),
-                exit_code_text(exit),
+                exit_code_note(exit),
                 relative(exit.at, self.now())
             ),
             None => "Not started yet".to_owned(),
@@ -1205,9 +1205,9 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
     lines.push(format!("Phase: {phase}"));
     if let Some(exit) = &status.last_exit {
         let mut text = format!(
-            "{} ({}), {}",
+            "{}{}, {}",
             exit_class_text(exit.class),
-            exit_code_text(exit),
+            exit_code_note(exit),
             local_datetime_short(exit.at)
         );
         if let Some(detail) = &exit.detail {
@@ -1975,7 +1975,7 @@ mod tests {
         });
         let verdict = scene.verdict();
         assert_eq!(verdict.headline, "zebrad could not be started");
-        assert_eq!(verdict.reason, "tried 10 s ago (did not start)");
+        assert_eq!(verdict.reason, "tried 10 s ago");
         assert_eq!(
             verdict.actions,
             vec![Action::Start, Action::ShowInLogs("zebrad".into())]
