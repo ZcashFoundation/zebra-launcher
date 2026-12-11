@@ -33,7 +33,7 @@ use tokio::{
     sync::oneshot,
 };
 
-use crate::impls::{Impl, ZEBRAD};
+use crate::impls::{self, Impl, ZEBRAD};
 
 #[cfg(unix)]
 mod unix;
@@ -161,7 +161,7 @@ pub struct ZebradCommand {
     /// Extra arguments after `start`.
     pub extra_args: Vec<OsString>,
     /// Extra environment variables, set after the implementation's own. Inherited `ZEBRA_*`,
-    /// `ZAKURA_*` and `ZEAL_*` variables are removed first ([`Impl::scrub_env`]), so the
+    /// `ZAKURA_*` and `ZEAL_*` variables are removed first ([`impls::SCRUB_ENV`]), so the
     /// launcher's config is not silently overridden.
     pub env: Vec<(OsString, OsString)>,
     /// The implementation it runs: its environment, and how its lines are read.
@@ -407,10 +407,11 @@ fn is_scrubbed(key: &std::ffi::OsStr, prefixes: &[&str]) -> bool {
     })
 }
 
-/// Removes the inherited variables `imp` scrubs from `cmd`'s environment and sets its own.
+/// Removes the inherited variables every node's environment loses ([`impls::SCRUB_ENV`]) from
+/// `cmd`'s and sets `imp`'s own.
 fn set_env(cmd: &mut Command, imp: &Impl) {
     for (key, _) in std::env::vars_os() {
-        if is_scrubbed(&key, imp.scrub_env) {
+        if is_scrubbed(&key, impls::SCRUB_ENV) {
             cmd.env_remove(key);
         }
     }
@@ -506,7 +507,7 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{Launched, ZebradCommand, is_scrubbed, launched_here};
+    use super::{Launched, ZebradCommand, impls, is_scrubbed, launched_here};
 
     /// The spawner counts the processes its thread spawned, for every clone, and not a
     /// spawn that failed.
@@ -566,21 +567,19 @@ mod tests {
     /// both prefixes, and Zeal's own, are removed in any case, for either implementation.
     #[test]
     fn both_prefixes_and_zeals_are_removed_in_any_case() {
-        for imp in [&crate::impls::ZEBRAD, &crate::impls::ZAKURA] {
-            for key in [
-                "ZEBRA_NETWORK__NETWORK",
-                "zebra_rpc__listen_addr",
-                "Zebra_X",
-                "ZEBRA_",
-                "ZAKURA_X",
-                "zakura_network__network",
-                "Zeal_Footprint_Secs",
-            ] {
-                assert!(is_scrubbed(OsStr::new(key), imp.scrub_env), "{key}");
-            }
-            for key in ["ZEBRA", "ZEBRAD_X", "ZAKURAD_X", "PATH", "MY_ZAKURA_X", ""] {
-                assert!(!is_scrubbed(OsStr::new(key), imp.scrub_env), "{key}");
-            }
+        for key in [
+            "ZEBRA_NETWORK__NETWORK",
+            "zebra_rpc__listen_addr",
+            "Zebra_X",
+            "ZEBRA_",
+            "ZAKURA_X",
+            "zakura_network__network",
+            "Zeal_Footprint_Secs",
+        ] {
+            assert!(is_scrubbed(OsStr::new(key), impls::SCRUB_ENV), "{key}");
+        }
+        for key in ["ZEBRA", "ZEBRAD_X", "ZAKURAD_X", "PATH", "MY_ZAKURA_X", ""] {
+            assert!(!is_scrubbed(OsStr::new(key), impls::SCRUB_ENV), "{key}");
         }
     }
 

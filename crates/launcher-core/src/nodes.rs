@@ -122,7 +122,7 @@ impl NodeSpec {
             NodeLayout::Launcher => launcher.launcher_node(),
             NodeLayout::Folder => launcher.node_folder(&self.id),
         };
-        files.with_config_file(impls::of(self.kind).config_file)
+        files.with_config_file(self.kind.config_file())
     }
 
     /// The node's data folder: the one the user chose, or its layout's.

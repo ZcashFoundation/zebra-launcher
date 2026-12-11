@@ -22,12 +22,6 @@ use crate::{config::ManagedKeys, process};
 #[derive(Debug, PartialEq, Eq)]
 pub struct Impl {
     pub kind: NodeKind,
-    /// The file it is started with (`-c`), in the node's folder, whose keys Zeal manages.
-    pub config_file: &'static str,
-    /// The variables removed from its environment, by prefix, ignoring ASCII case: zebrad reads
-    /// `ZEBRA_`, Zakura both `ZEBRA_` and `ZAKURA_`, and a key either does not know fails its
-    /// configuration.
-    pub scrub_env: &'static [&'static str],
     /// The variables set in its environment: no colour in the lines Zeal reads.
     pub set_env: &'static [(&'static str, &'static str)],
     /// How it names itself in its logs.
@@ -43,13 +37,13 @@ pub struct Impl {
     pub release: ReleaseSource,
 }
 
-/// Removed from every node's environment.
-const SCRUB_ENV: &[&str] = &["ZEBRA_", "ZAKURA_", "ZEAL_"];
+/// The variables removed from every node's environment, by prefix, ignoring ASCII case:
+/// zebrad reads `ZEBRA_`, Zakura both `ZEBRA_` and `ZAKURA_`, and a key either does not know
+/// fails its configuration.
+pub(crate) const SCRUB_ENV: &[&str] = &["ZEBRA_", "ZAKURA_", "ZEAL_"];
 
 pub static ZEBRAD: Impl = Impl {
     kind: NodeKind::Zebrad,
-    config_file: NodeKind::Zebrad.config_file(),
-    scrub_env: SCRUB_ENV,
     set_env: &[
         ("ZEBRA_TRACING__USE_COLOR", "false"),
         ("ZEBRA_TRACING__FORCE_USE_COLOR", "false"),
@@ -71,8 +65,6 @@ pub static ZEBRAD: Impl = Impl {
 
 pub static ZAKURA: Impl = Impl {
     kind: NodeKind::Zakura,
-    config_file: NodeKind::Zakura.config_file(),
-    scrub_env: SCRUB_ENV,
     set_env: &[
         ("ZAKURA_TRACING__USE_COLOR", "false"),
         ("ZAKURA_TRACING__FORCE_USE_COLOR", "false"),

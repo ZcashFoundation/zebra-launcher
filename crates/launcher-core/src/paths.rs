@@ -10,9 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use launcher_types::{NodeId, ZebradChannel};
-
-use crate::impls::ZEBRAD;
+use launcher_types::{NodeId, NodeKind, ZebradChannel};
 
 /// A directory of the launcher's layout could not be created.
 #[derive(Debug, thiserror::Error)]
@@ -77,7 +75,7 @@ impl Paths {
             config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.clone(),
             log_dir: self.log_dir.clone(),
-            config_file: ZEBRAD.config_file,
+            config_file: NodeKind::Zebrad.config_file(),
         }
     }
 
@@ -95,7 +93,7 @@ impl Paths {
             config_dir: dir.clone(),
             data_dir: dir.clone(),
             log_dir: dir,
-            config_file: ZEBRAD.config_file,
+            config_file: NodeKind::Zebrad.config_file(),
         }
     }
 
@@ -263,7 +261,7 @@ pub struct NodePaths {
 }
 
 impl NodePaths {
-    /// The same files with the config file `name` ([`crate::impls::Impl::config_file`]).
+    /// The same files with the config file `name` ([`NodeKind::config_file`]).
     pub fn with_config_file(self, name: &'static str) -> Self {
         Self {
             config_file: name,
