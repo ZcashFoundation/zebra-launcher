@@ -617,7 +617,8 @@ pub fn list_releases(kind: NodeKind) -> Vec<ReleaseInfo> {
 }
 
 /// The backend's download and verification of `kind`'s release `tag`, a fifth of the archive
-/// every 400 ms: a `v` tag verifies. None off Linux.
+/// every 400 ms: a `v` tag verifies. None off Linux. A release is listed once, however often it
+/// is fetched, as the backend's are: a fetch while it downloads shares that download.
 pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
     if !releases_offered() {
         return Err(NOT_OFFERED.into());
@@ -625,7 +626,11 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
     if FETCHED.with_borrow(|fetched| fetched.contains(&(kind, tag.clone()))) {
         return Ok(());
     }
-    DOWNLOADING.with_borrow_mut(|downloading| downloading.push((kind, tag.clone(), 0)));
+    DOWNLOADING.with_borrow_mut(|downloading| {
+        if !(downloading.iter()).any(|(of, at, _)| (*of, at) == (kind, &tag)) {
+            downloading.push((kind, tag.clone(), 0));
+        }
+    });
     for _ in 0..5 {
         sleep(400).await;
         DOWNLOADING.with_borrow_mut(|downloading| {
@@ -633,7 +638,7 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
                 .iter_mut()
                 .filter(|(of, at, _)| *of == kind && *at == tag)
             {
-                *done = done.saturating_add(ARCHIVE_BYTES / 5);
+                *done = done.saturating_add(ARCHIVE_BYTES / 5).min(ARCHIVE_BYTES);
             }
         });
     }
@@ -642,7 +647,11 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
     if !tag.starts_with('v') {
         return Err(format!("{tag} has no {} release", kind.label()));
     }
-    FETCHED.with_borrow_mut(|fetched| fetched.push((kind, tag)));
+    FETCHED.with_borrow_mut(|fetched| {
+        if !fetched.contains(&(kind, tag.clone())) {
+            fetched.push((kind, tag));
+        }
+    });
     Ok(())
 }
 
