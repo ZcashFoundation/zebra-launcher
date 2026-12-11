@@ -31,10 +31,13 @@ pub struct NodeGates {
 }
 
 impl NodeGates {
-    /// Open gates for the zebrad whose supervisor publishes `status`.
-    pub fn new(status: watch::Receiver<Status>) -> Self {
+    /// Open gates for the zebrad whose supervisor publishes `status`, with
+    /// `config_writer`, a semaphore of one permit, as [`Self::config_writer`]:
+    /// the node's runtime takes it too, before it writes the managed keys at
+    /// a spawn.
+    pub fn new(status: watch::Receiver<Status>, config_writer: Arc<Semaphore>) -> Self {
         Self {
-            config_writer: Arc::new(Semaphore::new(1)),
+            config_writer,
             data_gate: Arc::new(Semaphore::new(DATA_GATE_PERMITS as usize)),
             status,
         }

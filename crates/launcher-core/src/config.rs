@@ -11,9 +11,10 @@
 //! `rpc.enable_cookie_auth`, `rpc.cookie_dir`, `metrics.endpoint_addr` and
 //! `state.cache_dir`) are launcher-owned: the supervisor and the RPC monitor
 //! rely on their values, and two nodes must not share a port, a cookie, a
-//! state folder or a peer cache. [`ensure`] rewrites them at every start, and
-//! [`begin_apply_with_managed`] overrides any user edit to them before saving,
-//! so an edit to a managed key never takes effect.
+//! state folder or a peer cache. [`ensure`] rewrites them before every spawn
+//! of zebrad, crash restarts included, and [`begin_apply_with_managed`]
+//! overrides any user edit to them before saving, so an edit to a managed key
+//! never takes effect.
 //!
 //! Saving from the editor is a small protocol with rollback:
 //! [`begin_apply_with_managed`] (or [`begin_apply`], which leaves the managed

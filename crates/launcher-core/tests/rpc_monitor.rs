@@ -27,7 +27,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     runtime::Handle,
-    sync::watch,
+    sync::{Semaphore, watch},
     time::timeout,
 };
 
@@ -383,7 +383,15 @@ async fn the_request_counter_matches_what_the_fake_received() {
         rpc,
         requests,
         ..
-    } = runtime::spawn(&config, &hub, &spawner, spec_rx, listeners).expect("the node's actors");
+    } = runtime::spawn(
+        &config,
+        &hub,
+        &spawner,
+        spec_rx,
+        listeners,
+        Arc::new(Semaphore::new(1)),
+    )
+    .expect("the node's actors");
     let status = supervisor.watch_status();
     let ask = || async {
         timeout(T, monitor::peers(&status, &rpc))

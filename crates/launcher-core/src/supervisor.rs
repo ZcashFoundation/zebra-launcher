@@ -85,6 +85,16 @@ pub fn shutdown_cap(grace: Duration) -> Duration {
 /// the reason.
 pub type ProgramCommand = Result<PathBuf, String>;
 
+/// What [`SupervisorConfig::before_spawn`] runs before every spawn.
+#[derive(Clone)]
+pub struct BeforeSpawn(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for BeforeSpawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BeforeSpawn")
+    }
+}
+
 /// How the supervisor runs zebrad.
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
@@ -94,6 +104,10 @@ pub struct SupervisorConfig {
     /// [`SupervisorHandle::set_command`] gives one. A node's runtime starts this way, as its
     /// node resolves the program at every start.
     pub unresolved: Option<String>,
+    /// Run on a blocking thread right before every spawn of `command`, crash restarts
+    /// included, once the ports were found free: a node's runtime writes the managed keys of
+    /// its `zebrad.toml` there. `None` runs nothing.
+    pub before_spawn: Option<BeforeSpawn>,
     /// How long a requested stop may take before zebrad is killed. Fixed for
     /// the supervisor's lifetime; [`SupervisorHandle::stop_grace`] reports it.
     pub stop_grace: Duration,
@@ -179,13 +193,14 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), [`START_REPLY_WAIT`], 2,000 lines of history, the default
-    /// restart policy, no pid file, no log file, no listeners to check, logs
-    /// in the span current at [`spawn`], no final readings and a spawner thread
-    /// of its own.
+    /// restart policy, no pid file, no log file, no listeners to check, nothing
+    /// before a spawn, logs in the span current at [`spawn`], no final readings
+    /// and a spawner thread of its own.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
             unresolved: None,
+            before_spawn: None,
             stop_grace: Duration::from_secs(60),
             exit_drain: Duration::from_secs(2),
             start_reply_wait: START_REPLY_WAIT,

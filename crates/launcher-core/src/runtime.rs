@@ -10,7 +10,7 @@ use std::{
 };
 
 use launcher_types::{MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, RpcProblem};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::{
     config::{self, ConfigError, Recovered},
@@ -19,12 +19,12 @@ use crate::{
     metrics::poller,
     monitor::{self, MonitorConfig, MonitorOutput},
     nodes::{NodeLayout, NodeSpec},
-    paths::Paths,
+    paths::{NodePaths, Paths},
     process::{Spawner, ZebradCommand},
     registry::RegistryConfig,
     resources::{FinalReadings, HubHandle},
     rpc::RpcClient,
-    supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
+    supervisor::{self, BeforeSpawn, Listener, SupervisorConfig, SupervisorHandle},
 };
 
 /// What [`spawn`] starts for a node.
@@ -118,11 +118,38 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
     }
 }
 
+/// Writes the managed keys of the node's `zebrad.toml` (`files`) again from
+/// its spec as it is now, before a spawn, so an edit on disk to one, made
+/// while zebrad ran, does not reach a crash restart. Skipped while another
+/// writer holds `config_writer` (a config apply, which restarts zebrad with
+/// the file it wrote, or a settings save): it writes them itself. What fails
+/// is logged, and zebrad starts all the same: it reports a broken file, and
+/// the editor can fix it.
+fn rewrite_managed_keys(
+    launcher: &Paths,
+    files: &NodePaths,
+    spec: &watch::Receiver<NodeSpec>,
+    config_writer: &Semaphore,
+) {
+    let Ok(_permit) = config_writer.try_acquire() else {
+        return;
+    };
+    let (id, keys) = {
+        let spec = spec.borrow();
+        (spec.id.clone(), spec.managed_keys(launcher))
+    };
+    let _span = log_span::node_span(&id).entered();
+    if let Err(err) = config::ensure(files, &keys) {
+        tracing::error!(%err, "could not update the managed keys in zebrad.toml");
+    }
+}
+
 /// Starts the actors of the node whose spec `spec` follows, as `config` says:
 /// its supervisor, which runs zebrad from `spawner`'s thread once the node's
 /// handle set its program (it resolves it at every start, so a program that
 /// does not resolve now does not keep Zeal from opening), checks `listeners`
-/// before every start and kills zebrad when a stop takes
+/// and writes the managed keys of `zebrad.toml` again ([`rewrite_managed_keys`])
+/// before every spawn, and kills zebrad when a stop takes
 /// longer than the node's stop grace, its RPC monitor, which marks each run
 /// ready once its RPC answers, and its metrics poller,
 /// which count their requests on one counter for the node; and tracks the
@@ -141,6 +168,7 @@ pub fn spawn(
     spawner: &Spawner,
     spec: watch::Receiver<NodeSpec>,
     listeners: watch::Receiver<Vec<Listener>>,
+    config_writer: Arc<Semaphore>,
 ) -> io::Result<NodeActors> {
     let current = spec.borrow().clone();
     // What is logged before this returns is about the node as it is now.
@@ -150,6 +178,10 @@ pub fn spawn(
     let command = ZebradCommand::new(current.kind.program(), node.zebrad_config());
     let mut supervisor_config = SupervisorConfig::new(command);
     supervisor_config.unresolved = Some("the node's program is resolved when it starts".into());
+    let (launcher, files, keys_of) = (config.paths.clone(), node.clone(), spec.clone());
+    supervisor_config.before_spawn = Some(BeforeSpawn(Arc::new(move || {
+        rewrite_managed_keys(&launcher, &files, &keys_of, &config_writer);
+    })));
     supervisor_config.stop_grace = Duration::from_secs(current.stop_grace_secs);
     supervisor_config.pidfile = Some(node.pidfile());
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));
@@ -342,7 +374,8 @@ mod tests {
         let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
         let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
-        let actors = spawn(&config, &hub, &spawner, spec_rx, listeners).expect("spawn");
+        let writer = Arc::new(Semaphore::new(1));
+        let actors = spawn(&config, &hub, &spawner, spec_rx, listeners, writer).expect("spawn");
         spec_tx.send_replace(NodeSpec {
             id: NodeId::new("zebrad-testnet").expect("a valid id"),
             ..spec

@@ -1245,7 +1245,8 @@ async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
 
 /// Seed 5: the managed keys were written only when Zeal opened or a node changed, so an edit on
 /// disk to one (here the RPC address) ran with every start, beside a port check of the spec's.
-/// Every start writes them again.
+/// Every spawn writes them again: a start, and a crash restart after an edit made while zebrad
+/// ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_managed_key_edited_on_disk_is_rewritten_at_the_next_start() {
     let fx = fixture().await;
@@ -1264,8 +1265,34 @@ async fn a_managed_key_edited_on_disk_is_rewritten_at_the_next_start() {
         s.rpc_addr.is_some()
     })
     .await;
-    assert_eq!(status.rpc_addr.map(|addr| addr.to_string()), Some(rpc));
+    assert_eq!(
+        status.rpc_addr.map(|addr| addr.to_string()),
+        Some(rpc.clone())
+    );
     assert_eq!(fs::read_to_string(&file).expect("zebrad.toml"), text);
+
+    // Edited again while zebrad runs, then zebrad dies: the crash restart runs the managed
+    // address, so its RPC answers where the monitor asks and the run gets to Running.
+    #[cfg(unix)]
+    {
+        let first = wait_for(&fx.registry, &node.id, "running", |s| {
+            s.phase == Phase::Running
+        })
+        .await;
+        fs::write(&file, text.replace(&rpc, &edited)).expect("edit zebrad.toml again");
+        let pid = first.pid.expect("zebrad runs");
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zebrad");
+        wait_for(&fx.registry, &node.id, "the crash restart", |s| {
+            s.run > first.run
+        })
+        .await;
+        assert_eq!(fs::read_to_string(&file).expect("zebrad.toml"), text);
+        wait_for(&fx.registry, &node.id, "the restart running", |s| {
+            s.run > first.run && s.phase == Phase::Running
+        })
+        .await;
+    }
     within(fx.registry.shutdown()).await;
 }
 

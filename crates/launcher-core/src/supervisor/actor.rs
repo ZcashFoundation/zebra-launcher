@@ -20,7 +20,8 @@ use tokio::{
 };
 
 use super::{
-    Cmd, Listener, LogSubscription, Note, StartOptions, SupervisorConfig, SupervisorError,
+    BeforeSpawn, Cmd, Listener, LogSubscription, Note, StartOptions, SupervisorConfig,
+    SupervisorError,
 };
 use crate::{
     clock,
@@ -557,6 +558,7 @@ impl Actor {
     /// Spawns zebrad; the stale check has passed. A listener address that
     /// another program holds fails the start first, and a program that did
     /// not resolve ([`SupervisorConfig::unresolved`]) fails it as a spawn would.
+    /// [`SupervisorConfig::before_spawn`] runs right before the spawn.
     async fn launch(&mut self, start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>) {
         self.status.send_modify(|s| s.stale = None);
         if let Some((_, task)) = self.stale_watch.take() {
@@ -592,7 +594,13 @@ impl Actor {
         }
 
         let spawned = match &self.config.unresolved {
-            None => self.spawner.spawn(self.config.command.clone()).await,
+            None => {
+                if let Some(BeforeSpawn(step)) = self.config.before_spawn.clone() {
+                    // The step logs what fails in it; zebrad starts all the same.
+                    let _ = tokio::task::spawn_blocking(move || step()).await;
+                }
+                self.spawner.spawn(self.config.command.clone()).await
+            }
             Some(why) => Err(io::Error::new(io::ErrorKind::NotFound, why.clone())),
         };
         match spawned {

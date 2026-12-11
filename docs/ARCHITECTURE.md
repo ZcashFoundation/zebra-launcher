@@ -610,8 +610,8 @@ fixture, so a zebrad bump that adds, removes or re-defaults a key fails `cargo t
 until the schema is updated.
 
 The managed keys are launcher-owned: the supervisor and the RPC monitor rely on them.
-`config::ensure` brings them up to date for every node at launch, before every start
-(below), and when the node's network, ports or data folder change, and `config::begin_apply_with_managed` overrides
+`config::ensure` brings them up to date for every node at launch, before every spawn
+of zebrad (below), and when the node's network, ports or data folder change, and `config::begin_apply_with_managed` overrides
 any edit to them before saving, so the editor cannot change them; they change only
 through the launcher (the network and the data folder chosen at first run or in
 Settings, the ports given to a node when it is added).
@@ -700,12 +700,16 @@ No node is started before the first run is complete: `firstrun::start_allowed` i
 one rule, checked at launch, by the tray (whose Start item stays disabled until then) and
 by every start (`NodeHandle::start`: `start_node`, `start_node_killing_stale`,
 `restart_node`). A start then takes a start permit and, for a moment, the config permit
-(a config apply in flight refuses it: "try again"), writes the managed keys of
-`zebrad.toml` again (`config::ensure`; a key edited on disk does not reach zebrad), and
-resolves the node's program with the registry's resolver. The result goes to the
-supervisor (`SupervisorHandle::set_command`), which runs it from the next spawn on, crash
-restarts and the restart of `apply_config` included; a program that does not resolve
-fails the spawn as `SpawnFailed`, marked as never run, with the reason. A node's runtime is
+(a config apply in flight refuses it: "try again"), and resolves the node's program with
+the registry's resolver. The result goes to the supervisor
+(`SupervisorHandle::set_command`), which runs it from the next spawn on, crash restarts
+and the restart of `apply_config` included; a program that does not resolve fails the
+spawn as `SpawnFailed`, marked as never run, with the reason. Right before every spawn,
+crash restarts included, the supervisor runs the step its runtime gave it
+(`SupervisorConfig::before_spawn`), which writes the managed keys of `zebrad.toml` again
+(`config::ensure`), so a key edited on disk, even while zebrad ran, does not reach zebrad.
+It takes the config permit for that and skips the write while another writer holds it:
+a config apply restarts zebrad with the file it wrote. A node's runtime is
 made without resolving anything, so a release not downloaded yet does not keep Zeal from
 opening. The data commands run only while their node is `Stopped` or `Failed`.
 Each node's gates (`launcher_core::gates::NodeGates`) keep them apart from starts: each

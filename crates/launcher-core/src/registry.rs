@@ -41,7 +41,7 @@ use launcher_types::{
     Settings, ZebradChannel,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tracing::Instrument;
@@ -380,30 +380,22 @@ impl NodeHandle {
         Ok(())
     }
 
-    /// What every start does first, holding the node's config permit: it
-    /// writes the managed keys of `zebrad.toml` again ([`config::ensure`]),
-    /// so a key edited on disk does not reach zebrad, and resolves the node's
-    /// program, which its supervisor runs from its next spawn on, crash
-    /// restarts included. A program that does not resolve fails that spawn
-    /// as `SpawnFailed` with the reason. A `zebrad.toml` that cannot be
-    /// updated is logged and the start goes on: zebrad reports a broken file,
-    /// and the editor can fix it.
+    /// What every start does first, holding the node's config permit, so a
+    /// config apply in flight refuses it: it resolves the node's program,
+    /// which its supervisor runs from its next spawn on, crash restarts
+    /// included. A program that does not resolve fails that spawn as
+    /// `SpawnFailed` with the reason. The managed keys of `zebrad.toml` are
+    /// written again right before each spawn ([`runtime::spawn`]).
     async fn prepare(&self) -> Result<(), StartError> {
         let _config = self
             .gates
             .try_config_permit()
             .map_err(StartError::Refused)?;
         let spec = self.spec();
-        let (files, keys) = (self.paths.clone(), self.managed_keys());
         let resolver = self.resolver.0.clone();
-        let program = blocking(move || {
-            if let Err(err) = config::ensure(&files, &keys) {
-                tracing::error!(%err, "could not update the managed keys in zebrad.toml");
-            }
-            Ok(resolver(&spec).map_err(|err| err.to_string()))
-        })
-        .await
-        .map_err(SupervisorError::Spawn)?;
+        let program = blocking(move || Ok(resolver(&spec).map_err(|err| err.to_string())))
+            .await
+            .map_err(SupervisorError::Spawn)?;
         self.supervisor.set_command(program).await?;
         Ok(())
     }
@@ -1262,6 +1254,8 @@ impl Actor {
         let (listeners_tx, listeners_rx) = watch::channel(listeners(&spec));
         // Made first: the hub names the node from it, so a rename reaches its lines.
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
+        // Shared by the gates and the runtime's rewrite of the managed keys at each spawn.
+        let config_writer = Arc::new(Semaphore::new(1));
         let NodeActors {
             supervisor,
             stats,
@@ -1278,6 +1272,7 @@ impl Actor {
             &self.spawner,
             spec_rx.clone(),
             listeners_rx,
+            config_writer.clone(),
         )?;
         // Phase changes reach the summaries through the actor.
         let mut status = supervisor.watch_status();
@@ -1302,7 +1297,7 @@ impl Actor {
                 serial,
                 spec: spec_rx,
                 launcher: self.config.paths.clone(),
-                gates: NodeGates::new(supervisor.watch_status()),
+                gates: NodeGates::new(supervisor.watch_status(), config_writer),
                 resolver: Resolver(self.config.resolver.clone()),
                 log_counts: supervisor.watch_log_counts(),
                 paths,
