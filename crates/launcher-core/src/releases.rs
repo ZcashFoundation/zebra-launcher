@@ -312,6 +312,14 @@ pub fn verified(program: &Path) -> io::Result<Option<Verified>> {
     Ok(same.then_some(verified))
 }
 
+/// Whether `program` is still the file Zeal verified ([`verified`]), checked on a blocking
+/// thread.
+async fn still_verified(program: &Path) -> bool {
+    let program = program.to_owned();
+    let checked = tokio::task::spawn_blocking(move || verified(&program)).await;
+    matches!(checked, Ok(Ok(Some(_))))
+}
+
 /// How the releases task runs.
 #[derive(Clone, Debug)]
 pub struct ReleasesConfig {
@@ -376,10 +384,13 @@ pub struct ReleasesHandle {
 }
 
 impl ReleasesHandle {
-    /// The program of `kind`'s release `tag`, downloaded and verified first unless it already
-    /// is, after the downloads asked for before it.
+    /// The program of `kind`'s release `tag`, downloaded and verified first, after the
+    /// downloads asked for before it, unless Zeal keeps it and it is still the file Zeal
+    /// verified: one changed or gone since is downloaded again.
     pub async fn fetch(&self, kind: NodeKind, tag: &str) -> Result<PathBuf, ReleaseError> {
-        if let Some(path) = self.cached(kind, tag) {
+        if let Some(path) = self.cached(kind, tag)
+            && still_verified(&path).await
+        {
             return Ok(path);
         }
         let (reply, answer) = oneshot::channel();
@@ -597,16 +608,26 @@ impl Task {
         (self.list(kind)?.releases.iter()).find(|release| release.tag_name == tag)
     }
 
-    /// `key`'s program: kept already, or downloaded and verified now. Its state and any retry
-    /// follow from the outcome.
+    /// `key`'s program: kept already and still the file Zeal verified, or downloaded and
+    /// verified now. Its state and any retry follow from the outcome.
     async fn fetch(&mut self, key: Key) -> Result<PathBuf, ReleaseError> {
+        if let Some(ReleaseState::Verified { .. }) = self.states.get(&key) {
+            let program = program_path(&self.config.programs, key.0, &key.1);
+            if still_verified(&program).await {
+                return Ok(program);
+            }
+            // Its folder is replaced once it is verified again.
+            tracing::warn!(
+                kind = key.0.slug(),
+                tag = key.1,
+                "a kept release changed or went; downloading it again"
+            );
+            self.states.remove(&key);
+        }
         let source = match self.states.get(&key) {
             _ if !is_tag(&key.1) => {
                 let why = format!("{:?} is not a release tag", key.1);
                 return Err(ReleaseError::Unsupported(why));
-            }
-            Some(ReleaseState::Verified { .. }) => {
-                return Ok(program_path(&self.config.programs, key.0, &key.1));
             }
             Some(ReleaseState::Rejected { why }) => {
                 return Err(ReleaseError::Rejected(why.clone()));

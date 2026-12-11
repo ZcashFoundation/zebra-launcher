@@ -559,7 +559,7 @@ pub fn list_releases(state: State<'_, AppState>, kind: NodeKind) -> Vec<ReleaseI
     }
 }
 
-/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it already; its progress
+/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it unchanged; its progress
 /// shows in `list_releases`. Any tag that verifies is fetched, a Zebra beta too.
 #[tauri::command]
 pub async fn fetch_release(

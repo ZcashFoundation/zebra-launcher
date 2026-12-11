@@ -259,7 +259,9 @@ spawns and `AppState` holds) gives it, and without one (tests, other systems) it
 
 **Start with a download.** `NodeHandle::start` (and `restart`) resolves the program before
 the supervisor's start: for a `Release` it awaits `ReleasesHandle::fetch`, which downloads and
-verifies the release unless it is kept, holding the start permit meanwhile. A stop sent
+verifies the release unless it is kept and still matches its `verified.json` (checked on a
+blocking thread, by the handle and again by the task before it answers; a kept release changed
+or gone since is downloaded again), holding the start permit meanwhile. A stop sent
 meanwhile ends the start at once and frees its permit, though the supervisor has nothing to
 stop yet: every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches
 the count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`).

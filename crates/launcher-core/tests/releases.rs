@@ -1,12 +1,13 @@
 //! The releases task against a local fake release server: a release verified and kept, its
-//! list revalidated with its ETag, tampered checksums rejected for good, a program that does
-//! not run here unsupported, failed downloads retried later, the size and time bounds, and
-//! cleanup; `window` over random lists; and the registry's nodes on a release: started after
-//! its download, that start ended by a stop, refused when the program changed since, removed
-//! with its release, and retiring it at their end of support. Linux only, as releases are. The
-//! server plays Zakura's v1.9.1 from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with
-//! the test minisign key, whose program runs fake-zebrad, or from a folder beside it whose
-//! program does not.
+//! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
+//! rejected for good, a program that does not run here unsupported, failed downloads retried
+//! later, the size and time bounds, and cleanup; `window` over random lists; and the registry's
+//! nodes on a release: started after its download, that start ended by a stop, not spawned
+//! again when the program changed since but downloaded again by a start, removed with its
+//! release, and retiring it at their end of support. Linux only, as releases are. The server
+//! plays Zakura's v1.9.1 from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the
+//! test minisign key, whose program runs fake-zebrad, or from a folder beside it whose program
+//! does not.
 
 #![cfg(target_os = "linux")]
 
@@ -333,6 +334,36 @@ async fn tampered_checksums_or_archive_are_rejected_and_never_fetched_again_by_t
     }
 }
 
+/// S12 review: a kept release whose folder went, or whose program changed, was still answered
+/// as verified, and never downloaded again, not even after Zeal opened again, which read its
+/// `verified.json` as verified. A fetch now checks it and downloads it again.
+#[tokio::test]
+async fn a_kept_release_gone_or_changed_is_downloaded_again() {
+    let (addr, counts) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(config(root.path(), addr));
+    let program = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    let program = program.expect("verified");
+    let downloads = || counts.downloads.load(Ordering::SeqCst);
+
+    // The folder deleted while Zeal runs.
+    std::fs::remove_dir_all(program.parent().expect("its folder")).expect("removed");
+    let before = downloads();
+    let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    assert_eq!(again, Ok(program.clone()));
+    assert!(downloads() > before, "downloaded again");
+
+    // The program changed, then Zeal opens again.
+    std::fs::write(&program, "changed").expect("changed");
+    drop(handle);
+    let handle = releases::spawn(config(root.path(), addr));
+    let before = downloads();
+    let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    assert_eq!(again, Ok(program.clone()));
+    assert!(downloads() > before, "downloaded again");
+    assert!(releases::verified(&program).expect("read").is_some());
+}
+
 #[tokio::test]
 async fn a_program_that_cannot_run_here_is_unsupported_and_one_of_another_version_rejected() {
     // Both archives match their signed checksums: they are what the release published.
@@ -579,12 +610,12 @@ async fn a_stop_ends_a_start_whose_release_is_downloading() {
     within(registry.shutdown()).await;
 }
 
-/// A program changed on disk since its verification is not spawned again, not even by a spawn
-/// that no start prepares, as a crash restart's or the config editor's restart (S12 review: only
-/// a start checked it), nor by a start.
+/// A program changed on disk since its verification is not spawned again by a spawn that no
+/// start prepares, as a crash restart's or the config editor's restart (S12 review: only a
+/// start checked it). A start downloads it again first, and runs what it verified.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_changed_since_its_verification_never_runs() {
-    let (addr, _) = serve(site(Archive::Good)).await;
+    let (addr, counts) = serve(site(Archive::Good)).await;
     let root = tempfile::tempdir().expect("tempdir");
     let releases = releases::spawn(config(root.path(), addr));
     let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
@@ -592,22 +623,22 @@ async fn a_release_changed_since_its_verification_never_runs() {
         .await
         .expect("it runs");
     let program = releases.cached(NodeKind::Zakura, TAG).expect("kept");
-    std::fs::write(program, "#!/bin/sh\nexec sleep 60\n").expect("changed");
-    let refused = |what: &str| {
-        let exit = node.supervisor.status().last_exit.expect("the refusal");
-        assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
-        let why = exit.detail.expect("why");
-        assert_eq!(why, "v1.9.1 does not match its verification", "{what}");
-    };
+    std::fs::write(&program, "#!/bin/sh\nexec sleep 60\n").expect("changed");
 
     // The config editor's restart: a stop, then the supervisor's start with the program it has.
     let restarted = within(node.supervisor.restart()).await;
     assert!(restarted.is_err(), "{restarted:?}");
-    refused("restart");
+    let exit = node.supervisor.status().last_exit.expect("the refusal");
+    assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
+    let why = exit.detail.expect("why");
+    assert_eq!(why, "v1.9.1 does not match its verification");
 
-    let started = within(node.start(&first_run_done(), StartOptions::default())).await;
-    assert!(started.is_err(), "{started:?}");
-    refused("start");
+    let downloads = counts.downloads.load(Ordering::SeqCst);
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("downloaded again");
+    assert_eq!(node.supervisor.status().phase, Phase::Running);
+    assert!(counts.downloads.load(Ordering::SeqCst) > downloads);
     within(registry.shutdown()).await;
 }
 

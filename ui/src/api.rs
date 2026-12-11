@@ -579,7 +579,7 @@ pub async fn list_releases(kind: NodeKind) -> ApiResult<Vec<ReleaseInfo>> {
     Ok(tauri::invoke("list_releases", &ReleaseArgs { kind, tag: None }).await?)
 }
 
-/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it already.
+/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it unchanged.
 pub async fn fetch_release(kind: NodeKind, tag: String) -> ApiResult<()> {
     if !is_tauri() {
         return mock::nodes::fetch_release(kind, tag)

@@ -229,7 +229,8 @@ run, and this version of Zeal does not download it again, after a restart either
 more. Before every spawn of the program, crash restarts and the config editor's restarts
 included, its size and sha256 are checked against `verified.json` again: a program changed on
 disk since is not run (the spawn fails before anything runs, "does not match its
-verification").
+verification"). The next start, or a download asked for in the UI, checks it the same way and
+downloads and verifies the release again.
 
 The checksums, signatures and bundles are read up to 64 KiB each.
 
