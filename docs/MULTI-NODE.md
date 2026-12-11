@@ -193,10 +193,28 @@ synced too), and Zeal reads `/ready` once a minute while the node runs
 a health port gets a free one when Zeal opens, out of every other node's way and probed like
 a new node's, and the list is saved once with it.
 
+**Probing.** A port is in use when binding it fails as the node's own bind would: with
+`AddrInUse`, or with `PermissionDenied`, which is also how Windows refuses a port in an
+excluded range (Hyper-V, WSL2, Docker) or one held for exclusive use. Zeal binds without
+listening: a P2P port on `0.0.0.0` and on `[::]`, where zebrad listens, so a program
+listening for IPv6 only holds it too (a host without IPv6 counts as free there); a QUIC port
+on UDP `0.0.0.0`; every other port on TCP loopback. The first node is made with its kind's
+defaults: while the first run is not done, Zeal moves it off ports another program holds
+when it opens, saving the list once, and probes the ports of the network the first run
+picks.
+
+**Editing.** `update_node` takes new ports, checked as an add's are: one for each role the
+kind listens on, none 0, none twice, none another node's and none in use. A port the node
+holds already is not probed, so a running node's ports can be edited. Zeal writes the
+managed keys at once, under the node's config permit as for a new network, and the node
+takes the ports at its next start.
+
 ### Data and disk
 
 Each node has its own data folder; adding a node that points at another node's folder is
-refused, and zebrad's `DbLocked` class still catches anything outside Zeal. The add-node
+refused, and zebrad's `DbLocked` class still catches anything outside Zeal. Zakura renames a
+zebrad database it finds in its chain state (`state/v27` to `v30`) into its own `v31`, so a
+Zakura node is not added on, or moved to, a folder that holds one. The add-node
 flow shows the free space of the chosen folder and an estimate for the kind and network;
 when several nodes share a disk, the overview sums their estimates against the free space
 and warns before the disk fills, not after.
@@ -404,9 +422,9 @@ Where phase 2a's code differs from the design above:
   There is no `inspect_binary` or `suggest_ports` yet: the bundled zebrad needs no
   inspection, and the dialog shows the ports `node_ports` gives around the known nodes, with
   a note that the backend checks them again.
-- **`update_node` also takes the network and the stop grace,** which the single-node Settings
-  page and the first run edit; a node's own Node settings has the name and the start at
-  launch so far.
+- **`update_node` also takes the network, the stop grace and the ports.** The single-node
+  Settings page and the first run edit the first two; a node's own Node settings has the name
+  and the start at launch so far, and no page edits ports yet.
 - **Files.** The first node keeps the launcher's own locations (the `zebrad.toml` in the
   config folder, and so on); only nodes added later have `<app data>/nodes/<id>/`, which
   holds their config, pid file, cookie, log and, unless another folder is chosen, `state/`.

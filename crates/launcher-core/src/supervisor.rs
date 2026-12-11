@@ -41,7 +41,7 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -166,9 +166,9 @@ pub struct Listener {
     pub addr: SocketAddr,
 }
 
-/// Whether another socket holds `addr`: binding a TCP socket to it fails
-/// with `AddrInUse`. Any other failure (no IPv6, a port the system reserves)
-/// does not count; zebrad reports it.
+/// Whether another socket holds `addr`, or the system keeps it from Zeal's
+/// nodes: binding a TCP socket to it is [`refused`]. Any other failure (no
+/// IPv6) does not count; zebrad reports it.
 ///
 /// The probe binds but never listens, so the launcher itself never listens
 /// on a non-loopback address: Windows Defender Firewall asks about a program
@@ -188,17 +188,32 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
     if socket.set_reuseaddr(true).is_err() {
         return false;
     }
-    matches!(socket.bind(addr), Err(err) if err.kind() == io::ErrorKind::AddrInUse)
+    refused(socket.bind(addr))
+}
+
+/// Whether a bind failed as a node's own would: `AddrInUse`, or
+/// `PermissionDenied`, which is also how Windows refuses a port in an excluded
+/// range (Hyper-V, WSL2, Docker) or one held for exclusive use (`WSAEACCES`).
+fn refused<T>(bound: io::Result<T>) -> bool {
+    let kind = bound.err().map(|err| err.kind());
+    matches!(
+        kind,
+        Some(io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
+    )
 }
 
 /// Whether another socket holds `listener`'s address: [`addr_in_use`] for a TCP
-/// listener, a UDP bind for Zakura's QUIC one.
+/// listener, a UDP bind for Zakura's QUIC one. A P2P port is probed on `[::]`
+/// too, where zebrad listens: a program that listens there for IPv6 only
+/// holds it as well. A host without IPv6 fails that bind otherwise, and the
+/// port counts as free.
 pub fn taken(listener: &Listener) -> bool {
     match listener.role {
-        PortRole::Quic => matches!(
-            std::net::UdpSocket::bind(listener.addr),
-            Err(err) if err.kind() == io::ErrorKind::AddrInUse
-        ),
+        PortRole::Quic => refused(std::net::UdpSocket::bind(listener.addr)),
+        PortRole::P2p => {
+            let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, listener.addr.port()));
+            addr_in_use(listener.addr) || addr_in_use(v6)
+        }
         _ => addr_in_use(listener.addr),
     }
 }

@@ -1291,6 +1291,128 @@ async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
     within(fx.registry.shutdown()).await;
 }
 
+/// bugs-deferred row 2 / seed 1: a fresh install's first node took 8233, 8232, 9999 and 8080
+/// without asking the OS, so with another program on 8233 every start failed as `PortInUse`,
+/// for good. While the first run is not done, the registry gives the first node probed ports
+/// as it opens, and saves them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_installs_first_node_moves_off_a_taken_port_and_starts() {
+    // Another program holds Mainnet's P2P port, unless one on this computer does already.
+    let _holder = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 8233)).ok();
+    assert!(registry::port_in_use(PortRole::P2p, 8233));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("a fresh install");
+    assert!(!settings.current().first_run_done);
+    let registry =
+        registry::spawn(config(&paths, registry::port_in_use), settings.clone()).expect("registry");
+    let first = registry.first().expect("the first node");
+    let ports = first.spec().ports;
+    assert_ne!(first.spec().port(PortRole::P2p), Some(8233), "{ports:?}");
+    within(async {
+        while settings.nodes()[0].ports != ports {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("the first node starts");
+    within(registry.shutdown()).await;
+}
+
+/// bugs-deferred row 20: the probe bound a P2P port on 0.0.0.0 only, so a program listening on
+/// `[::]` alone (IPv6 only, as Windows sockets are by default) left the port reading free,
+/// while zebrad listens for peers on `[::]`.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ipv6_only_listener_holds_a_p2p_port() {
+    use socket2::{Domain, Socket, Type};
+    let any = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    let listener = Socket::new(Domain::IPV6, Type::STREAM, None).and_then(|socket| {
+        socket.set_only_v6(true)?;
+        socket.bind(&any.into())?;
+        socket.listen(1)?;
+        Ok(socket)
+    });
+    let Ok(listener) = listener else {
+        eprintln!("skipped: this host has no IPv6");
+        return;
+    };
+    let port = listener
+        .local_addr()
+        .expect("its address")
+        .as_socket()
+        .expect("an IP address")
+        .port();
+    assert!(registry::port_in_use(PortRole::P2p, port));
+}
+
+/// Seed 1: a node's ports were fixed once it was added. An edit is checked as an add is, with
+/// the real probe: a port another program holds is refused, while the ports the running node
+/// holds are not probed. The new port is written to zebrad.toml at once, and the run keeps the
+/// one it started with until the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_next_start() {
+    let fx = fixture_with(true, registry::port_in_use).await;
+    let node = fx.registry.first().expect("the first node");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    let running = wait_for(&fx.registry, &node.id, "running", |s| {
+        s.phase == Phase::Running
+    })
+    .await;
+    let with_rpc = |rpc: u16| {
+        let mut ports = node.spec().ports;
+        for port in ports.iter_mut().filter(|port| port.role == PortRole::Rpc) {
+            port.port = rpc;
+        }
+        NodeUpdate {
+            ports: Some(ports),
+            ..NodeUpdate::default()
+        }
+    };
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("a port another program holds");
+    let held = holder.local_addr().expect("its address").port();
+    let err = within(fx.registry.update(&node.id, with_rpc(held)))
+        .await
+        .expect_err("the port is in use");
+    assert_eq!(
+        err,
+        NodeError::PortInUse {
+            role: PortRole::Rpc,
+            port: held
+        }
+    );
+
+    let rpc = free_ports(1)[0];
+    let info = within(fx.registry.update(&node.id, with_rpc(rpc)))
+        .await
+        .expect("a free port, beside the ones the node holds");
+    assert_eq!(info.port(PortRole::Rpc), Some(rpc));
+    assert_eq!(fx.settings.nodes()[0].port(PortRole::Rpc), Some(rpc));
+    let toml = fs::read_to_string(node.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(
+        toml.contains(&format!("listen_addr = \"127.0.0.1:{rpc}\"")),
+        "{toml}"
+    );
+    assert_eq!(node.supervisor.status().rpc_addr, running.rpc_addr);
+
+    within(node.supervisor.stop()).await.expect("stop");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start again");
+    let again = wait_for(&fx.registry, &node.id, "running again", |s| {
+        s.run > running.run && s.phase == Phase::Running
+    })
+    .await;
+    assert_eq!(again.rpc_addr.map(|addr| addr.port()), Some(rpc));
+    drop(holder);
+    within(fx.registry.shutdown()).await;
+}
+
 /// Seed 5: the managed keys were written only when Zeal opened or a node changed, so an edit on
 /// disk to one (here the RPC address) ran with every start, beside a port check of the spec's.
 /// Every spawn writes them again: a start, and a crash restart after an edit made while zebrad
@@ -1438,6 +1560,40 @@ async fn a_zakura_node_runs_its_picked_file_with_its_own_config_file() {
         config_file.display().to_string()
     );
     assert!(contains(&history, &used), "{:#?}", messages(&history));
+    within(registry.shutdown()).await;
+}
+
+/// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v30`) into its
+/// own `v31`, so a Zakura node is kept off a folder that holds one: added there or, as here,
+/// moved there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let zakura = NodeSpec {
+        id: id("zakura-mainnet"),
+        name: "Zakura · Mainnet".into(),
+        kind: NodeKind::Zakura,
+        program: NodeProgram::File {
+            path: fake_zebrad().display().to_string(),
+        },
+        ports: zebrad_ports(),
+        layout: NodeLayout::Folder,
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![zakura.clone()]))
+        .await
+        .expect("the node list");
+    let registry = registry::spawn(config(&paths, nothing_in_use), settings).expect("registry");
+    let chain = dir.path().join("chain");
+    let zebrads = chain.join("state").join("state").join("v30");
+    fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad database");
+    let err = within(registry.choose_data_dir(&zakura.id, &chain.display().to_string()))
+        .await
+        .expect_err("Zakura would take it over");
+    assert_eq!(err, NodeError::ZebradState(zebrads.display().to_string()));
     within(registry.shutdown()).await;
 }
 

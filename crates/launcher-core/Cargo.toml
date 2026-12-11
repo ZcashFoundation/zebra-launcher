@@ -60,6 +60,8 @@ launcher-herd = { workspace = true, features = ["sim"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Span lookups, to check that a node's actors log in the node's span.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
+socket2 = "0.6"
 
 [[bin]]
 name = "fake-zebrad"

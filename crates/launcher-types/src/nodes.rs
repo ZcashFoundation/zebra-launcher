@@ -513,12 +513,18 @@ pub struct NodeUpdate {
     #[serde(default)]
     pub stop_grace_secs: Option<u64>,
     /// A new network: the ports move to the network's defaults, out of the way of the other
-    /// nodes, and a default name follows. The change takes effect on the node's next start.
+    /// nodes and of ports in use on this computer, and a default name follows. The change
+    /// takes effect on the node's next start.
     #[serde(default)]
     pub network: Option<Network>,
     /// A new program, resolved at the node's next start.
     #[serde(default)]
     pub program: Option<NodeProgram>,
+    /// New ports, checked as a new node's are: one for each role, none 0, none twice, none
+    /// another node's and none in use on this computer, though a port the node holds already
+    /// is not probed. They take effect on the node's next start.
+    #[serde(default)]
+    pub ports: Option<Vec<NodePort>>,
 }
 
 /// An event about one node: which node, and what changed. Every node-scoped event (`status`,

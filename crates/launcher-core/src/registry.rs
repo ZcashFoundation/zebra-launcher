@@ -105,7 +105,7 @@ pub struct RegistryConfig {
     /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
     /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
     pub recorder: Option<RecorderSender>,
-    /// Whether another program holds a port, for a new node's ports.
+    /// Whether another program holds a port, for the ports a node is given or changed to.
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
     pub sizes: Arc<SizeCache>,
@@ -178,8 +178,9 @@ pub fn listen_addr(role: PortRole, port: u16) -> SocketAddr {
     SocketAddr::from((ip, port))
 }
 
-/// Whether another program holds `port`: binding [`listen_addr`] fails with
-/// `AddrInUse` ([`supervisor::taken`], which never listens).
+/// Whether another program holds `port`, or the system keeps it from the
+/// node: binding [`listen_addr`] fails as the node's own would
+/// ([`supervisor::taken`], which never listens and probes P2P on `[::]` too).
 pub fn port_in_use(role: PortRole, port: u16) -> bool {
     let addr = listen_addr(role, port);
     supervisor::taken(&Listener { role, addr })
@@ -588,7 +589,8 @@ impl LinkCheck {
         }
     }
 
-    /// Checks `node` against `others` with every folder resolved, in a
+    /// Checks `node` against `others` with every folder resolved, and a Zakura
+    /// node's chain state ([`nodes::check_zakura_state`]), in a
     /// blocking task. A folder that does not answer within the limit (another
     /// node's, on a network mount that dropped) refuses the chosen folder,
     /// naming the one that did not answer: the caller's permits and
@@ -607,7 +609,11 @@ impl LinkCheck {
                 reading_tx.send_replace(path.to_path_buf());
                 resolve(path)
             };
-            Ok(nodes::check_data_dir_with(&node, &others, &paths, &read))
+            let checked = nodes::check_data_dir_with(&node, &others, &paths, &read);
+            Ok(checked.and_then(|()| {
+                reading_tx.send_replace(node.state_dir(&paths));
+                nodes::check_zakura_state(&node, &paths)
+            }))
         });
         match tokio::time::timeout(self.limit, check).await {
             Ok(checked) => checked.map_err(|err| NodeError::Failed(err.to_string()))?,
@@ -629,7 +635,9 @@ impl LinkCheck {
 ///
 /// A node saved without a port its kind listens on gets a free one first
 /// ([`nodes::add_missing_ports`], probed with [`RegistryConfig::port_in_use`]),
-/// and the list is saved once with them. Before a node's runtime starts, a
+/// and while the first run is not done, the first node whose ports another
+/// program holds gets free ones ([`nodes::free_first_ports`]); the list is
+/// saved once with them. Before a node's runtime starts, a
 /// configuration change that a launcher exit interrupted is rolled back
 /// ([`config::recover`]) and the managed keys
 /// of its `zebrad.toml` are brought up to date ([`config::ensure`]); a
@@ -664,7 +672,11 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         summaries_tx: watch::channel(Vec::new()).0,
     };
     let mut specs = actor.settings.nodes();
-    let added = nodes::add_missing_ports(&mut specs, &*actor.config.port_in_use);
+    let probe = &*actor.config.port_in_use;
+    let mut added = nodes::add_missing_ports(&mut specs, probe);
+    if !actor.settings.current().first_run_done {
+        added |= nodes::free_first_ports(&mut specs, probe);
+    }
     for spec in specs {
         runtime::prepare_files(&actor.config.paths, &spec);
         let runtime = actor.new_runtime(spec)?;
@@ -855,11 +867,13 @@ impl RegistryHandle {
         self.ask(|reply| Cmd::Add { draft, reply }).await
     }
 
-    /// Changes a node ([`nodes::plan_update`]). A new network moves its ports
-    /// and rewrites the managed keys of its `zebrad.toml` right away, only
-    /// while the node is stopped or failed and no configuration change is
-    /// being applied; it takes effect on the node's next start, a new stop
-    /// grace period on the next launch. While the first run is not done, a
+    /// Changes a node ([`nodes::plan_update`], probed with
+    /// [`RegistryConfig::port_in_use`]). A new network moves its ports and
+    /// rewrites the managed keys of its `zebrad.toml` right away, only while
+    /// the node is stopped or failed and no configuration change is being
+    /// applied; new ports rewrite them too, running or not. Both take effect on
+    /// the node's next start, a new stop grace period on the next launch.
+    /// While the first run is not done, a
     /// node in the launcher's directories also takes its new network's id.
     pub async fn update(&self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
         let id = id.clone();
@@ -1249,7 +1263,7 @@ impl Actor {
     async fn run(mut self, ports_added: bool) {
         if ports_added {
             match self.save(self.specs()).await {
-                Ok(()) => tracing::info!("gave the nodes saved without them the ports they need"),
+                Ok(()) => tracing::info!("saved the ports given to the nodes as Zeal opened"),
                 Err(err) => tracing::warn!(%err, "could not save the ports given to the nodes"),
             }
         }
@@ -1598,7 +1612,8 @@ impl Actor {
             .filter(|spec| &spec.id != id)
             .collect();
         let rename = !self.settings.current().first_run_done;
-        let next = nodes::plan_update(&current, &update, &others, rename)?;
+        let probe = &*self.config.port_in_use;
+        let next = nodes::plan_update(&current, &update, &others, rename, probe)?;
         if next == current {
             return Ok(runtime.handle.info());
         }
@@ -1615,8 +1630,8 @@ impl Actor {
         } else {
             None
         };
-        // A new network changes the managed keys: written now, under the
-        // node's config permit, so no apply interleaves.
+        // A new network or new ports change the managed keys: written now,
+        // under the node's config permit, so no apply interleaves.
         let config_permit =
             if next.managed_keys(&self.config.paths) != current.managed_keys(&self.config.paths) {
                 let permit = runtime

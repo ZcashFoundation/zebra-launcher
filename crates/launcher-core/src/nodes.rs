@@ -336,6 +336,11 @@ pub enum NodeError {
          try again once that has finished"
     )]
     DataDirDeleting { dir: String, holder: String },
+    /// A Zakura node's chain state folder holds zebrad's database ([`check_zakura_state`]).
+    #[error(
+        "{0} holds a zebrad database, which Zakura would convert into its own: choose another folder"
+    )]
+    ZebradState(String),
     /// The stop grace period is out of bounds.
     #[error("the stop grace period of {0} s must be between {min} and {max} s", min = STOP_GRACE_SECS.start(), max = STOP_GRACE_SECS.end())]
     StopGrace(u64),
@@ -449,6 +454,20 @@ pub fn add_missing_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) 
         added = true;
     }
     added
+}
+
+/// Gives the first of `nodes`, while the first run sets it up, the ports [`assign_free_ports`]
+/// gives it beside the others when another program holds one of its own (`in_use`): it was
+/// made with its kind's defaults, unprobed. Whether they moved.
+pub fn free_first_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) -> bool) -> bool {
+    let Some((first, others)) = nodes.split_first_mut() else {
+        return false;
+    };
+    if !first.ports.iter().any(|port| in_use(port.role, port.port)) {
+        return false;
+    }
+    first.ports = assign_free_ports(first.kind, first.network, others, in_use);
+    true
 }
 
 /// Refuses `ports` for a node of `kind` on `network` that leave out a role the
@@ -610,6 +629,21 @@ pub fn check_data_dir_with(
     }
 }
 
+/// Refuses a Zakura node whose chain state folder holds a zebrad database, `state/v27` to
+/// `state/v30`: Zakura would rename it into its own `v31`, and zebrad could not read it again.
+/// Reads the disk.
+pub fn check_zakura_state(node: &NodeSpec, paths: &Paths) -> Result<(), NodeError> {
+    if node.kind != NodeKind::Zakura {
+        return Ok(());
+    }
+    let databases = node.state_dir(paths).join("state");
+    let mut zebrads = (27..=30).map(|version| databases.join(format!("v{version}")));
+    match zebrads.find(|db| db.exists()) {
+        Some(db) => Err(NodeError::ZebradState(db.display().to_string())),
+        None => Ok(()),
+    }
+}
+
 /// The first of `others` whose files `node`'s data folder reaches by the
 /// rules of [`check_data_dir`], with every folder mapped by `resolve`. Unlike
 /// the checks, it compares a node with the same id too: a removed node's id
@@ -640,17 +674,21 @@ pub fn data_dir_clash<'a>(
 
 /// `node` with `update` applied, checked against the `others`: a free name,
 /// a stop grace within bounds, a new program this release offers (taken at
-/// the next start), and for a new network the ports moved to that
-/// network's defaults, out of the way of the others' ports, with a default
-/// name following the network. With `rename`, a node in the launcher's
-/// directories also takes the network's id (the first run, before anything
-/// ran or could depend on the node).
+/// the next start), for a new network the ports [`assign_free_ports`] gives
+/// on it, with a default name following the network, and new ports that
+/// [`check_ports`] accepts. A port the node holds already is not probed
+/// (`in_use`), so a running node can be changed. With `rename`, a node in the
+/// launcher's directories also takes the network's id (the first run, before
+/// anything ran or could depend on the node).
 pub fn plan_update(
     node: &NodeSpec,
     update: &NodeUpdate,
     others: &[NodeSpec],
     rename: bool,
+    in_use: &dyn Fn(PortRole, u16) -> bool,
 ) -> Result<NodeSpec, NodeError> {
+    let in_use =
+        |role, port| !node.ports.iter().any(|held| held.port == port) && in_use(role, port);
     let mut next = node.clone();
     if let Some(name) = &update.name {
         next.name = check_name(name, others)?;
@@ -674,11 +712,7 @@ pub fn plan_update(
         && network != node.network
     {
         next.network = network;
-        let taken: Vec<u16> = others
-            .iter()
-            .flat_map(|other| other.ports.iter().map(|port| port.port))
-            .collect();
-        next.ports = node_ports(node.kind, network, &taken);
+        next.ports = assign_free_ports(node.kind, network, others, &in_use);
         if update.name.is_none() && NodeInfo::is_default_name(&node.name, node.kind, node.network) {
             let names: Vec<&str> = others.iter().map(|other| other.name.as_str()).collect();
             next.name = NodeInfo::unique_default_name(node.kind, network, names);
@@ -688,12 +722,16 @@ pub fn plan_update(
             next.id = NodeId::suggest(node.kind, network, &ids);
         }
     }
+    if let Some(ports) = &update.ports {
+        check_ports(node.kind, next.network, ports, others, &in_use)?;
+        next.ports = ports.clone();
+    }
     Ok(next)
 }
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::ZebradChannel;
+    use launcher_types::{REFUSED_P2P_PORTS, RESERVED_PORTS, ZebradChannel};
 
     use super::*;
 
@@ -926,7 +964,7 @@ mod tests {
     #[test]
     fn an_update_changes_the_program_between_bundled_channels_only() {
         let node = NodeSpec::first(Network::Mainnet);
-        let plan = |update: NodeUpdate| plan_update(&node, &update, &[], false);
+        let plan = |update: NodeUpdate| plan_update(&node, &update, &[], false, &nothing_in_use);
         let kept = plan(NodeUpdate {
             name: Some("Archive".into()),
             network: Some(Network::Testnet),
@@ -952,7 +990,7 @@ mod tests {
                 program,
                 ..node.clone()
             };
-            assert!(plan_update(&holder, &update, &[], false).is_ok());
+            assert!(plan_update(&holder, &update, &[], false, &nothing_in_use).is_ok());
         }
     }
 
@@ -1198,7 +1236,7 @@ mod tests {
             network: Some(Network::Testnet),
             ..NodeUpdate::default()
         };
-        let moved = plan_update(&first, &to_testnet, &[], false).expect("update");
+        let moved = plan_update(&first, &to_testnet, &[], false, &nothing_in_use).expect("update");
         assert_eq!(moved.network, Network::Testnet);
         assert_eq!(
             moved.ports,
@@ -1209,7 +1247,7 @@ mod tests {
             moved.id, first.id,
             "ids are stable once the first run is done"
         );
-        let renamed = plan_update(&first, &to_testnet, &[], true).expect("update");
+        let renamed = plan_update(&first, &to_testnet, &[], true, &nothing_in_use).expect("update");
         assert_eq!(renamed.id.as_str(), "zebrad-testnet");
 
         // Out of the way of another node; a name the user gave stays.
@@ -1222,8 +1260,14 @@ mod tests {
             name: "Archive".into(),
             ..first.clone()
         };
-        let moved =
-            plan_update(&named, &to_testnet, std::slice::from_ref(&other), true).expect("update");
+        let moved = plan_update(
+            &named,
+            &to_testnet,
+            std::slice::from_ref(&other),
+            true,
+            &nothing_in_use,
+        )
+        .expect("update");
         let numbers: Vec<u16> = moved.ports.iter().map(|port| port.port).collect();
         assert_eq!(numbers, [28233, 28232, 19999, 28080]);
         assert_eq!(moved.name, "Archive");
@@ -1235,8 +1279,14 @@ mod tests {
             name: "zebra · testnet".into(),
             ..other.clone()
         };
-        let moved =
-            plan_update(&first, &to_testnet, std::slice::from_ref(&lower), false).expect("update");
+        let moved = plan_update(
+            &first,
+            &to_testnet,
+            std::slice::from_ref(&lower),
+            false,
+            &nothing_in_use,
+        )
+        .expect("update");
         assert_eq!(moved.name, "Zebra · Testnet 2");
         assert_eq!(check_name(&moved.name, [&lower]), Ok(moved.name.clone()));
 
@@ -1249,7 +1299,8 @@ mod tests {
                     ..NodeUpdate::default()
                 },
                 std::slice::from_ref(&other),
-                false
+                false,
+                &nothing_in_use
             ),
             Err(NodeError::NameTaken("zebra · testnet".into()))
         );
@@ -1261,7 +1312,8 @@ mod tests {
                     ..NodeUpdate::default()
                 },
                 &[],
-                false
+                false,
+                &nothing_in_use
             ),
             Err(NodeError::StopGrace(1))
         );
@@ -1275,6 +1327,7 @@ mod tests {
             },
             &[],
             false,
+            &nothing_in_use,
         )
         .expect("update");
         assert!(!quiet.autostart);
@@ -1351,5 +1404,109 @@ mod tests {
             ..zakura
         };
         assert_eq!(check_list(&[first, picked]), Ok(()));
+    }
+
+    /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            // usize is at most 64 bits on every target, and the remainder is below n.
+            ((z ^ (z >> 31)) % n as u64) as usize
+        }
+    }
+
+    /// Over random sets of ports other programs hold: a new node's ports are one per role,
+    /// apart, free, no other node's, never on a refused P2P port, and on a reserved one only as
+    /// the network's own P2P port; an add takes them as they are. An edit of a running node's
+    /// ports accepts exactly what an add accepts: the ports the node holds are not probed.
+    #[test]
+    fn assigned_ports_are_free_and_an_edit_accepts_what_an_add_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        let other = NodeSpec::first(Network::Mainnet);
+        let others = std::slice::from_ref(&other);
+        // 0, and every default port of both networks with the moves the assignment tries.
+        let mut pool = vec![0];
+        for network in [Network::Mainnet, Network::Testnet] {
+            for wanted in NodeKind::Zebrad.default_ports(network) {
+                pool.extend((0..4).map(|step| wanted.port + step * 10_000));
+            }
+        }
+        let mut rng = SplitMix64(0x5EED_0007);
+        let mut accepted = 0;
+        for _ in 0..2_000 {
+            let network = [Network::Mainnet, Network::Testnet][rng.below(2)];
+            let roles = NodeKind::Zebrad.default_ports(network);
+            // A node running on ports of the pool, which no other program holds.
+            let edited = NodeSpec {
+                id: NodeId::new("zebrad-edited").unwrap(),
+                name: "Edited".into(),
+                layout: NodeLayout::Folder,
+                ports: node_ports(NodeKind::Zebrad, network, &[8233, 8232, 9999, 8080]),
+                ..NodeSpec::first(network)
+            };
+            let held = |port: u16| edited.ports.iter().any(|own| own.port == port);
+            let taken: Vec<u16> = (0..rng.below(9))
+                .map(|_| pool[rng.below(pool.len())])
+                .filter(|&port| !held(port))
+                .collect();
+            let in_use = |_: PortRole, port: u16| taken.contains(&port);
+            let with_ports = |ports: &[NodePort]| NodeDraft {
+                ports: Some(ports.to_vec()),
+                ..draft(network, "Added")
+            };
+
+            let assigned = assign_free_ports(NodeKind::Zebrad, network, others, &in_use);
+            let assigned_roles: Vec<PortRole> = assigned.iter().map(|given| given.role).collect();
+            let wanted_roles: Vec<PortRole> = roles.iter().map(|wanted| wanted.role).collect();
+            assert_eq!(assigned_roles, wanted_roles);
+            for (index, given) in assigned.iter().enumerate() {
+                let clash = assigned[..index].iter().any(|p| p.port == given.port);
+                let busy =
+                    in_use(given.role, given.port) || holder_of(others, given.port).is_some();
+                let refused =
+                    given.role == PortRole::P2p && REFUSED_P2P_PORTS.contains(&given.port);
+                let reserved = RESERVED_PORTS.contains(&given.port) && *given != roles[0];
+                assert!(
+                    !(clash || busy || refused || reserved),
+                    "{given:?} beside {taken:?}"
+                );
+            }
+            let added = plan_new_node(&with_ports(&assigned), others, &paths, &in_use);
+            assert_eq!(added.map(|node| node.ports), Ok(assigned));
+
+            let mut ports: Vec<NodePort> = roles
+                .iter()
+                .map(|wanted| port(wanted.role, pool[rng.below(pool.len())]))
+                .collect();
+            if rng.below(8) == 0 {
+                ports.remove(rng.below(ports.len()));
+            }
+            let added = plan_new_node(&with_ports(&ports), others, &paths, &in_use);
+            let running = |role, port| in_use(role, port) || held(port);
+            let update = NodeUpdate {
+                ports: Some(ports.clone()),
+                ..NodeUpdate::default()
+            };
+            let changed = plan_update(&edited, &update, others, false, &running);
+            if changed.is_ok() {
+                accepted += 1;
+            }
+            assert_eq!(
+                changed.map(|node| node.ports),
+                added.map(|node| node.ports),
+                "{ports:?} beside {taken:?}"
+            );
+        }
+        // Both outcomes are tried often.
+        assert!(
+            (200..1_800).contains(&accepted),
+            "{accepted} of 2,000 accepted"
+        );
     }
 }
