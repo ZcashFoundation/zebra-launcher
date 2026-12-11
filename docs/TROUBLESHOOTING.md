@@ -43,8 +43,8 @@ not moved, so delete it afterwards if you no longer need it (see
 Before it starts zebrad, the launcher checks the node's ports; zebrad also stops with
 "already in use" when another program holds one of them. Either way the launcher shows
 the node as failed ("a port zebrad needs is already in use", with the port in the log)
-and does not retry. It cannot move the port for you: the RPC and metrics addresses are
-managed by the launcher and are read-only in Configure, and the launcher keeps the P2P
+and does not retry. It cannot move the port for you: the RPC, metrics and health addresses
+are managed by the launcher and are read-only in Configure, and the launcher keeps the P2P
 port it gave the node (Configure changes only its address). Free the port, then press
 Start. If the port was found taken when a save in Configure restarted zebrad, that edit
 was not saved: free the port, save it again, then press Start (see
@@ -55,13 +55,17 @@ was not saved: free the port, save it again, then press Start (see
 | 8233 (18233 Testnet) | P2P |
 | 8232 (18232 Testnet) | RPC, loopback |
 | 9999 | metrics, loopback |
+| 8080 (18080 Testnet) | health (`/ready`), loopback |
 
 These are a single node's ports. A node added later gets ports no other node has, moved
 up by 10,000 from the defaults and kept off the other network's defaults (28233 and 28232
-for a second Mainnet node, 19999 for a second node's metrics), shown in its Node settings.
+for a second Mainnet node, 19999 for a second node's metrics, 28080 for its health port),
+shown in its Node settings.
 
 The usual cause is a second zebrad, for example one started from a terminal. Find it with
-`lsof -i :8233` (Linux, macOS) or `Get-NetTCPConnection -LocalPort 8233` (Windows).
+`lsof -i :8233` (Linux, macOS) or `Get-NetTCPConnection -LocalPort 8233` (Windows). The
+health port is often the one taken: 8080 is a common port for web development servers,
+proxies and containers, and 18080 is Monero's P2P port.
 
 ## A node stays Starting
 

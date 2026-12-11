@@ -48,8 +48,10 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
 - `assign_ports` never moves a port onto 8233 or 18233, never gives those to another role,
   and never gives a P2P port one of the ports zebra-network refuses to dial
   (`RESERVED_PORTS`, `REFUSED_P2P_PORTS` in launcher-types). `ports_move_out_of_each_others_way`
-  expects `[28233, 18232, 19999]` for the raw function; `node_ports`, which already skipped
-  the other network's defaults, still gives a second Mainnet zebrad 28233 and 28232.
+  expects `[28233, 18232, 19999, 18080, 8234]` for the raw function (P2P, RPC, metrics, health
+  and QUIC of a Mainnet Zakura after a Mainnet zebrad); `node_ports`, which already skipped
+  the other network's defaults, still gives a second Mainnet zebrad 28233 and 28232 (and 28080
+  for its health port).
 - Not yet: the peer target of 12 for archives after the primary, Reset peers, and Zakura's
   `identity_dir` (with Zakura).
 
@@ -279,7 +281,7 @@ path checks it again:
 
 Built in H0 (see [Built so far](#built-so-far)). Before it, `assign_ports` moved a second
 Mainnet node's 8233 up to 18233 (the test
-`ports_move_out_of_each_others_way` expects `[18233, 18232, 19999]`), which takes Testnet's
+`ports_move_out_of_each_others_way` then expected `[18233, 18232, 19999]`), which takes Testnet's
 default port and leaves no default port for a later Testnet primary listener. Port
 assignment has a reserved list:
 

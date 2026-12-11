@@ -1383,7 +1383,7 @@ one every 10 s:
 | Backend CPU, quiet nodes | 0.32 % of a core | 0.07 % | ≤0.3 %: met |
 | Backend CPU, busy nodes | 0.93 % | 0.63 % (0.65 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
 | Backend RSS, busy nodes | 28.6 MB | 13.6 MB, the launcher core alone: a test process without Tauri, GTK or the webview | ≤60 MB: not measured here |
-| Requests to each node | 53.7 a minute | 10.0; the node on screen 14.0 while its Dashboard is shown (its peer list, 4 a minute); the main branch's top node one `getblockhash` per syncing node every 5 minutes, for the herd (not in the harness, whose fakes share one tip); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: the node on screen, at 14, would miss it while shown |
+| Requests to each node | 53.7 a minute | 11.0 with M4's `/ready` once a minute (10.0 before it, in M3); the node on screen 4 more while its Dashboard is shown (its peer list); the main branch's top node one `getblockhash` per syncing node every 5 minutes, for the herd (not in the harness, whose fakes share one tip); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: met, but the node on screen, at 15, misses it while shown |
 | `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
 | Events and replies to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.4 ticks, 3.9 peer lists and 13.8 series replies a minute, 0.08 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
 | Anything to the UI while hidden | as when shown | nothing | nothing |
