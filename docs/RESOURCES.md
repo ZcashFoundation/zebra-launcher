@@ -768,7 +768,8 @@ rows.
   10 s lines leave them out (`SeriesStore::append`), and the minute and 10-minute rows keep
   them, since a coarse row is the newest of its minute or 10 minutes. Together they take
   about 50 to 60 B a row: about 79 KB a day of minute rows and 8 KB of 10-minute rows per
-  node, some 4 % more than its 10,224 rows a day (estimate, not measured).
+  node, some 5 to 6 % more than the 1.4 to 1.65 MB of its 10,224 rows a day (estimate, not
+  measured).
 - **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
   write, opening and closing the file, so no handle stays open on a node's folder.
   `close` also writes the coarse rows of the minute and the 10 minutes still open, and

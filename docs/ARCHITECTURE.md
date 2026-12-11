@@ -71,8 +71,8 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the bridge's tick |
 | Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the bridge's tick |
 | Herd, one per network | a task, started again by the task beside it after a panic | its agreement engine | `watch<HerdView>` | the bridge, `get_herd` |
-| PeerWatch, one | a task, which starts its actor again after a panic | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only | `get_node_peers` |
-| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series answers | `get_series` |
+| PeerWatch, one | a task, which starts its actor again after a panic | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; lists and reports over its command channel | the Recorder (each tick); `get_node_peers` and `get_peers` ask it |
+| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series and peer-history answers | `get_series`, `get_peer_history` |
 | Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
 | Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
 
@@ -380,6 +380,9 @@ PeerWatch, which asks the node nothing), `choose_data_dir`, `delete_node_data`, 
 streams. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list. `get_peers {query}` compares
 the connected peers of a network's Running nodes, asking no node ([PEERS.md](PEERS.md#comparing-nodes)).
+`get_peer_history {network, range_secs, since}` returns their address books and churn from the
+stored history, in at most 60 columns of the answer's `width` (`PeerHistory`; see "Peer
+history" in [The Recorder thread](RESOURCES.md#the-recorder-thread)).
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
@@ -983,7 +986,9 @@ closed runs, every file written, those of the last 5 minutes synced). It answers
 (`RecorderHandle::series` sends `RecMsg::Series`, the answer comes on a oneshot): a node's,
 Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hours, the
 1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
-`history::series_from_rows`, for the `get_series` command. `AppState::recorder` keeps its
+`history::series_from_rows`, for the `get_series` command. Peer history comes the same way
+(`RecorderHandle::peer_history` sends `RecMsg::PeerHistory`): each node's `ab` and `pc` in at
+most 60 columns, for the `get_peer_history` command. `AppState::recorder` keeps its
 handle. The Dashboard's charts and sparklines read it (below).
 
 **Dashboard.** The Dashboard's charts and sparklines draw the stored history.

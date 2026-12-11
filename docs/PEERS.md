@@ -78,6 +78,12 @@ logged, and the types that hold an address print none in their `Debug` output. W
 publishes to the rest of Zeal is counts only; a report adds the prefixes, the agents and the
 IPs above for the desktop.
 
+The counts are stored. Each node's history row carries the peers that joined and left it, as
+lifetime counters, and its address book by state from its metrics page. The 10 s rows leave
+them out; the minute rows that carry them are kept 31 days and the 10-minute rows 2 years
+([History on disk](RESOURCES.md#history-on-disk)). `get_peer_history` reads them back for a
+network's Running nodes. No address or agent is stored.
+
 Answers are checked before they are kept. An address must parse as `ip:port` or
 `[ip]:port`; an IPv4-mapped IPv6 address becomes the IPv4 one, and an unspecified address or
 port 0 is left out and counted. A user agent is mapped to printable ASCII, anything else
