@@ -732,6 +732,12 @@ larger than the 170 B the 1.8 MB a day estimate assumed. On a host with
 2,600 processes one scan took 11 ms ([Open questions](#open-questions), phase 2), so the hub's
 one scan per tick stays near that there, where a scan per node would cost it once per node.
 
+The tick also carries each node's address-book gauges: the metrics poller reads zebrad's and
+Zakura's `candidate_set_*` families and Zakura's `zakura_p2p_conn_active` into a typed
+`MetricsSnapshot::peers` (`PeerGauges`) before it keeps `KEPT_FAMILIES`, so the families
+themselves reach neither the tick nor the UI's history. That is about 30 B as JSON on each
+metrics change, twice a minute, so about 60 B a minute per node (estimate, not measured).
+
 ### History on disk
 
 `recorder/store.rs` keeps the history of each node, of Zeal and of the computer on disk, as

@@ -1558,6 +1558,7 @@ mod tests {
                     }],
                 })
                 .collect(),
+            peers: None,
         }
     }
 

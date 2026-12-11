@@ -592,6 +592,7 @@ mod tests {
             history.push(&MetricsSnapshot {
                 at: at(100),
                 families,
+                peers: None,
             });
             MetricsFacts::from_history(&history)
         };

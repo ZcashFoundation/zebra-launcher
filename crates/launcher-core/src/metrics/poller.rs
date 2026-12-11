@@ -5,7 +5,8 @@
 //! ([`crate::monitor`]): while the phase is [`Phase::Running`] and a metrics
 //! address is known, it reads the page every interval and publishes the parsed
 //! snapshot, its families named as zebrad names them ([`Impl::metric_renames`])
-//! and reduced to those in [`KEPT_FAMILIES`]; otherwise it
+//! and reduced to those in [`KEPT_FAMILIES`], with the address book's gauges read
+//! before that into [`MetricsSnapshot::peers`]; otherwise it
 //! publishes `None`. [`FAILURE_LIMIT`] consecutive
 //! failed reads also publish `None`, with one warning in the launcher log,
 //! until a read succeeds again. Each read is added to the node's request
@@ -23,6 +24,7 @@ use std::{
 
 use launcher_types::{
     MetricFamily, MetricSample, MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES,
+    peers::PeerGauges,
 };
 use tokio::sync::watch;
 
@@ -76,10 +78,10 @@ pub fn client() -> reqwest::Client {
         .expect(crate::rpc::BUILDS)
 }
 
-/// Reads and parses `http://<addr>/metrics` once, renames its families with
-/// `renames` ([`Impl::metric_renames`]) and keeps only those in
-/// [`KEPT_FAMILIES`]: about 1 KB of the page's 17 KB as JSON, which every tick
-/// to the UI carries.
+/// Reads and parses `http://<addr>/metrics` once, reads the address book's gauges
+/// into `peers` (about 30 B as JSON), renames its families with `renames`
+/// ([`Impl::metric_renames`]) and keeps only those in [`KEPT_FAMILIES`]: about
+/// 1 KB of the page's 17 KB as JSON, which every tick to the UI carries.
 pub async fn fetch(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -92,6 +94,7 @@ pub async fn fetch(
     }
     let text = response.text().await?;
     let mut snapshot = parse(&text, SystemTime::now())?;
+    snapshot.peers = peer_gauges(&snapshot);
     let mut kept: Vec<MetricFamily> = Vec::new();
     for mut family in snapshot.families {
         if let Some(name) = renamed(&family.name, renames) {
@@ -121,6 +124,35 @@ pub async fn fetch(
     }
     snapshot.families = kept;
     Ok(snapshot)
+}
+
+/// The address book's gauges in [`PeerGauges::book`]'s order, as zebrad (labelled with the
+/// network) and Zakura (unlabelled) name them. `candidate_set_responded` is not read: it is
+/// `recently_live` plus `disconnected`.
+const BOOK_GAUGES: [&str; 5] = [
+    "candidate_set_recently_live",
+    "candidate_set_disconnected",
+    "candidate_set_pending",
+    "candidate_set_gossiped",
+    "candidate_set_failed",
+];
+
+/// The address book's gauges on a page, and Zakura's P2P v2 connections: `None` unless all
+/// five book gauges are counts up to 65,535, and no v2 count unless it is one too.
+fn peer_gauges(page: &MetricsSnapshot) -> Option<PeerGauges> {
+    let count = |name: &str| {
+        let value = page.gauge(name)?;
+        // A NaN is in no range. The cast is kept only in 0..=65,535, where it drops a fraction.
+        (0.0..=f64::from(u16::MAX))
+            .contains(&value)
+            .then_some(value as u16)
+    };
+    let mut book = [0; 5];
+    for (slot, name) in book.iter_mut().zip(BOOK_GAUGES) {
+        *slot = count(name)?;
+    }
+    let v2 = count("zakura_p2p_conn_active").map(u32::from);
+    Some(PeerGauges { book, v2 })
 }
 
 /// `name` renamed by the first of `renames` that applies: a `from` ending in `_` to every
@@ -202,10 +234,41 @@ mod tests {
 
     use super::*;
 
+    const ZEBRAD_PAGE: &str = include_str!("../../tests/fixtures/zebrad-7.0.0-metrics.txt");
+    const ZAKURA_PAGE: &str = include_str!("../../tests/fixtures/zakura-metrics.txt");
+
     /// A loopback address nothing listens on.
     fn closed_port() -> SocketAddr {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         listener.local_addr().expect("addr")
+    }
+
+    /// Answers one request per body on loopback, in order: a 404 for an empty one.
+    async fn serve(bodies: Vec<String>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for body in bodies {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let status = if body.is_empty() {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("write");
+                stream.shutdown().await.expect("shutdown");
+            }
+        });
+        addr
     }
 
     #[tokio::test]
@@ -269,34 +332,62 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_rejects_a_non_metrics_answer() {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            for body in ["", "<html>not metrics</html>"] {
-                let (mut stream, _) = listener.accept().await.expect("accept");
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
-                let status = if body.is_empty() {
-                    "404 Not Found"
-                } else {
-                    "200 OK"
-                };
-                let response = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(response.as_bytes()).await.expect("write");
-                stream.shutdown().await.expect("shutdown");
-            }
-        });
+        let addr = serve(vec![String::new(), "<html>not metrics</html>".into()]).await;
         let client = client();
         let err = fetch(&client, addr, &[]).await.expect_err("404");
         assert!(matches!(err, MetricsError::Status(404)), "{err}");
         let err = fetch(&client, addr, &[]).await.expect_err("html");
         assert!(matches!(err, MetricsError::Parse(_)), "{err}");
         assert!(err.to_string().starts_with("metrics line 1: "), "{err}");
+    }
+
+    /// zebrad labels the address book's gauges with the network, Zakura does not, and only
+    /// Zakura counts P2P v2 connections. They are read before the page is reduced, so none of
+    /// their families rides the snapshot.
+    #[tokio::test]
+    async fn fetch_reads_the_address_book_gauges_and_keeps_none_of_their_families() {
+        let addr = serve(vec![ZEBRAD_PAGE.into(), ZAKURA_PAGE.into()]).await;
+        let client = client();
+        let zebrad = fetch(&client, addr, crate::impls::ZEBRAD.metric_renames)
+            .await
+            .expect("zebrad's page");
+        // The fixture's five gauges, read from Regtest, are all 0.
+        let book = [0; 5];
+        assert_eq!(zebrad.peers, Some(PeerGauges { book, v2: None }));
+        let zakura = fetch(&client, addr, crate::impls::ZAKURA.metric_renames)
+            .await
+            .expect("Zakura's page");
+        let book = [7, 3, 1, 120, 15];
+        assert_eq!(zakura.peers, Some(PeerGauges { book, v2: Some(4) }));
+        for snapshot in [&zebrad, &zakura] {
+            assert!(!snapshot.families.is_empty());
+            for family in &snapshot.families {
+                let name = &family.name;
+                assert!(!name.starts_with("candidate_set_"), "{name}");
+                assert_ne!(name, "zakura_p2p_conn_active");
+            }
+        }
+    }
+
+    /// A gauge that is not a count up to 65,535, or missing, gives no book; a bad v2 count
+    /// gives no v2.
+    #[test]
+    fn a_gauge_that_is_no_count_gives_none() {
+        let gauges =
+            |page: &str| peer_gauges(&parse(page, SystemTime::UNIX_EPOCH).expect("parses"));
+        for bad in ["NaN", "-1", "70000"] {
+            let page = ZAKURA_PAGE.replace(
+                "candidate_set_failed 15",
+                &format!("candidate_set_failed {bad}"),
+            );
+            assert_eq!(gauges(&page), None, "{bad}");
+            let page = ZAKURA_PAGE.replace(
+                "zakura_p2p_conn_active 4",
+                &format!("zakura_p2p_conn_active {bad}"),
+            );
+            assert_eq!(gauges(&page).map(|g| g.v2), Some(None), "{bad}");
+        }
+        let page = ZAKURA_PAGE.replace("candidate_set_pending 1", "");
+        assert_eq!(gauges(&page), None, "a missing family");
     }
 }

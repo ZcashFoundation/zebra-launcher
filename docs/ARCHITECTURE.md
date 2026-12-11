@@ -888,7 +888,8 @@ zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
 `watch<Option<MetricsSnapshot>>` with the families in `KEPT_FAMILIES`
 (`launcher_types::metrics`), the ones the UI reads, and their samples as exported
 (`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores): about
-1 KB as JSON where the whole page is 17 KB;
+1 KB as JSON where the whole page is 17 KB, plus the address book's gauges, read before that
+filter into `peers` (`launcher_types::peers::PeerGauges`, about 30 B);
 the snapshot is `None` while zebrad is not running and after three failed reads in a
 row. That feeds the status strip and the dashboard, the primary metrics view;
 `OpenTarget::MetricsEndpoint` opens the raw page in the browser. Grafana is optional and

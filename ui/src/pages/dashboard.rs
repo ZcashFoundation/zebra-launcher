@@ -907,6 +907,7 @@ mod tests {
                 family(names::CHECKPOINT_HEIGHT, MetricKind::Gauge, 2_500_000.0),
                 family(names::CHAIN_COUNT, MetricKind::Gauge, f64::NAN),
             ],
+            peers: None,
         };
         let mut history = MetricsHistory::default();
         history.push(&snapshot);
@@ -1033,6 +1034,7 @@ mod tests {
                 family(names::READY_PEERS, MetricKind::Gauge, 7.0),
                 family(names::UNREADY_PEERS, MetricKind::Gauge, 1.0),
             ],
+            peers: None,
         });
         let table = peers_table(chart, &history, &metrics);
         let names: Vec<_> = table.series.iter().map(|s| s.name).collect();

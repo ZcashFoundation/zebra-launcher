@@ -948,6 +948,10 @@ pub struct MetricsSnapshot {
     pub at: SystemTime,
     /// The metric families, in the order of the page.
     pub families: Vec<MetricFamily>,
+    /// The address book's gauges, read before the families are reduced; `None` when the page
+    /// lacks one or one is out of range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<peers::PeerGauges>,
 }
 
 impl MetricsSnapshot {
@@ -1923,10 +1927,22 @@ mod tests {
                 MetricKind::Gauge,
                 vec![sample("zcash_net_peers", &[("network", "main")], 8.0)],
             )],
+            peers: None,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(json["families"][0]["kind"], "gauge");
         assert_eq!(json["families"][0]["help"], serde_json::Value::Null);
+        assert_eq!(json.get("peers"), None, "no gauges, no key");
+        let round_trip: MetricsSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, snapshot);
+        // zebrad's gauges: no v2 key.
+        let book = [8, 20, 1, 3_000, 500];
+        let snapshot = MetricsSnapshot {
+            peers: Some(peers::PeerGauges { book, v2: None }),
+            ..snapshot
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["peers"], serde_json::json!({ "book": book }));
         let round_trip: MetricsSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, snapshot);
     }
@@ -1972,6 +1988,7 @@ mod tests {
                 family("u", MetricKind::Untyped, vec![sample("u", &[], 7.0)]),
                 family("empty", MetricKind::Gauge, Vec::new()),
             ],
+            peers: None,
         };
         // A gauge with one labelled sample is still a single value.
         assert_eq!(snapshot.gauge("zcash_net_peers"), Some(8.0));

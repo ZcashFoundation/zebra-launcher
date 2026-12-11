@@ -35,7 +35,7 @@ fn count_of(value: f64) -> u64 {
     value.round().max(0.0) as u64
 }
 
-/// `snapshot` with only the kept families.
+/// `snapshot` with only the kept families, and its address book's gauges.
 fn reduce(snapshot: &MetricsSnapshot) -> MetricsSnapshot {
     MetricsSnapshot {
         at: snapshot.at,
@@ -45,6 +45,7 @@ fn reduce(snapshot: &MetricsSnapshot) -> MetricsSnapshot {
             .filter(|family| KEPT_FAMILIES.contains(&family.name.as_str()))
             .cloned()
             .collect(),
+        peers: snapshot.peers,
     }
 }
 
@@ -227,7 +228,7 @@ impl MetricsHistory {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use launcher_types::{MetricFamily, MetricKind, MetricSample};
+    use launcher_types::{MetricFamily, MetricKind, MetricSample, peers::PeerGauges};
 
     use super::*;
 
@@ -280,8 +281,15 @@ mod tests {
                     }],
                 },
             ],
+            peers: Some(GAUGES),
         }
     }
+
+    /// The address book's gauges every test snapshot carries.
+    const GAUGES: PeerGauges = PeerGauges {
+        book: [8, 2, 1, 300, 40],
+        v2: Some(3),
+    };
 
     fn history(points: &[(u64, f64, f64, f64, f64)]) -> MetricsHistory {
         let mut history = MetricsHistory::default();
@@ -305,6 +313,11 @@ mod tests {
         let newest = history.latest().unwrap();
         assert_eq!(newest, &all[1]);
         assert_eq!(newest.at, at(10));
+        assert_eq!(
+            newest.peers,
+            Some(GAUGES),
+            "the address book's gauges are kept"
+        );
         assert_eq!(newest.gauge("rpc_active_requests"), None);
         assert_eq!(history.newest_value("rpc_active_requests"), None);
         assert_eq!(history.newest_value(names::DISK_BYTES), Some(2.0));
@@ -512,6 +525,7 @@ mod tests {
                 family(names::CHAIN_COUNT, MetricKind::Gauge, -1.0),
                 family(names::MEMORY_BYTES, MetricKind::Gauge, 5.0),
             ],
+            peers: None,
         });
         assert_eq!(odd.ready_peers(), None);
         assert_eq!(odd.newest_value(names::DOWNLOADS_IN_FLIGHT), None);
@@ -550,6 +564,7 @@ mod tests {
             history.push(&MetricsSnapshot {
                 at: at(0),
                 families,
+                peers: None,
             });
             history
         };

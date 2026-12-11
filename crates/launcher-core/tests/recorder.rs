@@ -146,6 +146,7 @@ fn metrics(read_at: u64, net_in: f64, net_out: f64) -> MetricsSnapshot {
             counter(names::NET_IN_BYTES, net_in),
             counter(names::NET_OUT_BYTES, net_out),
         ],
+        peers: None,
     }
 }
 

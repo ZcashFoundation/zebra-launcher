@@ -41,11 +41,13 @@ the exact lines the supervisor relies on.
 
 Written by hand, not captured, from the metric names in the Zakura source
 (`zakura-src-main`: `zakura-state/src/service/finalized_state/disk_db.rs`,
-`zakura-network/src/protocol/external/codec.rs`, `zakura-quic/src/driver/connection.rs`),
+`zakura-network/src/protocol/external/codec.rs`, `zakura-quic/src/driver/connection.rs`,
+`zakura-network/src/address_book.rs`, `zakura-network/src/zakura/handler.rs`),
 in the exporter's format of the zebrad page above:
 
 - `zakura-metrics.txt`: a Zakura page's `zakura_state_rocksdb_*` gauges, its TCP
   `zcash_net_{in,out}_bytes_total` and its QUIC `zakura_quic_bytes_{received,sent}`
-  counters, with a few families Zeal keeps from zebrad's page. `fake-zebrad` serves it
+  counters, its address book's unlabelled `candidate_set_*` gauges and its
+  `zakura_p2p_conn_active` gauge, with a few families Zeal keeps from zebrad's page. `fake-zebrad` serves it
   with `FAKE_ZEBRAD_IMPL=zakura`. Replace it with a captured page once a Zakura node runs
   in Zeal.
