@@ -225,8 +225,9 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
   architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB, with
   10 minutes for all of the release's files; its sha256 must be the signed one. Only the
-  program is extracted, and it must answer `--version` with the tag's version (one that
-  does not run on this computer is Unsupported, one too slow to answer Failed). Zeal writes
+  program is extracted, and it must answer `--version` with the tag's version, alone or
+  followed by a `-` or `+` suffix, so 1.9.10 is not taken for v1.9.1 (one that does not run
+  on this computer is Unsupported, one too slow to answer Failed). Zeal writes
   `verified.json` beside it, syncs both and the folder to disk, and renames the folder to
   `programs/<kind>/<tag>/`, so a power cut leaves a whole release or a temporary folder. A
   failure removes the temporary folder, and Zeal removes any a crash left when it starts.

@@ -1009,6 +1009,14 @@ async fn request(client: &Client, url: String) -> Result<Response, ReleaseError>
     response.error_for_status().map_err(failed)
 }
 
+/// Whether `version`, a program's answer, is `ver` itself, or `ver` with a prerelease suffix
+/// (`-`) or build metadata (`+`).
+fn names_version(version: &str, ver: &str) -> bool {
+    version
+        .strip_prefix(ver)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['+', '-']))
+}
+
 /// `program`'s `--version`, in the environment `kind`'s nodes get, must name `tag`'s version.
 /// Its archive matched the signed checksum, so only a program that answers as another program
 /// or version is rejected. One that does not run here (a newer C library, a CPU it was not
@@ -1018,7 +1026,7 @@ async fn check_version(kind: NodeKind, tag: &str, program: &Path) -> Result<(), 
     let ver = tag.strip_prefix('v').unwrap_or(tag);
     let asked = impls::ask_version(impls::of(kind), program);
     match tokio::time::timeout(impls::VERSION_LIMIT, asked).await {
-        Ok(Ok(version)) if version.contains(ver) => Ok(()),
+        Ok(Ok(version)) if names_version(&version, ver) => Ok(()),
         Ok(Ok(version)) => Err(ReleaseError::Rejected(format!(
             "its program is version {version}, not {ver}"
         ))),
@@ -1031,5 +1039,22 @@ async fn check_version(kind: NodeKind, tag: &str, program: &Path) -> Result<(), 
         Err(_) => Err(ReleaseError::Failed(
             "its program did not answer --version in time".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names_version;
+
+    /// M4 review: `--version` was a substring test, so for v1.9.1 a program answering 1.9.10
+    /// or 11.9.1 passed.
+    #[test]
+    fn a_program_must_answer_the_tags_version_itself() {
+        for version in ["1.9.1", "1.9.1+abc123", "1.9.1-rc.1"] {
+            assert!(names_version(version, "1.9.1"), "{version}");
+        }
+        for version in ["1.9.10", "11.9.1", "1.9.1.2", "v1.9.1", ""] {
+            assert!(!names_version(version, "1.9.1"), "{version}");
+        }
     }
 }
