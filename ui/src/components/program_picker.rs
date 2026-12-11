@@ -181,8 +181,7 @@ impl ProgramChoice {
         }
     }
 
-    /// One read of [`read_releases`](Self::read_releases), the read `mine`. With no tag picked,
-    /// it picks the newest release a node can take.
+    /// One read of [`read_releases`](Self::read_releases), the read `mine`.
     fn poll_releases(
         self,
         kind: NodeKind,
@@ -194,25 +193,37 @@ impl ProgramChoice {
             let Ok(list) = api::list_releases(kind).await else {
                 return;
             };
-            if reads.try_get_value() != Some(mine) {
-                return;
-            }
-            if self.tag.with_untracked(String::is_empty)
-                && let Some(newest) =
-                    (list.iter()).find(|release| release.in_window && runnable(&release.state))
-            {
-                self.tag.set(newest.tag.clone());
-            }
-            let downloading = (list.iter())
-                .any(|release| matches!(release.state, ReleaseState::Downloading { .. }));
-            self.releases.set(list);
-            if downloading || fetching.try_get_untracked() == Some(true) {
+            if self.take_releases(list, fetching, reads, mine) {
                 set_timeout(
                     move || self.poll_releases(kind, fetching, reads, mine),
                     POLL,
                 );
             }
         });
+    }
+
+    /// Takes the `list` that the read `mine` gave. With no tag picked, it picks the newest
+    /// release a node can take. Whether to read again.
+    fn take_releases(
+        self,
+        list: Vec<ReleaseInfo>,
+        fetching: RwSignal<bool>,
+        reads: StoredValue<u64>,
+        mine: u64,
+    ) -> bool {
+        if reads.try_get_value() != Some(mine) {
+            return false;
+        }
+        if self.tag.with_untracked(String::is_empty)
+            && let Some(newest) =
+                (list.iter()).find(|release| release.in_window && runnable(&release.state))
+        {
+            self.tag.set(newest.tag.clone());
+        }
+        let downloading =
+            (list.iter()).any(|release| matches!(release.state, ReleaseState::Downloading { .. }));
+        self.releases.set(list);
+        downloading || fetching.try_get_untracked() == Some(true)
     }
 }
 
