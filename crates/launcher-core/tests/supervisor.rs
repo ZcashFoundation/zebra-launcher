@@ -647,9 +647,12 @@ async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
         ("crash-on-stop", 3, ExitClass::Crash),
     ] {
         let mut fx = fixture(mode);
-        // The graceful path, and a grace period that ends inside the 2 s hold.
+        // The graceful path, and a grace period that ends inside the 2 s hold. The hold begins
+        // at the exit, after the stop, so a grace under 2 s ends inside it whenever zebrad
+        // exits within the grace: 1.8 s gives a loaded runner that long to stop it.
         fx.config.command.shutdown_on_stdin_close = true;
-        fx.config.stop_grace = Duration::from_secs(1);
+        let grace = supervisor::FINAL_READING_WAIT - Duration::from_millis(200);
+        fx.config.stop_grace = grace;
         let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
         fx.config.final_readings = Some(finals);
         let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
@@ -665,7 +668,7 @@ async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
         within(stop).await.expect("the stop task").expect("stop");
         let took = asked.elapsed();
         assert!(
-            took >= Duration::from_millis(1800),
+            took >= grace,
             "{mode}: the stop took {took:?}, so its grace period did not end during the hold"
         );
         drop(request);
