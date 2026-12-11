@@ -362,35 +362,49 @@ async fn a_program_that_cannot_run_here_is_unsupported_and_one_of_another_versio
     }
 }
 
-#[tokio::test]
-async fn a_failed_download_is_retried_after_5_then_30_minutes() {
-    // A port nothing listens on any more.
+#[tokio::test(start_paused = true)]
+async fn a_failed_download_is_tried_again_by_itself_after_5_then_30_minutes() {
+    // A port nothing listens on any more, so each try fails at once.
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port");
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(config(root.path(), addr));
+    // The clock is paused: waiting an hour takes no time.
+    let hour = Duration::from_secs(60 * 60);
+    let retry_at = |state: &ReleaseState| match state {
+        ReleaseState::Failed { retry_at, .. } => *retry_at,
+        _ => None,
+    };
 
-    for wait in [5 * 60, 30 * 60] {
-        let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
-        assert!(
-            matches!(fetched, Err(ReleaseError::Failed(_))),
-            "{fetched:?}"
-        );
-        let state = release(&handle, TAG).expect("listed").state;
-        let ReleaseState::Failed {
-            retry_at: Some(retry_at),
-            ..
-        } = state
-        else {
-            panic!("{state:?}");
-        };
-        let expected = now() + wait;
-        assert!(
-            retry_at.abs_diff(expected) <= 5,
-            "{retry_at} for {expected}"
-        );
-    }
+    let fetched = tokio::time::timeout(hour, handle.fetch(NodeKind::Zakura, TAG)).await;
+    let fetched = fetched.expect("answered");
+    assert!(
+        matches!(fetched, Err(ReleaseError::Failed(_))),
+        "{fetched:?}"
+    );
+    let failed = tokio::time::Instant::now();
+    let first = retry_at(&release(&handle, TAG).expect("listed").state);
+    let first = first.expect("failed with a retry");
+    assert!(first.abs_diff(now() + 5 * 60) <= 5, "{first}");
+
+    // Nothing asks again: the task tries by itself once 5 minutes have passed, fails again,
+    // and is due 30 minutes later.
+    let mut watch = handle.watch();
+    let retried = watch.wait_for(|all| {
+        let state = all
+            .iter()
+            .find(|release| release.tag == TAG)
+            .map(|r| &r.state);
+        state
+            .and_then(retry_at)
+            .is_some_and(|at| at.abs_diff(now() + 30 * 60) <= 5)
+    });
+    let retried = tokio::time::timeout(hour, retried).await;
+    retried.expect("tried again").expect("the task runs");
+    let waited = failed.elapsed();
+    let window = Duration::from_secs(5 * 60)..Duration::from_secs(6 * 60);
+    assert!(window.contains(&waited), "tried again after {waited:?}");
 }
 
 #[tokio::test]
