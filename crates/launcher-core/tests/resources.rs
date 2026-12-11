@@ -184,7 +184,13 @@ async fn a_busy_thread_shows_as_cpu() {
         );
     }
     assert!(sample.descriptors.unwrap_or(0) > 0);
-    assert!(busiest > 0.3, "some interval was busy: {busiest}");
+    // The rates, weighted by their intervals, average `cpu_secs / run_secs` over the run, so
+    // the busiest is at least that. Half of it leaves room for a sample the watch skipped.
+    let average = sample.cpu_secs / sample.run_secs;
+    assert!(
+        busiest >= average / 2.0,
+        "some interval was busy: {busiest}, against {average} on average"
+    );
     live.stop().await;
 }
 
@@ -283,16 +289,19 @@ async fn a_child_in_a_session_of_its_own_is_a_member() {
     live.stop().await;
 }
 
+/// The child starts 300 ms after `Starting zebrad` and is reaped once it has used 100 ms of
+/// CPU time: after the spawn's reading, and well before the hub's first tick, 3 s after the
+/// hub started, even on a loaded computer where the spin takes several times as long.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_between_two_samples_is_counted_but_never_listed() {
-    let mut live = Live::start(&[("FAKE_ZEBRAD_CHILD", "short")], Duration::from_secs(1)).await;
+    let mut live = Live::start(&[("FAKE_ZEBRAD_CHILD", "short")], Duration::from_secs(3)).await;
     let mut most = 0;
     let sample = live
         .until(
             LIMIT,
-            "three seconds of samples",
+            "the first tick's sample",
             |sample| most = most.max(tree(sample).len()),
-            |sample| sample.run_secs >= 3.0,
+            |sample| sample.run_secs >= 2.0,
         )
         .await;
     assert_eq!(most, 1, "the child lived between two samples");

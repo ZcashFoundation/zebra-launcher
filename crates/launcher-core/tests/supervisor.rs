@@ -722,7 +722,8 @@ fn proc_state(pid: u32) -> Option<char> {
 /// A hub that never answers holds the exit for at most 2 s. The exit waiter is a task of its
 /// own, which does not inherit the actor's span: it runs in the node's, so its line about the
 /// hub that never answered names the node, as the actor's lines do (bugs-deferred rows 21 and
-/// 22).
+/// 22). zebrad exits on the test's SIGTERM, so the hold is measured from a moment before its
+/// 2 s began.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
@@ -745,10 +746,6 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
     // it out. With a second dispatcher, idle, it asks every one registered.
     let _second = tracing::Dispatch::new(tracing_subscriber::registry());
     let mut fx = fixture("ok");
-    fx.config
-        .command
-        .env
-        .push(("FAKE_ZEBRAD_EXIT_AFTER_MS".into(), "1500".into()));
     let (finals, mut requests) = FinalReadings::channel();
     fx.config.final_readings = Some(finals);
     let (_spec, spec) = tokio::sync::watch::channel(NodeSpec::first(Network::Mainnet));
@@ -762,6 +759,16 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
         .as_ref()
         .expect("the run's probe")
         .run;
+    // zebrad handles SIGTERM only from just after `Starting zebrad`: signal it once it runs.
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    while !contains(&sub.history, "estimated progress to chain tip") {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    // Before the exit, so before the exit waiter's 2 s begin.
+    let signalled = std::time::Instant::now();
+    let zebrad = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(zebrad, nix::sys::signal::Signal::SIGTERM).expect("signal zebrad");
 
     // Kept and never answered.
     let request = within(requests.recv()).await.expect("the final request");
@@ -776,10 +783,16 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
     );
 
     let status = wait_status(&handle, LIMIT, "the exit", |s| s.last_exit.is_some()).await;
+    // A timer never fires early, so the whole 2 s lie between the signal and the exit.
+    let held = signalled.elapsed();
+    assert!(
+        held >= supervisor::FINAL_READING_WAIT,
+        "held {held:?} from the signal"
+    );
     let held = asked.elapsed();
     assert!(
-        held >= Duration::from_millis(1800) && held < Duration::from_millis(3500),
-        "held {held:?}"
+        held < Duration::from_millis(3500),
+        "held {held:?} from the request"
     );
     assert_eq!(proc_state(pid), None, "reaped");
     let exit = status.last_exit.expect("exit recorded");
@@ -808,9 +821,12 @@ async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
         ("crash-on-stop", 3, ExitClass::Crash),
     ] {
         let mut fx = fixture(mode);
-        // The graceful path, and a grace period that ends inside the 2 s hold.
+        // The graceful path, and a grace period that ends inside the 2 s hold. The hold begins
+        // at the exit, after the stop, so a grace under 2 s ends inside it whenever zebrad
+        // exits within the grace: 1.8 s gives a loaded runner that long to stop it.
         fx.config.command.shutdown_on_stdin_close = true;
-        fx.config.stop_grace = Duration::from_secs(1);
+        let grace = supervisor::FINAL_READING_WAIT - Duration::from_millis(200);
+        fx.config.stop_grace = grace;
         let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
         fx.config.final_readings = Some(finals);
         let handle = fx.spawn();
@@ -826,7 +842,7 @@ async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
         within(stop).await.expect("the stop task").expect("stop");
         let took = asked.elapsed();
         assert!(
-            took >= Duration::from_millis(1800),
+            took >= grace,
             "{mode}: the stop took {took:?}, so its grace period did not end during the hold"
         );
         drop(request);

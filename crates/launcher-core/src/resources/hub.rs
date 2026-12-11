@@ -1138,19 +1138,32 @@ mod tests {
             steady(n, request)
         });
         let hub = nodes_only(reader.clone(), Duration::from_millis(5));
+        let first = Instant::now();
         let _nodes = [
             track(&hub, "zebrad-mainnet", 100, 1),
             track(&hub, "zebrad-testnet", 200, 1),
         ];
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Six trees: each node's first read alone, then two ticks over both, while dozens of
+        // 5 ms ticks went by.
+        tokio::time::timeout(LIMIT, async {
+            while reader.answered.load(Ordering::SeqCst) < 6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the hub reads both nodes on every tick, so six trees come well within LIMIT");
         let answered = reader.answered.load(Ordering::SeqCst);
+        let took = first.elapsed();
         assert_eq!(
             reader.most_in_flight.load(Ordering::SeqCst),
             1,
             "one read at a time"
         );
-        // 40 ms per tree: at most 10 trees in 400 ms, whatever the 5 ms ticks asked.
-        assert!((3..=11).contains(&answered), "{answered} trees read");
+        // One tree at a time, each 40 ms or more, so each starts 40 ms or more after the one
+        // before it: in `took`, whatever the 5 ms ticks asked, `took / 40 ms` trees after the
+        // first. A slow runner only makes `took` longer.
+        let most = 1 + took.as_millis() / 40;
+        assert!(u128::from(answered) <= most, "{answered} trees in {took:?}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -1162,12 +1162,16 @@ async fn counted(fake: &Fake, what: &str, enough: impl Fn(&dyn Fn(&str) -> u64) 
 
 /// A node starting with an RPC address is asked its tip at the starting cadence for the
 /// starting time, and at the tip's cadence after it.
+///
+/// The starting cadence asks at most 20 times in its 2 s, one call every 100 ms, and the
+/// hourly cadence once. The test asks for at least 5, so a runner may take up to 500 ms per
+/// call, five times the cadence, without failing it.
 #[tokio::test]
 async fn a_starting_node_is_asked_its_tip_more_often_at_first() {
     let fake = spawn_fake().await;
     let cadence = Cadence {
         starting: Duration::from_millis(100),
-        starting_for: Duration::from_secs(1),
+        starting_for: Duration::from_secs(2),
         ..Cadence::uniform(Duration::from_secs(3600))
     };
     let (status_tx, status_rx) = watch::channel(Status::default());
@@ -1180,7 +1184,9 @@ async fn a_starting_node_is_asked_its_tip_more_often_at_first() {
         s.rpc_addr = Some(fake.addr);
     });
     wait_for(&mut stats, "stats while starting", Option::is_some).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The starting time began before the first tip's answer, so it is over by then, and its
+    // last call has had a second to reach the fake.
+    tokio::time::sleep(cadence.starting_for + Duration::from_secs(1)).await;
     // Each end-of-support check reads the heights once more, apart from the tip's polls.
     let tips = |counts: Value| {
         let count = |method: &str| counts[method].as_u64().expect("a count");
@@ -1188,8 +1194,8 @@ async fn a_starting_node_is_asked_its_tip_more_often_at_first() {
     };
     let early = tips(call_counts(&fake).await);
     assert!(
-        (5..=12).contains(&early),
-        "{early} tips in the first second"
+        (5..=20).contains(&early),
+        "{early} tips in the first two seconds"
     );
     assert_eq!(call_counts(&fake).await["getinfo"], 1);
     tokio::time::sleep(Duration::from_millis(600)).await;

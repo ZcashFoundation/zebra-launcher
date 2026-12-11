@@ -58,13 +58,13 @@
 //!
 //! | variable | effect |
 //! |---|---|
-//! | `FAKE_ZEBRAD_BURN_MS=1500` | one thread spins for that long |
+//! | `FAKE_ZEBRAD_BURN_MS=1500` | one thread spins until it has used that much CPU time |
 //! | `FAKE_ZEBRAD_ALLOC_MB=128` | allocates that much, touches every page, and holds it until exit |
 //! | `FAKE_ZEBRAD_WRITE_MB=32` | writes that much to a file next to the `-c` config, then `sync_all`, then removes the file |
-//! | `FAKE_ZEBRAD_CHILD=busy` | starts a `fake-zebrad child` that spins 500 ms and lives 10 s, and waits for it |
+//! | `FAKE_ZEBRAD_CHILD=busy` | starts a `fake-zebrad child` that spins 500 ms of CPU time and lives 10 s, and waits for it |
 //! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like a daemon's helper |
-//! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms and exits, waited for at once |
-//! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms and exits; the fake reaps it 15 s later |
+//! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms of CPU time and exits, waited for at once |
+//! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms of CPU time and exits; the fake reaps it 15 s later |
 //! | `FAKE_ZEBRAD_EXIT_AFTER_MS=300` | exits 0 that long after `Starting zebrad`, once the burn and the write are done |
 //!
 //! The children's stdio is null, so they never hold the supervisor's pipes.
@@ -699,13 +699,77 @@ fn start_resource_modes(config: Option<&Path>) -> Load {
     Load { memory, burn }
 }
 
-/// Keeps one CPU busy for `duration`.
+/// Keeps one CPU busy until this thread has used `duration` of CPU time, so a loaded computer
+/// makes the spin last longer, never use less. Where the thread's CPU time cannot be read it
+/// spins for `duration` of wall time. It stops after 10 times `duration` of wall time all the
+/// same, so a starved spin still ends.
 fn spin_for(duration: Duration) {
-    let end = Instant::now() + duration;
+    let started = Instant::now();
+    let cap = duration.saturating_mul(10);
+    let cpu_at_start = thread_cpu_time();
     let mut x = 1u64;
-    while Instant::now() < end {
-        x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+    loop {
+        let wall = started.elapsed();
+        let used = match (cpu_at_start, thread_cpu_time()) {
+            (Some(start), Some(now)) => now.saturating_sub(start),
+            _ => wall,
+        };
+        if used >= duration || wall >= cap {
+            return;
+        }
+        // A few microseconds of work between two reads of the clock.
+        for _ in 0..1_000 {
+            x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+        }
     }
+}
+
+/// The CPU time the calling thread has used.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn thread_cpu_time() -> Option<Duration> {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
+        .ok()
+        .map(Duration::from)
+}
+
+/// The CPU time the calling thread has used: its kernel plus user time.
+#[cfg(windows)]
+fn thread_cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentThread, GetThreadTimes},
+    };
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread and needs no closing,
+    // and the four FILETIMEs are writable for the duration of the call.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    // FILETIME durations are in 100 ns units.
+    let units =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (ok != 0).then(|| {
+        Duration::from_nanos(
+            units(kernel)
+                .saturating_add(units(user))
+                .saturating_mul(100),
+        )
+    })
+}
+
+/// The CPU time the calling thread has used: not read here, so the spin keeps wall time.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
 }
 
 /// Writes `megabytes` MiB to `path`, syncs them to the disk and removes the file: the bytes

@@ -1085,8 +1085,10 @@ mod tests {
         )
         .expect("spawn");
         let lines = |n: usize| -> String { (0..n).map(|i| format!("line {i}\n")).collect() };
-        // Ten lines a second for 2.4 s: the queue is never empty for long.
-        let mut last = Instant::now();
+        // Ten lines a second for 2.4 s, or longer where sleeps overshoot (as
+        // on macOS runners): the queue is never empty for long.
+        let first = Instant::now();
+        let mut last = first;
         for i in 0..25 {
             if i > 0 {
                 thread::sleep(Duration::from_millis(100));
@@ -1100,14 +1102,25 @@ mod tests {
             "the first second's lines are on disk: {content:?}"
         );
         read_until(&config.path, &lines(25));
-        let waited = last.elapsed();
+        let done = Instant::now();
+        let waited = done.duration_since(last);
         assert!(
             waited <= FLUSH_EVERY + Duration::from_millis(500),
             "the last line waited {waited:?}"
         );
-        // At once for the first line, then a second apart: at 0, 1, 2 and 3 s.
+        // One write a flush, as 25 short lines neither fill the buffer nor
+        // rotate the file: at once for the first line, then at least a second
+        // apart, and all before the file held every line. At 0, 1, 2 and 3 s
+        // when the sleeps keep time, so 4 writes; more only if the lines took
+        // longer.
+        let took = done.duration_since(first);
+        let most = 1 + usize::try_from(took.as_secs())
+            .expect("the test runs for seconds, which fit in a usize");
         let writes = writes.load(Ordering::Relaxed);
-        assert!(writes <= 4, "25 lines over 2.4 s took {writes} writes");
+        assert!(
+            writes <= most,
+            "25 lines took {took:?} to reach the file, in {writes} writes (at most {most})"
+        );
         drop(writer);
     }
 
