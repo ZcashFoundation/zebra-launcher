@@ -591,12 +591,6 @@ fn one_node_is_no_herd_and_one_at_the_tip_checks_alone() {
     let view = herd.run(15);
     assert_eq!(view.state, HerdState::Off);
     assert!(view.headline.is_empty());
-    // A service beside it changes nothing: it has no vote.
-    let mut with_zaino = Harness::new(Network::Mainnet, 2, H);
-    with_zaino.nodes[1].kind = NodeKind::Zaino;
-    let view = with_zaino.run(15);
-    assert_eq!(view.state, HerdState::Off);
-    assert_eq!(view.nodes.len(), 1, "a service is not in the herd");
     // A second witness catching up: one node checks the chain.
     let mut syncing = Harness::new(Network::Mainnet, 2, H);
     syncing.chain.put(&id(1), 0, 2_000_000);
@@ -1493,24 +1487,6 @@ fn the_nodes_order_does_not_matter() {
     for index in 0..4 {
         assert_eq!(relation(&forward, index), relation(&reversed, index));
     }
-}
-
-#[test]
-fn observers_and_validators_are_shown_but_not_counted() {
-    let mut herd = Harness::new(Network::Mainnet, 3, H);
-    herd.nodes[2].kind = NodeKind::Zcashd;
-    let view = herd.run(15);
-    assert_eq!(
-        relation(&view, 2),
-        Relation::Excluded {
-            why: ExcludedWhy::NotCounted
-        }
-    );
-    assert_eq!(view.state, HerdState::Agreed);
-    assert_eq!(
-        view.headline,
-        "Your 2 Mainnet nodes agree on block 3,551,204"
-    );
 }
 
 #[test]

@@ -409,7 +409,6 @@ pub fn placeholder() -> NodeInfo {
         name: NodeInfo::default_name(kind, network),
         kind,
         network,
-        depends_on: None,
         data_dir: String::new(),
         own_folder: None,
         ports: kind.default_ports(network),

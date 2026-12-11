@@ -1,9 +1,8 @@
 //! The overview of a launcher that runs several nodes (docs/MULTI-NODE.md): a card per node with
-//! its state and actions, what the nodes use of each other, their ports and their data
-//! folders. The sidebar opens it; with a single node the shell shows that node's dashboard
-//! instead.
+//! its state and actions, their ports and their data folders. The sidebar opens it; with a
+//! single node the shell shows that node's dashboard instead.
 
-use launcher_types::{NodeInfo, NodeKind, NodeRole, PortRole};
+use launcher_types::{NodeInfo, NodeKind, PortRole};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -32,17 +31,6 @@ pub fn herd_line(phases: &[launcher_types::Phase]) -> String {
         parts.push(format!("{stopped} stopped"));
     }
     parts.join(" · ")
-}
-
-/// Start every stopped node, the nodes others use first; stop every running one, the users
-/// first, so a service never loses its node under it.
-fn order_for(nodes: &[NodeState], starting: bool) -> Vec<NodeState> {
-    let mut ordered: Vec<NodeState> = nodes.to_vec();
-    ordered.sort_by_key(|node| node.info.with_untracked(|info| info.depends_on.is_some()));
-    if !starting {
-        ordered.reverse();
-    }
-    ordered
 }
 
 /// Starts (`starting`) or stops `nodes` one after the other through `act`, the node's start or
@@ -85,7 +73,7 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
         format!("{} · {}", state.network.get().as_str(), herd_line(&phases))
     };
     let run_all = move |starting: bool| {
-        let nodes = order_for(&untrack(|| state.scoped_nodes()), starting);
+        let nodes = untrack(|| state.scoped_nodes());
         let act = move |node: NodeState| async move {
             if starting {
                 node.start().await
@@ -180,62 +168,19 @@ fn NodeCard(node: NodeState) -> impl IntoView {
     let state = AppState::get();
     let summary = Memo::new(move |_| {
         let now = state.now.get();
-        let kind = node.info.with(|info| info.kind);
         node.status.with(|status| {
             node.stats
-                .with(|stats| summarize(kind, status, stats.as_ref(), now))
+                .with(|stats| summarize(status, stats.as_ref(), now))
         })
     });
     let facts = move || {
-        let info = node.info.get();
-        let uses = info.depends_on.as_ref().map(|used| {
-            let name = state.nodes.with(|nodes| {
-                nodes
-                    .iter()
-                    .find(|other| other.info.with(|other| &other.id == used))
-                    .map(|other| other.info.with(|other| other.name.clone()))
-            });
-            // The zcashd compatibility build follows its node's chain; services read theirs.
-            let verb = if info.kind == NodeKind::Zcashd {
-                "follows"
-            } else {
-                "reads"
-            };
-            format!("{verb} {}", name.unwrap_or_else(|| used.to_string()))
-        });
         let running = node.status.with(|status| status.phase.is_active());
-        let numbers = node.stats.with(|stats| {
+        node.stats.with(|stats| {
             stats
                 .as_ref()
                 .filter(|_| running)
-                .map(|stats| match info.kind.role() {
-                    NodeRole::FullNode => {
-                        format!("{} peers · height {}", stats.peers, thousands(stats.height))
-                    }
-                    NodeRole::Indexer => format!("indexed to {}", thousands(stats.height)),
-                    _ => String::new(),
-                })
-        });
-        [uses, numbers.filter(|text| !text.is_empty())]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ")
-    };
-    let used_by = move || {
-        let id = node.info.with(|info| info.id.clone());
-        let users: Vec<String> = state.nodes.with(|nodes| {
-            nodes
-                .iter()
-                .filter(|other| {
-                    other
-                        .info
-                        .with(|other| other.depends_on.as_ref() == Some(&id))
-                })
-                .map(|other| other.info.with(|other| other.name.clone()))
-                .collect()
-        });
-        (!users.is_empty()).then(|| format!("used by {}", users.join(", ")))
+                .map(|stats| format!("{} peers · height {}", stats.peers, thousands(stats.height)))
+        })
     };
     let open = move |_| {
         state.selected.set(node);
@@ -315,7 +260,6 @@ fn NodeCard(node: NodeState) -> impl IntoView {
                     })
             }}
             <p class="muted node-card-facts">{facts}</p>
-            {move || used_by().map(|text| view! { <p class="muted node-card-facts">{text}</p> })}
             <div class="buttons node-card-actions">
                 <button type="button" on:click=open>"Open"</button>
                 <button
@@ -337,12 +281,7 @@ fn NodeCard(node: NodeState) -> impl IntoView {
 #[component]
 fn PortsTable() -> impl IntoView {
     let state = AppState::get();
-    let roles = [
-        PortRole::P2p,
-        PortRole::Rpc,
-        PortRole::Metrics,
-        PortRole::Grpc,
-    ];
+    let roles = [PortRole::P2p, PortRole::Rpc, PortRole::Metrics];
     let port_of = |info: &NodeInfo, role: PortRole| {
         info.ports
             .iter()

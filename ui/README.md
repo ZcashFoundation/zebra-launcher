@@ -135,13 +135,12 @@ hidden.
   then says what ran short: with `?lowdisk` the free space, and with `?lowmem` (or
   `=restart`) the memory, as the system kills zebrad with signal 9 instead of a panic (on
   Windows, and with `?lowmem=commit`, the commit charge);
-- several nodes: `?herd` adds five nodes beside the mock's Stable zebrad: on Mainnet, Zakura
-  catching up from a snapshot, Zaino reading the Mainnet Zebra, and the zcashd compatibility
-  build, stopped; on Testnet, a **Nightly Zebra** and a pruned Zakura at the tip. This makes
-  the Testnet warning tone and the nightly channel warning visible together. The window shows
+- several nodes: `?herd` adds three nodes beside the mock's Stable zebrad: on Mainnet, Zakura
+  catching up from a snapshot; on Testnet, a **Nightly Zebra** and a pruned Zakura at the
+  tip. This makes the Testnet warning tone and the nightly channel warning visible together. The window shows
   the sidebar with its Mainnet and Testnet tabs, the overview with a card per node of the
   chosen network, each node's pages and the add-node dialog. The dialog offers Zebra on either
-  network and a Stable, Beta or Nightly channel where available (the other kinds show as coming
+  network and a Stable, Beta or Nightly channel where available (Zakura shows as coming
   later). Stable is recommended; Beta and Nightly show their version, short commit, pin date and
   warning. When Beta is not semver-newer than Stable, it remains visible but disabled as
   unavailable without blocking the other channels. Add creates one more
@@ -159,9 +158,7 @@ hidden.
   list and the error banner names what stayed. Every node has a Resources card of its own,
   sampled every 5 s while it has a pid: Zebra · Testnet uses 0.15 cores and 1.9 GiB, the
   pruned Zakura · Testnet 0.1 cores and 1.2 GiB, Zakura · Mainnet 3.2 cores and 4.4 GiB while
-  it catches up, Zaino 0.3 cores and 650 MiB, and zcashd, stopped, has no card until it is
-  started (0.2 cores, 2.4 GiB); a zebrad the dialog adds uses what the mock's zebrad does at
-  the tip. With `?herd` the computer has 16 CPUs and 32 GiB, and its figures count every
+  it catches up; a zebrad the dialog adds uses what the mock's zebrad does at the tip. With `?herd` the computer has 16 CPUs and 32 GiB, and its figures count every
   node. The real backend has the same API and rules; there every node is a zebrad for now.
 - the herd's agreement (docs/HERD.md): with two or more running nodes with a vote on the
   network shown, the overview starts with one sentence about it ("Your 3 Mainnet nodes agree

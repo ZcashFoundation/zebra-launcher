@@ -74,9 +74,6 @@ pub struct NodeSpec {
     /// How long a requested stop may take before it is killed, in seconds.
     #[serde(default = "stop_grace_default")]
     pub stop_grace_secs: u64,
-    /// For a service, the node it uses. Always `None` so far.
-    #[serde(default)]
-    pub depends_on: Option<NodeId>,
     pub layout: NodeLayout,
     /// Who sets `network.cache_dir`.
     #[serde(default)]
@@ -107,7 +104,6 @@ impl NodeSpec {
             ports: kind.default_ports(network),
             autostart: true,
             stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
-            depends_on: None,
             layout: NodeLayout::Launcher,
             peer_cache: PeerCache::Own,
         }
@@ -178,7 +174,6 @@ impl NodeSpec {
             name: self.name.clone(),
             kind: self.kind,
             network: self.network,
-            depends_on: self.depends_on.clone(),
             data_dir: self.data_dir(launcher).display().to_string(),
             own_folder: (self.layout == NodeLayout::Folder)
                 .then(|| self.paths(launcher).data_dir().display().to_string()),
@@ -493,7 +488,6 @@ pub fn plan_new_node(
         ports,
         autostart: draft.autostart,
         stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
-        depends_on: None,
         layout: NodeLayout::Folder,
         peer_cache: PeerCache::Own,
     };

@@ -38,10 +38,9 @@ pub fn HerdHeader() -> impl IntoView {
     let summary = Memo::new(move |_| {
         let now = state.now.get();
         let node = state.node();
-        let kind = node.info.with(|info| info.kind);
         node.status.with(|status| {
             node.stats
-                .with(|stats| summarize(kind, status, stats.as_ref(), now))
+                .with(|stats| summarize(status, stats.as_ref(), now))
         })
     });
     let version = move || {
@@ -151,10 +150,6 @@ mod tests {
         );
         assert_eq!(
             node_tabs(NodeKind::Zakura),
-            [Tab::Dashboard, Tab::Logs, Tab::NodeSettings]
-        );
-        assert_eq!(
-            node_tabs(NodeKind::Zaino),
             [Tab::Dashboard, Tab::Logs, Tab::NodeSettings]
         );
     }

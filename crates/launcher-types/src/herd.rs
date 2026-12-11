@@ -19,18 +19,18 @@ pub struct BlockRef {
     pub hash: String,
 }
 
-/// Whether a node counts when Zeal says "k of n agree".
+/// Whether a node counts when Zeal says "k of n agree". Every kind Zeal runs is a witness;
+/// the herd still handles the other votes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Vote {
     /// Its own peers and its own validation: zebrad on any channel, Zakura. Counts.
     Witness,
-    /// Its own consensus code, but it hears only the node it follows (the zcashd
-    /// compatibility build): shown, never counted.
+    /// Its own consensus code, but it hears only the node it follows: shown, never counted.
     Validator,
     /// Shown, never counted: a node Zeal cannot rely on alone.
     Observer,
-    /// Not a full node: Zaino, Zallet.
+    /// Not a full node.
     None,
 }
 
@@ -42,9 +42,6 @@ pub enum Vote {
 pub enum Family {
     Zebra { channel: ZebradChannel },
     Zakura,
-    Zcashd,
-    Zebend,
-    Other,
 }
 
 impl Family {
@@ -55,9 +52,6 @@ impl Family {
             Family::Zebra { channel } if channels => format!("Zebra {}", channel.label()),
             Family::Zebra { .. } => "Zebra".to_owned(),
             Family::Zakura => "Zakura".to_owned(),
-            Family::Zcashd => "zcashd".to_owned(),
-            Family::Zebend => "Zebend".to_owned(),
-            Family::Other => "another implementation".to_owned(),
         }
     }
 }

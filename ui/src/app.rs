@@ -1448,7 +1448,7 @@ mod tests {
 
     #[test]
     fn a_page_shown_again_keeps_its_clock_until_its_tick_lands() {
-        use launcher_types::{NodeKind, Phase, Status};
+        use launcher_types::{Phase, Status};
 
         use crate::node_summary::{Tone, summarize};
 
@@ -1479,8 +1479,7 @@ mod tests {
             let page = |hidden: bool, at: SystemTime| clock.page(hidden, at);
             // A syncing node's line in the sidebar, at the clock's time.
             let summary = |stats: &NodeStats| {
-                let summary =
-                    summarize(NodeKind::Zebrad, &running, Some(stats), now.get_untracked());
+                let summary = summarize(&running, Some(stats), now.get_untracked());
                 (summary.tone, summary.text)
             };
             let syncing = (Tone::Busy, "Syncing 50.0 %".to_owned());

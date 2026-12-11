@@ -463,7 +463,6 @@ mod tests {
             name: "Zebra · Testnet".into(),
             kind: NodeKind::Zebrad,
             network: Network::Testnet,
-            depends_on: None,
             data_dir: "/data/nodes/zebrad-testnet".into(),
             own_folder: Some("/data/nodes/zebrad-testnet".into()),
             ports: NodeKind::Zebrad.default_ports(Network::Testnet),

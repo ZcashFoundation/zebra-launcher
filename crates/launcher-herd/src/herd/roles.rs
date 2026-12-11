@@ -7,15 +7,10 @@ use launcher_types::{
 };
 
 /// Whether a node of `kind` counts when Zeal says "k of n agree": zebrad (on any channel) and
-/// Zakura have their own peers and validation; the zcashd compatibility build validates but
-/// hears only its node; Zebend and a generic node are not relied on alone; services hold no
-/// chain.
+/// Zakura have their own peers and validation, so both count.
 pub fn vote(kind: NodeKind) -> Vote {
     match kind {
         NodeKind::Zebrad | NodeKind::Zakura => Vote::Witness,
-        NodeKind::Zcashd => Vote::Validator,
-        NodeKind::Zebend | NodeKind::Generic => Vote::Observer,
-        NodeKind::Zaino | NodeKind::Zallet => Vote::None,
     }
 }
 
@@ -26,9 +21,6 @@ pub fn family(kind: NodeKind, program: NodeProgram) -> Family {
             channel: program.channel(),
         },
         NodeKind::Zakura => Family::Zakura,
-        NodeKind::Zcashd => Family::Zcashd,
-        NodeKind::Zebend => Family::Zebend,
-        NodeKind::Zaino | NodeKind::Zallet | NodeKind::Generic => Family::Other,
     }
 }
 
@@ -59,9 +51,6 @@ mod tests {
             "channels are families of their own"
         );
         assert_eq!(vote(NodeKind::Zakura), Vote::Witness);
-        assert_eq!(vote(NodeKind::Zcashd), Vote::Validator);
-        assert_eq!(vote(NodeKind::Zebend), Vote::Observer);
-        assert_eq!(vote(NodeKind::Zaino), Vote::None);
         assert_eq!(
             family(NodeKind::Zakura, NodeProgram::Bundled),
             Family::Zakura

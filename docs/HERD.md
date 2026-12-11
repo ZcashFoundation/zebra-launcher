@@ -160,27 +160,28 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
 
 ### What a node carries besides its kind
 
-`NodeKind::role()` (`FullNode`, `Indexer`, `Wallet`, `Custom`, in
-`crates/launcher-types/src/nodes.rs`) stays the coarse category the UI already uses. The
-herd adds:
+Zeal runs two kinds, zebrad and Zakura, and both are full nodes (decided 2026-12-08,
+[MULTI-NODE.md](MULTI-NODE.md)). The zcashd compatibility build, Zebend, Zaino, Zallet and
+a generic node are not run, so the rows and votes below that named them are gone. The herd
+adds:
 
 - **Storage**, stored in the node spec for full nodes: `Archive` or
   `Pruned { tx_retention }`. One kind can be either (Zakura), so it can't come from the kind.
-- **Role**, derived from the kind and the storage, never stored: archive, pruned, seeder,
-  service or wallet. Deriving it means no spec can say "pruned zebrad".
+- **Role**, derived from the kind and the storage, never stored: archive, pruned or
+  seeder. Deriving it means no spec can say "pruned zebrad".
 - **Vote**, derived from the kind and role; the user can override it per node. It says
   whether the node counts when Zeal says "k of n agree":
-  - **Witness**: its own peers and its own validation (zebrad, Zakura). Counts.
-  - **Validator**: its own consensus code, but it hears only its parent node (the zcashd
-    compatibility build). Its rejection of a block is an alarm; it is not in "k of n".
-  - **Observer**: shown and flagged, never counted unless promoted. Zebend (young and
-    unaudited; its project says not to rely on it alone), a generic node with a
-    zcashd-compatible RPC, a zebrad the user marks "don't count" (a development build under
-    test), and a node bootstrapping from the user's own archive.
-  - **None**: Zaino, Zallet, zeeder.
-- **Family**: the consensus code a node runs: zebra (the bundled zebrad and any zebrad file),
-  zakura, zcashd, zebend or other. It tells a node's own problem from two implementations
-  disagreeing ([Agreement](#support-and-splits)).
+  - **Witness**: its own peers and its own validation (zebrad, Zakura). Counts. Every node
+    Zeal runs is a witness today.
+  - **Validator**: its own consensus code, but it hears only its parent node. Its rejection
+    of a block is an alarm; it is not in "k of n". No kind has it now; the engine keeps it.
+  - **Observer**: shown and flagged, never counted unless promoted: a zebrad the user marks
+    "don't count" (a development build under test), and a node bootstrapping from the user's
+    own archive (not built).
+  - **None**: not a full node, such as zeeder.
+- **Family**: the consensus code a node runs: zebra (the bundled zebrad and any zebrad file)
+  or zakura. It tells a node's own problem from two implementations disagreeing
+  ([Agreement](#support-and-splits)).
 - **Trust origin**, stored for full nodes: `Genesis`, or
   `Snapshot { publisher, height, sha256 }`. A witness checked from the first block is the
   herd's auditor; that is a chip on the node, not a role.
@@ -189,11 +190,9 @@ herd adds:
 
 | Role | What it is for | Kinds today | Runs on | Plan for (Mainnet) | Cannot |
 | --- | --- | --- | --- | --- | --- |
-| **Archive** | keeps every block: the backend of Zallet, Zaino and a zcashd sidecar, and the only role that serves history to other nodes | the bundled zebrad; a zebrad file (a development build, or one built with the `indexer` feature for Zallet); Zakura with `storage_mode = "archive"` | zebrad everywhere; Zakura on Linux | 400 GB of disk (282 GB used at height 3,529,825, about 20 GB more a year at today's block rate, more after NU7: unconfirmed), 3 GB of memory at the tip, 8 GB or more while syncing | — |
-| **Pruned** | watches the network cheaply through its own peers and checks the other nodes' chain: tips, block hashes and confirmations at every height | Zakura with `storage_mode.pruned`; Zebend (an observer); zebrad once a release can prune | Zakura: Linux x86-64 with BMI2 and ADX, or arm64; Zebend: macOS on Apple Silicon | 25 GB (about 15 GB used), about 3 GB of memory (unconfirmed) | serve old blocks; back Zallet, Zaino, or a zcashd sidecar that starts from scratch |
+| **Archive** | keeps every block: the only role that serves history to other nodes | the bundled zebrad; a zebrad file (a development build); Zakura with `storage_mode = "archive"` | zebrad everywhere; Zakura on Linux | 400 GB of disk (282 GB used at height 3,529,825, about 20 GB more a year at today's block rate, more after NU7: unconfirmed), 3 GB of memory at the tip, 8 GB or more while syncing | — |
+| **Pruned** | watches the network cheaply through its own peers and checks the other nodes' chain: tips, block hashes and confirmations at every height | Zakura with `storage_mode.pruned`; zebrad once a release can prune | Zakura: Linux x86-64 with BMI2 and ADX, or arm64 | 25 GB (about 15 GB used), about 3 GB of memory (unconfirmed) | serve old blocks |
 | **Seeder** | counts the reachable network and, on a server, answers DNS queries as a public seed | zeeder, a new kind | Linux x86-64 and aarch64 | 1 GB, 0.2 GB; claims its network's default P2P port | anything about chain state; it never votes |
-| **Service** | serves something on top of a node: light-wallet gRPC (Zaino), zcashd's RPCs (the compatibility build) | Zaino; the zcashd compatibility build | Linux | per kind; the compatibility build plans like an archive (zebrad's own sidecar mode checks for 4 CPUs, 16 GiB and 275 GiB) | — |
-| **Wallet** | keys and transactions | Zallet | Linux | small (unconfirmed) | run on a pruned node, on Zakura, or on a zebrad built without `indexer` |
 
 The facts behind the table:
 
@@ -216,28 +215,17 @@ The facts behind the table:
 - Each Zakura binary halts at its end of support (1.8.0 at height 3,643,309, early December
   2026), so a herd of Zakura nodes needs a new binary every few weeks until verified
   downloads land (MULTI-NODE phase 6).
-- Zallet needs a zebrad 7 or later built with the `indexer` feature, on this computer, with
-  the same database format, and a zebrad built without the feature deletes an existing
-  spending index when it starts (Zebra book, `user/zallet.md` at v7.0.0).
 
 ### Which kind can take which role
 
 `add_node` and `update_node` enforce this matrix with a pure `validate_spec`, and the start
 path checks it again:
 
-| Kind | Storage | Role | Vote | Depends on |
-| --- | --- | --- | --- | --- |
-| zebrad, bundled or a file | archive only | archive | witness; observer if marked "don't count" | — |
-| Zakura | archive, or pruned keeping at least 10,000 blocks (Regtest 1,001) | archive or pruned | witness | — |
-| zcashd compatibility build | — | service | validator of its parent | one zebrad or Zakura on the same network: an archive; a pruned parent only behind an advanced warning, since the sidecar can't recover from an outage longer than the retention |
-| Zebend | pruned (fixed) | pruned | observer | — |
-| Zaino | — | service | none | an archive (a Zakura archive is unconfirmed) |
-| Zallet | — | wallet | none | an archive zebrad whose binary passed the `indexer` probe (below) |
-| zeeder | — | seeder | none | — |
-| Generic | declared: archive, pruned or unknown | as declared | observer if it declares a zcashd-compatible RPC, otherwise none | optional |
-
-`NodeKind::uses()` stays the filter the add-node dialog lists; a storage-aware
-`dependency_ok` refines it, so Zaino and Zallet refuse a pruned node.
+| Kind | Storage | Role | Vote |
+| --- | --- | --- | --- |
+| zebrad, bundled or a file | archive only | archive | witness; observer if marked "don't count" |
+| Zakura | archive, or pruned keeping at least 10,000 blocks (Regtest 1,001) | archive or pruned | witness |
+| zeeder | — | seeder | none |
 
 ### Defaults per role
 
@@ -247,7 +235,6 @@ path checks it again:
 | Archive, any other | assigned: 28233, 38233 and so on | 12 for zebrad (36 out); 16 for Zakura (24 out) | the first block | the same |
 | Pruned (Zakura) | assigned; it makes outbound connections almost only | 16 (Zakura's outbound limit is 1.5 times the target: 24) | Zakura's pruned snapshot (12.2 GB), except the herd's auditor, which starts from the first block | managed: `network.listen_addr`, `network.cache_dir`, `network.identity_dir`, `network.p2p_stack = "legacy"`, `state.storage_mode.pruned.tx_retention` |
 | Seeder (zeeder) | its crawler always binds `[::]:8233` or `[::]:18233`; no setting changes it | zeeder's own: 25, up to 75 out | — | the whole `zeeder.toml` ([The seeder](#the-seeder)) |
-| Service, wallet | none: the compatibility build connects only to its parent, Zallet reads the database, Zaino uses RPC | — | — | the dependency's address, port and cookie, as MULTI-NODE says |
 
 - **Peer targets are written once**, when the node is added, as ordinary keys the user may
   edit. They are tuning, not something the supervisor or the monitor rely on, which is where
@@ -262,33 +249,20 @@ path checks it again:
 - **Retention is 10,000 blocks** by default: 2.9 days of transactions after NU7, 8.7 days
   before. That is Zakura's floor and what its snapshot holds; whether a node restored from
   the snapshot accepts a larger value is unconfirmed. The checks need only headers and
-  hashes, which are kept at every height, and the reorg window is 1,000 blocks. 30,000 blocks
-  (8.7 days after NU7, at most about 1 GB more) is offered for a pruned node checked from the
-  first block that fronts a zcashd sidecar. Node settings show retention as time: "Keeps the
-  transactions of the last 10,000 blocks: about 3 days."
+  hashes, which are kept at every height, and the reorg window is 1,000 blocks. Node
+  settings show retention as time: "Keeps the transactions of the last 10,000 blocks: about
+  3 days."
 - **Storage changes.** Zakura archive to pruned is a one-way change behind `TypedConfirm`
-  ("Frees about 250 GB. Can't be undone. The wallet stops using this node."),
+  ("Frees about 250 GB. Can't be undone."),
   and takes a heavy-job permit (below). Pruned to archive means a new folder or an archive
-  snapshot. A node that others depend on can't change role.
-- **The wallet backend.** The archive zebrad that Zallet reads has its program pinned. Every
-  zebrad 7.0.0 accepts `rpc.indexer_listen_addr` and serves the indexer gRPC whether or not it
-  was built with `indexer` (`zebrad/src/commands/start.rs` at v7.0.0; Zebra book
-  `user/zallet.md`, Known issues; zebra #11155), so neither the key nor an open gRPC port
-  proves anything. `inspect_binary` starts a newly picked zebrad once on Regtest with an
-  ephemeral state and reads the "Diagnostic metadata:" block that zebrad logs at startup
-  (`zebrad/src/application.rs` at v7.0.0; the format is in
-  `crates/launcher-core/tests/fixtures/zebrad-7.0.0-regtest-start-shutdown.stdout.log`). Only a
-  build with the feature lists `indexer` among its comma-separated `features` and reports its
-  `running state version` with `+indexer` (`zebra-state/src/constants.rs`); a binary missing
-  either mark fails the probe. Zeal refuses to start the wallet backend's folder with a binary
-  that failed the probe.
+  snapshot.
 
 ### Runtime role checks
 
 - Zakura reports `pruned` and `pruneheight` in `getblockchaininfo`, the call the monitor
   already makes. A pruned node that reports `pruned: false` gets the node health rule "Set up
   as pruned but keeps everything: check its storage mode" (attention); an archive that reports
-  `true` gets "This archive deletes old transactions: the wallet can't use it" (problem). The node page shows "keeps blocks from H".
+  `true` gets "This archive deletes old transactions: check its storage mode" (problem). The node page shows "keeps blocks from H".
 - The trust origin shows on the node page: "Checked from the first block (with the
   checkpoints built into the node)", or "History below block 3,539,128 trusted to Zakura's
   published snapshot (checked against its checksum only)". A herd with no witness checked
@@ -299,8 +273,7 @@ path checks it again:
   everything below its height, the UTXO set and nullifiers included, to whoever cut it, and a
   checksum proves only that the download is intact. A tampered snapshot that keeps its node
   on the honest chain, with a fabricated note for example, shows up in no comparison of tips.
-  So a wallet backend starts from the first block by default, and every herd keeps at least
-  one witness checked from the first block.
+  So every herd keeps at least one witness checked from the first block.
 
 ### Ports: a fix first
 
@@ -311,9 +284,7 @@ default port and leaves no default port for a later Testnet primary listener. Po
 assignment has a reserved list:
 
 - 8233 and 18233 are kept for each network's primary listener, or for a seeder that claims one.
-  The reservation covers every port role. Zebend's RPC, which its project puts on
-  127.0.0.1:18233, gets an assigned port if its RPC port can be set (unconfirmed); otherwise
-  Zebend and a Testnet primary listener both need 18233, and the add-node dialog says so.
+  The reservation covers every port role.
 - A P2P port never lands where zebra-network refuses to dial: 8232 and 18232 (zebra-network
   7.0.0 rejects the RPC ports here, where it seems to mean the P2P ones,
   `peer/priority.rs`), 18344, 8033, 18033, 16125 and 26125.
@@ -332,7 +303,6 @@ Per-node budgets, Mainnet, for planning (not measurements):
 | Archive zebrad | 400 GB | 3 GB | 8 GB or more | about 300 GB from the first block | about a day (20 h 46 min in Zakura's benchmark of Zebra; "close to a day" in Gemini's deployments) |
 | Pruned Zakura from the snapshot | 25 GB | 3 GB (unconfirmed) | about the same (unconfirmed) | 12.2 GB | about 16 min at 100 Mbps, then a short catch-up |
 | Pruned Zakura from the first block | 25 GB | 3 GB (unconfirmed) | about the same (unconfirmed) | about 300 GB: every block is downloaded and checked | 4 to 6 h (vendor and third-party figures; hardware not stated) |
-| zcashd compatibility build | about 300 GB (unconfirmed) | unconfirmed | — | — | — |
 | Testnet archive | 30 GB | 1 to 2 GB | — | — | — |
 | zeeder | 1 GB | 0.2 GB | — | — | — |
 
@@ -343,7 +313,7 @@ restore, a storage conversion, an index rebuild. Initial sync is the memory peak
 
 Assumes 16 GB of memory, a 1 TB SSD, NAT (no inbound connections), and that it sleeps.
 
-- **Linux:** the archive zebrad on 8233 (the wallet backend if it is the `indexer` build) and one pruned Zakura from the snapshot. A second pruned node is offered
+- **Linux:** the archive zebrad on 8233 and one pruned Zakura from the snapshot. A second pruned node is offered
   as a tiebreaker.
   - Disk 425 GB (450 with the tiebreaker). Memory 6 GB at the tip (9 GB), 11 GB or more while
     the archive syncs. One heavy job at a time. Download 12.2 GB per pruned node. Outbound
@@ -361,16 +331,15 @@ Assumes 16 GB of memory, a 1 TB SSD, NAT (no inbound connections), and that it s
 
 Assumes Linux, 32 GB, a 2 TB SSD, 8 cores, always on.
 
-- The archive zebrad on 8233 (the `indexer` build if Zallet runs) and two
+- The archive zebrad on 8233 and two
   pruned Zakura nodes: the auditor from the first block and one from the snapshot. Optional:
-  a third pruned node, the zcashd compatibility build as a validator (a third consensus
-  implementation), Zallet, Zaino once a release follows NU7, a Testnet archive.
-  - Disk 450 GB (plus 25 for a third pruned node, 300 for the validator, 30 for Testnet).
-    Memory 9 GB at the tip, plus the services. Two heavy jobs at once. Download 12.2 GB plus
+  a third pruned node, a Testnet archive.
+  - Disk 450 GB (plus 25 for a third pruned node, 30 for Testnet).
+    Memory 9 GB at the tip. Two heavy jobs at once. Download 12.2 GB plus
     about 300 GB for the auditor. Outbound connections from the herd: 75 + 13 + 13 in steady
     state, at most 75 + 24 + 24.
   - What it can say: a majority of three when a Zakura node is the odd one, and "Zebra and
-    Zakura disagree" when the archive is; the validator adds zcashd's consensus code.
+    Zakura disagree" when the archive is.
 - **macOS and Windows:** the archive zebrad and, with at least 1 TB free, an optional second
   archive zebrad: 800 GB, 6 GB at the tip. It detects stalls, lag and a node cut off from the
   network, but not Zebra bugs, and the panel says "the same software on both nodes".
@@ -379,17 +348,16 @@ Assumes Linux, 32 GB, a 2 TB SSD, 8 cores, always on.
 
 Assumes Linux, 8 vCPUs, 32 to 64 GB, 2 TB of NVMe, a static public IP and an unmetered link.
 
-- The archive zebrad on 8233, open to inbound connections (a service to the network); a second archive (an archive Zakura for a second implementation with history, or
-  the zebrad `indexer` build for Zallet and Zaino); three pruned Zakura nodes, at least one
-  from the first block; the zcashd compatibility build as a validator; Zaino. Optional:
-  zeeder.
-  - Disk about 1.2 TB plus Zaino's store (unconfirmed); provision 2 TB. Memory about 15 GB at
-    the tip plus the services: 32 GB with three heavy jobs at once, 64 GB comfortable. Traffic
-    up to 300 GB a month for each archive that serves inbound peers (Zebra book), and 0.65 to
-    6.5 TB a month for a public zeeder (2 to 20 Mbps, zeeder `docs/operations.md`). Outbound
-    connections from the herd: about 130 to 150 in steady state, at most about 180.
+- The archive zebrad on 8233, open to inbound connections (a service to the network); a
+  second archive (an archive Zakura, a second implementation with history); three pruned
+  Zakura nodes, at least one from the first block. Optional: zeeder.
+  - Disk about 1.2 TB; provision 2 TB. Memory about 15 GB at the tip: 32 GB with three
+    heavy jobs at once, 64 GB comfortable. Traffic up to 300 GB a month for each archive
+    that serves inbound peers (Zebra book), and 0.65 to 6.5 TB a month for a public zeeder
+    (2 to 20 Mbps, zeeder `docs/operations.md`). Outbound connections from the herd: about
+    130 to 150 in steady state, at most about 180.
   - What it can say: a majority of five across two implementations, unless the sides line up
-    with them; the validator adds zcashd's consensus code.
+    with them.
   - zeeder can't run beside the public archive on 8233 ([The seeder](#the-seeder)): until
     its crawler's port can be configured, a public seed belongs on another IP or a VPS.
 
@@ -412,8 +380,7 @@ Assumes Linux, 8 vCPUs, 32 to 64 GB, 2 TB of NVMe, a static public IP and an unm
 job.
 
 - A start takes a permit when the node never synced, is more than 10,000 blocks behind the
-  herd's top, restores a snapshot, converts its storage, or is the wallet backend (whose
-  restart re-checks its spending index, zebra #11090).
+  herd's top, restores a snapshot or converts its storage.
 - Waiting, the node is in a new phase, `Queued { behind }`, which names the node holding the
   permit and offers Start now: "One heavy job at a time on this laptop: Zebra · Mainnet is
   syncing, 62 %".
@@ -1507,7 +1474,7 @@ screenshots, and ARCHITECTURE.md updated for what landed.
 | **H3 Pruned nodes and recommended herds (Linux)** | storage, origin and roles in the spec, with `validate_spec`; Zakura archive and pruned, with their managed keys and their peer targets (16, or 25 for a primary archive), written when each is added; the snapshot flow with its trust wording and recorded origin, and the download (below the table); the runtime role check (the monitor decodes `pruned` and `pruneheight`); `getchaintips` corroboration; the heavy-job gate and `start_now`; disk estimates per role; `MachineProfile` and the setup flow with a zakurad the user picks, with `machine_profile`, `recommend_herd` and `apply_herd_plan` | phase 3 (Zakura) | `?herd=laptop`, `?setup&machine=laptop`, `&agree=queued` |
 | **H4 Peer diversity** | the flags and "may be cut off"; spreading the seeders; the 24-hour inbound record; the Reach section and its events | H2 | `&agree=eclipse`, `&agree=thin` |
 | **H5 The census** | the zeeder kind in census mode; fixed port claims and the 8233 dialog; census runs and the census card, with `run_census`; peer slices for Reset peers (`use_census`) and new nodes; the upstream asks filed | phase 4 (the adapter machinery) and H4 | `?seeder=census`, `?seeder=portclash` |
-| **H6 Validator hooks** | the compatibility build's Rejected | phase 5 (zcashd) | `?herd=desktop&agree=reject` |
+| **H6 Validator hooks** | the compatibility build's Rejected | phase 5 (zcashd; dropped 2026-12-08) | `?herd=desktop&agree=reject` |
 | **H7 Later** | verified downloads of zakurad and zeeder; zeeder's public mode on the server preset; bootstrap from my archive; a backend alerts actor (acknowledge, snooze, the tray icon, opt-in OS notifications); an opt-in automatic restart of a stuck pruned node | phase 6 | `?seeder=public` |
 
 H6 can run beside H3 to H5 once H2 has landed; H5 needs H4 but neither H6 nor H7.

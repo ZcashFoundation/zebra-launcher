@@ -97,8 +97,7 @@ pub fn sentence(view: Option<&HerdView>) -> Option<(String, HerdTone)> {
 }
 
 /// A node's state in its herd, for its card: its word, its sentence and a tone; `None` when
-/// its network has no herd or the node does not count in it (a service, or the zcashd
-/// compatibility build, which follows another node).
+/// its network has no herd or the node does not count in it (its vote is not a witness's).
 pub fn node_state(view: Option<&HerdView>, node: &NodeId) -> Option<(String, String, HerdTone)> {
     let node = shown(view)?
         .node(node)

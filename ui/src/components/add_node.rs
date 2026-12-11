@@ -1,12 +1,11 @@
 //! The add-node dialog (docs/MULTI-NODE.md): pick a kind, fill in its details (network, name,
-//! program, the node a service uses, the data folder with its free space), and review what
-//! Zeal will set up, with the ports moved out of the way of the nodes that exist. Zebra nodes
-//! also pick a bundled Stable, Beta or Nightly channel; the other kinds show what they will
-//! need and cannot be picked yet.
+//! program, the data folder with its free space), and review what Zeal will set up, with the
+//! ports moved out of the way of the nodes that exist. Zebra nodes also pick a bundled Stable,
+//! Beta or Nightly channel; Zakura shows what it will need and cannot be picked yet.
 
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeDraft, NodeId, NodeInfo, NodeKind, NodePort,
-    NodeRole, ZebradChannel, node_ports,
+    ZebradChannel, node_ports,
 };
 use leptos::{ev, html, prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
@@ -38,21 +37,6 @@ fn requirement(kind: NodeKind) -> &'static str {
     match kind {
         NodeKind::Zebrad => "Bundled with Zeal · Linux, macOS, Windows",
         NodeKind::Zakura => "Your zakurad · release builds for Linux x86-64 and arm64",
-        NodeKind::Zcashd => {
-            "Your compatibility build · Linux x86-64 · follows a Zebra or Zakura node"
-        }
-        NodeKind::Zebend => "A checkout of Zebend · macOS on Apple Silicon",
-        NodeKind::Zaino => "Your zainod, built with cargo · reads a Zebra node",
-        NodeKind::Zallet => "Your zallet · Linux · reads a zebrad built with the indexer feature",
-        NodeKind::Generic => "Any program, with its command line",
-    }
-}
-
-/// The networks a kind runs on: Zebend is Mainnet only.
-fn networks(kind: NodeKind) -> &'static [Network] {
-    match kind {
-        NodeKind::Zebend => &[Network::Mainnet],
-        _ => &[Network::Mainnet, Network::Testnet],
     }
 }
 
@@ -61,33 +45,16 @@ fn program_prompt(kind: NodeKind) -> Option<(&'static str, &'static str)> {
     match kind {
         NodeKind::Zebrad => None,
         NodeKind::Zakura => Some(("zakurad binary", "/usr/local/bin/zakurad")),
-        NodeKind::Zcashd => Some(("zcashd compatibility build", "/usr/local/bin/zcashd")),
-        NodeKind::Zebend => Some(("Zebend checkout", "/Users/me/zebend")),
-        NodeKind::Zaino => Some(("zainod binary", "/usr/local/bin/zainod")),
-        NodeKind::Zallet => Some(("zallet binary", "/usr/local/bin/zallet")),
-        NodeKind::Generic => Some(("Command line", "/opt/node/bin/node --config node.toml")),
     }
 }
 
 /// What Zeal says before adding a kind with a caveat.
 fn caveat(kind: NodeKind) -> Option<&'static str> {
     match kind {
-        NodeKind::Zebend => Some(
-            "Zebend's project says it is young software that has not been audited: do not use it as the only validator for funds.",
-        ),
-        NodeKind::Zcashd => Some(
-            "Stock zcashd stopped at its end of support in July 2026 and cannot follow NU7. Zeal runs the Zcash Foundation's compatibility build (zebra-compat), connected to the node it follows.",
-        ),
+        NodeKind::Zebrad => None,
         NodeKind::Zakura => Some(
             "Zakura's default x86-64 builds need a CPU with the BMI2 and ADX extensions; it stops at startup without them. Its database cannot be shared with Zebra's.",
         ),
-        NodeKind::Zaino => Some(
-            "Zaino releases up to 0.10.2 stop syncing at NU7's activation (Mainnet height 3,543,405). Use a release that supports NU7.",
-        ),
-        NodeKind::Zallet => Some(
-            "Zallet is beta: an upgrade may require recreating the wallet. It needs a zebrad built with the indexer feature, which the bundled zebrad is not. Zeal never stores your recovery phrase.",
-        ),
-        _ => None,
     }
 }
 
@@ -145,7 +112,6 @@ pub fn AddNode(
     let name_edited = RwSignal::new(false);
     let program = RwSignal::new(String::new());
     let zebrad_channel = RwSignal::new(ZebradChannel::Stable);
-    let uses = RwSignal::new(None::<NodeId>);
     // The data folder picked with Change…; `None`: a folder of its own in Zeal's data folder.
     let chosen_dir = RwSignal::new(None::<String>);
     let picking = RwSignal::new(false);
@@ -161,7 +127,6 @@ pub fn AddNode(
             name_edited.set(false);
             program.set(String::new());
             zebrad_channel.set(ZebradChannel::Stable);
-            uses.set(None);
             chosen_dir.set(None);
             error.set(None);
         }
@@ -181,40 +146,11 @@ pub fn AddNode(
             name.set(default);
         }
     });
-    // A network the kind does not run on gives way to one it does.
-    Effect::new(move |_| {
-        let allowed = networks(kind.get());
-        if !allowed.contains(&network.get_untracked()) {
-            network.set(allowed[0]);
-        }
-    });
-
     let existing = move || {
         state
             .nodes
             .with(|nodes| nodes.iter().map(|n| n.info.get()).collect::<Vec<_>>())
     };
-    // The nodes a service of this kind can use, on its network.
-    let candidates = move || {
-        let kind = kind.get();
-        let network = network.get();
-        existing()
-            .into_iter()
-            .filter(|info| kind.uses().contains(&info.kind) && info.network == network)
-            .collect::<Vec<_>>()
-    };
-    // Pick the first candidate while none is picked or the picked one no longer fits.
-    Effect::new(move |_| {
-        let candidates = candidates();
-        let fits = uses.with_untracked(|used| {
-            used.as_ref()
-                .is_some_and(|used| candidates.iter().any(|info| &info.id == used))
-        });
-        if !fits {
-            uses.set(candidates.first().map(|info| info.id.clone()));
-        }
-    });
-
     let draft = Memo::new(move |_| {
         let kind = kind.get();
         let network = network.get();
@@ -239,11 +175,6 @@ pub fn AddNode(
             name: name.get().trim().to_owned(),
             kind,
             network,
-            depends_on: if kind.uses().is_empty() {
-                None
-            } else {
-                uses.get()
-            },
             ports,
             program: draft_program(zebrad_channel.get()),
             autostart: true,
@@ -353,15 +284,6 @@ pub fn AddNode(
             return Some(format!(
                 "{chosen} is {}'s data folder: choose another.",
                 holder.name
-            ));
-        }
-        if !info.kind.uses().is_empty() && info.depends_on.is_none() {
-            let wanted: Vec<&str> = info.kind.uses().iter().map(|kind| kind.label()).collect();
-            return Some(format!(
-                "{} needs a {} node on {} to use: add one first.",
-                info.kind.label(),
-                wanted.join(" or "),
-                info.network
             ));
         }
         None
@@ -485,7 +407,6 @@ pub fn AddNode(
                                     {choice.label()}
                                     {later.then(|| view! { <span class="chip kind-card-soon">"Coming later"</span> })}
                                 </span>
-                                <span class="kind-card-role muted">{role_text(choice.role())}</span>
                                 <span class="kind-card-summary">{choice.summary()}</span>
                                 <span class="kind-card-needs muted">{requirement(choice)}</span>
                             </button>
@@ -502,9 +423,9 @@ pub fn AddNode(
             <div class="form-grid">
                 <span class="form-label" id="add-node-network">"Network"</span>
                 <div class="dash-segmented" role="radiogroup" aria-labelledby="add-node-network">
-                    {networks(current)
-                        .iter()
-                        .map(|&choice| {
+                    {[Network::Mainnet, Network::Testnet]
+                        .into_iter()
+                        .map(|choice| {
                             view! {
                                 <button
                                     type="button"
@@ -564,50 +485,6 @@ pub fn AddNode(
                         }
                         .into_any()
                     })}
-                {(!current.uses().is_empty())
-                    .then(|| {
-                        view! {
-                            <span class="form-label" id="add-node-uses">"Uses"</span>
-                            <div role="radiogroup" aria-labelledby="add-node-uses" class="uses-list">
-                                {move || {
-                                    let list = candidates();
-                                    if list.is_empty() {
-                                        return view! {
-                                            <span class="warn">
-                                                {format!(
-                                                    "No node {} can use on {} yet.",
-                                                    current.label(),
-                                                    network.get(),
-                                                )}
-                                            </span>
-                                        }
-                                        .into_any();
-                                    }
-                                    list.into_iter()
-                                        .map(|info| {
-                                            let id = info.id.clone();
-                                            let picked = {
-                                                let id = id.clone();
-                                                move || uses.with(|used| used.as_ref() == Some(&id))
-                                            };
-                                            view! {
-                                                <label class="radio-row">
-                                                    <input
-                                                        type="radio"
-                                                        name="add-node-uses"
-                                                        prop:checked=picked
-                                                        on:change=move |_| uses.set(Some(id.clone()))
-                                                    />
-                                                    {info.name.clone()}
-                                                </label>
-                                            }
-                                        })
-                                        .collect_view()
-                                        .into_any()
-                                }}
-                            </div>
-                        }
-                    })}
                 <span class="form-label">"Data folder"</span>
                 <div class="form-value">
                     <code>{move || draft.with(|info| info.data_dir.clone())}</code>
@@ -657,12 +534,6 @@ pub fn AddNode(
 
     let review_step = move || {
         let info = draft.get();
-        let uses_name = info.depends_on.as_ref().and_then(|used| {
-            existing()
-                .into_iter()
-                .find(|node| &node.id == used)
-                .map(|node| node.name)
-        });
         let channel = (info.kind == NodeKind::Zebrad).then(|| info.program.channel());
         view! {
             <p>"Zeal will set this node up, stopped. You can start it now or later."</p>
@@ -670,7 +541,7 @@ pub fn AddNode(
                 <dt>"Name"</dt>
                 <dd>{info.name.clone()}</dd>
                 <dt>"Kind"</dt>
-                <dd>{format!("{} · {}", info.kind.label(), role_text(info.kind.role()))}</dd>
+                <dd>{info.kind.label()}</dd>
                 <dt>"Network"</dt>
                 <dd>{info.network.as_str()}</dd>
                 <dt>"Program"</dt>
@@ -686,7 +557,6 @@ pub fn AddNode(
                         None => view! { <code>{program.get().trim().to_owned()}</code> }.into_any(),
                     }}
                 </dd>
-                {uses_name.map(|used| view! { <dt>"Uses"</dt><dd>{used}</dd> })}
                 <dt>"Data folder"</dt>
                 <dd>
                     <code>{info.data_dir.clone()}</code>
@@ -794,15 +664,6 @@ pub fn AddNode(
     }
 }
 
-fn role_text(role: NodeRole) -> &'static str {
-    match role {
-        NodeRole::FullNode => "full node",
-        NodeRole::Indexer => "indexer",
-        NodeRole::Wallet => "wallet",
-        NodeRole::Custom => "your program",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use launcher_types::{NodeProgram, PortRole};
@@ -845,7 +706,6 @@ mod tests {
             name: name.into(),
             kind: NodeKind::Zebrad,
             network,
-            depends_on: None,
             data_dir: String::new(),
             own_folder: None,
             ports: Vec::new(),
@@ -865,18 +725,12 @@ mod tests {
             None,
             "Testnet next to Mainnet"
         );
-        assert_eq!(
-            same_network_warning(NodeKind::Zaino, Network::Mainnet, &existing),
-            None,
-            "a service makes no peer connections"
-        );
     }
 
     #[test]
-    fn every_kind_has_words_and_a_network() {
+    fn every_kind_has_words() {
         for kind in NodeKind::ALL {
             assert!(!requirement(kind).is_empty());
-            assert!(!networks(kind).is_empty());
             assert_eq!(program_prompt(kind).is_none(), kind.bundled(), "{kind:?}");
         }
     }

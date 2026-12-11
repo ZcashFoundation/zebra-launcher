@@ -1,4 +1,4 @@
-//! `?herd`: five more nodes beside the mock's zebrad, for the overview and the node pages of a
+//! `?herd`: three more nodes beside the mock's zebrad, for the overview and the node pages of a
 //! launcher that runs several nodes (docs/MULTI-NODE.md), and the nodes the add-node dialog
 //! adds. [`super::nodes`] routes the node-scoped API here for every node but the main one.
 //!
@@ -12,8 +12,6 @@
 //! | Zebra · Testnet (Nightly) | running for hours, at the tip |
 //! | Zakura · Testnet | running, pruned, at the tip |
 //! | Zakura · Mainnet | running, catching up from a pruned snapshot |
-//! | Zaino · Mainnet | running, indexing the mock's Zebra · Mainnet |
-//! | zcashd · Mainnet | the compatibility build following Zebra · Mainnet, stopped two days ago |
 //!
 //! With `&agree=…` ([`super::agreement`]) Zebra · Mainnet 2 joins them (and for `channels`
 //! Zebra · Mainnet 3 on Beta), and the scenario places the Mainnet nodes' tips.
@@ -104,19 +102,12 @@ fn ports(list: &[(PortRole, u16)]) -> Vec<NodePort> {
         .collect()
 }
 
-fn info(
-    slug: &str,
-    kind: NodeKind,
-    network: Network,
-    depends_on: Option<&str>,
-    port_list: &[(PortRole, u16)],
-) -> NodeInfo {
+fn info(slug: &str, kind: NodeKind, network: Network, port_list: &[(PortRole, u16)]) -> NodeInfo {
     NodeInfo {
         id: id(slug),
         name: NodeInfo::default_name(kind, network),
         kind,
         network,
-        depends_on: depends_on.map(id),
         data_dir: format!("/mnt/zcash/{slug}"),
         own_folder: Some(format!("{DEFAULT_DATA_DIR}/nodes/{slug}")),
         ports: ports(port_list),
@@ -126,7 +117,7 @@ fn info(
     }
 }
 
-/// The five nodes and their starting states, and the nodes a scenario of the herd's agreement
+/// The three nodes and their starting states, and the nodes a scenario of the herd's agreement
 /// adds.
 fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
     let now = clock::now();
@@ -137,7 +128,6 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
             "zebrad-testnet",
             NodeKind::Zebrad,
             Network::Testnet,
-            None,
             &[
                 (PortRole::P2p, 18233),
                 (PortRole::Rpc, 18232),
@@ -157,7 +147,6 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                 "zakura-testnet",
                 NodeKind::Zakura,
                 Network::Testnet,
-                None,
                 &[
                     (PortRole::P2p, 48233),
                     (PortRole::Rpc, 48232),
@@ -173,7 +162,6 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                 "zakura-mainnet",
                 NodeKind::Zakura,
                 Network::Mainnet,
-                None,
                 &[
                     (PortRole::P2p, 28233),
                     (PortRole::Rpc, 28232),
@@ -184,25 +172,6 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
             now - Duration::from_secs(19 * 60),
             4310,
         ),
-        HerdNode::running(
-            info(
-                "zaino-mainnet",
-                NodeKind::Zaino,
-                Network::Mainnet,
-                Some("zebrad-mainnet"),
-                &[(PortRole::Grpc, 8137), (PortRole::Rpc, 8237)],
-            ),
-            0,
-            hours(3) - Duration::from_secs(10 * 60),
-            4320,
-        ),
-        HerdNode::stopped(info(
-            "zcashd-mainnet",
-            NodeKind::Zcashd,
-            Network::Mainnet,
-            Some("zebrad-mainnet"),
-            &[(PortRole::Rpc, 38232)],
-        )),
     ];
     if let Some(agree) = agree.filter(|agree| agree.second_zebrad()) {
         let second = NodeInfo {
@@ -211,7 +180,6 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                 "zebrad-mainnet-2",
                 NodeKind::Zebrad,
                 Network::Mainnet,
-                None,
                 &[
                     (PortRole::P2p, 38233),
                     (PortRole::Rpc, 58232),
@@ -243,7 +211,6 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                     "zebrad-mainnet-3",
                     NodeKind::Zebrad,
                     Network::Mainnet,
-                    None,
                     &[
                         (PortRole::P2p, 58233),
                         (PortRole::Rpc, 58234),
@@ -287,22 +254,6 @@ impl HerdNode {
             ..Status::default()
         };
         HerdNode::new(info, height, status, pid + 1)
-    }
-
-    fn stopped(info: NodeInfo) -> Self {
-        let exited_at = clock::now() - Duration::from_secs(2 * 24 * 3600 + 5 * 3600);
-        let status = Status {
-            phase: Phase::Stopped,
-            last_exit: Some(ExitInfo {
-                code: Some(0),
-                class: ExitClass::Clean,
-                detail: None,
-                requested: true,
-                at: exited_at,
-            }),
-            ..Status::default()
-        };
-        HerdNode::new(info, FIRST_TIP - 40_000, status, 4330)
     }
 
     fn phase(&self) -> Phase {
@@ -400,21 +351,13 @@ impl HerdNode {
                 let next = self.height.load(Ordering::Relaxed) + ZAKURA_BLOCKS_PER_TICK;
                 next.min(tip)
             }
-            // An indexer follows the node it reads, a block or two behind.
-            NodeKind::Zaino => mock()
-                .stats
-                .with_untracked(|stats| stats.as_ref().map(|stats| stats.height))
-                .map_or(0, |height| height.saturating_sub(1)),
             _ => tip.saturating_sub(u64::from(random_below(2))),
         };
         self.height.store(height, Ordering::Relaxed);
-        let indexer = self.kind() == NodeKind::Zaino;
         // A node a block ahead of the main one sees that far.
         let tip = tip.max(height);
         let stats = NodeStats {
-            best: (!indexer)
-                .then(|| agreement::best(&self.id(), self.network(), height))
-                .flatten(),
+            best: agreement::best(&self.id(), self.network(), height),
             height,
             estimated_height: tip,
             verification_progress: if tip == 0 {
@@ -422,12 +365,8 @@ impl HerdNode {
             } else {
                 height as f64 / tip as f64
             },
-            peers: if indexer { 0 } else { 6 + random_below(5) },
-            mempool_transactions: if indexer {
-                0
-            } else {
-                u64::from(random_below(6))
-            },
+            peers: 6 + random_below(5),
+            mempool_transactions: u64::from(random_below(6)),
             chain: match self.network() {
                 Network::Mainnet => "main".into(),
                 Network::Testnet => "test".into(),
@@ -446,9 +385,6 @@ impl HerdNode {
 
     fn sample_message(&self, height: u64) -> String {
         match self.kind() {
-            NodeKind::Zaino => format!(
-                "indexed block height={height} · serving lightwalletd gRPC on 127.0.0.1:8137"
-            ),
             NodeKind::Zakura => format!(
                 "estimated progress to chain tip sync_percent={:.3}% current_height=Height({height})",
                 self.stats
@@ -456,7 +392,9 @@ impl HerdNode {
                     .unwrap_or(0.0)
                     * 100.0
             ),
-            _ => format!("committed block to the non-finalized state height=Height({height})"),
+            NodeKind::Zebrad => {
+                format!("committed block to the non-finalized state height=Height({height})")
+            }
         }
     }
 
@@ -511,7 +449,7 @@ impl HerdNode {
         });
         self.log_counts
             .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
-        self.note(&format!("{} started (pid {pid})", program(self.kind())));
+        self.note(&format!("{} started (pid {pid})", self.kind().program()));
         super::sleep(1500).await;
         if self.generation.load(Ordering::Relaxed) == generation {
             self.status.update(|status| status.phase = Phase::Running);
@@ -546,21 +484,16 @@ impl HerdNode {
             self.stats.set(None);
             self.note(&format!(
                 "{} exited (exit code 0, Clean, stop requested)",
-                program(self.kind())
+                self.kind().program()
             ));
         }
     }
 }
 
-fn program(kind: NodeKind) -> &'static str {
-    kind.program().unwrap_or("program")
-}
-
 fn target(kind: NodeKind) -> &'static str {
     match kind {
-        NodeKind::Zaino => "zainod::indexer",
+        NodeKind::Zebrad => "zebra_state::service::non_finalized_state",
         NodeKind::Zakura => "zakurad::components::sync::progress",
-        _ => "zebra_state::service::non_finalized_state",
     }
 }
 
@@ -568,9 +501,6 @@ fn version(info: &NodeInfo) -> &'static str {
     match info.kind {
         NodeKind::Zebrad => info.program.channel().version(),
         NodeKind::Zakura => "1.8.0",
-        NodeKind::Zcashd => "zebra-compat 1.3.0",
-        NodeKind::Zaino => "0.10.2",
-        _ => "0.1.0",
     }
 }
 
@@ -751,13 +681,7 @@ mod tests {
             NodeProgram::BundledBeta,
             NodeProgram::BundledNightly,
         ] {
-            let mut node = info(
-                "zebrad-testnet",
-                NodeKind::Zebrad,
-                Network::Testnet,
-                None,
-                &[],
-            );
+            let mut node = info("zebrad-testnet", NodeKind::Zebrad, Network::Testnet, &[]);
             node.program = program;
             assert_eq!(version(&node), program.channel().version());
         }

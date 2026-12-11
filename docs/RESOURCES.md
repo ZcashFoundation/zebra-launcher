@@ -1520,8 +1520,6 @@ line per process.
   - Zebra · Testnet, at the tip: 0.15 cores, 1.9 GiB.
   - Zakura · Testnet, pruned, at the tip: 0.1 cores, 1.2 GiB.
   - Zakura · Mainnet, catching up: 3.2 cores, 4.4 GiB.
-  - Zaino · Mainnet: 0.3 cores, 650 MiB.
-  - zcashd · Mainnet, stopped: `None`.
 
 New flags. Each goes into `Flags`, the module's flag table, `ui/README.md` and
 `flags_are_read_from_the_query`.

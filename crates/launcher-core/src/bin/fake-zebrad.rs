@@ -48,7 +48,7 @@
 //! | `FAKE_ZEBRAD_ALLOC_MB=128` | allocates that much, touches every page, and holds it until exit |
 //! | `FAKE_ZEBRAD_WRITE_MB=32` | writes that much to a file next to the `-c` config, then `sync_all`, then removes the file |
 //! | `FAKE_ZEBRAD_CHILD=busy` | starts a `fake-zebrad child` that spins 500 ms and lives 10 s, and waits for it |
-//! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like Zebend's services |
+//! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like a daemon's helper |
 //! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms and exits, waited for at once |
 //! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms and exits; the fake reaps it 15 s later |
 //! | `FAKE_ZEBRAD_EXIT_AFTER_MS=300` | exits 0 that long after `Starting zebrad`, once the burn and the write are done |

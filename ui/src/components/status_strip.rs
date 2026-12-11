@@ -152,7 +152,7 @@ pub fn StatusStrip() -> impl IntoView {
                             state
                                 .node()
                                 .info
-                                .with(|info| info.kind.program().unwrap_or("version"))
+                                .with(|info| info.kind.program())
                         }}
                     </dt>
                     <dd>

@@ -438,7 +438,6 @@
   font-size: 13px;
 }
 
-.kind-card-role,
 .kind-card-needs {
   font-size: 12px;
 }
@@ -477,12 +476,6 @@
 .form-note {
   margin: 2px 0 0;
   font-size: 12px;
-}
-
-.uses-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
 }
 
 .radio-row {

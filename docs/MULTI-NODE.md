@@ -1,26 +1,31 @@
 # Running several nodes
 
 > **Status: phase 1, phase 2a, three-channel sidecars and offline node docs built,
-> 2026-11-03; the rest is a proposal.** Zeal runs up to eight zebrad nodes; the other
-> kinds are still a design. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is
+> 2026-11-03; the rest is a proposal.** Zeal runs up to eight zebrad nodes; Zakura, the one
+> other kind, is still a design. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is
 > built, and [Built differently](#built-differently) lists where the code went another
 > way than this document.
 
 Zeal runs several bundled `zebrad` nodes on Stable, Beta or Nightly. The maintainer asked
-for "great UX and support for running multiple node implementations at once": several
-zebrad nodes (Mainnet and Testnet, or different pinned channels), zcashd, Zakura, Zebend,
-the Z3 services Zaino and Zallet wired to a node, and any other binary through a generic
-adapter. This document proposes how.
+for "great UX and support for running multiple node implementations at once". Zeal runs two:
+zebrad (Mainnet and Testnet, or different pinned channels) and Zakura. This document
+proposes how.
+
+Decided 2026-12-08: Zeal does not run zcashd's compatibility build, Zebend, Zaino, Zallet or
+any other program through a generic adapter. Two implementations cover the goal, comparing
+nodes, and a generic adapter would need configuration, readiness and exit rules nobody asked
+for. A Zebra fork runs as a zebrad node from a picked file, and a Zakura build as a Zakura
+node. A `launcher.json` that names another kind does not load: it is moved to
+`launcher.json.corrupt`, as any file that does not parse is.
 
 ## Goals
 
-- Run several Zcash nodes and services side by side from one window, each with its own
-  data folder, ports, configuration, logs and restart policy.
+- Run several Zcash nodes side by side from one window, each with its own data folder,
+  ports, configuration, logs and restart policy.
 - Keep the single-node case as simple as it is now. Someone who wants one Zebra node goes
   through the same first run and sees one node.
 - Make the dangerous combinations impossible or obvious before they happen: two nodes on
   one port, two nodes on one data folder, more chain data than the disk holds.
-- Show how the nodes relate: an indexer or a wallet and the node it reads.
 - Keep the project's rules: Rust only, a thin Tauri layer over testable crates, no mutexes.
 
 ## Non-goals, for now
@@ -28,9 +33,9 @@ adapter. This document proposes how.
 - Nodes on other machines. Every node is a child process of Zeal on this computer.
 - Containers. Docker images exist for some kinds; a container runtime would be a later
   "where it runs" option, not a node kind.
-- Building or downloading binaries other than the bundled zebrad. Other kinds use a binary
-  the user already has; verified downloads are a later phase (see [Phases](#phases)).
-- Being a wallet. Zeal supervises Zallet; it does not show balances or send funds.
+- Building or downloading binaries other than the bundled zebrad. Zakura uses a binary the
+  user already has; verified downloads are a later phase (see [Phases](#phases)).
+- Being a wallet or an indexer: Zeal runs full nodes only.
 
 ## Concepts
 
@@ -42,12 +47,11 @@ A node is one supervised process and everything Zeal keeps for it:
 | --- | --- |
 | `id` | A short, stable slug (`zebrad-mainnet`, `zakura-mainnet-2`), unique, used in paths, commands and events. Not given to a new node while `<app data>/nodes/<id>` exists, so a removed node's kept folder holds its id back. |
 | `name` | What the UI shows ("Zebra · Mainnet"), editable. |
-| `kind` | The implementation: `zebrad`, `zakura`, `zcashd`, `zebend`, `zaino`, `zallet` or `generic`. Decides the adapter (below). |
+| `kind` | The implementation: `zebrad` or `zakura`. Decides the adapter (below). |
 | `network` | `Mainnet`, `Testnet` or, later, `Regtest`. |
-| `program` | Where the binary comes from: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), all through `NodeProgram::channel()` / `from_channel()`; later, `File(path)` (a binary the user picked, inspected with `--version` where supported), or `Command { program, args, working_dir }` for wrappers such as Zebend's Python supervisor and the generic adapter. A bundled node's channel is immutable after creation. |
+| `program` | Where the binary comes from: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), all through `NodeProgram::channel()` / `from_channel()`; later, `File(path)` (a binary the user picked, inspected with `--version`). A bundled node's channel is immutable after creation. |
 | `data_dir` | The node's chain state. Defaults to `<app data>/nodes/<id>`; a node may use a folder of its own, but no two nodes may share one. |
-| `ports` | The ports the node listens on (P2P, RPC, metrics, gRPC), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
-| `depends_on` | For a service or a sidecar: the node it talks to (Zaino and Zallet read a zebrad node; the zcashd compatibility build follows a zebrad or Zakura node). |
+| `ports` | The ports the node listens on (P2P, RPC, metrics), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
 | `autostart`, `stop_grace_secs` | Today's global settings, per node. |
 
 ### Kind adapter
@@ -66,9 +70,8 @@ Everything that differs between implementations sits behind one adapter per kind
 | Which UI it gets | the full dashboard, the configuration form, log analysis |
 
 An adapter declares capabilities (`config_form`, `metrics`, `sync_progress`, `peers`,
-`log_analysis`) and the UI shows what a kind supports. A kind without a tailored
-dashboard still gets the status, the RPC chain facts if its RPC is zcashd-compatible, the
-log view and the node's settings.
+`log_analysis`) and the UI shows what a kind supports: Zakura gets the configuration file's
+text editor, not zebrad's form.
 
 ## The kinds
 
@@ -79,11 +82,6 @@ What each kind needs from Zeal, from its project's releases, documentation and s
 | --- | --- | --- | --- | --- |
 | zebrad | Linux, macOS, Windows | bundled with Zeal | — | 7.0.0 follows it |
 | Zakura | Linux x86-64 and arm64 | signed release tarballs | — | from 1.7.0 |
-| zcashd | Linux x86-64 | the Zcash Foundation's compatibility build | a zebrad or Zakura node | the compatibility build only |
-| Zebend | macOS on Apple Silicon | none yet (needs an unpublished Bend fork) | — | unconfirmed |
-| Zaino | Linux (Docker amd64), from source elsewhere | crates.io, Docker | a zebrad node | no release follows it (zaino#1731) |
-| Zallet | Linux | tarballs, .deb, Docker | a zebrad built with the `indexer` feature | from beta.4 |
-| Generic | wherever the program runs | the user's | optional | the program's |
 
 Only zebrad runs everywhere. The add-node dialog therefore shows each kind's platforms and
 explains why a kind cannot run on this computer instead of hiding it.
@@ -136,84 +134,9 @@ A Zcash full node forked from Zebra by Valar Group and Project Tachyon
   reuses a Zebra state folder. Like zebrad it halts at its end of support (1.8.0 at height
   3,643,309, early December 2026).
 
-### zcashd
-
-Stock zcashd cannot run any more: 6.20.0, the last release, reached its end-of-support halt
-on Mainnet in July 2026 and does not know NU6.3 or NU7, so it cannot follow Testnet either.
-What remains is the Zcash Foundation's **compatibility build**
-([ZcashFoundation/zcashd](https://github.com/ZcashFoundation/zcashd), `zebra-compat-v1.3.0`,
-Linux x86-64 only), which follows NU7 but runs only as a sidecar: it refuses to start
-unless it connects (`-connect`) to exactly one zebrad or Zakura node, and opens no P2P
-listener of its own.
-
-So a zcashd node in Zeal is that build, attached to one of the user's zebrad or Zakura nodes
-on the same network, for the zcashd RPCs (and its wallet) that some tools still need. zebrad
-can also supervise such a sidecar itself (`[zcashd_compat]`, which Zeal turns off today);
-that mode checks for at least 4 CPUs, 16 GiB of memory and 275 GiB of disk. Which of the two
-Zeal uses is an open question below.
-
-### Zebend
-
-An independent Zcash node whose consensus and cryptography are written in Bend
-([betterclever/zebend](https://github.com/betterclever/zebend)), run by a Python supervisor
-from a checkout: `python3 -u node/ops/supervise.py run node/ops/zebend.json`.
-
-- Mainnet only, outbound connections only, pruned. Developed on Apple Silicon (its GPU paths
-  need Metal); Linux is unconfirmed and Windows unlikely.
-- Others cannot build it yet: it needs a Bend fork that is not published, and its release
-  has no binaries. `zebend.json` names its author's own paths, so Zeal would write its own.
-- Its RPC is a zcashd-compatible subset on 127.0.0.1:18233 (Testnet's P2P port) with no
-  authentication, and its mempool service is on 18234. State lives in the checkout (about
-  15 GB).
-- Its project says it is young, unaudited software not to be used as the only validator for
-  funds, and Zeal says so when it is added.
-
-A `Command` program over the generic adapter, with these ports as a preset, once it can be
-built outside its author's machine.
-
-### Zaino
-
-An indexer ([zingolabs/zaino](https://github.com/zingolabs/zaino)): `zainod start -c
-zainod.toml` (`zainod generate-config` writes one).
-
-- Reads a Zebra node over JSON-RPC (cookie or user and password) by default, or Zebra's state
-  directly (which Zaino 0.10's pinned Zebra crates cannot do for Zebra 7's database).
-- Serves the lightwalletd gRPC on 127.0.0.1:8137; its own JSON-RPC is off unless configured.
-  It defaults to Testnet, so Zeal always writes the network.
-- No release binaries for 0.10.2 (crates.io and an amd64 Docker image). Releases up to 0.10.2
-  stop syncing at the NU7 activation height, and no release follows NU7 (zaino#1731, as of
-  2026-11-16). Zeal reads the version and warns while it predates NU7 support.
-- Zingo Labs no longer work on Zaino. Their fork, zingod, follows NU7. A zainod the user
-  picks stays possible through this kind, and a zingod node kind can follow in phase 5.
-
-### Zallet
-
-The Z3 wallet ([zcash/zallet](https://github.com/zcash/zallet), 0.1.0-beta.4, 2026-11-02).
-
-- Linux only: static tarballs, `.deb` packages and a Docker image. On macOS and Windows it
-  cannot sync.
-- It talks to zebrad only (beta.4 dropped Zaino), and only to a zebrad 7 or later **built with
-  the `indexer` feature**, which Zebra's release binaries (and so Zeal's bundled zebrad) do
-  not include, with `rpc.indexer_listen_addr` set; it opens zebrad's database read-only, so
-  both run on this computer with the same database format.
-- Setting a wallet up takes three commands before the first start
-  (`generate-encryption-identity`, `init-wallet-encryption`, `generate-mnemonic`). The
-  add-node flow runs them, and the recovery phrase is the user's to write down: Zeal never
-  stores or logs it.
-- Its RPC is off by default (the documentation's example is 127.0.0.1:28232) and uses a cookie.
-- Beta: an upgrade may require recreating the wallet.
-
-### Generic
-
-Any program Zeal is told how to run: program, arguments, working directory, environment,
-an optional zcashd-compatible RPC endpoint and credentials, and optional ports to check.
-Zeal supervises it (start, stop, restart, crash backoff by exit code), keeps its log, and
-shows the chain facts its RPC answers. Presets for known kinds are generic specs with the
-right defaults filled in.
-
 ### What this means for the design
 
-- **Platforms.** Every kind but zebrad is Linux-first; the dialog says so per kind.
+- **Platforms.** Zakura is Linux only; the dialog says so.
 - **Several nodes, one address.** Zebra accepts one connection per IP address by default
   (`max_connections_per_ip`), so two nodes on the same network behind one address compete for
   the same peers: each remote peer takes only one of them. Zeal warns when a second node of a
@@ -221,9 +144,8 @@ right defaults filled in.
   test).
 - **Ends of support.** zebrad and Zakura halt at a known height; Zeal shows each node's and,
   for programs the user provides, links to the project's releases. Verified downloads of
-  other projects' releases (Zakura's signed sums, Zallet's packages) are a later phase.
-- **Authentication varies.** Cookies for zebrad, Zakura, zcashd and Zallet; none at all for
-  Zebend, whose RPC Zeal only ever reaches on loopback.
+  Zebra's and Zakura's releases (their signed sums) are a later phase.
+- **Authentication.** zebrad and Zakura both use a cookie.
 
 ## Backend
 
@@ -239,8 +161,8 @@ locks: each node's actors own their state, as the single node's do now.
 The supervisor changes little. It already takes its command line as configuration
 (`SupervisorConfig { command: ZebradCommand, .. }`); that becomes a `LaunchSpec` (program,
 arguments, environment, working directory, stop method) plus the kind's exit classifier,
-so zebrad's classes (`ConfigError`, `DbLocked`, `PortInUse`, `EosHalt`) stay zebrad's and a
-generic node is classified by its exit code. Each node keeps its own log ring, log file,
+so each kind's messages map to the classes (`ConfigError`, `DbLocked`, `PortInUse`,
+`EosHalt`). Each node keeps its own log ring, log file,
 pidfile and restart policy under `<app data>/nodes/<id>/`.
 
 ### Ports
@@ -268,14 +190,6 @@ flow shows the free space of the chosen folder and an estimate for the kind and 
 when several nodes share a disk, the overview sums their estimates against the free space
 and warns before the disk fills, not after.
 
-### Dependencies
-
-A service names the node it depends on. Zeal starts the dependency first and waits until
-its RPC answers, stops dependents before their dependency, and shows a dependent whose
-dependency is down as "waiting for Zebra · Mainnet" instead of letting it crash-loop. The
-dependency's connection details (address, port, cookie path) are written into the
-dependent's managed config, so changing a node's RPC port updates its dependents.
-
 ### Settings and migration
 
 `launcher.json` goes to schema version 3: the global settings stay (updates, appearance,
@@ -291,7 +205,7 @@ Every node-scoped command takes a `node` id: `start_node`, `stop_node`, `restart
 the log subscription. `get_node_docs` returns `NodeDocs { channel, book, config, changes }`,
 with absolute local HTML paths in Tauri and illustrative paths in the browser mock. New
 commands manage the list: `list_nodes`, `add_node` (validates a draft spec: ports, folder,
-binary, dependency), `update_node`, `remove_node`, `inspect_binary` (runs `--version` and
+binary), `update_node`, `remove_node`, `inspect_binary` (runs `--version` and
 guesses the kind) and `suggest_ports`. Events carry the node id (`status { node, status }`,
 and so on; a `tick` carries each node's id beside its changed values), and `nodes`
 publishes the summaries. The window streams one node's log, the one whose Dashboard or Logs
@@ -311,8 +225,6 @@ shown, and the backend's warning and error counts badge it meanwhile.
   everywhere it appears: overview, sidebar, tray, log lines in a combined view.
 - **Problems are explained before they happen.** Port, folder and disk conflicts show in
   the add-node flow with the fix ("use port 28233 instead"), not as a failed start.
-- **Relations are visible.** A service says what it uses ("reads Zebra · Mainnet"), and a
-  node says what depends on it before it is stopped or removed.
 
 ### Layout
 
@@ -322,13 +234,13 @@ A sidebar replaces the top tab bar once there is more than one node:
 +------------------------+------------------------------------------------------------+
 | (zebra) Zeal           |  Zebra · Mainnet  zebrad 7.0.0  [Running] [Stop] [Restart] |
 |                        |  Dashboard   Logs   Configure   Node settings              |
-| [Mainnet 4|Testnet 2]  | +--------------------------------------------------------+ |
+| [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |
-|  Overview          3/4 | |                                                        | |
+|  Overview          2/3 | |                                                        | |
 |  * Zebra          94 % | |                                                        | |
 |  * Zakura         97 % | |                                                        | |
-|  * Zaino       serving | |                                                        | |
-|  o zcashd      stopped | |                                                        | |
+|  o Zebra 2     stopped | |                                                        | |
+|                        | |                                                        | |
 |                        | |                                                        | |
 |                        | |                                                        | |
 |  + Add node            | |                                                        | |
@@ -347,7 +259,7 @@ A sidebar replaces the top tab bar once there is more than one node:
   add-node dialog starts on the network shown, and a node added on the other network takes
   the window there.
 - The sidebar lists the network's nodes with a status dot and one fact (sync percentage,
-  "at tip", "serving", "stopped", or "no answer" once a running node's RPC has been quiet for
+  "at tip", "stopped", or "no answer" once a running node's RPC has been quiet for
   30 s, a problem after 5 min, like the dashboard's verdict). Under 900 px it folds to a rail
   of dots.
 - A node's page has tabs scoped to it (Dashboard, Logs, Docs, Configure) plus Node
@@ -366,28 +278,23 @@ A sidebar replaces the top tab bar once there is more than one node:
 
 The tray follows: its tooltip summarises the nodes ("Zeal: 3 running, 1 stopped"), and its
 menu has Show, a submenu per node with Start and Stop, Start all, Stop all and Quit. Quit
-stops every node, dependents first, each within its own stop grace.
+stops every node, each within its own stop grace.
 
 ### Overview
 
 ```text
-  Mainnet · 4 nodes · 3 running · 1 stopped           [Start all] [Stop all] [+ Add node]
+  Mainnet · 3 nodes · 2 running · 1 stopped           [Start all] [Stop all] [+ Add node]
 
-  +-----------------------------+ +-----------------------------+ +---------------------+
-  | * Zebra · Mainnet    zebrad | | * Zakura · Mainnet   zakura | | o zcashd · Mainnet  |
-  | Syncing 94.5 %              | | Syncing 97.1 %              | | Stopped 2 days ago  |
-  | ##############....  2.95M   | | ###############...  3.03M   | |                     |
-  | 12 peers · block 4 s ago    | | 9 peers · block 6 s ago     | | 290 GB              |
-  | [Open] [Stop] [...]         | | [Open] [Stop] [...]         | | [Start] [...]       |
-  +-----------------------------+ +-----------------------------+ +---------------------+
-  +-----------------------------+
-  | * Zaino · Mainnet   indexer |
-  | Serving gRPC on :8137       |
-  | reads Zebra · Mainnet       |
-  +-----------------------------+
+  +-----------------------------+ +-----------------------------+ +-----------------------+
+  | * Zebra · Mainnet    zebrad | | * Zakura · Mainnet   zakura | | o Zebra · Mainnet 2   |
+  | Syncing 94.5 %              | | Syncing 97.1 %              | | Stopped 2 days ago    |
+  | ##############....  2.95M   | | ###############...  3.03M   | |                       |
+  | 12 peers · block 4 s ago    | | 9 peers · block 6 s ago     | | 290 GB                |
+  | [Open] [Stop] [...]         | | [Open] [Stop] [...]         | | [Start] [...]         |
+  +-----------------------------+ +-----------------------------+ +-----------------------+
 
-  Disk   /mnt/zebra  1.2 TB free, 540 GB used by 2 nodes
-  Ports  8233 8232 9999 Zebra · 18233 18232 19999 Zakura · 8137 Zaino · 28232 zcashd
+  Disk   /mnt/zebra  1.2 TB free, 830 GB used by 3 nodes
+  Ports  8233 8232 9999 Zebra · 28233 28232 19999 Zakura · 38233 38232 29999 Zebra 2
 ```
 
 Each card carries the node's verdict from today's health rules where the kind supports
@@ -400,16 +307,14 @@ A dialog in three steps, each validated as it is filled in:
 1. **Kind**: a card per kind with what it is, what it needs (bundled, or a program you
    provide) and where it runs. A kind that cannot run on this computer stays visible, with
    the reason, and cannot be picked.
-2. **Details**: the network (Zebend: Mainnet only), the name, the program, the node it
-   uses (services and the zcashd sidecar), the data folder with its free space, and the
-   ports, assigned around the existing nodes' with each move explained ("P2P 18233 instead
+2. **Details**: the network, the name, the program, the data folder with its free space,
+   and the ports, assigned around the existing nodes' with each move explained ("P2P 18233 instead
    of 8233, which Zebra · Mainnet uses"). For Zebra, the program is a bundled channel:
    Stable by default, Beta only when semver-newer than Stable, or Nightly. Prerelease
    choices show version, short commit, pin date and warnings, and the review states that
    the channel cannot be changed after creation because of database downgrade risk. Later
-   phases add a binary picked from disk and inspected with `--version`, or a checkout or
-   command line. Other kind caveats show here too: Zebend unaudited, Zallet beta, Zaino
-   before NU7, Zakura's CPU requirement.
+   phases add a binary picked from disk and inspected with `--version`. Zakura's caveat, its
+   CPU requirement, shows here too.
 3. **Review**: everything Zeal will set up, including the immutable channel and the config
    it will write, then "Add" or "Add and start".
 
@@ -424,15 +329,14 @@ Settings → Nodes.
 1. **Overview and node pages in the UI, against the mock.** The sidebar, overview, node
    header and add-node dialog, built on a node list that the real backend reports as one
    node until phase 2 lands, so nothing changes for users in between. The mock's `?herd`
-   flag adds five nodes, including a Nightly Zebra on Testnet, and covers channel and docs
+   flag adds three nodes, including a Nightly Zebra on Testnet, and covers channel and docs
    states. Screenshotted for review. Mainnet and Testnet tabs at the top of the sidebar
    scope the whole window to one network, with Testnet marked in the warning tone.
 2. **Several zebrad nodes**, in two parts.
    - **2a, built**: the registry, per-node runtimes, port assignment and the port check at
      every start, settings v3 and its migration, node-scoped commands and events, the
      add-node dialog on the real backend (zebrad on Mainnet or Testnet, with an immutable
-     Stable, available Beta or Nightly bundled channel; the other kinds visible as coming
-     later; the data folder with its free space; the warning for a second node on one
+     Stable, available Beta or Nightly bundled channel; Zakura visible as coming later; the data folder with its free space; the warning for a second node on one
      network), offline Book/Config/Changes docs for the selected channel, Node settings
      with the name, the start at launch and Remove, Settings → Nodes as the single-node
      entry point to the dialog, an update that stops and starts every node and checks each
@@ -442,30 +346,24 @@ Settings → Nodes.
      folder and ports in Node settings, and the first run's pointer to Settings → Nodes.
 3. **Zakura**, as a variant of the zebrad adapter: its binary, `zakura.toml`, pruning and
    start from a snapshot.
-4. **The generic adapter** and fake-zebrad's mode that behaves like a zcashd-compatible
-   binary for tests; Zebend as a preset once it can be built elsewhere.
-5. **Zaino, Zallet and the zcashd sidecar**, with dependencies, Zallet's wallet setup and
-   a zebrad built with the `indexer` feature. zingod can become a node kind here.
-6. **Later**: verified downloads of other projects' releases, tailored dashboards for kinds
-   other than zebrad, containers.
+4. **The generic adapter**: dropped on 2026-12-08.
+5. **Zaino, Zallet and the zcashd sidecar**: dropped on 2026-12-08.
+6. **Later**: verified downloads of Zebra's and Zakura's releases, a tailored dashboard for
+   Zakura, containers.
 
 ## Open questions
 
 Decided on 2026-11-03, for phase 2:
 
-1. Zeal bundles only zebrad. Every other kind comes through a program the user picks, in
-   the phase that adds it; Zakura's signed release sums make it the first candidate for a
-   verified download later.
-2. Zallet's zebrad with the `indexer` feature: decided with Zaino, Zallet and the zcashd
-   sidecar, which come later (phase 5).
-3. zcashd as its own node or zebrad's `[zcashd_compat]` supervision: also phase 5.
-4. **Decided:** every zebrad node in phase 2 uses one of the three bundled channels,
+1. Zeal bundles only zebrad. Zakura comes through a program the user picks; its signed
+   release sums make it a candidate for a verified download later.
+2. **Decided:** every zebrad node in phase 2 uses one of the three bundled channels,
    Stable (default), Beta (only when semver-newer than Stable) or Nightly. The choice is
    made at creation and is immutable so Stable never reopens a newer Zebra database;
    trying another channel requires another node and data folder. A zebrad binary the user
-   picks comes with the programs of the other kinds.
-5. No Regtest yet.
-6. At most eight nodes (`MAX_NODES`).
+   picks comes with Zakura's programs.
+3. No Regtest yet.
+4. At most eight nodes (`MAX_NODES`).
 
 ## Built differently
 

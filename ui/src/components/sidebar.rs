@@ -215,10 +215,9 @@ fn NodeItem(node: NodeState) -> impl IntoView {
     let state = AppState::get();
     let summary = Memo::new(move |_| {
         let now = state.now.get();
-        let kind = node.info.with(|info| info.kind);
         node.status.with(|status| {
             node.stats
-                .with(|stats| summarize(kind, status, stats.as_ref(), now))
+                .with(|stats| summarize(status, stats.as_ref(), now))
         })
     });
     let active = move || state.node() == node && state.tab.get().is_node_tab();
@@ -308,7 +307,6 @@ mod tests {
             name: name.into(),
             kind: NodeKind::Zebrad,
             network: Network::Mainnet,
-            depends_on: None,
             data_dir: String::new(),
             own_folder: None,
             ports: Vec::new(),
