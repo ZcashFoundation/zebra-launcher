@@ -541,13 +541,7 @@ fn validate(peers: Vec<Peer>) -> (List, u32) {
         .into_iter()
         .filter_map(|peer| {
             let addr: Option<SocketAddr> = peer.addr.parse().ok();
-            let addr = addr.and_then(|addr| {
-                let ip = match addr.ip() {
-                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-                    ip => ip,
-                };
-                (!ip.is_unspecified() && addr.port() != 0).then(|| SocketAddr::new(ip, addr.port()))
-            });
+            let addr = addr.and_then(|addr| usable(addr.ip(), addr.port()));
             let Some(addr) = addr else {
                 dropped = dropped.saturating_add(1);
                 return None;
@@ -562,6 +556,16 @@ fn validate(peers: Vec<Peer>) -> (List, u32) {
     list.sort_by_key(|(addr, _)| *addr);
     list.dedup_by_key(|(addr, _)| *addr);
     (list, dropped)
+}
+
+/// `ip` and `port` as Zeal keeps a peer's address, an IPv4-mapped IPv6 address as the IPv4 one;
+/// `None` when the address is unspecified or the port 0.
+fn usable(ip: IpAddr, port: u16) -> Option<SocketAddr> {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        ip => ip,
+    };
+    (!ip.is_unspecified() && port != 0).then(|| SocketAddr::new(ip, port))
 }
 
 /// A peer-written user agent as printable ASCII, anything else as `?`, then cut to
