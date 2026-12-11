@@ -1745,7 +1745,7 @@ New fake-zebrad modes, documented in its mode table:
 
 | Variable | Effect | Test |
 | --- | --- | --- |
-| `FAKE_ZEBRAD_BURN_MS=1500` | One thread spins after `Starting zebrad` until it has used 1.5 s of CPU time, however loaded the computer is. | `cpu_secs` ≥ 0.8; some sample has `cpu_cores` > 0.3. |
+| `FAKE_ZEBRAD_BURN_MS=1500` | One thread spins after `Starting zebrad` until it has used 1.5 s of CPU time, however loaded the computer is. | `cpu_secs` ≥ 0.8; some sample has `cpu_cores` of at least half the run's average, `cpu_secs / run_secs`. |
 | `FAKE_ZEBRAD_ALLOC_MB=128` | Allocates, touches every page, holds until exit. | Memory ≥ 100 MiB; peak ≥ memory. |
 | `FAKE_ZEBRAD_WRITE_MB=32` | Writes under `CARGO_TARGET_TMPDIR`, on a real disk rather than a tmpfs `/tmp`, then `sync_all`. | `written_bytes` ≥ 32 MB (lenient on Windows, where pipes count). |
 | `FAKE_ZEBRAD_CHILD=busy` | A `fake-zebrad child` that spins 500 ms of CPU time and lives 10 s, waited for. | 2 processes while it lives; `cpu_secs` does not drop after it exits (Linux `cutime`, macOS `ri_child_*`, Windows job). |

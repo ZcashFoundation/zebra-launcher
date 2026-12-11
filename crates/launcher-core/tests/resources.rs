@@ -177,7 +177,13 @@ async fn a_busy_thread_shows_as_cpu() {
         );
     }
     assert!(sample.descriptors.unwrap_or(0) > 0);
-    assert!(busiest > 0.3, "some interval was busy: {busiest}");
+    // The rates, weighted by their intervals, average `cpu_secs / run_secs` over the run, so
+    // the busiest is at least that. Half of it leaves room for a sample the watch skipped.
+    let average = sample.cpu_secs / sample.run_secs;
+    assert!(
+        busiest >= average / 2.0,
+        "some interval was busy: {busiest}, against {average} on average"
+    );
     live.stop().await;
 }
 
