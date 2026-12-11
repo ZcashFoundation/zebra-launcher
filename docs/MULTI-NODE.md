@@ -287,13 +287,14 @@ a new node's, and the list is saved once with it.
 
 **Probing.** A port is in use when binding it fails as the node's own bind would: with
 `AddrInUse`, or with `PermissionDenied`, which is also how Windows refuses a port in an
-excluded range (Hyper-V, WSL2, Docker) or one held for exclusive use. Zeal binds without
-listening: a P2P port on `0.0.0.0` and on `[::]`, where zebrad listens, so a program
-listening for IPv6 only holds it too (a host without IPv6 counts as free there); a QUIC port
-on UDP `0.0.0.0`; every other port on TCP loopback. The first node is made with its kind's
-defaults: while the first run is not done, Zeal moves it off ports another program holds
-when it opens, saving the list once, and probes the ports of the network the first run
-picks.
+excluded range (Hyper-V, WSL2, Docker) or one held for exclusive use. On Linux and macOS
+`PermissionDenied` means the system keeps the port from Zeal's nodes (one below 1024 for a user
+without the rights), and the refusal says so rather than naming another program. Zeal binds
+without listening: a P2P port on `0.0.0.0` and on `[::]`, where zebrad listens, so a program
+listening for IPv6 only holds it too (a host without IPv6 counts as free there); a QUIC port on
+UDP `0.0.0.0`; every other port on TCP loopback. The first node is made with its kind's
+defaults: while the first run is not done, Zeal moves it off ports another program holds when
+it opens, saving the list once, and probes the ports of the network the first run picks.
 
 **Editing.** `update_node` takes new ports, checked as an add's are: one for each role the
 kind listens on and no other role, none 0, no port or role twice, none another node's and

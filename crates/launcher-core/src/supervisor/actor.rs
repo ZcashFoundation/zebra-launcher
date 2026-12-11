@@ -23,7 +23,7 @@ use tokio::{
 };
 
 use super::{
-    BeforeSpawn, Cmd, Listener, LogSubscription, Note, StartOptions, SupervisorConfig,
+    BeforeSpawn, Cmd, Listener, LogSubscription, Note, Refusal, StartOptions, SupervisorConfig,
     SupervisorError,
 };
 use crate::{
@@ -653,12 +653,16 @@ impl Actor {
             )))
         });
         let taken = (prepared.as_ref().ok()).and_then(|(listeners, _)| first_taken(listeners));
-        if let Some(taken) = taken {
-            let detail = format!(
-                "the {} port {} is already in use by another program",
-                taken.role.label(),
-                taken.addr
-            );
+        if let Some((taken, refusal)) = taken {
+            let (role, addr) = (taken.role.label(), taken.addr);
+            let detail = match refusal {
+                Refusal::InUse => {
+                    format!("the {role} port {addr} is already in use by another program")
+                }
+                Refusal::Denied => {
+                    format!("the system does not let Zeal's nodes use the {role} port {addr}")
+                }
+            };
             self.note(format!("not starting zebrad: {detail}"));
             let info = ExitInfo {
                 code: None,
@@ -1289,10 +1293,10 @@ impl Actor {
     }
 }
 
-/// The first of `listeners` whose address another program holds
-/// ([`super::taken`]).
-fn first_taken(listeners: &[Listener]) -> Option<Listener> {
-    listeners.iter().copied().find(super::taken)
+/// The first of `listeners` whose address another program holds or the system refuses
+/// ([`super::refusal`]), and why.
+fn first_taken(listeners: &[Listener]) -> Option<(Listener, Refusal)> {
+    (listeners.iter()).find_map(|listener| Some((*listener, super::refusal(listener)?)))
 }
 
 async fn sleep_until_or_never(deadline: Option<Instant>) {

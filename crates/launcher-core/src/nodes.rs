@@ -257,7 +257,12 @@ pub fn check_list(nodes: &[NodeSpec]) -> Result<(), NodeListError> {
         for (at, port) in node.ports.iter().enumerate() {
             if let Some(why) = role_problem(node.kind, &node.ports[..at], port.role) {
                 let (id, role, port) = (node.id.clone(), port.role, port.port);
-                return Err(NodeListError::BadRole { id, role, port, why });
+                return Err(NodeListError::BadRole {
+                    id,
+                    role,
+                    port,
+                    why,
+                });
             }
             if earlier
                 .clone()
@@ -338,6 +343,9 @@ pub enum NodeError {
     /// Another program on this computer has the port.
     #[error("the {} port {port} is in use by another program", role.label())]
     PortInUse { role: PortRole, port: u16 },
+    /// The system keeps the port from Zeal's nodes: on Unix, one below 1024.
+    #[error("the system does not let Zeal's nodes use the {} port {port}", role.label())]
+    PortDenied { role: PortRole, port: u16 },
     /// The data folder is not an absolute path.
     #[error("the data folder {0:?} is not an absolute path")]
     RelativeDataDir(String),
@@ -1164,7 +1172,10 @@ mod tests {
         // probed before every start.
         for (extra, why) in [
             ((PortRole::P2p, 30000), "the node has a port for it already"),
-            ((PortRole::Quic, 18234), "this kind of node does not listen on it"),
+            (
+                (PortRole::Quic, 18234),
+                "this kind of node does not listen on it",
+            ),
         ] {
             let (role, port) = extra;
             assert_eq!(

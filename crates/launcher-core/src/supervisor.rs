@@ -112,7 +112,7 @@ pub struct SupervisorConfig {
     /// addresses zebrad will listen on, from one reading of the node. Each is checked before the
     /// spawn: one that another program holds fails the start as
     /// [`launcher_types::ExitClass::PortInUse`] before zebrad runs. zebrad's own detection of a
-    /// port in use stays the backstop: the check binds each address briefly ([`addr_in_use`]),
+    /// port in use stays the backstop: the check binds each address briefly ([`refusal`]),
     /// which some systems allow even while another program listens there. The RPC, metrics and
     /// health ones are the run's `Status::rpc_addr`, `metrics_addr` and `health_addr`. `None`
     /// runs nothing and checks no address.
@@ -165,6 +165,16 @@ pub struct Listener {
     pub addr: SocketAddr,
 }
 
+/// Why a node cannot listen on a port ([`refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Another program holds it.
+    InUse,
+    /// The system keeps it from Zeal's nodes: on Unix, a port below 1024 without the rights
+    /// for it.
+    Denied,
+}
+
 /// Whether another socket holds `addr`, or the system keeps it from Zeal's
 /// nodes: binding a TCP socket to it is [`refused`]. Any other failure (no
 /// IPv6) does not count; zebrad reports it.
@@ -176,44 +186,46 @@ pub struct Listener {
 /// Unix, so a port with connections in `TIME_WAIT` is free; on Windows that
 /// option would let the bind succeed over a live listener, so it is not set.
 pub fn addr_in_use(addr: SocketAddr) -> bool {
+    tcp_refusal(addr).is_some()
+}
+
+/// Why binding a TCP socket to `addr` is [`refused`], if it is.
+fn tcp_refusal(addr: SocketAddr) -> Option<Refusal> {
     let socket = match addr {
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
     };
-    let Ok(socket) = socket else {
-        return false;
-    };
+    let socket = socket.ok()?;
     #[cfg(unix)]
-    if socket.set_reuseaddr(true).is_err() {
-        return false;
-    }
+    socket.set_reuseaddr(true).ok()?;
     refused(socket.bind(addr))
 }
 
-/// Whether a bind failed as a node's own would: `AddrInUse`, or
-/// `PermissionDenied`, which is also how Windows refuses a port in an excluded
-/// range (Hyper-V, WSL2, Docker) or one held for exclusive use (`WSAEACCES`).
-fn refused<T>(bound: io::Result<T>) -> bool {
-    let kind = bound.err().map(|err| err.kind());
-    matches!(
-        kind,
-        Some(io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied)
-    )
+/// Whether a bind failed as a node's own would: `AddrInUse`, or `PermissionDenied`. On Windows
+/// that is how a port in an excluded range (Hyper-V, WSL2, Docker) or one held for exclusive use
+/// is refused (`WSAEACCES`), so it is in use; on Unix the system keeps the port from Zeal.
+fn refused<T>(bound: io::Result<T>) -> Option<Refusal> {
+    match bound.err()?.kind() {
+        io::ErrorKind::AddrInUse => Some(Refusal::InUse),
+        io::ErrorKind::PermissionDenied if cfg!(windows) => Some(Refusal::InUse),
+        io::ErrorKind::PermissionDenied => Some(Refusal::Denied),
+        _ => None,
+    }
 }
 
-/// Whether another socket holds `listener`'s address: [`addr_in_use`] for a TCP
+/// Why a node cannot listen on `listener`'s address, if it cannot: [`tcp_refusal`] for a TCP
 /// listener, a UDP bind for Zakura's QUIC one. A P2P port is probed on `[::]`
 /// too, where zebrad listens: a program that listens there for IPv6 only
 /// holds it as well. A host without IPv6 fails that bind otherwise, and the
 /// port counts as free.
-pub fn taken(listener: &Listener) -> bool {
+pub fn refusal(listener: &Listener) -> Option<Refusal> {
     match listener.role {
         PortRole::Quic => refused(std::net::UdpSocket::bind(listener.addr)),
         PortRole::P2p => {
             let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, listener.addr.port()));
-            addr_in_use(listener.addr) || addr_in_use(v6)
+            tcp_refusal(listener.addr).or_else(|| tcp_refusal(v6))
         }
-        _ => addr_in_use(listener.addr),
+        _ => tcp_refusal(listener.addr),
     }
 }
 

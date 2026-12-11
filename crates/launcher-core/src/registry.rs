@@ -61,7 +61,7 @@ use crate::{
     rpc::{RpcClient, RpcError},
     runtime::{self, NodeActors},
     settings::SettingsHandle,
-    supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
+    supervisor::{self, Listener, Note, Refusal, StartOptions, SupervisorConfig, SupervisorError},
     updates::EosStats,
 };
 #[cfg(target_os = "linux")]
@@ -70,8 +70,9 @@ use {
     launcher_types::ExitClass::EosHalt,
 };
 
-/// Whether another program holds a node's port: `(role, port)`.
-pub type PortProbe = Arc<dyn Fn(PortRole, u16) -> bool + Send + Sync>;
+/// Why a node cannot have a port, `(role, port)`, if it cannot: another program holds it, or the
+/// system refuses it.
+pub type PortProbe = Arc<dyn Fn(PortRole, u16) -> Option<Refusal> + Send + Sync>;
 
 /// The binary a node's program runs, resolved at every start ([`NodeHandle::start`]), or why
 /// there is none.
@@ -111,7 +112,8 @@ pub struct RegistryConfig {
     /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
     /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
     pub recorder: Option<RecorderSender>,
-    /// Whether another program holds a port, for the ports a node is given or changed to.
+    /// Whether another program holds a port, or the system refuses it, for the ports a node is
+    /// given or changed to.
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
     pub sizes: Arc<SizeCache>,
@@ -129,7 +131,7 @@ impl RegistryConfig {
     /// Every node runs `zebrad`, whatever its program, with zebrad's polling
     /// intervals, a hub of its own that reads this platform's trees every
     /// [`resources::INTERVAL`], a port counts as in use when binding it fails
-    /// ([`port_in_use`]), and folders are resolved with [`firstrun::resolve`]
+    /// ([`port_refusal`]), and folders are resolved with [`firstrun::resolve`]
     /// within [`FOLDER_READ_LIMIT`]. [`Self::with_resolver`] resolves each
     /// node's program.
     pub fn new(paths: Paths, zebrad: impl Into<PathBuf>) -> Self {
@@ -153,7 +155,7 @@ impl RegistryConfig {
             resource_interval: resources::INTERVAL,
             reader: resources::platform_reader(),
             recorder: None,
-            port_in_use: Arc::new(port_in_use),
+            port_in_use: Arc::new(port_refusal),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
             folder_read_limit: FOLDER_READ_LIMIT,
@@ -205,10 +207,15 @@ pub fn listen_addr(role: PortRole, port: u16) -> SocketAddr {
 
 /// Whether another program holds `port`, or the system keeps it from the
 /// node: binding [`listen_addr`] fails as the node's own would
-/// ([`supervisor::taken`], which never listens and probes P2P on `[::]` too).
-pub fn port_in_use(role: PortRole, port: u16) -> bool {
+/// ([`supervisor::refusal`], which never listens and probes P2P on `[::]` too).
+pub fn port_refusal(role: PortRole, port: u16) -> Option<Refusal> {
     let addr = listen_addr(role, port);
-    supervisor::taken(&Listener { role, addr })
+    supervisor::refusal(&Listener { role, addr })
+}
+
+/// Whether a node cannot have `port` ([`port_refusal`]).
+pub fn port_in_use(role: PortRole, port: u16) -> bool {
+    port_refusal(role, port).is_some()
 }
 
 /// The addresses zebrad listens on with `spec`'s ports: those a spawn checks and its run
@@ -777,10 +784,11 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         summaries_tx: watch::channel(Vec::new()).0,
     };
     let mut specs = actor.settings.nodes();
-    let probe = &*actor.config.port_in_use;
-    let mut added = nodes::add_missing_ports(&mut specs, probe);
+    let refusal = actor.config.port_in_use.clone();
+    let probe = |role, port| refusal(role, port).is_some();
+    let mut added = nodes::add_missing_ports(&mut specs, &probe);
     if !actor.settings.current().first_run_done {
-        added |= nodes::free_first_ports(&mut specs, probe);
+        added |= nodes::free_first_ports(&mut specs, &probe);
     }
     for spec in specs {
         runtime::prepare_files(&actor.config.paths, &spec);
@@ -1568,6 +1576,19 @@ impl Actor {
         in_use
     }
 
+    /// `err`, a refused port named for what keeps the node from it: the system, rather than
+    /// another program.
+    fn port_cause(&self, err: NodeError) -> NodeError {
+        match err {
+            NodeError::PortInUse { role, port }
+                if (self.config.port_in_use)(role, port) == Some(Refusal::Denied) =>
+            {
+                NodeError::PortDenied { role, port }
+            }
+            err => err,
+        }
+    }
+
     async fn save(&self, specs: Vec<NodeSpec>) -> Result<(), NodeError> {
         self.settings
             .save_nodes(specs)
@@ -1659,8 +1680,9 @@ impl Actor {
         let in_use = self.config.port_in_use.clone();
         let others = self.planned();
         let planned = nodes::plan_new_node(&draft, &others, &self.config.paths, &|role, port| {
-            in_use(role, port)
-        });
+            in_use(role, port).is_some()
+        })
+        .map_err(|err| self.port_cause(err));
         let spec = match planned.and_then(|spec| self.check_not_deleting(&spec).map(|()| spec)) {
             Ok(spec) => spec,
             Err(err) => {
@@ -1784,8 +1806,10 @@ impl Actor {
                 .collect()
         };
         let in_use = &*self.config.port_in_use;
-        let probe = |role: PortRole, port: u16| !own.contains(&port) && in_use(role, port);
-        let next = nodes::plan_update(&current, &update, &others, rename, &probe)?;
+        let probe =
+            |role: PortRole, port: u16| !own.contains(&port) && in_use(role, port).is_some();
+        let next = nodes::plan_update(&current, &update, &others, rename, &probe)
+            .map_err(|err| self.port_cause(err))?;
         if next == current {
             return Ok(runtime.handle.info());
         }

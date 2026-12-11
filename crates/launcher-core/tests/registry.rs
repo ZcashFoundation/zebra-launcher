@@ -32,7 +32,7 @@ use launcher_core::{
     resources,
     settings::{SettingsHandle, SettingsStore},
     stream::pump_logs,
-    supervisor::{BeforeSpawn, Note, StartOptions, SupervisorError},
+    supervisor::{BeforeSpawn, Note, Refusal, StartOptions, SupervisorError},
     updates::EosStats,
 };
 use launcher_types::{
@@ -108,7 +108,7 @@ fn configure_fake(
     }));
     config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
     config.metrics_interval = Duration::from_millis(200);
-    config.port_in_use = Arc::new(in_use);
+    config.port_in_use = Arc::new(move |role, port| in_use(role, port).then_some(Refusal::InUse));
     config
 }
 
@@ -1359,7 +1359,12 @@ fn an_ipv6_only_listener_holds_a_p2p_port() {
 /// restart) ran the new file and recorded the old port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_next_start() {
-    let fx = fixture_with(true, registry::port_in_use).await;
+    let fx = fixture_from(true, |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.port_in_use = Arc::new(registry::port_refusal);
+        config
+    })
+    .await;
     let node = fx.registry.first().expect("the first node");
     within(node.start(&done(), StartOptions::default()))
         .await
@@ -1390,6 +1395,19 @@ async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_n
             port: held
         }
     );
+    // M4 review: a port below 1024, which a user may not bind on Unix, was said to be in use
+    // by another program. Root may bind it, so the check runs only where the bind is refused.
+    #[cfg(unix)]
+    if std::net::TcpListener::bind("127.0.0.1:1").is_err() {
+        let err = within(fx.registry.update(&node.id, with_rpc(1)))
+            .await
+            .expect_err("the system keeps port 1");
+        let denied = NodeError::PortDenied {
+            role: PortRole::Rpc,
+            port: 1,
+        };
+        assert_eq!(err, denied);
+    }
 
     let rpc = free_ports(1)[0];
     let info = within(fx.registry.update(&node.id, with_rpc(rpc)))
