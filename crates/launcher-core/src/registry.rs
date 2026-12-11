@@ -67,8 +67,9 @@ use crate::{
 /// Whether another program holds a node's port: `(role, port)`.
 pub type PortProbe = Arc<dyn Fn(PortRole, u16) -> bool + Send + Sync>;
 
-/// The bundled zebrad to run for a channel.
-pub type ZebradResolver = Arc<dyn Fn(ZebradChannel) -> PathBuf + Send + Sync>;
+/// The binary a node's program runs, resolved at every start ([`NodeHandle::start`]), or why
+/// there is none.
+pub type ProgramResolver = Arc<dyn Fn(&NodeSpec) -> io::Result<PathBuf> + Send + Sync>;
 
 /// A last word on each node's supervisor configuration before it starts: the
 /// app sets the stdin-close mode, tests a fake zebrad's mode and fast timings.
@@ -88,10 +89,8 @@ pub const FOLDER_READ_LIMIT: Duration = Duration::from_secs(10);
 pub struct RegistryConfig {
     /// The launcher's directories.
     pub paths: Paths,
-    /// The stable bundled zebrad, for callers using [`RegistryConfig::new`].
-    pub zebrad: PathBuf,
-    /// The bundled zebrad for each channel, when the caller resolves them all.
-    resolver: Option<ZebradResolver>,
+    /// The binary each node runs, resolved at every start.
+    resolver: ProgramResolver,
     /// Applied to every node's supervisor configuration.
     pub customize: Option<Customize>,
     /// How often each node's RPC monitor polls each of its tiers.
@@ -117,17 +116,27 @@ pub struct RegistryConfig {
 }
 
 impl RegistryConfig {
-    /// The single-stable-path configuration: zebrad's polling intervals, a
-    /// hub of its own that reads this platform's trees every
+    /// Every node runs `zebrad`, whatever its program, with zebrad's polling
+    /// intervals, a hub of its own that reads this platform's trees every
     /// [`resources::INTERVAL`], a port counts as in use when binding it fails
     /// ([`port_in_use`]), and folders are resolved with [`firstrun::resolve`]
-    /// within [`FOLDER_READ_LIMIT`]. Use [`Self::with_resolver`] to run beta
-    /// or nightly nodes.
+    /// within [`FOLDER_READ_LIMIT`]. [`Self::with_resolver`] resolves each
+    /// node's program.
     pub fn new(paths: Paths, zebrad: impl Into<PathBuf>) -> Self {
+        let zebrad = zebrad.into();
+        Self::with_resolver(paths, move |_| Ok(zebrad.clone()))
+    }
+
+    /// The defaults of [`Self::new`], with each node's binary resolved from
+    /// its spec by `resolver` at every start ([`resolve_program`] for the
+    /// app's rules).
+    pub fn with_resolver(
+        paths: Paths,
+        resolver: impl Fn(&NodeSpec) -> io::Result<PathBuf> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             paths,
-            zebrad: zebrad.into(),
-            resolver: None,
+            resolver: Arc::new(resolver),
             customize: None,
             monitor_cadence: Cadence::default(),
             metrics_interval: launcher_types::metrics::METRICS_INTERVAL,
@@ -140,35 +149,22 @@ impl RegistryConfig {
             folder_read_limit: FOLDER_READ_LIMIT,
         }
     }
+}
 
-    /// The defaults of [`Self::new`], with the bundled zebrad for each channel
-    /// selected by `resolver` when a node's supervisor is configured.
-    pub fn with_resolver(
-        paths: Paths,
-        resolver: impl Fn(ZebradChannel) -> PathBuf + Send + Sync + 'static,
-    ) -> Self {
-        let mut config = Self::new(paths, PathBuf::new());
-        config.resolver = Some(Arc::new(resolver));
-        config
-    }
-
-    /// The zebrad binary for `program`. The legacy constructor has only a
-    /// stable binary and refuses to substitute it for another channel.
-    pub fn zebrad_for(&self, program: &NodeProgram) -> io::Result<PathBuf> {
-        let channel = program.channel();
-        if let Some(resolver) = &self.resolver {
-            return Ok(resolver(channel));
-        }
-        if channel == ZebradChannel::Stable {
-            return Ok(self.zebrad.clone());
-        }
-        Err(io::Error::new(
+/// The binary `spec`'s program runs: the bundled zebrad of its channel, which
+/// `bundled` finds, or a picked file as it is. A release is not downloaded yet:
+/// that fails the start with the reason.
+pub fn resolve_program(
+    spec: &NodeSpec,
+    bundled: impl Fn(ZebradChannel) -> PathBuf,
+) -> io::Result<PathBuf> {
+    match (&spec.program, spec.program.channel()) {
+        (_, Some(channel)) => Ok(bundled(channel)),
+        (NodeProgram::File { path }, None) => Ok(PathBuf::from(path)),
+        (_, None) => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!(
-                "no bundled zebrad path was configured for the {} channel",
-                channel.as_str()
-            ),
-        ))
+            "release not downloaded: Linux downloads come later",
+        )),
     }
 }
 
@@ -206,10 +202,10 @@ pub struct NodeSummary {
     pub phase: Phase,
 }
 
-/// The nodes' phases as one, for the updater, which stops and restarts them
-/// together: `Failed { EosHalt }` when a node halted at its end of support
-/// (they all run the bundled zebrad), else `Running` while any node runs or
-/// will without the user ([`Phase::is_active`]), else `Stopped`.
+/// The phases of the nodes that run a bundled zebrad as one, for the updater,
+/// which replaces that zebrad: `Failed { EosHalt }` when a node halted at its
+/// end of support, else `Running` while any node runs or will without the user
+/// ([`Phase::is_active`]), else `Stopped`.
 pub fn herd_phase<'a>(phases: impl IntoIterator<Item = &'a Phase>) -> Phase {
     let mut active = false;
     for phase in phases {
@@ -304,6 +300,18 @@ pub struct NodeHandle {
     pub log_counts: watch::Receiver<LogCounts>,
     /// Keeps the node's starts, data changes and config writes apart.
     pub gates: NodeGates,
+    /// Resolves the node's program at every start.
+    resolver: Resolver,
+}
+
+/// [`RegistryConfig`]'s program resolver, as a node's handle keeps it.
+#[derive(Clone)]
+struct Resolver(ProgramResolver);
+
+impl std::fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Resolver")
+    }
 }
 
 /// Why a node did not start.
@@ -359,7 +367,7 @@ impl NodeHandle {
     /// Starts the node the way every start does: not before the first run is
     /// done ([`firstrun::start_allowed`]) and not while its data is being
     /// changed, holding a start permit until zebrad accepted its
-    /// configuration.
+    /// configuration, after [`Self::prepare`].
     pub async fn start(
         &self,
         settings: &Settings,
@@ -367,7 +375,36 @@ impl NodeHandle {
     ) -> Result<(), StartError> {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
+        self.prepare().await?;
         self.supervisor.start_with(options).await?;
+        Ok(())
+    }
+
+    /// What every start does first, holding the node's config permit: it
+    /// writes the managed keys of `zebrad.toml` again ([`config::ensure`]),
+    /// so a key edited on disk does not reach zebrad, and resolves the node's
+    /// program, which its supervisor runs from its next spawn on, crash
+    /// restarts included. A program that does not resolve fails that spawn
+    /// as `SpawnFailed` with the reason. A `zebrad.toml` that cannot be
+    /// updated is logged and the start goes on: zebrad reports a broken file,
+    /// and the editor can fix it.
+    async fn prepare(&self) -> Result<(), StartError> {
+        let _config = self
+            .gates
+            .try_config_permit()
+            .map_err(StartError::Refused)?;
+        let spec = self.spec();
+        let (files, keys) = (self.paths.clone(), self.managed_keys());
+        let resolver = self.resolver.0.clone();
+        let program = blocking(move || {
+            if let Err(err) = config::ensure(&files, &keys) {
+                tracing::error!(%err, "could not update the managed keys in zebrad.toml");
+            }
+            Ok(resolver(&spec).map_err(|err| err.to_string()))
+        })
+        .await
+        .map_err(SupervisorError::Spawn)?;
+        self.supervisor.set_command(program).await?;
         Ok(())
     }
 
@@ -394,6 +431,7 @@ impl NodeHandle {
     pub async fn restart(&self, settings: &Settings) -> Result<(), StartError> {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
+        self.prepare().await?;
         self.supervisor.restart().await?;
         Ok(())
     }
@@ -1010,12 +1048,17 @@ impl RegistryHandle {
         }
     }
 
-    /// The nodes' status as the updater follows it: [`herd_phase`] of their
-    /// phases, kept up to date by a task until the receiver or the registry
-    /// is gone.
+    /// The nodes' status as the updater follows it: [`herd_phase`] of the
+    /// phases of the nodes on a bundled program, kept up to date by a task
+    /// until the receiver or the registry is gone.
     pub fn watch_herd(&self) -> watch::Receiver<launcher_types::Status> {
         let fold = |summaries: &[NodeSummary]| launcher_types::Status {
-            phase: herd_phase(summaries.iter().map(|summary| &summary.phase)),
+            phase: herd_phase(
+                summaries
+                    .iter()
+                    .filter(|summary| summary.info.program.channel().is_some())
+                    .map(|summary| &summary.phase),
+            ),
             ..launcher_types::Status::default()
         };
         let mut summaries = self.summaries.clone();
@@ -1040,13 +1083,14 @@ impl RegistryHandle {
     }
 
     /// The statistics the updater reads the end of support from: those of
-    /// the zebrad node on Mainnet, the only network with one, whose end of
-    /// support comes first, among the nodes that report statistics (a node
-    /// reports none while it is not running); `Mainnet(None)` while no such
-    /// node does, and [`EosStats::NoMainnetNode`] while no zebrad node is on
-    /// Mainnet. Kept up to date by a task, which follows the node list too,
-    /// until the receiver or the registry is gone; the receiver hears of a
-    /// change of the value only.
+    /// the nodes on Mainnet, the only network with one, that run a bundled
+    /// zebrad, which an update replaces, whose end of support comes first,
+    /// among the nodes that report statistics (a node reports none while it
+    /// is not running); `Mainnet(None)` while no such node does, and
+    /// [`EosStats::NoMainnetNode`] while no such node is on Mainnet. Kept up
+    /// to date by a task, which follows the node list too, until the receiver
+    /// or the registry is gone; the receiver hears of a change of the value
+    /// only.
     pub fn eos_stats(&self) -> watch::Receiver<EosStats> {
         let registry = self.clone();
         // Until the task looked: nothing heard, which clears nothing.
@@ -1067,7 +1111,7 @@ impl RegistryHandle {
                     .iter()
                     .filter(|node| {
                         let spec = node.spec();
-                        spec.kind == launcher_types::NodeKind::Zebrad
+                        spec.program.channel().is_some()
                             && spec.network == launcher_types::Network::Mainnet
                     })
                     .map(|node| node.stats.clone())
@@ -1259,6 +1303,7 @@ impl Actor {
                 spec: spec_rx,
                 launcher: self.config.paths.clone(),
                 gates: NodeGates::new(supervisor.watch_status()),
+                resolver: Resolver(self.config.resolver.clone()),
                 log_counts: supervisor.watch_log_counts(),
                 paths,
                 supervisor,

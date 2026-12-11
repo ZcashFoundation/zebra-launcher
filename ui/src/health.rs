@@ -220,9 +220,10 @@ fn update_failure_applies(failure: &UpdateHealthFailure, input: &HealthInput<'_>
     let back = input.status.phase == Phase::Running
         && input.status.rpc_addr.is_some()
         && input.stats.is_some_and(|stats| {
+            // A release or a picked file is not the update's: no version to wait for.
             info.program
                 .channel()
-                .version_matches(&stats.zebrad_version)
+                .is_none_or(|channel| channel.version_matches(&stats.zebrad_version))
         });
     !back
 }

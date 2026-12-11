@@ -321,8 +321,8 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let sizes = Arc::new(SizeCache::default());
     let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");
     let sidecar_paths = paths.clone();
-    let mut config = RegistryConfig::with_resolver(paths.clone(), move |channel| {
-        sidecar::resolve(&sidecar_paths, channel)
+    let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+        registry::resolve_program(spec, |channel| sidecar::resolve(&sidecar_paths, channel))
     });
     config.customize = Some(Arc::new(move |_node, supervisor| {
         supervisor.command.shutdown_on_stdin_close = stdin_close;

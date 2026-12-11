@@ -240,22 +240,20 @@ async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
                 (channel, binary)
             })
             .collect();
-        let resolved = binaries.clone();
-        let config = RegistryConfig::with_resolver(paths.clone(), move |channel| {
-            resolved
-                .iter()
-                .find(|(candidate, _)| *candidate == channel)
-                .map(|(_, binary)| binary.clone())
-                .expect("every channel has a fake-zebrad")
+        let config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+            registry::resolve_program(spec, |channel| {
+                binaries
+                    .iter()
+                    .find(|(candidate, _)| *candidate == channel)
+                    .map(|(_, binary)| binary.clone())
+                    .expect("every channel has a fake-zebrad")
+            })
         });
         let mut config = configure_fake(config, nothing_in_use, |_| "ok");
         let fast = config.customize.take().expect("fake-zebrad customization");
         config.customize = Some(Arc::new(move |spec, supervisor| {
             fast(spec, supervisor);
-            let (channel, _) = binaries
-                .iter()
-                .find(|(_, binary)| binary == &supervisor.command.binary)
-                .expect("the supervisor uses a resolved channel binary");
+            let channel = spec.program.channel().expect("a bundled channel");
             let version = format!("{}+{}", channel.version(), channel.as_str());
             supervisor
                 .command
@@ -302,6 +300,13 @@ async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
         assert_eq!(stats.zebrad_version, reported);
         assert!(channel.version_matches(&stats.zebrad_version));
         assert_eq!(node.spec().program, NodeProgram::from_channel(channel));
+        // The pid file names the binary that runs: the channel's own.
+        let pid_file = fs::read_to_string(node.paths.pidfile()).expect("the pid file");
+        let binary = fx.paths.config_dir().join("bundled").join(channel.as_str());
+        assert!(
+            pid_file.contains(&binary.display().to_string()),
+            "{pid_file}"
+        );
     }
     within(fx.registry.shutdown()).await;
 }
@@ -661,32 +666,8 @@ async fn adding_refuses_a_draft_that_breaks_a_rule_and_leaves_nothing_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_add_whose_node_cannot_run_leaves_the_list_as_it_was() {
-    // This registry knows only a stable zebrad, so a nightly node's runtime cannot be
-    // created.
+async fn an_add_whose_list_cannot_be_saved_leaves_the_list_as_it_was() {
     let fx = fixture().await;
-    let before = fs::read(fx.paths.settings_file()).expect("launcher.json");
-    let err = within(fx.registry.add(NodeDraft {
-        program: NodeProgram::from_channel(ZebradChannel::Nightly),
-        ..draft(Network::Testnet, "Nightly")
-    }))
-    .await
-    .expect_err("no nightly zebrad");
-    assert!(matches!(err, NodeError::Failed(_)), "{err}");
-    assert_eq!(fx.registry.infos().len(), 1);
-    assert_eq!(fx.settings.nodes().len(), 1, "launcher.json agrees");
-    assert_eq!(
-        fs::read(fx.paths.settings_file()).expect("launcher.json"),
-        before
-    );
-    assert!(
-        !fx.paths
-            .node_folder(&id("zebrad-testnet"))
-            .data_dir()
-            .exists(),
-        "its folder is gone again, so its id is free"
-    );
-    // Nor does one whose list cannot be saved.
     let settings_file = fx.paths.settings_file();
     fs::remove_file(&settings_file).expect("remove launcher.json");
     fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
@@ -1259,6 +1240,81 @@ async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
     );
     drop(holder);
     within(fx.registry.shutdown()).await;
+}
+
+/// Seed 5: the managed keys were written only when Zeal opened or a node changed, so an edit on
+/// disk to one (here the RPC address) ran with every start, beside a port check of the spec's.
+/// Every start writes them again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_managed_key_edited_on_disk_is_rewritten_at_the_next_start() {
+    let fx = fixture().await;
+    let node = fx.registry.first().expect("the first node");
+    let rpc = format!("127.0.0.1:{}", node.spec().port(PortRole::Rpc).unwrap());
+    let file = node.paths.zebrad_config();
+    let text = fs::read_to_string(&file).expect("zebrad.toml");
+    assert!(text.contains(&rpc), "{text}");
+    let edited = format!("127.0.0.1:{}", free_ports(1)[0]);
+    fs::write(&file, text.replace(&rpc, &edited)).expect("edit zebrad.toml");
+
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    let status = wait_for(&fx.registry, &node.id, "the RPC address", |s| {
+        s.rpc_addr.is_some()
+    })
+    .await;
+    assert_eq!(status.rpc_addr.map(|addr| addr.to_string()), Some(rpc));
+    assert_eq!(fs::read_to_string(&file).expect("zebrad.toml"), text);
+    within(fx.registry.shutdown()).await;
+}
+
+/// A node whose program is a release Zeal has not downloaded: Zeal opens, as the program is
+/// resolved at each start, not when the node's runtime is made, and the start fails before
+/// anything runs, saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_not_downloaded_fails_its_start_before_anything_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let release = NodeSpec {
+        program: NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        },
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![release]))
+        .await
+        .expect("the node list");
+    let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
+        registry::resolve_program(spec, |_| fake_zebrad())
+    });
+    let config = configure_fake(config, nothing_in_use, |_| "ok");
+    let registry = registry::spawn(config, settings).expect("Zeal opens");
+    let node = registry.first().expect("the node");
+
+    let err = within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect_err("nothing to run");
+    assert!(
+        matches!(err, StartError::Supervisor(SupervisorError::Spawn(_))),
+        "{err}"
+    );
+    let status = node.supervisor.status();
+    assert_eq!(
+        status.phase,
+        Phase::Failed {
+            class: ExitClass::SpawnFailed
+        }
+    );
+    let exit = status.last_exit.expect("the refusal");
+    assert!(!exit.spawned);
+    assert_eq!(
+        exit.detail.as_deref(),
+        Some("release not downloaded: Linux downloads come later")
+    );
+    within(registry.shutdown()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2241,6 +2297,10 @@ async fn a_renamed_first_nodes_warnings_name_its_new_id() {
     // callsite while this subscriber is being set can leave it out of the callsite's interest:
     // the line is lost. So the cache is rebuilt, and up to 3 runs are tried.
     let mut seen = Vec::new();
+    // Started on the supervisor, not through the node: the program the node would resolve.
+    within(node.supervisor.set_command(Ok(fake_zebrad())))
+        .await
+        .expect("the program is set");
     for _ in 0..3 {
         tracing::callsite::rebuild_interest_cache();
         // The fake waits, so the run never reaches Running: the start is sent, not awaited.

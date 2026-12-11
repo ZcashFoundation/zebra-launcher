@@ -108,7 +108,7 @@ impl Harness {
                     id: node.id.clone(),
                     name: node.name.clone(),
                     kind: node.kind,
-                    program: node.program,
+                    program: node.program.clone(),
                     phase: node.phase.clone(),
                     started_at: node.started_at,
                     stats,

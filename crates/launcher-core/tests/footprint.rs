@@ -219,13 +219,15 @@ async fn measure(reads: TreeReads) {
     .await
     .expect("first run done");
 
-    let mut config = RegistryConfig::new(paths.clone(), fake_zebrad());
     let real_binary = real.clone();
+    let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+        Ok(match &real_binary {
+            Some(binary) if spec.id.as_str() == REAL_ID => binary.clone(),
+            _ => fake_zebrad(),
+        })
+    });
     config.customize = Some(Arc::new(move |spec, supervisor| {
         if spec.id.as_str() == REAL_ID {
-            if let Some(binary) = &real_binary {
-                supervisor.command.binary = binary.clone();
-            }
             return;
         }
         supervisor.command.env.extend(fake_env.iter().cloned());

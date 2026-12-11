@@ -345,13 +345,7 @@ pub fn bundle(
         let name = format!("{} ({})", node.info.name, node.info.id);
         section(&mut out, &name);
         out.push_str(&to_json(node.info));
-        let channel = node.info.program.channel();
-        let _ = writeln!(
-            out,
-            "Zebra channel: {}; expected zebrad version: {}",
-            channel.as_str(),
-            channel.version()
-        );
+        let _ = writeln!(out, "Program: {}", node.info.program.label(node.info.kind));
         let _ = writeln!(
             out,
             "Resolved zebrad binary: {}",
@@ -578,7 +572,7 @@ fn push_block(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use launcher_types::{
-        EosInfo, Network, NodeId, NodeProgram, Platform, ProcessUsage, RpcProblemKind,
+        EosInfo, Network, NodeId, NodeKind, NodeProgram, Platform, ProcessUsage, RpcProblemKind,
         StaleProcessInfo,
     };
 
@@ -946,12 +940,8 @@ mod tests {
             let bundled = format!("Bundled zebrad {}: {}", channel.as_str(), channel.version());
             assert!(text.contains(&bundled), "missing {bundled:?} in:\n{text}");
         }
-        for channel in [ZebradChannel::Stable, ZebradChannel::Beta] {
-            let expected = format!(
-                "Zebra channel: {}; expected zebrad version: {}",
-                channel.as_str(),
-                channel.version()
-            );
+        for program in [NodeProgram::Bundled, NodeProgram::BundledBeta] {
+            let expected = format!("Program: {}", program.label(NodeKind::Zebrad));
             assert!(text.contains(&expected), "missing {expected:?} in:\n{text}");
         }
         assert!(!text.contains("plain launcher line"), "{text}");

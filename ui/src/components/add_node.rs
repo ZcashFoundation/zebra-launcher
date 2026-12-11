@@ -267,7 +267,8 @@ pub fn AddNode(
             ));
         }
         if info.kind == NodeKind::Zebrad
-            && let Some(note) = availability_note(info.program.channel(), beta_unavailable)
+            && let Some(channel) = info.program.channel()
+            && let Some(note) = availability_note(channel, beta_unavailable)
         {
             return Some(note);
         }
@@ -534,7 +535,10 @@ pub fn AddNode(
 
     let review_step = move || {
         let info = draft.get();
-        let channel = (info.kind == NodeKind::Zebrad).then(|| info.program.channel());
+        let channel = info
+            .program
+            .channel()
+            .filter(|_| info.kind == NodeKind::Zebrad);
         view! {
             <p>"Zeal will set this node up, stopped. You can start it now or later."</p>
             <dl class="rows">

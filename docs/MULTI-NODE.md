@@ -49,7 +49,7 @@ A node is one supervised process and everything Zeal keeps for it:
 | `name` | What the UI shows ("Zebra · Mainnet"), editable. |
 | `kind` | The implementation: `zebrad` or `zakura`. Decides the adapter (below). |
 | `network` | `Mainnet`, `Testnet` or, later, `Regtest`. |
-| `program` | Where the binary comes from: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), all through `NodeProgram::channel()` / `from_channel()`; later, `File(path)` (a binary the user picked, inspected with `--version`). A bundled node's channel is immutable after creation. |
+| `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies; a start before it is downloaded fails, saying so) or `File { path }` (a binary the user picked, unverified). Nodes cannot take a release or a file yet; a node can move to another bundled channel, from its next start. |
 | `data_dir` | The node's chain state. Defaults to `<app data>/nodes/<id>`; a node may use a folder of its own, but no two nodes may share one. |
 | `ports` | The ports the node listens on (P2P, RPC, metrics), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
 | `autostart`, `stop_grace_secs` | Today's global settings, per node. |
@@ -100,13 +100,12 @@ warning. See
 [SIDECARS.md](SIDECARS.md) for the full pins and build provenance.
 
 Every zebrad node uses its selected channel's binary with its own config, data
-folder and ports. The channel is fixed when the node is created and cannot be
-changed afterwards: a newer Zebra can upgrade the database to a format that
-stable cannot safely reopen. The UI explains this downgrade risk at creation
-and in Node settings. To use another channel, create a separate node with a
-separate data folder rather than pointing stable at beta or nightly state. A
-development build from an arbitrary Zebra git ref remains a `File` program
-picked by the user in the later phase that adds user-selected programs.
+folder and ports. The UI offers the channel only when the node is created: a
+newer Zebra can upgrade the database to a format that stable cannot safely
+reopen, and the UI explains this downgrade risk at creation and in Node
+settings. `update_node` accepts a move to another bundled channel, which the
+node's next start runs. A development build from an arbitrary Zebra git ref is
+a `File` program, which nodes can take once picked files are checked.
 zebrad halts about 56 days after its release, so every node's end of support is
 shown on its card.
 

@@ -9,7 +9,7 @@ use std::{
 
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeDraft, NodeId, NodeInfo, NodeKind, NodePort,
-    NodeProgram, NodeUpdate, PortRole, STOP_GRACE_SECS, node_ports,
+    NodeProgram, NodeUpdate, PortRole, STOP_GRACE_SECS, ZebradChannel, node_ports,
 };
 use serde::{Deserialize, Serialize};
 
@@ -178,7 +178,7 @@ impl NodeSpec {
             own_folder: (self.layout == NodeLayout::Folder)
                 .then(|| self.paths(launcher).data_dir().display().to_string()),
             ports: self.ports.clone(),
-            program: self.program,
+            program: self.program.clone(),
             autostart: self.autostart,
             stop_grace_secs: self.stop_grace_secs,
         }
@@ -247,8 +247,11 @@ pub enum NodeError {
     #[error("{0} nodes come in a later release")]
     KindNotAddable(NodeKind),
     /// The bundled channel cannot be selected with the current version pins.
-    #[error("the bundled {} channel is not available", .0.channel().as_str())]
-    ProgramUnavailable(NodeProgram),
+    #[error("the bundled {} channel is not available", .0.as_str())]
+    ProgramUnavailable(ZebradChannel),
+    /// A downloaded release or a picked file, which this release does not offer yet.
+    #[error("Zeal runs only its bundled zebrad so far")]
+    ProgramNotOffered,
     /// The node's name is empty.
     #[error("give the node a name")]
     NoName,
@@ -342,6 +345,16 @@ fn check_name<'a>(
     Ok(name.to_string())
 }
 
+/// Refuses a program this release does not offer: a bundled channel the pins make
+/// unavailable, a downloaded release or a picked file.
+fn check_program(program: &NodeProgram) -> Result<(), NodeError> {
+    match program.channel() {
+        Some(channel) if channel.is_available() => Ok(()),
+        Some(channel) => Err(NodeError::ProgramUnavailable(channel)),
+        None => Err(NodeError::ProgramNotOffered),
+    }
+}
+
 /// The node that has `port`, among `nodes`.
 fn holder_of(nodes: &[NodeSpec], port: u16) -> Option<&NodeSpec> {
     nodes
@@ -404,9 +417,7 @@ pub fn plan_new_node(
     if !draft.kind.addable() {
         return Err(NodeError::KindNotAddable(draft.kind));
     }
-    if !draft.program.channel().is_available() {
-        return Err(NodeError::ProgramUnavailable(draft.program));
-    }
+    check_program(&draft.program)?;
     let name = check_name(&draft.name, nodes)?;
     let has_files = |id: &NodeId| paths.node_folder(id).data_dir().exists();
     let id = match &draft.id {
@@ -483,7 +494,7 @@ pub fn plan_new_node(
         name,
         kind: draft.kind,
         network: draft.network,
-        program: draft.program,
+        program: draft.program.clone(),
         data_dir: draft.data_dir.clone(),
         ports,
         autostart: draft.autostart,
@@ -557,7 +568,8 @@ pub fn data_dir_clash<'a>(
 }
 
 /// `node` with `update` applied, checked against the `others`: a free name,
-/// a stop grace within bounds, and for a new network the ports moved to that
+/// a stop grace within bounds, a new program this release offers (taken at
+/// the next start), and for a new network the ports moved to that
 /// network's defaults, out of the way of the others' ports, with a default
 /// name following the network. With `rename`, a node in the launcher's
 /// directories also takes the network's id (the first run, before anything
@@ -580,6 +592,12 @@ pub fn plan_update(
             return Err(NodeError::StopGrace(secs));
         }
         next.stop_grace_secs = secs;
+    }
+    if let Some(program) = &update.program
+        && *program != node.program
+    {
+        check_program(program)?;
+        next.program = program.clone();
     }
     if let Some(network) = update.network
         && network != node.network
@@ -791,7 +809,7 @@ mod tests {
         for channel in ZebradChannel::ALL {
             let program = NodeProgram::from_channel(channel);
             let requested = NodeDraft {
-                program,
+                program: program.clone(),
                 ..draft(Network::Testnet, &format!("Zebra {}", channel.as_str()))
             };
             let planned = plan_new_node(&requested, &nodes, &paths, &nothing_in_use);
@@ -800,31 +818,64 @@ mod tests {
                 assert_eq!(node.program, program);
                 nodes.push(node);
             } else {
-                assert_eq!(planned, Err(NodeError::ProgramUnavailable(program)));
+                assert_eq!(planned, Err(NodeError::ProgramUnavailable(channel)));
             }
+        }
+        // Releases and picked files come later (M4 S08, S12).
+        for program in later_programs() {
+            let requested = NodeDraft {
+                program,
+                ..draft(Network::Testnet, "Later")
+            };
+            assert_eq!(
+                plan_new_node(&requested, &nodes, &paths, &nothing_in_use),
+                Err(NodeError::ProgramNotOffered)
+            );
         }
     }
 
+    /// A downloaded release and a picked file, which nodes cannot take yet.
+    fn later_programs() -> [NodeProgram; 2] {
+        [
+            NodeProgram::Release {
+                tag: "v7.3.0".into(),
+            },
+            NodeProgram::File {
+                path: "/opt/zebrad".into(),
+            },
+        ]
+    }
+
     #[test]
-    fn updates_preserve_the_nodes_bundled_channel() {
-        for channel in ZebradChannel::ALL {
-            let node = NodeSpec {
-                program: NodeProgram::from_channel(channel),
-                ..NodeSpec::first(Network::Mainnet)
+    fn an_update_changes_the_program_between_bundled_channels_only() {
+        let node = NodeSpec::first(Network::Mainnet);
+        let plan = |update: NodeUpdate| plan_update(&node, &update, &[], false);
+        let kept = plan(NodeUpdate {
+            name: Some("Archive".into()),
+            network: Some(Network::Testnet),
+            ..NodeUpdate::default()
+        })
+        .expect("update");
+        assert_eq!(kept.program, node.program, "kept unless asked");
+        let nightly = NodeProgram::from_channel(ZebradChannel::Nightly);
+        let moved = plan(NodeUpdate {
+            program: Some(nightly.clone()),
+            ..NodeUpdate::default()
+        })
+        .expect("another bundled channel");
+        assert_eq!(moved.program, nightly);
+        for program in later_programs() {
+            let update = NodeUpdate {
+                program: Some(program.clone()),
+                ..NodeUpdate::default()
             };
-            let updated = plan_update(
-                &node,
-                &NodeUpdate {
-                    name: Some("Archive".into()),
-                    network: Some(Network::Testnet),
-                    autostart: Some(false),
-                    stop_grace_secs: Some(120),
-                },
-                &[],
-                false,
-            )
-            .expect("update");
-            assert_eq!(updated.program, node.program);
+            assert_eq!(plan(update.clone()), Err(NodeError::ProgramNotOffered));
+            // A node that has one already (from a hand edit) keeps it through other changes.
+            let holder = NodeSpec {
+                program,
+                ..node.clone()
+            };
+            assert!(plan_update(&holder, &update, &[], false).is_ok());
         }
     }
 

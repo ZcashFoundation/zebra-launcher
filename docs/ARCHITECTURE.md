@@ -225,19 +225,26 @@ in the add-node flow and node details.
 
 `NodeProgram::Bundled` retains Stable's existing `{"from":"bundled"}` wire
 shape; `BundledBeta` and `BundledNightly` serialize as `bundled_beta` and
-`bundled_nightly`. `channel()` and `from_channel()` map between program and
-channel. The choice is persisted in `NodeSpec` and fixed after creation: a
-newer Zebra database format cannot safely be reopened by Stable. Changing
-channels means creating another node with a separate data folder, never
-rewriting an existing node's program.
+`bundled_nightly`. `Release { tag }` (`{"from":"release","tag":"v7.3.0"}`, a
+release Zeal downloads and verifies) and `File { path }` (a binary the user
+picked) are not offered yet: `plan_new_node` and `plan_update` refuse them
+(`NodeError::ProgramNotOffered`). `channel()` gives the bundled channel, `None`
+for the other two, and `from_channel()` maps back; `label(kind)` names the
+program for people ("Zebra 7.0.0 (bundled)", "v7.3.0 (verified release)",
+"zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
+`update_node` may move a node to another bundled channel, which its next start
+runs; Zeal does not check that it reads the database the node has. The updater's
+views count only the nodes on a bundled program, which an update replaces:
+`watch_herd` (an end-of-support halt) and `eos_stats`.
 
-`RegistryConfig::new(paths, stable_path)` preserves the old stable-only
-constructor. `RegistryConfig::with_resolver` additionally accepts a
-`Fn(ZebradChannel) -> PathBuf + Send + Sync + 'static`, stores it in an `Arc`,
-and resolves each runtime from its `NodeSpec.program`; no mutex is involved.
-Tauri installs this resolver with `sidecar::resolve(&paths, channel)`, selecting
-`zeal-zebrad`, `zeal-zebrad-beta` or `zeal-zebrad-nightly` for the host target.
-All three are bundled for offline use despite the installer-size cost.
+`RegistryConfig::with_resolver` takes a `Fn(&NodeSpec) -> io::Result<PathBuf>`,
+stored in an `Arc`, which resolves a node's program at every start (below);
+`RegistryConfig::new(paths, binary)` runs `binary` for every node, for tests.
+Tauri installs `registry::resolve_program` with `sidecar::resolve(&paths,
+channel)`, selecting `zeal-zebrad`, `zeal-zebrad-beta` or `zeal-zebrad-nightly`
+for the host target; a picked file resolves to itself, and a release fails with
+"release not downloaded: Linux downloads come later". All three channels are
+bundled for offline use despite the installer-size cost.
 
 The Docs tab's Book, Config and Changes sections call
 `get_node_docs(node) -> Result<NodeDocs, String>`. `NodeDocs` carries the
@@ -590,8 +597,8 @@ fixture, so a zebrad bump that adds, removes or re-defaults a key fails `cargo t
 until the schema is updated.
 
 The managed keys are launcher-owned: the supervisor and the RPC monitor rely on them.
-`config::ensure` brings them up to date for every node at launch (and when the node's
-network, ports or data folder change), and `config::begin_apply_with_managed` overrides
+`config::ensure` brings them up to date for every node at launch, before every start
+(below), and when the node's network, ports or data folder change, and `config::begin_apply_with_managed` overrides
 any edit to them before saving, so the editor cannot change them; they change only
 through the launcher (the network and the data folder chosen at first run or in
 Settings, the ports given to a node when it is added).
@@ -679,7 +686,15 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 No node is started before the first run is complete: `firstrun::start_allowed` is the
 one rule, checked at launch, by the tray (whose Start item stays disabled until then) and
 by every start (`NodeHandle::start`: `start_node`, `start_node_killing_stale`,
-`restart_node`). The data commands run only while their node is `Stopped` or `Failed`.
+`restart_node`). A start then takes a start permit and, for a moment, the config permit
+(a config apply in flight refuses it: "try again"), writes the managed keys of
+`zebrad.toml` again (`config::ensure`; a key edited on disk does not reach zebrad), and
+resolves the node's program with the registry's resolver. The result goes to the
+supervisor (`SupervisorHandle::set_command`), which runs it from the next spawn on, crash
+restarts and the restart of `apply_config` included; a program that does not resolve
+fails the spawn as `SpawnFailed`, marked as never run, with the reason. A node's runtime is
+made without resolving anything, so a release not downloaded yet does not keep Zeal from
+opening. The data commands run only while their node is `Stopped` or `Failed`.
 Each node's gates (`launcher_core::gates::NodeGates`) keep them apart from starts: each
 start (UI, tray, launch, the restart inside `apply_config`) holds one permit until it
 finishes, and a data change holds all of them, so zebrad cannot start while its state is

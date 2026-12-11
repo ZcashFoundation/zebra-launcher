@@ -834,7 +834,8 @@ pub async fn run_health_gate<N: NodeControl>(
                     .instrument(span.clone()),
                 );
             }
-            let zebrad = node.watch_stats().map(|stats| (program.channel(), stats));
+            // A release or a picked file is not this update's: no version to expect.
+            let zebrad = program.channel().zip(node.watch_stats());
             let (pending, version, url) = (
                 pending.clone(),
                 current_version.to_string(),

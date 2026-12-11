@@ -80,8 +80,8 @@ impl NodeGates {
     }
 
     /// Held while `zebrad.toml` is written by a command that does not wait
-    /// for a running config change (a reset, a data directory change, a
-    /// settings save that changes a managed key); see
+    /// for a running config change (a start, a reset, a data directory change,
+    /// a settings save that changes a managed key); see
     /// [`NodeGates::config_writer`].
     pub fn try_config_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         self.config_writer

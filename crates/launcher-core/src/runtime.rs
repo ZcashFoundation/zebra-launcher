@@ -119,8 +119,10 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 }
 
 /// Starts the actors of the node whose spec `spec` follows, as `config` says:
-/// its supervisor, which runs the zebrad in `config` from `spawner`'s thread,
-/// checks `listeners` before every start and kills zebrad when a stop takes
+/// its supervisor, which runs zebrad from `spawner`'s thread once the node's
+/// handle set its program (it resolves it at every start, so a program that
+/// does not resolve now does not keep Zeal from opening), checks `listeners`
+/// before every start and kills zebrad when a stop takes
 /// longer than the node's stop grace, its RPC monitor and its metrics poller,
 /// which count their requests on one counter for the node; and tracks the
 /// node on `hub`, which reads the process tree of each of the supervisor's
@@ -144,9 +146,9 @@ pub fn spawn(
     let _entered = log_span::node_span(&current.id).entered();
     let log_span = LogSpan::Node(spec.clone());
     let node = current.paths(&config.paths);
-    let zebrad = config.zebrad_for(&current.program)?;
-    let command = ZebradCommand::new(zebrad, node.zebrad_config());
+    let command = ZebradCommand::new(current.kind.program(), node.zebrad_config());
     let mut supervisor_config = SupervisorConfig::new(command);
+    supervisor_config.unresolved = Some("the node's program is resolved when it starts".into());
     supervisor_config.stop_grace = Duration::from_secs(current.stop_grace_secs);
     supervisor_config.pidfile = Some(node.pidfile());
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));

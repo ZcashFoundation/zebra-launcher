@@ -500,7 +500,8 @@ fn target(kind: NodeKind) -> &'static str {
 
 fn version(info: &NodeInfo) -> &'static str {
     match info.kind {
-        NodeKind::Zebrad => info.program.channel().version(),
+        // The mock's zebrad nodes run bundled channels.
+        NodeKind::Zebrad => info.program.channel().unwrap_or_default().version(),
         NodeKind::Zakura => "1.8.0",
     }
 }
@@ -683,8 +684,8 @@ mod tests {
             NodeProgram::BundledNightly,
         ] {
             let mut node = info("zebrad-testnet", NodeKind::Zebrad, Network::Testnet, &[]);
-            node.program = program;
-            assert_eq!(version(&node), program.channel().version());
+            node.program = program.clone();
+            assert_eq!(Some(version(&node)), program.channel().map(|c| c.version()));
         }
     }
 }

@@ -25,7 +25,11 @@ pub async fn get_node_docs(node: &NodeId) -> Result<NodeDocs, String> {
     if info.kind != NodeKind::Zebrad {
         return Err("offline Zebra documentation is available only for Zebra nodes".into());
     }
-    Ok(for_channel(info.program.channel()))
+    let channel = info
+        .program
+        .channel()
+        .ok_or("Zeal has offline documentation for its bundled zebrad only")?;
+    Ok(for_channel(channel))
 }
 
 /// A self-contained document for the browser mock. Packaged documents receive their theme as a

@@ -243,8 +243,7 @@ pub fn NodeSettings() -> impl IntoView {
                 </fieldset>
                 {move || {
                     let info = node().info.get();
-                    (info.kind == NodeKind::Zebrad).then(|| {
-                        let channel = info.program.channel();
+                    info.program.channel().filter(|_| info.kind == NodeKind::Zebrad).map(|channel| {
                         view! {
                             <fieldset>
                                 <legend>"Zebra program"</legend>

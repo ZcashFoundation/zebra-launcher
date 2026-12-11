@@ -62,10 +62,10 @@ pub fn HerdHeader() -> impl IntoView {
                     <span class="chip">{move || node.info.with(|info| info.kind.label())}</span>
                     {move || {
                         node.info.with(|info| {
-                            (info.kind == NodeKind::Zebrad).then(|| {
-                                let channel = info.program.channel();
-                                view! { <ZebradChannelChip channel /> }
-                            })
+                            info.program
+                                .channel()
+                                .filter(|_| info.kind == NodeKind::Zebrad)
+                                .map(|channel| view! { <ZebradChannelChip channel /> })
                         })
                     }}
                     <span class=move || node.info.with(|info| network_class(info.network))>

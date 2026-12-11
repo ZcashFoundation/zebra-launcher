@@ -383,6 +383,12 @@ async fn the_request_counter_matches_what_the_fake_received() {
     };
     assert_eq!(ask().await.expect("nothing to call"), None, "not running");
 
+    // Started on the supervisor, not through a node: the program a node would resolve.
+    let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-zebrad"));
+    timeout(T, supervisor.set_command(Ok(fake)))
+        .await
+        .expect("in time")
+        .expect("the program is set");
     timeout(T, supervisor.start())
         .await
         .expect("in time")

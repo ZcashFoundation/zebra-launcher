@@ -282,7 +282,7 @@ impl Engine {
                     id: fact.id,
                     name: fact.name,
                     vote: vote(fact.kind),
-                    family: family(fact.kind, fact.program),
+                    family: family(fact.kind, &fact.program),
                     lane,
                     tip,
                     new_tip,

@@ -362,6 +362,13 @@ impl Actor {
                 );
             }
             Cmd::Note(note) => self.push_note(note),
+            Cmd::SetCommand(program) => match program {
+                Ok(binary) => {
+                    self.config.command.binary = binary;
+                    self.config.unresolved = None;
+                }
+                Err(why) => self.config.unresolved = Some(why),
+            },
         }
     }
 
@@ -543,7 +550,8 @@ impl Actor {
     }
 
     /// Spawns zebrad; the stale check has passed. A listener address that
-    /// another program holds fails the start first.
+    /// another program holds fails the start first, and a program that did
+    /// not resolve ([`SupervisorConfig::unresolved`]) fails it as a spawn would.
     async fn launch(&mut self, start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>) {
         self.status.send_modify(|s| s.stale = None);
         if let Some((_, task)) = self.stale_watch.take() {
@@ -578,7 +586,11 @@ impl Actor {
             return;
         }
 
-        match self.spawner.spawn(self.config.command.clone()).await {
+        let spawned = match &self.config.unresolved {
+            None => self.spawner.spawn(self.config.command.clone()).await,
+            Some(why) => Err(io::Error::new(io::ErrorKind::NotFound, why.clone())),
+        };
+        match spawned {
             Ok(spawned) => self.install_run(spawned, start_replies),
             Err(err) => {
                 self.note(format!("could not start zebrad: {err}"));

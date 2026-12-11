@@ -233,8 +233,10 @@ fn NodeItem(node: NodeState) -> impl IntoView {
     let described = move || {
         let name = node.info.with(|info| {
             let mut name = info.name.clone();
-            if info.kind == launcher_types::NodeKind::Zebrad {
-                name.push_str(&format!(" · {}", info.program.channel().label()));
+            if info.kind == launcher_types::NodeKind::Zebrad
+                && let Some(channel) = info.program.channel()
+            {
+                name.push_str(&format!(" · {}", channel.label()));
             }
             name
         });
@@ -271,8 +273,9 @@ fn NodeItem(node: NodeState) -> impl IntoView {
                 {move || {
                     node.info
                         .with(|info| {
-                            (info.kind == launcher_types::NodeKind::Zebrad)
-                                .then(|| info.program.channel())
+                            info.program
+                                .channel()
+                                .filter(|_| info.kind == launcher_types::NodeKind::Zebrad)
                         })
                         .map(|channel| view! { <ZebradChannelChip channel /> })
                 }}

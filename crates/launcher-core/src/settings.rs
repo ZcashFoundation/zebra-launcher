@@ -398,9 +398,9 @@ fn parse(
             migrated = true;
         }
     }
-    if migrated {
-        settings.schema_version = Settings::SCHEMA_VERSION;
-    }
+    // The next save is this build's, which may hold a program an older Zeal does not know:
+    // marked with this build's version, such a Zeal refuses it rather than reset it.
+    settings.schema_version = Settings::SCHEMA_VERSION;
     Ok((settings, nodes, migrated))
 }
 
@@ -592,7 +592,10 @@ mod tests {
             let written = fs::read(paths.settings_file()).expect("read");
             let on_disk: Settings = serde_json::from_slice(&written).expect("json");
             assert_eq!(on_disk, current, "the migration is written back");
-            assert_eq!(stored_schema_version(&written), 3);
+            assert_eq!(
+                stored_schema_version(&written),
+                u64::from(Settings::SCHEMA_VERSION)
+            );
             assert_eq!(store.nodes().len(), 1);
             assert_eq!(store.nodes()[0].id.as_str(), "zebrad-testnet");
         }
@@ -619,7 +622,7 @@ mod tests {
         let written = fs::read(paths.settings_file()).expect("read");
         assert_eq!(
             stored_schema_version(&written),
-            3,
+            u64::from(Settings::SCHEMA_VERSION),
             "but the file has the node list"
         );
     }
@@ -703,7 +706,7 @@ mod tests {
 
         let store = SettingsStore::open(&paths).expect("open");
         let settings = store.current();
-        assert_eq!(settings.schema_version, 3);
+        assert_eq!(settings.schema_version, Settings::SCHEMA_VERSION);
         assert_eq!(settings.update_mode, UpdateMode::Notify);
         assert!(!settings.close_to_tray);
         assert!(settings.first_run_done);
@@ -744,16 +747,19 @@ mod tests {
             .expect("table")
             .remove("cache_dir");
         assert_eq!(doc.to_string(), zebrad_toml, "nothing else changes");
-        // The migration is written back once, as version 3.
+        // The migration is written back once, as this build's version.
         let written = fs::read(paths.settings_file()).expect("read");
-        assert_eq!(stored_schema_version(&written), 3);
+        assert_eq!(
+            stored_schema_version(&written),
+            u64::from(Settings::SCHEMA_VERSION)
+        );
         drop(store);
         let reopened = SettingsStore::open(&paths).expect("reopen");
         assert_eq!(reopened.nodes(), [node]);
         assert_eq!(
             fs::read(paths.settings_file()).expect("read"),
             written,
-            "a version 3 file is read as it is"
+            "a file of this version is read as it is"
         );
     }
 

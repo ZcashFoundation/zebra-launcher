@@ -351,15 +351,21 @@ pub async fn get_node_peers(
     on_node(&node, handle.peers()).await.map_err(message)
 }
 
-/// The offline book, configuration and changes pages for the node's fixed
-/// zebrad channel, as absolute paths for the sandboxed docs iframe.
+/// The offline book, configuration and changes pages for the node's bundled
+/// zebrad channel, as absolute paths for the sandboxed docs iframe. A node on
+/// a release or a picked file has none.
 #[tauri::command]
 pub async fn get_node_docs<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     node: NodeId,
 ) -> Result<NodeDocs, String> {
-    let channel = state.node(&node)?.spec().program.channel();
+    let channel = state
+        .node(&node)?
+        .spec()
+        .program
+        .channel()
+        .ok_or("Zeal has offline documentation for its bundled zebrad only")?;
     on_node(&node, blocking(move || docs::load(&app, channel))).await?
 }
 
@@ -620,7 +626,10 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                     diagnostics::NodeReport {
                         info,
                         paths: files,
-                        sidecar: Some(sidecar::resolve(&paths, info.program.channel())),
+                        sidecar: info
+                            .program
+                            .channel()
+                            .map(|channel| sidecar::resolve(&paths, channel)),
                         status,
                         stats: stats.as_ref(),
                         rpc_error: rpc_error.as_ref(),

@@ -264,8 +264,10 @@ pub struct NodePort {
 }
 
 /// Where a node's program comes from. On the wire it is tagged by `from`:
-/// `{"from": "bundled"}`, `{"from": "bundled_beta"}` or `{"from": "bundled_nightly"}`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// `{"from": "bundled"}`, `{"from": "bundled_beta"}`, `{"from": "bundled_nightly"}`,
+/// `{"from": "release", "tag": "v7.3.0"}` or `{"from": "file", "path": "/opt/zakurad"}`.
+/// Zeal resolves it to a binary at every start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
 pub enum NodeProgram {
     /// The stable zebrad bundled with Zeal.
@@ -275,16 +277,40 @@ pub enum NodeProgram {
     BundledBeta,
     /// The nightly zebrad bundled with Zeal.
     BundledNightly,
+    /// A release of the node's kind, downloaded and verified by Zeal; the repository follows
+    /// from the kind.
+    Release { tag: String },
+    /// A binary the user picked: unverified.
+    File { path: String },
 }
 
 impl NodeProgram {
-    /// The Zebra channel this program runs.
-    pub fn channel(self) -> ZebradChannel {
+    /// The bundled Zebra channel this program runs, `None` for a release or a picked file.
+    pub fn channel(&self) -> Option<ZebradChannel> {
         match self {
-            NodeProgram::Bundled => ZebradChannel::Stable,
-            NodeProgram::BundledBeta => ZebradChannel::Beta,
-            NodeProgram::BundledNightly => ZebradChannel::Nightly,
+            NodeProgram::Bundled => Some(ZebradChannel::Stable),
+            NodeProgram::BundledBeta => Some(ZebradChannel::Beta),
+            NodeProgram::BundledNightly => Some(ZebradChannel::Nightly),
+            NodeProgram::Release { .. } | NodeProgram::File { .. } => None,
         }
+    }
+
+    /// The program for people, on a node of `kind`: "Zebra 7.0.0 (bundled)",
+    /// "v7.3.0 (verified release)" or "zakurad (unverified, picked by you)".
+    pub fn label(&self, kind: NodeKind) -> String {
+        let (channel, which) = match self {
+            NodeProgram::Bundled => (ZebradChannel::Stable, "bundled"),
+            NodeProgram::BundledBeta => (ZebradChannel::Beta, "bundled beta"),
+            NodeProgram::BundledNightly => (ZebradChannel::Nightly, "bundled nightly"),
+            NodeProgram::Release { tag } => return format!("{tag} (verified release)"),
+            NodeProgram::File { path } => {
+                // The file name, from a path of the backend's computer, whose separator the
+                // UI's platform need not share.
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                return format!("{name} (unverified, picked by you)");
+            }
+        };
+        format!("{} {} ({which})", kind.label(), channel.version())
     }
 
     /// The bundled program for `channel`.
@@ -430,6 +456,9 @@ pub struct NodeUpdate {
     /// nodes, and a default name follows. The change takes effect on the node's next start.
     #[serde(default)]
     pub network: Option<Network>,
+    /// A new program, resolved at the node's next start.
+    #[serde(default)]
+    pub program: Option<NodeProgram>,
 }
 
 /// An event about one node: which node, and what changed. Every node-scoped event (`status`,

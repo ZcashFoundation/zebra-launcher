@@ -14,11 +14,13 @@ pub fn vote(kind: NodeKind) -> Vote {
     }
 }
 
-/// The consensus code a node of `kind` running `program` has: for zebrad, its channel.
-pub fn family(kind: NodeKind, program: NodeProgram) -> Family {
+/// The consensus code a node of `kind` running `program` has: for zebrad, its bundled
+/// channel. A release or a picked file counts as Stable until the herd tells builds apart by
+/// their hash (DESIGN-M3-M6 3.5).
+pub fn family(kind: NodeKind, program: &NodeProgram) -> Family {
     match kind {
         NodeKind::Zebrad => Family::Zebra {
-            channel: program.channel(),
+            channel: program.channel().unwrap_or_default(),
         },
         NodeKind::Zakura => Family::Zakura,
     }
@@ -39,20 +41,18 @@ mod tests {
         ] {
             assert_eq!(vote(NodeKind::Zebrad), Vote::Witness);
             assert_eq!(
-                family(NodeKind::Zebrad, program),
-                Family::Zebra {
-                    channel: program.channel()
-                }
+                Some(family(NodeKind::Zebrad, &program)),
+                program.channel().map(|channel| Family::Zebra { channel })
             );
         }
         assert_ne!(
-            family(NodeKind::Zebrad, NodeProgram::Bundled),
-            family(NodeKind::Zebrad, NodeProgram::BundledBeta),
+            family(NodeKind::Zebrad, &NodeProgram::Bundled),
+            family(NodeKind::Zebrad, &NodeProgram::BundledBeta),
             "channels are families of their own"
         );
         assert_eq!(vote(NodeKind::Zakura), Vote::Witness);
         assert_eq!(
-            family(NodeKind::Zakura, NodeProgram::Bundled),
+            family(NodeKind::Zakura, &NodeProgram::Bundled),
             Family::Zakura
         );
         let _ = ZebradChannel::Stable;

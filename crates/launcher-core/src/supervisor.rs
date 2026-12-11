@@ -71,11 +71,20 @@ pub fn shutdown_cap(grace: Duration) -> Duration {
     (grace + SHUTDOWN_MARGIN).max(MIN_SHUTDOWN_CAP)
 }
 
+/// The program a supervisor's next spawn runs ([`SupervisorHandle::set_command`]): its binary,
+/// or why it has none, which fails the spawn as [`launcher_types::ExitClass::SpawnFailed`] with
+/// the reason.
+pub type ProgramCommand = Result<PathBuf, String>;
+
 /// How the supervisor runs zebrad.
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
-    /// The zebrad command line.
+    /// The zebrad command line; [`SupervisorHandle::set_command`] replaces its binary.
     pub command: ZebradCommand,
+    /// Why `command` has no binary yet, if it has none: every spawn fails with it until
+    /// [`SupervisorHandle::set_command`] gives one. A node's runtime starts this way, as its
+    /// node resolves the program at every start.
+    pub unresolved: Option<String>,
     /// How long a requested stop may take before zebrad is killed. Fixed for
     /// the supervisor's lifetime; [`SupervisorHandle::stop_grace`] reports it.
     pub stop_grace: Duration,
@@ -163,6 +172,7 @@ impl SupervisorConfig {
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
+            unresolved: None,
             stop_grace: Duration::from_secs(60),
             exit_drain: Duration::from_secs(2),
             history_capacity: 2_000,
@@ -282,6 +292,8 @@ enum Cmd {
     },
     /// A launcher line for the log stream. No reply: see [`SupervisorHandle::note`].
     Note(Note),
+    /// The program of the next spawn: see [`SupervisorHandle::set_command`].
+    SetCommand(ProgramCommand),
 }
 
 /// A cloneable handle to the supervisor actor.
@@ -402,6 +414,12 @@ impl SupervisorHandle {
         let (reply, response) = oneshot::channel();
         self.send(Cmd::Start { options, reply }).await?;
         Ok(async move { response.await.map_err(|_| SupervisorError::Closed)? })
+    }
+
+    /// Sets the program every spawn from the next one on runs, crash restarts included: a binary,
+    /// or why there is none ([`ProgramCommand`]). Sent before a start, it is in place for it.
+    pub async fn set_command(&self, program: ProgramCommand) -> Result<(), SupervisorError> {
+        self.send(Cmd::SetCommand(program)).await
     }
 
     /// Stops zebrad (gracefully, then by force after the grace period) and

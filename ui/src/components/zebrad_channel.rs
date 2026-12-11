@@ -254,9 +254,12 @@ mod tests {
 
     #[test]
     fn every_selection_survives_in_the_draft_program() {
-        assert_eq!(NodeProgram::default().channel(), ZebradChannel::Stable);
+        assert_eq!(
+            NodeProgram::default().channel(),
+            Some(ZebradChannel::Stable)
+        );
         for channel in ZebradChannel::ALL {
-            assert_eq!(draft_program(channel).channel(), channel);
+            assert_eq!(draft_program(channel).channel(), Some(channel));
         }
     }
 }

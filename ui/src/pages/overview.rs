@@ -221,7 +221,9 @@ fn NodeCard(node: NodeState) -> impl IntoView {
                     {move || {
                         node.info
                             .with(|info| {
-                                (info.kind == NodeKind::Zebrad).then(|| info.program.channel())
+                                info.program
+                                    .channel()
+                                    .filter(|_| info.kind == NodeKind::Zebrad)
                             })
                             .map(|channel| view! { <ZebradChannelChip channel /> })
                     }}
