@@ -10,8 +10,8 @@ use std::{
 use launcher_types::{
     Network, NodeId, PeerInfo,
     peers::{
-        BOOK_EVERY, BookState, Groups, MAX_COMPARED, NodePeers, PeerCounts,
-        PeerSetKind, PeersQuery, PeersReport, SetSource, project,
+        BOOK_EVERY, BookState, Groups, MAX_COMPARED, NodePeers, PeerCounts, PeerSetKind,
+        PeersQuery, PeersReport, SetSource, project,
     },
 };
 
@@ -252,12 +252,7 @@ mod tests {
     }
 
     /// A connected peer at `addr`, last seen `seen` seconds after the epoch.
-    fn peer(
-        addr: &str,
-        inbound: bool,
-        agent: Option<&str>,
-        seen: u64,
-    ) -> (SocketAddr, PeerInfo) {
+    fn peer(addr: &str, inbound: bool, agent: Option<&str>, seen: u64) -> (SocketAddr, PeerInfo) {
         let addr: SocketAddr = addr.parse().expect("a test address");
         let info = PeerInfo {
             addr: addr.to_string(),

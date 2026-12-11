@@ -863,7 +863,10 @@ mod tests {
     /// The forced panic inside [`RunPeers::took_book`] of the log test.
     pub(super) fn read_panics(answer: &Bounded<NodeAddress, 5_001>) {
         if let Some(entry) = answer.items.iter().find(|entry| entry.address == PANICS_AT) {
-            panic!("bad entry {}:{}, agent {}", entry.address, entry.port, entry.subver);
+            panic!(
+                "bad entry {}:{}, agent {}",
+                entry.address, entry.port, entry.subver
+            );
         }
     }
 

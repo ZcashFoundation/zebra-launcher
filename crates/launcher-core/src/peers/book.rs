@@ -117,7 +117,8 @@ impl Book {
             if slots.len() < MAX_AGENTS || slots.contains_key(agent.as_str()) {
                 let next = u16::try_from(slots.len()).expect("at most 256 agents, which fit a u16");
                 let slot = *slots.entry(std::mem::take(agent)).or_insert(next);
-                same.iter_mut().for_each(|(entry, _)| entry.agent = Some(slot));
+                same.iter_mut()
+                    .for_each(|(entry, _)| entry.agent = Some(slot));
             } else {
                 dropped = dropped.saturating_add(1);
             }
