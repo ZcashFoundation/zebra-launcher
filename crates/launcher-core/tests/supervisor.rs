@@ -1503,12 +1503,10 @@ async fn stop_during_startup_and_restart() {
     wait_phase(&handle, |p| matches!(p, Phase::Starting | Phase::Running)).await;
     within(handle.stop()).await.expect("stop");
     assert_eq!(handle.status().phase, Phase::Stopped);
+    // The stop cancels a start still waiting for the RPC.
     let start_result = within(starter).await.expect("task");
     assert!(
-        matches!(
-            start_result,
-            Err(SupervisorError::ExitedDuringStart(_)) | Ok(())
-        ),
+        matches!(start_result, Err(SupervisorError::Cancelled) | Ok(())),
         "{start_result:?}"
     );
 

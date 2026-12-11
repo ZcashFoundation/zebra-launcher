@@ -52,10 +52,11 @@ impl NodeGates {
         })
     }
 
-    /// A start holds a permit until zebrad's RPC answered (at most 30 s), and a
-    /// restart or a config apply holds one across its stop and its start: so
-    /// while one is held, zebrad runs again without the user. A data change
-    /// or a removal, which holds every permit, is not a start.
+    /// A start holds a permit until zebrad's RPC answered or a stop ended the
+    /// start (at most 30 s), and a restart or a config apply holds one across
+    /// its stop and its start: so while one is held, zebrad runs again without
+    /// the user. A data change or a removal, which holds every permit, is not
+    /// a start.
     pub fn start_in_flight(&self) -> bool {
         let free = self.data_gate.available_permits();
         free > 0 && free < DATA_GATE_PERMITS as usize

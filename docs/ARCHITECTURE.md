@@ -285,7 +285,9 @@ before a restart, is ignored. No log line gates this, so a zebrad with
 `[tracing] filter = "warn"`, a coloured log, or another implementation's targets gets there
 too: the log events only classify how a run ends. A start is answered once its run is ready,
 or after `START_REPLY_WAIT` (30 s, `SupervisorConfig::start_reply_wait`) with `Ok` and the
-node still `Starting`, so the start IPC returns and its start permit drops. For the first
+node still `Starting`, so the start IPC returns and its start permit drops. A `Stop` ends
+the starts waiting on its run at once (`SupervisorError::Cancelled`, the last command wins),
+and `NodeHandle::start` and `restart` return `Ok` for a start so cancelled. For the first
 30 s of a start the monitor counts a refused call or a cookie not written yet as no RPC
 problem, since zebrad is not listening yet; after that, `rpc_error` says why it does not
 answer.

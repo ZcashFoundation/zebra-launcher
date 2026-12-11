@@ -467,6 +467,55 @@ async fn a_start_whose_rpc_never_answers_returns_and_frees_the_permit() {
     within(fx.registry.shutdown()).await;
 }
 
+/// S04 review: a stop sent while a start waits for zebrad's RPC ends that start at once, and
+/// not as a failure: the stop is the last command, and the status shows it. Before, the start
+/// waited out the whole stop (here zebrad ignores it until the 3 s grace ends in a kill), then
+/// failed as "zebrad exited while starting (Clean)", which the UI showed as an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_a_start_ends_the_start_without_an_error() {
+    let fx = fixture_from(true, |paths| {
+        let mut config = config_with_modes(paths, nothing_in_use, |_| "hang-on-signal");
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            // The fake opens its RPC endpoint only after this delay.
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "600000".into()));
+        }));
+        config
+    })
+    .await;
+    let node = fx.registry.first().expect("the first node");
+    let start = tokio::spawn({
+        let node = node.clone();
+        async move { node.start(&done(), StartOptions::default()).await }
+    });
+    wait_for(&fx.registry, &node.id, "starting", |s| {
+        s.phase == Phase::Starting
+    })
+    .await;
+    let stop = tokio::spawn({
+        let node = node.clone();
+        async move { node.supervisor.stop().await }
+    });
+
+    let started = within(start).await.expect("the start task");
+    assert!(started.is_ok(), "{started:?}");
+    assert_eq!(
+        node.supervisor.status().phase,
+        Phase::Stopping,
+        "the start returned before the stop ended"
+    );
+    assert!(!node.gates.start_in_flight(), "the start permit is free");
+    within(stop)
+        .await
+        .expect("the stop task")
+        .expect("the stop");
+    within(fx.registry.shutdown()).await;
+}
+
 /// Each node's process tree is sampled on its own, by the registry's one hub:
 /// the second node's fake zebrad holds 128 MiB, which shows in its samples
 /// only, and each node's samples name its own zebrad. A node that stops has no

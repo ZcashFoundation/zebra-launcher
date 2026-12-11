@@ -235,8 +235,8 @@ pub enum SupervisorError {
     /// started; the message names it.
     #[error("{0}")]
     PortInUse(String),
-    /// The start was waiting for an earlier stop to finish, and a stop sent after it cancelled
-    /// it, so zebrad was not started again.
+    /// A stop sent after the start cancelled it: the start was waiting for an earlier stop to
+    /// finish, so zebrad was not started again, or for its run's RPC, and that run is stopping.
     #[error("a stop sent after the start cancelled it")]
     Cancelled,
     /// The supervisor is shutting down or has shut down.
@@ -428,7 +428,8 @@ impl SupervisorHandle {
 
     /// Starts zebrad and waits until its run is ready (phase `Running`), or for
     /// [`SupervisorConfig::start_reply_wait`], after which it answers `Ok` with zebrad still
-    /// `Starting`. Also cancels a pending crash restart and resets the crash
+    /// `Starting`. A stop sent meanwhile ends the wait at once with
+    /// [`SupervisorError::Cancelled`]. Also cancels a pending crash restart and resets the crash
     /// history, since the user asked explicitly.
     pub async fn start(&self) -> Result<(), SupervisorError> {
         self.start_with(StartOptions::default()).await
@@ -465,8 +466,9 @@ impl SupervisorHandle {
     }
 
     /// Stops zebrad (gracefully, then by force after the grace period) and
-    /// waits until it has exited. Cancels a pending restart, and a start sent
-    /// while an earlier stop was under way ([`SupervisorError::Cancelled`]).
+    /// waits until it has exited. Cancels a pending restart, a start sent
+    /// while an earlier stop was under way, and the starts waiting for the
+    /// stopped run's RPC ([`SupervisorError::Cancelled`]).
     /// Does nothing if zebrad is not running.
     pub async fn stop(&self) -> Result<(), SupervisorError> {
         let (reply, response) = oneshot::channel();

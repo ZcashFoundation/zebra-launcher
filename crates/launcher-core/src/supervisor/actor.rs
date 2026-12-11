@@ -725,6 +725,11 @@ impl Actor {
         if let Some(run) = self.run.as_mut() {
             match &mut run.state {
                 RunState::Starting | RunState::Running => {
+                    // The last command wins here too: the starts waiting for this run's RPC
+                    // end now, not once the stop is done.
+                    for reply in run.start_replies.drain(..) {
+                        let _ = reply.send(Err(SupervisorError::Cancelled));
+                    }
                     let mut forced = false;
                     let mut sigterm = false;
                     let note = match run.handle.request_stop() {

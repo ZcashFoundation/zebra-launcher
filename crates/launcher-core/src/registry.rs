@@ -367,7 +367,8 @@ impl NodeHandle {
     /// Starts the node the way every start does: not before the first run is
     /// done ([`firstrun::start_allowed`]) and not while its data is being
     /// changed, holding a start permit until zebrad's RPC answered, or at most
-    /// [`supervisor::START_REPLY_WAIT`], after [`Self::prepare`].
+    /// [`supervisor::START_REPLY_WAIT`], after [`Self::prepare`]. A stop sent meanwhile ends
+    /// the start, which then returns `Ok` ([`unless_cancelled`]).
     pub async fn start(
         &self,
         settings: &Settings,
@@ -376,8 +377,7 @@ impl NodeHandle {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
         self.prepare().await?;
-        self.supervisor.start_with(options).await?;
-        Ok(())
+        unless_cancelled(self.supervisor.start_with(options).await)
     }
 
     /// What every start does first, holding the node's config permit, so a
@@ -424,8 +424,16 @@ impl NodeHandle {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
         self.prepare().await?;
-        self.supervisor.restart().await?;
-        Ok(())
+        unless_cancelled(self.supervisor.restart().await)
+    }
+}
+
+/// A start that a later stop cancelled ([`SupervisorError::Cancelled`]) did not fail: the stop
+/// is the last command, and the status shows it.
+fn unless_cancelled(started: Result<(), SupervisorError>) -> Result<(), StartError> {
+    match started {
+        Err(SupervisorError::Cancelled) => Ok(()),
+        started => Ok(started?),
     }
 }
 

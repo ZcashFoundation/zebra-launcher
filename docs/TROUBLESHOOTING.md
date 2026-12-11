@@ -69,7 +69,8 @@ A node is Starting from the moment the launcher starts zebrad until zebrad's RPC
 the node's RPC port; then it is Running. No log line decides it, so a
 `[tracing] filter = "warn"` set in Configure does not keep a node Starting. A start waits
 at most 30 s for the RPC: then the start returns with the node still Starting, so the node
-can be removed (a start under way refuses that). For those first 30 s the launcher shows no RPC problem while
+can be removed (a start under way refuses that). Stop works meanwhile, and ends the start
+without an error. For those first 30 s the launcher shows no RPC problem while
 zebrad is not listening yet; after that the node's RPC problem says why its calls fail:
 
 - refused: zebrad has not opened its RPC port yet. Opening the state, or upgrading its
