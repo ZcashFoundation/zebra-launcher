@@ -1095,25 +1095,7 @@ impl Actor {
             return;
         };
         match event {
-            LogEvent::StartingZebrad => match run.state {
-                RunState::Starting => {
-                    run.state = RunState::Running;
-                    self.status.send_modify(|s| s.phase = Phase::Running);
-                    for reply in run.start_replies.drain(..) {
-                        let _ = reply.send(Ok(()));
-                    }
-                }
-                // A stop is under way: the callers learn zebrad came up, the
-                // phase stays Stopping.
-                RunState::Stopping(_) => {
-                    for reply in run.start_replies.drain(..) {
-                        let _ = reply.send(Ok(()));
-                    }
-                }
-                // Already running, or the child exited before this line was
-                // processed: an exited run never becomes Running.
-                RunState::Running | RunState::Exited(_) => {}
-            },
+            LogEvent::StartingZebrad => self.on_ready(),
             LogEvent::RpcOpened { addr } => self.status.send_modify(|s| s.rpc_addr = Some(addr)),
             LogEvent::MetricsOpened { addr } => {
                 self.status.send_modify(|s| s.metrics_addr = Some(addr));
@@ -1126,6 +1108,33 @@ impl Actor {
                 run.detail.get_or_insert(message);
             }
             _ => {}
+        }
+    }
+
+    /// The current run is ready: a run still starting is Running, and the starts waiting on it
+    /// learn that it came up.
+    fn on_ready(&mut self) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        match run.state {
+            RunState::Starting => {
+                run.state = RunState::Running;
+                self.status.send_modify(|s| s.phase = Phase::Running);
+                for reply in run.start_replies.drain(..) {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            // A stop is under way: the callers learn zebrad came up, the
+            // phase stays Stopping.
+            RunState::Stopping(_) => {
+                for reply in run.start_replies.drain(..) {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            // Already running, or the child exited before this line was
+            // processed: an exited run never becomes Running.
+            RunState::Running | RunState::Exited(_) => {}
         }
     }
 
