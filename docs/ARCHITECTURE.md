@@ -378,7 +378,8 @@ about one node takes its id as `node`: `start_node`, `start_node_killing_stale`,
 PeerWatch, which asks the node nothing), `choose_data_dir`, `delete_node_data`, and
 `open_path` for a node's folders and metrics page; `unsubscribe_logs` ends the window's log subscription, whichever node it
 streams. `list_nodes`, `add_node` (a `NodeDraft`),
-`update_node` (a `NodeUpdate`) and `remove_node` manage the list.
+`update_node` (a `NodeUpdate`) and `remove_node` manage the list. `get_peers {query}` compares
+the connected peers of a network's Running nodes, asking no node ([PEERS.md](PEERS.md#comparing-nodes)).
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
 herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
@@ -877,7 +878,12 @@ agents printable ASCII, sorted by address, and publishes a `PeerSample` per node
 inbound and outbound sizes and the run's joins and departures in each direction, counted from
 one list to the next. The first list of a run counts no joins; a node that stops loses its
 list without counting departures; after three failed polls in a row the counts are marked
-stale and the list is dropped. `get_node_peers` answers from the list within 5 s, `None`
+stale and the list is dropped. Each sample also carries the list's `PeerCounts`, numbers only.
+`get_peers {query}` compares the lists of a network's first 8 `Running` nodes by IP, within 5 s
+and from memory: `peers/report.rs` builds a `PeersReport` of each IP-membership mask's count,
+each node's counts, and for the desktop the group prefixes, top agents and at most 200 IPs of
+one pattern ([PEERS.md](PEERS.md#comparing-nodes)).
+`get_node_peers` answers from the list within 5 s, `None`
 while the node is not `Running` and before its run's first list, and no tick carries it: the
 Dashboard asks every 15 s while it shows a running node in a visible window (below). Peer
 addresses and agents are never logged: errors are logged by kind, and the actor and each

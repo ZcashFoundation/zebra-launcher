@@ -29,7 +29,7 @@ use launcher_types::{
     OpenTarget, PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
-    peers::{MAX_COMPARED, PeerHistory},
+    peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -360,6 +360,17 @@ pub async fn get_node_peers(
 ) -> Result<Option<Vec<PeerInfo>>, String> {
     state.node(&node)?;
     state.peers.node_peers(&node).await.map_err(message)
+}
+
+/// The connected sets of `query.network`'s Running nodes, the first 8 in the
+/// list's order, compared by IP, from PeerWatch's lists: this asks no node.
+/// An unknown network is refused; `query.members` lists at most 200 IPs.
+#[tauri::command]
+pub async fn get_peers(
+    state: State<'_, AppState>,
+    query: PeersQuery,
+) -> Result<PeersReport, String> {
+    state.peers.report(query).await.map_err(message)
 }
 
 /// The offline book, configuration and changes pages for the node's bundled

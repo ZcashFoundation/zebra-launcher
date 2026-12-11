@@ -228,6 +228,7 @@ impl FakeNode {
             dropped: 0,
             truncated: false,
             problem: None,
+            counts: Default::default(),
         };
         self.peer_samples
             .send_replace(Arc::new([(id, sample)].into()));

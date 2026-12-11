@@ -2,7 +2,8 @@
 //! (`getpeerinfo`) every [`PeerWatchConfig::every`] through the run's shared [`RpcClient`], which
 //! counts the call on the node's counter. It keeps each node's latest list, checked and sorted by
 //! address, counts the run's joins and departures in each direction, and publishes a
-//! [`PeerSample`] per node. `get_node_peers` answers from the list and asks the node nothing.
+//! [`PeerSample`] per node. `get_node_peers` answers from the list, and `get_peers` compares
+//! a network's lists ([`report`]): neither asks a node anything.
 //!
 //! The task sleeps until the earliest poll due, and wakes when the registry's list or a node's
 //! phase changes. A node's first poll comes a share of `every` after it turns Running, from a
@@ -19,10 +20,13 @@ use std::{
     pin::pin,
     sync::Arc,
     task::Poll,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use launcher_types::{NodeId, PeerInfo, RpcProblemKind, peers::PEERS_EVERY};
+use launcher_types::{
+    Network, NodeId, PeerInfo, RpcProblemKind,
+    peers::{PEERS_EVERY, PeerCounts, PeersQuery, PeersReport},
+};
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
@@ -35,6 +39,8 @@ use crate::{
     registry::{NodeSummary, RegistryHandle},
     rpc::{Bounded, Peer, RpcClient},
 };
+
+mod report;
 
 /// How long a caller waits for PeerWatch's answer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
@@ -92,6 +98,8 @@ pub struct PeerSample {
     /// The last poll's failure; `None` once a poll succeeds. A panic while reading the answer
     /// counts as [`RpcProblemKind::Invalid`].
     pub problem: Option<RpcProblemKind>,
+    /// The last good list in numbers, which the website may serve.
+    pub counts: PeerCounts,
 }
 
 /// Every Running node's sample.
@@ -101,6 +109,8 @@ pub type Samples = Arc<BTreeMap<NodeId, PeerSample>>;
 enum PeersCmd {
     /// The node's latest list, or once it is stale the last poll's failure.
     NodePeers(NodeId, oneshot::Sender<Answer>),
+    /// The query's network compared ([`report::report`]).
+    Report(PeersQuery, oneshot::Sender<PeersReport>),
 }
 
 type Answer = Result<Option<Vec<PeerInfo>>, RpcProblemKind>;
@@ -130,15 +140,28 @@ impl PeerWatchHandle {
     /// `None` while it is not Running and before its run's first good poll, and
     /// [`PeersError::Failing`] once it is stale.
     pub async fn node_peers(&self, node: &NodeId) -> Result<Option<Vec<PeerInfo>>, PeersError> {
+        let answer = self.ask(|reply| PeersCmd::NodePeers(node.clone(), reply));
+        answer.await?.map_err(PeersError::Failing)
+    }
+
+    /// The connected sets of `query.network`'s first 8 Running nodes compared by IP, from the
+    /// lists PeerWatch holds, without asking a node.
+    pub async fn report(&self, query: PeersQuery) -> Result<PeersReport, PeersError> {
+        self.ask(|reply| PeersCmd::Report(query, reply)).await
+    }
+
+    /// Sends the command `cmd` builds and waits up to [`ANSWER_WITHIN`] for its answer.
+    async fn ask<T>(
+        &self,
+        cmd: impl FnOnce(oneshot::Sender<T>) -> PeersCmd,
+    ) -> Result<T, PeersError> {
         let (reply, answer) = oneshot::channel();
         let ask = async {
-            let cmd = PeersCmd::NodePeers(node.clone(), reply);
-            self.cmds.send(cmd).await.ok()?;
+            self.cmds.send(cmd(reply)).await.ok()?;
             answer.await.ok()
         };
         let answered = tokio::time::timeout(ANSWER_WITHIN, ask).await;
-        let answer = answered.ok().flatten().ok_or(PeersError::NoAnswer)?;
-        answer.map_err(PeersError::Failing)
+        answered.ok().flatten().ok_or(PeersError::NoAnswer)
     }
 }
 
@@ -243,6 +266,7 @@ impl Actor<'_> {
             if peers.follow(serial, run) {
                 *next = first;
             }
+            peers.network = member.network();
             *current = client;
             running.insert(member.id.clone());
         }
@@ -307,15 +331,34 @@ impl Actor<'_> {
         }
     }
 
-    /// Answers `cmd` from the members' current runs.
-    fn answer(&mut self, PeersCmd::NodePeers(node, reply): PeersCmd) {
+    /// Answers `cmd` from the members' current runs. A report is built under
+    /// [`panics::catch_expected`]; one that panics is not answered.
+    fn answer(&mut self, cmd: PeersCmd) {
         self.reconcile();
-        let answer = self
-            .nodes
-            .get(&node)
-            .map_or(Ok(None), |(_, _, peers)| peers.list());
-        // The caller may have stopped waiting.
-        let _ = reply.send(answer);
+        // In both, the caller may have stopped waiting.
+        match cmd {
+            PeersCmd::NodePeers(node, reply) => {
+                let peers = self.nodes.get(&node).map(|(_, _, peers)| peers);
+                let _ = reply.send(peers.map_or(Ok(None), RunPeers::list));
+            }
+            PeersCmd::Report(query, reply) => {
+                let compared: Vec<(NodeId, Option<&RunPeers>)> = (self.members.borrow().iter())
+                    .filter(|member| member.runs() && member.network() == query.network)
+                    .map(|member| {
+                        let peers = self.nodes.get(&member.id).map(|(_, _, peers)| peers);
+                        (member.id.clone(), peers)
+                    })
+                    .collect();
+                let at = unix(SystemTime::now());
+                let built = AssertUnwindSafe(|| report::report(at, query, &compared));
+                match panics::catch_expected(built) {
+                    Ok(report) => {
+                        let _ = reply.send(report);
+                    }
+                    Err(_) => tracing::warn!("building a peer report panicked"),
+                }
+            }
+        }
     }
 
     /// Publishes every watched node's sample; receivers hear of it when one changed.
@@ -349,6 +392,12 @@ async fn expected<T>(call: impl Future<Output = T>) -> Option<T> {
     .await
 }
 
+/// Unix seconds of `at`; 0 before the epoch.
+fn unix(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// How long after PeerWatch sees `node` Running it polls it first: a share of `every` from a
 /// hash of its id, so the nodes' polls spread out.
 fn first_poll(node: &NodeId, every: Duration) -> Duration {
@@ -366,6 +415,8 @@ type List = Vec<(SocketAddr, PeerInfo)>;
 struct RunPeers {
     serial: u64,
     run: u64,
+    /// The network the node runs on, which names its peers' own port.
+    network: Network,
     /// The last good list; `None` before the run's first and once it is stale.
     list: Option<List>,
     /// Failed polls since the last good one.
@@ -379,6 +430,8 @@ struct RunPeers {
     truncated: bool,
     /// [`PeerSample::problem`].
     problem: Option<RpcProblemKind>,
+    /// [`PeerSample::counts`].
+    counts: PeerCounts,
 }
 
 impl RunPeers {
@@ -416,6 +469,7 @@ impl RunPeers {
         let outbound = list.len().saturating_sub(inbound);
         let size = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         self.last = Some((at, size(inbound), size(outbound)));
+        self.counts = report::tally(&list, self.network).0;
         self.list = Some(list);
         self.failures = 0;
         self.problem = None;
@@ -457,6 +511,7 @@ impl RunPeers {
             dropped: self.dropped,
             truncated: self.truncated,
             problem: self.problem,
+            counts: self.counts.clone(),
         })
     }
 }
@@ -535,7 +590,13 @@ mod tests {
     };
     use tracing_subscriber::{Layer, layer::Context, layer::SubscriberExt};
 
+    use launcher_types::{
+        Phase, Status,
+        peers::{PeerSetKind, SetSource},
+    };
+
     use super::*;
+    use crate::nodes::NodeSpec;
 
     /// Sends each event of this thread as one line of its fields, `name=value`.
     struct Lines(std::sync::mpsc::Sender<String>);
@@ -686,6 +747,85 @@ mod tests {
         }
         let quoted = |line: &&String| line.contains("198.51.") || line.contains("Zebra");
         assert_eq!(lines.iter().find(quoted), None, "{lines:?}");
+    }
+
+    #[test]
+    fn a_report_compares_the_running_nodes_of_its_network_from_memory() {
+        let client = RpcClient::new(SocketAddr::from(([127, 0, 0, 1], 1)), Default::default());
+        let member = |id: &str, network: Network, phase: Phase| {
+            let id = NodeId::new(id).expect("a valid id");
+            let spec = NodeSpec {
+                id: id.clone(),
+                ..NodeSpec::first(network)
+            };
+            let status = Status {
+                phase,
+                run: 1,
+                ..Status::default()
+            };
+            MemberInput {
+                id,
+                serial: 1,
+                spec: watch::channel(spec).1,
+                status: watch::channel(status).1,
+                stats: watch::channel(None).1,
+                rpc: watch::channel(Some(client.clone())).1,
+            }
+        };
+        let members = vec![
+            member("c", Network::Mainnet, Phase::Running),
+            member("t", Network::Testnet, Phase::Running),
+            member("s", Network::Mainnet, Phase::Stopped),
+            member("a", Network::Mainnet, Phase::Running),
+        ];
+        let (out, _samples) = watch::channel(Samples::default());
+        let (_cmds, mut cmds) = mpsc::channel(1);
+        let mut actor = Actor {
+            members: watch::channel(members).1,
+            phases: watch::channel(Vec::new()).1,
+            config: PeerWatchConfig::default(),
+            out: &out,
+            cmds: &mut cmds,
+            nodes: BTreeMap::new(),
+            busy: BTreeSet::new(),
+            calls: JoinSet::new(),
+        };
+        actor.reconcile();
+        let node = NodeId::new("c").expect("a valid id");
+        let items = vec![
+            peer("192.0.2.1:8233", false, "/Zebra:7.3.0/"),
+            peer("192.0.2.2:8233", true, ""),
+        ];
+        let list = Bounded {
+            items,
+            truncated: false,
+        };
+        actor.take(Polled {
+            node: node.clone(),
+            run: (1, 1),
+            answer: Some(Ok(list)),
+        });
+        let counts = actor.nodes[&node].2.sample().expect("a good list").counts;
+        let found = (counts.total, counts.canonical_port, counts.implementations);
+        assert_eq!(found, (2, 1, [1, 0, 0, 0]), "the sample counts its list");
+
+        // Mainnet's Running nodes in the list's order, `a` before its first list.
+        let (reply, mut answer) = oneshot::channel();
+        let query = PeersQuery {
+            network: Network::Mainnet,
+            set: PeerSetKind::Connected,
+            members: None,
+        };
+        actor.answer(PeersCmd::Report(query, reply));
+        let report = answer.try_recv().expect("answered from memory");
+        let nodes: Vec<(&str, bool)> = (report.nodes.iter())
+            .map(|node| {
+                let connected = matches!(node.source, SetSource::Connected { .. });
+                (node.node.as_str(), connected)
+            })
+            .collect();
+        assert_eq!(nodes, [("c", true), ("a", false)]);
+        assert_eq!(report.masks, [(1, 2)]);
     }
 
     #[test]

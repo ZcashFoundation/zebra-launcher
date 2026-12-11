@@ -26,6 +26,7 @@
     "allow-get-settings",
     "allow-set-settings",
     "allow-get-node-peers",
+    "allow-get-peers",
     "allow-get-node-docs",
     "allow-get-series",
     "allow-get-peer-history",

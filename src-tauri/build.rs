@@ -33,6 +33,7 @@ const COMMANDS: &[&str] = &[
     "get_settings",
     "set_settings",
     "get_node_peers",
+    "get_peers",
     "get_node_docs",
     "get_series",
     "get_peer_history",

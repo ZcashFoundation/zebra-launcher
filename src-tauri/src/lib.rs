@@ -114,6 +114,7 @@ pub fn run() {
             commands::get_settings,
             commands::set_settings,
             commands::get_node_peers,
+            commands::get_peers,
             commands::get_node_docs,
             commands::get_series,
             commands::get_peer_history,

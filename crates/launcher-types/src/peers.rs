@@ -1,11 +1,11 @@
 //! What Zeal learns about a node's peers, in counts only.
 
-use std::time::Duration;
+use std::{cmp::Reverse, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    NodeId,
+    Network, NodeId, RpcProblemKind,
     history::{GAP_STEPS, Row},
 };
 
@@ -14,6 +14,138 @@ pub const PEERS_EVERY: Duration = Duration::from_secs(60);
 
 /// The most Running nodes of one network that a peer report compares: a node is a bit of a `u8`.
 pub const MAX_COMPARED: usize = 8;
+
+/// The most IPs a report lists ([`ReportDetail::members`]).
+pub const MAX_MEMBERS: usize = 200;
+
+/// The peer set of each node that a report compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerSetKind {
+    /// Its connected peers, from its latest `getpeerinfo`.
+    Connected,
+}
+
+/// What `get_peers` asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeersQuery {
+    /// The network whose Running nodes are compared: the first [`MAX_COMPARED`] in the list's
+    /// order.
+    pub network: Network,
+    pub set: PeerSetKind,
+    /// The IPs to list, `(chosen, pattern)`: those in the sets of the `pattern` nodes among the
+    /// `chosen` ones, and of no other chosen one. Node `i` of the report is bit `i`.
+    #[serde(default)]
+    pub members: Option<(u8, u8)>,
+}
+
+/// The peer sets of a network's Running nodes compared by IP: what `get_peers` answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeersReport {
+    /// When it was built, in Unix seconds.
+    pub at: u64,
+    /// The network's first [`MAX_COMPARED`] Running nodes, in the list's order.
+    pub nodes: Vec<NodePeers>,
+    /// How many IPs are in the sets of exactly the nodes of each mask, for every mask that has
+    /// any: most first, then by mask. They sum to the union of the sets.
+    pub masks: Vec<(u8, u32)>,
+    pub detail: ReportDetail,
+}
+
+/// One node's set in a [`PeersReport`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePeers {
+    pub node: NodeId,
+    pub source: SetSource,
+    /// Its last list's entries left out for an unusable address.
+    pub dropped: u32,
+    /// It listed more peers than Zeal keeps.
+    pub truncated: bool,
+    pub counts: PeerCounts,
+    /// Its last poll's failure; `None` once a poll succeeds.
+    pub problem: Option<RpcProblemKind>,
+}
+
+/// Where a node's set in a report comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetSource {
+    /// Its latest `getpeerinfo`, taken at `at` (Unix seconds).
+    Connected { at: u64 },
+    /// No list: before its run's first good poll, or after 3 failed polls in a row.
+    Waiting,
+}
+
+/// A peer set in numbers only, which the website may serve.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerCounts {
+    /// Its entries, one per address and port.
+    pub total: u32,
+    /// Its IPv4 and IPv6 entries.
+    pub family: [u32; 2],
+    /// Its inbound entries; `None` when the set does not tell.
+    pub inbound: Option<u32>,
+    /// Its outbound entries on the network's own port (8233, or 18233 on Testnet). An inbound
+    /// entry has the remote's ephemeral port.
+    pub canonical_port: u32,
+    pub groups: Groups,
+    /// Its IPs with a user agent by implementation: Zebra, Zakura, zcashd (`MagicBean`), other.
+    pub implementations: [u32; 4],
+    /// Its IPs with a protocol version, `(version, IPs)`: the 5 most common, then the rest as
+    /// version 0.
+    pub versions: Vec<(u32, u32)>,
+}
+
+/// A set's entries by group: an IPv4 address's /16, an IPv6 address's /32.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Groups {
+    pub distinct: u32,
+    /// The entries of the 10 largest groups, largest first.
+    pub top: Vec<u32>,
+    /// The entries of the rest.
+    pub other: u32,
+}
+
+/// The strings behind a report's counts, for the desktop only. Its `Debug` prints counts only,
+/// so a log line cannot quote an IP or an agent.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportDetail {
+    /// Each node's largest groups as prefixes, such as `198.51.0.0/16`, as [`Groups::top`].
+    pub group_labels: Vec<Vec<String>>,
+    /// Each node's 5 most common user agents, with their IPs.
+    pub agents: Vec<Vec<(String, u32)>>,
+    /// The IPs [`PeersQuery::members`] asks for, sorted, at most [`MAX_MEMBERS`].
+    pub members: Option<Vec<String>>,
+}
+
+impl fmt::Debug for ReportDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn lens<T>(lists: &[Vec<T>]) -> Vec<usize> {
+            lists.iter().map(Vec::len).collect()
+        }
+        f.debug_struct("ReportDetail")
+            .field("group_labels", &lens(&self.group_labels))
+            .field("agents", &lens(&self.agents))
+            .field("members", &self.members.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// [`PeersReport::masks`] over the `chosen` nodes only: each mask narrowed to them, summed, and
+/// ordered the same way. Exact, since a report counts each IP once, under its whole mask.
+pub fn project(masks: &[(u8, u32)], chosen: u8) -> Vec<(u8, u32)> {
+    let mut sums = [0u32; 256];
+    for &(mask, count) in masks {
+        let sum = &mut sums[usize::from(mask & chosen)];
+        *sum = sum.saturating_add(count);
+    }
+    let mut patterns: Vec<(u8, u32)> = (1..=u8::MAX)
+        .zip(sums.into_iter().skip(1))
+        .filter(|&(_, count)| count > 0)
+        .collect();
+    patterns.sort_by_key(|&(mask, count)| (Reverse(count), mask));
+    patterns
+}
 
 /// A node's address-book gauges from its metrics page ([`crate::MetricsSnapshot::peers`]):
 /// zebrad's and Zakura's `candidate_set_*` families, and Zakura's P2P v2 connections.
@@ -160,5 +292,141 @@ mod tests {
         assert_eq!(columns.len(), COLUMNS);
         assert_eq!(columns[0].t, T0 + 120 * 60);
         assert!(columns.windows(2).all(|pair| pair[1].t == pair[0].t + 60));
+    }
+
+    /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    #[test]
+    fn project_equals_the_brute_force_intersection_of_the_chosen_sets() {
+        let mut rng = SplitMix64(0x5EED_0011);
+        for _ in 0..200 {
+            let nodes = 2 + rng.below(7);
+            // Each IP is in the sets of a random non-empty mask of the nodes.
+            let ips: Vec<u8> = (0..rng.below(600))
+                .map(|_| u8::try_from(1 + rng.below((1 << nodes) - 1)).expect("below 256"))
+                .collect();
+            let sets: Vec<Vec<usize>> = (0..nodes)
+                .map(|node| {
+                    (0..ips.len())
+                        .filter(|&ip| (ips[ip] >> node) & 1 == 1)
+                        .collect()
+                })
+                .collect();
+            let mut masks = std::collections::BTreeMap::<u8, u32>::new();
+            for &mask in &ips {
+                *masks.entry(mask).or_default() += 1;
+            }
+            let masks: Vec<(u8, u32)> = masks.into_iter().rev().collect();
+            let chosen = u8::try_from(1 + rng.below((1 << nodes) - 1)).expect("below 256");
+
+            // For each IP, the chosen nodes whose sets hold it.
+            let mut want = std::collections::BTreeMap::<u8, u32>::new();
+            for ip in 0..ips.len() {
+                let pattern = (0..nodes)
+                    .filter(|&node| (chosen >> node) & 1 == 1)
+                    .filter(|&node| sets[usize::try_from(node).expect("< 8")].contains(&ip))
+                    .fold(0u8, |pattern, node| pattern | (1 << node));
+                if pattern != 0 {
+                    *want.entry(pattern).or_default() += 1;
+                }
+            }
+            let mut want: Vec<(u8, u32)> = want.into_iter().collect();
+            want.sort_by_key(|&(mask, count)| (Reverse(count), mask));
+            assert_eq!(project(&masks, chosen), want, "chosen {chosen:#010b}");
+        }
+    }
+
+    #[test]
+    fn a_report_survives_serde_and_a_query_names_a_known_network() {
+        let node = |id: &str| NodeId::new(id).expect("a valid id");
+        let counts = PeerCounts {
+            total: 3,
+            family: [2, 1],
+            inbound: Some(1),
+            canonical_port: 2,
+            groups: Groups {
+                distinct: 2,
+                top: vec![2, 1],
+                other: 0,
+            },
+            implementations: [1, 1, 0, 1],
+            versions: vec![(170_140, 2), (0, 1)],
+        };
+        let report = PeersReport {
+            at: T0,
+            nodes: vec![
+                NodePeers {
+                    node: node("a"),
+                    source: SetSource::Connected { at: T0 - 5 },
+                    dropped: 1,
+                    truncated: true,
+                    counts,
+                    problem: None,
+                },
+                NodePeers {
+                    node: node("b"),
+                    source: SetSource::Waiting,
+                    dropped: 0,
+                    truncated: false,
+                    counts: PeerCounts::default(),
+                    problem: Some(RpcProblemKind::Rpc(-32601)),
+                },
+            ],
+            masks: vec![(1, 2), (3, 1)],
+            detail: ReportDetail {
+                group_labels: vec![vec!["198.51.0.0/16".into(), "2001:db8::/32".into()], vec![]],
+                agents: vec![vec![("/Zebra:7.3.0/".into(), 2)], vec![]],
+                members: Some(vec!["198.51.100.9".into()]),
+            },
+        };
+        let json = serde_json::to_string(&report).expect("a report serializes");
+        let back: PeersReport = serde_json::from_str(&json).expect("and reads back");
+        assert_eq!(back, report);
+
+        let query = |network: &str| {
+            let json = format!(r#"{{"network":"{network}","set":"connected","members":[3,1]}}"#);
+            serde_json::from_str::<PeersQuery>(&json)
+        };
+        let testnet = query("testnet").expect("a known network");
+        assert_eq!(
+            (testnet.network, testnet.members),
+            (Network::Testnet, Some((3, 1)))
+        );
+        assert!(
+            query("regtest").is_err(),
+            "get_peers refuses an unknown network"
+        );
+    }
+
+    #[test]
+    fn a_report_detail_prints_no_ip_and_no_agent() {
+        let detail = ReportDetail {
+            group_labels: vec![vec!["198.51.0.0/16".into(), "2001:db8::/32".into()]],
+            agents: vec![vec![("/Zebra:7.3.0/".into(), 2)]],
+            members: Some(vec!["198.51.100.9".into(), "2001:db8::1".into()]),
+        };
+        assert_eq!(
+            format!("{detail:?}"),
+            "ReportDetail { group_labels: [2], agents: [1], members: Some(2) }"
+        );
+        let report = PeersReport {
+            detail,
+            ..PeersReport::default()
+        };
+        let printed = format!("{report:?} {report:#?}");
+        for quoted in ["198.51.", "2001:db8", "Zebra"] {
+            assert!(!printed.contains(quoted), "{printed}");
+        }
     }
 }

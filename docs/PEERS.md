@@ -39,13 +39,44 @@ outbound apart:
 - The `version` field is the negotiated version for zebrad and the version the peer
   advertised for Zakura.
 
+## Comparing nodes
+
+`get_peers` compares the connected sets of a network's Running nodes, the first 8 in the node
+list's order, from PeerWatch's latest lists: it asks no node. Its answer is a `PeersReport`
+(`launcher_types::peers`).
+
+- **Overlap, keyed by IP.** Each IP gets a mask of the nodes whose lists hold it, and the report
+  counts the IPs of each mask, most first; the counts add up to the union of the sets. Ports
+  are left out, since an inbound peer connects from an ephemeral port. Comparing fewer of the
+  nodes narrows each mask to them (`project`), exactly and without a new report. On the
+  desktop, `members` lists the IPs of one pattern, sorted, at most 200.
+- **Counts per node, numbers only.** Entries (one per address and port), IPv4 and IPv6,
+  inbound, and outbound entries on the network's own port (8233, or 18233 on Testnet); an
+  inbound entry's port is the remote's, so it is not counted there. Groups are an IPv4
+  address's /16 and an IPv6 address's /32: how many, the 10 largest and the rest.
+  Implementations (Zebra, Zakura, zcashd as `MagicBean`, other: the user agent's prefix, as
+  zebrad's own metrics tell them apart) and protocol versions (the 5 most common and the rest)
+  count each IP once, from its newest entry that has an agent or a version, so a peer with
+  several connections counts once.
+- **Desktop detail.** The largest groups' prefixes and each node's 5 most common user agents.
+
+A node with no list (before its run's first good poll, or after three failed polls in a row)
+is in the report as waiting, with the failure if there is one. Each node's sample carries the
+same counts, which the website will serve; it never gets IPs, prefixes or agents.
+
+**One connection per IP.** Nodes on one machine share its public IP, and Zebra and Zakura
+peers keep one connection per IP by default (zcashd peers have no such limit). So nodes on one
+machine rarely share a Zebra or Zakura peer, and a low overlap of their connected sets does not
+mean they see different networks.
+
 ## What Zeal keeps
 
 Peer addresses and user agents stay in PeerWatch's memory, the latest list per node, until
 the run ends or the node is removed. They are never written to disk or to the logs: errors are
 logged by their kind only, the code that reads an answer runs where a panic's message is never
 logged, and the types that hold an address print none in their `Debug` output. What PeerWatch
-publishes to the rest of Zeal is counts only.
+publishes to the rest of Zeal is counts only; a report adds the prefixes, the agents and the
+IPs above for the desktop.
 
 Answers are checked before they are kept. An address must parse as `ip:port` or
 `[ip]:port`; an IPv4-mapped IPv6 address becomes the IPv4 one, and an unspecified address or
