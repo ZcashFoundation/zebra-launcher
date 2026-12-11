@@ -1024,7 +1024,6 @@ mod tests {
         let query = PeersQuery {
             network: Network::Mainnet,
             set: PeerSetKind::Connected,
-            members: None,
         };
         actor.answer(PeersCmd::Report(query, reply));
         let report = answer.try_recv().expect("answered from memory");

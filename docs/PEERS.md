@@ -49,8 +49,8 @@ starts the fetches that are due ([Address books](#address-books)). Its answer is
 - **Overlap, keyed by IP.** Each IP gets a mask of the nodes whose lists hold it, and the report
   counts the IPs of each mask, most first; the counts add up to the union of the sets. Ports
   are left out, since an inbound peer connects from an ephemeral port. Comparing fewer of the
-  nodes narrows each mask to them (`project`), exactly and without a new report. On the
-  desktop, `members` lists the IPs of one pattern, sorted, at most 200.
+  nodes narrows each mask to them (`project`), exactly and without a new report. A report
+  lists no IP.
 - **Counts per node, numbers only.** Entries (one per address and port), IPv4 and IPv6,
   inbound, and outbound entries on the network's own port (8233, or 18233 on Testnet); an
   inbound entry's port is the remote's, so it is not counted there. Groups are an IPv4
@@ -147,8 +147,8 @@ per node, until the run ends, the node is removed, or 10 minutes pass without a 
 asking for it (`BOOK_KEEP`); it never enters PeerWatch's samples, the Recorder or the website. They are never written to disk or to the logs: errors are
 logged by their kind only, the code that reads an answer runs where a panic's message is never
 logged, and the types that hold an address print none in their `Debug` output. What PeerWatch
-publishes to the rest of Zeal is counts only; a report adds the prefixes, the agents and the
-IPs above for the desktop.
+publishes to the rest of Zeal is counts only; a report adds the group prefixes and the agents
+above for the desktop, and no IP.
 
 The counts are stored. Each node's history row carries the peers that joined and left it, as
 lifetime counters, and its address book by state from its metrics page. The 10 s rows leave

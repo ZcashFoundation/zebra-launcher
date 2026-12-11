@@ -20,9 +20,6 @@ pub const BOOK_KEEP: Duration = Duration::from_secs(600);
 /// The most Running nodes of one network that a peer report compares: a node is a bit of a `u8`.
 pub const MAX_COMPARED: usize = 8;
 
-/// The most IPs a report lists ([`ReportDetail::members`]).
-pub const MAX_MEMBERS: usize = 200;
-
 /// The peer set of each node that a report compares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,10 +51,6 @@ pub struct PeersQuery {
     /// order.
     pub network: Network,
     pub set: PeerSetKind,
-    /// The IPs to list, `(chosen, pattern)`: those in the sets of the `pattern` nodes among the
-    /// `chosen` ones, and of no other chosen one. Node `i` of the report is bit `i`.
-    #[serde(default)]
-    pub members: Option<(u8, u8)>,
 }
 
 /// The peer sets of a network's Running nodes compared by IP: what `get_peers` answers.
@@ -154,8 +147,6 @@ pub struct ReportDetail {
     pub group_labels: Vec<Vec<String>>,
     /// Each node's 5 most common user agents, with their IPs.
     pub agents: Vec<Vec<(String, u32)>>,
-    /// The IPs [`PeersQuery::members`] asks for, sorted, at most [`MAX_MEMBERS`].
-    pub members: Option<Vec<String>>,
 }
 
 impl fmt::Debug for ReportDetail {
@@ -166,7 +157,6 @@ impl fmt::Debug for ReportDetail {
         f.debug_struct("ReportDetail")
             .field("group_labels", &lens(&self.group_labels))
             .field("agents", &lens(&self.agents))
-            .field("members", &self.members.as_ref().map(Vec::len))
             .finish()
     }
 }
@@ -440,7 +430,6 @@ mod tests {
             detail: ReportDetail {
                 group_labels: vec![vec!["198.51.0.0/16".into(), "2001:db8::/32".into()], vec![]],
                 agents: vec![vec![("/Zebra:7.3.0/".into(), 2)], vec![]],
-                members: Some(vec!["198.51.100.9".into()]),
             },
         };
         let json = serde_json::to_string(&report).expect("a report serializes");
@@ -449,17 +438,14 @@ mod tests {
 
         let query = |network: &str| {
             let set = r#"{"book":{"state":"live"}}"#;
-            let json = format!(r#"{{"network":"{network}","set":{set},"members":[3,1]}}"#);
+            let json = format!(r#"{{"network":"{network}","set":{set}}}"#);
             serde_json::from_str::<PeersQuery>(&json)
         };
         let testnet = query("testnet").expect("a known network");
         let live = PeerSetKind::Book {
             state: Some(BookState::Live),
         };
-        assert_eq!(
-            (testnet.network, testnet.set, testnet.members),
-            (Network::Testnet, live, Some((3, 1)))
-        );
+        assert_eq!((testnet.network, testnet.set), (Network::Testnet, live));
         assert!(
             query("regtest").is_err(),
             "get_peers refuses an unknown network"
@@ -471,11 +457,10 @@ mod tests {
         let detail = ReportDetail {
             group_labels: vec![vec!["198.51.0.0/16".into(), "2001:db8::/32".into()]],
             agents: vec![vec![("/Zebra:7.3.0/".into(), 2)]],
-            members: Some(vec!["198.51.100.9".into(), "2001:db8::1".into()]),
         };
         assert_eq!(
             format!("{detail:?}"),
-            "ReportDetail { group_labels: [2], agents: [1], members: Some(2) }"
+            "ReportDetail { group_labels: [2], agents: [1] }"
         );
         let report = PeersReport {
             detail,

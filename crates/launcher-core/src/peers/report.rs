@@ -10,7 +10,7 @@ use std::{
 use launcher_types::{
     Network, NodeId, PeerInfo,
     peers::{
-        BOOK_EVERY, BookState, Groups, MAX_COMPARED, MAX_MEMBERS, NodePeers, PeerCounts,
+        BOOK_EVERY, BookState, Groups, MAX_COMPARED, NodePeers, PeerCounts,
         PeerSetKind, PeersQuery, PeersReport, SetSource, project,
     },
 };
@@ -63,15 +63,6 @@ pub(super) fn report(
     }
     let each: Vec<(u8, u32)> = masks.values().map(|&mask| (mask, 1)).collect();
     report.masks = project(&each, u8::MAX);
-    report.detail.members = query.members.map(|(chosen, pattern)| {
-        let mut ips: Vec<IpAddr> = (masks.into_iter())
-            .filter(|&(_, mask)| pattern != 0 && mask & chosen == pattern)
-            .map(|(ip, _)| ip)
-            .collect();
-        ips.sort_unstable();
-        ips.truncate(MAX_MEMBERS);
-        ips.iter().map(IpAddr::to_string).collect()
-    });
     report
 }
 
@@ -307,11 +298,10 @@ mod tests {
         run
     }
 
-    fn query(members: Option<(u8, u8)>) -> PeersQuery {
+    fn query() -> PeersQuery {
         PeersQuery {
             network: Network::Mainnet,
             set: PeerSetKind::Connected,
-            members,
         }
     }
 
@@ -325,7 +315,6 @@ mod tests {
                 _ => format!("198.51.{}.{}:8233", i / 256, i % 256),
             })
             .collect();
-        let mut capped = false;
         for nodes in 2..=MAX_COMPARED {
             let mut runs = Vec::new();
             for _ in 0..nodes {
@@ -346,9 +335,7 @@ mod tests {
             let ids: Vec<(NodeId, Option<&RunPeers>)> = (runs.iter().enumerate())
                 .map(|(i, run)| (NodeId::new(format!("n{i}")).expect("an id"), Some(run)))
                 .collect();
-            let full = u8::MAX >> (8 - nodes);
-            let biggest = report(0, query(None), &ids).masks[0];
-            let report = report(0, query(Some((full, biggest.0))), &ids);
+            let report = report(0, query(), &ids);
 
             let sum = |masks: &[(u8, u32)]| masks.iter().map(|&(_, count)| count).sum::<u32>();
             let union_size = u32::try_from(union.len()).expect("5,001 at most");
@@ -366,25 +353,7 @@ mod tests {
                 let size = u32::try_from(set.len()).expect("5,001 at most");
                 assert_eq!((sum(&within), report.nodes[bit].counts.total), (size, size));
             }
-
-            // The largest pattern's IPs: in exactly its sets, sorted, at most 200.
-            let members = report.detail.members.expect("members were asked");
-            let want = usize::try_from(biggest.1).expect("small").min(MAX_MEMBERS);
-            assert_eq!(members.len(), want);
-            capped |= biggest.1 > 200;
-            let ips: Vec<IpAddr> = members
-                .iter()
-                .map(|ip| ip.parse().expect("an IP"))
-                .collect();
-            assert!(ips.is_sorted());
-            for ip in ips {
-                let mask = (sets.iter().enumerate())
-                    .filter(|(_, set)| set.contains(&ip))
-                    .fold(0u8, |mask, (bit, _)| mask | (1 << bit));
-                assert_eq!(mask, biggest.0);
-            }
         }
-        assert!(capped, "a pattern held more than 200 IPs");
     }
 
     #[test]
@@ -485,7 +454,7 @@ mod tests {
         (stale.dropped, stale.truncated) = (2, true);
         (0..crate::peers::STALE_AFTER).for_each(|_| stale.failed(RpcProblemKind::Timeout));
         let id = |name: &str| NodeId::new(name).expect("an id");
-        let report = report(0, query(None), &[(id("a"), Some(&stale)), (id("b"), None)]);
+        let report = report(0, query(), &[(id("a"), Some(&stale)), (id("b"), None)]);
         let waiting = |node: &str, problem| NodePeers {
             node: id(node),
             source: SetSource::Waiting,
@@ -550,13 +519,12 @@ mod tests {
         let ids: Vec<(NodeId, Option<&RunPeers>)> = (runs.iter().enumerate())
             .map(|(i, run)| (NodeId::new(format!("n{i}")).expect("an id"), Some(*run)))
             .collect();
-        let book = |state: Option<BookState>, members| PeersQuery {
+        let book = |state: Option<BookState>| PeersQuery {
             network: Network::Mainnet,
             set: PeerSetKind::Book { state },
-            members,
         };
 
-        let all = report(AT + 10, book(None, None), &ids);
+        let all = report(AT + 10, book(None), &ids);
         let sources: Vec<SetSource> = all.nodes.iter().map(|node| node.source).collect();
         let fetched = SetSource::Gossiped {
             at: AT,
@@ -596,20 +564,18 @@ mod tests {
 
         // An IP is in a state's set when any of its entries is in it; the gossiped set takes
         // part under every state only.
-        let failed = report(AT + 10, book(Some(BookState::Failed), Some((3, 1))), &ids);
+        let failed = report(AT + 10, book(Some(BookState::Failed)), &ids);
         assert_eq!(failed.nodes[1].source, fetched);
         assert_eq!(failed.masks, [(1, 2)]);
-        let members = failed.detail.members.expect("asked");
-        assert_eq!(members, ["192.0.2.1", "198.51.100.9"]);
         assert_eq!(failed.nodes[0].counts.implementations, [0, 1, 1, 0]);
         // Its failed entry carries the IP's one agent, that of its newest entry.
         assert_eq!(failed.detail.agents[0], agents);
-        let live = report(AT + 10, book(Some(BookState::Live), None), &ids);
+        let live = report(AT + 10, book(Some(BookState::Live)), &ids);
         assert_eq!((live.masks, live.nodes[0].counts.total), (vec![(1, 1)], 1));
 
         // A book 2 BOOK_EVERY old is no longer shown.
         let late = AT + 2 * BOOK_EVERY.as_secs() + 1;
-        let stale = report(late, book(None, None), &ids);
+        let stale = report(late, book(None), &ids);
         assert_eq!(
             (stale.nodes[0].source, stale.masks),
             (SetSource::Waiting, vec![])

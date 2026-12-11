@@ -885,8 +885,8 @@ list without counting departures; after three failed polls in a row the counts a
 stale and the list is dropped. Each sample also carries the list's `PeerCounts`, numbers only.
 `get_peers {query}` compares the lists of a network's first 8 `Running` nodes by IP, within 5 s
 and from memory: `peers/report.rs` builds a `PeersReport` of each IP-membership mask's count,
-each node's counts, and for the desktop the group prefixes, top agents and at most 200 IPs of
-one pattern ([PEERS.md](PEERS.md#comparing-nodes)). With `set: book` it compares address books
+each node's counts, and for the desktop the group prefixes and top agents
+([PEERS.md](PEERS.md#comparing-nodes)). With `set: book` it compares address books
 (`peers/book.rs`): it starts a `getnodeaddresses` fetch for each compared node whose
 last one is 5 min old, one at a time, answers with the books it holds, and drops a book 10 min
 after a book view last asked ([PEERS.md](PEERS.md#address-books)).

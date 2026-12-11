@@ -366,7 +366,7 @@ pub async fn get_node_peers(
 /// the first 8 in the list's order, compared by IP, from what PeerWatch holds:
 /// a connected report asks no node, and a book report starts the
 /// `getnodeaddresses` fetches that are due without waiting for them. An unknown
-/// network is refused; `query.members` lists at most 200 IPs.
+/// network is refused.
 #[tauri::command]
 pub async fn get_peers(
     state: State<'_, AppState>,

@@ -88,7 +88,6 @@ impl Fixture {
         let query = PeersQuery {
             network: Network::Mainnet,
             set,
-            members: None,
         };
         let settled =
             |node: &NodePeers| node.source != SetSource::Waiting || node.problem.is_some();
