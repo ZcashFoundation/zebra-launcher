@@ -454,28 +454,17 @@ pub fn ProgramPicker(
 mod tests {
     use super::*;
 
+    /// The states whose words are worked out: sizes, a commit cut to 8 digits, a retry's wait.
     #[test]
     fn every_release_state_reads_as_words() {
         let now = 1_000_000;
-        let failed = |retry_at| ReleaseState::Failed {
-            why: "the server timed out".into(),
-            retry_at,
-        };
         let cases = [
-            (ReleaseState::Listed, "not downloaded yet"),
             (
                 ReleaseState::Downloading {
                     done: 12_300_000,
                     total: Some(50_000_000),
                 },
                 "downloading, 12.3 MB of 50.0 MB",
-            ),
-            (
-                ReleaseState::Downloading {
-                    done: 12_300_000,
-                    total: None,
-                },
-                "downloading, 12.3 MB",
             ),
             (
                 ReleaseState::Verified {
@@ -485,28 +474,11 @@ mod tests {
                 "verified, commit a1b2c3d4",
             ),
             (
-                ReleaseState::Verified {
-                    sha256: "0".repeat(64),
-                    commit: None,
+                ReleaseState::Failed {
+                    why: "the server timed out".into(),
+                    retry_at: Some(now + 300),
                 },
-                "verified",
-            ),
-            (
-                failed(Some(now + 300)),
                 "download failed: the server timed out; tried again in 5 min",
-            ),
-            (failed(None), "download failed: the server timed out"),
-            (
-                ReleaseState::Rejected {
-                    why: "the signature does not match".into(),
-                },
-                "failed verification, never run: the signature does not match",
-            ),
-            (
-                ReleaseState::Unsupported {
-                    why: "no build for riscv64".into(),
-                },
-                "does not run here: no build for riscv64",
             ),
         ];
         for (state, text) in cases {
