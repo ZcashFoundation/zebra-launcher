@@ -454,6 +454,49 @@ pub fn add_missing_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) 
     added
 }
 
+/// Refuses `ports` for a node of `kind` that leave out a role the kind listens
+/// on, or give a port that is zero, given twice, one of the `others`' or held
+/// by another program on this computer (`in_use`).
+fn check_ports(
+    kind: NodeKind,
+    ports: &[NodePort],
+    others: &[NodeSpec],
+    in_use: &dyn Fn(PortRole, u16) -> bool,
+) -> Result<(), NodeError> {
+    for &role in impls::of(kind).roles {
+        if !ports.iter().any(|port| port.role == role) {
+            return Err(NodeError::MissingPort(role));
+        }
+    }
+    for (index, port) in ports.iter().enumerate() {
+        let bad = |why| NodeError::BadPort {
+            role: port.role,
+            port: port.port,
+            why,
+        };
+        if port.port == 0 {
+            return Err(bad("pick a port above 0"));
+        }
+        if ports[..index].iter().any(|other| other.port == port.port) {
+            return Err(bad("it is given twice"));
+        }
+        if let Some(holder) = holder_of(others, port.port) {
+            return Err(NodeError::PortTaken {
+                role: port.role,
+                port: port.port,
+                holder: holder.name.clone(),
+            });
+        }
+        if in_use(port.role, port.port) {
+            return Err(NodeError::PortInUse {
+                role: port.role,
+                port: port.port,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Whether two chain state folders are the same or one holds the other.
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
@@ -509,37 +552,7 @@ pub fn plan_new_node(
     let ports = match &draft.ports {
         None => assign_free_ports(draft.kind, draft.network, nodes, in_use),
         Some(ports) => {
-            for &role in impls::of(draft.kind).roles {
-                if !ports.iter().any(|port| port.role == role) {
-                    return Err(NodeError::MissingPort(role));
-                }
-            }
-            for (index, port) in ports.iter().enumerate() {
-                let bad = |why| NodeError::BadPort {
-                    role: port.role,
-                    port: port.port,
-                    why,
-                };
-                if port.port == 0 {
-                    return Err(bad("pick a port above 0"));
-                }
-                if ports[..index].iter().any(|other| other.port == port.port) {
-                    return Err(bad("it is given twice"));
-                }
-                if let Some(holder) = holder_of(nodes, port.port) {
-                    return Err(NodeError::PortTaken {
-                        role: port.role,
-                        port: port.port,
-                        holder: holder.name.clone(),
-                    });
-                }
-                if in_use(port.role, port.port) {
-                    return Err(NodeError::PortInUse {
-                        role: port.role,
-                        port: port.port,
-                    });
-                }
-            }
+            check_ports(draft.kind, ports, nodes, in_use)?;
             ports.clone()
         }
     };
