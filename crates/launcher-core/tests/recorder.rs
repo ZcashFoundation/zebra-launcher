@@ -1528,8 +1528,8 @@ fn each_span_reads_its_ring_or_tier() {
 
 /// Peer history reads a range's minute rows in columns of a minute up to an hour and of 4
 /// minutes for 4 hours, and all of the 10-minute rows in columns of their span's 60th rounded
-/// up to 10 minutes: at most 60, lined up to end with the last tick's. `since` gives the column
-/// holding it and those after, its churn still counted from the column before.
+/// up to 10 minutes: at most 60, lined up to end with the last tick's, with their width. `since`
+/// gives the column holding it and those after, its churn still counted from the column before.
 #[test]
 fn peer_history_reads_a_coarse_tier_in_columns_of_its_range() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1561,7 +1561,10 @@ fn peer_history_reads_a_coarse_tier_in_columns_of_its_range() {
     ];
     for (range, width, count) in ranges {
         let history = recorder.peer_history(std::slice::from_ref(&id), range, None);
-        assert_eq!((history.at, history.since), (T0, None));
+        assert_eq!(
+            (history.at, history.since, history.width),
+            (T0, None, width)
+        );
         let (node, columns) = &history.nodes[0];
         assert_eq!((node, columns.len()), (&id, count), "{range:?}");
         assert_eq!(columns.last().map(|column| column.t), Some(T0), "{range:?}");
@@ -1589,7 +1592,7 @@ fn peer_history_reads_a_coarse_tier_in_columns_of_its_range() {
     let since = T0 - 2 * 43_200 + 5;
     let history = recorder.peer_history(std::slice::from_ref(&id), None, Some(since));
     let columns = &history.nodes[0].1;
-    assert_eq!(history.since, Some(since));
+    assert_eq!((history.since, history.width), (Some(since), 43_200));
     assert_eq!((columns.len(), columns[0].t), (3, T0 - 2 * 43_200));
     assert_eq!(columns[0].churn, Some([720; 4]));
 }

@@ -954,7 +954,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   span's 60th rounded up to 10 minutes. A column has the newest `ab` of its rows and, as
   `churn`, how far `pc` grew since the column before with rows: none when that one starts
   more than 3 columns earlier (`GAP_STEPS`), or when a counter fell. With `since`, the column holding it
-  and those after come back, and the answer's `since` follows `SeriesReply::follows`.
+  and those after come back, and the answer's `since` follows `SeriesReply::follows`. The
+  answer carries the columns' `width`: All's grows with the stored span and moves when
+  pruning does, so a chart whose width or nodes differ from those it holds asks again without
+  `since`.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows

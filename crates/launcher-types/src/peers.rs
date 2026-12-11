@@ -181,8 +181,13 @@ pub struct PeerHistory {
     /// When the newest row it reads was taken, as [`crate::history::SeriesReply::at`].
     pub at: u64,
     /// The `since` asked for, as [`crate::history::SeriesReply::since`]: `Some` when the columns
-    /// start at the one holding it, and replace the chart's from there.
+    /// start at the one holding it, and replace the chart's from there. Only columns of the
+    /// same `width`, for the same nodes, line up with those the chart holds: All's width grows
+    /// with the history, and pruning moves it, so on any change the chart asks again without
+    /// `since`.
     pub since: Option<u64>,
+    /// The columns' width in seconds: each starts at a multiple of it.
+    pub width: u64,
     /// Each node's columns, oldest first, in the order asked.
     pub nodes: Vec<(NodeId, Vec<PeerColumn>)>,
 }

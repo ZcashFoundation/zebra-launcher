@@ -853,7 +853,12 @@ impl Recorder {
             (node.feed.id.clone(), peer_columns(&rows, width, from))
         };
         let nodes = found.iter().map(columns).collect();
-        PeerHistory { at, since, nodes }
+        PeerHistory {
+            at,
+            since,
+            width,
+            nodes,
+        }
     }
 
     /// Answers a request for peer history, unless its asker stopped waiting.
