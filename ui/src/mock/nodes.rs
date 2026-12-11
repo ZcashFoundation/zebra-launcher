@@ -591,9 +591,6 @@ pub async fn add_node(draft: NodeDraft) -> Result<NodeInfo, String> {
     if nodes.len() >= MAX_NODES {
         return Err(format!("Zeal runs at most {MAX_NODES} nodes"));
     }
-    if !draft.kind.addable() {
-        return Err(format!("{} nodes come in a later release", draft.kind));
-    }
     check_new_program(draft.kind, &draft.program, mock().flags.beta_unavailable).await?;
     let name = check_name(&draft.name, &nodes)?;
     let mut taken: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();

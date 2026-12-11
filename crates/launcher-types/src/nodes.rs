@@ -122,12 +122,6 @@ impl NodeKind {
         self == NodeKind::Zebrad
     }
 
-    /// Whether this Zeal can add a node of the kind: zebrad and Zakura. A Zakura node runs a
-    /// program the user picked (docs/MULTI-NODE.md).
-    pub fn addable(self) -> bool {
-        matches!(self, NodeKind::Zebrad | NodeKind::Zakura)
-    }
-
     /// One sentence for the add-node dialog: what the kind is.
     pub fn summary(self) -> &'static str {
         match self {

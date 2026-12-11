@@ -260,12 +260,6 @@ pub fn AddNode(
         if state.nodes.with(Vec::len) >= MAX_NODES {
             return Some(format!("Zeal runs at most {MAX_NODES} nodes."));
         }
-        if !info.kind.addable() {
-            return Some(format!(
-                "{} nodes come in a later release.",
-                info.kind.label()
-            ));
-        }
         if info.kind == NodeKind::Zebrad
             && let Some(channel) = info.program.channel()
             && let Some(note) = availability_note(channel, beta_unavailable)
@@ -388,27 +382,20 @@ pub fn AddNode(
                 {NodeKind::ALL
                     .into_iter()
                     .map(|choice| {
-                        // A kind this release cannot add stays in view, with what it will need.
-                        let later = !choice.addable();
                         view! {
                             <button
                                 type="button"
                                 role="radio"
                                 class="kind-card"
-                                class:kind-card-later=later
                                 class:selected=move || kind.get() == choice
                                 aria-checked=move || (kind.get() == choice).to_string()
-                                disabled=later
                                 on:click=move |_| kind.set(choice)
                                 on:dblclick=move |_| {
                                     kind.set(choice);
                                     step.set(Step::Details);
                                 }
                             >
-                                <span class="kind-card-name">
-                                    {choice.label()}
-                                    {later.then(|| view! { <span class="chip kind-card-soon">"Coming later"</span> })}
-                                </span>
+                                <span class="kind-card-name">{choice.label()}</span>
                                 <span class="kind-card-summary">{choice.summary()}</span>
                                 <span class="kind-card-needs muted">{requirement(choice)}</span>
                             </button>

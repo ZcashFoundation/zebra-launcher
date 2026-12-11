@@ -276,9 +276,6 @@ pub enum NodeError {
     /// The list already holds [`MAX_NODES`] nodes.
     #[error("Zeal runs at most {MAX_NODES} nodes")]
     TooMany,
-    /// The kind cannot be added in this release ([`NodeKind::addable`]).
-    #[error("{0} nodes come in a later release")]
-    KindNotAddable(NodeKind),
     /// Pruning was asked for a kind that cannot prune.
     #[error("{0} nodes cannot be pruned")]
     NotPrunable(NodeKind),
@@ -543,9 +540,6 @@ pub fn plan_new_node(
 ) -> Result<NodeSpec, NodeError> {
     if nodes.len() >= MAX_NODES {
         return Err(NodeError::TooMany);
-    }
-    if !draft.kind.addable() {
-        return Err(NodeError::KindNotAddable(draft.kind));
     }
     if draft.prune && !impls::of(draft.kind).prunable {
         return Err(NodeError::NotPrunable(draft.kind));
