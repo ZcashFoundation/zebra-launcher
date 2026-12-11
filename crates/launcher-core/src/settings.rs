@@ -1014,9 +1014,10 @@ mod tests {
         // a role, is dropped: the registry probed it before each start and kept it from others.
         let mut extra = NodeSpec::first(Network::Testnet);
         let ports = extra.ports.clone();
-        (extra.ports).extend([(PortRole::Quic, 18234), (PortRole::P2p, 30000)].map(
-            |(role, port)| launcher_types::NodePort { role, port },
-        ));
+        (extra.ports).extend(
+            [(PortRole::Quic, 18234), (PortRole::P2p, 30000)]
+                .map(|(role, port)| launcher_types::NodePort { role, port }),
+        );
         let nodes = [serde_json::to_value(extra).expect("json")];
         let edited = serde_json::json!({ "schema_version": 3, "nodes": nodes }).to_string();
         version_2_install(&paths, &edited, None);

@@ -428,7 +428,10 @@ async fn a_failed_download_a_node_uses_is_tried_again_after_5_then_30_minutes_an
     );
     tokio::time::sleep(3 * hour).await;
     let state = release(&handle, TAG).expect("failed").state;
-    assert!(matches!(state, ReleaseState::Failed { retry_at: None, .. }), "{state:?}");
+    assert!(
+        matches!(state, ReleaseState::Failed { retry_at: None, .. }),
+        "{state:?}"
+    );
 
     let in_use = InUse::from([(NodeKind::Zakura, TAG.to_owned())]);
     handle.set_in_use(in_use);
@@ -486,7 +489,10 @@ async fn a_release_not_published_or_not_signed_is_unsupported() {
 
     for (tag, expected) in [
         ("v1.9.0", "v1.9.0 is not signed"),
-        ("v1.9.3", "there is no such release, or it has no SHA256SUMS.txt"),
+        (
+            "v1.9.3",
+            "there is no such release, or it has no SHA256SUMS.txt",
+        ),
     ] {
         let fetched = within(handle.fetch(NodeKind::Zakura, tag)).await;
         assert_eq!(fetched, Err(ReleaseError::Unsupported(expected.into())));

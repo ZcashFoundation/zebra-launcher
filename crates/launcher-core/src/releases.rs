@@ -607,7 +607,11 @@ impl Task {
     /// Whether a node uses `key` or it is in its kind's window: only those are downloaded again
     /// by themselves.
     fn wanted(&self, key: &Key) -> bool {
-        let used = self.in_use.borrow().as_ref().is_some_and(|in_use| in_use.contains(key));
+        let used = self
+            .in_use
+            .borrow()
+            .as_ref()
+            .is_some_and(|in_use| in_use.contains(key));
         used || self.window(key.0).contains(&key.1)
     }
 
