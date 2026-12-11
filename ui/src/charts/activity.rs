@@ -164,12 +164,23 @@ pub fn geometry(data: &Columns) -> Geometry {
             .fold(0.0, f64::max)
     };
     let values = whole_ticks(-tallest(true), tallest(false));
-    let sizes: Vec<f64> = values.iter().map(|value| value.abs()).collect();
+    // Each size is labelled once: a scale often has the same size on both sides of zero, and
+    // tick_labels falls back to full numbers when two labels are the same.
+    let mut sizes: Vec<f64> = values.iter().map(|value| value.abs()).collect();
+    sizes.sort_by(f64::total_cmp);
+    sizes.dedup();
+    let labels = tick_labels(&sizes);
+    let label = |value: &f64| {
+        let index = sizes.iter().position(|size| *size == value.abs());
+        index
+            .and_then(|index| labels.get(index))
+            .cloned()
+            .expect("sizes holds every tick's size, and tick_labels labels each of them")
+    };
     let ticks: Vec<(i64, String)> = values
         .iter()
         // Whole ticks a step past the tallest stack: far inside i64.
-        .map(|value| value.round() as i64)
-        .zip(tick_labels(&sizes))
+        .map(|value| (value.round() as i64, label(value)))
         .filter(|(value, _)| *value != 0)
         .collect();
     // The ticks go up, and span more than zero.
@@ -752,6 +763,14 @@ mod tests {
         assert_eq!(lone.len(), 1);
         assert_eq!(lone[0].round, Round::Bottom);
         assert!(lone[0].y >= zero && lone[0].height >= 1.0);
+        // The same size on both sides keeps its compact label, as on the line charts.
+        let thousands = geometry(&columns(
+            1,
+            vec![layer(false, vec![1_500]), layer(true, vec![1_200])],
+        ));
+        assert_eq!(tick_values(&thousands), [-2_000, 2_000]);
+        let labels: Vec<&str> = thousands.ticks.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, ["2K", "2K"]);
         // Only below zero: the zero line is the top of the plot.
         let left_only = geometry(&columns(1, vec![layer(true, vec![50])]));
         assert_eq!(tick_values(&left_only), [-60, -40, -20]);
