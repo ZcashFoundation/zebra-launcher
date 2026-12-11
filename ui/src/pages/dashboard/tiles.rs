@@ -826,6 +826,7 @@ mod tests {
             detail: None,
             at: at(280),
             requested: true,
+            spawned: true,
         };
         assert_eq!(
             stopped_detail(Some(&exit), now),
@@ -844,11 +845,12 @@ mod tests {
         let not_spawned = ExitInfo {
             code: None,
             class: ExitClass::SpawnFailed,
+            spawned: false,
             ..killed.clone()
         };
         assert_eq!(
             stopped_detail(Some(&not_spawned), now),
-            "zebrad could not be started 12 min ago (no exit code)"
+            "zebrad could not be started 12 min ago (did not start)"
         );
         assert_eq!(stopped_detail(None, now), "not started in this session");
     }

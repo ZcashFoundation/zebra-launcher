@@ -682,6 +682,7 @@ impl Mock {
                         ),
                         at: clock::now(),
                         requested: false,
+                        spawned: true,
                     });
                 });
             });
@@ -754,6 +755,7 @@ impl Mock {
                     detail: None,
                     at: clock::now(),
                     requested: true,
+                    spawned: true,
                 });
             });
             mock.clear_run();
@@ -797,6 +799,7 @@ impl Mock {
                     detail: Some("killed by signal 9".into()),
                     at: clock::now(),
                     requested: false,
+                    spawned: true,
                 }
             } else {
                 ExitInfo {
@@ -805,6 +808,7 @@ impl Mock {
                     detail: Some(format!("{PANIC_LINE} {PANIC_DETAIL}")),
                     at: clock::now(),
                     requested: false,
+                    spawned: true,
                 }
             });
         });

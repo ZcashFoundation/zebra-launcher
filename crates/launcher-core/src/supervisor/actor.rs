@@ -564,6 +564,7 @@ impl Actor {
                 detail: Some(detail.clone()),
                 at: SystemTime::now(),
                 requested: false,
+                spawned: false,
             };
             self.status.send_modify(|s| {
                 s.phase = Phase::Failed {
@@ -587,6 +588,7 @@ impl Actor {
                     detail: Some(err.to_string()),
                     at: SystemTime::now(),
                     requested: false,
+                    spawned: false,
                 };
                 self.status.send_modify(|s| {
                     s.phase = Phase::Failed {
@@ -905,6 +907,7 @@ impl Actor {
             detail,
             at: SystemTime::now(),
             requested,
+            spawned: true,
         };
         // A stop issued before the exit is reported; one issued after it did
         // not end the run, so there is nothing to time.

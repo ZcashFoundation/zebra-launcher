@@ -699,6 +699,7 @@ mod tests {
             detail: None,
             at: now - Duration::from_secs(7200),
             requested: false,
+            spawned: true,
         };
         assert_eq!(exit_text(&exit, now), "zebrad crashed (code 101), 2 h ago");
         let killed = ExitInfo { code: None, ..exit };
@@ -710,11 +711,12 @@ mod tests {
         let not_spawned = ExitInfo {
             code: None,
             class: ExitClass::SpawnFailed,
+            spawned: false,
             ..killed.clone()
         };
         assert_eq!(
             exit_text(&not_spawned, now),
-            "zebrad could not be started (no exit code), 2 h ago"
+            "zebrad could not be started (did not start), 2 h ago"
         );
         assert_eq!(restarts_text(0), None);
         assert_eq!(restarts_text(2), Some("2 this session".into()));

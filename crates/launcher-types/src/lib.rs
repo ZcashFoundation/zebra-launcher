@@ -409,7 +409,8 @@ impl Phase {
 /// How the last zebrad run ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitInfo {
-    /// The exit code, or `None` when zebrad was killed by a signal.
+    /// The exit code, or `None` when zebrad was killed by a signal or never ran
+    /// ([`Self::spawned`]).
     pub code: Option<i32>,
     /// The classification derived from the exit code and the logged events.
     pub class: ExitClass,
@@ -419,6 +420,11 @@ pub struct ExitInfo {
     pub at: SystemTime,
     /// Whether the launcher asked zebrad to stop.
     pub requested: bool,
+    /// False when the launcher refused the start before spawning anything (a port was taken,
+    /// or the program could not be started): nothing ran, so no signal ended it. A status from
+    /// a backend without the field reads as spawned.
+    #[serde(default = "default_true")]
+    pub spawned: bool,
 }
 
 /// A zebrad process left behind by an earlier launcher run.
@@ -454,7 +460,7 @@ pub struct Status {
     /// stdin-close flag: a hard stop, with no `stopping zebrad` lines. Fixed
     /// for the supervisor's lifetime, set from its configuration. A status
     /// from a backend without the field reads as graceful.
-    #[serde(default = "stop_is_graceful_default")]
+    #[serde(default = "default_true")]
     pub stop_is_graceful: bool,
     /// Automatic restarts after a crash since the launcher started: every
     /// scheduled restart that was carried out. Starts the user asked for and
@@ -469,7 +475,7 @@ pub struct Status {
     pub last_stop: Option<StopReport>,
 }
 
-fn stop_is_graceful_default() -> bool {
+fn default_true() -> bool {
     true
 }
 

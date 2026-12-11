@@ -286,6 +286,7 @@ fn exited(at_secs: u64, class: ExitClass, code: i32) -> Status {
             detail: None,
             at: at(at_secs),
             requested: true,
+            spawned: true,
         }),
         ..Status::default()
     }

@@ -47,8 +47,12 @@ pub fn exit_class_text(class: ExitClass) -> &'static str {
     }
 }
 
-/// `code 101`, `killed by a signal`, or `no exit code` when zebrad never ran.
+/// `code 101`, `killed by a signal`, or `did not start` when the launcher refused the start
+/// before spawning (a port taken, a program that could not be started): nothing ran.
 pub fn exit_code_text(exit: &ExitInfo) -> String {
+    if !exit.spawned {
+        return "did not start".to_owned();
+    }
     exit_code_words(exit.code, Some(exit.class))
 }
 
@@ -57,7 +61,7 @@ pub fn exit_code_text(exit: &ExitInfo) -> String {
 pub fn exit_code_words(code: Option<i32>, class: Option<ExitClass>) -> String {
     match (code, class) {
         (Some(code), _) => format!("code {code}"),
-        (None, Some(ExitClass::SpawnFailed) | None) => "no exit code".to_owned(),
+        (None, None) => "no exit code".to_owned(),
         (None, Some(_)) => "killed by a signal".to_owned(),
     }
 }
@@ -439,6 +443,7 @@ mod tests {
             detail: None,
             at: SystemTime::UNIX_EPOCH,
             requested: false,
+            spawned: true,
         };
         assert_eq!(
             exit_code_text(&exit(Some(101), ExitClass::Crash)),
@@ -448,17 +453,32 @@ mod tests {
             exit_code_text(&exit(None, ExitClass::Crash)),
             "killed by a signal"
         );
-        // zebrad never ran: nothing was killed.
-        assert_eq!(
-            exit_code_text(&exit(None, ExitClass::SpawnFailed)),
-            "no exit code"
-        );
         assert_eq!(exit_code_words(Some(0), None), "code 0");
         assert_eq!(exit_code_words(None, None), "no exit code");
         assert_eq!(
             exit_code_words(None, Some(ExitClass::Clean)),
             "killed by a signal"
         );
+    }
+
+    /// The check before the spawn found a port taken: the class and the missing code are those
+    /// of zebrad's own port panic, which aborts it, but nothing ran, so no signal ended it.
+    #[test]
+    fn a_port_refused_before_spawn_reads_did_not_start() {
+        let refused = ExitInfo {
+            code: None,
+            class: ExitClass::PortInUse,
+            detail: Some("the RPC port 127.0.0.1:8232 is already in use by another program".into()),
+            at: SystemTime::UNIX_EPOCH,
+            requested: false,
+            spawned: false,
+        };
+        assert_eq!(exit_code_text(&refused), "did not start");
+        let aborted = ExitInfo {
+            spawned: true,
+            ..refused
+        };
+        assert_eq!(exit_code_text(&aborted), "killed by a signal");
     }
 
     #[test]

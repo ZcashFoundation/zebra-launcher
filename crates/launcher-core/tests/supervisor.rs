@@ -14,6 +14,7 @@ use launcher_core::{
     logfile::RotatingLogConfig,
     logs::Detector,
     pidfile,
+    process::ZebradCommand,
     supervisor::{
         self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError, SupervisorHandle,
     },
@@ -734,6 +735,7 @@ async fn database_lock_and_port_conflicts_are_deterministic_failures() {
         panic!("unexpected error: {err}");
     };
     assert_eq!(info.class, ExitClass::PortInUse);
+    assert!(info.spawned, "zebrad ran and panicked");
     assert_eq!(
         handle.status().phase,
         Phase::Failed {
@@ -786,6 +788,7 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
     assert_eq!(status.pid, None, "zebrad never ran");
     let exit = status.last_exit.expect("the failure is recorded");
     assert_eq!(exit.class, ExitClass::PortInUse);
+    assert!(!exit.spawned, "the start was refused before the spawn");
     assert!(
         exit.detail.as_deref().unwrap_or_default().contains("RPC"),
         "{exit:?}"
@@ -811,6 +814,18 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
     assert_eq!(handle.status().phase, Phase::Running);
     within(handle.shutdown()).await.expect("shutdown");
     drop(holder);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_cannot_be_started_never_ran() {
+    let mut fx = fixture("ok");
+    fx.config.command = ZebradCommand::new("/nonexistent/zebrad", "zebrad.toml");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let err = within(handle.start()).await.expect_err("no such program");
+    assert!(matches!(err, SupervisorError::Spawn(_)), "{err}");
+    let exit = handle.status().last_exit.expect("the failure is recorded");
+    assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
+    within(handle.shutdown()).await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

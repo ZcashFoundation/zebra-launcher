@@ -480,10 +480,14 @@ little). `ExitClass` has these variants:
 | `ConfigError` | stderr `Zebra could not load the provided configuration` | `Failed`, not retried |
 | `EosHalt` | panic `Zebra refuses to run` | `Failed`, not retried |
 | `DbLocked` | panic `Database likely already open` | `Failed`, not retried |
-| `PortInUse` | panic `... already in use` (on Windows `os error 10048` or `kind: AddrInUse`, since the OS text is localized) while opening a listener, or the check before the spawn found one of the node's ports held | `Failed`, not retried |
-| `SpawnFailed` | the process could not be started, for example because the sidecar is missing | `Failed`, not retried |
+| `PortInUse` | panic `... already in use` (on Windows `os error 10048` or `kind: AddrInUse`, since the OS text is localized) while opening a listener, or the check before the spawn found one of the node's ports held (`spawned: false`) | `Failed`, not retried |
+| `SpawnFailed` | the process could not be started, for example because the sidecar is missing (`spawned: false`) | `Failed`, not retried |
 | `Crash` | any other exit the launcher did not ask for: non-zero code, signal or panic | `Backoff`: 1 s doubling to 60 s; `Failed{Crash}` after 5 crashes in 10 min |
 | `Clean` | exit code 0, a kill by the launcher after the grace period (`detail: "killed by the launcher"`), or a stop's `SIGTERM` that ended zebrad before it handles signals (it does from just after `Starting zebrad`); a non-zero exit or panic during a requested stop keeps its own class and is still not restarted | `Stopped` |
+
+`ExitInfo.spawned` is false for the two starts refused before anything ran, so the UI
+reads them as "did not start": the class and the missing code alone would read like
+zebrad's own port panic, which aborts it ("killed by a signal").
 
 The end-of-support warning (`Your Zebra release is too old`) is a log event
 (`LogEvent::EosWarn`), not an exit class: zebrad keeps running and the UI shows a banner.

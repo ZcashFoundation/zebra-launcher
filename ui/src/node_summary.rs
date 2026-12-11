@@ -219,6 +219,7 @@ mod tests {
             detail: None,
             at: NOW,
             requested: true,
+            spawned: true,
         });
         let later = NOW + Duration::from_secs(2 * 86_400 + 60);
         let summary = summarize(&stopped, None, later);

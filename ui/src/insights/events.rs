@@ -126,15 +126,21 @@ fn exit_tone(class: Option<ExitClass>, code: Option<i32>, requested: bool) -> To
     }
 }
 
-/// The row for how the last run ended, from the status.
+/// The row for how the last run ended, from the status: `zebrad exited: crash (code 101)`, or
+/// `zebrad did not start: port in use` for a start refused before the spawn.
 pub fn exit_event(exit: &ExitInfo) -> RunEvent {
-    event(
-        exit.at,
-        EventKind::Exited,
+    let text = if exit.spawned {
         format!(
             "zebrad exited: {}",
             ending_words(Some(exit.class), exit.code)
-        ),
+        )
+    } else {
+        format!("zebrad did not start: {}", exit_words(exit.class))
+    };
+    event(
+        exit.at,
+        EventKind::Exited,
+        text,
         exit_tone(Some(exit.class), exit.code, exit.requested),
     )
 }
@@ -826,6 +832,7 @@ mod tests {
             detail: Some("thread 'main' panicked".into()),
             at: at(at_secs),
             requested: false,
+            spawned: true,
         }
     }
 
@@ -915,6 +922,7 @@ mod tests {
                 detail: None,
                 at: at(99),
                 requested: false,
+                spawned: true,
             }),
             ..Status::default()
         };
@@ -930,6 +938,21 @@ mod tests {
             "Not restarting: zebrad rejected its configuration"
         );
         assert_eq!(events[1].tone, Tone::Critical);
+        // A start refused before the spawn: nothing ran, so nothing exited.
+        let refused = Status {
+            phase: Phase::Failed {
+                class: ExitClass::PortInUse,
+            },
+            last_exit: Some(ExitInfo {
+                code: None,
+                class: ExitClass::PortInUse,
+                spawned: false,
+                ..crashed(99)
+            }),
+            ..Status::default()
+        };
+        let events = status_events(&stopped, &refused, now);
+        assert_eq!(events[0].text, "zebrad did not start: port in use");
         // A clean, requested stop.
         let clean = Status {
             last_exit: Some(ExitInfo {
@@ -938,6 +961,7 @@ mod tests {
                 detail: None,
                 at: at(99),
                 requested: true,
+                spawned: true,
             }),
             ..Status::default()
         };

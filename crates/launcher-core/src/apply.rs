@@ -361,6 +361,7 @@ mod tests {
             detail: detail.map(str::to_string),
             at: SystemTime::now(),
             requested: false,
+            spawned: true,
         })
     }
 

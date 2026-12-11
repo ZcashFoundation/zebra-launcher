@@ -479,6 +479,7 @@ impl HerdNode {
                     detail: None,
                     requested: true,
                     at: clock::now(),
+                    spawned: true,
                 });
             });
             self.stats.set(None);

@@ -525,7 +525,8 @@ impl<'a> Facts<'a> {
         }
         parts.push(match exit {
             Some(exit) => format!(
-                "exited {} ({})",
+                "{} {} ({})",
+                if exit.spawned { "exited" } else { "tried" },
                 relative(exit.at, self.now()),
                 exit_code_text(exit)
             ),
@@ -1787,6 +1788,7 @@ mod tests {
             ),
             at: t(secs),
             requested,
+            spawned: true,
         }
     }
 
@@ -1967,11 +1969,12 @@ mod tests {
         scene.status.last_exit = Some(ExitInfo {
             detail: None,
             code: None,
+            spawned: false,
             ..exit(ExitClass::SpawnFailed, None, 590, false)
         });
         let verdict = scene.verdict();
         assert_eq!(verdict.headline, "zebrad could not be started");
-        assert_eq!(verdict.reason, "exited 10 s ago (no exit code)");
+        assert_eq!(verdict.reason, "tried 10 s ago (did not start)");
         assert_eq!(
             verdict.actions,
             vec![Action::Start, Action::ShowInLogs("zebrad".into())]

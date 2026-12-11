@@ -1264,6 +1264,7 @@ mod tests {
                 detail: None,
                 at,
                 requested: true,
+                spawned: true,
             }),
             last_stop: Some(launcher_types::StopReport {
                 requested_at: at,
@@ -1421,6 +1422,7 @@ mod tests {
                 detail: None,
                 at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_060),
                 requested: false,
+                spawned: true,
             }),
             ..restarted
         });
@@ -1464,6 +1466,7 @@ mod tests {
                 detail: None,
                 at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
                 requested: false,
+                spawned: true,
             }),
             ..Status::default()
         });
@@ -1672,6 +1675,7 @@ mod tests {
                 detail: Some("unknown field".into()),
                 at: SystemTime::UNIX_EPOCH,
                 requested: false,
+                spawned: true,
             }),
             ..Status::default()
         });
