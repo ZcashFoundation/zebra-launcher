@@ -393,13 +393,18 @@ impl NodeHandle {
             .gates
             .try_config_permit()
             .map_err(StartError::Refused)?;
+        Ok(self.set_program().await?)
+    }
+
+    /// Resolves the node's program and gives it to its supervisor, which runs it from its next
+    /// spawn on, crash restarts included.
+    async fn set_program(&self) -> Result<(), SupervisorError> {
         let spec = self.spec();
         let resolver = self.resolver.0.clone();
         let program = blocking(move || Ok(resolver(&spec).map_err(|err| err.to_string())))
             .await
             .map_err(SupervisorError::Spawn)?;
-        self.supervisor.set_command(program).await?;
-        Ok(())
+        self.supervisor.set_command(program).await
     }
 
     /// zebrad runs or will without the user: its phase is active

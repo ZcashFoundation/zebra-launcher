@@ -407,6 +407,16 @@ fn is_scrubbed(key: &std::ffi::OsStr, prefixes: &[&str]) -> bool {
     })
 }
 
+/// Removes the inherited variables `imp` scrubs from `cmd`'s environment and sets its own.
+fn set_env(cmd: &mut Command, imp: &Impl) {
+    for (key, _) in std::env::vars_os() {
+        if is_scrubbed(&key, imp.scrub_env) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.envs(imp.set_env.iter().copied());
+}
+
 /// Spawns on the calling thread. See the module docs for why that matters.
 fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
     debug_assert!(
@@ -422,12 +432,7 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
         cmd.stdin(Stdio::null());
     }
     cmd.args(&command.extra_args);
-    for (key, _) in std::env::vars_os() {
-        if is_scrubbed(&key, command.imp.scrub_env) {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.envs(command.imp.set_env.iter().copied());
+    set_env(&mut cmd, command.imp);
     cmd.envs(
         command
             .env
