@@ -541,7 +541,7 @@ fn version(info: &NodeInfo) -> &'static str {
     match info.kind {
         // The mock's zebrad nodes run bundled channels.
         NodeKind::Zebrad => info.program.channel().unwrap_or_default().version(),
-        NodeKind::Zakura => "1.8.0",
+        NodeKind::Zakura => HERD_ZAKURA.trim_start_matches('v'),
     }
 }
 
