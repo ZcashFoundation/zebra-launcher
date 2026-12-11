@@ -79,6 +79,9 @@ pub struct ProgramChoice {
     reads: StoredValue<u64>,
     /// Whether "Download now" waits for its download.
     fetching: RwSignal<bool>,
+    /// How many times a node's program was shown ([`show`](Self::show)): a file picked for one
+    /// is dropped once another is shown.
+    shown: StoredValue<u64>,
 }
 
 impl ProgramChoice {
@@ -93,6 +96,7 @@ impl ProgramChoice {
             releases: RwSignal::new(Vec::new()),
             reads: StoredValue::new(0),
             fetching: RwSignal::new(false),
+            shown: StoredValue::new(0),
         }
     }
 
@@ -127,6 +131,8 @@ impl ProgramChoice {
         self.runs.set(Some(program.clone()));
         self.file.set(file);
         self.check.set(None);
+        self.shown
+            .update_value(|shown| *shown = shown.wrapping_add(1));
     }
 
     /// Whether `program` is the one the node runs, which it keeps without a new check: its file
@@ -172,11 +178,16 @@ impl ProgramChoice {
 
     /// Takes `path` as the file for the picker showing `kind`, and has the backend check it.
     /// The system's chooser leaves the window usable, so the picker may have gone (`kind` with
-    /// it) by the time the file comes: the step it was picked for has gone, and so does the pick.
-    fn pick_file(&self, kind: Signal<NodeKind>, path: String) {
+    /// it) by the time the file comes, or shown another node's program since the chooser opened
+    /// (`shown`, [`Self::shown`]): the step or the node it was picked for has gone, and so does
+    /// the pick.
+    fn pick_file(&self, kind: Signal<NodeKind>, path: String, shown: u64) {
         let Some(kind) = kind.try_get_untracked() else {
             return;
         };
+        if self.shown.try_get_value() != Some(shown) {
+            return;
+        }
         self.file.set(Some(path.clone()));
         self.check.set(None);
         let (file, check) = (self.file, self.check);
@@ -295,9 +306,10 @@ pub fn ProgramPicker(
     let pick = move |_| {
         picking.set(true);
         failure.set(None);
+        let shown = choice.shown.get_value();
         spawn_local(async move {
             match api::pick_program().await {
-                Ok(Some(path)) => choice.pick_file(kind, path),
+                Ok(Some(path)) => choice.pick_file(kind, path, shown),
                 Ok(None) => {}
                 Err(why) => {
                     failure.try_set(Some(format!("Could not open the file picker: {why}")));
@@ -579,8 +591,26 @@ mod tests {
         let picker = owner.child();
         let shown = picker.with(|| Signal::from(kind));
         // The chooser is still open when the dialog goes Back, or closes.
+        let at = choice.shown.get_value();
         picker.cleanup();
-        choice.pick_file(shown, "/usr/local/bin/zakurad".into());
+        choice.pick_file(shown, "/usr/local/bin/zakurad".into(), at);
         assert_eq!(choice.file.get_untracked(), None);
+    }
+
+    /// M4 review: Node settings keeps its choice across nodes, so a file chosen after another
+    /// node was picked became that node's edit, checked against its kind.
+    #[test]
+    fn a_file_picked_after_another_node_was_shown_is_dropped() {
+        let owner = Owner::new();
+        let (choice, kind) = owner.with(|| (ProgramChoice::new(), RwSignal::new(NodeKind::Zakura)));
+        let on = |path: &str| NodeProgram::File { path: path.into() };
+        owner.with(|| choice.show(&on("/opt/a/zebrad")));
+        let at = choice.shown.get_value();
+        owner.with(|| choice.show(&on("/opt/b/zakurad")));
+        choice.pick_file(Signal::from(kind), "/opt/zebrad".into(), at);
+        assert_eq!(
+            choice.file.get_untracked().as_deref(),
+            Some("/opt/b/zakurad")
+        );
     }
 }
