@@ -1660,7 +1660,8 @@ async fn a_picked_program_is_checked_before_it_is_accepted() {
 }
 
 /// §3.6: a Zakura node added with a zakurad the user picked runs it; the bundled zebrad Zeal
-/// finds does not exist. A picked zebrad is refused for it, and leaves nothing behind.
+/// finds does not exist. A picked zebrad is refused for it, added or as an update, and leaves
+/// nothing behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zakura_node_added_with_a_picked_zakurad_runs_it() {
     let fx = fixture_from(true, |paths| {
@@ -1698,7 +1699,19 @@ async fn a_zakura_node_added_with_a_picked_zakurad_runs_it() {
         .await
         .expect("the picked zakurad is accepted");
     assert_eq!(info.program, picked(&zakurad));
+    let update = NodeUpdate {
+        program: Some(picked(&fake_zebrad())),
+        ..NodeUpdate::default()
+    };
+    let err = within(fx.registry.update(&info.id, update))
+        .await
+        .expect_err("a zebrad is no zakurad");
+    assert_eq!(
+        err,
+        NodeError::ProgramRefused("this is zebrad, not zakurad".into())
+    );
     let node = fx.registry.node(&info.id).expect("the node");
+    assert_eq!(node.spec().program, picked(&zakurad), "the program stays");
     within(node.start(&done(), StartOptions::default()))
         .await
         .expect("the picked zakurad runs");
