@@ -138,6 +138,7 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                 (PortRole::P2p, 18233),
                 (PortRole::Rpc, 18232),
                 (PortRole::Metrics, 10_000),
+                (PortRole::Health, 18_080),
             ],
         )
     };
@@ -157,6 +158,8 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                     (PortRole::P2p, 48233),
                     (PortRole::Rpc, 48232),
                     (PortRole::Metrics, 10_002),
+                    (PortRole::Health, 48_080),
+                    (PortRole::Quic, 48_234),
                 ],
             ),
             TESTNET_TIP,
@@ -172,6 +175,8 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                     (PortRole::P2p, 28233),
                     (PortRole::Rpc, 28232),
                     (PortRole::Metrics, 10_001),
+                    (PortRole::Health, 28_080),
+                    (PortRole::Quic, 28_234),
                 ],
             ),
             ZAKURA_SNAPSHOT_HEIGHT,
@@ -190,6 +195,7 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                     (PortRole::P2p, 38233),
                     (PortRole::Rpc, 58232),
                     (PortRole::Metrics, 10_003),
+                    (PortRole::Health, 38_080),
                 ],
             )
         };
@@ -221,6 +227,7 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                         (PortRole::P2p, 58233),
                         (PortRole::Rpc, 58234),
                         (PortRole::Metrics, 10_004),
+                        (PortRole::Health, 58_080),
                     ],
                 )
             };
