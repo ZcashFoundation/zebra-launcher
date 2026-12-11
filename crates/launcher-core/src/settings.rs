@@ -393,7 +393,7 @@ fn parse(
             migrated = true;
         }
     }
-    drop_repeated_ports(&mut nodes);
+    drop_bad_ports(&mut nodes);
     nodes::check_list(&nodes)?;
     for node in &mut nodes {
         let decided = herd::peers::adopt(node, paths, zebra_cache_dir);
@@ -480,24 +480,28 @@ fn sanitize_node(node: &mut NodeSpec) {
 /// already gives, so a list with a port given twice still loads: a hand edit, or a migrated
 /// node whose `zebrad.toml` puts P2P on another role's default (8080, the health port's). The
 /// registry gives each role left without a port a free one ([`nodes::add_missing_ports`]) and
-/// saves the list; a save of a list with a port given twice is still refused.
-fn drop_repeated_ports(nodes: &mut [NodeSpec]) {
+/// saves the list; a save of a list with a port given twice is still refused. A port of a
+/// role the node's kind does not listen on, or of a role it has a port for already, goes too.
+fn drop_bad_ports(nodes: &mut [NodeSpec]) {
     let mut seen = Vec::new();
     for node in nodes {
-        node.ports.retain(|port| {
-            let first = !seen.contains(&port.port);
-            if first {
-                seen.push(port.port);
-            } else {
+        let mut kept = Vec::new();
+        for port in std::mem::take(&mut node.ports) {
+            let bad = nodes::role_problem(node.kind, &kept, port.role)
+                .or(seen.contains(&port.port).then_some("it is given twice"));
+            if let Some(why) = bad {
                 tracing::warn!(
                     node = %node.id,
                     role = ?port.role,
                     port = port.port,
-                    "launcher.json gives a port twice; giving this role another one"
+                    "launcher.json gives a port that cannot be used ({why}); dropping it"
                 );
+            } else {
+                seen.push(port.port);
+                kept.push(port);
             }
-            first
-        });
+        }
+        node.ports = kept;
     }
 }
 
@@ -1004,6 +1008,21 @@ mod tests {
             Network::Testnet,
             "the rest is kept"
         );
+        drop(store);
+
+        // M4 review: a port of a role the node's kind does not listen on, or a second port of
+        // a role, is dropped: the registry probed it before each start and kept it from others.
+        let mut extra = NodeSpec::first(Network::Testnet);
+        let ports = extra.ports.clone();
+        (extra.ports).extend([(PortRole::Quic, 18234), (PortRole::P2p, 30000)].map(
+            |(role, port)| launcher_types::NodePort { role, port },
+        ));
+        let nodes = [serde_json::to_value(extra).expect("json")];
+        let edited = serde_json::json!({ "schema_version": 3, "nodes": nodes }).to_string();
+        version_2_install(&paths, &edited, None);
+        let store = SettingsStore::open(&paths).expect("open");
+        assert_eq!(store.nodes()[0].network, Network::Testnet, "not reset");
+        assert_eq!(store.nodes()[0].ports, ports);
     }
 
     /// Row 3 / seed 6: a Zakura node whose program is the bundled zebrad loaded, and ran

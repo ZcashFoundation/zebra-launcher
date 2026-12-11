@@ -221,12 +221,20 @@ pub enum NodeListError {
     /// A port is given twice, in one node or in two.
     #[error("the port {1} of {0} is given twice")]
     DuplicatePort(NodeId, u16),
+    /// A node has a port of a role its kind does not listen on, or two of one role.
+    #[error("the {} port {port} of {id} cannot be used: {why}", role.label())]
+    BadRole {
+        id: NodeId,
+        role: PortRole,
+        port: u16,
+        why: &'static str,
+    },
 }
 
 /// Checks the rules every saved node list keeps: at least one node, unique
 /// ids, at most one node in the launcher's directories, a name each, stop
-/// grace periods within bounds, programs of the node's kind, and no port
-/// given twice.
+/// grace periods within bounds, programs of the node's kind, no port
+/// given twice, and one port at most for each role its kind listens on.
 pub fn check_list(nodes: &[NodeSpec]) -> Result<(), NodeListError> {
     if nodes.is_empty() {
         return Err(NodeListError::Empty);
@@ -247,6 +255,10 @@ pub fn check_list(nodes: &[NodeSpec]) -> Result<(), NodeListError> {
         }
         let earlier = nodes[..index].iter().flat_map(|other| &other.ports);
         for (at, port) in node.ports.iter().enumerate() {
+            if let Some(why) = role_problem(node.kind, &node.ports[..at], port.role) {
+                let (id, role, port) = (node.id.clone(), port.role, port.port);
+                return Err(NodeListError::BadRole { id, role, port, why });
+            }
             if earlier
                 .clone()
                 .chain(&node.ports[..at])
@@ -483,9 +495,26 @@ pub fn free_first_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) -
     true
 }
 
+/// Why a port of `role` does not belong in a node of `kind` beside the `earlier` ones: the kind
+/// does not listen on it, or an earlier port has the role.
+pub(crate) fn role_problem(
+    kind: NodeKind,
+    earlier: &[NodePort],
+    role: PortRole,
+) -> Option<&'static str> {
+    if !(kind.default_ports(Network::Mainnet).iter()).any(|port| port.role == role) {
+        Some("this kind of node does not listen on it")
+    } else if earlier.iter().any(|port| port.role == role) {
+        Some("the node has a port for it already")
+    } else {
+        None
+    }
+}
+
 /// Refuses `ports` for a node of `kind` on `network` that leave out a role the
-/// kind listens on, or give a port that is zero, given twice, one of the
-/// `others`' or held by another program on this computer (`in_use`).
+/// kind listens on, give a role twice or one the kind does not listen on, or give
+/// a port that is zero, given twice, one of the `others`' or held by another
+/// program on this computer (`in_use`).
 fn check_ports(
     kind: NodeKind,
     network: Network,
@@ -506,6 +535,9 @@ fn check_ports(
         };
         if port.port == 0 {
             return Err(bad("pick a port above 0"));
+        }
+        if let Some(why) = role_problem(kind, &ports[..index], port.role) {
+            return Err(bad(why));
         }
         if ports[..index].iter().any(|other| other.port == port.port) {
             return Err(bad("it is given twice"));
@@ -1125,6 +1157,24 @@ mod tests {
             ])),
             NodeError::MissingPort(PortRole::Metrics)
         );
+        // M4 review: a role given twice, or one a zebrad does not listen on, was saved, and
+        // probed before every start.
+        for (extra, why) in [
+            ((PortRole::P2p, 30000), "the node has a port for it already"),
+            ((PortRole::Quic, 18234), "this kind of node does not listen on it"),
+        ] {
+            let (role, port) = extra;
+            assert_eq!(
+                refused(with_ports(&[
+                    (PortRole::P2p, 18233),
+                    (PortRole::Rpc, 18232),
+                    (PortRole::Metrics, 19999),
+                    (PortRole::Health, 18080),
+                    extra
+                ])),
+                NodeError::BadPort { role, port, why }
+            );
+        }
         let held = |_: PortRole, port: u16| port == 18232;
         assert_eq!(
             plan_new_node(
@@ -1426,6 +1476,17 @@ mod tests {
         assert_eq!(
             check_list(&[first.clone(), clash]),
             Err(NodeListError::DuplicatePort(second.id.clone(), 18232))
+        );
+        let mut extra = second.clone();
+        extra.ports.push(port(PortRole::P2p, 30000));
+        assert_eq!(
+            check_list(&[first.clone(), extra]),
+            Err(NodeListError::BadRole {
+                id: second.id.clone(),
+                role: PortRole::P2p,
+                port: 30000,
+                why: "the node has a port for it already"
+            })
         );
         let zakura = NodeSpec {
             kind: NodeKind::Zakura,
