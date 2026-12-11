@@ -46,7 +46,9 @@ the node as failed ("a port zebrad needs is already in use", with the port in th
 and does not retry. It cannot move the port for you: the RPC and metrics addresses are
 managed by the launcher and are read-only in Configure, and the launcher keeps the P2P
 port it gave the node (Configure changes only its address). Free the port, then press
-Start.
+Start. If the port was found taken when a save in Configure restarted zebrad, that edit
+was not saved: free the port, save it again, then press Start (see
+[Config change rolled back](#config-change-rolled-back)).
 
 | Port | Used for |
 | --- | --- |
@@ -165,6 +167,12 @@ from its disk image (copy it to Applications first) or an AppImage in a folder s
 
 If zebrad rejects an edited config, the launcher restores the previous file, restarts
 zebrad, and shows zebrad's error. Fix the key named in the error and save again.
+
+If the restart after a save is refused before zebrad runs (a port in use, a zebrad from an
+earlier launcher run, a program that cannot be started), the launcher puts the previous
+file back and leaves zebrad stopped; Configure says so and keeps your edit as an unsaved
+draft. Free the port or end the old zebrad, save again (with zebrad stopped, the save only
+writes the file), then press Start. Pressing Start first runs zebrad with the old file.
 
 If you quit Zeal while a save restarted zebrad, Zeal restores the previous file before it
 exits; if Zeal was killed or the computer shut down then, the next launch restores it.
