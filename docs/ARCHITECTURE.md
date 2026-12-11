@@ -677,7 +677,8 @@ that is the file's only writer: the launcher's own settings (updates, close to t
 Grafana, appearance, the first-run marker) at the top level and the nodes in a `nodes`
 list, which the registry saves through it (`SettingsHandle::save_nodes`; a list that
 breaks the rules of `nodes::check_list`, such as a repeated id, is refused, and a file
-with one counts as corrupt). A file from a newer Zeal, with a `schema_version` above this
+with one counts as corrupt; a port a file gives twice is dropped from the later node instead,
+and the registry gives that role a free one). A file from a newer Zeal, with a `schema_version` above this
 one's, is not read at all: `SettingsStore::open` fails with `SettingsError::Newer`, the startup
 dialog says so, and the file stays as it is, so going back to an older Zeal never resets the
 node list. This build writes its own version whatever it loaded, so the version rises whenever

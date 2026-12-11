@@ -171,7 +171,8 @@ impl SettingsStore {
     /// from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
     /// refused with [`SettingsError::Newer`] and left as it is. A corrupt file
     /// (one that does not parse, or whose node list breaks the rules of
-    /// [`nodes::check_list`]) is logged, moved to `launcher.json.corrupt`
+    /// [`nodes::check_list`] once a port given twice is dropped for the registry
+    /// to replace) is logged, moved to `launcher.json.corrupt`
     /// (replacing an older backup) and replaced by the defaults on the next
     /// update.
     ///
@@ -392,6 +393,7 @@ fn parse(
             migrated = true;
         }
     }
+    drop_repeated_ports(&mut nodes);
     nodes::check_list(&nodes)?;
     for node in &mut nodes {
         let decided = herd::peers::adopt(node, paths, zebra_cache_dir);
@@ -471,6 +473,31 @@ fn sanitize_node(node: &mut NodeSpec) {
     if node.name.trim().is_empty() {
         tracing::warn!(node = %node.id, "launcher.json has a node without a name; using the default");
         node.name = launcher_types::NodeInfo::default_name(node.kind, node.network);
+    }
+}
+
+/// Drops every port of a loaded node that an earlier node, or an earlier role of its own,
+/// already gives, so a list with a port given twice still loads: a hand edit, or a migrated
+/// node whose `zebrad.toml` puts P2P on another role's default (8080, the health port's). The
+/// registry gives each role left without a port a free one ([`nodes::add_missing_ports`]) and
+/// saves the list; a save of a list with a port given twice is still refused.
+fn drop_repeated_ports(nodes: &mut [NodeSpec]) {
+    let mut seen = Vec::new();
+    for node in nodes {
+        node.ports.retain(|port| {
+            let first = !seen.contains(&port.port);
+            if first {
+                seen.push(port.port);
+            } else {
+                tracing::warn!(
+                    node = %node.id,
+                    role = ?port.role,
+                    port = port.port,
+                    "launcher.json gives a port twice; giving this role another one"
+                );
+            }
+            first
+        });
     }
 }
 
@@ -807,6 +834,29 @@ mod tests {
             node.autostart,
             "a version 2 file without the key started the node"
         );
+    }
+
+    /// A version 2 `zebrad.toml` with P2P on 8080, the health port's default, migrated into a
+    /// node with 8080 twice, which broke the list's rules: the whole file was reset, the first
+    /// run included. The health port is dropped instead, and the registry gives it another.
+    #[tokio::test]
+    async fn a_port_given_twice_at_load_is_given_again_not_a_reset() {
+        let (_dir, paths) = paths();
+        version_2_install(
+            &paths,
+            r#"{ "schema_version": 2, "first_run_done": true, "update_mode": "notify" }"#,
+            Some("[network]\nnetwork = \"Mainnet\"\nlisten_addr = \"0.0.0.0:8080\"\n"),
+        );
+        let store = SettingsStore::open(&paths).expect("open");
+        assert!(store.current().first_run_done, "not reset");
+        assert_eq!(store.current().update_mode, UpdateMode::Notify);
+        assert!(!corrupt_path(&paths.settings_file()).exists());
+        let mut nodes = store.nodes();
+        assert_eq!(nodes[0].port(PortRole::P2p), Some(8080));
+        assert_eq!(nodes[0].port(PortRole::Health), None);
+        assert!(nodes::add_missing_ports(&mut nodes, &|_, _| false));
+        assert_eq!(nodes[0].port(PortRole::Health), Some(28080));
+        assert_eq!(nodes::check_list(&nodes), Ok(()));
     }
 
     #[tokio::test]

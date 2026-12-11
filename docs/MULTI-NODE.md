@@ -72,8 +72,10 @@ the registry and the UI stay generic:
 | Pruning | not offered | chosen when the node is added, for good; keeps Zakura's minimum of 10,000 blocks of transactions |
 | Configure page | the form and the file as text | the file as text only: the form's schema is zebrad's |
 
-A `launcher.json` whose Zakura node runs a bundled program breaks the list's rules, as two
-nodes with one port do, and is moved to `launcher.json.corrupt`.
+A `launcher.json` whose Zakura node runs a bundled program breaks the list's rules and is
+moved to `launcher.json.corrupt`. A port it gives twice, in one node or two, is dropped from
+the later one, which gets a free port when Zeal opens; a save that gives a port twice is
+refused.
 
 ## The kinds
 
