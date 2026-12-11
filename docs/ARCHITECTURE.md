@@ -115,8 +115,9 @@ files are brought up to date and its actors started in
   log directory). Every node added later has a folder of its own, `<data>/nodes/<id>`
   (`NodeLayout::Folder`), with its `zebrad.toml` (and its `.bak` and `.pending`), pid file,
   `rpc/` cookie, `zebrad.log` and, unless another data folder is chosen, `state/`.
-- **Adding** (`plan_new_node`): at most eight nodes (`MAX_NODES`); zebrad only for now
-  (`NodeKind::addable`), running the bundled zebrad; a name no other node has; an id no
+- **Adding** (`plan_new_node`): at most eight nodes (`MAX_NODES`); zebrad or Zakura,
+  running a program of its kind (a bundled zebrad channel, or a picked file that
+  `RegistryHandle::add` checks first); a name no other node has; an id no
   other node has and that no removed node's kept folder uses (the backend picks the first
   free one, `zebrad-testnet`, `zebrad-mainnet-2`, when the draft leaves it out); ports no
   other node has and no other program holds (assigned from the kind's defaults with
