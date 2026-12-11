@@ -18,7 +18,7 @@ const LIVE_WITHIN: u64 = 119;
 /// A time more than 10 min after the fetch, which no age or live/stale split uses.
 pub(super) const FUTURE: u32 = u32::MAX;
 
-/// One entry of a book, in 60 bytes.
+/// One entry of a book, in 56 bytes.
 #[derive(Clone, Copy)]
 pub(super) struct BookEntry {
     pub(super) addr: SocketAddr,
@@ -35,7 +35,7 @@ pub(super) struct BookEntry {
     pub(super) agent: Option<u16>,
 }
 
-const _: () = assert!(std::mem::size_of::<BookEntry>() <= 60);
+const _: () = assert!(std::mem::size_of::<BookEntry>() <= 56);
 
 impl fmt::Debug for BookEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
