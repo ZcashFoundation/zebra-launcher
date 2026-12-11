@@ -625,6 +625,8 @@ impl RunPeers {
                 self.book_problem = None;
             }
             Ok(answer) => {
+                #[cfg(test)]
+                tests::read_panics(&answer);
                 let states = (answer.items.iter()).all(|entry| entry.connection_state.is_some());
                 let full = verbose && states;
                 self.support = match (full, self.support) {
@@ -854,9 +856,19 @@ mod tests {
         assert_eq!(sample(&actor).problem, Some(RpcProblemKind::Invalid));
     }
 
+    /// The address whose book entry makes the book read panic, quoting it and its agent.
+    const PANICS_AT: &str = "198.51.100.66";
+
+    /// The forced panic inside [`RunPeers::took_book`] of the log test.
+    pub(super) fn read_panics(answer: &Bounded<NodeAddress, 5_001>) {
+        if let Some(entry) = answer.items.iter().find(|entry| entry.address == PANICS_AT) {
+            panic!("bad entry {}:{}, agent {}", entry.address, entry.port, entry.subver);
+        }
+    }
+
     /// No peer address or agent reaches the log: a poll whose decode panics with one in its
-    /// message is caught before the panic hook logs it, and a list, a failed poll and that
-    /// panic are logged with fixed texts and kinds.
+    /// message, and a book read that panics so, are caught before the panic hook logs them,
+    /// and a list, a book, failed calls and those panics are logged with fixed texts and kinds.
     #[tokio::test]
     async fn no_peer_address_or_agent_reaches_the_log() {
         panics::install_hook();
@@ -896,7 +908,7 @@ mod tests {
             run: (1, 1),
             answer,
         };
-        actor.take_book(fetched(Some(book_answer(&[entry]))));
+        actor.take_book(fetched(Some(book_answer(std::slice::from_ref(&entry)))));
         assert!(actor.nodes[&node].2.book.is_some(), "the book is kept");
         let body = format!(
             r#"[{{"address":"198.51.100.9","port":"198.51.100.9:8233","subver":"{agent}"}}]"#
@@ -918,8 +930,14 @@ mod tests {
             actor.nodes[&node].2.book_problem,
             Some(RpcProblemKind::Invalid)
         );
-        let read = async { panic!("bad entry 198.51.100.9:8233, agent {agent}") };
-        actor.take_book(fetched(expected(read).await));
+        // The book read itself panics, in the actor, after a good book.
+        actor.take_book(fetched(Some(book_answer(std::slice::from_ref(&entry)))));
+        let panics = json!({"address": PANICS_AT, "port": 8233, "connection_state": "failed",
+                            "subver": agent});
+        actor.take_book(fetched(Some(book_answer(&[entry, panics]))));
+        let peers = &actor.nodes[&node].2;
+        assert_eq!(peers.book_problem, Some(RpcProblemKind::Invalid));
+        assert_eq!(peers.book.as_ref().map(|book| book.entries.len()), Some(1));
         drop(guard);
 
         let lines: Vec<String> = rx.try_iter().collect();
