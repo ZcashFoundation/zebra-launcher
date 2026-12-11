@@ -1545,54 +1545,6 @@ async fn a_release_not_downloaded_fails_its_start_before_anything_runs() {
     within(registry.shutdown()).await;
 }
 
-/// Row 3 / seed 6: a node's kind is honoured. A Zakura node runs its picked file with
-/// `-c <node>/zakura.toml`, where every node ran with `zebrad.toml` as zebrad.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_zakura_node_runs_its_picked_file_with_its_own_config_file() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let paths = Paths::under(dir.path());
-    paths.ensure_dirs().expect("dirs");
-    let settings = SettingsStore::open(&paths).expect("settings");
-    let zakura = NodeSpec {
-        id: id("zakura-mainnet"),
-        name: "Zakura · Mainnet".into(),
-        kind: NodeKind::Zakura,
-        program: NodeProgram::File {
-            path: fake_zebrad().display().to_string(),
-        },
-        ports: zebrad_ports(),
-        layout: NodeLayout::Folder,
-        ..NodeSpec::first(Network::Mainnet)
-    };
-    within(settings.save_nodes(vec![zakura]))
-        .await
-        .expect("the node list");
-    let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
-        registry::resolve_program(spec, |_| "/nonexistent/bundled-zebrad".into())
-    });
-    let config = configure_fake(config, nothing_in_use, |_| "ok");
-    let registry = registry::spawn(config, settings).expect("Zeal opens");
-    let node = registry.first().expect("the node");
-
-    within(node.start(&done(), StartOptions::default()))
-        .await
-        .expect("the picked file runs");
-    assert_eq!(node.supervisor.status().phase, Phase::Running);
-    let config_file = paths
-        .node_folder(&id("zakura-mainnet"))
-        .data_dir()
-        .join("zakura.toml");
-    let history = within(node.supervisor.history_since(0))
-        .await
-        .expect("history");
-    let used = format!(
-        "Using config file at: {:?}",
-        config_file.display().to_string()
-    );
-    assert!(contains(&history, &used), "{:#?}", messages(&history));
-    within(registry.shutdown()).await;
-}
-
 /// fake-zebrad under the file name `name`, linked into a folder of its own next to it: named
 /// `zakurad` it plays Zakura, and named `…-hangs` it never answers `--version`.
 fn fake_named(name: &str) -> (tempfile::TempDir, PathBuf) {
@@ -1679,7 +1631,8 @@ async fn a_picked_program_is_checked_before_it_is_accepted() {
 
 /// §3.6: a Zakura node added with a zakurad the user picked runs it; the bundled zebrad Zeal
 /// finds does not exist. A picked zebrad is refused for it, added or as an update, and leaves
-/// nothing behind.
+/// nothing behind. Row 3 / seed 6: the node's kind is honoured, so it runs with
+/// `-c <node>/zakura.toml`, where every node ran with `zebrad.toml` as zebrad.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zakura_node_added_with_a_picked_zakurad_runs_it() {
     let fx = fixture_from(true, |paths| {
@@ -1734,6 +1687,19 @@ async fn a_zakura_node_added_with_a_picked_zakurad_runs_it() {
         .await
         .expect("the picked zakurad runs");
     assert_eq!(node.supervisor.status().phase, Phase::Running);
+    let config_file = fx
+        .paths
+        .node_folder(&info.id)
+        .data_dir()
+        .join("zakura.toml");
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("history");
+    let used = format!(
+        "Using config file at: {:?}",
+        config_file.display().to_string()
+    );
+    assert!(contains(&history, &used), "{:#?}", messages(&history));
     within(fx.registry.shutdown()).await;
 }
 
