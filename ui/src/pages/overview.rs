@@ -2,13 +2,13 @@
 //! its state and actions, their ports and their data folders. The sidebar opens it; with a
 //! single node the shell shows that node's dashboard instead.
 
-use launcher_types::{NodeInfo, NodeKind, PortRole};
+use launcher_types::{NodeInfo, PortRole};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api::ApiResult,
     app::{AppState, Tab},
-    components::zebrad_channel::ZebradChannelChip,
+    components::zebrad_channel::ProgramChip,
     format::{controls, thousands},
     herd_view,
     node_state::NodeState,
@@ -243,13 +243,9 @@ fn NodeCard(node: NodeState) -> impl IntoView {
                 <div class="node-card-title">
                     <h3>{label}</h3>
                     {move || {
-                        node.info
-                            .with(|info| {
-                                info.program
-                                    .channel()
-                                    .filter(|_| info.kind == NodeKind::Zebrad)
-                            })
-                            .map(|channel| view! { <ZebradChannelChip channel /> })
+                        node.info.with(|info| {
+                            view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
+                        })
                     }}
                 </div>
                 <span class="chip">{move || node.info.with(|info| info.kind.label())}</span>

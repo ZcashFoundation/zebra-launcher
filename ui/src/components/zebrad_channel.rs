@@ -1,7 +1,7 @@
 //! Zebra's bundled release channels: the add-node choice and the compact channel labels used
 //! wherever a node is named. A node's channel is chosen once, before its database is created.
 
-use launcher_types::ZebradChannel;
+use launcher_types::{NodeKind, NodeProgram, ZebradChannel};
 use leptos::prelude::*;
 
 /// Whether a channel is available under the version pins and the browser mock's optional Beta
@@ -101,6 +101,32 @@ pub fn ZebradChannelChip(channel: ZebradChannel) -> impl IntoView {
             {channel.label()}
         </span>
     }
+}
+
+/// The few words for a node's program beside its name: its channel, a release's tag, or
+/// "unverified" for a picked file.
+pub fn program_tag(program: &NodeProgram) -> String {
+    match (program.channel(), program) {
+        (Some(channel), _) => channel.label().to_owned(),
+        (None, NodeProgram::Release { tag }) => tag.clone(),
+        (None, _) => "unverified".to_owned(),
+    }
+}
+
+/// A node's program beside its name: its channel's chip, or [`program_tag`] with the program's
+/// label as the tooltip ("zakurad (unverified, picked by you)").
+#[component]
+pub fn ProgramChip(kind: NodeKind, program: NodeProgram) -> impl IntoView {
+    if let Some(channel) = program.channel() {
+        return view! { <ZebradChannelChip channel /> }.into_any();
+    }
+    let picked = matches!(program, NodeProgram::File { .. });
+    view! {
+        <span class="chip channel-chip" class:program-file=picked title=program.label(kind)>
+            {program_tag(&program)}
+        </span>
+    }
+    .into_any()
 }
 
 /// Native radios provide the arrow-key behavior and disabled semantics of the channel group.
@@ -227,6 +253,19 @@ mod tests {
                 channel.is_available()
             );
         }
+    }
+
+    #[test]
+    fn a_picked_file_is_named_unverified_beside_its_node() {
+        let file = NodeProgram::File {
+            path: "/opt/zakurad".into(),
+        };
+        assert_eq!(program_tag(&file), "unverified");
+        let release = NodeProgram::Release {
+            tag: "v1.9.1".into(),
+        };
+        assert_eq!(program_tag(&release), "v1.9.1");
+        assert_eq!(program_tag(&NodeProgram::BundledBeta), "Beta");
     }
 
     #[test]

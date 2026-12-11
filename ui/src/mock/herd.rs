@@ -111,7 +111,13 @@ fn info(slug: &str, kind: NodeKind, network: Network, port_list: &[(PortRole, u1
         data_dir: format!("/mnt/zcash/{slug}"),
         own_folder: Some(format!("{DEFAULT_DATA_DIR}/nodes/{slug}")),
         ports: ports(port_list),
-        program: NodeProgram::Bundled,
+        // Zeal bundles zebrad only: a Zakura node runs a release.
+        program: match kind {
+            NodeKind::Zebrad => NodeProgram::Bundled,
+            NodeKind::Zakura => NodeProgram::Release {
+                tag: "v1.8.0".into(),
+            },
+        },
         autostart: true,
         stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
     }

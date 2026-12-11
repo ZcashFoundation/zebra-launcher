@@ -28,7 +28,8 @@ What the launcher protects:
   commit, and the post-update health gate checks each running node's base version and any
   reported commit hash against its own channel pin.
 - **Programs the user picks.** A node may run a file the user picked (a Zebra build, a
-  zakurad). Such a file is **unverified** (the diagnostics report names it so) and runs with
+  zakurad). Such a file is **unverified** (the add-node dialog, the "unverified" chip beside
+  the node's name and the diagnostics report name it so) and runs with
   the user's rights: Zeal checks only that it is a regular executable for this computer that names
   itself as the node's kind when run with `--version` (within 5 s, its output read up to
   64 KiB, with `ZEBRA_*`, `ZAKURA_*` and `ZEAL_*` removed from its environment), so a wrong

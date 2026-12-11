@@ -9,7 +9,7 @@ use leptos::prelude::*;
 use crate::{
     app::{AppState, Tab},
     charts::widgets::focus_sibling,
-    components::zebrad_channel::ZebradChannelChip,
+    components::zebrad_channel::{ProgramChip, program_tag},
     herd_view,
     node_state::NodeState,
     node_summary::summarize,
@@ -231,15 +231,9 @@ fn NodeItem(node: NodeState) -> impl IntoView {
     // The name with the state and any new problems: what the folded rail, which shows only
     // the dot, offers as the item's name and tooltip.
     let described = move || {
-        let name = node.info.with(|info| {
-            let mut name = info.name.clone();
-            if info.kind == launcher_types::NodeKind::Zebrad
-                && let Some(channel) = info.program.channel()
-            {
-                name.push_str(&format!(" · {}", channel.label()));
-            }
-            name
-        });
+        let name = node
+            .info
+            .with(|info| format!("{} · {}", info.name, program_tag(&info.program)));
         let mut text = format!("{} · {}", name, summary.with(|s| s.text.clone()));
         let (network, id) = node.info.with(|info| (info.network, info.id.clone()));
         if let Some(part) = herd_view::title_part(state.herd_of(network).as_ref(), &id) {
@@ -271,13 +265,9 @@ fn NodeItem(node: NodeState) -> impl IntoView {
             <span class="side-label">
                 <span class="side-node-name">{move || node.info.with(short_name)}</span>
                 {move || {
-                    node.info
-                        .with(|info| {
-                            info.program
-                                .channel()
-                                .filter(|_| info.kind == launcher_types::NodeKind::Zebrad)
-                        })
-                        .map(|channel| view! { <ZebradChannelChip channel /> })
+                    node.info.with(|info| {
+                        view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
+                    })
                 }}
             </span>
             <span class="side-fact">

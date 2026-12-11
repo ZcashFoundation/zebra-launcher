@@ -9,7 +9,7 @@ use crate::{
     app::{AppState, Tab},
     components::{
         nav::{focus_tab, network_class, tab_for_key_in},
-        zebrad_channel::ZebradChannelChip,
+        zebrad_channel::ProgramChip,
     },
     format::version_tag,
     node_summary::summarize,
@@ -62,10 +62,7 @@ pub fn HerdHeader() -> impl IntoView {
                     <span class="chip">{move || node.info.with(|info| info.kind.label())}</span>
                     {move || {
                         node.info.with(|info| {
-                            info.program
-                                .channel()
-                                .filter(|_| info.kind == NodeKind::Zebrad)
-                                .map(|channel| view! { <ZebradChannelChip channel /> })
+                            view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
                         })
                     }}
                     <span class=move || node.info.with(|info| network_class(info.network))>
