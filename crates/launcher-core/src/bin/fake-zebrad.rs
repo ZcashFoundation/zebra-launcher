@@ -82,7 +82,7 @@
 //! `getblockhash` with a hash derived from the height up to its tip
 //! (`fake/chain.rs`) and zebrad's `-8` above it,
 //! `fakegetcallcounts` with what the fake counted so far (below), and
-//! `-32601` to anything else.
+//! `-32601` to anything else, `getnodeaddresses` included, as zebrad 7.3.0 does.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
 //! calls fail with the JSON-RPC error code in
 //! `FAKE_ZEBRAD_DEPRECATION_ERROR_CODE` (default `-32000`).
@@ -100,11 +100,27 @@
 //! the JSON-RPC error `-32000`; several methods are separated by commas. Such
 //! a call is counted as it arrives.
 //!
+//! `FAKE_ZEBRAD_PEERS=<file>` names a JSON object that the fake reads again at each request
+//! (`fake/peers.rs`), so a test can change its peers while it runs. Each key it has replaces
+//! a canned answer; an unreadable file fails the call with `-32000`:
+//!
+//! | key | gives |
+//! |---|---|
+//! | `peers` | `getpeerinfo`'s answer, as it is |
+//! | `book` | `getnodeaddresses`'s answer with `verbose` (`[0, null, true]`), as it is: entries with `connection_state`, `inbound`, times, `subver` and `version`, as Zebra PR #12847 answers. Without `verbose` the method answers the entries that are not `inbound` with their `time`, `services`, `address`, `port` and `network` only: the addresses zebrad gossips. `count` and `network` are not read |
+//! | `verbose` | `"refuse"`: `verbose` gets `-8`, as from a zebrad whose RPC has no authentication; `"ignore"`: it gets the answer without `verbose`, as from a node whose method has bitcoind's two parameters only; `"absent"`: no `getnodeaddresses` (`-32601`), as zebrad 7.3.0 |
+//! | `gauges` | the values of `candidate_set_recently_live`, `_disconnected`, `_pending`, `_gossiped` and `_failed` on `/metrics`, their labels kept |
+//! | `v2` | the value of Zakura's `zakura_p2p_conn_active` on `/metrics` |
+//!
+//! Without a key, `getpeerinfo` and `getnodeaddresses` answer `[]` and the page keeps its
+//! values. As Zakura the fake has no `getnodeaddresses`, file or not.
+//!
 //! When the config sets `metrics.endpoint_addr`, the fake binds a metrics
 //! listener there too (port 0 picks a free port; the bound address is printed
 //! in the `Opened metrics endpoint at` line) and answers `GET /metrics` with
-//! the captured page `tests/fixtures/zebrad-7.0.0-metrics.txt`. Without the
-//! key it only prints the line, with zebrad's default address. When the
+//! the captured page `tests/fixtures/zebrad-7.0.0-metrics.txt`, with a peers
+//! file's gauges (above). Without the key it only prints the line, with
+//! zebrad's default address. When the
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
 //!
@@ -118,7 +134,7 @@
 //!
 //! | key | counts |
 //! |---|---|
-//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash` | the calls of that method |
+//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash`, `getnodeaddresses` | the calls of that method, answered or refused |
 //! | `metrics` | `GET /metrics` requests on the metrics endpoint |
 //! | `ready` | `GET /ready` requests on the health endpoint |
 //! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
@@ -131,6 +147,7 @@
 //! `shutting down Zebra due to an error` line and exits 1, as zebrad does.
 
 use std::{
+    borrow::Cow,
     hash::{BuildHasher, Hasher, RandomState},
     io::{Read, Write},
     net::SocketAddr,
@@ -155,6 +172,8 @@ use tokio::{
 
 #[path = "fake/chain.rs"]
 mod chain;
+#[path = "fake/peers.rs"]
+mod peers;
 
 const RPC_ADDR: &str = "127.0.0.1:8232";
 /// Set in `filter-warn` mode: [`log`] prints no INFO line.
@@ -962,28 +981,26 @@ async fn start_lightwalletd_server(addr: SocketAddr) -> std::io::Result<SocketAd
 }
 
 /// What a page server answers a `GET` of a path with: the status, and the body.
-type Page = fn(&str) -> (&'static str, &'static str);
+type Page = fn(&str) -> (&'static str, Cow<'static, str>);
 
-/// The metrics endpoint: [`METRICS_PAGE`] at `/metrics`, counted.
-fn metrics_page(path: &str) -> (&'static str, &'static str) {
+/// The metrics endpoint: [`METRICS_PAGE`] at `/metrics`, with the peers file's gauges, counted.
+fn metrics_page(path: &str) -> (&'static str, Cow<'static, str>) {
     if path != "/metrics" {
-        return ("404 Not Found", "");
+        return ("404 Not Found", "".into());
     }
     METRICS_PAGES.fetch_add(1, Ordering::Relaxed);
-    (
-        "200 OK",
-        if zakura() {
-            ZAKURA_METRICS_PAGE
-        } else {
-            METRICS_PAGE
-        },
-    )
+    let page = if zakura() {
+        ZAKURA_METRICS_PAGE
+    } else {
+        METRICS_PAGE
+    };
+    ("200 OK", peers::metrics(page))
 }
 
 /// zebrad's health endpoint: `/healthy` always, and `/ready`, counted, once
 /// `FAKE_ZEBRAD_READY_AT_MS` have passed since `Starting zebrad`.
-fn health_page(path: &str) -> (&'static str, &'static str) {
-    match path {
+fn health_page(path: &str) -> (&'static str, Cow<'static, str>) {
+    let (status, body) = match path {
         "/healthy" => ("200 OK", "ok"),
         "/ready" => {
             READY_ASKS.fetch_add(1, Ordering::Relaxed);
@@ -994,7 +1011,8 @@ fn health_page(path: &str) -> (&'static str, &'static str) {
             }
         }
         _ => ("404 Not Found", ""),
-    }
+    };
+    (status, body.into())
 }
 
 /// Binds `addr` and answers every request with `page` in the background.
@@ -1032,7 +1050,7 @@ async fn serve_page(stream: TcpStream, page: Page) -> std::io::Result<()> {
     }
     let (status, body) = match line.split_whitespace().take(2).collect::<Vec<_>>()[..] {
         ["GET", path] => page(path),
-        _ => ("404 Not Found", ""),
+        _ => ("404 Not Found", "".into()),
     };
     for _ in 0..MAX_HEADER_LINES {
         line.clear();
@@ -1165,18 +1183,19 @@ async fn serve_connection(
     write.shutdown().await
 }
 
-/// The methods the fake answers, in the order of [`CALL_COUNTS`].
-const METHODS: [&str; 6] = [
+/// The methods the fake counts, in the order of [`CALL_COUNTS`].
+const METHODS: [&str; 7] = [
     "getblockchaininfo",
     "getinfo",
     "getmempoolinfo",
     "getpeerinfo",
     "getdeprecationinfo",
     "getblockhash",
+    "getnodeaddresses",
 ];
 
 /// How often each of [`METHODS`] was called.
-static CALL_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static CALL_COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 /// `GET /metrics` requests on the metrics endpoint.
 static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
 /// `GET /ready` requests on the health endpoint.
@@ -1237,6 +1256,22 @@ async fn handle_rpc(body: &[u8]) -> Value {
             }
             if method == "getblockhash" {
                 return block_hash_answer(id, request.get("params"));
+            }
+            let from_file = match method {
+                "getpeerinfo" => peers::peer_info(),
+                "getnodeaddresses" => Some(peers::node_addresses(request.get("params"), zakura())),
+                _ => None,
+            };
+            match from_file {
+                Some(Ok(result)) => return json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Some(Err((code, message))) => {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": code, "message": message },
+                    });
+                }
+                None => {}
             }
             let result = match canned(method) {
                 info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
