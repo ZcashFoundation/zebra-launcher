@@ -12,7 +12,6 @@ use std::{
     fmt::Display,
     future::Future,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use launcher_core::{
@@ -40,11 +39,6 @@ use crate::{
     app_state::{AppState, legacy_cache_dir},
     bridge, docs, logging, sidecar,
 };
-
-/// How long `apply_config` waits for zebrad to accept a configuration.
-/// zebrad reports a bad file within a second; a start still pending after
-/// this has accepted it.
-const APPLY_START_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The page `open_path` opens for [`OpenTarget::ReleasesPage`].
 pub const RELEASES_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher/releases";
@@ -268,10 +262,11 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 /// file too, keeping the new one as `zebrad.toml.abandoned` (error `closed`).
 /// A start refused before anything ran (a port taken, a stale zebrad, a spawn
 /// that failed) restores the previous file and leaves zebrad stopped (error
-/// `not_started`).
-/// Any other start failure, or a start still under way after the wait, keeps
-/// the new file (zebrad got past loading it): the outcome is `not_started`,
-/// and the status shows the rest. Rejections leave the file unchanged.
+/// `not_started`). The save waits for the restart until zebrad's RPC
+/// answers, or at most `START_REPLY_WAIT` (30 s) with zebrad still starting:
+/// both are `applied`. Any other start failure keeps the new file (zebrad got
+/// past loading it): the outcome is `not_started`, and the status shows the
+/// rest. Rejections leave the file unchanged.
 #[tauri::command]
 pub async fn apply_config(
     state: State<'_, AppState>,
@@ -306,14 +301,7 @@ pub async fn apply_config(
     let keys = handle.managed_keys();
     on_node(
         &node,
-        apply::apply_and_restart(
-            &handle.paths,
-            &handle.supervisor,
-            text,
-            token,
-            &keys,
-            APPLY_START_TIMEOUT,
-        ),
+        apply::apply_and_restart(&handle.paths, &handle.supervisor, text, token, &keys),
     )
     .await
 }

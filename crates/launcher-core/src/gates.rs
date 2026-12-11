@@ -16,7 +16,7 @@ pub struct NodeGates {
     /// apply and a settings change never interleave.
     ///
     /// The rule: only `apply_config` holds it for long (across a zebrad
-    /// restart, up to about a minute). Every other writer takes it with
+    /// restart: its stop, then up to 30 s for its start). Every other writer takes it with
     /// [`NodeGates::try_config_permit`] and fails fast with "try again"
     /// instead of waiting, so no IPC call hangs behind an apply, and takes it
     /// before changing anything, so a refusal leaves everything as it was.

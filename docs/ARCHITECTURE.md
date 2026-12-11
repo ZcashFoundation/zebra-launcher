@@ -633,7 +633,8 @@ Applying an edit:
 3. If zebrad is not running (stopped, or failed and waiting for the user), the new file
    is committed and read on the next start. While zebrad is stopping the save is refused
    (`busy`), since a restart, or a start asked for meanwhile, would run the new file with
-   no rollback. Otherwise zebrad restarts gracefully and is watched for 20 s. On
+   no rollback. Otherwise zebrad restarts gracefully, and the save waits as long as the
+   start does: until its RPC answers, or 30 s with zebrad still starting (both `applied`). On
    `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows zebrad's
    stderr plus "rolled back". A start refused before anything ran (a port taken, a stale
    zebrad, a spawn that failed) restores the `.bak` without a restart: the save fails with

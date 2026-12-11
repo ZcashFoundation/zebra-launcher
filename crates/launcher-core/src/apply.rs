@@ -13,13 +13,13 @@
 //! refused before anything ran (a port taken, a stale zebrad, a spawn that
 //! failed) restores the previous file and fails the save; any other outcome
 //! keeps the new file, since zebrad got past loading it (or is still starting
-//! when the wait runs out).
+//! when the supervisor's start wait runs out).
 //!
 //! The supervisor is reached through [`ApplyNode`], so the flow is tested
 //! here against a scripted node (every branch, the rollback ones included)
 //! and in `tests/apply.rs` against `fake-zebrad`.
 
-use std::{fmt::Display, future::Future, time::Duration};
+use std::{fmt::Display, future::Future};
 
 use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ExitClass, Phase};
 use tokio::task::{JoinError, spawn_blocking};
@@ -38,7 +38,9 @@ pub trait ApplyNode: Sync {
     /// Stops zebrad and waits until it exited. Does nothing when it is not
     /// running.
     fn stop(&self) -> impl Future<Output = Result<(), SupervisorError>> + Send;
-    /// Starts zebrad and waits until it accepted its configuration.
+    /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
+    /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT), after
+    /// which it answers `Ok` with zebrad still `Starting`.
     fn start(&self) -> impl Future<Output = Result<(), SupervisorError>> + Send;
 }
 
@@ -152,8 +154,11 @@ async fn blocking<T: Send + 'static>(
 /// the file is saved and the outcome is [`ApplyOutcome::Applied`], not
 /// restarted; zebrad reads it on its next start. While zebrad is stopping, which may be the
 /// first half of a restart, the save is refused with
-/// [`ApplyErrorKind::Busy`]. Otherwise zebrad is restarted, waiting up to
-/// `start_timeout` for it to accept the file: if it refuses the file as a
+/// [`ApplyErrorKind::Busy`]. Otherwise zebrad is restarted, and the save
+/// waits for the start as long as the supervisor does: until zebrad's RPC
+/// answers, or for [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT)
+/// with zebrad still starting. Both are [`ApplyOutcome::Applied`], since
+/// zebrad got past loading the file. If zebrad refuses the file as a
 /// configuration error, the previous file is restored, zebrad is started
 /// with it, and the outcome is [`ApplyOutcome::RolledBack`] with zebrad's
 /// message. When the launcher exits during the restart, the previous file is
@@ -162,9 +167,9 @@ async fn blocking<T: Send + 'static>(
 /// ([`SupervisorError::PortInUse`], [`SupervisorError::StaleProcess`] or
 /// [`SupervisorError::Spawn`]) restores the previous file too and leaves zebrad stopped; the
 /// error is [`ApplyErrorKind::NotStarted`] with what refused it. Any other start
-/// failure, or a start still under way when the wait runs out, keeps the new
-/// file (zebrad got past loading it): the outcome is
-/// [`ApplyOutcome::NotStarted`], and the status shows the rest. Rejections leave the file unchanged. A change an earlier
+/// failure, a stop sent meanwhile included, keeps the new file (zebrad got
+/// past loading it): the outcome is [`ApplyOutcome::NotStarted`], and the
+/// status shows the rest. Rejections leave the file unchanged. A change an earlier
 /// apply could not finish (its rollback failed) is undone first
 /// ([`config::recover_leftover`]).
 ///
@@ -177,7 +182,6 @@ pub async fn apply_and_restart<N: ApplyNode>(
     text: String,
     token: String,
     keys: &ManagedKeys,
-    start_timeout: Duration,
 ) -> Result<ApplyOutcome, ApplyError> {
     if node.phase() == Phase::Stopping {
         return Err(stopping_error());
@@ -230,10 +234,8 @@ pub async fn apply_and_restart<N: ApplyNode>(
         return Err(apply_error(ApplyErrorKind::Internal, err));
     }
 
-    match tokio::time::timeout(start_timeout, node.start()).await {
-        Ok(Err(SupervisorError::ExitedDuringStart(exit)))
-            if exit.class == ExitClass::ConfigError =>
-        {
+    match node.start().await {
+        Err(SupervisorError::ExitedDuringStart(exit)) if exit.class == ExitClass::ConfigError => {
             let error = exit
                 .detail
                 .unwrap_or_else(|| "zebrad could not load the configuration".to_string());
@@ -245,27 +247,21 @@ pub async fn apply_and_restart<N: ApplyNode>(
                         "zebrad refused the new configuration ({error}), and the previous one could not be restored: {err}"
                     ))
                 })?;
-            match tokio::time::timeout(start_timeout, node.start()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "zebrad did not start with the restored configuration")
-                }
-                Err(_) => {
-                    tracing::warn!("zebrad is still starting with the restored configuration")
-                }
+            if let Err(err) = node.start().await {
+                tracing::warn!(%err, "zebrad did not start with the restored configuration")
             }
             Ok(ApplyOutcome::RolledBack { error })
         }
         // The launcher is exiting: its shutdown answered the stop, then
         // refused the start, so zebrad never loaded the new file.
-        Ok(Err(SupervisorError::Closed)) => Err(abandon(pending).await),
+        Err(SupervisorError::Closed) => Err(abandon(pending).await),
         // Refused before anything ran: zebrad never tried the new file, so
         // it is not kept untried. The editor keeps the draft.
-        Ok(Err(
+        Err(
             err @ (SupervisorError::PortInUse(_)
             | SupervisorError::StaleProcess(_)
             | SupervisorError::Spawn(_)),
-        )) => {
+        ) => {
             tracing::warn!(%err, "zebrad did not start; restoring the previous configuration");
             blocking(move || pending.rollback())
                 .await?
@@ -283,20 +279,14 @@ pub async fn apply_and_restart<N: ApplyNode>(
         }
         started => {
             let outcome = match started {
-                Ok(Ok(())) => {
+                Ok(()) => {
                     tracing::info!("zebrad started with the new configuration");
                     ApplyOutcome::Applied { restarted: true }
                 }
-                Ok(Err(err)) => {
+                Err(err) => {
                     tracing::warn!(%err, "zebrad accepted the new configuration but did not start");
                     ApplyOutcome::NotStarted {
                         error: err.to_string(),
-                    }
-                }
-                Err(_) => {
-                    tracing::info!("zebrad is still starting with the new configuration");
-                    ApplyOutcome::NotStarted {
-                        error: "zebrad is still starting".to_string(),
                     }
                 }
             };
@@ -327,8 +317,6 @@ mod tests {
         pidfile::StaleProcess,
     };
 
-    const TIMEOUT: Duration = Duration::from_secs(5);
-
     /// What the scripted node does on each `start`, in order; `Running`
     /// once the script is used up.
     #[derive(Clone, Copy, Debug)]
@@ -336,7 +324,6 @@ mod tests {
         Running,
         ConfigError,
         Crash,
-        Hang,
         /// The supervisor shut down before it served the start: the
         /// launcher is exiting.
         Closed,
@@ -446,10 +433,6 @@ mod tests {
                     });
                     Err(exit(ExitClass::Crash, None))
                 }
-                StartOutcome::Hang => {
-                    self.phase.send_replace(Phase::Starting);
-                    std::future::pending().await
-                }
                 StartOutcome::Closed => Err(SupervisorError::Closed),
                 StartOutcome::PortInUse => {
                     self.phase.send_replace(Phase::Failed {
@@ -498,7 +481,6 @@ mod tests {
             new_text(original),
             original.token.clone(),
             keys,
-            TIMEOUT,
         )
         .await
     }
@@ -649,24 +631,6 @@ mod tests {
         assert!(matches!(outcome, Ok(ApplyOutcome::RolledBack { .. })));
         assert_eq!(node.starts(), 2);
         assert_restored(&paths, &original);
-
-        // A rollback whose restart hangs is reported too, once the wait runs out.
-        let (_dir, paths, keys, original) = setup();
-        let node = ScriptedNode::new(
-            Phase::Running,
-            vec![StartOutcome::ConfigError, StartOutcome::Hang],
-        );
-        let outcome = apply_and_restart(
-            &paths,
-            &node,
-            new_text(&original),
-            original.token.clone(),
-            &keys,
-            Duration::from_millis(50),
-        )
-        .await;
-        assert!(matches!(outcome, Ok(ApplyOutcome::RolledBack { .. })));
-        assert_restored(&paths, &original);
     }
 
     #[tokio::test]
@@ -802,29 +766,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_start_still_pending_at_the_timeout_keeps_the_new_file() {
-        let (_dir, paths, keys, original) = setup();
-        let node = ScriptedNode::new(Phase::Running, vec![StartOutcome::Hang]);
-        let outcome = apply_and_restart(
-            &paths,
-            &node,
-            new_text(&original),
-            original.token.clone(),
-            &keys,
-            Duration::from_millis(50),
-        )
-        .await;
-        assert_eq!(
-            outcome,
-            Ok(ApplyOutcome::NotStarted {
-                error: "zebrad is still starting".into()
-            })
-        );
-        assert_eq!(node.phase(), Phase::Starting);
-        assert_new_file_kept(&paths, &original);
-    }
-
-    #[tokio::test]
     async fn a_closed_supervisor_undoes_the_change_and_says_so() {
         let (_dir, paths, keys, original) = setup();
         let mut node = ScriptedNode::new(Phase::Running, vec![]);
@@ -882,7 +823,7 @@ mod tests {
             ),
         ];
         for (text, token, kind) in cases {
-            let err = apply_and_restart(&paths, &node, text, token, &keys, TIMEOUT)
+            let err = apply_and_restart(&paths, &node, text, token, &keys)
                 .await
                 .expect_err("rejected");
             assert_eq!(err.kind, kind, "{err}");

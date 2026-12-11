@@ -1056,8 +1056,8 @@ pub enum ApplyOutcome {
         restarted: bool,
     },
     /// The new file is kept, and zebrad was restarted with it, but has not
-    /// started: it stopped after loading the file, or it was still starting
-    /// when the wait ran out. The node's status shows what it does next.
+    /// started: it stopped after loading the file, or a stop sent meanwhile
+    /// ended the start. The node's status shows what it does next.
     NotStarted {
         /// What happened to the start.
         error: String,
