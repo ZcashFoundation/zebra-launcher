@@ -72,6 +72,8 @@ fn now() -> u64 {
 #[derive(Clone, Copy)]
 enum Archive {
     Good,
+    /// The good one with a byte changed, beside the checksums signed for the good one.
+    Altered,
     /// No length, and zeros until the client goes.
     Endless,
     /// A length, ten bytes, then nothing.
@@ -137,8 +139,11 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
         )
     } else if path.ends_with(".tar.gz") {
         match site.archive {
-            Archive::Good => {
-                let archive = fixture(site.dir, "zakurad-v1.9.1.tar.gz");
+            Archive::Good | Archive::Altered => {
+                let mut archive = fixture(site.dir, "zakurad-v1.9.1.tar.gz");
+                if matches!(site.archive, Archive::Altered) {
+                    archive[100] ^= 1;
+                }
                 ("200 OK", String::new(), archive)
             }
             Archive::Endless => {
@@ -279,26 +284,32 @@ async fn a_release_is_verified_kept_and_its_list_revalidated() {
 }
 
 #[tokio::test]
-async fn tampered_checksums_are_rejected_and_never_fetched_again() {
-    let mut site = site(Archive::Good);
-    site.sums[0] ^= 1;
-    let (addr, counts) = serve(site).await;
-    let root = tempfile::tempdir().expect("tempdir");
-    let handle = releases::spawn(config(root.path(), addr));
+async fn tampered_checksums_or_archive_are_rejected_and_never_fetched_again() {
+    let mut checksums = site(Archive::Good);
+    checksums.sums[0] ^= 1;
+    for (site, expected) in [
+        (checksums, "does not verify"),
+        (site(Archive::Altered), "does not match its signed checksum"),
+    ] {
+        let (addr, counts) = serve(site).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let handle = releases::spawn(config(root.path(), addr));
 
-    let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
-    let Err(ReleaseError::Rejected(why)) = fetched else {
-        panic!("tampered checksums: {fetched:?}");
-    };
-    assert!(why.contains("does not verify"), "{why}");
-    let state = release(&handle, TAG).expect("listed").state;
-    assert_eq!(state, ReleaseState::Rejected { why: why.clone() });
+        let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+        let Err(ReleaseError::Rejected(why)) = fetched else {
+            panic!("{expected}: {fetched:?}");
+        };
+        assert!(why.contains(expected), "{why}");
+        let state = release(&handle, TAG).expect("listed").state;
+        assert_eq!(state, ReleaseState::Rejected { why: why.clone() });
 
-    let downloads = counts.downloads.load(Ordering::SeqCst);
-    let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
-    assert_eq!(again, Err(ReleaseError::Rejected(why)));
-    assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
-    assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
+        let downloads = counts.downloads.load(Ordering::SeqCst);
+        let again = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+        assert_eq!(again, Err(ReleaseError::Rejected(why)));
+        assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
+        // Neither a temporary folder nor `zakura/v1.9.1`.
+        assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
+    }
 }
 
 #[tokio::test]
