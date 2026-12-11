@@ -50,13 +50,14 @@ pub fn strip_error(
 }
 
 /// Which of Start, Stop and Restart the strip offers: what the phase allows (`can`), less what
-/// a command under way rules out. A start under way (`starting`) waits for zebrad's RPC, up to
-/// 30 s, so it leaves Stop free; a stop or a restart under way (`busy`) blocks all three.
-fn usable(can: Controls, starting: bool, busy: bool) -> Controls {
-    let free = !starting && !busy;
+/// a command under way rules out. A start or a restart under way (`starting`) ends by waiting
+/// for zebrad's RPC, up to 30 s, so it leaves Stop free; a stop under way (`stopping`) blocks
+/// all three.
+fn usable(can: Controls, starting: bool, stopping: bool) -> Controls {
+    let free = !starting && !stopping;
     Controls {
         start: can.start && free,
-        stop: can.stop && !busy,
+        stop: can.stop && !stopping,
         restart: can.restart && free,
     }
 }
@@ -81,10 +82,10 @@ impl Command {
 #[component]
 pub fn StatusStrip() -> impl IntoView {
     let state = AppState::get();
-    // Per node: the strip stays mounted while the user picks another node. The starts are kept
-    // apart from the stops and restarts, so a start under way leaves Stop free ([`usable`]).
+    // Per node: the strip stays mounted while the user picks another node. The starts and
+    // restarts are kept apart from the stops, so one under way leaves Stop free ([`usable`]).
     let starts = RwSignal::new(NodeCommands::<String>::default());
-    let commands = RwSignal::new(NodeCommands::<String>::default());
+    let stops = RwSignal::new(NodeCommands::<String>::default());
     let under_way = move |kept: RwSignal<NodeCommands<String>>| {
         kept.with(|kept| kept.is_busy(&state.node().id()))
     };
@@ -93,8 +94,8 @@ pub fn StatusStrip() -> impl IntoView {
         let node = state.node_untracked();
         let id = node.id();
         let (kept, other) = match command {
-            Command::Start => (starts, commands),
-            Command::Stop | Command::Restart => (commands, starts),
+            Command::Start | Command::Restart => (starts, stops),
+            Command::Stop => (stops, starts),
         };
         other.update(|other| other.clear(&id));
         kept.update(|kept| kept.begin(&id));
@@ -113,7 +114,7 @@ pub fn StatusStrip() -> impl IntoView {
     };
     let can = move || {
         let can = state.node().status.with(|status| controls(&status.phase));
-        usable(can, under_way(starts), under_way(commands))
+        usable(can, under_way(starts), under_way(stops))
     };
     let stat = move |pick: fn(&NodeStats) -> String| {
         move || {
@@ -249,8 +250,8 @@ pub fn StatusStrip() -> impl IntoView {
         {move || {
             let node = state.node();
             let id = node.id();
-            commands
-                .with(|commands| commands.outcome(&id).cloned())
+            stops
+                .with(|stops| stops.outcome(&id).cloned())
                 .or_else(|| starts.with(|starts| starts.outcome(&id).cloned()))
                 .map(|outcome| ("Last error", outcome))
                 .or_else(|| {
@@ -277,9 +278,9 @@ mod tests {
 
     use super::*;
 
-    /// S04 review: a start waits for zebrad's RPC, up to 30 s, and Stop stayed greyed out
-    /// meanwhile, while any command for the node was under way. A stop or a restart under
-    /// way still blocks all three.
+    /// S04 review: a start, and the start that ends a restart, waits for zebrad's RPC, up to
+    /// 30 s, and Stop stayed greyed out meanwhile, while any command for the node was under
+    /// way. A stop under way still blocks all three.
     #[test]
     fn a_start_under_way_leaves_stop_usable() {
         let none = Controls {
