@@ -223,14 +223,16 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
   architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB, with
   10 minutes for all of the release's files; its sha256 must be the signed one. Only the
-  program is extracted, and it must answer `--version` with the tag's version. Zeal writes
+  program is extracted, and it must answer `--version` with the tag's version (one that
+  does not run on this computer is Unsupported, one too slow to answer Failed). Zeal writes
   `verified.json` beside it and renames the folder to `programs/<kind>/<tag>/`. A failure
   removes the temporary folder, and Zeal removes any a crash left when it starts.
 - **States.** Each release is Listed, Downloading (bytes done, of the total when known),
   Verified, Failed (tried again after 5 minutes, then 30 minutes, then every 2 hours, and at
   once when asked again), Rejected (it failed verification: never run, nor downloaded again
-  while Zeal runs) or Unsupported (no build for this architecture, or a Zakura x86-64 build
-  on a CPU without BMI2 and ADX).
+  while Zeal runs) or Unsupported (no build for this architecture, a Zakura x86-64 build
+  on a CPU without BMI2 and ADX, or a program that does not run here, in its own words:
+  a newer C library than this computer's, say).
 - **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
   uses and that is outside its kind's window is deleted. A release a node uses, or a run of

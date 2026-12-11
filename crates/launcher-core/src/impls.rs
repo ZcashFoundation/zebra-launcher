@@ -159,7 +159,9 @@ pub async fn check_program(
         tokio::task::spawn_blocking(move || check_file(&file))
             .await
             .map_err(|err| err.to_string())??;
-        ask_version(of(kind), &path).await
+        ask_version(of(kind), &path)
+            .await
+            .map_err(|err| err.to_string())
     };
     tokio::time::timeout(limit, checked)
         .await
@@ -205,11 +207,25 @@ fn what_it_is(head: &[u8]) -> &'static str {
     }
 }
 
+/// Why a program gave no version ([`ask_version`]).
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum NoVersion {
+    /// It could not be run, or `--version` failed: the system's error, what the program wrote
+    /// to stderr, or how it exited.
+    #[error("{0}")]
+    DidNotRun(String),
+    /// It answered, as another program or without a version.
+    #[error("{0}")]
+    Answered(String),
+}
+
 /// Runs `path --version` as `imp`'s program and reads its answer ([`check_program`]).
-pub(crate) async fn ask_version(imp: &Impl, path: &Path) -> Result<String, String> {
+pub(crate) async fn ask_version(imp: &Impl, path: &Path) -> Result<String, NoVersion> {
+    let did_not_run =
+        |err: std::io::Error| NoVersion::DidNotRun(format!("it could not be run: {err}"));
     let mut child = process::version_command(imp, path)
         .spawn()
-        .map_err(|err| format!("it could not be run: {err}"))?;
+        .map_err(did_not_run)?;
     let stdout = child.stdout.take().expect("version_command pipes stdout");
     let stderr = child.stderr.take().expect("version_command pipes stderr");
     let (mut stdout, mut stderr) = (stdout.take(ANSWER_MAX), stderr.take(ANSWER_MAX));
@@ -220,23 +236,27 @@ pub(crate) async fn ask_version(imp: &Impl, path: &Path) -> Result<String, Strin
         stdout.read_to_end(&mut out),
         stderr.read_to_end(&mut err),
     );
-    let status = status.map_err(|err| format!("it could not be run: {err}"))?;
+    let status = status.map_err(did_not_run)?;
     if !status.success() {
         let said = String::from_utf8_lossy(&err);
-        return Err(match said.trim() {
+        return Err(NoVersion::DidNotRun(match said.trim() {
             "" => format!("--version failed: {status}"),
             said => quoted(said),
-        });
+        }));
     }
     let program = imp.kind.program();
     let out = String::from_utf8_lossy(&out);
     let mut words = out.split_whitespace();
     match (words.next(), words.next()) {
         (Some(name), Some(version)) if name == program => Ok(quoted(version)),
-        (Some(name), _) if name != program => {
-            Err(format!("this is {}, not {program}", quoted(name)))
-        }
-        _ => Err(format!("it gave no version: {:?}", quoted(out.trim()))),
+        (Some(name), _) if name != program => Err(NoVersion::Answered(format!(
+            "this is {}, not {program}",
+            quoted(name)
+        ))),
+        _ => Err(NoVersion::Answered(format!(
+            "it gave no version: {:?}",
+            quoted(out.trim())
+        ))),
     }
 }
 

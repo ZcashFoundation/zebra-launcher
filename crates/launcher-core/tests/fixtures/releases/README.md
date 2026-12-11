@@ -24,5 +24,8 @@ Made for the tests:
   `$FAKE_ZAKURAD` with its arguments (the tests' fake-zebrad); the `SHA256SUMS.txt` that names
   it for both architectures; and that file signed with the test key and the trusted comment
   `zakura v1.9.1 SHA256SUMS.txt`.
+- `fake-zakura-v1.9.1-cannot-run/` and `fake-zakura-v1.9.1-other-version/`: made the same
+  way, signed the same way, with a `./bin/zakurad` whose `--version` fails as a binary
+  linked against a newer glibc does (stderr, exit 1), or answers `zakurad 1.9.0`.
 
 To sign again: `minisign -S -s test-minisign.key -m SHA256SUMS.txt -x <out> -t '<comment>'`.

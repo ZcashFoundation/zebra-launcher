@@ -218,7 +218,10 @@ there is no switch to skip one.
 Before step 3, the archive is downloaded into a temporary folder, up to 200 MB, and its
 sha256 must equal the signed one. After it, the program must answer `--version` with the
 tag's version, run with the environment its nodes get. Only then is the folder moved to
-`<app data>/programs/<kind>/<tag>/`, with a `verified.json` recording what was checked.
+`<app data>/programs/<kind>/<tag>/`, with a `verified.json` recording what was checked. A
+program that answers as another program or version is rejected. One that does not run on
+this computer (a newer C library, a CPU it was not built for) is marked unsupported, in its
+own words, not rejected: its archive's checksum was the signed one, so it is authentic.
 Anything that fails removes the temporary folder. A release that fails verification is not
 downloaded again while Zeal runs, and is never run. Before every start, the program's size
 and sha256 are checked against `verified.json` again: a program changed on disk since is

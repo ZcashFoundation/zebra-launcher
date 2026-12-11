@@ -405,7 +405,7 @@ pub enum ReleaseState {
     Failed { why: String, retry_at: Option<u64> },
     /// It failed verification: never run, and not downloaded again.
     Rejected { why: String },
-    /// There is no build of it for this computer.
+    /// There is no build of it for this computer, or its build does not run here.
     Unsupported { why: String },
 }
 

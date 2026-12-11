@@ -1,11 +1,11 @@
 //! The releases task against a local fake release server: a release verified and kept, its
-//! list revalidated with its ETag, tampered checksums rejected for good, failed downloads
-//! retried later, the size and time bounds, and cleanup; `window` over random lists; and the
-//! registry's nodes on a release: started after its download, refused when the program changed
-//! since, removed with its release, and retiring it at their end of support. Linux only, as
-//! releases are. The server plays Zakura's v1.9.1 from
-//! `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key, whose
-//! program runs fake-zebrad.
+//! list revalidated with its ETag, tampered checksums rejected for good, a program that does
+//! not run here unsupported, failed downloads retried later, the size and time bounds, and
+//! cleanup; `window` over random lists; and the registry's nodes on a release: started after
+//! its download, refused when the program changed since, removed with its release, and
+//! retiring it at their end of support. Linux only, as releases are. The server plays Zakura's
+//! v1.9.1 from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign
+//! key, whose program runs fake-zebrad, or from a folder beside it whose program does not.
 
 #![cfg(target_os = "linux")]
 
@@ -47,18 +47,18 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const FIXTURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/fixtures/releases/fake-zakura-v1.9.1"
-);
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/releases");
+/// The release whose program runs fake-zebrad.
+const RUNS: &str = "fake-zakura-v1.9.1";
 /// The test key, `tests/fixtures/releases/test-minisign.pub`.
 const TEST_KEY: &str = "RWRxyIKkd4MrNMJ97mZsBOhC8EV356zuGT7pcUT8X01CCloGWgcW6U2/";
 const ETAG: &str = "\"list-1\"";
 const DAY: u64 = 86_400;
 const TAG: &str = "v1.9.1";
 
-fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(Path::new(FIXTURE).join(name)).expect("the fixture is committed")
+/// The file `name` of the release in fixture folder `dir`.
+fn fixture(dir: &str, name: &str) -> Vec<u8> {
+    std::fs::read(Path::new(FIXTURES).join(dir).join(name)).expect("the fixture is committed")
 }
 
 fn now() -> u64 {
@@ -79,6 +79,8 @@ enum Archive {
 }
 
 struct Site {
+    /// The fixture folder whose signature and tarball are served.
+    dir: &'static str,
     list: String,
     sums: Vec<u8>,
     archive: Archive,
@@ -128,10 +130,17 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
     } else if path.ends_with("/sha256sums.txt") {
         ("200 OK", String::new(), site.sums.clone())
     } else if path.ends_with("/sha256sums.txt.minisig") {
-        ("200 OK", String::new(), fixture("SHA256SUMS.txt.minisig"))
+        (
+            "200 OK",
+            String::new(),
+            fixture(site.dir, "SHA256SUMS.txt.minisig"),
+        )
     } else if path.ends_with(".tar.gz") {
         match site.archive {
-            Archive::Good => ("200 OK", String::new(), fixture("zakurad-v1.9.1.tar.gz")),
+            Archive::Good => {
+                let archive = fixture(site.dir, "zakurad-v1.9.1.tar.gz");
+                ("200 OK", String::new(), archive)
+            }
             Archive::Endless => {
                 let _ = (stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")).await;
                 while stream.write_all(&[0; 64 * 1024]).await.is_ok() {}
@@ -178,9 +187,18 @@ fn list(releases: &[(&str, u64)]) -> String {
 
 fn site(archive: Archive) -> Site {
     Site {
-        list: list(&[(TAG, 2), ("v1.9.0", 30)]),
-        sums: fixture("SHA256SUMS.txt"),
         archive,
+        ..site_of(RUNS)
+    }
+}
+
+/// The release in fixture folder `dir`, as its project published it.
+fn site_of(dir: &'static str) -> Site {
+    Site {
+        dir,
+        list: list(&[(TAG, 2), ("v1.9.0", 30)]),
+        sums: fixture(dir, "SHA256SUMS.txt"),
+        archive: Archive::Good,
     }
 }
 
@@ -232,7 +250,7 @@ async fn a_release_is_verified_kept_and_its_list_revalidated() {
         .join(TAG);
     assert_eq!(program, folder.join("zakurad"));
     let record = Verified::read(&folder).expect("verified.json");
-    let sums = String::from_utf8(fixture("SHA256SUMS.txt")).expect("text");
+    let sums = String::from_utf8(fixture(RUNS, "SHA256SUMS.txt")).expect("text");
     assert!(sums.starts_with(&record.archive_sha256), "{record:?}");
     assert_eq!(record.size, 147, "the fake program's script");
     assert_eq!(
@@ -281,6 +299,36 @@ async fn tampered_checksums_are_rejected_and_never_fetched_again() {
     assert_eq!(again, Err(ReleaseError::Rejected(why)));
     assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
     assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
+}
+
+#[tokio::test]
+async fn a_program_that_cannot_run_here_is_unsupported_and_one_of_another_version_rejected() {
+    // Both archives match their signed checksums: they are what the release published.
+    for (dir, rejected, expected) in [
+        (
+            "fake-zakura-v1.9.1-cannot-run",
+            false,
+            "`GLIBC_2.39' not found",
+        ),
+        (
+            "fake-zakura-v1.9.1-other-version",
+            true,
+            "version 1.9.0, not 1.9.1",
+        ),
+    ] {
+        let (addr, _) = serve(site_of(dir)).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let handle = releases::spawn(config(root.path(), addr));
+
+        let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+        let why = match (fetched, rejected) {
+            (Err(ReleaseError::Unsupported(why)), false)
+            | (Err(ReleaseError::Rejected(why)), true) => why,
+            (fetched, _) => panic!("{dir}: {fetched:?}"),
+        };
+        assert!(why.contains(expected), "{dir}: {why}");
+        assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
+    }
 }
 
 #[tokio::test]

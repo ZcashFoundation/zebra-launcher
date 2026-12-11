@@ -36,7 +36,11 @@ use tokio::{
     time::Instant,
 };
 
-use crate::{fsutil, impls, paths::Paths};
+use crate::{
+    fsutil,
+    impls::{self, NoVersion},
+    paths::Paths,
+};
 
 /// How often the release lists are fetched again.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
@@ -232,7 +236,7 @@ pub enum ReleaseError {
     /// The release failed verification: it is never run, nor downloaded again.
     #[error("{0}")]
     Rejected(String),
-    /// There is no build of it for this computer.
+    /// There is no build of it for this computer, or its build does not run here.
     #[error("{0}")]
     Unsupported(String),
     #[error("the releases task has stopped")]
@@ -942,14 +946,26 @@ async fn request(client: &Client, url: String) -> Result<Response, ReleaseError>
 }
 
 /// `program`'s `--version`, in the environment `kind`'s nodes get, must name `tag`'s version.
+/// Its archive matched the signed checksum, so only a program that answers as another program
+/// or version is rejected. One that does not run here (a newer C library, a CPU it was not
+/// built for, a folder that may not run programs) is unsupported, with its own words, and one
+/// too slow to answer is tried again later.
 async fn check_version(kind: NodeKind, tag: &str, program: &Path) -> Result<(), ReleaseError> {
     let ver = tag.strip_prefix('v').unwrap_or(tag);
     let asked = impls::ask_version(impls::of(kind), program);
-    let why = match tokio::time::timeout(impls::VERSION_LIMIT, asked).await {
-        Ok(Ok(version)) if version.contains(ver) => return Ok(()),
-        Ok(Ok(version)) => format!("its program is version {version}, not {ver}"),
-        Ok(Err(why)) => format!("its program did not answer --version: {why}"),
-        Err(_) => "its program did not answer --version in time".into(),
-    };
-    Err(ReleaseError::Rejected(why))
+    match tokio::time::timeout(impls::VERSION_LIMIT, asked).await {
+        Ok(Ok(version)) if version.contains(ver) => Ok(()),
+        Ok(Ok(version)) => Err(ReleaseError::Rejected(format!(
+            "its program is version {version}, not {ver}"
+        ))),
+        Ok(Err(NoVersion::Answered(why))) => Err(ReleaseError::Rejected(format!(
+            "its program did not answer --version: {why}"
+        ))),
+        Ok(Err(NoVersion::DidNotRun(why))) => Err(ReleaseError::Unsupported(format!(
+            "its program does not run on this computer: {why}"
+        ))),
+        Err(_) => Err(ReleaseError::Failed(
+            "its program did not answer --version in time".into(),
+        )),
+    }
 }
