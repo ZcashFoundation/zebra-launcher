@@ -534,7 +534,9 @@ Where phase 2a's code differs from the design above:
 - **`update_node` also takes the network, the stop grace, the ports and the program.** The
   single-node Settings page and the first run edit the first two. A node's own Node settings
   edits its name, its start at launch, its program (the add dialog's picker, showing the one
-  it runs; that file is not checked again) and its ports, and sends only what changed. A
+  it runs, which it keeps without a new check: that file is not run again, and that release
+  is not refused for failing verification or not running here since) and its ports, and
+  sends only what changed. A
   refusal that names a port shows under the ports, one of a program-only change under the
   program; a picked file's check answers under it as it is picked. After a change to the
   ports or program, while the run that started with the old ones goes on, it offers "Restart

@@ -67,8 +67,9 @@ pub struct ProgramChoice {
     /// The release's tag, picked in the list or typed.
     tag: RwSignal<String>,
     file: RwSignal<Option<String>>,
-    /// The file the node runs already, which needs no new check.
-    kept: RwSignal<Option<String>>,
+    /// The program the node runs ([`show`](Self::show)), which it keeps without a new check
+    /// ([`keeps`](Self::keeps)).
+    runs: RwSignal<Option<NodeProgram>>,
     /// What the check of `file` said: its version, or why it is refused; `None` while it runs.
     check: RwSignal<Option<Result<String, String>>>,
     /// The kind's releases, newest first, as the backend lists them.
@@ -87,7 +88,7 @@ impl ProgramChoice {
             channel: RwSignal::new(ZebradChannel::Stable),
             tag: RwSignal::new(String::new()),
             file: RwSignal::new(None),
-            kept: RwSignal::new(None),
+            runs: RwSignal::new(None),
             check: RwSignal::new(None),
             releases: RwSignal::new(Vec::new()),
             reads: StoredValue::new(0),
@@ -123,9 +124,17 @@ impl ProgramChoice {
         self.channel
             .set(program.channel().unwrap_or(ZebradChannel::Stable));
         self.tag.set(tag);
-        self.kept.set(file.clone());
+        self.runs.set(Some(program.clone()));
         self.file.set(file);
         self.check.set(None);
+    }
+
+    /// Whether `program` is the one the node runs, which it keeps without a new check: its file
+    /// is not run again, and its release is not refused for a state it came to since (it failed
+    /// verification, or does not run on this computer), so the node's other settings can be
+    /// saved.
+    fn keeps(&self, program: &NodeProgram) -> bool {
+        self.runs.with(|runs| runs.as_ref() == Some(program))
     }
 
     /// The program picked for a node of `kind`, or what is still missing, as a sentence.
@@ -141,15 +150,16 @@ impl ProgramChoice {
                     (releases.iter().find(|release| release.tag == tag))
                         .map(|release| release.state.clone())
                 });
+                let program = NodeProgram::Release { tag: tag.clone() };
                 match state {
-                    Some(state) if !runnable(&state) => {
+                    Some(state) if !runnable(&state) && !self.keeps(&program) => {
                         Err(format!("Pick another release than {tag}."))
                     }
-                    _ => Ok(NodeProgram::Release { tag }),
+                    _ => Ok(program),
                 }
             }
             Source::File => match (self.file.get(), self.check.get()) {
-                (Some(path), _) if self.kept.get().as_ref() == Some(&path) => {
+                (Some(path), _) if self.keeps(&NodeProgram::File { path: path.clone() }) => {
                     Ok(NodeProgram::File { path })
                 }
                 (None, _) => Err(format!("Choose the {} file.", kind.program())),
@@ -357,7 +367,7 @@ pub fn ProgramPicker(
         let program = kind.get().program();
         match (choice.file.get(), choice.check.get()) {
             (None, _) => None,
-            (file, None) if file == choice.kept.get() => Some(view! {
+            (Some(path), None) if choice.keeps(&NodeProgram::File { path: path.clone() }) => Some(view! {
                 <p class="muted form-note">"The node runs this file. Unverified: picked by you."</p>
             }.into_any()),
             (Some(_), None) => Some(view! { <p class="muted form-note">"Checking it with --version…"</p> }.into_any()),
@@ -532,6 +542,34 @@ mod tests {
         choice.start_over(NodeKind::Zebrad);
         assert!(!choice.take_releases(downloading(), mine));
         assert!(choice.releases.with_untracked(Vec::is_empty));
+    }
+
+    #[test]
+    fn the_release_a_node_runs_is_kept_whatever_its_state() {
+        let owner = Owner::new();
+        let choice = owner.with(ProgramChoice::new);
+        let own = NodeProgram::Release {
+            tag: "v1.9.1".into(),
+        };
+        choice.show(&own);
+        let unsupported = |tag: &str| ReleaseInfo {
+            kind: NodeKind::Zakura,
+            tag: tag.into(),
+            published_at: 1,
+            in_window: true,
+            state: ReleaseState::Unsupported {
+                why: "this CPU lacks BMI2".into(),
+            },
+        };
+        let mine = choice.new_read().expect("the choice lives");
+        choice.take_releases(vec![unsupported("v1.9.1"), unsupported("v1.9.0")], mine);
+        // Node settings saves the node's other fields: its release is not sent again.
+        assert_eq!(choice.program(NodeKind::Zakura), Ok(own));
+        choice.tag.set("v1.9.0".into());
+        assert_eq!(
+            choice.program(NodeKind::Zakura),
+            Err("Pick another release than v1.9.0.".into())
+        );
     }
 
     #[test]
