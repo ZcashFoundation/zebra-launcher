@@ -26,7 +26,7 @@ use launcher_core::{
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
     NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate, OpenTarget,
-    PeerInfo, Settings, Status, ZebradChannel,
+    PeerInfo, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -539,6 +539,58 @@ pub async fn pick_program<R: Runtime>(app: AppHandle<R>) -> Result<Option<String
 #[tauri::command]
 pub async fn check_program(kind: NodeKind, path: String) -> Result<String, String> {
     impls::check_program(kind, PathBuf::from(path), impls::VERSION_LIMIT).await
+}
+
+/// The releases of `kind` Zeal offers (its window) or keeps, each with its state, newest first.
+/// None off Linux, where neither project publishes binaries.
+#[tauri::command]
+pub fn list_releases(state: State<'_, AppState>, kind: NodeKind) -> Vec<ReleaseInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        (state.releases.watch().borrow().iter())
+            .filter(|release| release.kind == kind)
+            .cloned()
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, kind);
+        Vec::new()
+    }
+}
+
+/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it already; its progress
+/// shows in `list_releases`. Any tag that verifies is fetched, a Zebra beta too.
+#[tauri::command]
+pub async fn fetch_release(
+    state: State<'_, AppState>,
+    kind: NodeKind,
+    tag: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        state
+            .releases
+            .fetch(kind, &tag)
+            .await
+            .map(drop)
+            .map_err(message)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, kind, tag);
+        Err(launcher_core::nodes::NodeError::ProgramNotOffered.to_string())
+    }
+}
+
+/// Fetches the release lists from GitHub now.
+#[tauri::command]
+pub async fn refresh_releases(state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    state.releases.refresh().await;
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+    Ok(())
 }
 
 /// Makes `path` the node's data folder: its chain state then lives in

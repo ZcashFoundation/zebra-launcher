@@ -6,8 +6,8 @@ use std::{cell::Cell, fmt};
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
     NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeUpdate,
-    OpenTarget, PeerInfo, Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure,
-    UpdateInfo, UpdateState, events,
+    OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
+    UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -553,6 +553,48 @@ pub async fn check_program(kind: NodeKind, path: String) -> ApiResult<String> {
         )?);
     }
     Ok(tauri::invoke("check_program", &CheckProgramArgs { kind, path: &path }).await?)
+}
+
+#[derive(Serialize)]
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+struct ReleaseArgs<'a> {
+    kind: NodeKind,
+    tag: Option<&'a str>,
+}
+
+/// The releases of `kind` Zeal offers or keeps, each with its state, newest first (none off
+/// Linux).
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+pub async fn list_releases(kind: NodeKind) -> ApiResult<Vec<ReleaseInfo>> {
+    if !is_tauri() {
+        return Ok(wire(mock::nodes::list_releases(kind))?);
+    }
+    Ok(tauri::invoke("list_releases", &ReleaseArgs { kind, tag: None }).await?)
+}
+
+/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it already.
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+pub async fn fetch_release(kind: NodeKind, tag: String) -> ApiResult<()> {
+    if !is_tauri() {
+        return mock::nodes::fetch_release(kind, tag)
+            .await
+            .map_err(ApiError);
+    }
+    let args = ReleaseArgs {
+        kind,
+        tag: Some(&tag),
+    };
+    Ok(tauri::invoke("fetch_release", &args).await?)
+}
+
+/// Fetches the release lists from GitHub now.
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+pub async fn refresh_releases() -> ApiResult<()> {
+    if !is_tauri() {
+        mock::nodes::refresh_releases().await;
+        return Ok(());
+    }
+    Ok(tauri::invoke0("refresh_releases").await?)
 }
 
 #[derive(Serialize)]

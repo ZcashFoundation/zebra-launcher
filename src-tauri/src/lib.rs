@@ -25,6 +25,8 @@ pub mod updater;
 
 use std::{sync::Arc, time::Duration};
 
+#[cfg(target_os = "linux")]
+use launcher_core::releases::ReleasesConfig;
 use launcher_core::{
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
@@ -121,6 +123,9 @@ pub fn run() {
             commands::choose_data_dir,
             commands::pick_program,
             commands::check_program,
+            commands::list_releases,
+            commands::fetch_release,
+            commands::refresh_releases,
             commands::free_space,
             commands::import_legacy_state,
             commands::delete_node_data,
@@ -330,6 +335,13 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         supervisor.command.shutdown_on_stdin_close = stdin_close;
     }));
     config.sizes = sizes.clone();
+    // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
+    #[cfg(target_os = "linux")]
+    let releases = {
+        let releases = launcher_core::releases::spawn(ReleasesConfig::new(&paths));
+        config.releases = Some(releases.clone());
+        releases
+    };
     // Made first, so the registry's hub can tell the recorder of each run's end.
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
@@ -352,7 +364,16 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
     Ok(AppState::new(
-        paths, registry, settings, sizes, machine, herd, recorder, instance,
+        paths,
+        registry,
+        settings,
+        sizes,
+        machine,
+        herd,
+        recorder,
+        instance,
+        #[cfg(target_os = "linux")]
+        releases,
     ))
 }
 

@@ -1522,7 +1522,7 @@ async fn a_release_not_downloaded_fails_its_start_before_anything_runs() {
     assert!(!exit.spawned);
     assert_eq!(
         exit.detail.as_deref(),
-        Some("release not downloaded: Linux downloads come later")
+        Some("release not downloaded: Zebra and Zakura publish Linux binaries only")
     );
     within(registry.shutdown()).await;
 }

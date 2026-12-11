@@ -1,8 +1,11 @@
 //! The releases task against a local fake release server: a release verified and kept, its
 //! list revalidated with its ETag, tampered checksums rejected for good, failed downloads
-//! retried later, the size and time bounds, and cleanup; and `window` over random lists.
-//! Linux only, as releases are. The server plays Zakura's v1.9.1 from
-//! `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key.
+//! retried later, the size and time bounds, and cleanup; `window` over random lists; and the
+//! registry's nodes on a release: started after its download, refused when the program changed
+//! since, removed with its release, and retiring it at their end of support. Linux only, as
+//! releases are. The server plays Zakura's v1.9.1 from
+//! `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key, whose
+//! program runs fake-zebrad.
 
 #![cfg(target_os = "linux")]
 
@@ -23,18 +26,25 @@ use std::{
 use launcher_core::{
     clock,
     impls::ZAKURA,
+    monitor::Cadence,
+    nodes::NodeSpec,
     paths::Paths,
+    registry::{self, NodeHandle, RegistryConfig, RegistryHandle},
     releases::{
         self, GhRelease, InUse, ReleaseError, ReleaseSource, ReleasesConfig, ReleasesHandle,
         Verified, Verifier,
     },
+    settings::SettingsStore,
+    supervisor::StartOptions,
 };
-use launcher_types::{NodeKind, ReleaseInfo, ReleaseState};
-use support::within;
+use launcher_types::{
+    ExitClass, Network, NodeDraft, NodeKind, NodePort, NodeProgram, Phase, ReleaseInfo,
+    ReleaseState, Settings,
+};
+use support::{LIMIT, contains, fake_zebrad, free_ports, wait_status, within};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
 };
 
 const FIXTURE: &str = concat!(
@@ -175,7 +185,7 @@ fn site(archive: Archive) -> Site {
 }
 
 /// Zakura's releases from `addr`, signed with the test key, on any CPU, kept under `root`.
-fn config(root: &Path, addr: SocketAddr, in_use: InUse) -> ReleasesConfig {
+fn config(root: &Path, addr: SocketAddr) -> ReleasesConfig {
     let source = ReleaseSource {
         verifier: Verifier::Minisign { key: TEST_KEY },
         needs_bmi2_adx: false,
@@ -185,7 +195,7 @@ fn config(root: &Path, addr: SocketAddr, in_use: InUse) -> ReleasesConfig {
         api: format!("http://{addr}"),
         downloads: format!("http://{addr}"),
         sources: vec![(NodeKind::Zakura, source)],
-        ..ReleasesConfig::new(&Paths::under(root), watch::channel(in_use).1)
+        ..ReleasesConfig::new(&Paths::under(root))
     }
 }
 
@@ -212,7 +222,7 @@ fn kept(root: &Path) -> Vec<String> {
 async fn a_release_is_verified_kept_and_its_list_revalidated() {
     let (addr, counts) = serve(site(Archive::Good)).await;
     let root = tempfile::tempdir().expect("tempdir");
-    let handle = releases::spawn(config(root.path(), addr, InUse::new()));
+    let handle = releases::spawn(config(root.path(), addr));
 
     let program = within(handle.fetch(NodeKind::Zakura, TAG)).await;
     let program = program.expect("the release verifies");
@@ -224,7 +234,7 @@ async fn a_release_is_verified_kept_and_its_list_revalidated() {
     let record = Verified::read(&folder).expect("verified.json");
     let sums = String::from_utf8(fixture("SHA256SUMS.txt")).expect("text");
     assert!(sums.starts_with(&record.archive_sha256), "{record:?}");
-    assert_eq!(record.size, 31, "the fake program's script");
+    assert_eq!(record.size, 147, "the fake program's script");
     assert_eq!(
         kept(root.path()),
         ["v1.9.1", "zakura"],
@@ -256,7 +266,7 @@ async fn tampered_checksums_are_rejected_and_never_fetched_again() {
     site.sums[0] ^= 1;
     let (addr, counts) = serve(site).await;
     let root = tempfile::tempdir().expect("tempdir");
-    let handle = releases::spawn(config(root.path(), addr, InUse::new()));
+    let handle = releases::spawn(config(root.path(), addr));
 
     let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
     let Err(ReleaseError::Rejected(why)) = fetched else {
@@ -280,7 +290,7 @@ async fn a_failed_download_is_retried_after_5_then_30_minutes() {
         .and_then(|listener| listener.local_addr())
         .expect("a free port");
     let root = tempfile::tempdir().expect("tempdir");
-    let handle = releases::spawn(config(root.path(), addr, InUse::new()));
+    let handle = releases::spawn(config(root.path(), addr));
 
     for wait in [5 * 60, 30 * 60] {
         let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
@@ -312,7 +322,7 @@ async fn an_oversize_or_slow_download_fails_and_leaves_nothing() {
         let config = ReleasesConfig {
             max_download: 1024 * 1024,
             download_timeout: Duration::from_secs(2),
-            ..config(root.path(), addr, InUse::new())
+            ..config(root.path(), addr)
         };
         let handle = releases::spawn(config);
         let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
@@ -344,8 +354,8 @@ async fn cleanup_keeps_the_window_and_what_a_node_uses() {
         let json = serde_json::to_vec(&record).expect("json");
         std::fs::write(programs.join(tag).join("verified.json"), json).expect("write");
     }
-    let in_use = InUse::from([(NodeKind::Zakura, "v1.0.0".to_owned())]);
-    let handle = releases::spawn(config(root.path(), addr, in_use));
+    let handle = releases::spawn(config(root.path(), addr));
+    handle.set_in_use(InUse::from([(NodeKind::Zakura, "v1.0.0".to_owned())]));
 
     within(handle.refresh()).await;
     assert_eq!(kept(root.path()), ["v1.0.0", "zakura"]);
@@ -353,6 +363,173 @@ async fn cleanup_keeps_the_window_and_what_a_node_uses() {
     assert!(matches!(used.state, ReleaseState::Verified { .. }));
     assert!(!used.in_window);
     assert_eq!(release(&handle, "v1.1.0"), None);
+}
+
+/// A registry in `root` whose first node, a zebrad, runs fake-zebrad and whose releases come
+/// from `releases`, with a Zakura node added on v1.9.1. The release's program runs fake-zebrad
+/// too, as Zakura in `mode`.
+async fn registry_with_release(
+    root: &Path,
+    releases: &ReleasesHandle,
+    mode: &'static str,
+) -> (RegistryHandle, NodeHandle) {
+    let paths = Paths::under(root);
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    // Ports free a moment ago, so the tests run beside each other.
+    let free = |kind: NodeKind| -> Vec<NodePort> {
+        let ports = kind.default_ports(Network::Testnet);
+        (ports.iter().zip(free_ports(ports.len())))
+            .map(|(default, port)| NodePort { port, ..*default })
+            .collect()
+    };
+    let first = NodeSpec {
+        ports: free(NodeKind::Zebrad),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![first]))
+        .await
+        .expect("saved");
+    let mut config = RegistryConfig::new(paths, fake_zebrad());
+    config.releases = Some(releases.clone());
+    config.customize = Some(Arc::new(move |spec, supervisor| {
+        supervisor.command.env = vec![
+            ("FAKE_ZEBRAD_MODE".into(), mode.into()),
+            ("FAKE_ZEBRAD_IMPL".into(), spec.kind.slug().into()),
+            ("FAKE_ZAKURAD".into(), fake_zebrad().into()),
+        ];
+        supervisor.stop_grace = Duration::from_secs(3);
+    }));
+    config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
+    let registry = registry::spawn(config, settings).expect("registry");
+    let draft = NodeDraft {
+        kind: NodeKind::Zakura,
+        network: Network::Testnet,
+        name: "Zakura".into(),
+        id: None,
+        ports: Some(free(NodeKind::Zakura)),
+        data_dir: None,
+        program: on_release(),
+        autostart: false,
+        prune: false,
+    };
+    let added = within(registry.add(draft))
+        .await
+        .expect("a release tag is taken");
+    let node = registry.node(&added.id).expect("added");
+    (registry, node)
+}
+
+fn on_release() -> NodeProgram {
+    NodeProgram::Release { tag: TAG.into() }
+}
+
+fn first_run_done() -> Settings {
+    Settings {
+        first_run_done: true,
+        ..Settings::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_on_a_release_starts_after_its_download_and_runs_it() {
+    let (addr, counts) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    assert_eq!(counts.downloads.load(Ordering::SeqCst), 0, "nothing at add");
+
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it starts once downloaded");
+    assert!(releases.cached(NodeKind::Zakura, TAG).is_some());
+    let status = node.supervisor.status();
+    assert_eq!(
+        (status.phase, status.program),
+        (Phase::Running, Some(on_release()))
+    );
+    let log = within(node.supervisor.history_since(0)).await.expect("log");
+    assert!(
+        contains(&log, "fake zakurad v1.9.1 runs"),
+        "the verified program ran"
+    );
+    within(registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_changed_since_its_verification_never_runs() {
+    let (addr, _) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    let program = within(releases.fetch(NodeKind::Zakura, TAG)).await;
+    std::fs::write(
+        program.expect("verified"),
+        "#!/bin/sh
+exec sleep 60
+",
+    )
+    .expect("changed");
+
+    let refused = within(node.start(&first_run_done(), StartOptions::default())).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let exit = node.supervisor.status().last_exit.expect("the refusal");
+    assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
+    let why = exit.detail.expect("why");
+    assert_eq!(why, "v1.9.1 does not match its verification");
+    within(registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_the_last_node_on_a_release_outside_the_window_deletes_it() {
+    let mut site = site(Archive::Good);
+    site.list = list(&[(TAG, 300)]);
+    let (addr, _) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    let program = within(releases.fetch(NodeKind::Zakura, TAG)).await;
+    let folder = program
+        .expect("verified")
+        .parent()
+        .expect("its folder")
+        .to_owned();
+    within(releases.refresh()).await;
+    assert!(folder.is_dir(), "kept while a node runs it");
+
+    within(registry.remove(&node.id, false))
+        .await
+        .expect("removed");
+    let mut watch = releases.watch();
+    within(watch.wait_for(|all| all.iter().all(|release| release.tag != TAG)))
+        .await
+        .expect("the task runs");
+    assert!(!folder.exists());
+    within(registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_halted_at_its_end_of_support_leaves_the_window() {
+    let (addr, _) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "eos-halt").await;
+    within(releases.refresh()).await;
+    assert!(release(&releases, TAG).expect("listed").in_window);
+
+    let _ = within(node.start(&first_run_done(), StartOptions::default())).await;
+    let halted = Phase::Failed {
+        class: ExitClass::EosHalt,
+    };
+    wait_status(&node.supervisor, LIMIT, "halted", |s| s.phase == halted).await;
+    let mut watch = releases.watch();
+    within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && !r.in_window)))
+        .await
+        .expect("the task runs");
+    let stored = std::fs::read(Paths::under(root.path()).releases_file()).expect("stored");
+    let stored: serde_json::Value = serde_json::from_slice(&stored).expect("json");
+    assert_eq!(stored["retired"], serde_json::json!([["zakura", TAG]]));
+    within(registry.shutdown()).await;
 }
 
 /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.

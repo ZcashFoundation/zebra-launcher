@@ -9,7 +9,7 @@
 //!
 //! ```text
 //!   ReleasesHandle ──Cmd──▶ task ──▶ watch<Arc<Vec<ReleaseInfo>>>
-//!   watch<InUse> ─────────▶  (cleanup keeps what nodes use)
+//!   set_in_use ──watch<InUse>──▶  (cleanup keeps what nodes use)
 //! ```
 
 pub mod verify;
@@ -188,7 +188,7 @@ fn version(tag: &str) -> Option<[u64; 3]> {
 
 /// Whether `tag` can name a folder: up to 64 ASCII letters, digits, `.`, `_`, `+` and `-`,
 /// starting with a letter or a digit.
-fn is_tag(tag: &str) -> bool {
+pub(crate) fn is_tag(tag: &str) -> bool {
     tag.len() <= 64
         && tag.starts_with(|c: char| c.is_ascii_alphanumeric())
         && (tag.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
@@ -288,6 +288,19 @@ impl Verified {
     }
 }
 
+/// Whether `program`, a kept release's, is still the file Zeal verified: the size and sha256
+/// in the `verified.json` beside it, read no further than that size. About 100 ms for 50 MB,
+/// so it runs on a blocking thread. A missing record is a mismatch.
+pub fn is_verified(program: &Path) -> io::Result<bool> {
+    let Some(verified) = program.parent().and_then(Verified::read) else {
+        return Ok(false);
+    };
+    let (mut hasher, file) = (Sha256::new(), fs::File::open(program)?);
+    let mut file = io::Read::take(file, verified.size.saturating_add(1));
+    let size = io::copy(&mut file, &mut hasher)?;
+    Ok(size == verified.size && format!("{:x}", hasher.finalize()) == verified.sha256)
+}
+
 /// How the releases task runs.
 #[derive(Clone, Debug)]
 pub struct ReleasesConfig {
@@ -301,7 +314,6 @@ pub struct ReleasesConfig {
     pub downloads: String,
     /// The kinds whose releases Zeal downloads.
     pub sources: Vec<(NodeKind, ReleaseSource)>,
-    pub in_use: watch::Receiver<InUse>,
     /// The largest archive, and how long a release's files may take.
     pub max_download: u64,
     pub download_timeout: Duration,
@@ -309,7 +321,7 @@ pub struct ReleasesConfig {
 
 impl ReleasesConfig {
     /// Zebra's and Zakura's releases from GitHub, kept in `paths`.
-    pub fn new(paths: &Paths, in_use: watch::Receiver<InUse>) -> Self {
+    pub fn new(paths: &Paths) -> Self {
         Self {
             programs: paths.programs_dir(),
             state_file: paths.releases_file(),
@@ -318,7 +330,6 @@ impl ReleasesConfig {
             sources: (NodeKind::ALL.iter())
                 .map(|&kind| (kind, impls::of(kind).release.clone()))
                 .collect(),
-            in_use,
             max_download: MAX_DOWNLOAD,
             download_timeout: DOWNLOAD_TIMEOUT,
         }
@@ -340,6 +351,7 @@ enum Cmd {
     Refresh {
         reply: oneshot::Sender<()>,
     },
+    Retire(Key),
 }
 
 /// A cloneable handle to the releases task.
@@ -348,6 +360,8 @@ pub struct ReleasesHandle {
     cmd: mpsc::Sender<Cmd>,
     info: watch::Receiver<Arc<Vec<ReleaseInfo>>>,
     programs: PathBuf,
+    /// What the nodes run; `None` until [`Self::set_in_use`], and nothing is removed before.
+    in_use: Arc<watch::Sender<Option<InUse>>>,
 }
 
 impl ReleasesHandle {
@@ -384,6 +398,22 @@ impl ReleasesHandle {
     pub fn watch(&self) -> watch::Receiver<Arc<Vec<ReleaseInfo>>> {
         self.info.clone()
     }
+
+    /// Tells which releases the nodes run. Cleanup keeps them, and at once removes a kept one
+    /// no node runs any more that is outside its kind's window.
+    pub fn set_in_use(&self, in_use: InUse) {
+        self.in_use.send_if_modified(|now| {
+            let changed = now.as_ref() != Some(&in_use);
+            *now = Some(in_use);
+            changed
+        });
+    }
+
+    /// `kind`'s release `tag` reached its end of support: it leaves the window for good, as
+    /// `releases.json` keeps.
+    pub async fn retire(&self, kind: NodeKind, tag: &str) {
+        let _ = self.cmd.send(Cmd::Retire((kind, tag.to_owned()))).await;
+    }
 }
 
 /// Starts the releases task: it removes the downloads an earlier run left unfinished, then
@@ -401,6 +431,7 @@ pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
         .map_err(|err| format!("HTTPS is not available: {err}"));
     let (cmd, cmds) = mpsc::channel(16);
     let (info, watch) = watch::channel(Arc::new(Vec::new()));
+    let (in_use, in_use_rx) = watch::channel(None);
     let programs = config.programs.clone();
     let task = Task {
         // Only a cache of the lists: one that does not read is fetched again.
@@ -412,12 +443,14 @@ pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
         states: BTreeMap::new(),
         failures: BTreeMap::new(),
         info,
+        in_use: in_use_rx,
     };
     tokio::spawn(task.run(cmds));
     ReleasesHandle {
         cmd,
         info: watch,
         programs,
+        in_use: Arc::new(in_use),
     }
 }
 
@@ -426,6 +459,9 @@ pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
 struct Stored {
     #[serde(default)]
     lists: Vec<KindList>,
+    /// The releases a node halted on at their end of support, out of the window for good.
+    #[serde(default)]
+    retired: BTreeSet<Key>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -445,12 +481,14 @@ struct Task {
     /// Failed downloads: how many in a row, and when the next try is due.
     failures: BTreeMap<Key, (usize, Instant)>,
     info: watch::Sender<Arc<Vec<ReleaseInfo>>>,
+    in_use: watch::Receiver<Option<InUse>>,
 }
 
 impl Task {
     async fn run(mut self, mut cmds: mpsc::Receiver<Cmd>) {
         self.start_up();
         let mut refresh_at = Instant::now();
+        let mut in_use = self.in_use.clone();
         loop {
             let retry = (self.failures.iter())
                 .map(|(key, (_, due))| (*due, key.clone()))
@@ -466,8 +504,17 @@ impl Task {
                         refresh_at = Instant::now() + REFRESH_EVERY;
                         let _ = reply.send(());
                     }
+                    Some(Cmd::Retire(key)) => if self.stored.retired.insert(key) {
+                        self.store();
+                        self.clean_up();
+                        self.publish();
+                    },
                     None => break,
                 },
+                Ok(()) = in_use.changed() => {
+                    self.clean_up();
+                    self.publish();
+                }
                 () = tokio::time::sleep_until(refresh_at) => {
                     self.refresh().await;
                     refresh_at = Instant::now() + REFRESH_EVERY;
@@ -742,16 +789,33 @@ impl Task {
             }
         }
         if changed {
-            let file = &self.config.state_file;
-            let json = serde_json::to_vec_pretty(&self.stored).expect("plain data serializes");
-            let written = (file.parent().map_or(Ok(()), fs::create_dir_all))
-                .and_then(|()| fsutil::write_atomic(file, &json));
-            if let Err(err) = written {
-                tracing::warn!("{} was not written: {err}", file.display());
-            }
+            self.store();
         }
         self.clean_up();
         self.publish();
+    }
+
+    /// Writes `releases.json`.
+    fn store(&self) {
+        let file = &self.config.state_file;
+        let json = serde_json::to_vec_pretty(&self.stored).expect("plain data serializes");
+        let written = (file.parent().map_or(Ok(()), fs::create_dir_all))
+            .and_then(|()| fsutil::write_atomic(file, &json));
+        if let Err(err) = written {
+            tracing::warn!("{} was not written: {err}", file.display());
+        }
+    }
+
+    /// `kind`'s window now.
+    fn window(&self, kind: NodeKind) -> Vec<String> {
+        let Some(list) = self.list(kind) else {
+            return Vec::new();
+        };
+        let retired = (self.stored.retired.iter())
+            .filter(|key| key.0 == kind)
+            .map(|(_, tag)| tag.clone())
+            .collect();
+        window(&list.releases, unix_now(), KEEP, MAX_AGE_DAYS, &retired)
     }
 
     /// The releases of `repo`, with their ETag, or `None` when they did not change since
@@ -785,12 +849,14 @@ impl Task {
     }
 
     /// Removes each kept release that no node uses and that is outside its kind's window. A
-    /// kind whose list was never fetched keeps all of its releases.
+    /// kind whose list was never fetched keeps all of its releases, and nothing goes before
+    /// the nodes' releases are known.
     fn clean_up(&mut self) {
-        let now = unix_now();
-        let in_use = self.config.in_use.borrow().clone();
+        let Some(in_use) = self.in_use.borrow().clone() else {
+            return;
+        };
         for list in &self.stored.lists {
-            let window = window(&list.releases, now, KEEP, MAX_AGE_DAYS, &BTreeSet::new());
+            let window = self.window(list.kind);
             let dir = self.config.programs.join(list.kind.slug());
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
                 let key = (list.kind, entry.file_name().to_string_lossy().into_owned());
@@ -813,12 +879,9 @@ impl Task {
 
     /// Publishes each kind's window and every release with a state, newest first.
     fn publish(&self) {
-        let now = unix_now();
         let mut releases = Vec::new();
         for (kind, source) in &self.config.sources {
-            let window = self.list(*kind).map_or_else(Vec::new, |list| {
-                window(&list.releases, now, KEEP, MAX_AGE_DAYS, &BTreeSet::new())
-            });
+            let window = self.window(*kind);
             let with_state = self.states.keys().filter(|key| key.0 == *kind);
             let tags: BTreeSet<&String> = (window.iter())
                 .chain(with_state.map(|(_, tag)| tag))

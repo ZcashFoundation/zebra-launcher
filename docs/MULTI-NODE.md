@@ -33,8 +33,8 @@ node. A `launcher.json` that names another kind does not load: it is moved to
 - Nodes on other machines. Every node is a child process of Zeal on this computer.
 - Containers. Docker images exist for some kinds; a container runtime would be a later
   "where it runs" option, not a node kind.
-- Building or downloading binaries other than the bundled zebrad. Zakura uses a binary the
-  user already has; verified downloads are a later phase (see [Phases](#phases)).
+- Building binaries, or downloading any but Zebra's and Zakura's verified Linux releases
+  ([Releases](#releases)). Otherwise a node runs the bundled zebrad or a binary the user has.
 - Being a wallet or an indexer: Zeal runs full nodes only.
 
 ## Concepts
@@ -49,7 +49,7 @@ A node is one supervised process and everything Zeal keeps for it:
 | `name` | What the UI shows ("Zebra · Mainnet"), editable. |
 | `kind` | The implementation: `zebrad` or `zakura`. Decides the adapter (below). |
 | `network` | `Mainnet`, `Testnet` or, later, `Regtest`. |
-| `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies; a start before it is downloaded fails, saying so) or `File { path }` (a binary the user picked, unverified, checked before a node takes it: [Picked programs](#picked-programs)). Bundled programs are zebrad's; nodes cannot take a release yet. A node can move to another bundled channel or a picked file, from its next spawn. |
+| `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies, on Linux only: [Releases](#releases)) or `File { path }` (a binary the user picked, unverified, checked before a node takes it: [Picked programs](#picked-programs)). Bundled programs are zebrad's. A node can move to another bundled channel or a picked file from its next spawn, and to a release from its next start. |
 | `data_dir` | The node's chain state. Defaults to `<app data>/nodes/<id>`; a node may use a folder of its own, but no two nodes may share one. |
 | `ports` | The ports the node listens on (P2P, RPC, metrics, health), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
 | `autostart`, `stop_grace_secs` | Today's global settings, per node. |
@@ -148,8 +148,8 @@ A Zcash full node forked from Zebra by Valar Group and Project Tachyon
   network is added, and suggests it only where it is wanted (a Testnet node, a node under
   test).
 - **Ends of support.** zebrad and Zakura halt at a known height; Zeal shows each node's and,
-  for programs the user provides, links to the project's releases. Verified downloads of
-  Zebra's and Zakura's releases (their signed sums) are a later phase.
+  for programs the user provides, links to the project's releases. On Linux, Zeal downloads
+  and verifies Zebra's and Zakura's releases itself ([Releases](#releases)).
 - **Authentication.** zebrad and Zakura both use a cookie.
 
 ## Backend
@@ -186,18 +186,29 @@ actor, and refuses it with a sentence unless:
 - the answer's first word is the kind's program ("this is zebrad, not zakurad").
 
 A `--version` that fails is refused with what the program wrote to stderr: a Zakura x86-64
-build on a CPU without BMI2 or ADX says so itself. A Zakura node needs a picked file (a
-verified release later); a node whose program changes gets it at its next spawn, a crash
-restart too. The path is checked once, as it is picked: a file replaced there later runs
+build on a CPU without BMI2 or ADX says so itself. A Zakura node runs a picked file or a
+verified release; a node whose program changes to a picked file gets it at its next spawn,
+a crash restart too. The path is checked once, as it is picked: a file replaced there later runs
 unchecked. The UI's file picker (`pick_program`) and the check on its own (`check_program`)
 come in the add-node dialog and Node settings.
 
 ### Releases
 
 Zeal downloads and verifies Zebra's and Zakura's releases itself, on Linux only: neither
-project publishes binaries for another system. No node runs a downloaded release yet. One
-task, `releases` in `launcher-core`, owns `<app data>/programs` and
+project publishes binaries for another system. On macOS and Windows a node cannot take a
+release ("Zebra and Zakura publish Linux binaries only"); bundled channels and picked files
+still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` and
 `<app data>/zeal/releases.json`, and downloads one release at a time, in the order asked.
+
+- **Nodes.** A node takes a release by its tag, one of the window or any typed tag that can
+  name a folder; nothing is downloaded then. Its start downloads and verifies the release
+  first, unless Zeal keeps it, and checks the program's size and sha256 against
+  `verified.json` (about 100 ms for 50 MB). A release that is not downloaded fails the start
+  as `SpawnFailed`, "release not downloaded: <why>", and a program changed on disk since its
+  verification as "<tag> does not match its verification"; nothing was spawned, so the run
+  shows as never ran. When Zeal opens, every release a node uses is fetched in the
+  background. A node that halts at its end of support retires its release: it leaves the
+  window for good, as `releases.json` records.
 
 - **List.** Every 6 hours and on demand, Zeal asks GitHub for each kind's 100 newest releases
   (`api.github.com/repos/<repo>/releases`), sending the stored ETag back, so an unchanged
@@ -206,8 +217,8 @@ task, `releases` in `launcher-core`, owns `<app data>/programs` and
   list, never from git tags.
 - **Window.** What Zeal offers of each kind: the 2 newest by version among the `vX.Y.Z` tags
   that are not drafts or prereleases and were published in the last 120 days
-  (`releases::window`). A tag outside it, such as a Zebra beta, can still be fetched, and runs
-  if it verifies.
+  (`releases::window`), and not retired. A tag outside it, such as a Zebra beta, can still be
+  fetched, and runs if it verifies.
 - **Download.** The signed checksums come first and are verified
   ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
   architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB, with
@@ -220,14 +231,19 @@ task, `releases` in `launcher-core`, owns `<app data>/programs` and
   once when asked again), Rejected (it failed verification: never run, nor downloaded again
   while Zeal runs) or Unsupported (no build for this architecture, or a Zakura x86-64 build
   on a CPU without BMI2 and ADX).
-- **Cleanup.** After each refresh of the lists, a kept release that no node uses and that is
-  outside its kind's window is deleted. A release a node uses is never deleted.
+- **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
+  nodes use (a node removed, or a run of an older release ended), a kept release that no node
+  uses and that is outside its kind's window is deleted. A release a node uses, or a run of
+  it, is never deleted.
+- **Commands.** `list_releases(kind)` gives a kind's window and every release with a state,
+  newest first; `fetch_release(kind, tag)` downloads one ahead of a start;
+  `refresh_releases` fetches the lists now.
 
 ```text
 <app data>/programs/zebrad/v7.3.0/{zebrad, verified.json}
 <app data>/programs/zakura/v1.9.1/{zakurad, verified.json}
 <app data>/programs/.tmp-<random>/       a download in progress
-<app data>/zeal/releases.json            each kind's last list and its ETag
+<app data>/zeal/releases.json            each kind's last list and its ETag, retired releases
 ```
 
 `verified.json` holds the program's sha256 and size, the archive's sha256, the commit the
@@ -449,8 +465,8 @@ Settings → Nodes.
    start from a snapshot.
 4. **The generic adapter**: dropped on 2026-12-08.
 5. **Zaino, Zallet and the zcashd sidecar**: dropped on 2026-12-08.
-6. **Later**: verified downloads of Zebra's and Zakura's releases, a tailored dashboard for
-   Zakura, containers.
+6. **Verified downloads** of Zebra's and Zakura's releases, on Linux: built (M4).
+7. **Later**: a tailored dashboard for Zakura, containers.
 
 ## Open questions
 

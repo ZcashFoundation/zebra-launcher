@@ -227,22 +227,23 @@ in the add-node flow and node details.
 `NodeProgram::Bundled` retains Stable's existing `{"from":"bundled"}` wire
 shape; `BundledBeta` and `BundledNightly` serialize as `bundled_beta` and
 `bundled_nightly`, and are zebrad's only (`NodeError::NotBundled`). `Release { tag }`
-(`{"from":"release","tag":"v7.3.0"}`, a release Zeal downloads and verifies) is not offered
-yet: `plan_new_node` and `plan_update` refuse it (`NodeError::ProgramNotOffered`). `File {
+(`{"from":"release","tag":"v7.3.0"}`, a release Zeal downloads and verifies) is taken on
+Linux by any tag that can name a folder, and refused elsewhere
+(`NodeError::ProgramNotOffered`, "Zebra and Zakura publish Linux binaries only"). `File {
 path }` is a binary the user picked, unverified: `RegistryHandle::add` and `update` run
 `impls::check_program` on it first, off the registry actor, and refuse it with its sentence
 (`NodeError::ProgramRefused`). The check wants a full path to a regular, executable file
 whose first bytes make it a program for this computer (ELF, Mach-O or PE), which answers
 `--version` within 5 s, in the environment the kind's nodes get, with the kind's program as
 its first word; its output is read up to 64 KiB, and a failed `--version` is refused with
-what the program wrote to stderr. A Zakura node takes a picked file (a release from M4 S12).
+what the program wrote to stderr. A Zakura node takes a picked file or a release.
 `channel()` gives the bundled channel, `None`
 for the other two, and `from_channel()` maps back; `label(kind)` names the
 program for people ("Zebra 7.0.0 (bundled)", "v7.3.0 (verified release)",
 "zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
 `update_node` may move a node to another bundled channel or a picked file, which its next
 spawn runs, a crash restart too: the registry gives the supervisor the new program as it is
-saved. Zeal does not check that it reads the database the node has. The updater's
+saved. A release instead waits for the node's next start, which downloads it. Zeal does not check that it reads the database the node has. The updater's
 views count only the nodes on a bundled program, which an update replaces:
 `watch_herd` (an end-of-support halt) and `eos_stats`.
 
@@ -251,8 +252,22 @@ stored in an `Arc`, which resolves a node's program at every start (below);
 `RegistryConfig::new(paths, binary)` runs `binary` for every node, for tests.
 Tauri installs `registry::resolve_program` with `sidecar::resolve(&paths,
 channel)`, selecting `zeal-zebrad`, `zeal-zebrad-beta` or `zeal-zebrad-nightly`
-for the host target; a picked file resolves to itself, and a release fails with
-"release not downloaded: Linux downloads come later". All three channels are
+for the host target; a picked file resolves to itself. A release does not go through the
+resolver: on Linux `RegistryConfig::releases` (the `releases` task, which Tauri's `start()`
+spawns and `AppState` holds) gives it, and without one (tests, other systems) it fails with
+"release not downloaded: Zebra and Zakura publish Linux binaries only".
+
+**Start with a download.** `NodeHandle::start` (and `restart`) resolves the program before
+the supervisor's start: for a `Release` it awaits `ReleasesHandle::fetch`, which downloads and
+verifies the release unless it is kept, holding the start permit meanwhile, then checks the
+program's size and sha256 against `verified.json` on a blocking thread. A failure is sent to
+the supervisor as the program's reason, so the spawn fails as `SpawnFailed` with
+`spawned: false` ("release not downloaded: <why>", "<tag> does not match its
+verification"). The registry tells the task which releases are in use (each node's program,
+and the program of a run that has not ended) whenever its summaries change, so a removal
+deletes an unused release outside the window at once; it fetches every release in use in the
+background when it starts, and retires a release whose run halted with `EosHalt`
+(`ReleasesHandle::retire`, kept in `releases.json`). All three channels are
 bundled for offline use despite the installer-size cost.
 
 The Docs tab's Book, Config and Changes sections call
@@ -724,6 +739,9 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 | `pick_data_dir` | `Option<String>` | the native folder picker |
 | `pick_program` | `Option<String>` | the native file picker, for a node's program |
 | `check_program(kind, path)` | `String` (the version) | `impls::check_program`: runs a picked file with `--version` as `add_node` and `update_node` do, and gives its version or why a node of `kind` cannot take it |
+| `list_releases(kind)` | `Vec<ReleaseInfo>` | the kind's window and every release with a state (Listed, Downloading, Verified, Failed, Rejected, Unsupported), newest first; empty off Linux |
+| `fetch_release(kind, tag)` | `()` | downloads and verifies a release unless it is kept (any tag that verifies, a Zebra beta too); off Linux "Zebra and Zakura publish Linux binaries only" |
+| `refresh_releases` | `()` | fetches the release lists from GitHub now, then cleans up |
 | `choose_data_dir(node, path)` | `NodeDataDirChoice` | checks `path` is absolute and writable and not another node's, saves it as the node's data folder (its default restores the default), rewrites its `state.cache_dir`; returns the node and the free space, the UI decides whether to warn |
 | `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier |
 | `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |

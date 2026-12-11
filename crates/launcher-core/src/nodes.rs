@@ -282,8 +282,8 @@ pub enum NodeError {
     /// The bundled channel cannot be selected with the current version pins.
     #[error("the bundled {} channel is not available", .0.as_str())]
     ProgramUnavailable(ZebradChannel),
-    /// A downloaded release, which this release does not offer yet.
-    #[error("Zeal does not download releases yet: pick a file instead")]
+    /// A downloaded release, off Linux.
+    #[error("Zebra and Zakura publish Linux binaries only")]
     ProgramNotOffered,
     /// A bundled program on a kind Zeal does not bundle.
     #[error("Zeal bundles zebrad only: pick a {program} program for a {0} node", program = .0.program())]
@@ -390,14 +390,21 @@ fn check_name<'a>(
 }
 
 /// Refuses a program this release does not offer a node of `kind`: a bundled channel on a kind
-/// Zeal does not bundle or that the pins make unavailable, or a downloaded release. A picked
-/// file passes: the registry checked it by running it ([`crate::impls::check_program`]).
+/// Zeal does not bundle or that the pins make unavailable, a release off Linux, or a release
+/// tag that cannot name a folder. A picked file passes: the registry checked it by running it
+/// ([`crate::impls::check_program`]). A release is downloaded and verified as the node starts.
 fn check_offered(kind: NodeKind, program: &NodeProgram) -> Result<(), NodeError> {
     match (program, program.channel()) {
         (_, Some(_)) if !kind.bundled() => Err(NodeError::NotBundled(kind)),
         (_, Some(channel)) if channel.is_available() => Ok(()),
         (_, Some(channel)) => Err(NodeError::ProgramUnavailable(channel)),
         (NodeProgram::File { .. }, None) => Ok(()),
+        #[cfg(target_os = "linux")]
+        (NodeProgram::Release { tag }, None) if crate::releases::is_tag(tag) => Ok(()),
+        #[cfg(target_os = "linux")]
+        (NodeProgram::Release { tag }, None) => Err(NodeError::ProgramRefused(format!(
+            "{tag:?} is not a release tag"
+        ))),
         (_, None) => Err(NodeError::ProgramNotOffered),
     }
 }
@@ -942,7 +949,7 @@ mod tests {
             }
         }
         // A picked file, which the registry ran first, is either kind's; a bundled program is
-        // zebrad's only, and releases come later (M4 S12).
+        // zebrad's only; a release, by any tag that can name a folder, on Linux only.
         let plan = |kind, program| {
             let requested = NodeDraft {
                 kind,
@@ -958,6 +965,19 @@ mod tests {
             plan(NodeKind::Zakura, NodeProgram::Bundled),
             Err(NodeError::NotBundled(NodeKind::Zakura))
         );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(plan(NodeKind::Zakura, release()), Ok(release()));
+            let traversal = NodeProgram::Release {
+                tag: "../v1".into(),
+            };
+            let refused = plan(NodeKind::Zebrad, traversal);
+            assert!(
+                matches!(refused, Err(NodeError::ProgramRefused(_))),
+                "{refused:?}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(
             plan(NodeKind::Zebrad, release()),
             Err(NodeError::ProgramNotOffered)
@@ -970,7 +990,7 @@ mod tests {
         }
     }
 
-    /// A downloaded release, which nodes cannot take yet.
+    /// A downloaded release.
     fn release() -> NodeProgram {
         NodeProgram::Release {
             tag: "v7.3.0".into(),
@@ -978,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn an_update_changes_the_program_to_another_bundled_channel_or_a_picked_file() {
+    fn an_update_changes_the_program_to_another_bundled_channel_a_picked_file_or_a_release() {
         let node = NodeSpec::first(Network::Mainnet);
         let plan = |update: NodeUpdate| plan_update(&node, &update, &[], false, &nothing_in_use);
         let kept = plan(NodeUpdate {
@@ -1000,6 +1020,9 @@ mod tests {
             ..NodeUpdate::default()
         };
         assert_eq!(plan(to(picked())).map(|node| node.program), Ok(picked()));
+        #[cfg(target_os = "linux")]
+        assert_eq!(plan(to(release())).map(|node| node.program), Ok(release()));
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(plan(to(release())), Err(NodeError::ProgramNotOffered));
         // A node that has one already (from a hand edit) keeps it through other changes.
         let holder = NodeSpec {

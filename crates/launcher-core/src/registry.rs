@@ -64,6 +64,11 @@ use crate::{
     supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
     updates::EosStats,
 };
+#[cfg(target_os = "linux")]
+use {
+    crate::releases::{self, InUse, ReleasesHandle},
+    launcher_types::ExitClass::EosHalt,
+};
 
 /// Whether another program holds a node's port: `(role, port)`.
 pub type PortProbe = Arc<dyn Fn(PortRole, u16) -> bool + Send + Sync>;
@@ -114,6 +119,10 @@ pub struct RegistryConfig {
     pub resolve_links: LinkResolver,
     /// How long the data folder checks wait for the folders they resolve.
     pub folder_read_limit: Duration,
+    /// Downloads and verifies the releases the nodes run; with none, a release does not start
+    /// (tests). Linux only.
+    #[cfg(target_os = "linux")]
+    pub releases: Option<ReleasesHandle>,
 }
 
 impl RegistryConfig {
@@ -148,13 +157,15 @@ impl RegistryConfig {
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
             folder_read_limit: FOLDER_READ_LIMIT,
+            #[cfg(target_os = "linux")]
+            releases: None,
         }
     }
 }
 
 /// The binary `spec`'s program runs: the bundled zebrad of its channel, which
-/// `bundled` finds, or a picked file as it is. A release is not downloaded yet:
-/// that fails the start with the reason.
+/// `bundled` finds, or a picked file as it is. A release comes from
+/// [`RegistryConfig::releases`] (Linux only), so here it fails the start with the reason.
 pub fn resolve_program(
     spec: &NodeSpec,
     bundled: impl Fn(ZebradChannel) -> PathBuf,
@@ -164,7 +175,7 @@ pub fn resolve_program(
         (NodeProgram::File { path }, None) => Ok(PathBuf::from(path)),
         (_, None) => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "release not downloaded: Linux downloads come later",
+            format!("release not downloaded: {}", NodeError::ProgramNotOffered),
         )),
     }
 }
@@ -319,6 +330,9 @@ pub struct NodeHandle {
     pub gates: NodeGates,
     /// Resolves the node's program at every start.
     resolver: Resolver,
+    /// [`RegistryConfig::releases`].
+    #[cfg(target_os = "linux")]
+    releases: Option<ReleasesHandle>,
 }
 
 /// [`RegistryConfig`]'s program resolver, as a node's handle keeps it.
@@ -413,26 +427,57 @@ impl NodeHandle {
     }
 
     /// Resolves the node's program and gives it to its supervisor, which runs it from its next
-    /// spawn on, crash restarts included. A start's call and an update's may run at once, so
+    /// spawn on, crash restarts included: a release is downloaded first unless it is kept, and
+    /// checked ([`Self::release`]). A start's call and an update's may run at once, so
     /// one that resolved an older spec can send after the other: it then resolves and sends
     /// again, until the spec it sent for is still the node's.
     async fn set_program(&self) -> Result<(), SupervisorError> {
         loop {
             let spec = self.spec();
-            let resolver = self.resolver.0.clone();
-            let resolved = spec.clone();
-            let program = blocking(move || {
-                Ok(resolver(&resolved)
-                    .map(|binary| (binary, resolved.program))
-                    .map_err(|err| err.to_string()))
-            })
-            .await
-            .map_err(SupervisorError::Spawn)?;
+            let binary = match self.release(&spec).await {
+                Some(binary) => binary,
+                None => {
+                    let resolver = self.resolver.0.clone();
+                    let resolved = spec.clone();
+                    blocking(move || Ok(resolver(&resolved).map_err(|err| err.to_string())))
+                        .await
+                        .map_err(SupervisorError::Spawn)?
+                }
+            };
+            let program = binary.map(|binary| (binary, spec.program.clone()));
             self.supervisor.set_command(program).await?;
             if *self.spec.borrow() == spec {
                 return Ok(());
             }
         }
+    }
+
+    /// The program of `spec`'s release, downloaded and verified first unless it is kept, then
+    /// checked against its `verified.json` ([`releases::is_verified`]), or why it does not run.
+    /// `None` for another program, or without [`RegistryConfig::releases`]: the resolver's.
+    #[cfg(target_os = "linux")]
+    async fn release(&self, spec: &NodeSpec) -> Option<Result<PathBuf, String>> {
+        let (NodeProgram::Release { tag }, Some(releases)) = (&spec.program, &self.releases) else {
+            return None;
+        };
+        let program = match releases.fetch(spec.kind, tag).await {
+            Ok(program) => program,
+            Err(err) => return Some(Err(format!("release not downloaded: {err}"))),
+        };
+        let checked = program.clone();
+        Some(
+            match blocking(move || releases::is_verified(&checked)).await {
+                Ok(true) => Ok(program),
+                Ok(false) => Err(format!("{tag} does not match its verification")),
+                Err(err) => Err(format!("{tag} could not be checked: {err}")),
+            },
+        )
+    }
+
+    /// Off Linux no release runs: [`resolve_program`] says why.
+    #[cfg(not(target_os = "linux"))]
+    async fn release(&self, _: &NodeSpec) -> Option<Result<PathBuf, String>> {
+        None
     }
 
     /// zebrad runs or will without the user: its phase is active
@@ -717,6 +762,16 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         actor.nodes.push(runtime);
     }
     actor.publish();
+    // Every release in use is fetched in the background, so a start does not wait for it.
+    #[cfg(target_os = "linux")]
+    if let Some(releases) = actor.config.releases.clone() {
+        let in_use = actor.in_use();
+        tokio::spawn(async move {
+            for (kind, tag) in in_use {
+                let _ = releases.fetch(kind, &tag).await;
+            }
+        });
+    }
     sweep_trash(&actor.config.paths, &actor.nodes);
     let handle = RegistryHandle {
         cmd: cmd_tx,
@@ -912,7 +967,8 @@ impl RegistryHandle {
     /// included, which checks and records the ports it writes. Both take effect on
     /// the node's next start, a new stop grace period on the next launch. A new
     /// program, a picked one run first ([`check_picked`]), is the supervisor's
-    /// at once and runs from the next spawn, a crash restart too.
+    /// at once and runs from the next spawn, a crash restart too; a release from
+    /// the next start, which downloads it.
     /// While the first run is not done, a
     /// node in the launcher's directories also takes its new network's id.
     pub async fn update(&self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
@@ -1352,14 +1408,25 @@ impl Actor {
             spec_rx.clone(),
             config_writer.clone(),
         )?;
-        // Phase changes reach the summaries through the actor.
+        // Phase changes reach the summaries through the actor. A run of a release that halts
+        // at its end of support retires the release.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();
+        #[cfg(target_os = "linux")]
+        let (releases, kind) = (self.config.releases.clone(), spec.kind);
         tokio::spawn(async move {
             let mut last = status.borrow_and_update().phase.clone();
             while status.changed().await.is_ok() {
                 let phase = status.borrow_and_update().phase.clone();
                 if phase != last {
+                    #[cfg(target_os = "linux")]
+                    if let (Some(releases), Phase::Failed { class: EosHalt }) = (&releases, &phase)
+                    {
+                        let program = status.borrow().program.clone();
+                        if let Some(NodeProgram::Release { tag }) = program {
+                            releases.retire(kind, &tag).await;
+                        }
+                    }
                     last = phase;
                     if events.send(Event::Phase).await.is_err() {
                         return;
@@ -1377,6 +1444,8 @@ impl Actor {
                 launcher: self.config.paths.clone(),
                 gates: NodeGates::new(supervisor.watch_status(), config_writer),
                 resolver: Resolver(self.config.resolver.clone()),
+                #[cfg(target_os = "linux")]
+                releases: self.config.releases.clone(),
                 log_counts: supervisor.watch_log_counts(),
                 paths,
                 supervisor,
@@ -1450,6 +1519,27 @@ impl Actor {
             }
             changed
         });
+        #[cfg(target_os = "linux")]
+        if let Some(releases) = &self.config.releases {
+            releases.set_in_use(self.in_use());
+        }
+    }
+
+    /// The releases the nodes run or are to run: each node's program, and its run's until the
+    /// run ended.
+    #[cfg(target_os = "linux")]
+    fn in_use(&self) -> InUse {
+        let mut in_use = InUse::new();
+        for runtime in &self.nodes {
+            let (spec, status) = (runtime.spec.borrow(), runtime.handle.supervisor.status());
+            let running = (!status.phase.is_settled()).then_some(status.program);
+            for program in [Some(spec.program.clone()), running.flatten()] {
+                if let Some(NodeProgram::Release { tag }) = program {
+                    in_use.insert((spec.kind, tag));
+                }
+            }
+        }
+        in_use
     }
 
     async fn save(&self, specs: Vec<NodeSpec>) -> Result<(), NodeError> {
@@ -1721,7 +1811,9 @@ impl Actor {
             // About the node, under the id its log is found by now.
             tracing::info!(node = %next.id, from = %current.id, "the first node takes its network's id");
         }
+        // A release is downloaded and given to the supervisor by the node's next start.
         if next.program != current.program
+            && !matches!(next.program, NodeProgram::Release { .. })
             && let Err(err) = self.nodes[index].handle.set_program().await
         {
             tracing::warn!(node = %next.id, %err, "the new program waits for the next start");

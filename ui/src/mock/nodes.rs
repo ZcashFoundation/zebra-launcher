@@ -22,7 +22,7 @@ use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogCounts,
     LogLine, MAX_NODES, MachineResources, NodeDataDirChoice, NodeDraft, NodeEvent, NodeId,
     NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, NodeUpdate, PeerInfo,
-    STOP_GRACE_SECS, Status, Tick, node_ports,
+    ReleaseInfo, ReleaseState, STOP_GRACE_SECS, Status, Tick, node_ports,
 };
 use leptos::prelude::*;
 
@@ -535,10 +535,8 @@ fn check_offered(
     beta_unavailable: bool,
 ) -> Result<(), String> {
     let channel = match program {
-        NodeProgram::File { .. } => return Ok(()),
-        NodeProgram::Release { .. } => {
-            return Err("Zeal does not download releases yet: pick a file instead".into());
-        }
+        // The mock plays Linux, where releases are downloaded as their node starts.
+        NodeProgram::File { .. } | NodeProgram::Release { .. } => return Ok(()),
         _ if !kind.bundled() => {
             return Err(format!(
                 "Zeal bundles zebrad only: pick a {} program for a {kind} node",
@@ -555,6 +553,56 @@ fn check_offered(
             channel.as_str()
         ))
     }
+}
+
+thread_local! {
+    /// The releases the mock downloaded, by kind and tag.
+    static FETCHED: RefCell<Vec<(NodeKind, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The backend's releases of `kind`: the two newest of each kind, listed until fetched.
+pub fn list_releases(kind: NodeKind) -> Vec<ReleaseInfo> {
+    let tags: [(&str, u64); 2] = match kind {
+        NodeKind::Zebrad => [("v7.3.0", 4), ("v7.2.0", 40)],
+        NodeKind::Zakura => [("v1.9.1", 9), ("v1.9.0", 30)],
+    };
+    let now = (clock::now().duration_since(UNIX_EPOCH)).map_or(0, |since| since.as_secs());
+    let fetched = FETCHED.with_borrow(Clone::clone);
+    let listed = tags.map(|(tag, days)| (tag.to_owned(), now.saturating_sub(days * 86_400)));
+    let extra = (fetched.iter())
+        .filter(|(of, tag)| *of == kind && !tags.iter().any(|(listed, _)| listed == tag))
+        .map(|(_, tag)| (tag.clone(), 0));
+    (listed.into_iter().chain(extra))
+        .map(|(tag, published_at)| ReleaseInfo {
+            kind,
+            in_window: published_at > 0,
+            state: if fetched.contains(&(kind, tag.clone())) {
+                ReleaseState::Verified {
+                    sha256: "0".repeat(64),
+                    commit: None,
+                }
+            } else {
+                ReleaseState::Listed
+            },
+            tag,
+            published_at,
+        })
+        .collect()
+}
+
+/// The backend's download and verification of `kind`'s release `tag`: a `v` tag verifies.
+pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
+    sleep(1_500).await;
+    if !tag.starts_with('v') {
+        return Err(format!("{tag} has no {} release", kind.label()));
+    }
+    FETCHED.with_borrow_mut(|fetched| fetched.push((kind, tag)));
+    Ok(())
+}
+
+/// The backend's refresh of the release lists.
+pub async fn refresh_releases() {
+    sleep(300).await;
 }
 
 /// The file picker for a node's program: the mock picks a zakurad.

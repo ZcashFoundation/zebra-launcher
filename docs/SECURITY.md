@@ -187,12 +187,12 @@ a URL from the manifest.
 
 ## Releases Zeal downloads
 
-Zeal will download Zebra and Zakura releases on Linux, the only system both publish binaries
-for. The download and the checks a release must pass are in place
+Zeal downloads Zebra and Zakura releases on Linux, the only system both publish binaries
+for, and a node runs one only once it passed these checks
 ([`releases.rs`](../crates/launcher-core/src/releases.rs),
-[`releases/verify.rs`](../crates/launcher-core/src/releases/verify.rs)); no node runs a
-downloaded release yet. Every check fails closed: a release that does not verify, or that a
-check cannot decide on, is refused, and there is no switch to skip one.
+[`releases/verify.rs`](../crates/launcher-core/src/releases/verify.rs)). Every check fails
+closed: a release that does not verify, or that a check cannot decide on, is refused, and
+there is no switch to skip one.
 
 1. **The signature over the checksums.**
    - Zebra: `SHA256SUMS` against `SHA256SUMS.sigstore.json` (keyless Sigstore, through
@@ -220,7 +220,9 @@ sha256 must equal the signed one. After it, the program must answer `--version` 
 tag's version, run with the environment its nodes get. Only then is the folder moved to
 `<app data>/programs/<kind>/<tag>/`, with a `verified.json` recording what was checked.
 Anything that fails removes the temporary folder. A release that fails verification is not
-downloaded again while Zeal runs, and is never run.
+downloaded again while Zeal runs, and is never run. Before every start, the program's size
+and sha256 are checked against `verified.json` again: a program changed on disk since is
+not run (the start fails before anything is spawned, "does not match its verification").
 
 The checksums, signatures and bundles are read up to 64 KiB each.
 

@@ -1,2 +1,2 @@
-eb16805b59cbbb44d211df3f55ee08cf7b9e5bf9e2a02ee11274ba104a869ad6  ./zakurad-v1.9.1-linux-aarch64.tar.gz
-eb16805b59cbbb44d211df3f55ee08cf7b9e5bf9e2a02ee11274ba104a869ad6  ./zakurad-v1.9.1-linux-x86_64.tar.gz
+e0a019a5c3921d6484656abc7cfdf846c194f213c108772545e86ddd173dd383  ./zakurad-v1.9.1-linux-aarch64.tar.gz
+e0a019a5c3921d6484656abc7cfdf846c194f213c108772545e86ddd173dd383  ./zakurad-v1.9.1-linux-x86_64.tar.gz
