@@ -115,7 +115,6 @@ fn booked<'a>(
                 .and_then(|slot| book.agents.get(usize::from(slot)))
                 .map(|agent| &**agent),
             implementation: entry.implementation.map(usize::from),
-            version: entry.version,
         })
         .collect()
 }
@@ -128,8 +127,6 @@ struct Seen<'a> {
     newest: u64,
     agent: Option<&'a str>,
     implementation: Option<usize>,
-    /// 0 when unknown.
-    version: u32,
 }
 
 impl<'a> From<&'a (SocketAddr, PeerInfo)> for Seen<'a> {
@@ -141,7 +138,6 @@ impl<'a> From<&'a (SocketAddr, PeerInfo)> for Seen<'a> {
             newest: peer.last_seen.map_or(0, unix),
             agent,
             implementation: agent.map(implementation),
-            version: peer.protocol_version.unwrap_or(0),
         }
     }
 }
@@ -155,7 +151,7 @@ pub(super) fn tally(list: &[(SocketAddr, PeerInfo)], network: Network) -> Tally 
 }
 
 /// A set's [`Tally`]. The set is sorted by address, so an IP's entries are adjacent: its
-/// implementation, version and agent count once, each from its newest entry that has one.
+/// implementation and agent count once, from its newest entry that has one.
 fn count(set: &[Seen], network: Network) -> Tally {
     let port = match network {
         Network::Mainnet => 8233,
@@ -163,7 +159,7 @@ fn count(set: &[Seen], network: Network) -> Tally {
     };
     let add = |count: &mut u32| *count = count.saturating_add(1);
     let (mut counts, mut inbound) = (PeerCounts::default(), 0);
-    let (mut groups, mut versions, mut agents) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let (mut groups, mut agents) = (HashMap::new(), HashMap::new());
     for seen in set {
         add(&mut counts.total);
         add(&mut counts.family[usize::from(seen.addr.is_ipv6())]);
@@ -176,10 +172,9 @@ fn count(set: &[Seen], network: Network) -> Tally {
     }
     counts.inbound = Some(inbound);
     for same in set.chunk_by(|one, other| one.addr.ip() == other.addr.ip()) {
-        let newest = |seen: &&Seen| seen.newest;
         let agent = (same.iter())
             .filter(|seen| seen.implementation.is_some())
-            .max_by_key(newest);
+            .max_by_key(|seen| seen.newest);
         if let Some(seen) = agent {
             let slot = seen
                 .implementation
@@ -188,13 +183,6 @@ fn count(set: &[Seen], network: Network) -> Tally {
             seen.agent
                 .into_iter()
                 .for_each(|agent| add(agents.entry(agent).or_default()));
-        }
-        let version = same
-            .iter()
-            .filter(|seen| seen.version != 0)
-            .max_by_key(newest);
-        if let Some(seen) = version {
-            add(versions.entry(seen.version).or_default());
         }
     }
     let distinct = u32::try_from(groups.len()).unwrap_or(u32::MAX);
@@ -208,11 +196,6 @@ fn count(set: &[Seen], network: Network) -> Tally {
         top,
         other,
     };
-    let (top, other) = largest(versions, 5);
-    counts.versions = top;
-    if other > 0 {
-        counts.versions.push((0, other));
-    }
     let agents = (largest(agents, 5).0.into_iter())
         .map(|(agent, count)| (agent.to_owned(), count))
         .collect();
@@ -273,7 +256,6 @@ mod tests {
         addr: &str,
         inbound: bool,
         agent: Option<&str>,
-        version: u32,
         seen: u64,
     ) -> (SocketAddr, PeerInfo) {
         let addr: SocketAddr = addr.parse().expect("a test address");
@@ -281,7 +263,7 @@ mod tests {
             addr: addr.to_string(),
             inbound,
             user_agent: agent.map(str::to_owned),
-            protocol_version: Some(version),
+            protocol_version: None,
             state: None,
             last_seen: Some(UNIX_EPOCH + Duration::from_secs(seen)),
             ping_secs: None,
@@ -320,7 +302,7 @@ mod tests {
             for _ in 0..nodes {
                 let share = 1 + rng.below(4);
                 let held = pool.iter().filter(|_| rng.below(4) < share);
-                runs.push(run(held.map(|addr| peer(addr, false, None, 0, 0))));
+                runs.push(run(held.map(|addr| peer(addr, false, None, 0))));
             }
             let sets: Vec<BTreeSet<IpAddr>> = (runs.iter())
                 .map(|run| {
@@ -359,14 +341,14 @@ mod tests {
     #[test]
     fn a_set_counts_by_family_direction_port_and_group() {
         let mut peers = vec![
-            peer("198.51.100.9:8233", false, None, 0, 0),
-            peer("198.51.7.1:18233", false, None, 0, 0),
-            peer("203.0.113.5:8233", true, None, 0, 0),
-            peer("[2001:db8:1::1]:8233", false, None, 0, 0),
-            peer("[2001:db8:ffff::2]:8233", true, None, 0, 0),
-            peer("[2001:db9::1]:18233", false, None, 0, 0),
+            peer("198.51.100.9:8233", false, None, 0),
+            peer("198.51.7.1:18233", false, None, 0),
+            peer("203.0.113.5:8233", true, None, 0),
+            peer("[2001:db8:1::1]:8233", false, None, 0),
+            peer("[2001:db8:ffff::2]:8233", true, None, 0),
+            peer("[2001:db9::1]:18233", false, None, 0),
         ];
-        peers.extend((0..10).map(|i| peer(&format!("10.{i}.0.1:8233"), false, None, 0, 0)));
+        peers.extend((0..10).map(|i| peer(&format!("10.{i}.0.1:8233"), false, None, 0)));
         let run = run(peers);
         let list = run.list.as_deref().expect("a good list");
         let (counts, labels, _) = tally(list, Network::Mainnet);
@@ -396,30 +378,20 @@ mod tests {
     }
 
     #[test]
-    fn an_ip_counts_once_in_implementations_versions_and_agents() {
+    fn an_ip_counts_once_in_implementations_and_agents() {
         // One IP with three connections, as zcashd peers may have: its newest entry with an
-        // agent, and its newest with a version, count.
-        let mut peers = vec![
-            peer(
-                "192.0.2.1:8233",
-                false,
-                Some("/MagicBean:6.2.0/"),
-                170_100,
-                30,
-            ),
-            peer("192.0.2.1:40001", true, Some("/Zebra:7.3.0/"), 170_140, 50),
-            peer("192.0.2.1:40002", true, None, 170_120, 60),
-            peer("192.0.2.2:8233", false, Some("/Zakura:1.9.1/"), 170_140, 10),
-            peer("192.0.2.3:8233", false, Some("/Other:1/"), 0, 10),
+        // agent counts.
+        let peers = vec![
+            peer("192.0.2.1:8233", false, Some("/MagicBean:6.2.0/"), 30),
+            peer("192.0.2.1:40001", true, Some("/Zebra:7.3.0/"), 50),
+            peer("192.0.2.1:40002", true, None, 60),
+            peer("192.0.2.2:8233", false, Some("/Zakura:1.9.1/"), 10),
+            peer("192.0.2.3:8233", false, Some("/Other:1/"), 10),
         ];
-        let run_of = |peers: &Vec<_>| run(peers.clone());
-        let (counts, _, agents) = tally(
-            run_of(&peers).list.as_deref().expect("a list"),
-            Network::Mainnet,
-        );
+        let run = run(peers);
+        let (counts, _, agents) = tally(run.list.as_deref().expect("a list"), Network::Mainnet);
         assert_eq!(counts.total, 5);
         assert_eq!(counts.implementations, [1, 1, 0, 1]);
-        assert_eq!(counts.versions, [(170_120, 1), (170_140, 1)]);
         let agent = |name: &str| (name.to_owned(), 1);
         assert_eq!(
             agents,
@@ -429,20 +401,6 @@ mod tests {
                 agent("/Zebra:7.3.0/")
             ]
         );
-
-        // Five versions at most, the rest as version 0.
-        peers.extend(
-            (0..6).map(|i| peer(&format!("192.0.2.{}:8233", 10 + i), false, None, 1 + i, 0)),
-        );
-        let counts = tally(
-            run_of(&peers).list.as_deref().expect("a list"),
-            Network::Mainnet,
-        )
-        .0;
-        assert_eq!(
-            counts.versions,
-            [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (0, 3)]
-        );
     }
 
     #[test]
@@ -450,7 +408,7 @@ mod tests {
         use launcher_types::RpcProblemKind;
 
         // A list that left 2 entries out and was cut, then went stale; and a node not watched.
-        let mut stale = run([peer("192.0.2.1:8233", true, None, 0, 0)]);
+        let mut stale = run([peer("192.0.2.1:8233", true, None, 0)]);
         (stale.dropped, stale.truncated) = (2, true);
         (0..crate::peers::STALE_AFTER).for_each(|_| stale.failed(RpcProblemKind::Timeout));
         let id = |name: &str| NodeId::new(name).expect("an id");
@@ -494,7 +452,7 @@ mod tests {
         // IP with 1,000 failed inbound entries of distinct agents.
         let mut entries = vec![
             json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected",
-                   "last_response": time - 5, "subver": "/Zebra:7.3.0/", "version": 170_140}),
+                   "last_response": time - 5, "subver": "/Zebra:7.3.0/"}),
             json!({"address": "192.0.2.1", "port": 40_001, "connection_state": "failed",
                    "inbound": true, "last_response": time - 900, "subver": "/MagicBean:6.10.0/"}),
             json!({"address": "192.0.2.2", "port": 8233, "connection_state": "never_connected"}),
@@ -502,7 +460,7 @@ mod tests {
         entries.extend((1..=1_000u32).map(|port| {
             json!({"address": "198.51.100.9", "port": port, "connection_state": "failed",
                    "inbound": true, "last_response": time - 10_000 + port,
-                   "subver": format!("/Zakura:{port}/"), "version": 170_100})
+                   "subver": format!("/Zakura:{port}/")})
         }));
         let mut full = RunPeers::new(1, 1);
         full.took_book(answer(entries), AT);
@@ -549,11 +507,10 @@ mod tests {
         states[BookState::Failed as usize] = [0, 1_001];
         assert_eq!(all.nodes[0].book, Some(BookCounts { at: AT, states }));
         assert_eq!(all.nodes[1].book, None, "the gossiped set has no states");
-        // Each IP counts once, by its newest entry with an agent or a version.
+        // Each IP counts once, by its newest entry with an agent.
         let counts = &all.nodes[0].counts;
         assert_eq!((counts.total, counts.inbound), (1_003, Some(1_001)));
         assert_eq!(counts.implementations, [1, 1, 0, 0]);
-        assert_eq!(counts.versions, [(170_100, 1), (170_140, 1)]);
         let agent = |name: &str| (name.to_owned(), 1);
         let agents = [agent("/Zakura:1000/"), agent("/Zebra:7.3.0/")];
         assert_eq!(all.detail.agents[0], agents);

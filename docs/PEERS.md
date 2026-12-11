@@ -56,9 +56,8 @@ starts the fetches that are due ([Address books](#address-books)). Its answer is
   inbound entry's port is the remote's, so it is not counted there. Groups are an IPv4
   address's /16 and an IPv6 address's /32: how many, the 10 largest and the rest.
   Implementations (Zebra, Zakura, zcashd as `MagicBean`, other: the user agent's prefix, as
-  zebrad's own metrics tell them apart) and protocol versions (the 5 most common and the rest)
-  count each IP once, from its newest entry that has an agent or a version, so a peer with
-  several connections counts once.
+  zebrad's own metrics tell them apart) count each IP once, from its newest entry that has an
+  agent, so a peer with several connections counts once. Protocol versions are not counted.
 - **Desktop detail.** The largest groups' prefixes and each node's 5 most common user agents.
 
 A node with no list (before its run's first good poll, or after three failed polls in a row)
@@ -97,8 +96,8 @@ Headless and the website never read a book.
 ### The full book
 
 Every entry zebrad keeps, at most 5,000. Zeal reads each entry's address, state, `inbound`
-flag, times (`last_response`, `untrusted_last_seen`, `last_attempt`, `last_failure`), user
-agent and protocol version; `time`, `services`, `network` and `source` are not read. The
+flag, times (`last_response`, `untrusted_last_seen`, `last_attempt`, `last_failure`) and user
+agent; `time`, `services`, `network`, `source` and `version` are not read. The
 states, as `BookState` names them:
 
 - **live** and **stale**: zebrad's `connected`, a handshake that succeeded with nothing failed
@@ -120,8 +119,8 @@ advertised, as a new entry that is not inbound, so inbound counts are lower boun
 handshake, and is untrusted.
 
 A report counts each full book by state and direction (`BookCounts`), and can keep one state:
-an IP is in a node's set when any of its entries is in that state. Implementations, versions
-and agents count each IP once, from its entry in the set with the newest `last_response`, so an
+an IP is in a node's set when any of its entries is in that state. Implementations and agents
+count each IP once, from its entry in the set with the newest `last_response`, so an
 IP with thousands of inbound entries counts once. Its agent is the one the IP keeps (below),
 whichever of its entries the state keeps.
 
@@ -167,4 +166,4 @@ kept, and the last poll's failure are kept with the counts. A connection state o
 A book is checked the same way, up to 5,000 entries. Its agents are mapped to printable ASCII
 first, and each IP keeps one, from its entry with the newest `last_response`. A book keeps at
 most 256 distinct agents: an IP whose agent finds no room is counted as dropped, but its
-entries keep the implementation and version read from it.
+entries keep the implementation read from it.

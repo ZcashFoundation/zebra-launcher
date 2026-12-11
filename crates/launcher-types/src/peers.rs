@@ -124,9 +124,6 @@ pub struct PeerCounts {
     pub groups: Groups,
     /// Its IPs with a user agent by implementation: Zebra, Zakura, zcashd (`MagicBean`), other.
     pub implementations: [u32; 4],
-    /// Its IPs with a protocol version, `(version, IPs)`: the 5 most common, then the rest as
-    /// version 0.
-    pub versions: Vec<(u32, u32)>,
 }
 
 /// A set's entries by group: an IPv4 address's /16, an IPv6 address's /32.
@@ -396,7 +393,6 @@ mod tests {
                 other: 0,
             },
             implementations: [1, 1, 0, 1],
-            versions: vec![(170_140, 2), (0, 1)],
         };
         let report = PeersReport {
             at: T0,

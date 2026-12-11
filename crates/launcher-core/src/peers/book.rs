@@ -1,5 +1,5 @@
 //! A node's address book as `getnodeaddresses` lists it (docs/PEERS.md): with `verbose`, every
-//! entry with its state, direction, times, agent and version; without, the addresses it
+//! entry with its state, direction, times and agent; without, the addresses it
 //! gossips. Read once per fetch into compact entries sorted by address, with one agent per IP,
 //! and kept in PeerWatch's memory only. `Debug` prints counts only.
 
@@ -28,8 +28,6 @@ pub(super) struct BookEntry {
     /// `last_response`, `untrusted_last_seen`, `last_attempt` and `last_failure`, in Unix
     /// seconds: 0 for none.
     pub(super) times: [u32; 4],
-    /// 0 when unknown.
-    pub(super) version: u32,
     /// Its agent's implementation (`PeerCounts::implementations`), kept when the agent is not.
     pub(super) implementation: Option<u8>,
     /// Its IP's one agent in [`Book::agents`], on each of the IP's entries, so a state that
@@ -101,7 +99,6 @@ impl Book {
                 state: state(entry.connection_state.as_deref(), times[0], at),
                 inbound: entry.inbound,
                 times,
-                version: entry.version,
                 implementation,
                 agent: None,
             };
@@ -198,7 +195,7 @@ mod tests {
             answer(vec![
                 json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected",
                        "last_response": at(119), "untrusted_last_seen": at(500),
-                       "last_attempt": at(-3_600), "last_failure": at(7), "version": 170_140}),
+                       "last_attempt": at(-3_600), "last_failure": at(7)}),
                 json!({"address": "192.0.2.2", "port": 8233, "connection_state": "connected",
                        "last_response": at(120)}),
                 json!({"address": "192.0.2.3", "port": 51_734, "connection_state": "failed",
@@ -240,7 +237,6 @@ mod tests {
         assert_eq!(found, want);
         let first = book.entries[0];
         assert_eq!(first.times, [at(119), at(500), FUTURE, at(7)]);
-        assert_eq!(first.version, 170_140);
         assert_eq!(book.entries[6].times[0], at(-599));
 
         let counts = book.counts().expect("a full book");
@@ -259,7 +255,7 @@ mod tests {
             .map(|port| {
                 json!({"address": "198.51.100.9", "port": port, "connection_state": "failed",
                        "inbound": true, "last_response": at(i64::from(10_000 - port)),
-                       "subver": format!("/Zakura:{port}/"), "version": 170_100})
+                       "subver": format!("/Zakura:{port}/")})
             })
             .collect();
         entries.extend((0..256u32).map(|i| {
@@ -270,7 +266,7 @@ mod tests {
             };
             let agent = format!("{agent}{i}\u{202E}");
             json!({"address": format!("203.0.{}.{}", i / 256, i % 256), "port": 8233,
-                   "connection_state": "connected", "subver": agent, "version": 170_140 + i})
+                   "connection_state": "connected", "subver": agent})
         }));
         let book = Book::read(answer(entries), AT, true);
 
@@ -287,13 +283,10 @@ mod tests {
         assert!(one_ip.iter().all(|entry| entry.implementation == Some(1)));
 
         // The 257th distinct agent is not kept but counted; its entry keeps its
-        // implementation and version.
+        // implementation.
         assert_eq!(book.dropped, 1);
         let last = book.entries.last().expect("entries");
-        assert_eq!(
-            (last.agent, last.implementation, last.version),
-            (None, Some(2), 170_395)
-        );
+        assert_eq!((last.agent, last.implementation), (None, Some(2)));
     }
 
     #[test]

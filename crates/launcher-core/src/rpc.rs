@@ -288,7 +288,7 @@ impl fmt::Debug for Peer {
 }
 
 /// One `getnodeaddresses` entry. Zeal reads the address and port of a default entry, and the
-/// rest of a verbose one; `time`, `services`, `network` and `source` are not read. zebrad leaves
+/// rest of a verbose one; `time`, `services`, `network`, `source` and `version` are not read. zebrad leaves
 /// out the fields it does not know, and they decode as zero or empty. `Debug` prints neither the
 /// address nor the user agent.
 #[derive(Clone, Default, PartialEq, Deserialize)]
@@ -318,9 +318,6 @@ pub struct NodeAddress {
     /// The user agent of the peer's last handshake; empty when unknown.
     #[serde(default)]
     pub subver: String,
-    /// The protocol version of the peer's last handshake; 0 when unknown.
-    #[serde(default)]
-    pub version: u32,
 }
 
 impl fmt::Debug for NodeAddress {
@@ -1186,7 +1183,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A verbose entry gives its state, direction, times, agent and version, and a default one
+    /// A verbose entry gives its state, direction, times and agent, and a default one
     /// its address and port; the fields Zeal does not read are skipped.
     #[test]
     fn book_entries_decode_in_both_shapes() {
@@ -1212,7 +1209,6 @@ pub(crate) mod tests {
             last_attempt: 1_765_396_000,
             last_failure: 1_765_400_190,
             subver: "/MagicBean:6.10.0/".into(),
-            version: 170_140,
         };
         let default = NodeAddress {
             address: "2001:db8::5".into(),
