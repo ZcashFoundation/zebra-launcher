@@ -680,7 +680,7 @@ pub async fn check_program(kind: NodeKind, path: String) -> Result<String, Strin
     }
 }
 
-/// The backend's check of a draft's own ports (`check_ports`), short of probing them: one for
+/// The backend's check of a draft's or an edit's ports (`check_ports`), short of probing them: one for
 /// each role the kind listens on, none 0, none twice and none another node's.
 fn check_ports(
     kind: NodeKind,
@@ -830,6 +830,10 @@ pub async fn update_node(node: &NodeId, update: NodeUpdate) -> Result<NodeInfo, 
             let ids: Vec<NodeId> = others.iter().map(|other| other.id.clone()).collect();
             next.id = NodeId::suggest(current.kind, network, &ids);
         }
+    }
+    if let Some(ports) = &update.ports {
+        check_ports(current.kind, next.network, ports, &others)?;
+        next.ports = ports.clone();
     }
     if is_main(node) {
         mock().info.set(next.clone());

@@ -1,6 +1,7 @@
-//! Where a node's program comes from, as the add-node dialog picks it (docs/MULTI-NODE.md): a
-//! bundled Zebra channel, a release that Zeal downloads and verifies (Linux only), or a file
-//! the user picks, which the backend runs with `--version` before a node takes it.
+//! Where a node's program comes from, as the add-node dialog and Node settings pick it
+//! (docs/MULTI-NODE.md): a bundled Zebra channel, a release that Zeal downloads and verifies
+//! (Linux only), or a file the user picks, which the backend runs with `--version` before a
+//! node takes it.
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -66,6 +67,8 @@ pub struct ProgramChoice {
     /// The release's tag, picked in the list or typed.
     tag: RwSignal<String>,
     file: RwSignal<Option<String>>,
+    /// The file the node runs already, which needs no new check.
+    kept: RwSignal<Option<String>>,
     /// What the check of `file` said: its version, or why it is refused; `None` while it runs.
     check: RwSignal<Option<Result<String, String>>>,
     /// The kind's releases, newest first, as the backend lists them.
@@ -79,6 +82,7 @@ impl ProgramChoice {
             channel: RwSignal::new(ZebradChannel::Stable),
             tag: RwSignal::new(String::new()),
             file: RwSignal::new(None),
+            kept: RwSignal::new(None),
             check: RwSignal::new(None),
             releases: RwSignal::new(Vec::new()),
         }
@@ -87,10 +91,7 @@ impl ProgramChoice {
     /// Starts over for a new node of `kind`: Stable for Zebra; for Zakura the newest release on
     /// Linux (picked once the list comes), a file elsewhere.
     pub fn start_over(&self, kind: NodeKind) {
-        self.channel.set(ZebradChannel::Stable);
-        self.tag.set(String::new());
-        self.file.set(None);
-        self.check.set(None);
+        self.show(&NodeProgram::Bundled);
         self.releases.set(Vec::new());
         self.source.set(if kind.bundled() {
             Source::Bundled
@@ -99,6 +100,22 @@ impl ProgramChoice {
         } else {
             Source::File
         });
+    }
+
+    /// Shows `program`, the one a node runs, with nothing else picked.
+    pub fn show(&self, program: &NodeProgram) {
+        let (source, tag, file) = match program {
+            NodeProgram::Release { tag } => (Source::Release, tag.clone(), None),
+            NodeProgram::File { path } => (Source::File, String::new(), Some(path.clone())),
+            _ => (Source::Bundled, String::new(), None),
+        };
+        self.source.set(source);
+        self.channel
+            .set(program.channel().unwrap_or(ZebradChannel::Stable));
+        self.tag.set(tag);
+        self.kept.set(file.clone());
+        self.file.set(file);
+        self.check.set(None);
     }
 
     /// The program picked for a node of `kind`, or what is still missing, as a sentence.
@@ -122,6 +139,9 @@ impl ProgramChoice {
                 }
             }
             Source::File => match (self.file.get(), self.check.get()) {
+                (Some(path), _) if self.kept.get().as_ref() == Some(&path) => {
+                    Ok(NodeProgram::File { path })
+                }
                 (None, _) => Err(format!("Choose the {} file.", kind.program())),
                 (Some(_), None) => Err("Checking the file…".to_owned()),
                 (Some(_), Some(Err(_))) => Err("Choose another file.".to_owned()),
@@ -323,6 +343,9 @@ pub fn ProgramPicker(
         let program = kind.get().program();
         match (choice.file.get(), choice.check.get()) {
             (None, _) => None,
+            (file, None) if file == choice.kept.get() => Some(view! {
+                <p class="muted form-note">"The node runs this file. Unverified: picked by you."</p>
+            }.into_any()),
             (Some(_), None) => Some(view! { <p class="muted form-note">"Checking it with --version…"</p> }.into_any()),
             (Some(_), Some(Ok(version))) => Some(view! {
                 <p class="muted form-note">

@@ -157,8 +157,11 @@ hidden.
   backend's rules: at most eight nodes, and a name, ports and data folder no other node has. Its data folder shows the free space there
   (212.4 GB in the launcher's data folder, with the low-space warning on Mainnet), and its
   Change… picks `/mnt/storage/zebra` (1,834.5 GB free). A node's Node settings tab renames it,
-  turns its start at launch on or off and removes it, keeping or deleting its data (the last
-  node cannot be removed). The mock's own zebrad, the first node, can be removed too, after
+  turns its start at launch on or off, edits its program (the same picker, showing the one it
+  runs) and its ports (checked as the backend does, short of probing: another node's port is
+  refused under the ports, as a refused file is under the program), and offers "Restart now"
+  after such a change while the node runs; it removes the node, keeping or deleting its data
+  (the last node cannot be removed). The mock's own zebrad, the first node, can be removed too, after
   which a Testnet node may be first while the window stays on the network shown; with
   `?stale` its removal is refused while the zebrad from an earlier run is still there.
   `?herd&leftover` makes a removal that deletes the data leave the node's folder (or the first

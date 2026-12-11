@@ -185,7 +185,7 @@ pub fn ZebradChannelPicker(
                     .collect_view()}
             </div>
             <p class="muted form-note">
-                "The channel and its database stay with this node; use a separate node to try another channel."
+                "A newer zebrad may upgrade the node's database for good: try another channel on a separate node."
             </p>
         </div>
     }

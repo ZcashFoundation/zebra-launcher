@@ -133,7 +133,8 @@ struct UpdateNodeArgs<'a> {
     update: &'a NodeUpdate,
 }
 
-/// Changes a node's name, start at launch, stop grace period or network, and returns it.
+/// Changes a node's name, start at launch, stop grace period, network, ports or program, and
+/// returns it. New ports and a new program take effect at the node's next start.
 pub async fn update_node(node: &NodeId, update: NodeUpdate) -> ApiResult<NodeInfo> {
     if !is_tauri() {
         return Ok(wire(

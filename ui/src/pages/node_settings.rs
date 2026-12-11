@@ -1,23 +1,24 @@
 //! A node's own settings, a tab of the node header when Zeal runs several nodes: its name,
-//! whether it starts when Zeal opens, and removing it, keeping or deleting its data. (With one
-//! node, Settings holds what it has; a single node cannot be removed.) Its folder and ports
-//! are shown, not edited, for now.
+//! whether it starts when Zeal opens, its program and ports, which it takes at its next start
+//! ("Restart now" while it runs), and removing it, keeping or deleting its data. (With one
+//! node, Settings holds its name and start; a single node cannot be removed.)
 
-use launcher_types::{NodeInfo, NodeKind, NodeUpdate};
+use launcher_types::{NodeInfo, NodeKind, NodePort, NodeProgram, NodeUpdate, Status};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api,
     app::{AppState, Tab},
     components::{
-        add_node::ports_line,
         outcome_note::OutcomeNote,
+        ports_editor::{PortsEditor, ports_problem},
+        program_picker::{ProgramChoice, ProgramPicker},
         rows::Rows,
         transient::Transient,
         typed_confirm::TypedConfirm,
-        zebrad_channel::{ZebradChannelChip, channel_warning},
     },
     format::state_dir,
+    node_state::NodeState,
     pages::settings::DELETE_WORD,
 };
 
@@ -26,6 +27,8 @@ use crate::{
 struct Fields {
     name: String,
     autostart: bool,
+    ports: Vec<NodePort>,
+    program: NodeProgram,
 }
 
 impl Fields {
@@ -33,6 +36,8 @@ impl Fields {
         Self {
             name: info.name.clone(),
             autostart: info.autostart,
+            ports: info.ports.clone(),
+            program: info.program.clone(),
         }
     }
 
@@ -43,10 +48,40 @@ impl Fields {
         let update = NodeUpdate {
             name: (name != stored.name).then(|| name.to_owned()),
             autostart: (self.autostart != stored.autostart).then_some(self.autostart),
+            ports: (self.ports != stored.ports).then(|| self.ports.clone()),
+            program: (self.program != stored.program).then(|| self.program.clone()),
             ..NodeUpdate::default()
         };
         (update != NodeUpdate::default()).then_some(update)
     }
+}
+
+/// A field that a refused save can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Ports,
+    Program,
+}
+
+/// The field a refusal of `update` goes under: the ports when it names one of them, as the
+/// backend's port checks do ("the RPC port 8232 is in use by another program"), the program
+/// when nothing else sent can be refused; `None` for the form's own note.
+fn refused_field(update: &NodeUpdate, error: &str) -> Option<Field> {
+    let mut ports = update.ports.iter().flatten();
+    if ports.any(|port| error.contains(&format!("{} port", port.role.label()))) {
+        return Some(Field::Ports);
+    }
+    (update.program.is_some() && update.ports.is_none() && update.name.is_none())
+        .then_some(Field::Program)
+}
+
+/// Whether to offer "Restart now" after `update` was saved during run `saved_in` of a node now
+/// in `status`: it changed what the node reads as it starts, its ports or program, and that run
+/// goes on, or will without the user.
+fn offers_restart(update: &NodeUpdate, saved_in: u64, status: &Status) -> bool {
+    (update.ports.is_some() || update.program.is_some())
+        && status.phase.is_active()
+        && status.run == saved_in
 }
 
 /// Why the name cannot be saved, if it cannot: empty, too long, or another node's.
@@ -97,29 +132,44 @@ enum Keep {
 pub fn NodeSettings() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
+    let kind = Memo::new(move |_| node().info.with(|info| info.kind));
+    // Only the browser mock honors this URL scenario; Tauri always uses the version pins.
+    let beta_unavailable = !crate::tauri::is_tauri() && crate::mock::force_beta_unavailable();
     let fields = RwSignal::new(None::<Fields>);
+    let choice = ProgramChoice::new();
     let saving = RwSignal::new(false);
+    let restarting = RwSignal::new(false);
     let outcome = Transient::<Result<String, String>>::new();
+    // The last save refused under a field: what it sent, the field and why.
+    let refused = RwSignal::new(None::<(NodeUpdate, Field, String)>);
+    // The last save: the node, what it sent and the run it was made during.
+    let saved = RwSignal::new(None::<(NodeState, NodeUpdate, u64)>);
+    // The form as edited, with the program picked, or what the program still needs.
+    let edited = move || {
+        let program = choice.program(kind.get());
+        (fields.get()).map(|fields| program.map(|program| Fields { program, ..fields }))
+    };
+    let show = move |form: Fields| {
+        choice.show(&form.program);
+        fields.set(Some(form));
+    };
     // The form follows the node: another node picked, or a change saved elsewhere while the
     // form is not edited.
-    Effect::new(
-        move |previous: Option<(crate::node_state::NodeState, Fields)>| {
-            let node = node();
-            let stored = node.info.with(Fields::of);
-            let untouched = match &previous {
-                Some((before, before_stored)) => {
-                    *before != node
-                        || fields.with_untracked(|fields| fields.as_ref() == Some(before_stored))
-                }
-                None => true,
-            };
-            if untouched {
-                fields.set(Some(stored.clone()));
-                outcome.clear();
+    Effect::new(move |previous: Option<(NodeState, Fields)>| {
+        let node = node();
+        let stored = node.info.with(Fields::of);
+        let untouched = match &previous {
+            Some((before, before_stored)) => {
+                *before != node || untrack(edited) == Some(Ok(before_stored.clone()))
             }
-            (node, stored)
-        },
-    );
+            None => true,
+        };
+        if untouched {
+            show(stored.clone());
+            outcome.clear();
+        }
+        (node, stored)
+    });
     let others = move || {
         let current = node();
         state.nodes.with(|nodes| {
@@ -137,13 +187,15 @@ pub fn NodeSettings() -> impl IntoView {
                 .and_then(|fields| name_problem(&fields.name, &others()))
         })
     };
+    let bad_ports = move || fields.with(|f| f.as_ref().and_then(|f| ports_problem(&f.ports)));
+    let program_problem = move || choice.program(kind.get()).err();
     let update = move || {
-        let stored = node().info.get();
-        fields.with(|fields| fields.as_ref().and_then(|fields| fields.update(&stored)))
+        let fields = edited()?.ok()?;
+        node().info.with(|stored| fields.update(stored))
     };
     let save = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
-        if saving.get_untracked() || untrack(problem).is_some() {
+        if saving.get_untracked() || untrack(problem).is_some() || untrack(bad_ports).is_some() {
             return;
         }
         let Some(change) = untrack(update) else {
@@ -151,27 +203,78 @@ pub fn NodeSettings() -> impl IntoView {
         };
         let target = state.node_untracked();
         let name = target.info.with_untracked(|info| info.name.clone());
+        let run = target.status.with_untracked(|status| status.run);
         saving.set(true);
         outcome.clear();
         spawn_local(async move {
-            let result = api::update_node(&target.id(), change).await;
-            let (form, note) = after_save(
+            let result = api::update_node(&target.id(), change.clone()).await;
+            let shown = state.node_untracked();
+            let (form, mut note) = after_save(
                 &target,
-                &state.node_untracked(),
+                &shown,
                 &name,
                 result.as_ref().map_err(ToString::to_string),
             );
             if let Some(form) = form {
-                fields.set(Some(form));
+                show(form);
             }
-            if let Ok(info) = result {
-                target.info.set(info);
-                state.refresh_nodes();
+            match result {
+                Ok(info) => {
+                    saved.set(Some((target, change, run)));
+                    target.info.set(info);
+                    state.refresh_nodes();
+                }
+                Err(error) => {
+                    if let Some(field) =
+                        refused_field(&change, &error.0).filter(|_| target == shown)
+                    {
+                        refused.set(Some((change, field, error.0)));
+                        note = None;
+                    }
+                }
             }
             if let Some(note) = note {
                 outcome.report(note);
             }
             saving.set(false);
+        });
+    };
+    // Why the save was refused, under `field`, while the form would send the same again.
+    let refusal = move |field: Field| {
+        move || {
+            let sending = update();
+            refused.with(|refused| {
+                (refused.as_ref())
+                    .filter(|(sent, at, _)| *at == field && sending.as_ref() == Some(sent))
+                    .map(|(_, _, why)| view! { <p class="error">{format!("Could not save: {why}")}</p> })
+            })
+        }
+    };
+    // What the node takes when it starts again, while the run that read the old values goes on.
+    let restart_due = move || {
+        saved.with(|saved| {
+            let (target, sent, run) = saved.as_ref()?;
+            (*target == node()
+                && target
+                    .status
+                    .with(|status| offers_restart(sent, *run, status)))
+            .then(|| match (sent.program.is_some(), sent.ports.is_some()) {
+                (true, true) => "program and ports",
+                (true, false) => "program",
+                (false, _) => "ports",
+            })
+        })
+    };
+    let restart_now = move |_| {
+        let target = state.node_untracked();
+        let name = target.info.with_untracked(|info| info.name.clone());
+        restarting.set(true);
+        outcome.clear();
+        spawn_local(async move {
+            if let Err(error) = target.restart().await {
+                outcome.report(Err(format!("Could not restart {name}: {error}")));
+            }
+            restarting.set(false);
         });
     };
 
@@ -220,50 +323,65 @@ pub fn NodeSettings() -> impl IntoView {
                         />
                         "Start this node when Zeal opens"
                     </label>
-                    <div class="buttons">
-                        <button
-                            type="button"
-                            disabled=move || saving.get() || update().is_none()
-                            on:click=move |_| {
-                                fields.set(Some(node().info.with_untracked(Fields::of)));
-                                outcome.clear();
-                            }
-                        >
-                            "Revert"
-                        </button>
-                        <button
-                            type="submit"
-                            class="primary"
-                            disabled=move || saving.get() || update().is_none() || problem().is_some()
-                        >
-                            {move || if saving.get() { "Saving…" } else { "Save" }}
-                        </button>
-                        <OutcomeNote outcome=outcome.signal() />
-                    </div>
                 </fieldset>
-                {move || {
-                    let info = node().info.get();
-                    info.program.channel().filter(|_| info.kind == NodeKind::Zebrad).map(|channel| {
-                        view! {
-                            <fieldset>
-                                <legend>"Zebra program"</legend>
-                                <Rows rows=vec![
-                                    ("Channel", view! { <ZebradChannelChip channel /> }.into_any()),
-                                    ("Version", view! { <code>{channel.version()}</code> }.into_any()),
-                                    ("Commit", view! { <code>{channel.short_commit()}</code> }.into_any()),
-                                    ("Build date", channel.date().into_any()),
-                                ] />
-                                <p class="muted">
-                                    "The channel and bundled zebrad version are fixed for this node. Add a separate node to use another channel."
-                                </p>
-                                {channel_warning(channel)
-                                    .map(|warning| view! { <div class="banner banner-warn">{warning}</div> })}
-                            </fieldset>
-                        }
-                    })
-                }}
                 <fieldset>
-                    <legend>"Files and ports"</legend>
+                    <legend>"Program"</legend>
+                    <ProgramPicker choice kind beta_unavailable />
+                    {refusal(Field::Program)}
+                </fieldset>
+                <fieldset>
+                    <legend>"Ports"</legend>
+                    <PortsEditor
+                        ports=Signal::derive(move || {
+                            fields.with(|f| f.as_ref().map(|f| f.ports.clone()).unwrap_or_default())
+                        })
+                        on_change=Callback::new(move |ports| {
+                            fields.update(|f| {
+                                if let Some(f) = f {
+                                    f.ports = ports;
+                                }
+                            });
+                            outcome.clear();
+                        })
+                    />
+                    <p class="muted form-note">
+                        "Checked as you save: a port another node or program holds is refused."
+                    </p>
+                    {refusal(Field::Ports)}
+                </fieldset>
+                <div class="buttons">
+                    <button
+                        type="button"
+                        disabled=move || saving.get() || (update().is_none() && program_problem().is_none())
+                        on:click=move |_| {
+                            show(node().info.with_untracked(Fields::of));
+                            outcome.clear();
+                        }
+                    >
+                        "Revert"
+                    </button>
+                    <button
+                        type="submit"
+                        class="primary"
+                        disabled=move || {
+                            saving.get() || update().is_none() || problem().is_some() || bad_ports().is_some()
+                        }
+                        title=move || program_problem().unwrap_or_default()
+                    >
+                        {move || if saving.get() { "Saving…" } else { "Save" }}
+                    </button>
+                    <OutcomeNote outcome=outcome.signal() />
+                </div>
+                {move || restart_due().map(|what| view! {
+                    <div class="banner" role="status">
+                        {format!("The node takes its new {what} when it starts again. ")}
+                        <button type="button" disabled=move || restarting.get() on:click=restart_now>
+                            "Restart now"
+                        </button>
+                    </div>
+                })}
+                <fieldset>
+                    <legend>"Files"</legend>
                     <Rows rows=vec![
                         ("Id", (move || node().info.with(|info| info.id.to_string())).into_any()),
                         (
@@ -271,10 +389,9 @@ pub fn NodeSettings() -> impl IntoView {
                             (move || view! { <code>{node().info.with(|info| info.data_dir.clone())}</code> })
                                 .into_any(),
                         ),
-                        ("Ports", (move || node().info.with(|info| ports_line(&info.ports))).into_any()),
                     ] />
                     {move || {
-                        (node().info.with(|info| info.kind) == NodeKind::Zebrad)
+                        (kind.get() == NodeKind::Zebrad)
                             .then(|| view! { <p class="muted">"zebrad's own settings are on the Configure tab."</p> })
                     }}
                 </fieldset>
@@ -452,7 +569,7 @@ fn RemoveNode() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::{Network, NodeId, NodeKind, NodeProgram};
+    use launcher_types::{ExitClass, Network, NodeId, NodeKind, Phase};
 
     use super::*;
 
@@ -484,17 +601,123 @@ mod tests {
             None,
             "a padded name is the same name"
         );
+        let mut ports = stored.ports.clone();
+        ports[1].port = 28_232;
+        let release = NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        };
         let edited = Fields {
             name: "Test bench".into(),
             autostart: false,
+            ports: ports.clone(),
+            program: release.clone(),
         };
         assert_eq!(
             edited.update(&stored),
             Some(NodeUpdate {
                 name: Some("Test bench".into()),
                 autostart: Some(false),
+                ports: Some(ports.clone()),
+                program: Some(release.clone()),
                 ..NodeUpdate::default()
             })
+        );
+        let ports_only = Fields {
+            ports: ports.clone(),
+            ..Fields::of(&stored)
+        };
+        assert_eq!(
+            ports_only.update(&stored),
+            Some(NodeUpdate {
+                ports: Some(ports),
+                ..NodeUpdate::default()
+            }),
+            "the program it runs is not sent again"
+        );
+        let program_only = Fields {
+            program: release.clone(),
+            ..Fields::of(&stored)
+        };
+        assert_eq!(
+            program_only.update(&stored),
+            Some(NodeUpdate {
+                program: Some(release),
+                ..NodeUpdate::default()
+            }),
+            "nor the ports it has"
+        );
+    }
+
+    #[test]
+    fn restart_is_offered_while_the_run_that_read_the_old_values_goes_on() {
+        let ports = NodeUpdate {
+            ports: Some(info().ports),
+            ..NodeUpdate::default()
+        };
+        let program = NodeUpdate {
+            program: Some(NodeProgram::BundledBeta),
+            ..NodeUpdate::default()
+        };
+        let name = NodeUpdate {
+            name: Some("Test bench".into()),
+            autostart: Some(false),
+            ..NodeUpdate::default()
+        };
+        let status = |phase, run| Status {
+            phase,
+            run,
+            ..Status::default()
+        };
+        let running = status(Phase::Running, 3);
+        assert!(offers_restart(&ports, 3, &running));
+        assert!(offers_restart(&program, 3, &status(Phase::Starting, 3)));
+        assert!(
+            !offers_restart(&name, 3, &running),
+            "neither is read as the node starts"
+        );
+        for settled in [
+            Phase::Stopped,
+            Phase::Failed {
+                class: ExitClass::Crash,
+            },
+        ] {
+            assert!(
+                !offers_restart(&ports, 3, &status(settled, 3)),
+                "the next start takes them"
+            );
+        }
+        assert!(
+            !offers_restart(&ports, 3, &status(Phase::Running, 4)),
+            "a later run took them already"
+        );
+    }
+
+    #[test]
+    fn a_refused_port_or_program_is_named_under_its_field() {
+        let mut ports = info().ports;
+        ports[1].port = 9_999;
+        let ports_and_name = NodeUpdate {
+            name: Some("Test bench".into()),
+            ports: Some(ports),
+            ..NodeUpdate::default()
+        };
+        let in_use = "the RPC port 9999 is in use by another program";
+        assert_eq!(refused_field(&ports_and_name, in_use), Some(Field::Ports));
+        assert_eq!(
+            refused_field(&ports_and_name, "another node is called \"Test bench\""),
+            None,
+            "the form's own note says the rest"
+        );
+        let program = NodeUpdate {
+            program: Some(NodeProgram::File {
+                path: "/opt/zebrad".into(),
+            }),
+            autostart: Some(false),
+            ..NodeUpdate::default()
+        };
+        assert_eq!(
+            refused_field(&program, "this is zakurad, not zebrad"),
+            Some(Field::Program)
         );
     }
 
@@ -518,13 +741,7 @@ mod tests {
         let name = "Zebra · Testnet";
         assert_eq!(
             after_save(&a, &a, name, Ok(&saved)),
-            (
-                Some(Fields {
-                    name: "Test bench".into(),
-                    autostart: false,
-                }),
-                Some(Ok("Saved.".into()))
-            )
+            (Some(Fields::of(&saved)), Some(Ok("Saved.".into())))
         );
         assert_eq!(
             after_save(&a, &a, name, Err("disk full".into())),

@@ -298,6 +298,7 @@ edited, and an edit undone before the node restarts. The node takes them at
 its next start. Zeal writes them into its `zebrad.toml` at once while it is stopped or failed
 and nothing starts it, as for a new network; otherwise its next spawn, a crash restart's
 included, writes them and checks and records the ports from the same reading of the node.
+Node settings edits them, a field per role, and offers "Restart now" while the node runs.
 
 ### Data and disk
 
@@ -479,8 +480,9 @@ Settings → Nodes.
      entry point to the dialog, an update that stops and starts every node and checks each
      running node's channel version, Quit that stops every node, and the tray's node counts
      with Start all and Stop all.
-   - **2b**: a tray submenu per node and "Add a node…" in the tray, the stop grace, data
-     folder and ports in Node settings, and the first run's pointer to Settings → Nodes.
+   - **2b**: a tray submenu per node and "Add a node…" in the tray, the stop grace and data
+     folder in Node settings, and the first run's pointer to Settings → Nodes. Its ports and
+     program are edited there since M4.
 3. **Zakura**, as a variant of the zebrad adapter: its binary, `zakura.toml`, pruning and
    start from a snapshot.
 4. **The generic adapter**: dropped on 2026-12-08.
@@ -528,9 +530,14 @@ Where phase 2a's code differs from the design above:
   There is no `inspect_binary` or `suggest_ports`: `check_program` checks a picked file
   against the kind chosen first instead of guessing the kind, and the dialog shows the ports
   `node_ports` gives around the known nodes, with a note that the backend checks them again.
-- **`update_node` also takes the network, the stop grace and the ports.** The single-node
-  Settings page and the first run edit the first two; a node's own Node settings has the name
-  and the start at launch so far, and no page edits ports yet.
+- **`update_node` also takes the network, the stop grace, the ports and the program.** The
+  single-node Settings page and the first run edit the first two. A node's own Node settings
+  edits its name, its start at launch, its program (the add dialog's picker, showing the one
+  it runs; that file is not checked again) and its ports, and sends only what changed. A
+  refusal that names a port shows under the ports, one of a program-only change under the
+  program; a picked file's check answers under it as it is picked. After a change to the
+  ports or program, while the run that started with the old ones goes on, it offers "Restart
+  now" (`restart_node`).
 - **Files.** The first node keeps the launcher's own locations (the `zebrad.toml` in the
   config folder, and so on); only nodes added later have `<app data>/nodes/<id>/`, which
   holds their config, pid file, cookie, log and, unless another folder is chosen, `state/`.
