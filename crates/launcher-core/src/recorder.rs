@@ -51,7 +51,7 @@ pub mod store;
 pub use launcher_types::history::{MACHINE, ZEAL};
 pub use series::{CLOSE_AFTER, RING_ROWS};
 use series::{Closed, MachineSeries, NodeSeries, NodeView, ZealSeries, unix};
-use store::SeriesFiles;
+use store::{SeriesFiles, Tier};
 
 /// How often the Recorder takes a row of every series.
 pub const EVERY: Duration = Duration::from_secs(10);
@@ -812,11 +812,13 @@ impl Recorder {
         }
     }
 
-    /// The peer history of `nodes`; one with no series gets none. Each node's rows are read
-    /// once, and [`peer_columns`] groups them: for a `range` of seconds back from the last
-    /// tick, the minute rows, in columns of its 60th rounded up to a minute; without one, all
-    /// of the 10-minute rows, in columns of their span's 60th rounded up to 10 minutes.
-    /// `since` is as [`Self::series`] takes it.
+    /// The peer history of `nodes`; one with no series gets none. [`peer_columns`] groups each
+    /// node's rows: for a `range` of seconds back from the last tick, the minute rows, in
+    /// columns of its 60th rounded up to a minute; without one, the 10-minute rows since the
+    /// oldest of any of the nodes (`Series::oldest`), in columns of that span's 60th
+    /// rounded up to 10 minutes. `since` is as [`Self::series`] takes it. The rows are read
+    /// back from the newest only as far as the first column's churn needs, so a refresh with
+    /// `since` reads a few columns of rows, not the 2 years of 10-minute rows.
     pub fn peer_history(
         &self,
         nodes: &[NodeId],
@@ -826,32 +828,31 @@ impl Recorder {
         let at = self.latest.borrow().at;
         let now = if at == 0 { unix(SystemTime::now()) } else { at };
         let since = SeriesReply::follows(since, at);
+        let found: Vec<&NodeSeries> = (nodes.iter())
+            .filter_map(|id| self.nodes.iter().find(|node| &node.feed.id == id))
+            .collect();
         let (span, step, start) = match range {
             Some(secs) => (Span::D1, 60, now.saturating_sub(secs)),
-            None => (Span::All, 600, 0),
+            // The oldest stored row, and not after the tick, which rows from before a backward
+            // step of the clock are.
+            None => {
+                let stored = found
+                    .iter()
+                    .map(|node| node.series.oldest(Tier::TenMinutes));
+                (Span::All, 600, stored.flatten().fold(now, u64::min))
+            }
         };
-        // A 60th of `secs` rounded up to a step; COLUMNS is 60, which any integer holds.
-        let width = |secs: u64| {
-            let column = secs.div_ceil(COLUMNS as u64).div_ceil(step);
-            column.max(1).saturating_mul(step)
-        };
-        // A range's first column counts its churn from up to GAP_STEPS columns before it.
-        let before = width(now - start).saturating_mul(GAP_STEPS + 1);
-        let read = |node: &NodeSeries| {
-            let rows = node.series.rows(span, start.saturating_sub(before), now);
-            (node.feed.id.clone(), rows)
-        };
-        let rows: Vec<_> = (nodes.iter())
-            .filter_map(|id| self.nodes.iter().find(|node| &node.feed.id == id))
-            .map(read)
-            .collect();
-        // All's columns reach back to the oldest row.
-        let oldest = rows.iter().flat_map(|(_, rows)| rows).map(|row| row.t);
-        let start = range.map_or_else(|| oldest.min().unwrap_or(now), |_| start);
-        let width = width(now.saturating_sub(start));
+        // A 60th of the span rounded up to a step; COLUMNS is 60, which any integer holds.
+        let column = now.saturating_sub(start).div_ceil(COLUMNS as u64);
+        let width = column.div_ceil(step).max(1).saturating_mul(step);
         let from = since.map_or(start, |since| since.max(start));
-        let columns = |(id, rows): (NodeId, Vec<Row>)| (id, peer_columns(&rows, width, from));
-        let nodes = rows.into_iter().map(columns).collect();
+        // The first column counts its churn from up to GAP_STEPS columns before it.
+        let back_to = from.saturating_sub(width.saturating_mul(GAP_STEPS + 1));
+        let columns = |node: &&NodeSeries| {
+            let rows = node.series.rows(span, back_to, now);
+            (node.feed.id.clone(), peer_columns(&rows, width, from))
+        };
+        let nodes = found.iter().map(columns).collect();
         PeerHistory { at, since, nodes }
     }
 

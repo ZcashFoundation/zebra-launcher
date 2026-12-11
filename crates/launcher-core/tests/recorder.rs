@@ -1584,6 +1584,14 @@ fn peer_history_reads_a_coarse_tier_in_columns_of_its_range() {
     assert_eq!(history.since, Some(since));
     assert_eq!((columns.len(), columns[0].t), (11, T0 - 600));
     assert_eq!(columns[0].churn, Some([1; 4]));
+    // All too, its width from the oldest stored row, which a refresh reads instead of every
+    // row: the first column's churn still comes from the column before it.
+    let since = T0 - 2 * 43_200 + 5;
+    let history = recorder.peer_history(std::slice::from_ref(&id), None, Some(since));
+    let columns = &history.nodes[0].1;
+    assert_eq!(history.since, Some(since));
+    assert_eq!((columns.len(), columns[0].t), (3, T0 - 2 * 43_200));
+    assert_eq!(columns[0].churn, Some([720; 4]));
 }
 
 /// How far [`stepped_back`]'s clock steps back.

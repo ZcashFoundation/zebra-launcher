@@ -944,8 +944,11 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
 - **Peer history.** `RecorderHandle::peer_history(nodes, range, since)`, for the app's
   `get_peer_history` command (the network's Running nodes, at most 8), sends
   `RecMsg::PeerHistory` and is answered as series are. It reads each node's rows once
-  (`Series::rows`): the minute tier for a range in seconds (15 min, 1 h, 4 h), from 3
-  columns before the first, and the whole 10-minute tier without one. `peer_columns`
+  (`Series::rows`), from the newest back to 3 columns before the first it returns: the
+  minute tier for a range in seconds (15 min, 1 h, 4 h), and the 10-minute tier without one
+  (All). All's span starts at the oldest row of any of the nodes, the first row of its
+  oldest 10-minute file (`store::oldest_row`, which reads at most 8 KiB of it), so a refresh
+  with `since` reads a few columns of rows and only a first load reads them all. `peer_columns`
   (`launcher-types/src/peers.rs`) groups them into at most 60 columns lined up on multiples
   of their width: a range's 60th rounded up to a minute (1, 1 and 4 minutes), or the stored
   span's 60th rounded up to 10 minutes. A column has the newest `ab` of its rows and, as
@@ -1001,7 +1004,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   read their folders, through the thread's oneshot; `pc` counts on from `node.json`'s base
   across a run's close and a restart, only from samples of the node's serial and run, and
   rides `Latest` and the coarse rows but no 10 s line; peer history reads each range's tier
-  in its column width, and from `since`; and a crash: the test binary runs
+  in its column width, and from `since`, All's too; and a crash: the test binary runs
   itself as a child that records a running node, is killed with `SIGKILL` after two ticks,
   and a Recorder started on the same folder lowers no counter and writes one `exact: false`
   line to `runs.jsonl`. `tests/registry.rs` (`deleting_a_nodes_data_forgets_its_history`):

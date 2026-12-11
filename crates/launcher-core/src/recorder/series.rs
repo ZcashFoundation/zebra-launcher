@@ -236,6 +236,17 @@ impl Series {
         rows
     }
 
+    /// When the oldest row of `tier` was taken: the first of its oldest file
+    /// ([`store::oldest_row`]), or of its rows not written yet when no file has one.
+    pub fn oldest(&self, tier: Tier) -> Option<u64> {
+        let stored = store::oldest_row(&self.files.dir, tier).unwrap_or_else(|err| {
+            tracing::debug!(%err, series = %self.name, "could not read the oldest stored row");
+            None
+        });
+        let unwritten = || self.store.as_ref()?.unwritten(tier).first().copied();
+        stored.or_else(unwritten).map(|row| row.t)
+    }
+
     /// Appends the buffered rows to the files.
     pub fn flush(&mut self, now: u64) {
         if let Some(store) = &mut self.store {

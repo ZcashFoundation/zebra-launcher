@@ -923,6 +923,26 @@ pub fn newest_row(dir: &Path, tier: Tier) -> io::Result<Option<Row>> {
     Ok(None)
 }
 
+/// The oldest row of a tier in `dir`: the first whole row of its oldest file that has one
+/// within the file's first [`FIRST_CHUNK`] bytes, so a chart over all of it learns its span
+/// without reading it.
+pub fn oldest_row(dir: &Path, tier: Tier) -> io::Result<Option<Row>> {
+    for path in tier_files(dir, tier)? {
+        let mut head = Vec::new();
+        match File::open(&path) {
+            Ok(file) => file.take(FIRST_CHUNK).read_to_end(&mut head)?,
+            // Pruned since the listing.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let mut lines = head.split(|byte| *byte == b'\n');
+        if let Some(row) = lines.find_map(|line| serde_json::from_slice(line).ok()) {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
+}
+
 /// Deletes a series' files: its `node.json`, which holds the base its rows count from, its
 /// `runs.jsonl`, then its folder of tier files. Missing ones are not an error. Returns the
 /// first path that could not be deleted, with why; the files after it stay.
@@ -1201,6 +1221,32 @@ mod tests {
         assert_eq!(back(DEC_9 - 1_500), rows[1..]);
         // The newest row is before `from`: none.
         assert_eq!(back(DEC_9 - 500), []);
+    }
+
+    /// `oldest_row` is the first whole row of the oldest file, read from its first chunk only:
+    /// a file whose first chunk holds none gives way to the next.
+    #[test]
+    fn oldest_row_reads_the_head_of_the_oldest_file() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path();
+        let oldest = || oldest_row(dir, Tier::TenMinutes).expect("the folder reads");
+        assert_eq!(oldest(), None, "no folder, no row");
+        let (first, second) = (row(NEW_YEARS_EVE - 600), row(NEW_YEARS_EVE));
+        let mut this_year = b"{\"t\":17987\n".to_vec();
+        this_year.extend(json_line(&first));
+        this_year.extend(json_line(&second));
+        let next_year = row(NEW_YEARS_EVE + 600);
+        for (t, lines) in [(first.t, this_year), (next_year.t, json_line(&next_year))] {
+            fs::write(dir.join(Tier::TenMinutes.file_name(t)), lines).expect("a tier file");
+        }
+        assert_eq!(oldest(), Some(first), "past the torn line");
+
+        // Last year's file has a row only past its first chunk.
+        let last_year = row(NEW_YEARS_EVE - 400 * DAY_SECS);
+        let mut lines = vec![b'x'; usize::try_from(FIRST_CHUNK).expect("8 KiB fits a usize")];
+        lines.extend(json_line(&last_year));
+        fs::write(dir.join(Tier::TenMinutes.file_name(last_year.t)), lines).expect("a file");
+        assert_eq!(oldest(), Some(first));
     }
 
     /// A chart that refreshes reads the end of the month's file of minute rows, not all of it;
