@@ -153,10 +153,14 @@ hidden.
   (version 1.9.1, unverified) and refuses for Zebra ("this is zakurad, not zebrad"). The ports
   are the suggested ones, each editable, with 0 and a port given twice pointed out; edited
   ports are sent and checked as the backend does, and Zakura can be pruned. Add creates one
-  more simulated node with its program, its own folder, ports and `zebrad.toml`, under the
+  more simulated node with its program, its own folder, ports and `zebrad.toml` (`zakura.toml`
+  for Zakura, which Configure edits as text), under the
   backend's rules: at most eight nodes, and a name, ports and data folder no other node has. Its data folder shows the free space there
   (212.4 GB in the launcher's data folder, with the low-space warning on Mainnet), and its
-  Change… picks `/mnt/storage/zebra` (1,834.5 GB free). A node's Node settings tab renames it,
+  Change… picks `/mnt/storage/zebra` (1,834.5 GB free). The herd's Zakura nodes run v1.9.1, kept
+  as the page loads; a start of a node on a release not downloaded yet downloads it first,
+  the strip reading "downloading <tag>…" with Stop alone offered, as the backend does. A node's
+  Node settings tab (with one node too, at Ctrl+6) renames it,
   turns its start at launch on or off, edits its program (the same picker, showing the one it
   runs) and its ports (checked as the backend does, short of probing: another node's port is
   refused under the ports, as a refused file is under the program), and offers "Restart now"
@@ -322,7 +326,7 @@ to the CSP when it serves the bundled assets.
 | `src/config_form.rs`, `src/config_form/schema.rs` | zebrad's configuration as a form: the schema of every key the bundled zebrad accepts, values read from `zebrad.toml` with `toml_edit`, validation, and edits written back into the same document. Pure, tested natively; a test pins the schema to the `zebrad generate` fixture |
 | `src/config_view.rs` | Helpers for the Configure page's file pane: changed lines, where a key is written, how far to scroll. Pure, tested natively |
 | `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `program_picker.rs` (where a node's program comes from: a bundled channel, a release with its state, or a checked file), `ports_editor.rs` (a field per port role), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
-| `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs` with several nodes, `settings.rs`) and the first-run wizard (`first_run.rs`) |
+| `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs`, `settings.rs`) and the first-run wizard (`first_run.rs`) |
 
 Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back, and every sample kept was taken before it by a time not known: the statistics, metrics and computer histories start again from it, so no rate, delta or episode spans the step. The resource history, whose rates measure the run's own clock, drops only the samples dated after it.
 
