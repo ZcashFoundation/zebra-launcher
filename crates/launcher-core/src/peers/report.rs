@@ -602,6 +602,8 @@ mod tests {
         let members = failed.detail.members.expect("asked");
         assert_eq!(members, ["192.0.2.1", "198.51.100.9"]);
         assert_eq!(failed.nodes[0].counts.implementations, [0, 1, 1, 0]);
+        // Its failed entry carries the IP's one agent, that of its newest entry.
+        assert_eq!(failed.detail.agents[0], agents);
         let live = report(AT + 10, book(Some(BookState::Live), None), &ids);
         assert_eq!((live.masks, live.nodes[0].counts.total), (vec![(1, 1)], 1));
 

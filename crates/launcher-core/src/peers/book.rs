@@ -32,7 +32,8 @@ pub(super) struct BookEntry {
     pub(super) version: u32,
     /// Its agent's implementation (`PeerCounts::implementations`), kept when the agent is not.
     pub(super) implementation: Option<u8>,
-    /// Its IP's agent in [`Book::agents`], on the IP's newest entry with one only.
+    /// Its IP's one agent in [`Book::agents`], on each of the IP's entries, so a state that
+    /// keeps any of them keeps the agent.
     pub(super) agent: Option<u16>,
 }
 
@@ -73,7 +74,8 @@ impl fmt::Debug for Book {
 
 impl Book {
     /// Reads an answer: each entry with a usable address, its agent [`printable`] and its
-    /// implementation; then each IP keeps the agent of its newest entry, while there is room.
+    /// implementation; then each IP keeps the agent of its newest entry, while there is room,
+    /// on all its entries.
     pub(super) fn read(answer: Bounded<NodeAddress, 5_001>, at: u64, full: bool) -> Book {
         let mut dropped = 0u32;
         let mut read = Vec::with_capacity(answer.items.len());
@@ -112,12 +114,13 @@ impl Book {
             let newest = (same.iter_mut())
                 .filter(|(_, agent)| agent.is_some())
                 .max_by_key(|(entry, _)| entry.times[0]);
-            let Some((entry, Some(agent))) = newest else {
+            let Some((_, Some(agent))) = newest else {
                 continue;
             };
             if slots.len() < MAX_AGENTS || slots.contains_key(agent.as_str()) {
                 let next = u16::try_from(slots.len()).expect("at most 256 agents, which fit a u16");
-                entry.agent = Some(*slots.entry(std::mem::take(agent)).or_insert(next));
+                let slot = *slots.entry(std::mem::take(agent)).or_insert(next);
+                same.iter_mut().for_each(|(entry, _)| entry.agent = Some(slot));
             } else {
                 dropped = dropped.saturating_add(1);
             }
@@ -278,12 +281,9 @@ mod tests {
             &*book.agents[1], "/Zebra:7.3.0/0?",
             "mapped before interning"
         );
+        // One slot for the IP, on each of its entries.
         let one_ip = &book.entries[..1_000];
-        let with_agent: Vec<_> = (one_ip.iter())
-            .filter(|entry| entry.agent.is_some())
-            .collect();
-        assert_eq!(with_agent.len(), 1, "one slot for the IP");
-        assert_eq!(with_agent[0].addr.port(), 1_000);
+        assert!(one_ip.iter().all(|entry| entry.agent == Some(0)));
         assert!(one_ip.iter().all(|entry| entry.implementation == Some(1)));
 
         // The 257th distinct agent is not kept but counted; its entry keeps its

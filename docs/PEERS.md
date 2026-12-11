@@ -119,8 +119,9 @@ handshake, and is untrusted.
 
 A report counts each full book by state and direction (`BookCounts`), and can keep one state:
 an IP is in a node's set when any of its entries is in that state. Implementations, versions
-and agents count each IP once, from its entry with the newest `last_response`, so an IP with
-thousands of inbound entries counts once.
+and agents count each IP once, from its entry in the set with the newest `last_response`, so an
+IP with thousands of inbound entries counts once. Its agent is the one the IP keeps (below),
+whichever of its entries the state keeps.
 
 ### The gossiped set
 
