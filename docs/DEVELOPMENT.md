@@ -321,6 +321,29 @@ requests that change `ZEBRAD_VERSION` or `ZEBRAD_COMMIT`, with the release binar
 fetched and verified by `scripts/fetch-zebrad-linux.sh`. Other pull requests skip them,
 so plain `cargo test` still needs no zebrad.
 
+## Live release verification
+
+`crates/launcher-core/tests/releases_live.rs` lists Zebra's and Zakura's releases on GitHub,
+takes the newest of each in Zeal's window (`releases::window`: a `vX.Y.Z` tag, not a
+prerelease, published in the last 120 days), and has the releases task download and verify
+it as Zeal does: Zebra's checksums with the Sigstore root built into Zeal, Zakura's with its
+pinned minisign key, then the archive's checksum, the unpacked program and its `--version`.
+Zeal fails closed when Sigstore rotates its root or Zakura its key, so this test is how the
+team learns, before users do, that a Zeal release with the new root or key is due.
+
+It is ignored by default, as it needs the network and downloads about 100 MB. Run it by hand
+(about 15 s on a fast connection, once built):
+
+```sh
+cargo test -p launcher-core --test releases_live -- --ignored --nocapture
+```
+
+`GITHUB_TOKEN`, when set, authenticates its listing. CI runs it weekly and on dispatch
+([`.github/workflows/releases-verify.yml`](../.github/workflows/releases-verify.yml)); a failed
+weekly run opens an issue labelled `release-blocker` "Release verification failed", or comments
+on the open one. A release the test prints as `Rejected` failed verification; `Failed` is a
+network error, worth a re-run first.
+
 ## Footprint
 
 `crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
