@@ -246,14 +246,14 @@ async fn measure(reads: TreeReads) {
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     // As `start` in src-tauri/src/lib.rs.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
+    let peers = peers::spawn(&registry, PeerWatchConfig::default());
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone()),
+        Sources::of(&registry, machine.clone(), peers.samples.clone()),
     )
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());
-    let peers = peers::spawn(&registry, PeerWatchConfig::default());
     let ipc = Arc::new(Ipc::default());
     // The window opens shown; the UI's `set_ui_visible` sets it.
     let visibility = Visibility::default();

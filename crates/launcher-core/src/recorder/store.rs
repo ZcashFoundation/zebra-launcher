@@ -156,6 +156,9 @@ pub struct Counters {
     /// Requests Zeal sent.
     #[serde(rename = "rq")]
     pub zeal_requests: u64,
+    /// Peers that joined and left, `[joined in, joined out, left in, left out]`.
+    #[serde(rename = "pc")]
+    pub churn: [u32; 4],
 }
 
 impl Counters {
@@ -169,6 +172,7 @@ impl Counters {
             net_out: row.net_out.unwrap_or(0),
             up_secs: row.up_secs,
             zeal_requests: row.zeal_requests,
+            churn: row.churn.unwrap_or_default(),
         }
         .sane()
     }
@@ -184,6 +188,7 @@ impl Counters {
             net_out: a.net_out.max(b.net_out),
             up_secs: a.up_secs.max(b.up_secs),
             zeal_requests: a.zeal_requests.max(b.zeal_requests),
+            churn: each(a.churn, b.churn, u32::max),
         }
     }
 
@@ -198,6 +203,7 @@ impl Counters {
             net_out: a.net_out.saturating_add(b.net_out),
             up_secs: a.up_secs.saturating_add(b.up_secs),
             zeal_requests: a.zeal_requests.saturating_add(b.zeal_requests),
+            churn: each(a.churn, b.churn, u32::saturating_add),
         }
         .sane()
     }
@@ -213,6 +219,7 @@ impl Counters {
             net_out: a.net_out.saturating_sub(b.net_out),
             up_secs: a.up_secs.saturating_sub(b.up_secs),
             zeal_requests: a.zeal_requests.saturating_sub(b.zeal_requests),
+            churn: each(a.churn, b.churn, u32::saturating_sub),
         }
     }
 
@@ -224,6 +231,11 @@ impl Counters {
         }
         self
     }
+}
+
+/// `f` of each pair of churn counters.
+fn each(a: [u32; 4], b: [u32; 4], f: fn(u32, u32) -> u32) -> [u32; 4] {
+    std::array::from_fn(|i| f(a[i], b[i]))
 }
 
 /// `node.json`: what a series' rows count from.
@@ -494,10 +506,16 @@ impl SeriesStore {
         rows
     }
 
-    /// Buffers `row` for each tier it belongs to. Nothing reaches the disk before
+    /// Buffers `row` for each tier it belongs to, the 10 s tier without its peer counts, which
+    /// peer history reads from the coarse tiers. Nothing reaches the disk before
     /// [`flush`](Self::flush) or [`close`](Self::close).
     pub fn append(&mut self, row: &Row) {
-        self.buffer(Tier::TenSeconds, row);
+        let fine = Row {
+            churn: None,
+            book: None,
+            ..*row
+        };
+        self.buffer(Tier::TenSeconds, &fine);
         for (index, tier) in COARSE.into_iter().enumerate() {
             let slot = &mut self.open_rows[index];
             match slot {
@@ -1065,6 +1083,8 @@ mod tests {
             threads: Some(12),
             zeal_requests: since / 5,
             estimated_height: Some(1_000),
+            churn: None,
+            book: None,
         }
     }
 
@@ -1234,6 +1254,7 @@ mod tests {
             net_out: rows.net_out + 1,
             up_secs: rows.up_secs - 60,
             zeal_requests: rows.zeal_requests,
+            churn: rows.churn,
         };
         write_node_json(
             &files.node_json,
@@ -1254,6 +1275,7 @@ mod tests {
             net_out: ahead.net_out,
             up_secs: rows.up_secs,
             zeal_requests: rows.zeal_requests,
+            churn: rows.churn,
         };
         assert_eq!(store.base(), want);
         let stored: NodeJson = serde_json::from_slice(&fs::read(&files.node_json).expect("read"))

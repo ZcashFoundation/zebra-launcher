@@ -116,6 +116,7 @@ pub fn run() {
             commands::get_node_peers,
             commands::get_node_docs,
             commands::get_series,
+            commands::get_peer_history,
             commands::get_herd,
             commands::set_ui_visible,
             commands::open_path,
@@ -355,17 +356,18 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // own in one pass; the MachineSampler samples the computer and the volumes
     // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    // A row of every node, of Zeal and of the computer every 10 s, on disk.
+    // Each Running node's peers, asked once a minute through its own RPC.
+    let peers = peers::spawn(&registry, PeerWatchConfig::default());
+    // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
+    // peer counts from PeerWatch.
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone()),
+        Sources::of(&registry, machine.clone(), peers.samples.clone()),
     )
     .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
-    // Each Running node's peers, asked once a minute through its own RPC.
-    let peers = peers::spawn(&registry, PeerWatchConfig::default());
     Ok(AppState::new(
         paths,
         registry,

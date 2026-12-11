@@ -28,6 +28,7 @@
     "allow-get-node-peers",
     "allow-get-node-docs",
     "allow-get-series",
+    "allow-get-peer-history",
     "allow-get-herd",
     "allow-set-ui-visible",
     "allow-open-path",

@@ -25,10 +25,11 @@ use launcher_core::{
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate, OpenTarget,
-    PeerInfo, ReleaseInfo, Settings, Status, ZebradChannel,
+    Network, NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate,
+    OpenTarget, PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
+    peers::{MAX_COMPARED, PeerHistory},
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -399,6 +400,26 @@ pub async fn get_series(
         .recorder
         .series(nodes, kind, span, since)
         .await
+        .ok_or_else(|| "the history recorder did not answer".to_owned())
+}
+
+/// The peer history of `network`'s Running nodes, the first 8 in the list's order: each
+/// node's address book and the peers that joined and left it, in at most 60 columns, from
+/// its stored minute rows over `range_secs` back from the newest row (15 min, 1 h and 4 h),
+/// or from all of its 10-minute rows without it. `since` is as `get_series` takes it.
+#[tauri::command]
+pub async fn get_peer_history(
+    state: State<'_, AppState>,
+    network: Network,
+    range_secs: Option<u64>,
+    since: Option<u64>,
+) -> Result<PeerHistory, String> {
+    let nodes: Vec<NodeId> = (state.registry.watch_summaries().borrow().iter())
+        .filter(|node| node.phase == Phase::Running && node.info.network == network)
+        .take(MAX_COMPARED)
+        .map(|node| node.info.id.clone())
+        .collect();
+    (state.recorder.peer_history(nodes, range_secs, since).await)
         .ok_or_else(|| "the history recorder did not answer".to_owned())
 }
 

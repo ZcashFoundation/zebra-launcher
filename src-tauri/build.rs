@@ -35,6 +35,7 @@ const COMMANDS: &[&str] = &[
     "get_node_peers",
     "get_node_docs",
     "get_series",
+    "get_peer_history",
     "get_herd",
     "set_ui_visible",
     "open_path",

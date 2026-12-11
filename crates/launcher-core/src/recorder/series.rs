@@ -26,7 +26,7 @@ use super::{
     NodeFeed, RecMsg, Recent,
     store::{self, ClosedRun, Counters, OpenRun, RunBuild, SeriesFiles, SeriesStore, Tier},
 };
-use crate::logfile::FailureStreak;
+use crate::{logfile::FailureStreak, peers::PeerSample};
 
 /// The rows the in-memory ring keeps per series: 6 h of 10 s rows.
 pub const RING_ROWS: usize = 2_160;
@@ -379,10 +379,15 @@ pub struct NodeView {
     ended: Option<NodeResources>,
     net: Option<Net>,
     requests: u64,
+    /// The run PeerWatch's counts are of, and `[joined in, joined out, left in, left out]`.
+    churn: Option<(u64, [u32; 4])>,
+    /// The address book's gauges on its metrics page.
+    book: Option<[u16; 5]>,
 }
 
 impl NodeView {
-    pub fn of(feed: &NodeFeed) -> Self {
+    /// What `feed` holds, with PeerWatch's `sample` of a node of its id.
+    pub fn of(feed: &NodeFeed, sample: Option<&PeerSample>) -> Self {
         let stats = feed.stats.borrow().as_ref().map(|stats| {
             (
                 small(stats.height),
@@ -391,6 +396,10 @@ impl NodeView {
             )
         });
         let status = feed.status.borrow();
+        let metrics = feed.metrics.borrow();
+        let book = metrics.as_ref().and_then(|page| page.peers);
+        // Another node of the same id, removed and added again, has another serial.
+        let sample = sample.filter(|sample| sample.serial == feed.serial);
         Self {
             probe: feed
                 .probe
@@ -425,12 +434,14 @@ impl NodeView {
                 .map(small),
             resources: feed.resources.borrow().clone(),
             ended: feed.ended.borrow().clone(),
-            net: feed.metrics.borrow().as_ref().map(|metrics| Net {
+            net: metrics.as_ref().map(|metrics| Net {
                 at: metrics.at,
                 net_in: metrics.total(names::NET_IN_BYTES).and_then(bytes),
                 net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
             }),
             requests: feed.requests.load(std::sync::atomic::Ordering::Relaxed),
+            churn: sample.map(|s| (s.run, [s.joined[0], s.joined[1], s.left[0], s.left[1]])),
+            book: book.map(|peers| peers.book),
         }
     }
 
@@ -574,7 +585,7 @@ impl NodeSeries {
                 live.closing.get_or_insert(false);
                 // How the old one's run ended and what it was asked, as its watches last had
                 // them: it stopped after the last tick borrowed them.
-                self.view = NodeView::of(&self.feed);
+                self.view = NodeView::of(&self.feed, None);
                 self.finish(now);
             }
             self.live = None;
@@ -710,6 +721,15 @@ impl NodeSeries {
             live.absorb(&sample);
             self.start(&live, t);
             self.live = Some(live);
+        }
+
+        // PeerWatch's counts of the open run, until its close came. A PeerWatch that started
+        // again counts from 0, and the counter falls: a gap.
+        if let Some(live) = self.live.as_mut().filter(|live| live.closing.is_none())
+            && let Some((run, churn)) = self.view.churn
+            && run == live.run
+        {
+            live.counters.churn = churn;
         }
 
         Some(self.row(t))
@@ -868,6 +888,8 @@ impl NodeSeries {
                 .zeal_requests
                 .saturating_add(view.requests.saturating_sub(self.rq_mark)),
             estimated_height: view.estimated,
+            churn: Some(total.churn),
+            book: view.book,
         }
     }
 }
