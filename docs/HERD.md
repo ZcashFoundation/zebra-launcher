@@ -67,8 +67,17 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   "since block H or earlier". The herd's sentence names the lowest fork, and reads "or
   earlier" when any fork in the split is a bound, since that one may start below it. A deep
   fork's bound stays while the pair still differs there and one block below, so it does not
-  rise with every block; an engine started again finds a new one. `Family` has a variant per
-  zebrad channel, so a split between channels reads as implementations that disagree.
+  rise with every block; an engine started again finds a new one. A `Family` is a build: the
+  implementation (`Zebra` or `Zakura`) with a `BuildTag`, the first 64 bits of the sha256 of
+  the binary its run executed (`Status.build`, hashed by the supervisor after each spawn: on
+  Linux through `/proc/<pid>/exe`, so a binary replaced after the spawn keeps the run's hash).
+  Two releases, two channels, or two picked files of one name but other contents are two
+  families, so a split between them reads as builds that disagree; two nodes on one binary
+  are one. A node not hashed yet has the unknown tag, so its kind alone tells its family
+  until then. The split's sentence names a kind the nodes run one build of by its kind
+  ("Zebra and Zakura disagree"), and the builds of a kind with several by each node's
+  program ("Zebra 7.0.0 (bundled) and v7.3.0 (verified release) disagree"), with the first 8
+  hex digits of the tag where two builds share a program's name.
   `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`; `OtherNetwork` is a node whose
   zebrad names another network (`NodeStats.chain`) than its spec, so its tips never set the
   top or the 1,000-block rule. `HerdView` carries the sentence (`headline`) and the
@@ -125,7 +134,7 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   chain (`ui/src/mock/agreement.rs`); ten minutes of rounds run before the first view. As in
   the backend, a network with fewer than two running nodes with a vote is Off. Its
   scenarios are `?herd&agree` and `&agree=behind` (`lag` too), `stall`, `fork`, `race`,
-  `split`, `impl`, `channels` (Zebra Stable against Zebra Beta), `restart`, `deepfork`,
+  `split`, `impl`, `channels` (the bundled Stable build against the Beta one), `restart`, `deepfork`,
   `silent`, `herdstall`, `replaced` (stuck on a block the others replaced), `pair` (zebrad and
   Zakura alone, split) and `otherchain` (catching up on another chain); the others of the
   list in [Testing](#testing), `?fast` and the herd presets come with the phases that need
@@ -181,9 +190,9 @@ adds:
     "don't count" (a development build under test), and a node bootstrapping from the user's
     own archive (not built).
   - **None**: not a full node, such as zeeder.
-- **Family**: the consensus code a node runs: zebra (the bundled zebrad and any zebrad file)
-  or zakura. It tells a node's own problem from two implementations disagreeing
-  ([Agreement](#support-and-splits)).
+- **Family**: the consensus code a node runs: its implementation, zebra or zakura, and the
+  build of it, by the hash of the binary its run executed. It tells a node's own problem from
+  two builds disagreeing ([Agreement](#support-and-splits)).
 - **Trust origin**, stored for full nodes: `Genesis`, or
   `Snapshot { publisher, height, sha256 }`. A witness checked from the first block is the
   herd's auditor; that is a chip on the node, not a role.

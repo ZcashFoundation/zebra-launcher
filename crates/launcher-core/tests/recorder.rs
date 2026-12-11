@@ -28,13 +28,13 @@ use launcher_core::{
     recorder::{
         self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
         RecorderSender, SIZE_TICKS, SeriesQuery, Sources, Whose, ZEAL,
-        store::{self, RunRecord, SeriesFiles, SeriesStore, Tier},
+        store::{self, RunBuild, RunRecord, SeriesFiles, SeriesStore, Tier},
     },
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
 };
 use launcher_types::{
-    ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
-    NodeDetails, NodeId, NodeResources, NodeStats, Platform, Status,
+    BuildId, ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
+    NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform, Status,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
 };
@@ -185,6 +185,9 @@ impl FakeNode {
         NodeFeed {
             id: NodeId::new(NODE).expect("a valid id"),
             name: NAME.into(),
+            program: NodeProgram::File {
+                path: "/home/me/zebrad".into(),
+            },
             files: self.files.clone(),
             state: self.state.clone(),
             probe: self.probe.subscribe(),
@@ -458,8 +461,17 @@ fn lifetime_counters_never_fall_across_runs() {
     let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
     let mut rows: Vec<Row> = Vec::new();
 
-    // Run 1: three samples, its metrics and requests.
+    // Run 1: three samples, its metrics and requests, on a picked file hashed after its spawn.
     node.probe.send_replace(Some(probe(1, T0)));
+    let sha256 = "ab".repeat(32);
+    node.status.send_replace(Status {
+        run: 1,
+        build: Some(BuildId {
+            sha256: sha256.clone(),
+        }),
+        ..Status::default()
+    });
+    node.stats.send_replace(Some(stats(100, 8)));
     for i in 1..=3u32 {
         let secs = u64::from(i) * 10;
         node.sample(sample(
@@ -512,6 +524,15 @@ fn lifetime_counters_never_fall_across_runs() {
             lines[0].exact
         ),
         (35.0, 3_500, Some(ExitClass::Clean), Some(0), true)
+    );
+    assert_eq!(
+        lines[0].build,
+        RunBuild {
+            sha256: Some(sha256),
+            version: Some("7.3.0".into()),
+            verification: Some("picked".into()),
+        },
+        "the line names what the run executed"
     );
 
     // Run 2 counts from 0 on top of run 1.

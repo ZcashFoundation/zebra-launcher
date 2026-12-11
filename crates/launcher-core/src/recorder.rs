@@ -30,7 +30,8 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, Status,
+    MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats,
+    Status,
     history::{self, GAP_STEPS, Row, SeriesKind, SeriesReply, Span, series_from_rows},
 };
 use tokio::sync::{oneshot, watch};
@@ -181,6 +182,8 @@ pub struct NodeFeed {
     pub id: NodeId,
     /// The name people see, which its chart series carries for a legend.
     pub name: String,
+    /// The program it runs, for how Zeal came by it in `runs.jsonl`.
+    pub program: NodeProgram,
     /// Its history's files, in its data folder: what tells one series from another.
     pub files: SeriesFiles,
     /// Its chain state folder, which the Recorder sizes.
@@ -206,9 +209,15 @@ pub struct NodeFeed {
 impl NodeFeed {
     /// The feed of a registry's node.
     pub fn of(node: &NodeHandle) -> Self {
+        let (name, program) = {
+            let spec = node.watch_spec();
+            let spec = spec.borrow();
+            (spec.name.clone(), spec.program.clone())
+        };
         Self {
             id: node.id.clone(),
-            name: node.watch_spec().borrow().name.clone(),
+            name,
+            program,
             files: SeriesFiles::node(&node.paths),
             state: node.state_dir(),
             probe: node.supervisor.watch_probe(),

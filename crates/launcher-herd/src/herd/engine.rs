@@ -10,11 +10,10 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, STALE_AFTER,
-    SYNCED_PROGRESS,
+    ExitClass, Level, Network, NodeId, NodeKind, NodeStats, Phase, STALE_AFTER, SYNCED_PROGRESS,
     herd::{
-        BlockRef, Branch, ExcludedWhy, Family, HerdState, HerdView, NodeInHerd, Relation, Side,
-        Vote,
+        BlockRef, Branch, BuildTag, ExcludedWhy, Family, HerdState, HerdView, NodeInHerd, Relation,
+        Side, Vote,
     },
 };
 
@@ -55,7 +54,10 @@ pub struct MemberFacts {
     pub id: NodeId,
     pub name: String,
     pub kind: NodeKind,
-    pub program: NodeProgram,
+    /// Its program for people ([`launcher_types::NodeProgram::label`]).
+    pub program: String,
+    /// The build its current run executes ([`launcher_types::BuildId::tag`]), once hashed.
+    pub build: Option<BuildTag>,
     pub phase: Phase,
     /// When its current run was spawned ([`launcher_types::Status::started_at`]): another
     /// time is another run, also one whose start and end no round saw.
@@ -147,6 +149,7 @@ struct Member {
     name: String,
     vote: Vote,
     family: Family,
+    program: String,
     lane: Lane,
     tip: Option<BlockRef>,
     /// Its tip differs from the one it had when last seen: a block new to it.
@@ -282,7 +285,8 @@ impl Engine {
                     id: fact.id,
                     name: fact.name,
                     vote: vote(fact.kind),
-                    family: family(fact.kind, &fact.program),
+                    family: family(fact.kind, fact.build),
+                    program: fact.program,
                     lane,
                     tip,
                     new_tip,
@@ -731,6 +735,7 @@ impl Engine {
                 name: member.name.clone(),
                 vote: member.vote,
                 family: member.family,
+                program: member.program.clone(),
                 tip: member.tip.clone(),
                 relation: shown,
                 level,

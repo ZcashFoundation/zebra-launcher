@@ -2,15 +2,18 @@
 
 use std::{
     collections::VecDeque,
+    fs::File,
     io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
 use launcher_types::{
-    ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase, PortRole,
-    StaleProcessInfo, Status, StopReport,
+    BuildId, ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase,
+    PortRole, StaleProcessInfo, Status, StopReport,
 };
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader},
     process::Child,
@@ -71,6 +74,11 @@ enum ChildEvent {
     /// The stale zebrad `pid` the status shows has exited.
     StaleGone {
         pid: u32,
+    },
+    /// The binary run `run` executed, hashed after its spawn ([`build_of`]).
+    Built {
+        run: u64,
+        build: io::Result<BuildId>,
     },
 }
 
@@ -696,6 +704,12 @@ impl Actor {
         {
             tracing::warn!(?err, "could not write the zebrad pid file");
         }
+        // Off the actor loop: a binary of 100 MB takes a few hundred milliseconds.
+        let (tx, binary) = (self.child_tx.clone(), self.config.command.binary.clone());
+        tokio::task::spawn_blocking(move || {
+            let build = build_of(pid, &binary);
+            let _ = tx.blocking_send(ChildEvent::Built { run: id, build });
+        });
 
         self.run = Some(Run {
             id,
@@ -722,6 +736,7 @@ impl Actor {
             s.rpc_addr = rpc_addr;
             s.metrics_addr = metrics_addr;
             s.health_addr = health_addr;
+            s.build = None;
         });
         self.note(format!("zebrad started (pid {pid})"));
     }
@@ -909,6 +924,19 @@ impl Actor {
                 self.on_stale_terminated(pid, alive).await
             }
             ChildEvent::StaleGone { pid } => self.on_stale_gone(pid),
+            // The status names run `run` until the next spawn, also once it has exited.
+            ChildEvent::Built { run, build } => match build {
+                Ok(build) => {
+                    self.status.send_if_modified(|s| {
+                        let current = s.run == run;
+                        if current {
+                            s.build = Some(build);
+                        }
+                        current
+                    });
+                }
+                Err(err) => tracing::warn!(%err, run, "could not hash the binary zebrad runs"),
+            },
             // Events from a previous run that are still draining.
             _ => {}
         }
@@ -1357,5 +1385,61 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         if newline.is_some() {
             return Ok(true);
         }
+    }
+}
+
+/// The binary process `pid` executes, by its sha256. On Linux that is the file the process
+/// executed, through `/proc/<pid>/exe`, even after `path` was replaced, as `cargo build` does;
+/// elsewhere, and on Linux once the process is gone, it is the file at `path`.
+fn build_of(pid: u32, path: &Path) -> io::Result<BuildId> {
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = File::open(format!("/proc/{pid}/exe")) {
+        return sha256_of(exe);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    sha256_of(File::open(path)?)
+}
+
+fn sha256_of(mut file: File) -> io::Result<BuildId> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher)?;
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(BuildId { sha256 })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Linux: the hash is of the file the process executed, so replacing the file at its path
+    /// after the spawn changes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_binary_replaced_after_the_spawn_keeps_the_runs_hash() {
+        use std::process::Command;
+
+        use super::*;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zebrad");
+        std::fs::copy("/bin/sleep", &path).expect("copy sleep");
+        let executed = sha256_of(File::open(&path).expect("open")).expect("hash");
+        let mut child = Command::new(&path).arg("30").spawn().expect("spawn");
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"a newer build").expect("write");
+        std::fs::rename(&other, &path).expect("replace");
+
+        let build = build_of(child.id(), &path);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(build.expect("hashed").sha256, executed.sha256);
+        assert_ne!(
+            sha256_of(File::open(&path).expect("open")).expect("hash"),
+            executed,
+            "the path names another file now"
+        );
     }
 }

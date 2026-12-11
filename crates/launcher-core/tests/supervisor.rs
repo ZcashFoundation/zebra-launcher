@@ -25,6 +25,7 @@ use launcher_core::{
 use launcher_types::{
     ExitClass, LogCounts, LogDialect, LogEvent, LogLevel, LogStream, Phase, PortRole,
 };
+use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
 #[path = "support/helpers.rs"]
@@ -198,6 +199,22 @@ async fn a_node_logging_only_warnings_reaches_running() {
         "zebrad logged no INFO line: {:#?}",
         messages(&history)
     );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// Each run publishes the sha256 of the binary it executed (DESIGN-M3-M6 3.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_publishes_the_build_it_executed() {
+    let fx = fixture("ok");
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    let status = wait_status(&handle, LIMIT, "the build", |s| s.build.is_some()).await;
+    let binary = std::fs::read(support::fake_zebrad()).expect("the fake reads");
+    let sha256: String = Sha256::digest(&binary)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(status.build.map(|build| build.sha256), Some(sha256));
     within(handle.shutdown()).await.expect("shutdown");
 }
 

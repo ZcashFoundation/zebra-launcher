@@ -1943,6 +1943,7 @@ fn earlier_history(files: SeriesFiles) {
             h1: Some(10),
             totals,
             exact: true,
+            build: store::RunBuild::default(),
         })
         .expect("runs.jsonl");
     let mut row = launcher_types::history::Row {

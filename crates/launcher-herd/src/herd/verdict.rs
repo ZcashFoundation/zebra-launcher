@@ -336,17 +336,37 @@ fn split_headline(herd: &Herd<'_>, witnesses: &[&NodeInHerd], top: &str) -> Stri
                 pair[0].name, pair[1].name,
             );
         }
-        let mut zebra: Vec<Family> = Vec::new();
+        let mut families: Vec<Family> = Vec::new();
         for node in witnesses {
-            if matches!(node.family, Family::Zebra { .. }) && !zebra.contains(&node.family) {
-                zebra.push(node.family);
+            if !families.contains(&node.family) {
+                families.push(node.family);
             }
         }
-        let channels = zebra.len() > 1;
+        // A kind the nodes run one build of is named alone ("Zebra"); a kind with several
+        // builds by each node's program, with its build where two builds share that name.
+        let label = |node: &NodeInHerd| {
+            let builds = families.iter().filter(|f| f.same_kind(node.family)).count();
+            if builds < 2 {
+                return node.family.kind_label().to_owned();
+            }
+            let shared = witnesses
+                .iter()
+                .any(|other| other.family != node.family && other.program == node.program);
+            if shared {
+                // The top 32 bits, as 8 hex digits: a short commit hash's length.
+                format!(
+                    "{} · build {:08x}",
+                    node.program,
+                    node.family.build().0 >> 32
+                )
+            } else {
+                node.program.clone()
+            }
+        };
         let labels = |side: &[&NodeInHerd]| {
             let mut labels: Vec<String> = Vec::new();
             for node in side {
-                let label = node.family.label(channels);
+                let label = label(node);
                 if !labels.contains(&label) {
                     labels.push(label);
                 }

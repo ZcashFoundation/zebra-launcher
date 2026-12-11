@@ -17,14 +17,14 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, MachineResources, NodeResources,
+    ExitClass, MachineResources, NodeProgram, NodeResources,
     history::{Row, Span},
     metrics::names,
 };
 
 use super::{
     NodeFeed, RecMsg, Recent,
-    store::{self, ClosedRun, Counters, OpenRun, SeriesFiles, SeriesStore, Tier},
+    store::{self, ClosedRun, Counters, OpenRun, RunBuild, SeriesFiles, SeriesStore, Tier},
 };
 use crate::logfile::FailureStreak;
 
@@ -366,6 +366,12 @@ pub struct NodeView {
     probe: Option<(u64, SystemTime)>,
     /// How the newest run that ended ended: when, its class and its code.
     exit: Option<(SystemTime, ExitClass, Option<i32>)>,
+    /// The run the status names, and the sha256 of the binary it executed once hashed.
+    build: (u64, Option<String>),
+    /// The version the node reports.
+    version: Option<String>,
+    /// How Zeal came by its program.
+    verification: Option<&'static str>,
     height: Option<u32>,
     estimated: Option<u32>,
     peers: Option<u16>,
@@ -385,18 +391,28 @@ impl NodeView {
                 u16::try_from(stats.peers).unwrap_or(u16::MAX),
             )
         });
+        let status = feed.status.borrow();
         Self {
             probe: feed
                 .probe
                 .borrow()
                 .as_ref()
                 .map(|probe| (probe.run, probe.spawned_at)),
-            exit: feed
-                .status
-                .borrow()
+            exit: status
                 .last_exit
                 .as_ref()
                 .map(|exit| (exit.at, exit.class, exit.code)),
+            build: (
+                status.run,
+                status.build.as_ref().map(|build| build.sha256.clone()),
+            ),
+            version: feed
+                .stats
+                .borrow()
+                .as_ref()
+                .map(|stats| stats.zebrad_version.clone())
+                .filter(|version| !version.is_empty()),
+            verification: verification(&feed.program),
             height: stats.map(|stats| stats.0),
             estimated: stats.map(|stats| stats.1),
             peers: stats.map(|stats| stats.2),
@@ -419,6 +435,18 @@ impl NodeView {
 
     fn live(&self, run: u64) -> bool {
         self.probe.is_some_and(|(live, _)| live == run)
+    }
+}
+
+/// How Zeal came by `program`, for `runs.jsonl`. A release's names the commit its verification
+/// recorded, which comes with the start of a verified release: none runs yet.
+fn verification(program: &NodeProgram) -> Option<&'static str> {
+    match program {
+        NodeProgram::Bundled | NodeProgram::BundledBeta | NodeProgram::BundledNightly => {
+            Some("bundled")
+        }
+        NodeProgram::File { .. } => Some("picked"),
+        NodeProgram::Release { .. } => None,
     }
 }
 
@@ -460,6 +488,8 @@ pub struct NodeSeries {
     pub forgotten: bool,
     /// What the last tick borrowed.
     pub view: NodeView,
+    /// What the open run ran, as far as the ticks saw it.
+    run_build: RunBuild,
 }
 
 impl NodeSeries {
@@ -479,6 +509,7 @@ impl NodeSeries {
             generation: 0,
             forgotten: false,
             view: NodeView::default(),
+            run_build: RunBuild::default(),
         }
     }
 
@@ -606,6 +637,14 @@ impl NodeSeries {
             }
             if view.live(live.run) {
                 live.saw(now);
+                if let (run, Some(sha256)) = &view.build
+                    && *run == live.run
+                {
+                    self.run_build.sha256 = Some(sha256.clone());
+                }
+                if view.version.is_some() {
+                    self.run_build.version.clone_from(&view.version);
+                }
             }
             if let Some(net) = view.net.filter(|net| net.at >= live.spawned_at) {
                 for (counter, value) in [
@@ -730,6 +769,10 @@ impl NodeSeries {
 
     /// Notes in `node.json` that `live` started.
     fn start(&mut self, live: &Live, now: u64) {
+        self.run_build = RunBuild {
+            verification: self.view.verification.map(str::to_owned),
+            ..RunBuild::default()
+        };
         if let Some(store) = &mut self.series.store {
             let result = store.start_run(OpenRun {
                 started_at: unix(live.spawned_at),
@@ -758,6 +801,7 @@ impl NodeSeries {
                 ..live.counters
             },
             exact: live.closing.unwrap_or(false),
+            build: std::mem::take(&mut self.run_build),
         });
         self.series.wrote(ended.map(|_| ()), now);
         self.last_closed = Some(live.run);
@@ -896,6 +940,7 @@ impl ZealSeries {
             h1: None,
             totals: live.counters,
             exact: true,
+            build: RunBuild::default(),
         });
         self.series.wrote(result.map(|_| ()), now);
         self.live = None;

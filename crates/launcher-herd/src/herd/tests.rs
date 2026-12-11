@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, STALE_AFTER,
-    herd::{ExcludedWhy, HerdState, HerdView, Relation, Side},
+    herd::{BuildTag, ExcludedWhy, HerdState, HerdView, Relation, Side},
 };
 
 use super::{Engine, MemberFacts, Now, sim::SimChain};
@@ -18,6 +18,8 @@ struct Node {
     name: String,
     kind: NodeKind,
     program: NodeProgram,
+    /// The build its binary hashes to; `None` until hashed.
+    build: Option<BuildTag>,
     phase: Phase,
     /// When its run was spawned: unset unless a test follows its runs.
     started_at: Option<SystemTime>,
@@ -63,6 +65,7 @@ impl Harness {
                     name: name(index),
                     kind: NodeKind::Zebrad,
                     program: NodeProgram::Bundled,
+                    build: Some(bundled_build(&NodeProgram::Bundled)),
                     phase: Phase::Running,
                     started_at: None,
                     progress: 1.0,
@@ -108,7 +111,8 @@ impl Harness {
                     id: node.id.clone(),
                     name: node.name.clone(),
                     kind: node.kind,
-                    program: node.program.clone(),
+                    program: node.program.label(node.kind),
+                    build: node.build,
                     phase: node.phase.clone(),
                     started_at: node.started_at,
                     stats,
@@ -145,6 +149,12 @@ impl Harness {
         self.run_with(secs, |_, _| {})
     }
 
+    /// Node `index` runs `program`'s bundled binary.
+    fn run_program(&mut self, index: usize, program: NodeProgram) {
+        self.nodes[index].build = Some(bundled_build(&program));
+        self.nodes[index].program = program;
+    }
+
     fn height(&self, index: usize) -> u32 {
         self.chain.position(&id(index)).expect("placed").1
     }
@@ -156,6 +166,20 @@ impl Harness {
             self.chain.put(&id(index), branch, height + 1);
         }
     }
+}
+
+/// The build of a bundled channel's binary.
+fn bundled_build(program: &NodeProgram) -> BuildTag {
+    BuildTag(match program {
+        NodeProgram::BundledBeta => 0xbe7a_0000_0000_0001,
+        NodeProgram::BundledNightly => 0x9e77_0000_0000_0002,
+        _ => 0x57ab_0000_0000_0003,
+    })
+}
+
+/// The label of a bundled zebrad's program, which names its family in a split between builds.
+fn zebra(program: NodeProgram) -> String {
+    program.label(NodeKind::Zebrad)
 }
 
 fn relation(view: &HerdView, index: usize) -> Relation {
@@ -653,7 +677,7 @@ fn one_node_at_the_tip_takes_the_level_of_the_other() {
 #[test]
 fn a_split_between_channels_is_two_implementations_disagreeing() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
-    herd.nodes[2].program = NodeProgram::BundledBeta;
+    herd.run_program(2, NodeProgram::BundledBeta);
     herd.run(10);
     let branch = herd.chain.branch(H - 1);
     herd.chain.put(&id(2), branch, H + 1);
@@ -676,14 +700,18 @@ fn a_split_between_channels_is_two_implementations_disagreeing() {
     ));
     assert_eq!(
         view.headline,
-        "Zebra Stable and Zebra Beta disagree since block 3,551,203"
+        format!(
+            "{} and {} disagree since block 3,551,203",
+            zebra(NodeProgram::Bundled),
+            zebra(NodeProgram::BundledBeta)
+        )
     );
 }
 
 #[test]
 fn a_split_whose_other_side_stops_still_reads_as_a_sentence() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
-    herd.nodes[2].program = NodeProgram::BundledBeta;
+    herd.run_program(2, NodeProgram::BundledBeta);
     herd.run(10);
     let branch = herd.chain.branch(H - 1);
     herd.chain.put(&id(2), branch, H + 1);
@@ -718,7 +746,7 @@ fn a_split_against_several_implementations_names_both_sides() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
     herd.nodes[1].kind = NodeKind::Zakura;
     herd.nodes[1].name = "Zakura · Mainnet".into();
-    herd.nodes[2].program = NodeProgram::BundledBeta;
+    herd.run_program(2, NodeProgram::BundledBeta);
     herd.run(10);
     let branch = herd.chain.branch(H - 1);
     herd.chain.put(&id(2), branch, H + 1);
@@ -729,7 +757,66 @@ fn a_split_against_several_implementations_names_both_sides() {
     });
     assert_eq!(
         view.headline,
-        "Zebra Stable and Zakura disagree with Zebra Beta since block 3,551,203"
+        format!(
+            "{} and Zakura disagree with {} since block 3,551,203",
+            zebra(NodeProgram::Bundled),
+            zebra(NodeProgram::BundledBeta)
+        )
+    );
+}
+
+/// A family is a build, not a file name: two nodes on one binary are one family, and a picked
+/// file of the same name with other contents is another, named with its build.
+#[test]
+fn picked_files_of_one_name_are_families_by_their_contents() {
+    let split = |builds: [u64; 3]| -> HerdView {
+        let mut herd = Harness::new(Network::Mainnet, 3, H);
+        for (index, build) in builds.into_iter().enumerate() {
+            herd.nodes[index].program = NodeProgram::File {
+                path: format!("/home/me/build-{index}/zebrad"),
+            };
+            herd.nodes[index].build = Some(BuildTag(build));
+        }
+        herd.run(10);
+        let branch = herd.chain.branch(H - 1);
+        herd.chain.put(&id(2), branch, H + 1);
+        herd.run_with(30, |herd, elapsed| {
+            if elapsed % 10 == 0 {
+                herd.grow(&[0, 1, 2]);
+            }
+        })
+    };
+    let one = split([0x1111_1111_0000_0000; 3]);
+    assert!(
+        matches!(
+            relation(&one, 2),
+            Relation::Forked {
+                side: Side::Minority,
+                ..
+            }
+        ),
+        "one binary, one family: {:?}",
+        relation(&one, 2)
+    );
+    let two = split([
+        0x1111_1111_0000_0000,
+        0x1111_1111_0000_0000,
+        0x2222_2222_0000_0000,
+    ]);
+    assert!(
+        matches!(
+            relation(&two, 2),
+            Relation::Forked {
+                side: Side::Implementations,
+                ..
+            }
+        ),
+        "{:?}",
+        relation(&two, 2)
+    );
+    assert_eq!(
+        two.headline,
+        "zebrad (unverified, picked by you) · build 11111111 and zebrad (unverified, picked by you) · build 22222222 disagree since block 3,551,203"
     );
 }
 
@@ -752,7 +839,7 @@ fn two_nodes_that_split_cannot_name_the_odd_one() {
     );
     // Two channels, one node each: either may be the one cut off.
     let mut mixed = Harness::new(Network::Mainnet, 2, H);
-    mixed.nodes[1].program = NodeProgram::BundledNightly;
+    mixed.run_program(1, NodeProgram::BundledNightly);
     mixed.run(10);
     let branch = mixed.chain.branch(H - 2);
     mixed.chain.put(&id(1), branch, H + 1);
@@ -888,9 +975,7 @@ fn a_deep_fork_names_its_height_as_a_bound() {
     );
 
     // Two nodes on two channels.
-    let view = deep(2, &|herd| {
-        herd.nodes[1].program = NodeProgram::BundledNightly
-    });
+    let view = deep(2, &|herd| herd.run_program(1, NodeProgram::BundledNightly));
     assert!(
         view.headline.starts_with(
             "Zebra · Mainnet and Zebra · Mainnet 2 disagree since block 3,550,204 or earlier: one of them"
@@ -900,20 +985,28 @@ fn a_deep_fork_names_its_height_as_a_bound() {
     );
 
     // Two channels, and two implementations against one channel.
-    let view = deep(3, &|herd| herd.nodes[2].program = NodeProgram::BundledBeta);
+    let view = deep(3, &|herd| herd.run_program(2, NodeProgram::BundledBeta));
     assert_eq!(word(&view, 2), "disagrees since block 3,550,204 or earlier");
     assert_eq!(
         view.headline,
-        "Zebra Stable and Zebra Beta disagree since block 3,550,204 or earlier"
+        format!(
+            "{} and {} disagree since block 3,550,204 or earlier",
+            zebra(NodeProgram::Bundled),
+            zebra(NodeProgram::BundledBeta)
+        )
     );
     let view = deep(3, &|herd| {
         herd.nodes[1].kind = NodeKind::Zakura;
         herd.nodes[1].name = "Zakura · Mainnet".into();
-        herd.nodes[2].program = NodeProgram::BundledBeta;
+        herd.run_program(2, NodeProgram::BundledBeta);
     });
     assert_eq!(
         view.headline,
-        "Zebra Stable and Zakura disagree with Zebra Beta since block 3,550,204 or earlier"
+        format!(
+            "{} and Zakura disagree with {} since block 3,550,204 or earlier",
+            zebra(NodeProgram::Bundled),
+            zebra(NodeProgram::BundledBeta)
+        )
     );
 }
 

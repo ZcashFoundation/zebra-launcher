@@ -6,11 +6,11 @@
 //! Heights are `u32`, as zebrad's are; a fork's height is always the first block where the
 //! two branches differ, the block after their last common one.
 
-use std::{fmt, time::SystemTime};
+use std::{fmt, num::ParseIntError, time::SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Level, Network, NodeId, ZebradChannel};
+use crate::{Level, Network, NodeId};
 
 /// A block: its height and its hash, hex as zebrad writes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -34,25 +34,60 @@ pub enum Vote {
     None,
 }
 
-/// The consensus code a node runs. Two families that split are two implementations that
-/// disagree, not one node that is wrong; zebrad's channels count as families of their own,
-/// since their code differs.
+/// A build of a node's program: the first 64 bits of the sha256 of the binary it executed
+/// ([`crate::BuildId`]). It travels as 16 hex digits, since a JSON number loses the low bits of
+/// a `u64` in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", try_from = "String")]
+pub struct BuildTag(pub u64);
+
+impl BuildTag {
+    /// The tag of a node whose binary is not hashed yet: its kind alone tells its family.
+    pub const UNKNOWN: BuildTag = BuildTag(0);
+}
+
+impl From<BuildTag> for String {
+    fn from(tag: BuildTag) -> String {
+        format!("{:016x}", tag.0)
+    }
+}
+
+impl TryFrom<String> for BuildTag {
+    type Error = ParseIntError;
+
+    fn try_from(hex: String) -> Result<Self, Self::Error> {
+        u64::from_str_radix(&hex, 16).map(BuildTag)
+    }
+}
+
+/// The consensus code a node runs: its implementation and the build of it. Two families that
+/// split are two builds that disagree, not one node that is wrong: two zebrad releases, or
+/// two picked files of one name but other contents, are families of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "family", rename_all = "snake_case")]
 pub enum Family {
-    Zebra { channel: ZebradChannel },
-    Zakura,
+    Zebra { build: BuildTag },
+    Zakura { build: BuildTag },
 }
 
 impl Family {
-    /// The family's name: "Zebra", "Zebra Beta", "Zakura". `channels` says whether to name
-    /// zebrad's channel, which matters only when the nodes run more than one.
-    pub fn label(self, channels: bool) -> String {
+    /// The implementation's name: "Zebra" or "Zakura".
+    pub fn kind_label(self) -> &'static str {
         match self {
-            Family::Zebra { channel } if channels => format!("Zebra {}", channel.label()),
-            Family::Zebra { .. } => "Zebra".to_owned(),
-            Family::Zakura => "Zakura".to_owned(),
+            Family::Zebra { .. } => "Zebra",
+            Family::Zakura { .. } => "Zakura",
         }
+    }
+
+    pub fn build(self) -> BuildTag {
+        match self {
+            Family::Zebra { build } | Family::Zakura { build } => build,
+        }
+    }
+
+    /// Whether `other` is a build of the same implementation.
+    pub fn same_kind(self, other: Family) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
     }
 }
 
@@ -107,8 +142,8 @@ pub enum Side {
     Minority,
     /// No branch has a majority: Zeal can't tell which is right.
     NoMajority,
-    /// The split lines up with implementations (or zebrad channels): they disagree about
-    /// the rules, and Zeal counts no nodes.
+    /// The split lines up with implementations (or builds of one): they disagree about the
+    /// rules, and Zeal counts no nodes.
     Implementations,
 }
 
@@ -158,6 +193,9 @@ pub struct NodeInHerd {
     pub name: String,
     pub vote: Vote,
     pub family: Family,
+    /// Its program for people ([`crate::NodeProgram::label`]), which names its family when
+    /// the herd runs more than one build of its kind.
+    pub program: String,
     /// Its best block, from its latest statistics.
     pub tip: Option<BlockRef>,
     pub relation: Relation,
@@ -254,8 +292,9 @@ mod tests {
                 name: "Zebra · Mainnet".into(),
                 vote: Vote::Witness,
                 family: Family::Zebra {
-                    channel: ZebradChannel::Beta,
+                    build: BuildTag(0x3f2a_1b9c_4d5e_6f70),
                 },
+                program: "Zebra 7.0.0 (bundled)".into(),
                 tip: Some(BlockRef {
                     height: 3_551_204,
                     hash: "00ab".into(),
@@ -279,18 +318,9 @@ mod tests {
         assert_eq!(json["nodes"][0]["relation"]["relation"], "forked");
         assert_eq!(json["nodes"][0]["relation"]["side"], "minority");
         assert_eq!(json["nodes"][0]["family"]["family"], "zebra");
+        assert_eq!(json["nodes"][0]["family"]["build"], "3f2a1b9c4d5e6f70");
         let back: HerdView = serde_json::from_value(json).unwrap();
         assert_eq!(back, view);
         assert!(back.node(&id).is_some());
-    }
-
-    #[test]
-    fn families_name_zebrads_channel_only_when_it_matters() {
-        let beta = Family::Zebra {
-            channel: ZebradChannel::Beta,
-        };
-        assert_eq!(beta.label(false), "Zebra");
-        assert_eq!(beta.label(true), "Zebra Beta");
-        assert_eq!(Family::Zakura.label(true), "Zakura");
     }
 }

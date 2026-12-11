@@ -772,7 +772,11 @@ rows.
   ends.
 - **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
   class and code, CPU-seconds, bytes read and written, heights at the start and the end,
-  and `exact`. Runs leave it 2 years after their end.
+  and `exact`. Runs leave it 2 years after their end. A node's line also says what the run
+  ran, each key only when known: `sha256`, of the binary it executed (`Status.build`);
+  `version`, the one it reported (`getinfo`'s `build`); and `verification`, how Zeal came by
+  the binary: `bundled`, `picked`, or `release:<commit>` for a verified release. They are
+  taken while the run is live, so a run Zeal did not see end has none.
 - **A run's start and end** (`start_run`, `end_run`) change the store's base and open run
   first, whatever the writes of `node.json` and `runs.jsonl` do, so the rows (the base plus
   the open run) never fall and the line keeps the run's start and `h0`. A line that could

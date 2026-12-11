@@ -475,6 +475,26 @@ pub struct Status {
     /// requested after zebrad had already exited is not one.
     #[serde(default)]
     pub last_stop: Option<StopReport>,
+    /// The binary run `run` executed, once hashed after its spawn; `None` before. A status
+    /// from a backend without the field reads as none.
+    #[serde(default)]
+    pub build: Option<BuildId>,
+}
+
+/// The binary a run executed: on Linux the file the process runs, even if its path was
+/// replaced after the spawn; elsewhere the file at its path right after the spawn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildId {
+    /// Its sha256, 64 lowercase hex digits.
+    pub sha256: String,
+}
+
+impl BuildId {
+    /// Its family's tag ([`herd::Family`]); `None` for a digest that is not hex.
+    pub fn tag(&self) -> Option<herd::BuildTag> {
+        let prefix = self.sha256.get(..16)?;
+        u64::from_str_radix(prefix, 16).ok().map(herd::BuildTag)
+    }
 }
 
 fn default_true() -> bool {
@@ -510,6 +530,7 @@ impl Default for Status {
             stop_is_graceful: true,
             restarts: 0,
             last_stop: None,
+            build: None,
         }
     }
 }

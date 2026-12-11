@@ -20,7 +20,7 @@
 //! | `race` | Zebra · Mainnet 2 holds a competing block at every new height: normal |
 //! | `split` | Zebra · Mainnet and Zebra · Mainnet 2 split, and no side has a majority |
 //! | `impl` | Zakura · Mainnet is on a chain of its own: Zebra and Zakura disagree |
-//! | `channels` | Zebra · Mainnet 3, on Beta, is on a chain of its own: Zebra Stable and Zebra Beta disagree |
+//! | `channels` | Zebra · Mainnet 3, on Beta, is on a chain of its own: the Stable and Beta builds disagree |
 //! | `restart` | Zebra · Mainnet 2 is restarting |
 //! | `deepfork` | Zebra · Mainnet 2 is on a chain that split 1,500 blocks ago |
 //! | `silent` | Zebra · Mainnet 2, a block ahead, does not answer probes |
@@ -40,8 +40,8 @@ use std::{
 
 use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
 use launcher_types::{
-    Network, NodeId, NodeStats, Phase, SYNCED_PROGRESS,
-    herd::{BlockRef, HerdView, Vote},
+    Network, NodeId, NodeProgram, NodeStats, Phase, SYNCED_PROGRESS,
+    herd::{BlockRef, BuildTag, HerdView, Vote},
 };
 use leptos::prelude::*;
 
@@ -296,15 +296,29 @@ fn facts(network: Network) -> Vec<MemberFacts> {
         .into_iter()
         .filter(|(info, _, _)| info.network == network)
         .map(|(info, status, stats)| MemberFacts {
+            program: info.program.label(info.kind),
+            build: Some(mock_build(&info.program)),
             id: info.id,
             name: info.name,
             kind: info.kind,
-            program: info.program,
             phase: status.phase,
             started_at: status.started_at,
             stats,
         })
         .collect()
+}
+
+/// A build per program, as hashing its binary would give: every node on one program is one
+/// family.
+fn mock_build(program: &NodeProgram) -> BuildTag {
+    // FNV-1a over the program, its path included.
+    BuildTag(
+        format!("{program:?}")
+            .bytes()
+            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            }),
+    )
 }
 
 fn publish(view: HerdView) {

@@ -182,7 +182,7 @@ mod tests {
 
     use launcher_types::{
         Network,
-        herd::{Family, NodeInHerd, Relation, Vote},
+        herd::{BuildTag, Family, NodeInHerd, Relation, Vote},
     };
 
     use super::*;
@@ -196,7 +196,10 @@ mod tests {
                 id: NodeId::new("zebrad-mainnet-2").unwrap(),
                 name: "Zebra · Mainnet 2".into(),
                 vote: Vote::Witness,
-                family: Family::Zakura,
+                family: Family::Zebra {
+                    build: BuildTag::UNKNOWN,
+                },
+                program: "Zebra 7.0.0 (bundled)".into(),
                 tip: None,
                 relation: Relation::Lagging { blocks: 6 },
                 level: Level::Attention,

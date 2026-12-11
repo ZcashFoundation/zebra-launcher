@@ -823,12 +823,7 @@ mod tests {
             run: 1,
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: None,
-            health_addr: None,
-            last_exit: None,
-            stale: None,
-            stop_is_graceful: true,
-            restarts: 0,
-            last_stop: None,
+            ..Status::default()
         }
     }
 

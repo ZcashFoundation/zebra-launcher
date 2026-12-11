@@ -259,8 +259,22 @@ pub struct OpenRun {
     pub h0: Option<u32>,
 }
 
+/// What a run ran, for its `runs.jsonl` line; each part when known.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunBuild {
+    /// The sha256 of the binary it executed ([`launcher_types::BuildId`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// The version it reported: `getinfo`'s `build`, without its `v`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// How Zeal came by the binary: `bundled`, `picked` or `release:<commit>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<String>,
+}
+
 /// How the open run ended, for [`SeriesStore::end_run`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClosedRun {
     /// When it ended, in Unix seconds.
     pub ended: u64,
@@ -275,6 +289,8 @@ pub struct ClosedRun {
     /// Whether the totals come from a reading of the exited run, rather than the last
     /// reading before its end.
     pub exact: bool,
+    /// What it ran.
+    pub build: RunBuild,
 }
 
 /// One line of `runs.jsonl`.
@@ -305,6 +321,9 @@ pub struct RunRecord {
     /// Whether the figures were read after the run ended, rather than taken from the last
     /// reading before (a run Zeal did not see end, or whose final reading failed).
     pub exact: bool,
+    /// What it ran; none for a run Zeal did not see end.
+    #[serde(flatten)]
+    pub build: RunBuild,
 }
 
 impl RunRecord {
@@ -556,6 +575,7 @@ impl SeriesStore {
             h0: open.and_then(|open| open.h0),
             h1: closed.h1,
             exact: closed.exact,
+            build: closed.build,
         };
         self.state.base = self.state.base.plus(totals);
         self.unwritten_runs.extend_from_slice(&json_line(&record));
@@ -649,6 +669,7 @@ fn close_inexact(open: OpenRun, base: Counters, latest: Option<Row>) -> RunRecor
         h0: open.h0,
         h1: during.and_then(|row| row.height),
         exact: false,
+        build: RunBuild::default(),
     }
 }
 
@@ -1285,6 +1306,7 @@ mod tests {
                 h1: Some(20),
                 totals: first_totals,
                 exact: true,
+                build: RunBuild::default(),
             })
             .expect("the run closes");
         assert_eq!(store.base(), first_totals);
@@ -1324,6 +1346,7 @@ mod tests {
             h0: Some(20),
             h1: Some(50),
             exact: false,
+            build: RunBuild::default(),
         };
         assert_eq!(closed.as_ref(), Some(&want));
         assert_eq!(store.open_run(), None);
@@ -1407,6 +1430,7 @@ mod tests {
             h1: Some(200),
             totals,
             exact: true,
+            build: RunBuild::default(),
         };
         let stored = || -> NodeJson {
             serde_json::from_slice(&fs::read(&files.node_json).expect("node.json reads"))
@@ -1445,6 +1469,7 @@ mod tests {
             h0: Some(100),
             h1: Some(200),
             exact: true,
+            build: RunBuild::default(),
         };
         assert_eq!(lines(), std::slice::from_ref(&first_line));
 

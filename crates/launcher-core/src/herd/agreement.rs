@@ -32,7 +32,7 @@ use std::{
 
 use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
 use launcher_types::{
-    Network, NodeId, NodeStats, Phase, Status,
+    BuildId, Network, NodeId, NodeStats, Phase, Status,
     herd::{BlockRef, HerdView, Vote},
 };
 use tokio::{
@@ -120,15 +120,17 @@ impl MemberInput {
 
     fn facts(&self) -> MemberFacts {
         let spec = self.spec.borrow().clone();
-        let (phase, started_at) = {
+        let (phase, started_at, build) = {
             let status = self.status.borrow();
-            (status.phase.clone(), status.started_at)
+            let build = status.build.as_ref().and_then(BuildId::tag);
+            (status.phase.clone(), status.started_at, build)
         };
         MemberFacts {
             id: self.id.clone(),
             name: spec.name,
             kind: spec.kind,
-            program: spec.program,
+            program: spec.program.label(spec.kind),
+            build,
             phase,
             started_at,
             stats: self.stats.borrow().clone(),
