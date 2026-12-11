@@ -3,7 +3,7 @@
 //! its next start ("Restart now" while it runs), and removing it, keeping or deleting its data
 //! (Zeal keeps at least one node).
 
-use launcher_types::{NodeInfo, NodeKind, NodePort, NodeProgram, NodeUpdate, Status};
+use launcher_types::{NodeInfo, NodePort, NodeProgram, NodeUpdate, Status};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -419,8 +419,12 @@ pub fn NodeSettings() -> impl IntoView {
                         ),
                     ] />
                     {move || {
-                        (kind.get() == NodeKind::Zebrad)
-                            .then(|| view! { <p class="muted">"zebrad's own settings are on the Configure tab."</p> })
+                        let (program, file) = (kind.get().program(), kind.get().config_file());
+                        view! {
+                            <p class="muted">
+                                {format!("{program}'s own settings, its {file}, are on the Configure tab.")}
+                            </p>
+                        }
                     }}
                 </fieldset>
             </form>

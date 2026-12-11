@@ -237,7 +237,11 @@ database formats cannot safely be reopened by Stable. A separate node and data
 folder is the safe way to try another channel.
 
 The Docs tab exposes Book, Config and Changes through
-`AppState::open_docs(DocsSection)`. Its typed API wrapper calls the backend's
+`AppState::open_docs(DocsSection)`, for a node on a bundled zebrad (its program
+has a channel): with several nodes, others have no Docs tab, and with one the
+page says Zeal has offline documentation for its bundled zebrad only, as the
+strip's version is a release-notes link only for a bundled zebrad. Every node
+has a Configure tab: a Zakura node's edits its `zakura.toml` as text. Its typed API wrapper calls the backend's
 `get_node_docs(node)` command and receives `NodeDocs`. In Tauri those paths
 identify absolute local HTML resources generated from the node's exact pinned
 Zebra commit, and the view embeds the selected page through the local asset

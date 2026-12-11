@@ -117,6 +117,14 @@ impl NodeKind {
         }
     }
 
+    /// The configuration file a node of the kind has in its folder.
+    pub fn config_file(self) -> &'static str {
+        match self {
+            NodeKind::Zebrad => "zebrad.toml",
+            NodeKind::Zakura => "zakura.toml",
+        }
+    }
+
     /// Whether Zeal ships the kind's binary. Every other kind runs a program the user has.
     pub fn bundled(self) -> bool {
         self == NodeKind::Zebrad

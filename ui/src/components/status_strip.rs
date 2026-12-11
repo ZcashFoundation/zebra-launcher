@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{NodeKind, NodeStats, Phase, RpcProblem, Status};
+use launcher_types::{NodeStats, Phase, RpcProblem, Status};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -187,12 +187,13 @@ pub fn StatusStrip() -> impl IntoView {
                     <dd>
                         {move || {
                             let node = state.node();
-                            let zebra = node.info.with(|info| info.kind == NodeKind::Zebrad);
+                            // Zeal has release notes offline for its bundled zebrad only.
+                            let bundled = node.info.with(|info| info.program.channel().is_some());
                             let version = node.stats.with(|stats| {
                                 stats.as_ref().map(|stats| stats.zebrad_version.clone())
                             });
                             match version {
-                                Some(version) if zebra => {
+                                Some(version) if bundled => {
                                     let label = format!("Read zebrad {version} release notes");
                                     view! {
                                         <button

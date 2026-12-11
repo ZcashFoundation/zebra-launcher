@@ -159,12 +159,17 @@ pub fn Docs() -> impl IntoView {
 
     Effect::new(move |_| {
         reloads.get();
-        let id = state.node().info.with(|info| info.id.clone());
+        let (id, bundled) =
+            (state.node().info).with(|info| (info.id.clone(), info.program.channel().is_some()));
         let mine = request.get_untracked().saturating_add(1);
         request.set(mine);
         docs.set(None);
-        loading.set(true);
         load_error.set(None);
+        // Zeal has offline documentation for its bundled zebrad only: nothing to read.
+        loading.set(bundled);
+        if !bundled {
+            return;
+        }
         spawn_local(async move {
             let result = api::get_node_docs(&id).await;
             if !newest(request, mine) {
@@ -259,7 +264,11 @@ pub fn Docs() -> impl IntoView {
                         }
                         .into_any()
                     } else if docs.with(Option::is_none) {
-                        view! { <p class="docs-status muted">"Documentation is unavailable for this node."</p> }
+                        view! {
+                            <p class="docs-status muted">
+                                "Zeal has offline documentation for its bundled zebrad only."
+                            </p>
+                        }
                             .into_any()
                     } else {
                         ().into_any()

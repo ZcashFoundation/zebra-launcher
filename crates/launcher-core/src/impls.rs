@@ -48,7 +48,7 @@ const SCRUB_ENV: &[&str] = &["ZEBRA_", "ZAKURA_", "ZEAL_"];
 
 pub static ZEBRAD: Impl = Impl {
     kind: NodeKind::Zebrad,
-    config_file: "zebrad.toml",
+    config_file: NodeKind::Zebrad.config_file(),
     scrub_env: SCRUB_ENV,
     set_env: &[
         ("ZEBRA_TRACING__USE_COLOR", "false"),
@@ -71,7 +71,7 @@ pub static ZEBRAD: Impl = Impl {
 
 pub static ZAKURA: Impl = Impl {
     kind: NodeKind::Zakura,
-    config_file: "zakura.toml",
+    config_file: NodeKind::Zakura.config_file(),
     scrub_env: SCRUB_ENV,
     set_env: &[
         ("ZAKURA_TRACING__USE_COLOR", "false"),
