@@ -302,6 +302,10 @@ pub enum LogEvent {
     FatalError { message: String },
     /// Another process holds the state database lock.
     DbLocked { message: String },
+    /// The state database could not be opened, and the node does not say why: Zakura's error
+    /// is the same for a lock another process holds, a folder it cannot write and a broken
+    /// database.
+    DbOpenFailed { message: String },
     /// A listener address is already in use.
     PortInUse { message: String },
     /// Any other panic.
@@ -321,6 +325,9 @@ pub enum ExitClass {
     EosHalt,
     /// Another process holds the state database lock.
     DbLocked,
+    /// The state database could not be opened, for a reason the node does not tell
+    /// ([`LogEvent::DbOpenFailed`]).
+    DbOpenFailed,
     /// A listener address is already in use.
     PortInUse,
     /// The process could not be started at all, for example because the binary is missing.
@@ -337,6 +344,7 @@ impl ExitClass {
             ExitClass::ConfigError
                 | ExitClass::EosHalt
                 | ExitClass::DbLocked
+                | ExitClass::DbOpenFailed
                 | ExitClass::PortInUse
                 | ExitClass::SpawnFailed
         )

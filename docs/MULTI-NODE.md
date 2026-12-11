@@ -67,7 +67,7 @@ the registry and the UI stay generic:
 | Ports | P2P, RPC, metrics and health: 8233/8232/9999/8080 on Mainnet, 18233/18232/9999/18080 on Testnet | the same, plus QUIC on UDP: 8234, 18234 on Testnet |
 | Managed keys | those in [ARCHITECTURE.md](ARCHITECTURE.md#config-protocol) | the same, plus `network.identity_dir = <node>/identity` (else nodes share one iroh key), `network.zakura.listen_addr = 0.0.0.0:<QUIC port>`, and `state.storage_mode = "pruned"` for a pruned node |
 | Logs | `zebrad::` and `zebra_` targets, "Zebra" in messages | `zakurad::` and `zakura_` targets, read as zebrad's for analysis (`canonical_target`) and shown as written; "Zakura" and "zakura" in its configuration and fatal errors |
-| Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a locked database and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101) |
+| Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a database it cannot open and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101). Its database error does not say whether a lock, the folder's permissions or a broken database is to blame, so it is `DbOpenFailed`, not `DbLocked` |
 | Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
 | Pruning | not offered | chosen when the node is added, for good; keeps Zakura's minimum of 10,000 blocks of transactions |
 | Configure page | the form and the file as text | the file as text only: the form's schema is zebrad's |

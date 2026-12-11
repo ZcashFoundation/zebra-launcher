@@ -517,7 +517,11 @@ impl<'a> Facts<'a> {
         let detail = exit.and_then(|exit| exit.detail.as_deref());
         let mut parts = Vec::new();
         match (class, &status.stale) {
-            (ExitClass::DbLocked, Some(stale)) => parts.push(stale_text(stale)),
+            // A node from an earlier run that still holds the folder is the likely cause of
+            // a database Zakura could not open too.
+            (ExitClass::DbLocked | ExitClass::DbOpenFailed, Some(stale)) => {
+                parts.push(stale_text(stale))
+            }
             _ => {
                 if let Some(detail) = detail {
                     parts.push(first_line(detail).to_owned());
@@ -537,8 +541,14 @@ impl<'a> Facts<'a> {
         let actions = match class {
             ExitClass::ConfigError => vec![Action::OpenConfigure, Action::ResetConfig],
             ExitClass::EosHalt => Vec::new(),
-            ExitClass::DbLocked if status.stale.is_some() => vec![Action::StartKillingStale],
+            ExitClass::DbLocked | ExitClass::DbOpenFailed if status.stale.is_some() => {
+                vec![Action::StartKillingStale]
+            }
             ExitClass::DbLocked | ExitClass::Clean => vec![Action::Start],
+            ExitClass::DbOpenFailed => vec![
+                Action::Start,
+                Action::ShowInLogs(log_filter(detail, "state database")),
+            ],
             ExitClass::PortInUse => vec![
                 Action::OpenConfigure,
                 Action::ShowInLogs(log_filter(detail, "already in use")),

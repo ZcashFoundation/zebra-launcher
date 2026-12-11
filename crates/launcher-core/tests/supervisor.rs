@@ -203,7 +203,8 @@ async fn a_node_logging_only_warnings_reaches_running() {
 /// says "Zebra"; it ends a locked database or a QUIC port in use with a WARN line where zebrad
 /// panics, and its panics exit 101. A Zakura node reaches Running through its RPC, stops
 /// cleanly, and each failure is classified, a stray `ZAKURA_*` variable its loader refuses
-/// included.
+/// included. Its line for a locked database is the one for any database RocksDB cannot open,
+/// a folder it cannot write or a broken one, so it is not taken for a lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zakura_node_runs_stops_and_is_classified() {
     let fx = zakura_fixture("ok");
@@ -219,9 +220,9 @@ async fn a_zakura_node_runs_stops_and_is_classified() {
         (
             "db-locked",
             None,
-            ExitClass::DbLocked,
+            ExitClass::DbOpenFailed,
             1,
-            "holds the database lock",
+            "cannot open state database",
         ),
         (
             "quic-in-use",

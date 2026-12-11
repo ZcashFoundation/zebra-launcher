@@ -41,6 +41,7 @@ pub fn exit_class_text(class: ExitClass) -> &'static str {
         ExitClass::ConfigError => "zebrad rejected its configuration",
         ExitClass::EosHalt => "this zebrad release is past its end of support",
         ExitClass::DbLocked => "another zebrad is using the state database",
+        ExitClass::DbOpenFailed => "the state database could not be opened",
         ExitClass::PortInUse => "a port zebrad needs is already in use",
         ExitClass::SpawnFailed => "zebrad could not be started",
         ExitClass::Crash => "zebrad crashed",

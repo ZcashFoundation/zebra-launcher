@@ -32,7 +32,8 @@
 //!
 //! `FAKE_ZEBRAD_IMPL=zakura` plays Zakura: `zakurad 1.9.1 --version`, `zakurad::` and
 //! `zakura_` targets, "Zakura" and "zakura" in its configuration and fatal errors, a locked
-//! database ended by a WARN `shutting down Zakura due to an error` line and exit 1, panics
+//! database ended by a WARN `shutting down Zakura due to an error` line and exit 1 (Zakura's
+//! line says only that the database could not be opened, as for any RocksDB error), panics
 //! that unwind (exit 101), and the page `tests/fixtures/zakura-metrics.txt`. It refuses, as a
 //! configuration error, a `ZEBRA_*` or `ZAKURA_*` variable other than the tracing colour ones,
 //! as Zakura's loader fails on a key it does not know.
@@ -436,7 +437,7 @@ async fn run(
     }
     if mode == "db-locked" && zakura() {
         return shut_down_on_error(
-            "cannot open state database at \"<DATA_DIR>/state/state/v31/regtest\". Hint: check whether another process holds the database lock and whether cache_dir is readable and writable",
+            "state initialization failed: cannot open state database at \"<DATA_DIR>/state/state/v31/regtest\". Hint: check whether another process holds the database lock and whether cache_dir is readable and writable",
         );
     }
     if mode == "db-locked" {

@@ -1131,6 +1131,7 @@ impl Actor {
             if let LogEvent::FatalError { message }
             | LogEvent::Panic { message }
             | LogEvent::DbLocked { message }
+            | LogEvent::DbOpenFailed { message }
             | LogEvent::PortInUse { message }
             | LogEvent::EosHalt { message } = event
             {

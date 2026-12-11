@@ -291,7 +291,7 @@ impl Detector {
         // A listener that cannot bind ends zebrad's start with an error, not a
         // panic: `shutting down Zebra due to an error error=Address already in use
         // (os error 98) report=`, at ERROR. Zakura logs it at WARN, says Zakura,
-        // and ends this way when its database is locked too.
+        // and ends this way when it cannot open its database too.
         let shutting_down = |product| {
             message
                 .strip_prefix("shutting down ")
@@ -313,6 +313,10 @@ impl Detector {
                 let message = error.to_string();
                 return Some(LogEvent::DbLocked { message });
             }
+            if error.contains(ZAKURA_DB_OPEN) {
+                let message = error.to_string();
+                return Some(LogEvent::DbOpenFailed { message });
+            }
             if is_address_in_use(error) {
                 let message = match self.opening.take() {
                     Some(listener) => format!("{listener}: {error}"),
@@ -329,16 +333,17 @@ impl Detector {
 const LIGHTWALLETD_TARGET: &str = "zebra_rpc::lightwalletd::server";
 
 /// Whether an error message says another process holds the state database:
-/// zebrad 7.0's panic, zebrad 7.1's, and Zakura's error.
+/// zebrad 7.0's panic and zebrad 7.1's.
 fn is_db_locked(message: &str) -> bool {
-    [
-        "Database likely already open",
-        "locked by another process",
-        "another process holds the database lock",
-    ]
-    .iter()
-    .any(|text| message.contains(text))
+    ["Database likely already open", "locked by another process"]
+        .iter()
+        .any(|text| message.contains(text))
 }
+
+/// Zakura's error for any database RocksDB refuses to open. Its hint names a held lock and a
+/// folder it cannot write, but the error leaves out RocksDB's own, which says which: the
+/// message cannot tell a lock from a folder it cannot write or a broken database.
+const ZAKURA_DB_OPEN: &str = "cannot open state database at ";
 
 /// Whether an error message is the OS's "address in use": `os error 98` on
 /// Linux, 48 on macOS and 10048 on Windows. An io::Error's `Debug` text names
@@ -393,6 +398,7 @@ pub fn classify_event(event: &LogEvent) -> Option<ExitClass> {
         LogEvent::ConfigError => ExitClass::ConfigError,
         LogEvent::EosHalt { .. } => ExitClass::EosHalt,
         LogEvent::DbLocked { .. } => ExitClass::DbLocked,
+        LogEvent::DbOpenFailed { .. } => ExitClass::DbOpenFailed,
         LogEvent::PortInUse { .. } => ExitClass::PortInUse,
         _ => return None,
     })
@@ -717,6 +723,12 @@ mod tests {
                     message: "x".into(),
                 },
                 ExitClass::DbLocked,
+            ),
+            (
+                LogEvent::DbOpenFailed {
+                    message: "x".into(),
+                },
+                ExitClass::DbOpenFailed,
             ),
             (
                 LogEvent::PortInUse {

@@ -102,6 +102,16 @@ again once the node is stopped, so the removal never leaves it running unseen.
 The launcher never reuses a terminal zebrad's state directory, so otherwise this means two
 launchers or a manual zebrad pointed at the launcher's data dir.
 
+## The state database could not be opened (Zakura)
+
+Zakura ends with `cannot open state database at "<folder>"` for anything that stops RocksDB
+opening its database, and does not say which: another zakurad using the folder, a folder it
+cannot write, a full or failing disk, or a broken database. Zeal does not retry. Check that
+no other zakurad runs on the node's data folder (one Zeal started earlier shows the banner
+above), that you can write to the folder the line names, and that the disk has room. If all
+three hold, the database may be broken: remove the node with "Delete its chain state" in
+Node settings and add it again.
+
 ## Channel or database version is incompatible
 
 A node's Stable, Beta or Nightly channel is fixed when it is created. This is

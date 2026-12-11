@@ -501,7 +501,8 @@ little). `ExitClass` has these variants:
 | --- | --- | --- |
 | `ConfigError` | stderr `Zebra could not load the provided configuration` (Zakura: `Zakura could not …`) | `Failed`, not retried |
 | `EosHalt` | panic `Zebra refuses to run` (Zakura: `Zakura refuses to run`) | `Failed`, not retried |
-| `DbLocked` | panic `Database likely already open` (zebrad 7.0) or `is locked by another process` (7.1 on); Zakura's `shutting down Zakura due to an error` line saying `another process holds the database lock` | `Failed`, not retried |
+| `DbLocked` | panic `Database likely already open` (zebrad 7.0) or `is locked by another process` (7.1 on) | `Failed`, not retried |
+| `DbOpenFailed` | Zakura's `shutting down Zakura due to an error` line saying `cannot open state database at`: Zakura gives that error for anything RocksDB refuses (a lock another process holds, a folder it cannot write, a broken database) and drops RocksDB's reason, so Zeal does not call it a lock | `Failed`, not retried |
 | `PortInUse` | panic `... already in use` (on Windows `os error 10048` or `kind: AddrInUse`, since the OS text is localized) while opening a listener, or the `shutting down … due to an error` line saying so (ERROR from zebrad's light wallet listener, WARN from Zakura, whose QUIC listener ends this way), or the check before the spawn found one of the node's ports held (`spawned: false`; Zakura's QUIC port is probed over UDP) | `Failed`, not retried |
 | `SpawnFailed` | the process could not be started, for example because the sidecar is missing (`spawned: false`) | `Failed`, not retried |
 | `Crash` | any other exit the launcher did not ask for: non-zero code, signal or panic | `Backoff`: 1 s doubling to 60 s; `Failed{Crash}` after 5 crashes in 10 min |
