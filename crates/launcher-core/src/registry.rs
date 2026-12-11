@@ -399,7 +399,8 @@ impl NodeHandle {
     /// done ([`firstrun::start_allowed`]) and not while its data is being
     /// changed, holding a start permit until zebrad's RPC answered, or at most
     /// [`supervisor::START_REPLY_WAIT`], after [`Self::prepare`]. A stop sent meanwhile ends
-    /// the start, which then returns `Ok` ([`unless_cancelled`]).
+    /// the start, which then returns `Ok` ([`unless_cancelled`]), also while its release is
+    /// still downloading: the permit goes with it.
     pub async fn start(
         &self,
         settings: &Settings,
@@ -407,23 +408,35 @@ impl NodeHandle {
     ) -> Result<(), StartError> {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
-        self.prepare().await?;
+        let seen = *self.supervisor.stops().borrow();
+        if !self.prepare(seen).await? {
+            return Ok(());
+        }
+        let options = StartOptions {
+            stops_seen: Some(seen),
+            ..options
+        };
         unless_cancelled(self.supervisor.start_with(options).await)
     }
 
     /// What every start does first, refused while a config apply holds the node's config
     /// permit: it resolves the node's program, which its supervisor runs from its next spawn
     /// on, crash restarts included. A program that does not resolve fails that spawn as
-    /// `SpawnFailed` with the reason. The managed keys of `zebrad.toml` are written again right
-    /// before each spawn ([`runtime::spawn`]), which skips them while the permit is held, so it
-    /// is not held here.
-    async fn prepare(&self) -> Result<(), StartError> {
+    /// `SpawnFailed` with the reason. False when a stop was sent first, after the `seen` ones
+    /// ([`supervisor::SupervisorHandle::stops`]): the start ends, and a download goes on
+    /// without it. The managed keys of `zebrad.toml` are written again right before each spawn
+    /// ([`runtime::spawn`]), which skips them while the permit is held, so it is not held here.
+    async fn prepare(&self, seen: u64) -> Result<bool, StartError> {
         drop(
             self.gates
                 .try_config_permit()
                 .map_err(StartError::Refused)?,
         );
-        Ok(self.set_program().await?)
+        let mut stops = self.supervisor.stops();
+        tokio::select! {
+            set = self.set_program() => set.map(|()| true).map_err(StartError::from),
+            Ok(_) = stops.wait_for(|stops| *stops != seen) => Ok(false),
+        }
     }
 
     /// Resolves the node's program and gives it to its supervisor, which runs it from its next
@@ -499,12 +512,20 @@ impl NodeHandle {
     }
 
     /// Stops the node, then starts it again, under the same rules as
-    /// [`NodeHandle::start`].
+    /// [`NodeHandle::start`]: a stop sent meanwhile, also while the restart stops the node,
+    /// ends it there.
     pub async fn restart(&self, settings: &Settings) -> Result<(), StartError> {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
-        self.prepare().await?;
-        unless_cancelled(self.supervisor.restart().await)
+        let seen = *self.supervisor.stops().borrow();
+        if !self.prepare(seen).await? {
+            return Ok(());
+        }
+        let options = StartOptions {
+            stops_seen: Some(seen),
+            ..StartOptions::default()
+        };
+        unless_cancelled(self.supervisor.restart_with(options).await)
     }
 }
 

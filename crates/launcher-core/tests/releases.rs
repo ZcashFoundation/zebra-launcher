@@ -2,10 +2,11 @@
 //! list revalidated with its ETag, tampered checksums rejected for good, a program that does
 //! not run here unsupported, failed downloads retried later, the size and time bounds, and
 //! cleanup; `window` over random lists; and the registry's nodes on a release: started after
-//! its download, refused when the program changed since, removed with its release, and
-//! retiring it at their end of support. Linux only, as releases are. The server plays Zakura's
-//! v1.9.1 from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign
-//! key, whose program runs fake-zebrad, or from a folder beside it whose program does not.
+//! its download, that start ended by a stop, refused when the program changed since, removed
+//! with its release, and retiring it at their end of support. Linux only, as releases are. The
+//! server plays Zakura's v1.9.1 from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with
+//! the test minisign key, whose program runs fake-zebrad, or from a folder beside it whose
+//! program does not.
 
 #![cfg(target_os = "linux")]
 
@@ -546,6 +547,35 @@ async fn a_node_on_a_release_starts_after_its_download_and_runs_it() {
         contains(&log, "fake zakurad v1.9.1 runs"),
         "the verified program ran"
     );
+    within(registry.shutdown()).await;
+}
+
+/// S12 review: a stop while a start's release downloads found nothing to stop, and the start
+/// held its permit (no removal) until the download ended, then ran the node. Now the stop ends
+/// the start at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_ends_a_start_whose_release_is_downloading() {
+    let (addr, _) = serve(site(Archive::Stalls)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    let start = tokio::spawn({
+        let node = node.clone();
+        async move { node.start(&first_run_done(), StartOptions::default()).await }
+    });
+    let mut watch = releases.watch();
+    let downloading = |r: &ReleaseInfo| matches!(r.state, ReleaseState::Downloading { .. });
+    within(watch.wait_for(|all| all.iter().any(|r| r.tag == TAG && downloading(r))))
+        .await
+        .expect("the task runs");
+
+    within(node.supervisor.stop()).await.expect("stopped");
+    let started = within(start).await.expect("the start's task");
+    assert!(started.is_ok(), "a stop is not a failure: {started:?}");
+    assert_eq!(node.supervisor.status().phase, Phase::Stopped);
+    within(registry.remove(&node.id, false))
+        .await
+        .expect("no start holds the node");
     within(registry.shutdown()).await;
 }
 

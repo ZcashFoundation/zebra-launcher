@@ -3184,7 +3184,12 @@ async fn an_update_brings_back_a_node_it_stops_halfway_through_a_restart() {
     within(restart)
         .await
         .expect("the restart task")
-        .expect("restarted");
+        .expect("a stop ends a restart, which did not fail");
+    // The update's stop came last, so the restart did not start zebrad during the install.
+    assert_eq!(node.supervisor.status().phase, Phase::Stopped);
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
 
     // Stopped by the user: not brought back.
     let stop = tokio::spawn({

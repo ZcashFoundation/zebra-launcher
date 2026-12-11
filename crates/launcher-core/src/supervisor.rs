@@ -260,7 +260,8 @@ pub enum SupervisorError {
     /// started; the message names it.
     #[error("{0}")]
     PortInUse(String),
-    /// A stop sent after the start cancelled it: the start was waiting for an earlier stop to
+    /// A stop sent after the start cancelled it: the start was still being prepared (its
+    /// release downloading, [`StartOptions::stops_seen`]), or waiting for an earlier stop to
     /// finish, so zebrad was not started again, or for its run's RPC, and that run is stopping.
     #[error("a stop sent after the start cancelled it")]
     Cancelled,
@@ -287,6 +288,11 @@ pub struct StartOptions {
     /// meanwhile: a config apply's start. [`SupervisorConfig::before_spawn`] then writes the
     /// managed keys, which it otherwise leaves to the permit's holder.
     pub holds_config: bool,
+    /// How many stops had been sent ([`SupervisorHandle::stops`]) when the caller began to
+    /// prepare the start: if one was sent since, while there was nothing to stop yet (a
+    /// release downloading), the start is cancelled ([`SupervisorError::Cancelled`]). `None`
+    /// checks nothing.
+    pub stops_seen: Option<u64>,
 }
 
 /// A log subscription: what was logged so far, then a live feed.
@@ -367,6 +373,8 @@ pub struct SupervisorHandle {
     probe: watch::Receiver<Option<TreeProbe>>,
     log_counts: watch::Receiver<LogCounts>,
     stop_grace: Duration,
+    /// Every stop sent, counted as it is sent ([`SupervisorHandle::stops`]).
+    stops: Arc<watch::Sender<u64>>,
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
@@ -382,11 +390,12 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
     });
     let (probe_tx, probe_rx) = watch::channel(None);
     let (log_counts_tx, log_counts_rx) = watch::channel(LogCounts::default());
+    let (stops, stops_rx) = watch::channel(0);
     let stop_grace = config.stop_grace;
     let mut span = config.log_span.clone().here();
-    let actor = span
-        .get()
-        .in_scope(|| actor::Actor::new(config, cmd_rx, status_tx, probe_tx, log_counts_tx))?;
+    let actor = span.get().in_scope(|| {
+        actor::Actor::new(config, cmd_rx, status_tx, probe_tx, log_counts_tx, stops_rx)
+    })?;
     tokio::spawn(span.instrument(actor.run()));
     Ok(SupervisorHandle {
         cmd: cmd_tx,
@@ -394,6 +403,7 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
         probe: probe_rx,
         log_counts: log_counts_rx,
         stop_grace,
+        stops: Arc::new(stops),
     })
 }
 
@@ -435,6 +445,13 @@ impl SupervisorHandle {
     /// closes when the actor ends.
     pub fn watch_log_counts(&self) -> watch::Receiver<LogCounts> {
         self.log_counts.clone()
+    }
+
+    /// How many stops were sent to the supervisor, counted as each is sent, even with nothing
+    /// to stop: a start still being prepared (its release downloading) watches it to end when
+    /// a stop comes ([`StartOptions::stops_seen`]). A restart's own stop is not counted.
+    pub fn stops(&self) -> watch::Receiver<u64> {
+        self.stops.subscribe()
     }
 
     /// Waits until `predicate` holds for the status, checking the current
@@ -497,9 +514,15 @@ impl SupervisorHandle {
     /// Stops zebrad (gracefully, then by force after the grace period) and
     /// waits until it has exited. Cancels a pending restart, a start sent
     /// while an earlier stop was under way, and the starts waiting for the
-    /// stopped run's RPC ([`SupervisorError::Cancelled`]).
-    /// Does nothing if zebrad is not running.
+    /// stopped run's RPC ([`SupervisorError::Cancelled`]), and a start still being prepared
+    /// ([`StartOptions::stops_seen`]). Otherwise does nothing if zebrad is not running.
     pub async fn stop(&self) -> Result<(), SupervisorError> {
+        self.stops
+            .send_modify(|stops| *stops = stops.wrapping_add(1));
+        self.send_stop().await
+    }
+
+    async fn send_stop(&self) -> Result<(), SupervisorError> {
         let (reply, response) = oneshot::channel();
         self.send(Cmd::Stop { reply }).await?;
         response.await.map_err(|_| SupervisorError::Closed)
@@ -507,8 +530,14 @@ impl SupervisorHandle {
 
     /// Stops zebrad, then starts it again.
     pub async fn restart(&self) -> Result<(), SupervisorError> {
-        self.stop().await?;
-        self.start().await
+        self.restart_with(StartOptions::default()).await
+    }
+
+    /// [`Self::restart`] with options for its start; its own stop is not counted
+    /// ([`Self::stops`]).
+    pub async fn restart_with(&self, options: StartOptions) -> Result<(), SupervisorError> {
+        self.send_stop().await?;
+        self.start_with(options).await
     }
 
     /// Stops zebrad and ends the actor. Further commands fail with

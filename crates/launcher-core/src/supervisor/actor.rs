@@ -236,6 +236,9 @@ pub(super) struct Actor {
     /// The node's program the binary of `config.command` was resolved from
     /// ([`Cmd::SetCommand`]), which each run's status names from its spawn on.
     program: Option<NodeProgram>,
+    /// Every stop sent, counted by the handles as they send it
+    /// ([`super::SupervisorHandle::stops`]).
+    stops: watch::Receiver<u64>,
 }
 
 impl Actor {
@@ -245,6 +248,7 @@ impl Actor {
         status: watch::Sender<Status>,
         probe: watch::Sender<Option<TreeProbe>>,
         log_counts_tx: watch::Sender<LogCounts>,
+        stops: watch::Receiver<u64>,
     ) -> io::Result<Self> {
         // The caller's thread, or one of the supervisor's own; held by the field alone.
         let spawner = match config.spawner.take() {
@@ -294,6 +298,7 @@ impl Actor {
             pending_start: Vec::new(),
             shutdown_replies: None,
             program: None,
+            stops,
         };
         if let Some(message) = unopened {
             actor.push_note(Note {
@@ -399,6 +404,13 @@ impl Actor {
     ) {
         if self.shutdown_replies.is_some() {
             let _ = reply.send(Err(SupervisorError::Closed));
+            return;
+        }
+        // The last command wins: a stop sent while the start was prepared, when there was
+        // nothing to stop yet.
+        if (options.stops_seen).is_some_and(|seen| seen != *self.stops.borrow()) {
+            let _ = reply.send(Err(SupervisorError::Cancelled));
+            self.note("a start was cancelled by a stop sent while it was prepared".to_string());
             return;
         }
         if let Some(run) = self.run.as_mut() {

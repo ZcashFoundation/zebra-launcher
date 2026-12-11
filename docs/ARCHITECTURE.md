@@ -260,7 +260,11 @@ spawns and `AppState` holds) gives it, and without one (tests, other systems) it
 **Start with a download.** `NodeHandle::start` (and `restart`) resolves the program before
 the supervisor's start: for a `Release` it awaits `ReleasesHandle::fetch`, which downloads and
 verifies the release unless it is kept, holding the start permit meanwhile, then checks the
-program's size and sha256 against `verified.json` on a blocking thread. A failure is sent to
+program's size and sha256 against `verified.json` on a blocking thread. A stop sent meanwhile
+ends the start at once and frees its permit, though the supervisor has nothing to stop yet:
+every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches the
+count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`). The
+download goes on. A failure is sent to
 the supervisor as the program's reason, so the spawn fails as `SpawnFailed` with
 `spawned: false` ("release not downloaded: <why>", "<tag> does not match its
 verification"). The registry tells the task which releases are in use (each node's program,
@@ -293,7 +297,7 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 
 | Channel | Direction | Carries |
 | --- | --- | --- |
-| `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`), `Ready{run}` (the RPC monitor's: that run's RPC answered) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
+| `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`), `Ready{run}` (the RPC monitor's: that run's RPC answered) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; every other `SupervisorHandle::stop` is counted as it is sent (`stops`), and a `Start` with `StartOptions::stops_seen` is cancelled if a stop came since, so a stop while a node's start is prepared or its restart stops it ends that start too; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
 | `BeforeSpawn` | in | the step run before every spawn (`SupervisorConfig::before_spawn`), given the start's `StartOptions`: a node's runtime writes its managed keys there and returns the addresses zebrad will listen on, from one reading of the node, which the spawn tries; the RPC, metrics and health ones are the run's `Status.rpc_addr`, `metrics_addr` and `health_addr` |
 | `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `run` (the current or last run's id), `pid`, `started_at`, the run's `rpc_addr`, `metrics_addr` and `health_addr`, set from the addresses the spawn's step gave, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session), `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) and `build` (`BuildId{sha256}` of the binary the run executed, hashed off the actor loop after the spawn: on Linux through `/proc/<pid>/exe`) (`crates/launcher-types/src/lib.rs`) |
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
