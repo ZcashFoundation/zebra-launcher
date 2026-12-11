@@ -3,6 +3,7 @@
 //! [`crate::health::health_verdict`]; this card maps its level to an icon, a word and a colour
 //! class, and its actions to the backend calls. The pure parts are tested natively.
 
+use crate::format::named;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{NodeId, OpenTarget};
@@ -289,9 +290,11 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
             .with(|history| hero_pace(history, started, now))
     });
     let hero = Memo::new(move |_| {
-        let note = state.node().status.with(|status| phase_note(&status.phase));
+        let (note, kind) = (state.node().status).with(|s| (phase_note(&s.phase), s.kind));
         let (rate, eta) = pace.get();
-        sync_summary(dash.latest.get().as_ref(), rate, eta, note)
+        let mut summary = sync_summary(dash.latest.get().as_ref(), rate, eta, note);
+        summary.line = named(&summary.line, kind);
+        summary
     });
     let last_block = Memo::new(move |_| {
         let now = state.now.get();

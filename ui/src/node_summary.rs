@@ -2,6 +2,7 @@
 //! both places. Pure Rust, tested natively. The dashboard's full verdict is
 //! [`crate::health`]; this is the line that fits beside a name.
 
+use crate::format::named;
 use std::time::SystemTime;
 
 use launcher_types::{NodeStats, Phase, Status};
@@ -66,7 +67,7 @@ pub fn summarize(status: &Status, stats: Option<&NodeStats>, now: SystemTime) ->
             "restarting",
         ),
         Phase::Failed { class } => {
-            let mut why = exit_class_text(*class).to_owned();
+            let mut why = named(exit_class_text(*class), status.kind);
             if let Some(first) = why.get_mut(0..1) {
                 first.make_ascii_uppercase();
             }

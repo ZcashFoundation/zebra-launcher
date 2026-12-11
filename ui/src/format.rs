@@ -7,7 +7,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use launcher_types::SYNCED_PROGRESS;
-use launcher_types::{ExitClass, ExitInfo, Phase, Status, ValuePool};
+use launcher_types::{ExitClass, ExitInfo, NodeKind, Phase, Status, ValuePool};
 
 use crate::charts::compact;
 
@@ -31,6 +31,15 @@ pub fn phase_class(phase: &Phase) -> &'static str {
         Phase::Running => "phase phase-running",
         Phase::Backoff { .. } => "phase phase-backoff",
         Phase::Failed { .. } => "phase phase-failed",
+    }
+}
+
+/// `text`, written of zebrad, about a node of `kind`: its program and its config file named
+/// (`zakurad`, `zakura.toml`). The texts about a node's runs are written once, for zebrad.
+pub fn named(text: &str, kind: NodeKind) -> String {
+    match kind {
+        NodeKind::Zebrad => text.to_owned(),
+        _ => (text.replace("zebrad.toml", kind.config_file())).replace("zebrad", kind.program()),
     }
 }
 

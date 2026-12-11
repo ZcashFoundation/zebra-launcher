@@ -485,7 +485,8 @@ the UI's error banner (the first one per event or channel), not only logged.
 stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `LogLine`s with `stream: launcher`: the supervisor's notes
 (`zebrad started (pid N)`, `stop requested (stdin closed)`, `restarting zebrad in 4s`,
-`not restarting zebrad (ConfigError)`) and every `tracing` event at INFO or louder from
+`not restarting zebrad (ConfigError)`; a Zakura node's name `zakurad`, the program of the
+`Status::kind` its supervisor reports) and every `tracing` event at INFO or louder from
 the rest of the launcher about the node (a configuration applied or rolled back, a
 stale process handled, its post-update check), which the layer in `src-tauri/src/logging.rs` forwards
 through `RegistryHandle::note` to the node's `SupervisorHandle::note`. An event about no
@@ -1130,7 +1131,10 @@ milestones (those within 2 s of each other on one row), the first appearance of 
 and stderr problem, one line per earlier run, and the launcher's own notes since the
 previous run stopped: `launcher_event` reads the supervisor's `zebrad started (pid N)`,
 `stop requested`, `zebrad exited (...)`, `restarting zebrad in` and `not restarting zebrad`
-lines and its reports of a stale zebrad terminated or a start, stop or kill that failed.
+lines and its reports of a stale zebrad terminated or a start, stop or kill that failed,
+a Zakura node's naming `zakurad`. The texts about a node's runs (its verdict, its exit, its
+timeline, its run's header) are written for zebrad and name a Zakura node's program and file
+through `format::named`, with the status's `kind`.
 The session gives what the UI observed itself, recorded with
 `Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale
 zebrad found; `status_events`), the updater's steps (`update_events`) and the configuration

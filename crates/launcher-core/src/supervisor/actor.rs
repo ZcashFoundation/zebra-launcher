@@ -664,7 +664,8 @@ impl Actor {
                     format!("the system does not let Zeal's nodes use the {role} port {addr}")
                 }
             };
-            self.note(format!("not starting zebrad: {detail}"));
+            let program = self.program();
+            self.note(format!("not starting {program}: {detail}"));
             let info = ExitInfo {
                 code: None,
                 class: ExitClass::PortInUse,
@@ -699,7 +700,8 @@ impl Actor {
                 self.install_run(spawned, &listeners, commit, start_replies)
             }
             Err(err) => {
-                self.note(format!("could not start zebrad: {err}"));
+                let program = self.program();
+                self.note(format!("could not start {program}: {err}"));
                 let info = ExitInfo {
                     code: None,
                     class: ExitClass::SpawnFailed,
@@ -813,7 +815,8 @@ impl Actor {
             s.program.clone_from(&self.program);
             s.commit = commit;
         });
-        self.note(format!("zebrad started (pid {pid})"));
+        let program = self.program();
+        self.note(format!("{program} started (pid {pid})"));
     }
 
     fn on_stop(&mut self, replies: Vec<oneshot::Sender<()>>) {
@@ -926,18 +929,19 @@ impl Actor {
                     for reply in run.start_replies.drain(..) {
                         let _ = reply.send(Ok(()));
                     }
+                    let program = self.program();
                     self.note(format!(
-                        "zebrad's RPC did not answer within {wait:?}; it is still starting"
+                        "{program}'s RPC did not answer within {wait:?}; it is still starting"
                     ));
                 }
                 RunState::Stopping(stop) if !stop.escalated && !exited && now >= stop.deadline => {
                     stop.escalated = true;
                     stop.forced = true;
                     let killed = run.handle.kill();
-                    let grace = self.config.stop_grace;
+                    let (grace, program) = (self.config.stop_grace, self.program());
                     self.note(match killed {
-                        Ok(()) => format!("zebrad did not stop within {grace:?}; killed it"),
-                        Err(err) => format!("could not kill zebrad: {err}"),
+                        Ok(()) => format!("{program} did not stop within {grace:?}; killed it"),
+                        Err(err) => format!("could not kill {program}: {err}"),
                     });
                 }
                 RunState::Exited(exited) if now >= exited.drain_deadline => {
@@ -1116,8 +1120,9 @@ impl Actor {
         let code = exit
             .code
             .map_or_else(|| "no exit code".to_string(), |c| format!("exit code {c}"));
+        let program = self.program();
         self.note(format!(
-            "zebrad exited ({code}, {class:?}{})",
+            "{program} exited ({code}, {class:?}{})",
             if requested { ", stop requested" } else { "" }
         ));
 
@@ -1153,7 +1158,8 @@ impl Actor {
             Decision::GiveUp => {
                 self.status
                     .send_modify(|s| s.phase = Phase::Failed { class });
-                self.note(format!("not restarting zebrad ({class:?})"));
+                let program = self.program();
+                self.note(format!("not restarting {program} ({class:?})"));
             }
             Decision::RestartAfter(delay) => {
                 let crashes = self.restarts.recent_crashes(now);
@@ -1164,7 +1170,8 @@ impl Actor {
                         crashes,
                     }
                 });
-                self.note(format!("restarting zebrad in {delay:?}"));
+                let program = self.program();
+                self.note(format!("restarting {program} in {delay:?}"));
             }
         }
         replies.send();
@@ -1284,6 +1291,11 @@ impl Actor {
     }
 
     /// Adds the actor's own note to the log stream: what it did, at INFO.
+    /// The node's program, as the notes name it: `zebrad` or `zakurad`.
+    fn program(&self) -> &'static str {
+        self.config.command.imp.kind.program()
+    }
+
     fn note(&mut self, text: String) {
         self.push_note(Note {
             at: SystemTime::now(),

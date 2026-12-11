@@ -1,5 +1,6 @@
 //! The strip under the tabs: zebrad's phase, chain progress and the Start/Stop/Restart buttons.
 
+use crate::format::named;
 use std::time::SystemTime;
 
 use launcher_types::{NodeStats, Phase, RpcProblem, Status};
@@ -30,7 +31,7 @@ pub fn phase_detail(status: &Status, now: SystemTime) -> Option<String> {
                 Err(_) => "now".to_owned(),
             }
         )),
-        Phase::Failed { class } => Some(exit_class_text(*class).to_owned()),
+        Phase::Failed { class } => Some(named(exit_class_text(*class), status.kind)),
         _ => None,
     }
 }
@@ -110,8 +111,11 @@ pub fn StatusStrip() -> impl IntoView {
                 Command::Restart => node.restart().await,
             };
             let failure = result.err().map(|error| {
-                let verb = command.verb();
-                format!("Could not {verb} zebrad: {error}")
+                let (verb, program) = (
+                    command.verb(),
+                    node.info.with_untracked(|i| i.kind.program()),
+                );
+                format!("Could not {verb} {program}: {error}")
             });
             kept.update(|kept| kept.end(&id, failure));
         });

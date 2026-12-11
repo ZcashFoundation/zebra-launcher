@@ -4,8 +4,8 @@
 //!
 //! The nodes are light simulations, not the zebrad mock: a status, statistics that move
 //! every 5 s while running, resource samples every 5 s while they have a pid
-//! ([`NodeSamples`]), a log line now and then, and for a zebrad node a
-//! `zebrad.toml` of its own.
+//! ([`NodeSamples`]), a log line now and then, and a `zebrad.toml` or `zakura.toml` of its
+//! own.
 //!
 //! | Node | State |
 //! | --- | --- |
@@ -41,6 +41,9 @@ use super::{
 };
 use crate::{clock, format};
 
+/// The release the herd's Zakura nodes run, one the mock lists.
+const HERD_ZAKURA: &str = "v1.9.1";
+
 /// The block interval after NU7, for the nodes at the tip.
 const BLOCK_INTERVAL: Duration = Duration::from_secs(25);
 
@@ -62,7 +65,7 @@ const ZAKURA_BLOCKS_PER_TICK: u64 = 60;
 #[derive(Clone)]
 struct HerdNode {
     info: ArcRwSignal<NodeInfo>,
-    /// A zebrad node's `zebrad.toml`, written the first time it is read.
+    /// The node's `zebrad.toml` or `zakura.toml`, written the first time it is read.
     config: ArcRwSignal<Option<ConfigDocument>>,
     status: ArcRwSignal<Status>,
     stats: ArcRwSignal<Option<NodeStats>>,
@@ -115,7 +118,7 @@ fn info(slug: &str, kind: NodeKind, network: Network, port_list: &[(PortRole, u1
         program: match kind {
             NodeKind::Zebrad => NodeProgram::Bundled,
             NodeKind::Zakura => NodeProgram::Release {
-                tag: "v1.8.0".into(),
+                tag: HERD_ZAKURA.into(),
             },
         },
         autostart: true,
@@ -234,6 +237,8 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
             nodes.push(HerdNode::running(third, AT_TIP, started, 4360));
         }
     }
+    // The herd's Zakura nodes run a release kept as the page loads.
+    nodes::mark_fetched(NodeKind::Zakura, HERD_ZAKURA);
     for node in &nodes {
         node.clone().simulate();
     }
@@ -247,6 +252,7 @@ impl HerdNode {
         let status = Status {
             run,
             program: status.pid.map(|_| info.program.clone()),
+            kind: info.kind,
             ..status
         };
         HerdNode {
@@ -630,14 +636,11 @@ pub async fn restart_node(node: &NodeId) -> Option<()> {
     Some(())
 }
 
-/// A zebrad node's `zebrad.toml`: the minimal managed file for its network, ports and folder
-/// until it is saved.
+/// A node's `zebrad.toml` or `zakura.toml`: the minimal managed file for its network, ports and
+/// folder until it is saved.
 pub fn read_config(node: &NodeId) -> Result<ConfigDocument, String> {
     let found = find(node).ok_or_else(|| format!("there is no node {node}"))?;
     let info = found.info.get_untracked();
-    if info.kind != NodeKind::Zebrad {
-        return Err(format!("(mock) {} has no zebrad.toml", info.name));
-    }
     if found.config.with_untracked(Option::is_none) {
         found.config.set(Some(fresh_config(&info)));
     }
@@ -651,11 +654,11 @@ fn fresh_config(info: &NodeInfo) -> ConfigDocument {
     ConfigDocument {
         text: minimal_config(info, &format!("{}/rpc", info.data_dir)),
         token: format!("mock-{}-{}", info.id, js_sys::Date::now()),
-        path: format!("{}/zebrad.toml", info.data_dir),
+        path: format!("{}/{}", info.data_dir, info.kind.config_file()),
     }
 }
 
-/// Saves a zebrad node's `zebrad.toml` and restarts the node if it runs. A herd node accepts
+/// Saves a node's configuration file and restarts the node if it runs. A herd node accepts
 /// any text; only the main node simulates a rollback.
 pub async fn apply_config(
     node: &NodeId,
@@ -683,7 +686,7 @@ pub async fn apply_config(
     Ok(ApplyOutcome::Applied { restarted })
 }
 
-/// Replaces a zebrad node's `zebrad.toml` with the minimal file, while it is stopped.
+/// Replaces a node's configuration file with the minimal file, while it is stopped.
 pub fn reset_config(node: &NodeId) -> Result<ConfigDocument, String> {
     let found = find(node).ok_or_else(|| format!("there is no node {node}"))?;
     if !format::data_change_allowed(&found.phase()) {

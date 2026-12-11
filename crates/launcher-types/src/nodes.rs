@@ -80,10 +80,13 @@ impl From<NodeId> for String {
 }
 
 /// The implementation a node runs: Zeal runs zebrad and Zakura (docs/MULTI-NODE.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     /// The Zcash Foundation's node, bundled with Zeal.
+    #[default]
     Zebrad,
     /// Valar Group and Project Tachyon's Zebra fork, with pruning and snapshots.
     Zakura,

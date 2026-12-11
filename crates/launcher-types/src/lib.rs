@@ -494,6 +494,10 @@ pub struct Status {
     /// stop ends that start. A status from a backend without the field reads as none.
     #[serde(default)]
     pub downloading: Option<String>,
+    /// The node's kind, whose program the texts about its runs name: fixed for the
+    /// supervisor's lifetime. A status from a backend without the field reads as zebrad.
+    #[serde(default)]
+    pub kind: NodeKind,
 }
 
 /// The binary a run executed: on Linux the file the process runs, even if its path was
@@ -549,6 +553,7 @@ impl Default for Status {
             program: None,
             commit: None,
             downloading: None,
+            kind: NodeKind::Zebrad,
         }
     }
 }

@@ -6,6 +6,7 @@
 //! page's own samples, whose words name when they start when that is after the range's start
 //! ([`Range::since`]). The sentences are pure functions, tested natively.
 
+use crate::format::named;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{ExitInfo, Phase, history::SeriesKind, metrics::METRICS_INTERVAL};
@@ -229,10 +230,11 @@ pub(super) fn RangeRow(dash: Dash) -> impl IntoView {
             .filter(|at| started.is_none_or(|started| *at >= started));
         let metrics_at = dash.metrics.get().map(|facts| facts.at);
         let log_at = state.node().insights.with(|insights| insights.last_at());
-        state
-            .node()
-            .status
-            .with(|status| freshness(&status.phase, rpc_at, metrics_at, log_at, now))
+        state.node().status.with(|status| {
+            let mut fresh = freshness(&status.phase, rpc_at, metrics_at, log_at, now);
+            fresh.text = named(&fresh.text, status.kind);
+            fresh
+        })
     });
     view! {
         <div class="dash-range-row">
@@ -516,7 +518,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
             state
                 .node()
                 .status
-                .with(|status| stopped_detail(status.last_exit.as_ref(), now))
+                .with(|s| named(&stopped_detail(s.last_exit.as_ref(), now), s.kind))
         }
     });
 

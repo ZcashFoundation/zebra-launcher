@@ -4,6 +4,7 @@
 //! (the log and the session) into one list without saying the same thing twice. Pure Rust,
 //! tested natively.
 
+use crate::format::named;
 use std::{
     cmp::Reverse,
     mem::discriminant,
@@ -11,7 +12,7 @@ use std::{
 };
 
 use launcher_types::{
-    ApplyError, ApplyOutcome, ExitClass, ExitInfo, Phase, Status, UpdateInfo, UpdateState,
+    ApplyError, ApplyOutcome, ExitClass, ExitInfo, NodeKind, Phase, Status, UpdateInfo, UpdateState,
 };
 
 use crate::{
@@ -57,7 +58,13 @@ pub struct ExitNote {
 
 /// Reads an exit note; `None` for any other text.
 pub fn parse_exit_note(message: &str) -> Option<ExitNote> {
-    let rest = message.strip_prefix("zebrad exited")?.trim();
+    let rest = (NodeKind::ALL.iter())
+        .find_map(|kind| {
+            message
+                .strip_prefix(kind.program())?
+                .strip_prefix(" exited")
+        })?
+        .trim();
     if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
         let mut parts = inner.split(", ");
         let code = match parts.next()? {
@@ -212,6 +219,18 @@ fn stop_requested_event(graceful: bool, at: SystemTime) -> RunEvent {
 /// The typed event of a launcher note, the lines the supervisor adds to the log stream
 /// (`LogStream::Launcher`) for its own decisions. `None` for a note the timeline does not show.
 pub fn launcher_event(message: &str, at: SystemTime) -> Option<RunEvent> {
+    // A Zakura node's notes name zakurad: read as zebrad's, and told with its name.
+    let zakura = NodeKind::Zakura;
+    if message.contains(zakura.program()) {
+        let mut event = zebrad_event(&message.replace(zakura.program(), "zebrad"), at)?;
+        event.text = named(&event.text, zakura);
+        return Some(event);
+    }
+    zebrad_event(message, at)
+}
+
+/// [`launcher_event`] for a note that names zebrad.
+fn zebrad_event(message: &str, at: SystemTime) -> Option<RunEvent> {
     let message = message.trim();
     if let Some(rest) = message.strip_prefix("zebrad started") {
         let pid = rest
@@ -333,6 +352,15 @@ pub fn launcher_event(message: &str, at: SystemTime) -> Option<RunEvent> {
 /// The events of a status change the UI observed: a new phase, a new last exit, a stale zebrad
 /// found. `now` dates them, except the exit, which the backend dated itself.
 pub fn status_events(previous: &Status, next: &Status, now: SystemTime) -> Vec<RunEvent> {
+    let mut events = zebrad_status_events(previous, next, now);
+    for event in &mut events {
+        event.text = named(&event.text, next.kind);
+    }
+    events
+}
+
+/// [`status_events`], told of zebrad.
+fn zebrad_status_events(previous: &Status, next: &Status, now: SystemTime) -> Vec<RunEvent> {
     let mut events = Vec::new();
     if let Some(exit) = &next.last_exit
         && previous.last_exit.as_ref() != Some(exit)

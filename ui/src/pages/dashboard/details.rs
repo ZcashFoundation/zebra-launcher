@@ -3,6 +3,7 @@
 //! exit, restarts and last known version; the chain card keeps the last values, muted. The
 //! sentences are pure functions, tested natively.
 
+use crate::format::named;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
@@ -54,7 +55,9 @@ pub fn phase_text(status: &Status, now: SystemTime, since: Option<&str>) -> Stri
             };
             format!("Restarting {when} (crash {crashes})")
         }
-        Phase::Failed { class } => format!("Failed · {}", exit_class_text(*class)),
+        Phase::Failed { class } => {
+            format!("Failed · {}", named(exit_class_text(*class), status.kind))
+        }
     }
 }
 
@@ -421,7 +424,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                 } else {
                     "Last start"
                 },
-                (move || exit_text(&exit, state.now.get())).into_any(),
+                (move || named(&exit_text(&exit, state.now.get()), status.kind)).into_any(),
             ));
             if let Some(detail) = detail {
                 rows.push(("Exit detail", text_cell(detail)));

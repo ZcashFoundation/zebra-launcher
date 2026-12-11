@@ -22,8 +22,8 @@ pub use resources::{ResourceInput, machine_history, memory_carrier};
 use crate::{
     charts::{eta_text, percent_1},
     format::{
-        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, relative,
-        rough_duration, thousands,
+        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
+        relative, rough_duration, thousands,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
@@ -249,8 +249,22 @@ fn update_failure_applies(failure: &UpdateHealthFailure, input: &HealthInput<'_>
     !back
 }
 
-/// The verdict for `input`: the first rule that matches, in the specification's order.
+/// The verdict for `input`, about its node's program ([`named`]).
 pub fn health_verdict(input: &HealthInput<'_>) -> Verdict {
+    let mut verdict = first_rule(input);
+    let kind = input.status.kind;
+    verdict.headline = named(&verdict.headline, kind);
+    verdict.reason = named(&verdict.reason, kind);
+    for action in &mut verdict.actions {
+        if let Action::ShowInLogs(filter) = action {
+            *filter = named(filter, kind);
+        }
+    }
+    verdict
+}
+
+/// The verdict for `input`: the first rule that matches, in the specification's order.
+fn first_rule(input: &HealthInput<'_>) -> Verdict {
     let facts = Facts::new(input);
     // 1: the launcher itself, or this node, did not come back healthy from an update.
     if let Some(failure) = input
@@ -1393,7 +1407,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
         }
     }
 
-    let mut text = lines.join("\n");
+    let mut text = named(&lines.join("\n"), status.kind);
     text.push('\n');
     text
 }
@@ -1994,6 +2008,11 @@ mod tests {
             );
             assert_eq!(verdict.actions, actions, "{class:?}");
         }
+        // M4 review: a Zakura node's verdicts named zebrad.
+        scene.status.kind = launcher_types::NodeKind::Zakura;
+        let verdict = scene.verdict();
+        assert_eq!(verdict.headline, "zakurad crashed");
+        scene.status.kind = launcher_types::NodeKind::Zebrad;
         // A spawn failure has no detail: the fallback filter.
         scene.status.phase = Phase::Failed {
             class: ExitClass::SpawnFailed,

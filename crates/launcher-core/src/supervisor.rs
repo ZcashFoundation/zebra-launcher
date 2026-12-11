@@ -400,6 +400,7 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (status_tx, status_rx) = watch::channel(Status {
         stop_is_graceful: config.command.stop_is_graceful(),
+        kind: config.command.imp.kind,
         ..Status::default()
     });
     let (probe_tx, probe_rx) = watch::channel(None);

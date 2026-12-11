@@ -621,6 +621,13 @@ pub fn list_releases(kind: NodeKind) -> Vec<ReleaseInfo> {
         .collect()
 }
 
+/// Keeps `kind`'s release `tag` as downloaded.
+pub fn mark_fetched(kind: NodeKind, tag: &str) {
+    if !is_fetched(kind, tag) {
+        FETCHED.with_borrow_mut(|fetched| fetched.push((kind, tag.to_owned())));
+    }
+}
+
 /// Whether the mock downloaded `kind`'s release `tag`.
 pub fn is_fetched(kind: NodeKind, tag: &str) -> bool {
     FETCHED.with_borrow(|fetched| {

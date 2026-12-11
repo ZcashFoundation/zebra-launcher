@@ -5,6 +5,7 @@
 //! ([`crate::insights::text`] and the helpers here) are pure functions, tested natively; the
 //! components only wire them to signals.
 
+use crate::format::named;
 use std::time::SystemTime;
 
 use leptos::prelude::*;
@@ -584,7 +585,9 @@ pub fn ThisRun(
             .insights
             .with(|insights| insights.current_run().cloned())
     });
-    let head = Memo::new(move |_| run.with(|run| run.as_ref().map(run_head)));
+    let kind = move || state.node().info.with(|info| info.kind);
+    let head =
+        Memo::new(move |_| run.with(|run| run.as_ref().map(|run| named(&run_head(run), kind()))));
     let started = Memo::new(move |_| run.with(|run| run.as_ref().map(|run| run.started_at)));
 
     let row = move |event: RunEvent| {
@@ -705,7 +708,7 @@ pub fn StartupTimeline() -> impl IntoView {
         let shutdown = run.clone();
         view! {
             <p class="insight-run-head">
-                <strong>{run_head(&run)}</strong>
+                <strong>{named(&run_head(&run), state.node().info.with(|info| info.kind))}</strong>
                 ", started "
                 {move || relative(started, state.now.get())}
             </p>

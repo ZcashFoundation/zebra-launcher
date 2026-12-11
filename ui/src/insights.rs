@@ -616,7 +616,7 @@ impl Insights {
                     .partition_point(|run| run.started_at <= at)
                     .checked_sub(1)
             };
-            if message.starts_with("zebrad exited")
+            if events::parse_exit_note(message).is_some()
                 && let Some(run) = index.map(|index| &mut self.runs[index])
             {
                 run.stopped_at.get_or_insert(at);
@@ -723,17 +723,21 @@ impl Insights {
                 self.reach(Milestone::Metrics, at);
             }
             "zebra_state::service::finalized_state::disk_db"
-                if message.starts_with("Opened Zebra state cache") =>
+                if either(
+                    message,
+                    "Opened Zebra state cache",
+                    "Opened Zakura state cache",
+                ) =>
             {
                 self.reach(Milestone::StateOpened, at);
             }
             "zebra_rpc::server" if message.starts_with("Opened RPC endpoint") => {
                 self.reach(Milestone::Rpc, at);
             }
-            "zebrad::commands::start" if message.starts_with("Starting zebrad") => {
+            "zebrad::commands::start" if either(message, "Starting zebrad", "Starting zakurad") => {
                 self.reach(Milestone::Started, at);
             }
-            "zebrad::commands::start" if message.starts_with("stopping zebrad") => {
+            "zebrad::commands::start" if either(message, "stopping zebrad", "stopping zakurad") => {
                 if let Some(run) = self.runs.last_mut() {
                     run.stopped_at = Some(at);
                 }
@@ -1088,6 +1092,11 @@ impl Insights {
     pub fn next_seq(&self) -> Option<u64> {
         self.last_seq.map(|seq| seq.saturating_add(1))
     }
+}
+
+/// Whether `message` starts with zebrad's words, or with Zakura's own for the same line.
+fn either(message: &str, zebrad: &str, zakura: &str) -> bool {
+    message.starts_with(zebrad) || message.starts_with(zakura)
 }
 
 /// Orders problems newest first by the minute they were last seen, errors and stderr ahead of
@@ -1926,6 +1935,70 @@ mod tests {
         }
         assert_eq!(insights.progress_points.len(), PROGRESS_POINTS_KEPT);
         assert_eq!(insights.sync_rate_from_logs(), Some(1.0));
+    }
+
+    /// M4 review: a Zakura run never reached StateOpened or Started, nor ended at its own stop
+    /// line: those rules read zebrad's words only. The launcher's notes name zakurad too.
+    #[test]
+    fn a_zakura_run_reads_its_own_start_state_and_stop_lines() {
+        let mut insights = Insights::default();
+        let zakura =
+            |seq, stamp, target, message| stamped(seq, stamp, LogLevel::Info, target, message);
+        let lines = [
+            launcher_at(0, "2026-10-23T18:35:00Z", "zakurad started (pid 7)"),
+            zakura(
+                1,
+                "2026-10-23T18:35:01Z",
+                "zakurad::components::tracing::component",
+                r#"started tracing component filter="info""#,
+            ),
+            zakura(
+                2,
+                "2026-10-23T18:35:02Z",
+                "zakurad::commands::start",
+                "Starting zakurad",
+            ),
+            zakura(
+                3,
+                "2026-10-23T18:35:03Z",
+                "zakura_state::service::finalized_state::disk_db",
+                "Opened Zakura state cache at /data/state/v32/mainnet",
+            ),
+            zakura(
+                4,
+                "2026-10-23T18:40:00Z",
+                "zakurad::commands::start",
+                "stopping zakurad",
+            ),
+            launcher_at(
+                5,
+                "2026-10-23T18:40:02Z",
+                "zakurad exited (exit code 0, Clean, stop requested)",
+            ),
+        ];
+        insights.ingest(&lines, at(T0));
+
+        let run = insights.current_run().expect("a run");
+        let milestones: Vec<Milestone> = run.milestones.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            milestones,
+            [
+                Milestone::Tracing,
+                Milestone::Started,
+                Milestone::StateOpened
+            ]
+        );
+        assert_eq!(run.stopped_at, Some(at("2026-10-23T18:40:00Z")));
+        let events: Vec<_> = (insights.launcher_events.iter())
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "zakurad started (pid 7)",
+                "zakurad exited: clean exit (code 0)"
+            ]
+        );
     }
 
     #[test]
