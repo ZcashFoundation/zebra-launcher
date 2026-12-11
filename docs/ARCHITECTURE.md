@@ -739,7 +739,9 @@ the config permit ("try again"), and resolves the node's program with
 the registry's resolver. The result goes to the supervisor
 (`SupervisorHandle::set_command`), which runs it from the next spawn on, crash restarts
 and the restart of `apply_config` included; a program that does not resolve fails the
-spawn as `SpawnFailed`, marked as never run, with the reason. Right before every spawn,
+spawn as `SpawnFailed`, marked as never run, with the reason. A program saved meanwhile
+sends its own; a start that resolved the spec before it then resolves and sends again, so
+the last program the supervisor gets is the saved one's. Right before every spawn,
 crash restarts included, the supervisor runs the step its runtime gave it
 (`SupervisorConfig::before_spawn`). It reads the node's spec once, writes its managed keys
 into `zebrad.toml` again (`config::ensure`), so a key edited on disk, even while zebrad ran,

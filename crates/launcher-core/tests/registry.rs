@@ -1764,6 +1764,60 @@ async fn a_new_program_runs_from_the_next_spawn_a_crash_restart_too() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A start resolves the node's program on the blocking pool. A new program saved while that
+/// resolve is under way is the one the start runs, although the start sends the program it
+/// resolved last: the bundled zebrad there would run until the next start of the user's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_saved_while_a_start_resolves_the_old_one_is_the_one_it_runs() {
+    let hold = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
+    let fx = fixture_from(true, |paths| {
+        let (hold, held) = (Arc::clone(&hold), Arc::clone(&held));
+        let config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+            registry::resolve_program(spec, |_| {
+                while hold.load(Ordering::SeqCst) {
+                    held.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                fake_zebrad()
+            })
+        });
+        configure_fake(config, nothing_in_use, |_| "ok")
+    })
+    .await;
+    let node = fx.registry.first().expect("the node");
+    hold.store(true, Ordering::SeqCst);
+    let start = tokio::spawn({
+        let node = node.clone();
+        async move { node.start(&done(), StartOptions::default()).await }
+    });
+    within(async {
+        while !held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // The fake reports the Beta pin under a Beta sidecar's name.
+    let (_link, beta) = fake_named("zeal-zebrad-beta-build");
+    let update = NodeUpdate {
+        program: Some(NodeProgram::File {
+            path: beta.display().to_string(),
+        }),
+        ..NodeUpdate::default()
+    };
+    within(fx.registry.update(&node.id, update))
+        .await
+        .expect("the picked zebrad is accepted");
+    hold.store(false, Ordering::SeqCst);
+    within(start).await.expect("the start task").expect("start");
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("history");
+    let beta = format!("version: {}+fake", ZebradChannel::Beta.version().trim());
+    assert!(contains(&history, &beta), "{:#?}", messages(&history));
+    within(fx.registry.shutdown()).await;
+}
+
 /// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v29`) into its
 /// own format, so a Zakura node is kept off a folder that holds one: added there or, as here,
 /// moved there. A folder with Zakura 1.8's own database (`v30`) was refused as a zebrad one.

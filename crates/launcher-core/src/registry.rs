@@ -413,14 +413,22 @@ impl NodeHandle {
     }
 
     /// Resolves the node's program and gives it to its supervisor, which runs it from its next
-    /// spawn on, crash restarts included.
+    /// spawn on, crash restarts included. A start's call and an update's may run at once, so
+    /// one that resolved an older spec can send after the other: it then resolves and sends
+    /// again, until the spec it sent for is still the node's.
     async fn set_program(&self) -> Result<(), SupervisorError> {
-        let spec = self.spec();
-        let resolver = self.resolver.0.clone();
-        let program = blocking(move || Ok(resolver(&spec).map_err(|err| err.to_string())))
-            .await
-            .map_err(SupervisorError::Spawn)?;
-        self.supervisor.set_command(program).await
+        loop {
+            let spec = self.spec();
+            let resolver = self.resolver.0.clone();
+            let resolved = spec.clone();
+            let program = blocking(move || Ok(resolver(&resolved).map_err(|err| err.to_string())))
+                .await
+                .map_err(SupervisorError::Spawn)?;
+            self.supervisor.set_command(program).await?;
+            if *self.spec.borrow() == spec {
+                return Ok(());
+            }
+        }
     }
 
     /// zebrad runs or will without the user: its phase is active
