@@ -613,7 +613,7 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   - `zeals_row_is_read_with_the_nodes_and_its_first_sample_has_no_rate` checks the hub.
   - `a_reaped_child_does_not_count_in_zeals_row` runs on Linux, in `tests/zeal_row.rs`. It is
     alone in its test binary, so other tests' fakes are not this process's children. A
-    fake-zebrad that spins 1.5 s and writes 64 MiB is tracked as a node and reaped by the
+    fake-zebrad that spins 1.5 s of CPU time and writes 64 MiB is tracked as a node and reaped by the
     test. Over its life, Zeal's row must gain less than 1 CPU-second and less than 16 MiB
     written.
   - The footprint test (`tests/footprint.rs`, [DEVELOPMENT.md](DEVELOPMENT.md#footprint))
@@ -1745,13 +1745,13 @@ New fake-zebrad modes, documented in its mode table:
 
 | Variable | Effect | Test |
 | --- | --- | --- |
-| `FAKE_ZEBRAD_BURN_MS=1500` | One thread spins after `Starting zebrad`. | `cpu_secs` ≥ 0.8; some sample has `cpu_cores` > 0.3. |
+| `FAKE_ZEBRAD_BURN_MS=1500` | One thread spins after `Starting zebrad` until it has used 1.5 s of CPU time, however loaded the computer is. | `cpu_secs` ≥ 0.8; some sample has `cpu_cores` > 0.3. |
 | `FAKE_ZEBRAD_ALLOC_MB=128` | Allocates, touches every page, holds until exit. | Memory ≥ 100 MiB; peak ≥ memory. |
 | `FAKE_ZEBRAD_WRITE_MB=32` | Writes under `CARGO_TARGET_TMPDIR`, on a real disk rather than a tmpfs `/tmp`, then `sync_all`. | `written_bytes` ≥ 32 MB (lenient on Windows, where pipes count). |
-| `FAKE_ZEBRAD_CHILD=busy` | A `fake-zebrad child` that spins 500 ms and lives 10 s, waited for. | 2 processes while it lives; `cpu_secs` does not drop after it exits (Linux `cutime`, macOS `ri_child_*`, Windows job). |
+| `FAKE_ZEBRAD_CHILD=busy` | A `fake-zebrad child` that spins 500 ms of CPU time and lives 10 s, waited for. | 2 processes while it lives; `cpu_secs` does not drop after it exits (Linux `cutime`, macOS `ri_child_*`, Windows job). |
 | `FAKE_ZEBRAD_CHILD=session` | The child calls `setsid()` first, like Zebend's services. | It is a member: by parent link on Unix, by the job on Windows. |
-| `FAKE_ZEBRAD_CHILD=short` | A child that spins 100 ms and exits; this test samples every 1 s, so the child falls between two samples. | Its CPU is still counted; it is never listed. |
-| `FAKE_ZEBRAD_CHILD=late` | A child that spins 500 ms and exits; fake-zebrad reaps it 15 s later. | `cpu_secs` counts the child's CPU once on every OS. |
+| `FAKE_ZEBRAD_CHILD=short` | A child that spins 100 ms of CPU time and exits; this test samples every 1 s, so the child falls between two samples. | Its CPU is still counted; it is never listed. |
+| `FAKE_ZEBRAD_CHILD=late` | A child that spins 500 ms of CPU time and exits; fake-zebrad reaps it 15 s later. | `cpu_secs` counts the child's CPU once on every OS. |
 | `FAKE_ZEBRAD_EXIT_AFTER_MS=2500`, with `BURN_MS=1500` and `WRITE_MB=32` | Exits 0 that long after `Starting zebrad`, once the burn and the write are done: between the spawn's reading and the first tick at the real 5 s interval. | Linux (`the_tick_after_a_run_ended_carries_its_final_reading`, bugs-deferred row 8): a `TickBuilder` over the node's watches, built after the spawn's reading and again after the run's end, carries `resources: None` and the run's last sample, its final reading, in `ended`, with `cpu_secs` ≥ 1.4 and `written_bytes` ≥ 32 MiB. |
 
 The ignored real-zebrad contract job (`tests/real_zebrad.rs`) gains one check: on Regtest,
