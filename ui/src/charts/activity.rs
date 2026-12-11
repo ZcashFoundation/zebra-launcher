@@ -1,9 +1,13 @@
 //! The log activity column chart's geometry: the lines per minute over the last hour as
 //! stacked columns on a nice scale, the segment paths and the tooltip's placement. The view is
-//! [`crate::components::log_insights::LogActivityChart`]. Pure Rust, tested natively.
+//! [`LogActivityChart`]. The geometry is pure Rust, tested natively.
+
+use leptos::prelude::*;
 
 use crate::{
+    app::AppState,
     charts::{tick_labels, whole_ticks},
+    components::log_insights::local_hhmm,
     insights::{ACTIVITY_MINUTES, MinuteBucket},
 };
 
@@ -219,6 +223,279 @@ pub fn tooltip_class(center: f32) -> &'static str {
         "chart-tooltip chart-tooltip-end"
     } else {
         "chart-tooltip chart-tooltip-centred"
+    }
+}
+
+/// What a minute whose lines were not received says: the log was not streamed then.
+const UNKNOWN_MINUTE: &str = "Not received: the log was not shown then";
+
+/// A column chart of the lines per minute over the last hour: INFO, WARN, ERROR (with
+/// stderr) and other lines stacked, with a tooltip per column, keyboard Left and Right, and
+/// a table view.
+#[component]
+pub fn LogActivityChart() -> impl IntoView {
+    let state = AppState::get();
+    let buckets = Memo::new(move |_| {
+        let now = state.now.get();
+        state
+            .node()
+            .insights
+            .with(|insights| insights.activity(now))
+    });
+    let empty = Memo::new(move |_| buckets.with(|b| b.iter().all(|bucket| bucket.total() == 0)));
+    let show_table = RwSignal::new(false);
+    let picked = RwSignal::new(None::<usize>);
+
+    let move_pick = move |delta: isize| {
+        let last = ACTIVITY_MINUTES - 1;
+        let next = match picked.get_untracked() {
+            None => last,
+            Some(index) => (index as isize + delta).clamp(0, last as isize) as usize,
+        };
+        picked.set(Some(next));
+    };
+    let on_key = move |event: web_sys::KeyboardEvent| {
+        match event.key().as_str() {
+            "ArrowLeft" => move_pick(-1),
+            "ArrowRight" => move_pick(1),
+            "Home" => picked.set(Some(0)),
+            "End" => picked.set(Some(ACTIVITY_MINUTES - 1)),
+            "Escape" => picked.set(None),
+            _ => return,
+        }
+        event.prevent_default();
+    };
+
+    let chart = move || {
+        let buckets = buckets.get();
+        let layout = geometry(&buckets);
+        let grid = layout
+            .ticks
+            .iter()
+            .map(|(tick, label)| {
+                let y = layout.y_of(*tick);
+                view! {
+                    <line class="chart-grid-line" x1=PLOT_LEFT x2=PLOT_RIGHT y1=y y2=y />
+                    <text class="chart-axis" x=PLOT_LEFT - 6.0 y=y + 3.5 text-anchor="end">
+                        {label.clone()}
+                    </text>
+                }
+            })
+            .collect_view();
+        let columns = layout
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let segments = column
+                    .segments
+                    .iter()
+                    .map(|segment| {
+                        view! {
+                            <path
+                                class=segment.kind.class()
+                                d=segment_path(column.x, segment.y, column.width, segment.height, segment.top)
+                            />
+                        }
+                    })
+                    .collect_view();
+                // A minute whose lines were not received: a faint outline, not an empty column.
+                let unknown = column.unknown.then(|| {
+                    view! {
+                        <rect
+                            class="insight-unknown"
+                            x=column.x
+                            y=PLOT_TOP
+                            width=column.width
+                            height=PLOT_BOTTOM - PLOT_TOP
+                        />
+                    }
+                });
+                view! {
+                    <g class="insight-column" class:insight-picked=move || picked.get() == Some(index)>
+                        {unknown}
+                        {segments}
+                        <rect
+                            class="insight-hit"
+                            x=column.slot_x
+                            y=PLOT_TOP
+                            width=column.slot_width
+                            height=PLOT_BOTTOM - PLOT_TOP
+                            on:pointerenter=move |_| picked.set(Some(index))
+                        />
+                    </g>
+                }
+            })
+            .collect_view();
+        let labels = LABELLED_COLUMNS
+            .into_iter()
+            .filter_map(|index| {
+                let column = layout.columns.get(index)?;
+                let bucket = buckets.get(index)?;
+                let anchor = match index {
+                    0 => "start",
+                    i if i + 1 == layout.columns.len() => "end",
+                    _ => "middle",
+                };
+                let x = match anchor {
+                    "start" => column.slot_x,
+                    "end" => column.slot_x + column.slot_width,
+                    _ => column.center(),
+                };
+                Some(view! {
+                    <text class="chart-axis" x=x y=VIEW_HEIGHT - 4.0 text-anchor=anchor>
+                        {local_hhmm(bucket.minute_start)}
+                    </text>
+                })
+            })
+            .collect_view();
+        view! {
+            {grid}
+            <line class="chart-axis-line" x1=PLOT_LEFT x2=PLOT_RIGHT y1=PLOT_BOTTOM y2=PLOT_BOTTOM />
+            {columns}
+            {labels}
+        }
+    };
+
+    let tooltip = move || {
+        let index = picked.get()?;
+        let buckets = buckets.get();
+        let bucket = *buckets.get(index)?;
+        let layout = geometry(&buckets);
+        let center = layout.columns.get(index)?.center();
+        // A fraction of the tooltip layer, which is exactly as wide as the svg.
+        let left = format!("{:.1}%", center / VIEW_WIDTH * 100.0);
+        let class = tooltip_class(center);
+        if bucket.unknown {
+            return Some(
+                view! {
+                    <div class=class style:left=left>
+                        <div class="chart-tooltip-time">{local_hhmm(bucket.minute_start)}</div>
+                        <div>{UNKNOWN_MINUTE}</div>
+                    </div>
+                }
+                .into_any(),
+            );
+        }
+        let rows = Kind::LEGEND
+            .into_iter()
+            .map(|kind| {
+                view! {
+                    <div class="insight-tooltip-row">
+                        <span class=kind.key_class() aria-hidden="true"></span>
+                        <strong>{kind.count(&bucket).to_string()}</strong>
+                        <span>{kind.label()}</span>
+                    </div>
+                }
+            })
+            .collect_view();
+        Some(
+            view! {
+                <div class=class style:left=left>
+                    <div class="chart-tooltip-time">
+                        {local_hhmm(bucket.minute_start)}
+                        " · "
+                        {bucket.total().to_string()}
+                        " lines"
+                    </div>
+                    {rows}
+                </div>
+            }
+            .into_any(),
+        )
+    };
+
+    let table = move || {
+        let buckets = buckets.get();
+        let rows = buckets
+            .iter()
+            .filter(|bucket| bucket.total() > 0 || bucket.unknown)
+            .map(|bucket| {
+                // A minute whose lines were not received: its counts are not known.
+                let count = |count: u32| {
+                    if bucket.unknown {
+                        "—".to_owned()
+                    } else {
+                        count.to_string()
+                    }
+                };
+                view! {
+                    <tr>
+                        <th scope="row">{local_hhmm(bucket.minute_start)}</th>
+                        <td>{count(bucket.info)}</td>
+                        <td>{count(bucket.warn)}</td>
+                        <td>{count(bucket.error)}</td>
+                        <td>{count(bucket.other)}</td>
+                        <td>{count(bucket.total())}</td>
+                    </tr>
+                }
+            })
+            .collect_view();
+        view! {
+            <div class="chart-table-wrap">
+            <table class="chart-table">
+                <caption class="visually-hidden">"Log lines per minute, last 60 minutes"</caption>
+                <thead>
+                    <tr>
+                        <th scope="col">"Minute"</th>
+                        <th scope="col">"INFO"</th>
+                        <th scope="col">"WARN"</th>
+                        <th scope="col">"ERROR and stderr"</th>
+                        <th scope="col">"Other"</th>
+                        <th scope="col">"Total"</th>
+                    </tr>
+                </thead>
+                <tbody>{rows}</tbody>
+            </table>
+            </div>
+        }
+    };
+
+    let legend = Kind::LEGEND
+        .into_iter()
+        .map(|kind| {
+            view! {
+                <span class="insight-legend-item">
+                    <span class=kind.key_class() aria-hidden="true"></span>
+                    {kind.label()}
+                </span>
+            }
+        })
+        .collect_view();
+
+    view! {
+        <div class="insight-chart">
+            <div class="insight-chart-bar">
+                <div class="insight-legend" aria-hidden="true">{legend}</div>
+                <button
+                    class="chart-toggle"
+                    aria-pressed=move || show_table.get().to_string()
+                    on:click=move |_| show_table.update(|table| *table = !*table)
+                >
+                    "Table"
+                </button>
+            </div>
+            <Show
+                when=move || !empty.get()
+                fallback=|| view! { <p class="muted insight-empty">"No lines yet"</p> }
+            >
+                <Show when=move || !show_table.get() fallback=table>
+                    <div class="insight-plot" on:pointerleave=move |_| picked.set(None)>
+                        <svg
+                            viewBox=format!("0 0 {VIEW_WIDTH} {VIEW_HEIGHT}")
+                            role="img"
+                            aria-label="Log lines per minute over the last 60 minutes. Use the left and right arrow keys to read one minute, or switch to the table."
+                            tabindex="0"
+                            on:keydown=on_key
+                            on:blur=move |_| picked.set(None)
+                        >
+                            {chart}
+                        </svg>
+                        <div class="chart-tooltip-layer" role="status">{tooltip}</div>
+                    </div>
+                </Show>
+            </Show>
+        </div>
     }
 }
 

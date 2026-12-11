@@ -3,7 +3,7 @@
 //! This file holds the pure geometry and formatting helpers, unit-tested natively, and
 //! [`activity`] those of the log activity column chart. The Leptos views live in
 //! [`line_chart`] (the chart cards) and [`widgets`] (range control, stat tiles, sparklines,
-//! the sync meter); the activity chart's is in `components/log_insights.rs`.
+//! the sync meter); the activity chart's is in [`activity`], beside its geometry.
 
 pub mod activity;
 pub mod line_chart;
