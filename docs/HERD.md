@@ -918,7 +918,7 @@ node's own peer cache already do that. It gives the user three things:
   zebrad. Later, a verified download through the same cosign check Zeal's release pipeline
   runs on zebrad's Linux tarball, or bundling it on Linux as a second pinned sidecar ([Open
   questions](#open-questions-for-the-maintainer)).
-- **The kind.** `NodeKind::Zeeder` (slug `zeeder`, program `zeeder`) with `NodeRole::Seeder`,
+- **The kind.** `NodeKind::Zeeder` (slug `zeeder`, program `zeeder`), the seeder role,
   on Linux only; elsewhere its card stays visible, greyed out: "no zeeder builds for this
   system". `PortRole` gains `Dns` and `Health`. One census node per network; a public node may
   carry both zones, since only one process can hold port 53 on an address.
@@ -1048,7 +1048,7 @@ the engine goes in a new pure crate (a maintainer decision):
 
 ```text
 crates/launcher-herd/        new · no tokio · native and wasm32 · depends on launcher-types and serde
-  roles.rs        Storage, HerdRole, Vote, Family, TrustOrigin; validate_spec, dependency_ok, role defaults
+  roles.rs        Storage, HerdRole, Vote, Family, TrustOrigin; validate_spec, role defaults
   spacing.rs      the target spacing at a height; S_eff
   agreement/      place.rs (placement, the sans-IO fork search), classify.rs (node states, debounce,
                   probation, grace, wake), verdict.rs (the herd's state, headlines, sentences)
@@ -1147,12 +1147,12 @@ In `launcher-types`: serde, clean for wasm.
 ```rust
 pub struct BlockRef { pub height: u32, pub hash: BlockHash }   // BlockHash: 32 bytes, hex on the wire
 pub enum Storage { Archive, Pruned { tx_retention: u32 } }
-pub enum HerdRole { Archive, Pruned, Seeder, Service, Wallet }
+pub enum HerdRole { Archive, Pruned, Seeder }
 pub enum Vote { Witness, Validator, Observer, None }
 pub enum TrustOrigin { Genesis, Snapshot { publisher: String, height: u32, sha256: String } }
 // NodeStats gains `best: Option<BlockRef>`. NodeInfo gains `storage`, `origin` and
 // `vote_override` (all Option, #[serde(default)]). NodePort gains `fixed: bool`. NodeKind gains
-// Zeeder, NodeRole gains Seeder, PortRole gains Dns and Health.
+// Zeeder, whose seeder role comes from the kind, and PortRole gains Dns and Health.
 // `Phase` gains `Queued { behind: NodeId }`, the node holding the permit it waits for; it starts
 // without the user doing anything, so `Phase::is_active` counts it.
 

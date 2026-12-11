@@ -2376,9 +2376,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      (phase 6) is not built.
    - The mock: every node of `?herd`, and every node the add-node dialog adds, has samples of
      its own with the `?herd` figures of [Mock data](#mock-data-uisrcmockresourcesrs), and
-     `?herd`'s computer has 16 CPUs and 32 GiB. zcashd, stopped, has none; where the design
-     gives no figures the mock picks some (zcashd once started, 0.2 cores and 2.4 GiB; a
-     zebrad the dialog adds, what the main zebrad uses at the tip). The herd's nodes come
+     `?herd`'s computer has 16 CPUs and 32 GiB. A zebrad the dialog adds, for which the
+     design gives no figures, uses what the main zebrad uses at the tip. The herd's nodes come
      through the mock's node-scoped API, as the real backend's do, so `subscribe_extra` and
      `on_extra_node_resources` are not needed: phase 2a removed `subscribe_extra`.
    - A registry test runs two nodes on fake zebrads, one of them holding 128 MiB, and checks
