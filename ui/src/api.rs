@@ -393,7 +393,9 @@ struct ApplyConfigArgs<'a> {
     token: &'a str,
 }
 
-/// Writes a node's config and restarts it. `Err` means nothing was written.
+/// Writes a node's config and restarts it. `Err` means the file is as it was: nothing was
+/// written, or (`not_started`) the restart was refused before zebrad ran and the previous file
+/// was put back.
 pub async fn apply_config(
     node: &NodeId,
     text: String,

@@ -266,6 +266,8 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 /// restored, zebrad is started with it, and the outcome is `rolled_back` with
 /// zebrad's message. A launcher exit during the restart restores the previous
 /// file too, keeping the new one as `zebrad.toml.abandoned` (error `closed`).
+/// A start refused before anything ran (a port taken, a stale zebrad, a spawn
+/// that failed) restores the previous file (error `not_started`).
 /// Any other start failure, or a start still under way after the wait, keeps
 /// the new file (zebrad got past loading it): the outcome is `not_started`,
 /// and the status shows the rest. Rejections leave the file unchanged.

@@ -4,11 +4,13 @@
 use std::sync::atomic::Ordering;
 
 use launcher_types::{
-    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, Network, NodeInfo, PortRole,
+    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, ExitClass, ExitInfo, Network,
+    NodeInfo, Phase, PortRole,
 };
 use leptos::prelude::*;
 
 use super::{DEFAULT_DATA_DIR, mock, sleep};
+use crate::clock;
 
 /// The config document the mock starts with: what the launcher's minimal managed file looks like.
 pub(super) const SAMPLE_CONFIG: &str = r#"# Managed by Zeal. Keys you add are kept; the RPC, metrics and
@@ -88,6 +90,10 @@ const CONFLICT_MARKER: &str = "# simulate-conflict";
 /// A config containing this comment makes the mock fail the next `read_config`.
 const READ_FAILURE_MARKER: &str = "# simulate-read-failure";
 
+/// A config containing this comment makes the restart find the RPC port taken before zebrad
+/// runs: the file is put back and the save fails.
+const PORT_TAKEN_MARKER: &str = "# simulate-port-taken";
+
 pub async fn read_config() -> Result<ConfigDocument, String> {
     sleep(150).await;
     let mock = mock();
@@ -109,8 +115,30 @@ pub async fn apply_config(text: String, token: String) -> Result<ApplyOutcome, A
     }
     mock.fail_next_read
         .store(text.contains(READ_FAILURE_MARKER), Ordering::Relaxed);
-    mock.stop(true);
+    let port_taken = text.contains(PORT_TAKEN_MARKER);
+    mock.stop(!port_taken);
     sleep(2000).await;
+    if port_taken {
+        let detail = "the RPC port 127.0.0.1:8232 is already in use by another program";
+        mock.note(format!("not starting zebrad: {detail}"));
+        mock.status.update(|status| {
+            status.phase = Phase::Failed {
+                class: ExitClass::PortInUse,
+            };
+            status.last_exit = Some(ExitInfo {
+                code: None,
+                class: ExitClass::PortInUse,
+                detail: Some(detail.into()),
+                at: clock::now(),
+                requested: false,
+                spawned: false,
+            });
+        });
+        return Err(ApplyError {
+            kind: ApplyErrorKind::NotStarted,
+            message: format!("{detail}; the previous configuration was restored"),
+        });
+    }
     if text.contains(BAD_KEY) {
         return Ok(ApplyOutcome::RolledBack {
             error: CONFIG_ERROR.into(),

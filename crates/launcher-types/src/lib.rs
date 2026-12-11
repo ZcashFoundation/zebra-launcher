@@ -1093,6 +1093,11 @@ pub enum ApplyErrorKind {
     Busy,
     /// The launcher is shutting down, so zebrad could not be restarted.
     Closed,
+    /// zebrad was stopped for the restart, but its start was refused before
+    /// anything ran (a port taken, a zebrad from an earlier run still alive,
+    /// or a program that could not be started): it never tried the new file,
+    /// so the previous one was restored.
+    NotStarted,
     /// The launcher could not finish the change for a reason that is neither
     /// the file's nor zebrad's (a task of its own failed); the launcher log
     /// has the detail.
@@ -1371,6 +1376,7 @@ mod tests {
             (ApplyErrorKind::Io, "io"),
             (ApplyErrorKind::Busy, "busy"),
             (ApplyErrorKind::Closed, "closed"),
+            (ApplyErrorKind::NotStarted, "not_started"),
             (ApplyErrorKind::Internal, "internal"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), name);

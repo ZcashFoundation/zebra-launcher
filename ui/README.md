@@ -47,7 +47,9 @@ hidden.
 - Configure: a config containing `bogus` is "rejected" and rolled back with zebrad's real error
   text; a config containing the line `# simulate-conflict` gets the "file changed on disk" error;
   one containing `# simulate-read-failure` makes the reload after Save fail (add `bogus` too to
-  see a rollback followed by a failed reload). "Reset to managed defaults…" works once the node is
+  see a rollback followed by a failed reload); one containing `# simulate-port-taken` finds the
+  RPC port taken before zebrad runs, so the file is put back, the draft kept, and the node shows
+  "did not start". "Reset to managed defaults…" works once the node is
   stopped and replaces the text with the launcher's minimal file for the network and data folder in
   the settings. `?configfail` makes the first read of the config fail, as for an unreadable file; Reset stays available then;
 - open `http://localhost:1420/?rpcfail` to see Zeal fail to read zebrad's RPC cookie: no

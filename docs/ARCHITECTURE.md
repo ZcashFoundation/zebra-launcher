@@ -608,9 +608,12 @@ Applying an edit:
    (`busy`), since a restart, or a start asked for meanwhile, would run the new file with
    no rollback. Otherwise zebrad restarts gracefully and is watched for 20 s. On
    `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows zebrad's
-   stderr plus "rolled back". A launcher exit during the restart restores the `.bak` too,
-   since zebrad never loaded the new file. A crash mid-apply rolls back on the next
-   launch via the marker. Both ways the interrupted file is kept as
+   stderr plus "rolled back". A start refused before anything ran (a port taken, a stale
+   zebrad, a spawn that failed) restores the `.bak` without a restart: the save fails with
+   `not_started` and the refusal, and the editor keeps the draft. Any other failed start
+   keeps the new file, which zebrad got past loading (outcome `not_started`). A launcher
+   exit during the restart restores the `.bak` too, since zebrad never loaded the new
+   file. A crash mid-apply rolls back on the next launch via the marker. Both ways the interrupted file is kept as
    `zebrad.toml.abandoned`, and a line in the node's log names it (the first node's
    rollback runs before the node list is read, and is logged once the list says which
    node uses the launcher's own files: `runtime::recover_launcher_node`).

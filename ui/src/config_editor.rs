@@ -370,8 +370,8 @@ fn notice_after(notice: Notice, done: Option<Reload>) -> Notice {
 /// What a save's outcome means for the draft and the user. Applied, or kept with a zebrad that
 /// has not started with it: the fresh file replaces the draft. Rolled back: the draft stays,
 /// against the restored file. Conflict: the file is re-read around the draft as an edited
-/// draft's re-read is (`keeps_draft`, asked only then). Any other failure leaves the file and
-/// the draft as they are.
+/// draft's re-read is (`keeps_draft`, asked only then). Any other failure leaves the file (put
+/// back, for a restart refused before zebrad ran) and the draft as they are.
 fn after_apply(
     result: Result<ApplyOutcome, ApplyError>,
     keeps_draft: impl FnOnce() -> bool,
@@ -1566,6 +1566,7 @@ mod tests {
             ApplyErrorKind::Io,
             ApplyErrorKind::Busy,
             ApplyErrorKind::Closed,
+            ApplyErrorKind::NotStarted,
             ApplyErrorKind::Internal,
         ] {
             assert_eq!(
