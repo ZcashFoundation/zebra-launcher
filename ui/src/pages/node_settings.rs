@@ -1,7 +1,7 @@
-//! A node's own settings, a tab of the node header when Zeal runs several nodes: its name,
-//! whether it starts when Zeal opens, its program and ports, which it takes at its next start
-//! ("Restart now" while it runs), and removing it, keeping or deleting its data. (With one
-//! node, Settings holds its name and start; a single node cannot be removed.)
+//! A node's own settings, a tab of the node header with several nodes and of the tab bar with
+//! one: its name, whether it starts when Zeal opens, its program and ports, which it takes at
+//! its next start ("Restart now" while it runs), and removing it, keeping or deleting its data
+//! (Zeal keeps at least one node).
 
 use launcher_types::{NodeInfo, NodeKind, NodePort, NodeProgram, NodeUpdate, Status};
 use leptos::{prelude::*, task::spawn_local};

@@ -16,8 +16,8 @@ kept as the historical design record; where the two differ, this file describes 
 +-------------------------------- Zeal (one process) --------------------------------+
 |                                                                                    |
 |  ui/  Leptos CSR (wasm) --- invoke / Channel<Vec<LogLine>> ---> src-tauri/         |
-|   |   Dashboard, Logs, Grafana, Configure, Docs, Settings            commands,     |
-|   |                                                              tray, updater,    |
+|   |   Dashboard, Logs, Grafana, Configure, Docs, Node settings,      commands,     |
+|   |   Settings                                                   tray, updater,    |
 |   +-- <iframe> Grafana or local Docs assets (sandboxed, no IPC)      exit          |
 |                                                                      v             |
 |  crates/launcher-core  (no Tauri)                                                  |

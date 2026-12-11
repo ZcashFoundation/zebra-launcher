@@ -559,8 +559,9 @@ Where phase 2a's code differs from the design above:
   first node, the launcher's own files (its `zebrad.toml` in the config folder) stay.
 - **The first node's id during the first run** follows the network chosen there
   (`zebrad-testnet`), as nothing depends on it yet; afterwards ids never change.
-- **Node settings** is a tab only with several nodes; with one node, Settings holds the same
-  choices.
+- **Node settings** is a tab with one node too, between Docs and Settings, so a single node's
+  program and ports can be edited; Settings also keeps that node's start at launch, stop
+  grace and network, as before.
 - **The updater treats the nodes as one**: an update stops every node that runs, the marker
   lists them, and the health gate retains its launcher-version check and checks each of
   them after the update. A running node's RPC stats must match its own channel's expected
