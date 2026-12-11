@@ -671,9 +671,22 @@ mod tests {
             })
             .collect();
         let data = log_columns(&buckets, |_| String::new());
-        // INFO at the bottom of the stack, ERROR at its top, nothing below zero.
-        assert_eq!(data.layers[0].label, "INFO");
-        assert_eq!(data.layers[3].label, "ERROR and stderr");
+        // INFO at the bottom of the stack, ERROR at its top, each from its own count, nothing
+        // below zero.
+        let minute: Vec<(&str, u32)> = data
+            .layers
+            .iter()
+            .map(|layer| (layer.label, layer.at(59)))
+            .collect();
+        assert_eq!(
+            minute,
+            [
+                ("INFO", 40),
+                ("Other", 3),
+                ("WARN", 5),
+                ("ERROR and stderr", 2)
+            ]
+        );
         assert!(data.layers.iter().all(|layer| !layer.below));
         let layout = geometry(&data);
         // 50 lines at most: the line charts' 1-2-5 steps give 20, 40, 60.
