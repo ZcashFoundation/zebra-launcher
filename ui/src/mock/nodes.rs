@@ -21,12 +21,12 @@ use std::{
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, LogCounts,
     LogLine, MAX_NODES, MachineResources, NodeDataDirChoice, NodeDraft, NodeEvent, NodeId,
-    NodeInfo, NodeKind, NodeProgram, NodeResources, NodeStats, NodeTick, NodeUpdate, PeerInfo,
-    ReleaseInfo, ReleaseState, STOP_GRACE_SECS, Status, Tick, node_ports,
+    NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources, NodeStats, NodeTick, NodeUpdate,
+    PeerInfo, ReleaseInfo, ReleaseState, STOP_GRACE_SECS, Status, Tick, node_ports,
 };
 use leptos::prelude::*;
 
-use super::{DEFAULT_DATA_DIR, herd, mock, resources, sleep};
+use super::{DEFAULT_DATA_DIR, herd, mock, resources, resources::OsFlag, sleep};
 use crate::{clock, components::zebrad_channel::channel_available, format};
 
 type Handlers<T> = RefCell<Vec<Rc<dyn Fn(T)>>>;
@@ -535,7 +535,8 @@ fn check_offered(
     beta_unavailable: bool,
 ) -> Result<(), String> {
     let channel = match program {
-        // The mock plays Linux, where releases are downloaded as their node starts.
+        // On Linux (the mock's default) releases are downloaded as their node starts.
+        NodeProgram::Release { .. } if !releases_offered() => return Err(NOT_OFFERED.into()),
         NodeProgram::File { .. } | NodeProgram::Release { .. } => return Ok(()),
         _ if !kind.bundled() => {
             return Err(format!(
@@ -558,31 +559,56 @@ fn check_offered(
 thread_local! {
     /// The releases the mock downloaded, by kind and tag.
     static FETCHED: RefCell<Vec<(NodeKind, String)>> = const { RefCell::new(Vec::new()) };
+    /// The releases downloading, with the bytes done of [`ARCHIVE_BYTES`].
+    static DOWNLOADING: RefCell<Vec<(NodeKind, String, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The backend's releases of `kind`: the two newest of each kind, listed until fetched.
+/// The size of every mock release's archive.
+const ARCHIVE_BYTES: u64 = 50_000_000;
+
+/// The backend's refusal of a release off Linux.
+const NOT_OFFERED: &str = "Zebra and Zakura publish Linux binaries only";
+
+/// Whether the mock's computer runs releases: unless `?os=` makes it macOS or Windows.
+pub fn releases_offered() -> bool {
+    mock().flags.os == OsFlag::Linux
+}
+
+/// The backend's releases of `kind`: the two newest of each kind, listed until fetched, and a
+/// tag downloading or downloaded besides. None off Linux.
 pub fn list_releases(kind: NodeKind) -> Vec<ReleaseInfo> {
+    if !releases_offered() {
+        return Vec::new();
+    }
     let tags: [(&str, u64); 2] = match kind {
         NodeKind::Zebrad => [("v7.3.0", 4), ("v7.2.0", 40)],
         NodeKind::Zakura => [("v1.9.1", 9), ("v1.9.0", 30)],
     };
     let now = (clock::now().duration_since(UNIX_EPOCH)).map_or(0, |since| since.as_secs());
     let fetched = FETCHED.with_borrow(Clone::clone);
+    let downloading = DOWNLOADING.with_borrow(Clone::clone);
     let listed = tags.map(|(tag, days)| (tag.to_owned(), now.saturating_sub(days * 86_400)));
-    let extra = (fetched.iter())
-        .filter(|(of, tag)| *of == kind && !tags.iter().any(|(listed, _)| listed == tag))
+    let extra = (fetched.iter().map(|(of, tag)| (of, tag)))
+        .chain(downloading.iter().map(|(of, tag, _)| (of, tag)))
+        .filter(|(of, tag)| **of == kind && !tags.iter().any(|(listed, _)| listed == tag))
         .map(|(_, tag)| (tag.clone(), 0));
     (listed.into_iter().chain(extra))
         .map(|(tag, published_at)| ReleaseInfo {
             kind,
             in_window: published_at > 0,
-            state: if fetched.contains(&(kind, tag.clone())) {
-                ReleaseState::Verified {
+            state: match downloading
+                .iter()
+                .find(|(of, at, _)| *of == kind && *at == tag)
+            {
+                Some((_, _, done)) => ReleaseState::Downloading {
+                    done: *done,
+                    total: Some(ARCHIVE_BYTES),
+                },
+                None if fetched.contains(&(kind, tag.clone())) => ReleaseState::Verified {
                     sha256: "0".repeat(64),
-                    commit: None,
-                }
-            } else {
-                ReleaseState::Listed
+                    commit: (kind == NodeKind::Zebrad).then(|| "3f5c9d2e7a41".into()),
+                },
+                None => ReleaseState::Listed,
             },
             tag,
             published_at,
@@ -590,9 +616,29 @@ pub fn list_releases(kind: NodeKind) -> Vec<ReleaseInfo> {
         .collect()
 }
 
-/// The backend's download and verification of `kind`'s release `tag`: a `v` tag verifies.
+/// The backend's download and verification of `kind`'s release `tag`, a fifth of the archive
+/// every 400 ms: a `v` tag verifies. None off Linux.
 pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
-    sleep(1_500).await;
+    if !releases_offered() {
+        return Err(NOT_OFFERED.into());
+    }
+    if FETCHED.with_borrow(|fetched| fetched.contains(&(kind, tag.clone()))) {
+        return Ok(());
+    }
+    DOWNLOADING.with_borrow_mut(|downloading| downloading.push((kind, tag.clone(), 0)));
+    for _ in 0..5 {
+        sleep(400).await;
+        DOWNLOADING.with_borrow_mut(|downloading| {
+            for (_, _, done) in downloading
+                .iter_mut()
+                .filter(|(of, at, _)| *of == kind && *at == tag)
+            {
+                *done = done.saturating_add(ARCHIVE_BYTES / 5);
+            }
+        });
+    }
+    DOWNLOADING
+        .with_borrow_mut(|downloading| downloading.retain(|(of, at, _)| (*of, at) != (kind, &tag)));
     if !tag.starts_with('v') {
         return Err(format!("{tag} has no {} release", kind.label()));
     }
@@ -606,7 +652,6 @@ pub async fn refresh_releases() {
 }
 
 /// The file picker for a node's program: the mock picks a zakurad.
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 pub async fn pick_program() -> Option<String> {
     sleep(300).await;
     Some("/usr/local/bin/zakurad".into())
@@ -626,6 +671,45 @@ pub async fn check_program(kind: NodeKind, path: String) -> Result<String, Strin
     }
 }
 
+/// The backend's check of a draft's own ports (`check_ports`), short of probing them: one for
+/// each role the kind listens on, none 0, none twice and none another node's.
+fn check_ports(
+    kind: NodeKind,
+    network: launcher_types::Network,
+    ports: &[NodePort],
+    nodes: &[NodeInfo],
+) -> Result<(), String> {
+    if let Some(missing) = (kind.default_ports(network).into_iter())
+        .find(|wanted| !ports.iter().any(|port| port.role == wanted.role))
+    {
+        return Err(format!("the node needs a {} port", missing.role.label()));
+    }
+    for (index, port) in ports.iter().enumerate() {
+        let role = port.role.label();
+        if port.port == 0 {
+            return Err(format!(
+                "the {role} port 0 cannot be used: pick a port above 0"
+            ));
+        }
+        if ports[..index].iter().any(|other| other.port == port.port) {
+            return Err(format!(
+                "the {role} port {} cannot be used: it is given twice",
+                port.port
+            ));
+        }
+        if let Some(holder) = nodes
+            .iter()
+            .find(|node| node.ports.iter().any(|other| other.port == port.port))
+        {
+            return Err(format!(
+                "the {role} port {} is {}'s",
+                port.port, holder.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn taken_ports(nodes: &[NodeInfo]) -> Vec<u16> {
     nodes
         .iter()
@@ -639,6 +723,9 @@ pub async fn add_node(draft: NodeDraft) -> Result<NodeInfo, String> {
     if nodes.len() >= MAX_NODES {
         return Err(format!("Zeal runs at most {MAX_NODES} nodes"));
     }
+    if draft.prune && draft.kind != NodeKind::Zakura {
+        return Err(format!("{} nodes cannot be pruned", draft.kind));
+    }
     check_new_program(draft.kind, &draft.program, mock().flags.beta_unavailable).await?;
     let name = check_name(&draft.name, &nodes)?;
     let mut taken: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
@@ -648,6 +735,9 @@ pub async fn add_node(draft: NodeDraft) -> Result<NodeInfo, String> {
         Some(id) => id,
         None => NodeId::suggest(draft.kind, draft.network, &taken),
     };
+    if let Some(ports) = &draft.ports {
+        check_ports(draft.kind, draft.network, ports, &nodes)?;
+    }
     let ports = draft
         .ports
         .unwrap_or_else(|| node_ports(draft.kind, draft.network, &taken_ports(&nodes)));

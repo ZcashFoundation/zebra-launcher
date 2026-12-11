@@ -189,8 +189,8 @@ A `--version` that fails is refused with what the program wrote to stderr: a Zak
 build on a CPU without BMI2 or ADX says so itself. A Zakura node runs a picked file or a
 verified release; a node whose program changes to a picked file gets it at its next spawn,
 a crash restart too. The path is checked once, as it is picked: a file replaced there later runs
-unchecked. The UI's file picker (`pick_program`) and the check on its own (`check_program`)
-come in the add-node dialog and Node settings.
+unchecked. The add-node dialog picks the file with the system's file picker (`pick_program`) and
+shows the check's answer (`check_program`) before a node takes it.
 
 ### Releases
 
@@ -429,15 +429,29 @@ A dialog in three steps, each validated as it is filled in:
    provide) and where it runs. A kind that cannot run on this computer stays visible, with
    the reason, and cannot be picked.
 2. **Details**: the network, the name, the program, the data folder with its free space,
-   and the ports, assigned around the existing nodes' with each move explained ("P2P 18233 instead
-   of 8233, which Zebra · Mainnet uses"). For Zebra, the program is a bundled channel:
-   Stable by default, Beta only when semver-newer than Stable, or Nightly. Prerelease
-   choices show version, short commit, pin date and warnings, and the review states that
-   the channel cannot be changed after creation because of database downgrade risk. Later
-   phases add a binary picked from disk and inspected with `--version`. Zakura's caveat, its
-   CPU requirement, shows here too.
-3. **Review**: everything Zeal will set up, including the immutable channel and the config
-   it will write, then "Add" or "Add and start".
+   the ports, and for Zakura pruning.
+   - **Program.** A bundled channel (Zebra only): Stable by default, Beta only when
+     semver-newer than Stable, or Nightly; prerelease choices show version, short commit, pin
+     date and warnings. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
+     Zakura publish Linux binaries only"): the kind's releases from `list_releases`, each with
+     its state (not downloaded yet, downloading with the bytes done, verified with its commit,
+     download failed and when it is tried again, failed verification, does not run here), or a
+     typed tag. A release that failed verification or does not run here cannot be picked.
+     "Download now" fetches it ahead of the start (`fetch_release`); the list is read again
+     every 2 s while the dialog is open and a download runs. Zakura starts on its newest
+     release. A **file**: the system's file picker, then the check's answer, the version or
+     why it is refused; a file is unverified, and the dialog says so.
+   - **Ports.** One field per role, health and QUIC included, prefilled with the ports
+     assigned around the existing nodes', with each move explained ("P2P 18233 instead of
+     8233, which Zebra · Mainnet uses"). A port of 0 or one given twice is pointed out at once.
+     Untouched ports are left to the backend, which assigns them again and probes them; edited
+     ones are sent and checked as an edit's are ([Ports](#ports)).
+   - **Prune** (Zakura): keep only the recent blocks' transactions, for good.
+
+   Zakura's caveat, its CPU requirement, shows here too.
+3. **Review**: everything Zeal will set up, including the program's label ("v1.9.1 (verified
+   release)", "zakurad (unverified, picked by you)") or the channel, then "Add" or "Add and
+   start". A release not downloaded yet is downloaded and verified when the node starts.
 
 ### First run
 

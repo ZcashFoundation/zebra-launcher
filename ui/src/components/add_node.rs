@@ -1,11 +1,12 @@
-//! The add-node dialog (docs/MULTI-NODE.md): pick a kind, fill in its details (network, name,
-//! program, the data folder with its free space), and review what Zeal will set up, with the
-//! ports moved out of the way of the nodes that exist. Zebra nodes also pick a bundled Stable,
-//! Beta or Nightly channel; Zakura shows what it will need and cannot be picked yet.
+//! The add-node dialog (docs/MULTI-NODE.md): pick Zebra or Zakura, fill in its details
+//! (network, name, program, the data folder with its free space, the ports, and for Zakura
+//! pruning), and review what Zeal will set up. The program is a bundled Zebra channel, a
+//! release Zeal downloads and verifies, or a picked file ([`ProgramPicker`]); the ports are
+//! moved out of the way of the nodes that exist, and can be edited ([`PortsEditor`]).
 
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeDraft, NodeId, NodeInfo, NodeKind, NodePort,
-    ZebradChannel, node_ports,
+    node_ports,
 };
 use leptos::{ev, html, prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
@@ -13,9 +14,10 @@ use wasm_bindgen::JsCast;
 use crate::{
     api,
     app::AppState,
-    components::zebrad_channel::{
-        ZebradChannelChip, ZebradChannelPicker, availability_note, channel_build, channel_warning,
-        draft_program,
+    components::{
+        ports_editor::{PortsEditor, ports_problem},
+        program_picker::{ProgramChoice, ProgramPicker},
+        zebrad_channel::{ZebradChannelChip, availability_note, channel_build, channel_warning},
     },
     pages::settings::{free_space_text, free_space_view},
 };
@@ -32,19 +34,11 @@ pub fn node_folder(base: &str, id: &NodeId) -> String {
     format!("{base}{separator}nodes{separator}{id}")
 }
 
-/// What a kind needs that Zeal does not ship, and where it runs, for its card.
+/// Where a kind's program comes from, and where it runs, for its card.
 fn requirement(kind: NodeKind) -> &'static str {
     match kind {
-        NodeKind::Zebrad => "Bundled with Zeal · Linux, macOS, Windows",
-        NodeKind::Zakura => "Your zakurad · release builds for Linux x86-64 and arm64",
-    }
-}
-
-/// What the program field asks for: nothing for the bundled zebrad.
-fn program_prompt(kind: NodeKind) -> Option<(&'static str, &'static str)> {
-    match kind {
-        NodeKind::Zebrad => None,
-        NodeKind::Zakura => Some(("zakurad binary", "/usr/local/bin/zakurad")),
+        NodeKind::Zebrad => "Bundled with Zeal, a verified release (Linux) or your own zebrad",
+        NodeKind::Zakura => "A verified release (Linux x86-64 and arm64) or your own zakurad",
     }
 }
 
@@ -74,6 +68,28 @@ fn same_network_warning(kind: NodeKind, network: Network, existing: &[NodeInfo])
          second node of a network is mainly for testing a build.",
         other.name
     ))
+}
+
+/// The request for the node the dialog shows (`info`, as reviewed): its ports only when they were
+/// edited away from the `suggested` ones, which the backend would otherwise assign itself,
+/// probing them too; pruning only for Zakura.
+fn node_draft(
+    info: &NodeInfo,
+    suggested: &[NodePort],
+    data_dir: Option<String>,
+    prune: bool,
+) -> NodeDraft {
+    NodeDraft {
+        kind: info.kind,
+        network: info.network,
+        name: info.name.clone(),
+        id: None,
+        ports: (info.ports != suggested).then(|| info.ports.clone()),
+        data_dir,
+        program: info.program.clone(),
+        autostart: true,
+        prune: prune && info.kind == NodeKind::Zakura,
+    }
 }
 
 /// "P2P 18233 · RPC 18232": a node's ports in a line.
@@ -110,8 +126,10 @@ pub fn AddNode(
     let network = RwSignal::new(Network::Testnet);
     let name = RwSignal::new(String::new());
     let name_edited = RwSignal::new(false);
-    let program = RwSignal::new(String::new());
-    let zebrad_channel = RwSignal::new(ZebradChannel::Stable);
+    let choice = ProgramChoice::new();
+    // The ports as edited; `None`: the ones suggested.
+    let edited_ports = RwSignal::new(None::<Vec<NodePort>>);
+    let prune = RwSignal::new(false);
     // The data folder picked with Change…; `None`: a folder of its own in Zeal's data folder.
     let chosen_dir = RwSignal::new(None::<String>);
     let picking = RwSignal::new(false);
@@ -125,11 +143,20 @@ pub fn AddNode(
             kind.set(NodeKind::Zebrad);
             network.set(state.network.get_untracked());
             name_edited.set(false);
-            program.set(String::new());
-            zebrad_channel.set(ZebradChannel::Stable);
             chosen_dir.set(None);
             error.set(None);
         }
+    });
+    // A kind starts with its own program and no pruning, and the suggested ports follow the
+    // kind and the network.
+    Effect::new(move |_| {
+        let kind = kind.get();
+        choice.start_over(kind);
+        prune.set(false);
+    });
+    Effect::new(move |_| {
+        let _ = (kind.get(), network.get());
+        edited_ports.set(None);
     });
     // The name follows the kind and network until the user types one, and is not one that a
     // node already has.
@@ -151,17 +178,18 @@ pub fn AddNode(
             .nodes
             .with(|nodes| nodes.iter().map(|n| n.info.get()).collect::<Vec<_>>())
     };
-    let draft = Memo::new(move |_| {
-        let kind = kind.get();
-        let network = network.get();
-        let nodes = existing();
-        let taken_ids: Vec<NodeId> = nodes.iter().map(|info| info.id.clone()).collect();
-        let id = NodeId::suggest(kind, network, &taken_ids);
-        let taken_ports: Vec<u16> = nodes
+    let suggested_ports = Memo::new(move |_| {
+        let taken: Vec<u16> = existing()
             .iter()
             .flat_map(|info| info.ports.iter().map(|port| port.port))
             .collect();
-        let ports = node_ports(kind, network, &taken_ports);
+        node_ports(kind.get(), network.get(), &taken)
+    });
+    let draft = Memo::new(move |_| {
+        let kind = kind.get();
+        let network = network.get();
+        let taken_ids: Vec<NodeId> = existing().iter().map(|info| info.id.clone()).collect();
+        let id = NodeId::suggest(kind, network, &taken_ids);
         let own_folder = state
             .default_data_dir
             .with(|base| base.as_deref().map(|base| node_folder(base, &id)));
@@ -175,8 +203,9 @@ pub fn AddNode(
             name: name.get().trim().to_owned(),
             kind,
             network,
-            ports,
-            program: draft_program(zebrad_channel.get()),
+            ports: edited_ports.get().unwrap_or_else(|| suggested_ports.get()),
+            // Until a program is picked, Review is off ([`ProgramChoice::program`]).
+            program: choice.program(kind).unwrap_or_default(),
             autostart: true,
             stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
         }
@@ -231,14 +260,13 @@ pub fn AddNode(
         });
     };
 
-    // Ports that moved, and who has the one they wanted.
+    // Suggested ports that moved, and who has the one they wanted.
     let moved = move || {
-        let info = draft.get();
         let nodes = existing();
         kind.get()
             .default_ports(network.get())
             .into_iter()
-            .zip(info.ports)
+            .zip(suggested_ports.get())
             .filter(|(wanted, got)| wanted.port != got.port)
             .map(|(wanted, got)| {
                 let holder = nodes
@@ -260,6 +288,9 @@ pub fn AddNode(
         if state.nodes.with(Vec::len) >= MAX_NODES {
             return Some(format!("Zeal runs at most {MAX_NODES} nodes."));
         }
+        if let Err(missing) = choice.program(info.kind) {
+            return Some(missing);
+        }
         if info.kind == NodeKind::Zebrad
             && let Some(channel) = info.program.channel()
             && let Some(note) = availability_note(channel, beta_unavailable)
@@ -269,9 +300,8 @@ pub fn AddNode(
         if info.name.is_empty() {
             return Some("Give the node a name.".into());
         }
-        if program_prompt(info.kind).is_some() && program.with(|p| p.trim().is_empty()) {
-            let (what, _) = program_prompt(info.kind).unwrap_or_default();
-            return Some(format!("Choose the {what}."));
+        if let Some(problem) = ports_problem(&info.ports) {
+            return Some(problem);
         }
         if let Some(chosen) = chosen_dir.get()
             && let Some(holder) = existing().into_iter().find(|node| node.data_dir == chosen)
@@ -332,18 +362,17 @@ pub fn AddNode(
     // node's and of ports in use on this computer) and the folder; the node comes back as it
     // was set up.
     let add = move |start: bool| {
-        let info = draft.get_untracked();
-        let request = NodeDraft {
-            kind: info.kind,
-            network: info.network,
-            name: info.name,
-            id: None,
-            ports: None,
-            data_dir: chosen_dir.get_untracked(),
-            program: info.program,
-            autostart: true,
-            prune: false,
-        };
+        // A release may have failed verification since the review opened.
+        if let Some(problem) = untrack(problem) {
+            error.set(Some(problem));
+            return;
+        }
+        let request = node_draft(
+            &draft.get_untracked(),
+            &suggested_ports.get_untracked(),
+            chosen_dir.get_untracked(),
+            prune.get_untracked(),
+        );
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -439,41 +468,8 @@ pub fn AddNode(
                         name.set(event_target_value(&event));
                     }
                 />
-                {program_prompt(current)
-                    .map(|(what, example)| {
-                        view! {
-                            <label class="form-label" for="add-node-program">
-                                "Program"
-                            </label>
-                            <div class="form-row">
-                                <input
-                                    id="add-node-program"
-                                    type="text"
-                                    class="cfg-mono"
-                                    spellcheck="false"
-                                    placeholder=example
-                                    prop:value=move || program.get()
-                                    on:input=move |event| program.set(event_target_value(&event))
-                                />
-                                <button type="button" on:click=move |_| program.set(example.to_owned())>
-                                    "Choose…"
-                                </button>
-                            </div>
-                            <span></span>
-                            <span class="muted form-note">{format!("Your {what}.")}</span>
-                        }
-                        .into_any()
-                    })
-                    .unwrap_or_else(|| {
-                        view! {
-                            <span class="form-label" id="add-node-channel">"Zebra channel"</span>
-                            <ZebradChannelPicker
-                                selected=zebrad_channel
-                                beta_unavailable=beta_unavailable
-                            />
-                        }
-                        .into_any()
-                    })}
+                <span class="form-label">"Program"</span>
+                <ProgramPicker choice kind beta_unavailable />
                 <span class="form-label">"Data folder"</span>
                 <div class="form-value">
                     <code>{move || draft.with(|info| info.data_dir.clone())}</code>
@@ -501,17 +497,48 @@ pub fn AddNode(
                 </div>
                 <span class="form-label">"Ports"</span>
                 <div class="form-value">
-                    <span>{move || draft.with(|info| ports_line(&info.ports))}</span>
-                    {move || {
-                        moved()
-                            .into_iter()
-                            .map(|line| view! { <p class="muted form-note">{line}</p> })
-                            .collect_view()
+                    <PortsEditor
+                        ports=Signal::derive(move || draft.with(|info| info.ports.clone()))
+                        on_change=Callback::new(move |ports| edited_ports.set(Some(ports)))
+                    />
+                    {move || match edited_ports.with(Option::is_some) {
+                        false => view! {
+                            {moved()
+                                .into_iter()
+                                .map(|line| view! { <p class="muted form-note">{line}</p> })
+                                .collect_view()}
+                            <p class="muted form-note">
+                                "Checked again when the node is added: a port another program holds moves too."
+                            </p>
+                        }
+                        .into_any(),
+                        true => view! {
+                            <p class="muted form-note">
+                                "Checked again when the node is added: a port another node or program holds is refused. "
+                                <button type="button" on:click=move |_| edited_ports.set(None)>
+                                    "Use the suggested ports"
+                                </button>
+                            </p>
+                        }
+                        .into_any(),
                     }}
-                    <p class="muted form-note">
-                        "Checked again when the node is added: a port another program holds moves too."
-                    </p>
                 </div>
+                {(current == NodeKind::Zakura).then(|| view! {
+                    <span class="form-label">"Storage"</span>
+                    <div class="form-value">
+                        <label class="check">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || prune.get()
+                                on:change=move |event| prune.set(event_target_checked(&event))
+                            />
+                            "Prune: keep only the recent blocks' transactions"
+                        </label>
+                        <p class="muted form-note">
+                            "One way: a pruned node cannot become an archive node again."
+                        </p>
+                    </div>
+                })}
             </div>
             {move || {
                 same_network_warning(current, network.get(), &existing())
@@ -546,7 +573,7 @@ pub fn AddNode(
                             </div>
                         }
                         .into_any(),
-                        None => view! { <code>{program.get().trim().to_owned()}</code> }.into_any(),
+                        None => view! { <code>{info.program.label(info.kind)}</code> }.into_any(),
                     }}
                 </dd>
                 <dt>"Data folder"</dt>
@@ -557,6 +584,10 @@ pub fn AddNode(
                 </dd>
                 <dt>"Ports"</dt>
                 <dd>{ports_line(&info.ports)}</dd>
+                {(info.kind == NodeKind::Zakura).then(|| view! {
+                    <dt>"Storage"</dt>
+                    <dd>{if prune.get() { "Pruned, for good" } else { "Archive" }}</dd>
+                })}
                 <dt>"Id"</dt>
                 <dd><code>{info.id.to_string()}</code></dd>
             </dl>
@@ -720,10 +751,33 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_has_words() {
-        for kind in NodeKind::ALL {
-            assert!(!requirement(kind).is_empty());
-            assert_eq!(program_prompt(kind).is_none(), kind.bundled(), "{kind:?}");
-        }
+    fn the_draft_sends_edited_ports_only_and_pruning_for_zakura_only() {
+        let suggested = node_ports(NodeKind::Zakura, Network::Mainnet, &[]);
+        let mut info = NodeInfo {
+            id: NodeId::new("zakura-mainnet").unwrap(),
+            name: "Zakura · Mainnet".into(),
+            kind: NodeKind::Zakura,
+            network: Network::Mainnet,
+            data_dir: String::new(),
+            own_folder: None,
+            ports: suggested.clone(),
+            program: NodeProgram::Release {
+                tag: "v1.9.1".into(),
+            },
+            autostart: true,
+            stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
+        };
+        let untouched = node_draft(&info, &suggested, None, true);
+        assert_eq!(untouched.ports, None, "the backend assigns and probes them");
+        assert!(untouched.prune);
+        assert_eq!(untouched.program, info.program);
+
+        info.ports[1].port = 38_232;
+        let edited = node_draft(&info, &suggested, Some("/data/zakura".into()), true);
+        assert_eq!(edited.ports, Some(info.ports.clone()));
+        assert_eq!(edited.data_dir.as_deref(), Some("/data/zakura"));
+
+        info.kind = NodeKind::Zebrad;
+        assert!(!node_draft(&info, &suggested, None, true).prune);
     }
 }

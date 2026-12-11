@@ -525,8 +525,19 @@ pub async fn pick_data_dir() -> ApiResult<Option<String>> {
     Ok(tauri::invoke0("pick_data_dir").await?)
 }
 
+/// Whether this computer can run the releases Zeal downloads: Linux only, where Zebra and Zakura
+/// publish binaries (the backend refuses them elsewhere too). The webview runs on the backend's
+/// computer, so its platform is the backend's; the mock plays Linux unless `?os=` says otherwise.
+pub fn releases_offered() -> bool {
+    if !is_tauri() {
+        return mock::nodes::releases_offered();
+    }
+    web_sys::window()
+        .and_then(|window| window.navigator().platform().ok())
+        .is_some_and(|platform| platform.contains("Linux"))
+}
+
 /// Opens the system's file picker for a node's program. `None` when the user cancelled.
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 pub async fn pick_program() -> ApiResult<Option<String>> {
     if !is_tauri() {
         return Ok(wire(mock::nodes::pick_program().await)?);
@@ -535,7 +546,6 @@ pub async fn pick_program() -> ApiResult<Option<String>> {
 }
 
 #[derive(Serialize)]
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 struct CheckProgramArgs<'a> {
     kind: NodeKind,
     path: &'a str,
@@ -543,7 +553,6 @@ struct CheckProgramArgs<'a> {
 
 /// Runs a picked file with `--version`, as the backend does before a node of `kind` takes it:
 /// the version it gives, or why it is refused ("this is zebrad, not zakurad").
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 pub async fn check_program(kind: NodeKind, path: String) -> ApiResult<String> {
     if !is_tauri() {
         return Ok(wire(
@@ -556,7 +565,6 @@ pub async fn check_program(kind: NodeKind, path: String) -> ApiResult<String> {
 }
 
 #[derive(Serialize)]
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 struct ReleaseArgs<'a> {
     kind: NodeKind,
     tag: Option<&'a str>,
@@ -564,7 +572,6 @@ struct ReleaseArgs<'a> {
 
 /// The releases of `kind` Zeal offers or keeps, each with its state, newest first (none off
 /// Linux).
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 pub async fn list_releases(kind: NodeKind) -> ApiResult<Vec<ReleaseInfo>> {
     if !is_tauri() {
         return Ok(wire(mock::nodes::list_releases(kind))?);
@@ -573,7 +580,6 @@ pub async fn list_releases(kind: NodeKind) -> ApiResult<Vec<ReleaseInfo>> {
 }
 
 /// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it already.
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 pub async fn fetch_release(kind: NodeKind, tag: String) -> ApiResult<()> {
     if !is_tauri() {
         return mock::nodes::fetch_release(kind, tag)
@@ -588,7 +594,6 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> ApiResult<()> {
 }
 
 /// Fetches the release lists from GitHub now.
-#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
 pub async fn refresh_releases() -> ApiResult<()> {
     if !is_tauri() {
         mock::nodes::refresh_releases().await;

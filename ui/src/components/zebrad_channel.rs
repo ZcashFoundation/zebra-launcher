@@ -1,7 +1,7 @@
 //! Zebra's bundled release channels: the add-node choice and the compact channel labels used
 //! wherever a node is named. A node's channel is chosen once, before its database is created.
 
-use launcher_types::{NodeProgram, ZebradChannel};
+use launcher_types::ZebradChannel;
 use leptos::prelude::*;
 
 /// Whether a channel is available under the version pins and the browser mock's optional Beta
@@ -111,7 +111,7 @@ pub fn ZebradChannelPicker(
 ) -> impl IntoView {
     view! {
         <div class="channel-picker">
-            <div class="channel-options" role="radiogroup" aria-labelledby="add-node-channel">
+            <div class="channel-options" role="radiogroup" aria-label="Zebra channel">
                 {ZebradChannel::ALL
                     .into_iter()
                     .map(|channel| {
@@ -163,11 +163,6 @@ pub fn ZebradChannelPicker(
             </p>
         </div>
     }
-}
-
-/// The program stored in an add-node draft, kept here as a small pure mapping for UI tests.
-pub fn draft_program(channel: ZebradChannel) -> NodeProgram {
-    NodeProgram::from_channel(channel)
 }
 
 #[cfg(test)]
@@ -249,17 +244,6 @@ mod tests {
             assert!(build.contains(channel.version()), "{build}");
             assert!(build.contains(channel.short_commit()), "{build}");
             assert!(build.contains(channel.date()), "{build}");
-        }
-    }
-
-    #[test]
-    fn every_selection_survives_in_the_draft_program() {
-        assert_eq!(
-            NodeProgram::default().channel(),
-            Some(ZebradChannel::Stable)
-        );
-        for channel in ZebradChannel::ALL {
-            assert_eq!(draft_program(channel).channel(), Some(channel));
         }
     }
 }

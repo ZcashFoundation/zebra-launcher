@@ -141,14 +141,20 @@ hidden.
   catching up from a snapshot; on Testnet, a **Nightly Zebra** and a pruned Zakura at the
   tip. This makes the Testnet warning tone and the nightly channel warning visible together. The window shows
   the sidebar with its Mainnet and Testnet tabs, the overview with a card per node of the
-  chosen network, each node's pages and the add-node dialog. The dialog offers Zebra on either
-  network and a Stable, Beta or Nightly channel where available (Zakura shows as coming
-  later). Stable is recommended; Beta and Nightly show their version, short commit, pin date and
-  warning. When Beta is not semver-newer than Stable, it remains visible but disabled as
-  unavailable without blocking the other channels. Add creates one more
-  simulated zebrad node with an immutable channel, its own folder, ports and `zebrad.toml`,
-  under the backend's rules: at most eight nodes, and a name, ports and data folder no other
-  node has. Its data folder shows the free space there
+  chosen network, each node's pages and the add-node dialog. The dialog adds Zebra or Zakura on
+  either network. Zebra's program is a bundled Stable, Beta or Nightly channel, a release or a
+  file; Zakura's a release (picked first) or a file. Stable is recommended; Beta and Nightly show
+  their version, short commit, pin date and warning. When Beta is not semver-newer than Stable,
+  it remains visible but disabled as unavailable without blocking the other channels. The
+  releases are v7.3.0 and v7.2.0 (Zebra) and v1.9.1 and v1.9.0 (Zakura); "Download now" takes
+  2 s, listed as downloading, and verifies any tag that starts with `v` (another fails). With
+  `?os=macos` or `?os=windows` no release is offered: "Zebra and Zakura publish Linux binaries
+  only". File's Choose… picks `/usr/local/bin/zakurad`, which the check takes for Zakura
+  (version 1.9.1, unverified) and refuses for Zebra ("this is zakurad, not zebrad"). The ports
+  are the suggested ones, each editable, with 0 and a port given twice pointed out; edited
+  ports are sent and checked as the backend does, and Zakura can be pruned. Add creates one
+  more simulated node with its program, its own folder, ports and `zebrad.toml`, under the
+  backend's rules: at most eight nodes, and a name, ports and data folder no other node has. Its data folder shows the free space there
   (212.4 GB in the launcher's data folder, with the low-space warning on Mainnet), and its
   Change… picks `/mnt/storage/zebra` (1,834.5 GB free). A node's Node settings tab renames it,
   turns its start at launch on or off and removes it, keeping or deleting its data (the last
@@ -161,7 +167,7 @@ hidden.
   sampled every 5 s while it has a pid: Zebra · Testnet uses 0.15 cores and 1.9 GiB, the
   pruned Zakura · Testnet 0.1 cores and 1.2 GiB, Zakura · Mainnet 3.2 cores and 4.4 GiB while
   it catches up; a zebrad the dialog adds uses what the mock's zebrad does at the tip. With `?herd` the computer has 16 CPUs and 32 GiB, and its figures count every
-  node. The real backend has the same API and rules; there every node is a zebrad for now.
+  node. The real backend has the same API and rules.
 - the herd's agreement (docs/HERD.md): with two or more running nodes with a vote on the
   network shown, the overview starts with one sentence about it ("Your 3 Mainnet nodes agree
   on block 3,551,204", or who is behind, stuck or on another chain, with the fork's height),
@@ -307,7 +313,7 @@ to the CSP when it serves the bundled assets.
 | `src/grafana_url.rs` | Builds the URL the Grafana tab embeds from the saved Grafana URL, the picked dashboard, time range, refresh and theme. Pure, tested natively |
 | `src/config_form.rs`, `src/config_form/schema.rs` | zebrad's configuration as a form: the schema of every key the bundled zebrad accepts, values read from `zebrad.toml` with `toml_edit`, validation, and edits written back into the same document. Pure, tested natively; a test pins the schema to the `zebrad generate` fixture |
 | `src/config_view.rs` | Helpers for the Configure page's file pane: changed lines, where a key is written, how far to scroll. Pure, tested natively |
-| `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
+| `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `program_picker.rs` (where a node's program comes from: a bundled channel, a release with its state, or a checked file), `ports_editor.rs` (a field per port role), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
 | `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs` with several nodes, `settings.rs`) and the first-run wizard (`first_run.rs`) |
 
 Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back, and every sample kept was taken before it by a time not known: the statistics, metrics and computer histories start again from it, so no rate, delta or episode spans the step. The resource history, whose rates measure the run's own clock, drops only the samples dated after it.

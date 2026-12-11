@@ -478,6 +478,32 @@
   font-size: 12px;
 }
 
+/* The add-node dialog's program picker and port fields. */
+.program-picker > .dash-segmented {
+  margin-bottom: 8px;
+}
+
+.ports-editor {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 8px;
+}
+
+.port-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.port-field input {
+  min-width: 0;
+}
+
+.port-hint {
+  color: var(--warn);
+}
+
 .radio-row {
   display: flex;
   align-items: center;
