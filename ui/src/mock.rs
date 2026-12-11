@@ -648,8 +648,11 @@ impl Mock {
     fn start_at(&self, started_at: SystemTime) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let program = self.info.with_untracked(|info| info.program.clone());
         self.status.update(|status| {
             status.phase = Phase::Starting;
+            status.run = status.run.saturating_add(1);
+            status.program = Some(program);
             status.pid = Some(pid);
             status.started_at = Some(started_at);
             status.rpc_addr = None;

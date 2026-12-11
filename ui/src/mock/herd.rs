@@ -242,8 +242,13 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
 
 impl HerdNode {
     fn new(info: NodeInfo, height: u64, status: Status, pid: u32) -> Self {
-        // A node that runs as the page loads is on its first run.
+        // A node that runs as the page loads is on its first run, with its program.
         let run = u64::from(status.pid.is_some());
+        let status = Status {
+            run,
+            program: status.pid.map(|_| info.program.clone()),
+            ..status
+        };
         HerdNode {
             info: ArcRwSignal::new(info),
             config: ArcRwSignal::new(None),
@@ -455,8 +460,11 @@ impl HerdNode {
         }
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let program = self.info.with_untracked(|info| info.program.clone());
         self.status.update(|status| {
             status.phase = Phase::Starting;
+            status.run = status.run.saturating_add(1);
+            status.program = Some(program);
             status.pid = Some(pid);
             status.started_at = Some(clock::now());
         });

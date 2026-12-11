@@ -160,7 +160,8 @@ hidden.
   turns its start at launch on or off, edits its program (the same picker, showing the one it
   runs) and its ports (checked as the backend does, short of probing: another node's port is
   refused under the ports, as a refused file is under the program), and offers "Restart now"
-  after such a change while the node runs; it removes the node, keeping or deleting its data
+  while the node runs another program than its own or the run its ports changed in goes on
+  (each mock run names its program, as the backend's does); it removes the node, keeping or deleting its data
   (the last node cannot be removed). The mock's own zebrad, the first node, can be removed too, after
   which a Testnet node may be first while the window stays on the network shown; with
   `?stale` its removal is refused while the zebrad from an earlier run is still there.

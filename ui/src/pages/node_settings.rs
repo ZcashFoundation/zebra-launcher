@@ -75,13 +75,26 @@ fn refused_field(update: &NodeUpdate, error: &str) -> Option<Field> {
         .then_some(Field::Program)
 }
 
-/// Whether to offer "Restart now" after `update` was saved during run `saved_in` of a node now
-/// in `status`: it changed what the node reads as it starts, its ports or program, and that run
-/// goes on, or will without the user.
-fn offers_restart(update: &NodeUpdate, saved_in: u64, status: &Status) -> bool {
-    (update.ports.is_some() || update.program.is_some())
-        && status.phase.is_active()
-        && status.run == saved_in
+/// What a node stored as `info` and now in `status` takes only when it starts again, in words,
+/// while it runs: its program, when the run executes another (a release saved while it runs
+/// waits for the next start, past crash restarts), and its ports, when they changed during the
+/// run: `ports_saved` is the run they were first saved in and the ports that run listens on.
+fn restart_takes(
+    info: &NodeInfo,
+    status: &Status,
+    ports_saved: Option<(u64, &[NodePort])>,
+) -> Option<&'static str> {
+    if !status.phase.is_active() {
+        return None;
+    }
+    let program = status.program.as_ref() != Some(&info.program);
+    let ports = ports_saved.is_some_and(|(run, ports)| run == status.run && ports != info.ports);
+    match (program, ports) {
+        (true, true) => Some("program and ports"),
+        (true, false) => Some("program"),
+        (false, true) => Some("ports"),
+        (false, false) => None,
+    }
 }
 
 /// Why the name cannot be saved, if it cannot: empty, too long, or another node's.
@@ -138,12 +151,13 @@ pub fn NodeSettings() -> impl IntoView {
     let fields = RwSignal::new(None::<Fields>);
     let choice = ProgramChoice::new();
     let saving = RwSignal::new(false);
-    let restarting = RwSignal::new(false);
+    // The nodes whose "Restart now" is under way.
+    let restarting = RwSignal::new(Vec::<NodeState>::new());
     let outcome = Transient::<Result<String, String>>::new();
     // The last save refused under a field: what it sent, the field and why.
     let refused = RwSignal::new(None::<(NodeUpdate, Field, String)>);
-    // The last save: the node, what it sent and the run it was made during.
-    let saved = RwSignal::new(None::<(NodeState, NodeUpdate, u64)>);
+    // Per node, the run its ports were first saved in, with the ports that run listens on.
+    let ports_saved = RwSignal::new(Vec::<(NodeState, u64, Vec<NodePort>)>::new());
     // The form as edited, with the program picked, or what the program still needs.
     let edited = move || {
         let program = choice.program(kind.get());
@@ -202,7 +216,8 @@ pub fn NodeSettings() -> impl IntoView {
             return;
         };
         let target = state.node_untracked();
-        let name = target.info.with_untracked(|info| info.name.clone());
+        let (name, ports) =
+            (target.info).with_untracked(|info| (info.name.clone(), info.ports.clone()));
         let run = target.status.with_untracked(|status| status.run);
         saving.set(true);
         outcome.clear();
@@ -220,7 +235,18 @@ pub fn NodeSettings() -> impl IntoView {
             }
             match result {
                 Ok(info) => {
-                    saved.set(Some((target, change, run)));
+                    // The run listens on the ports stored before its first save.
+                    if change.ports.is_some() {
+                        ports_saved.update(|saved| {
+                            if !saved
+                                .iter()
+                                .any(|(node, at, _)| *node == target && *at == run)
+                            {
+                                saved.retain(|(node, ..)| *node != target);
+                                saved.push((target, run, ports));
+                            }
+                        });
+                    }
                     target.info.set(info);
                     state.refresh_nodes();
                 }
@@ -250,31 +276,29 @@ pub fn NodeSettings() -> impl IntoView {
             })
         }
     };
-    // What the node takes when it starts again, while the run that read the old values goes on.
+    // What the node takes when it starts again ([`restart_takes`]).
     let restart_due = move || {
-        saved.with(|saved| {
-            let (target, sent, run) = saved.as_ref()?;
-            (*target == node()
-                && target
-                    .status
-                    .with(|status| offers_restart(sent, *run, status)))
-            .then(|| match (sent.program.is_some(), sent.ports.is_some()) {
-                (true, true) => "program and ports",
-                (true, false) => "program",
-                (false, _) => "ports",
+        let node = node();
+        ports_saved.with(|saved| {
+            let ports = (saved.iter())
+                .find(|(saved, ..)| *saved == node)
+                .map(|(_, run, ports)| (*run, ports.as_slice()));
+            node.info.with(|info| {
+                node.status
+                    .with(|status| restart_takes(info, status, ports))
             })
         })
     };
     let restart_now = move |_| {
         let target = state.node_untracked();
         let name = target.info.with_untracked(|info| info.name.clone());
-        restarting.set(true);
+        restarting.update(|nodes| nodes.push(target));
         outcome.clear();
         spawn_local(async move {
             if let Err(error) = target.restart().await {
                 outcome.report(Err(format!("Could not restart {name}: {error}")));
             }
-            restarting.set(false);
+            restarting.update(|nodes| nodes.retain(|node| *node != target));
         });
     };
 
@@ -375,7 +399,11 @@ pub fn NodeSettings() -> impl IntoView {
                 {move || restart_due().map(|what| view! {
                     <div class="banner" role="status">
                         {format!("The node takes its new {what} when it starts again. ")}
-                        <button type="button" disabled=move || restarting.get() on:click=restart_now>
+                        <button
+                            type="button"
+                            disabled=move || restarting.with(|nodes| nodes.contains(&node()))
+                            on:click=restart_now
+                        >
                             "Restart now"
                         </button>
                     </div>
@@ -649,47 +677,57 @@ mod tests {
     }
 
     #[test]
-    fn restart_is_offered_while_the_run_that_read_the_old_values_goes_on() {
-        let ports = NodeUpdate {
-            ports: Some(info().ports),
-            ..NodeUpdate::default()
-        };
-        let program = NodeUpdate {
-            program: Some(NodeProgram::BundledBeta),
-            ..NodeUpdate::default()
-        };
-        let name = NodeUpdate {
-            name: Some("Test bench".into()),
-            autostart: Some(false),
-            ..NodeUpdate::default()
-        };
-        let status = |phase, run| Status {
+    fn restart_is_offered_while_the_run_has_another_program_or_older_ports() {
+        let stored = info();
+        let status = |phase, run, program: &NodeProgram| Status {
             phase,
             run,
+            program: Some(program.clone()),
             ..Status::default()
         };
-        let running = status(Phase::Running, 3);
-        assert!(offers_restart(&ports, 3, &running));
-        assert!(offers_restart(&program, 3, &status(Phase::Starting, 3)));
-        assert!(
-            !offers_restart(&name, 3, &running),
-            "neither is read as the node starts"
-        );
-        for settled in [
-            Phase::Stopped,
-            Phase::Failed {
-                class: ExitClass::Crash,
+        let running = |run| status(Phase::Running, run, &NodeProgram::Bundled);
+        assert_eq!(restart_takes(&stored, &running(3), None), None);
+        // A release saved while the node runs waits for its next start, past a crash restart.
+        let release = NodeInfo {
+            program: NodeProgram::Release {
+                tag: "v7.3.0".into(),
             },
-        ] {
-            assert!(
-                !offers_restart(&ports, 3, &status(settled, 3)),
+            ..info()
+        };
+        assert_eq!(restart_takes(&release, &running(3), None), Some("program"));
+        assert_eq!(
+            restart_takes(&release, &running(4), None),
+            Some("program"),
+            "a crash restart runs the old program"
+        );
+        let started = status(Phase::Starting, 5, &release.program);
+        assert_eq!(restart_takes(&release, &started, None), None);
+        // Ports saved during run 3 wait for another run, unless saved back.
+        let mut moved = info();
+        moved.ports[1].port = 28_232;
+        let saved = Some((3, stored.ports.as_slice()));
+        assert_eq!(restart_takes(&moved, &running(3), saved), Some("ports"));
+        assert_eq!(restart_takes(&moved, &running(4), saved), None);
+        assert_eq!(restart_takes(&stored, &running(3), saved), None);
+        let both = NodeInfo {
+            program: release.program.clone(),
+            ..moved
+        };
+        assert_eq!(
+            restart_takes(&both, &running(3), saved),
+            Some("program and ports")
+        );
+        let crashed = Phase::Failed {
+            class: ExitClass::Crash,
+        };
+        for settled in [Phase::Stopped, crashed] {
+            let status = status(settled, 3, &NodeProgram::Bundled);
+            assert_eq!(
+                restart_takes(&both, &status, saved),
+                None,
                 "the next start takes them"
             );
         }
-        assert!(
-            !offers_restart(&ports, 3, &status(Phase::Running, 4)),
-            "a later run took them already"
-        );
     }
 
     #[test]

@@ -538,9 +538,10 @@ Where phase 2a's code differs from the design above:
   is not refused for failing verification or not running here since) and its ports, and
   sends only what changed. A
   refusal that names a port shows under the ports, one of a program-only change under the
-  program; a picked file's check answers under it as it is picked. After a change to the
-  ports or program, while the run that started with the old ones goes on, it offers "Restart
-  now" (`restart_node`).
+  program; a picked file's check answers under it as it is picked. It offers "Restart now"
+  (`restart_node`) while the node runs another program than its own (`Status.program`: a
+  release saved while it runs waits for the next start, past crash restarts) or the run
+  during which its ports were changed goes on, kept for each node apart.
 - **Files.** The first node keeps the launcher's own locations (the `zebrad.toml` in the
   config folder, and so on); only nodes added later have `<app data>/nodes/<id>/`, which
   holds their config, pid file, cookie, log and, unless another folder is chosen, `state/`.
