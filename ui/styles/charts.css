@@ -752,8 +752,9 @@ path.chart-pattern-outline {
 }
 
 .chart-key-block.chart-pattern-hatch {
+  /* -45deg: stripes from bottom left to top right, the way the chart's hatch tile runs. */
   background-image: repeating-linear-gradient(
-    45deg,
+    -45deg,
     transparent 0 2px,
     var(--panel) 2px 3px
   );
