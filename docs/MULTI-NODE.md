@@ -70,7 +70,7 @@ the registry and the UI stay generic:
 | Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a database it cannot open and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101). Its database error does not say whether a lock, the folder's permissions or a broken database is to blame, so it is `DbOpenFailed`, not `DbLocked` |
 | Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
 | Pruning | not offered | chosen when the node is added, for good; keeps Zakura's minimum of 10,000 blocks of transactions |
-| Configure page | the form and the file as text | the file as text only: the form's schema is zebrad's |
+| Configure page | the form and the file as text | the file as text only, its changes counted by its text: the form's schema is zebrad's |
 
 A `launcher.json` whose Zakura node runs a bundled program breaks the list's rules and is
 moved to `launcher.json.corrupt`. A port it gives twice, in one node or two, is dropped from

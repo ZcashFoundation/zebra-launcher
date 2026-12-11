@@ -14,10 +14,16 @@
 //! file; a text edit replaces the draft and the form reads its values from it again. Changes are
 //! counted against the saved file, so an edit made as text counts too. The outcomes of a save
 //! follow the backend's: a rollback or a conflict keeps the draft.
+//!
+//! The form's schema is zebrad's. A Zakura node's file is edited as plain text: the form's
+//! fields neither check, count nor rewrite it, its changes are counted by its text, and the
+//! backend checks it on save.
 
 use std::collections::{BTreeMap, HashSet};
 
-use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, NodeId, Phase};
+use launcher_types::{
+    ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, NodeId, NodeKind, Phase,
+};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -123,6 +129,27 @@ fn validation_errors<'a>(
         .collect()
 }
 
+/// [`validation_errors`] of the schema's fields, where the form is offered (`form`). A file
+/// edited as text only has none: zebrad's rules would refuse values Zakura takes and keep
+/// Save off.
+fn field_errors(form: bool, edits: &FormState) -> BTreeMap<FieldId, String> {
+    if form {
+        validation_errors(FIELDS.iter(), edits)
+    } else {
+        BTreeMap::new()
+    }
+}
+
+/// [`user_diff`], where the form is offered (`form`). A file edited as text only has no changed
+/// fields: zebrad's fields miss Zakura's own keys, so its changes are counted by its text.
+fn field_changes(form: bool, current: &FormState, saved: &FormState) -> Vec<FieldId> {
+    if form {
+        user_diff(current, saved)
+    } else {
+        Vec::new()
+    }
+}
+
 /// The user-editable fields whose value differs between two states. Locked fields are left
 /// out: the draft never writes them, and the forbidden keys it drops are [`removed_on_save`].
 fn user_diff(a: &FormState, b: &FormState) -> Vec<FieldId> {
@@ -196,8 +223,17 @@ pub fn changed_list(changes: &[FieldId], removals: &[FieldId]) -> String {
 }
 
 /// `No changes`, `1 change`, `3 changes`; `No setting changes` when only the text differs
-/// from the saved file (a comment, or formatting).
-pub fn changes_text(count: usize, text_differs: bool) -> String {
+/// from the saved file (a comment, or formatting). A file edited as text only (`form` false)
+/// is counted by its text: `Unsaved changes` or `No changes`.
+pub fn changes_text(count: usize, text_differs: bool, form: bool) -> String {
+    if !form {
+        let text = if text_differs {
+            "Unsaved changes"
+        } else {
+            "No changes"
+        };
+        return text.to_owned();
+    }
     match count {
         0 if text_differs => "No setting changes".to_owned(),
         0 => "No changes".to_owned(),
@@ -232,9 +268,10 @@ pub fn invalid_edits(
 }
 
 /// The note under the count when the text differs from the saved file without a setting
-/// changing.
-pub fn text_only_note(count: usize, text_differs: bool) -> Option<&'static str> {
-    (count == 0 && text_differs)
+/// changing; none for a file edited as text only (`form` false), whose settings the form does
+/// not know.
+pub fn text_only_note(count: usize, text_differs: bool, form: bool) -> Option<&'static str> {
+    (form && count == 0 && text_differs)
         .then_some("The text differs from the saved file: comments or formatting.")
 }
 
@@ -245,25 +282,26 @@ fn restarts_zebrad(phase: &Phase) -> bool {
     phase.is_active()
 }
 
-pub fn save_label(restarts: bool) -> &'static str {
+/// The Save button's label, for a node that runs `program`.
+pub fn save_label(restarts: bool, program: &str) -> String {
     if restarts {
-        "Save and restart zebrad"
+        format!("Save and restart {program}")
     } else {
-        "Save"
+        "Save".to_owned()
     }
 }
 
-pub fn saved_message(restarted: bool) -> &'static str {
+pub fn saved_message(restarted: bool, program: &str) -> String {
     if restarted {
-        "Saved. zebrad restarted with the new configuration."
+        format!("Saved. {program} restarted with the new configuration.")
     } else {
-        "Saved."
+        "Saved.".to_owned()
     }
 }
 
 /// The message for [`Notice::NotStarted`].
-pub fn not_started_message(error: &str) -> String {
-    format!("Saved, but zebrad has not started with the new configuration: {error}.")
+pub fn not_started_message(error: &str, program: &str) -> String {
+    format!("Saved, but {program} has not started with the new configuration: {error}.")
 }
 
 /// The values of a config text, [`normalised`]; empty when the text is not TOML.
@@ -538,6 +576,9 @@ pub struct ConfigEditor {
     /// The draft holds something a reload or a reset would lose: it differs from what Discard
     /// gives. A forbidden key the draft drops is not an edit, so it does not count here.
     pub edited: Memo<bool>,
+    /// The form is offered: the node runs zebrad, whose configuration the form's schema is.
+    /// Otherwise (Zakura) the file is edited as plain text (see the module's docs).
+    pub form: Memo<bool>,
     /// Why the last form edit could not be written into the draft, if it could not.
     pub render_error: RwSignal<Option<String>>,
     /// The nodes whose save is under way; read it for the selected node with [`Self::saving`].
@@ -565,6 +606,7 @@ impl ConfigEditor {
         let document = RwSignal::new(None::<ConfigDocument>);
         let draft = RwSignal::new(String::new());
         let edits = RwSignal::new(FormState::default());
+        let form = Memo::new(move |_| state.node().info.with(|info| info.kind == NodeKind::Zebrad));
         let parsed = Memo::new(move |_| draft.with(|draft| parse_config(draft)));
         let saved = Memo::new(move |_| {
             document.with(|document| {
@@ -581,13 +623,17 @@ impl ConfigEditor {
             })
         });
         let values = Memo::new(move |_| edits.with(|edits| normalised(FIELDS.iter(), edits)));
-        let errors =
-            Memo::new(move |_| edits.with(|edits| validation_errors(FIELDS.iter(), edits)));
+        let errors = Memo::new(move |_| edits.with(|edits| field_errors(form.get(), edits)));
         let changes = Memo::new(move |_| {
-            current.with(|current| saved.with(|saved| user_diff(current, saved)))
+            current.with(|current| saved.with(|saved| field_changes(form.get(), current, saved)))
         });
-        let removals =
-            Memo::new(move |_| saved.with(|saved| removed_on_save(FIELDS.iter(), saved)));
+        let removals = Memo::new(move |_| {
+            if form.get() {
+                saved.with(|saved| removed_on_save(FIELDS.iter(), saved))
+            } else {
+                Vec::new()
+            }
+        });
         let dirty = Memo::new(move |_| {
             document.with(|document| {
                 document
@@ -596,11 +642,11 @@ impl ConfigEditor {
             })
         });
         let pristine = Memo::new(move |_| {
-            document.with(|document| {
-                document
-                    .as_ref()
-                    .map(|document| pristine_text(&document.text))
-                    .unwrap_or_default()
+            let form = form.get();
+            document.with(|document| match document {
+                Some(document) if form => pristine_text(&document.text),
+                Some(document) => document.text.clone(),
+                None => String::new(),
             })
         });
         let edited = Memo::new(move |_| {
@@ -622,6 +668,7 @@ impl ConfigEditor {
             removals,
             dirty,
             edited,
+            form,
             render_error: RwSignal::new(None),
             saving_nodes: RwSignal::new(HashSet::new()),
             draft_epoch: StoredValue::new(0),
@@ -763,7 +810,7 @@ impl ConfigEditor {
         self.values.with_untracked(|values| {
             self.errors.with_untracked(|errors| {
                 draft_must_be_kept(
-                    self.text_mode.get_untracked(),
+                    self.text_mode.get_untracked() || !self.form.get_untracked(),
                     current.as_ref(),
                     &saved,
                     &draft,
@@ -805,8 +852,9 @@ impl ConfigEditor {
         let fresh = match result {
             Ok(fresh) => fresh,
             Err(error) => {
-                self.load
-                    .set(Load::Failed(format!("Could not read zebrad.toml: {error}")));
+                self.load.set(Load::Failed(format!(
+                    "Could not read the configuration file: {error}"
+                )));
                 return None;
             }
         };
@@ -852,7 +900,11 @@ impl ConfigEditor {
     /// text is then authoritative); a field whose text is invalid keeps the draft's value. A
     /// forbidden key typed as text is kept and named, not dropped quietly: only the saved file's
     /// forbidden keys are removed on save (`removals`), and Save is refused until it is removed.
+    /// A file edited as text only is left as typed.
     fn sync_draft(self) {
+        if !self.form.get_untracked() {
+            return;
+        }
         let current = match self.parsed.get_untracked() {
             Ok(parsed) => normalised(FIELDS.iter(), &parsed.form),
             Err(_) => return,
@@ -906,6 +958,11 @@ impl ConfigEditor {
     pub fn set_text_mode(self, on: bool) {
         self.sync_draft();
         self.text_mode.set(on);
+    }
+
+    /// The node's program, tracked: `zebrad` or `zakurad`, as the page names it.
+    pub fn program(self) -> &'static str {
+        self.state.node().info.with(|info| info.kind.program())
     }
 
     /// True while saving restarts the node's zebrad.
@@ -1372,19 +1429,40 @@ mod tests {
 
     #[test]
     fn texts() {
-        assert_eq!(changes_text(0, false), "No changes");
-        assert_eq!(changes_text(0, true), "No setting changes");
-        assert_eq!(changes_text(1, false), "1 change");
-        assert_eq!(changes_text(3, true), "3 changes");
+        assert_eq!(changes_text(0, false, true), "No changes");
+        assert_eq!(changes_text(0, true, true), "No setting changes");
+        assert_eq!(changes_text(1, false, true), "1 change");
+        assert_eq!(changes_text(3, true, true), "3 changes");
         assert_eq!(fix_text(1), "1 setting to fix");
         assert_eq!(fix_text(2), "2 settings to fix");
-        assert!(text_only_note(0, true).is_some_and(|note| note.contains("comments")));
-        assert_eq!(text_only_note(0, false), None);
-        assert_eq!(text_only_note(2, true), None);
-        assert_eq!(save_label(true), "Save and restart zebrad");
-        assert_eq!(save_label(false), "Save");
-        assert!(saved_message(true).contains("restarted"));
-        assert_eq!(saved_message(false), "Saved.");
+        assert!(text_only_note(0, true, true).is_some_and(|note| note.contains("comments")));
+        assert_eq!(text_only_note(0, false, true), None);
+        assert_eq!(text_only_note(2, true, true), None);
+        assert_eq!(save_label(true, "zakurad"), "Save and restart zakurad");
+        assert_eq!(save_label(false, "zebrad"), "Save");
+        assert!(saved_message(true, "zebrad").contains("zebrad restarted"));
+        assert_eq!(saved_message(false, "zebrad"), "Saved.");
+    }
+
+    /// A Zakura node's file, edited as text: a change to a key zebrad's form does not have
+    /// counted 0 and read "comments or formatting", and zebrad's validators, run on the keys
+    /// both share, kept Save off for values Zakura takes. Its changes are counted by its text,
+    /// and the form's fields do not check it.
+    #[test]
+    fn a_file_edited_as_text_only_is_counted_by_its_text_not_the_forms_fields() {
+        let saved = with(&[(PORT.id(), "4")]);
+        let typed = with(&[(PORT.id(), "four")]);
+        assert!(
+            !field_errors(true, &typed).is_empty(),
+            "zebrad's form checks it"
+        );
+        assert!(field_errors(false, &typed).is_empty());
+        assert_eq!(field_changes(true, &typed, &saved), vec![PORT.id()]);
+        let count = field_changes(false, &typed, &saved).len();
+        assert_eq!(count, 0);
+        assert_eq!(changes_text(count, true, false), "Unsaved changes");
+        assert_eq!(text_only_note(count, true, false), None);
+        assert_eq!(changes_text(count, false, false), "No changes");
     }
 
     /// `ApplyError` of a kind, with a message naming it.
@@ -1530,7 +1608,7 @@ mod tests {
             (Some(Reload::Replace), Notice::NotStarted(error.to_owned()))
         );
         assert_eq!(
-            not_started_message(error),
+            not_started_message(error, "zebrad"),
             "Saved, but zebrad has not started with the new configuration: \
              zebrad exited while starting (Crash)."
         );

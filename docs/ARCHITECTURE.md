@@ -621,7 +621,10 @@ keys and the keys the launcher forces through environment variables are read-onl
 and the text view edit one draft; saving goes through `apply_config`, with conflict
 detection and rollback. A unit test pins the schema to the `zebrad generate`
 fixture, so a zebrad bump that adds, removes or re-defaults a key fails `cargo test -p ui`
-until the schema is updated. A Zakura node's `zakura.toml` is edited as text only.
+until the schema is updated. A Zakura node's `zakura.toml` is edited as text only, in a pane as
+wide as the page, under its own name and Zakura's program: the form's zebrad fields neither
+check, count nor rewrite it, its changes are counted by its text, and `apply_config` checks
+it on save.
 
 The managed keys are launcher-owned: the supervisor and the RPC monitor rely on them.
 `config::ensure` brings them up to date for every node at launch, before every spawn
