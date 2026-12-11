@@ -41,6 +41,8 @@ const COMMANDS: &[&str] = &[
     "get_first_run_info",
     "pick_data_dir",
     "choose_data_dir",
+    "pick_program",
+    "check_program",
     "free_space",
     "import_legacy_state",
     "delete_node_data",

@@ -1,16 +1,20 @@
 //! The implementations Zeal runs, as data: what differs between zebrad and Zakura when a node is
 //! started, configured, read and measured (docs/MULTI-NODE.md, The kinds). A node's kind picks
 //! its [`Impl`] with [`of`]. Its program and its ports' roles are the kind's own
-//! ([`NodeKind::program`], [`NodeKind::default_ports`]).
+//! ([`NodeKind::program`], [`NodeKind::default_ports`]). [`check_program`] checks a program
+//! the user picks for a kind.
 
 use std::{
+    io::Read,
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use launcher_types::{LogDialect, NodeKind, metrics::names};
+use tokio::io::AsyncReadExt;
 
-use crate::config::ManagedKeys;
+use crate::{config::ManagedKeys, process};
 
 /// What Zeal needs to know to run one implementation.
 #[derive(Debug, PartialEq, Eq)]
@@ -88,5 +92,131 @@ impl Impl {
             keys.quic_addr = quic.map(|port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
             keys.pruned = prune && self.prunable;
         }
+    }
+}
+
+/// How long a picked program may take to answer `--version` ([`check_program`]).
+pub const VERSION_LIMIT: Duration = Duration::from_secs(5);
+
+/// The most of a picked program's `--version` output, and of its errors, that is read.
+const ANSWER_MAX: u64 = 64 * 1024;
+
+/// The most characters of a picked program's own words that a refusal quotes.
+const QUOTED_MAX: usize = 300;
+
+/// What a program for this computer is, as [`what_it_is`] says.
+const HOST_BINARY: &str = if cfg!(target_os = "macos") {
+    "a macOS binary"
+} else if cfg!(windows) {
+    "a Windows program"
+} else {
+    "a Linux binary"
+};
+
+/// Checks a file the user picked as the program of a node of `kind`, before a node takes it
+/// (docs/MULTI-NODE.md, Picked programs). The file must be at a full path, a regular file Zeal
+/// may run, and a program for this computer by its first bytes (ELF, Mach-O or PE). It must
+/// answer `--version`, with the environment a node of `kind` gets, within `limit`, and the
+/// answer's first word must be the kind's program. The version it gives ("1.9.1"), or why it
+/// is refused, as a sentence: "this is zebrad, not zakurad", "this is a Linux binary", or what
+/// it wrote to stderr when `--version` failed, as a Zakura x86-64 build does on a CPU without
+/// BMI2 or ADX. The file's checks run on a blocking task; its answer is read up to 64 KiB, and
+/// it is killed when the limit passes.
+pub async fn check_program(
+    kind: NodeKind,
+    path: PathBuf,
+    limit: Duration,
+) -> Result<String, String> {
+    let checked = async {
+        let file = path.clone();
+        tokio::task::spawn_blocking(move || check_file(&file))
+            .await
+            .map_err(|err| err.to_string())??;
+        ask_version(of(kind), &path).await
+    };
+    tokio::time::timeout(limit, checked)
+        .await
+        .map_err(|_| format!("it did not answer --version within {limit:?}"))?
+}
+
+/// The file checks of [`check_program`]: what it says is wrong with `path`.
+fn check_file(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("pick the program by its full path".into());
+    }
+    let meta = std::fs::metadata(path).map_err(|err| format!("it cannot be read: {err}"))?;
+    if meta.is_dir() {
+        return Err("this is a folder, not a program".into());
+    }
+    if !meta.is_file() {
+        return Err("this is not a regular file".into());
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
+        return Err("this file is not executable".into());
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(4).read_to_end(&mut head))
+        .map_err(|err| format!("it cannot be read: {err}"))?;
+    match what_it_is(&head) {
+        HOST_BINARY => Ok(()),
+        other => Err(format!("this is {other}")),
+    }
+}
+
+/// What a file whose first bytes are `head` is, for people.
+fn what_it_is(head: &[u8]) -> &'static str {
+    match head {
+        [0x7f, b'E', b'L', b'F', ..] => "a Linux binary",
+        [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..]
+        | [0xce | 0xcf, 0xfa, 0xed, 0xfe, ..]
+        | [0xca, 0xfe, 0xba, 0xbe, ..] => "a macOS binary",
+        [b'M', b'Z', ..] => "a Windows program",
+        [b'#', b'!', ..] => "a script, not a binary",
+        _ => "not a program",
+    }
+}
+
+/// Runs `path --version` as `imp`'s program and reads its answer ([`check_program`]).
+async fn ask_version(imp: &Impl, path: &Path) -> Result<String, String> {
+    let mut child = process::version_command(imp, path)
+        .spawn()
+        .map_err(|err| format!("it could not be run: {err}"))?;
+    let stdout = child.stdout.take().expect("version_command pipes stdout");
+    let stderr = child.stderr.take().expect("version_command pipes stderr");
+    let (mut stdout, mut stderr) = (stdout.take(ANSWER_MAX), stderr.take(ANSWER_MAX));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    // A read that fails keeps what it read: the answer is judged on that.
+    let (status, _, _) = tokio::join!(
+        child.wait(),
+        stdout.read_to_end(&mut out),
+        stderr.read_to_end(&mut err),
+    );
+    let status = status.map_err(|err| format!("it could not be run: {err}"))?;
+    if !status.success() {
+        let said = String::from_utf8_lossy(&err);
+        return Err(match said.trim() {
+            "" => format!("--version failed: {status}"),
+            said => quoted(said),
+        });
+    }
+    let program = imp.kind.program();
+    let out = String::from_utf8_lossy(&out);
+    let mut words = out.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some(name), Some(version)) if name == program => Ok(quoted(version)),
+        (Some(name), _) if name != program => {
+            Err(format!("this is {}, not {program}", quoted(name)))
+        }
+        _ => Err(format!("it gave no version: {:?}", quoted(out.trim()))),
+    }
+}
+
+/// `text` a picked program wrote, cut to [`QUOTED_MAX`] characters.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(QUOTED_MAX) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
     }
 }

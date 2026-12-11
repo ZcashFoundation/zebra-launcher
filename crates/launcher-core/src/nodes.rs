@@ -285,9 +285,15 @@ pub enum NodeError {
     /// The bundled channel cannot be selected with the current version pins.
     #[error("the bundled {} channel is not available", .0.as_str())]
     ProgramUnavailable(ZebradChannel),
-    /// A downloaded release or a picked file, which this release does not offer yet.
-    #[error("Zeal runs only its bundled zebrad so far")]
+    /// A downloaded release, which this release does not offer yet.
+    #[error("Zeal does not download releases yet: pick a file instead")]
     ProgramNotOffered,
+    /// A bundled program on a kind Zeal does not bundle.
+    #[error("Zeal bundles zebrad only: pick a {program} program for a {0} node", program = .0.program())]
+    NotBundled(NodeKind),
+    /// A picked file that [`crate::impls::check_program`] refused, and why.
+    #[error("{0}")]
+    ProgramRefused(String),
     /// The node's name is empty.
     #[error("give the node a name")]
     NoName,
@@ -386,13 +392,16 @@ fn check_name<'a>(
     Ok(name.to_string())
 }
 
-/// Refuses a program this release does not offer: a bundled channel the pins make
-/// unavailable, a downloaded release or a picked file.
-fn check_program(program: &NodeProgram) -> Result<(), NodeError> {
-    match program.channel() {
-        Some(channel) if channel.is_available() => Ok(()),
-        Some(channel) => Err(NodeError::ProgramUnavailable(channel)),
-        None => Err(NodeError::ProgramNotOffered),
+/// Refuses a program this release does not offer a node of `kind`: a bundled channel on a kind
+/// Zeal does not bundle or that the pins make unavailable, or a downloaded release. A picked
+/// file passes: the registry checked it by running it ([`crate::impls::check_program`]).
+fn check_offered(kind: NodeKind, program: &NodeProgram) -> Result<(), NodeError> {
+    match (program, program.channel()) {
+        (_, Some(_)) if !kind.bundled() => Err(NodeError::NotBundled(kind)),
+        (_, Some(channel)) if channel.is_available() => Ok(()),
+        (_, Some(channel)) => Err(NodeError::ProgramUnavailable(channel)),
+        (NodeProgram::File { .. }, None) => Ok(()),
+        (_, None) => Err(NodeError::ProgramNotOffered),
     }
 }
 
@@ -541,7 +550,7 @@ pub fn plan_new_node(
     if draft.prune && !impls::of(draft.kind).prunable {
         return Err(NodeError::NotPrunable(draft.kind));
     }
-    check_program(&draft.program)?;
+    check_offered(draft.kind, &draft.program)?;
     let name = check_name(&draft.name, nodes)?;
     let has_files = |id: &NodeId| paths.node_folder(id).data_dir().exists();
     let id = match &draft.id {
@@ -705,7 +714,7 @@ pub fn plan_update(
     if let Some(program) = &update.program
         && *program != node.program
     {
-        check_program(program)?;
+        check_offered(node.kind, program)?;
         next.program = program.clone();
     }
     if let Some(network) = update.network
@@ -936,33 +945,44 @@ mod tests {
                 assert_eq!(planned, Err(NodeError::ProgramUnavailable(channel)));
             }
         }
-        // Releases and picked files come later (M4 S08, S12).
-        for program in later_programs() {
+        // A picked file, which the registry ran first, is either kind's; a bundled program is
+        // zebrad's only, and releases come later (M4 S12).
+        let plan = |kind, program| {
             let requested = NodeDraft {
+                kind,
                 program,
-                ..draft(Network::Testnet, "Later")
+                ..draft(Network::Testnet, "Picked")
             };
-            assert_eq!(
-                plan_new_node(&requested, &nodes, &paths, &nothing_in_use),
-                Err(NodeError::ProgramNotOffered)
-            );
+            plan_new_node(&requested, &nodes, &paths, &nothing_in_use).map(|node| node.program)
+        };
+        for kind in NodeKind::ALL {
+            assert_eq!(plan(kind, picked()), Ok(picked()), "{kind:?}");
+        }
+        assert_eq!(
+            plan(NodeKind::Zakura, NodeProgram::Bundled),
+            Err(NodeError::NotBundled(NodeKind::Zakura))
+        );
+        assert_eq!(
+            plan(NodeKind::Zebrad, release()),
+            Err(NodeError::ProgramNotOffered)
+        );
+    }
+
+    fn picked() -> NodeProgram {
+        NodeProgram::File {
+            path: "/opt/zebrad".into(),
         }
     }
 
-    /// A downloaded release and a picked file, which nodes cannot take yet.
-    fn later_programs() -> [NodeProgram; 2] {
-        [
-            NodeProgram::Release {
-                tag: "v7.3.0".into(),
-            },
-            NodeProgram::File {
-                path: "/opt/zebrad".into(),
-            },
-        ]
+    /// A downloaded release, which nodes cannot take yet.
+    fn release() -> NodeProgram {
+        NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        }
     }
 
     #[test]
-    fn an_update_changes_the_program_between_bundled_channels_only() {
+    fn an_update_changes_the_program_to_another_bundled_channel_or_a_picked_file() {
         let node = NodeSpec::first(Network::Mainnet);
         let plan = |update: NodeUpdate| plan_update(&node, &update, &[], false, &nothing_in_use);
         let kept = plan(NodeUpdate {
@@ -979,19 +999,18 @@ mod tests {
         })
         .expect("another bundled channel");
         assert_eq!(moved.program, nightly);
-        for program in later_programs() {
-            let update = NodeUpdate {
-                program: Some(program.clone()),
-                ..NodeUpdate::default()
-            };
-            assert_eq!(plan(update.clone()), Err(NodeError::ProgramNotOffered));
-            // A node that has one already (from a hand edit) keeps it through other changes.
-            let holder = NodeSpec {
-                program,
-                ..node.clone()
-            };
-            assert!(plan_update(&holder, &update, &[], false, &nothing_in_use).is_ok());
-        }
+        let to = |program: NodeProgram| NodeUpdate {
+            program: Some(program),
+            ..NodeUpdate::default()
+        };
+        assert_eq!(plan(to(picked())).map(|node| node.program), Ok(picked()));
+        assert_eq!(plan(to(release())), Err(NodeError::ProgramNotOffered));
+        // A node that has one already (from a hand edit) keeps it through other changes.
+        let holder = NodeSpec {
+            program: release(),
+            ..node.clone()
+        };
+        assert!(plan_update(&holder, &to(release()), &[], false, &nothing_in_use).is_ok());
     }
 
     #[test]
@@ -1009,7 +1028,7 @@ mod tests {
                 kind: NodeKind::Zakura,
                 ..draft(Network::Mainnet, "Zakura")
             }),
-            NodeError::KindNotAddable(NodeKind::Zakura)
+            NodeError::NotBundled(NodeKind::Zakura)
         );
         assert_eq!(
             refused(NodeDraft {

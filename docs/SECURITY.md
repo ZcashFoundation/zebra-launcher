@@ -27,6 +27,13 @@ What the launcher protects:
   with minisign before zebrad is stopped. CI checks every packaged sidecar's version and
   commit, and the post-update health gate checks each running node's base version and any
   reported commit hash against its own channel pin.
+- **Programs the user picks.** A node may run a file the user picked (a Zebra build, a
+  zakurad). Such a file is **unverified**, labelled so in the UI, and runs with the user's
+  rights: Zeal checks only that it is a regular executable for this computer that names
+  itself as the node's kind when run with `--version` (within 5 s, its output read up to
+  64 KiB, with `ZEBRA_*`, `ZAKURA_*` and `ZEAL_*` removed from its environment), so a wrong
+  pick fails early. Picking a file trusts it; the check runs it once, as it is picked, and a
+  file replaced at that path later runs unchecked ([MULTI-NODE.md](MULTI-NODE.md#picked-programs)).
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

@@ -122,10 +122,10 @@ impl NodeKind {
         self == NodeKind::Zebrad
     }
 
-    /// Whether this Zeal can add a node of the kind: zebrad only, for now. Zakura comes in a
-    /// later release (docs/MULTI-NODE.md).
+    /// Whether this Zeal can add a node of the kind: zebrad and Zakura. A Zakura node runs a
+    /// program the user picked (docs/MULTI-NODE.md).
     pub fn addable(self) -> bool {
-        self == NodeKind::Zebrad
+        matches!(self, NodeKind::Zebrad | NodeKind::Zakura)
     }
 
     /// One sentence for the add-node dialog: what the kind is.
@@ -749,10 +749,6 @@ mod tests {
             NodeKind::ALL.iter().filter(|kind| kind.bundled()).count(),
             1
         );
-        // Only the bundled kind can be added so far.
-        for kind in NodeKind::ALL {
-            assert_eq!(kind.addable(), kind.bundled(), "{kind:?}");
-        }
         assert_eq!(
             NodeInfo::default_name(NodeKind::Zebrad, Network::Testnet),
             "Zebra · Testnet"

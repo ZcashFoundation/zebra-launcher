@@ -36,7 +36,7 @@ use std::{
 };
 
 use launcher_types::{
-    ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo,
+    ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeKind,
     NodeProgram, NodeResources, NodeStats, NodeUpdate, PeerInfo, Phase, PortRole, RpcProblem,
     Settings, ZebradChannel,
 };
@@ -50,6 +50,7 @@ use crate::{
     config,
     firstrun::{self, SizeCache},
     gates::NodeGates,
+    impls,
     monitor::{self, Cadence},
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
@@ -166,6 +167,19 @@ pub fn resolve_program(
             "release not downloaded: Linux downloads come later",
         )),
     }
+}
+
+/// Refuses a picked file that [`impls::check_program`] does not accept for a node of `kind`,
+/// with its sentence. It runs before the add or update reaches the registry actor, which goes
+/// on meanwhile.
+async fn check_picked(kind: NodeKind, program: &NodeProgram) -> Result<(), NodeError> {
+    let NodeProgram::File { path } = program else {
+        return Ok(());
+    };
+    impls::check_program(kind, PathBuf::from(path), impls::VERSION_LIMIT)
+        .await
+        .map(drop)
+        .map_err(NodeError::ProgramRefused)
 }
 
 /// Where zebrad listens on `port` for `role`, for a check that binds it:
@@ -867,8 +881,10 @@ impl RegistryHandle {
     /// choosing, that Zeal can write there ([`firstrun::check_chosen_dir`]):
     /// its folder is created with a minimal `zebrad.toml`, and it is saved to
     /// the node list. The chosen folder is checked in a task, so one on a
-    /// mount that hangs holds up only this add.
+    /// mount that hangs holds up only this add, and a picked program is run
+    /// first ([`check_picked`]).
     pub async fn add(&self, draft: NodeDraft) -> Result<NodeInfo, NodeError> {
+        check_picked(draft.kind, &draft.program).await?;
         self.ask(|reply| Cmd::Add { draft, reply }).await
     }
 
@@ -877,10 +893,16 @@ impl RegistryHandle {
     /// rewrites the managed keys of its `zebrad.toml` right away, only while
     /// the node is stopped or failed and no configuration change is being
     /// applied; new ports rewrite them too, running or not. Both take effect on
-    /// the node's next start, a new stop grace period on the next launch.
+    /// the node's next start, a new stop grace period on the next launch. A new
+    /// program, a picked one run first ([`check_picked`]), is the supervisor's
+    /// at once and runs from the next spawn, a crash restart too.
     /// While the first run is not done, a
     /// node in the launcher's directories also takes its new network's id.
     pub async fn update(&self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
+        let spec = self.node(id)?.spec();
+        if let Some(program) = update.program.as_ref().filter(|p| **p != spec.program) {
+            check_picked(spec.kind, program).await?;
+        }
         let id = id.clone();
         self.ask(|reply| Cmd::Update { id, update, reply }).await
     }
@@ -1673,6 +1695,11 @@ impl Actor {
             self.next_serial += 1;
             // About the node, under the id its log is found by now.
             tracing::info!(node = %next.id, from = %current.id, "the first node takes its network's id");
+        }
+        if next.program != current.program
+            && let Err(err) = self.nodes[index].handle.set_program().await
+        {
+            tracing::warn!(node = %next.id, %err, "the new program waits for the next start");
         }
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, "changed a node");

@@ -225,15 +225,23 @@ in the add-node flow and node details.
 
 `NodeProgram::Bundled` retains Stable's existing `{"from":"bundled"}` wire
 shape; `BundledBeta` and `BundledNightly` serialize as `bundled_beta` and
-`bundled_nightly`. `Release { tag }` (`{"from":"release","tag":"v7.3.0"}`, a
-release Zeal downloads and verifies) and `File { path }` (a binary the user
-picked) are not offered yet: `plan_new_node` and `plan_update` refuse them
-(`NodeError::ProgramNotOffered`). `channel()` gives the bundled channel, `None`
+`bundled_nightly`, and are zebrad's only (`NodeError::NotBundled`). `Release { tag }`
+(`{"from":"release","tag":"v7.3.0"}`, a release Zeal downloads and verifies) is not offered
+yet: `plan_new_node` and `plan_update` refuse it (`NodeError::ProgramNotOffered`). `File {
+path }` is a binary the user picked, unverified: `RegistryHandle::add` and `update` run
+`impls::check_program` on it first, off the registry actor, and refuse it with its sentence
+(`NodeError::ProgramRefused`). The check wants a full path to a regular, executable file
+whose first bytes make it a program for this computer (ELF, Mach-O or PE), which answers
+`--version` within 5 s, in the environment the kind's nodes get, with the kind's program as
+its first word; its output is read up to 64 KiB, and a failed `--version` is refused with
+what the program wrote to stderr. A Zakura node takes a picked file (a release from M4 S12).
+`channel()` gives the bundled channel, `None`
 for the other two, and `from_channel()` maps back; `label(kind)` names the
 program for people ("Zebra 7.0.0 (bundled)", "v7.3.0 (verified release)",
 "zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
-`update_node` may move a node to another bundled channel, which its next start
-runs; Zeal does not check that it reads the database the node has. The updater's
+`update_node` may move a node to another bundled channel or a picked file, which its next
+spawn runs, a crash restart too: the registry gives the supervisor the new program as it is
+saved. Zeal does not check that it reads the database the node has. The updater's
 views count only the nodes on a bundled program, which an update replaces:
 `watch_herd` (an end-of-support halt) and `eos_stats`.
 
@@ -712,6 +720,8 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 | --- | --- | --- |
 | `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor); alpha.4 leftovers with the state size from a walk capped at 50k entries (then a lower bound; 0 as a lower bound when the state folder cannot be read), done once per session |
 | `pick_data_dir` | `Option<String>` | the native folder picker |
+| `pick_program` | `Option<String>` | the native file picker, for a node's program |
+| `check_program(kind, path)` | `String` (the version) | `impls::check_program`: runs a picked file with `--version` as `add_node` and `update_node` do, and gives its version or why a node of `kind` cannot take it |
 | `choose_data_dir(node, path)` | `NodeDataDirChoice` | checks `path` is absolute and writable and not another node's, saves it as the node's data folder (its default restores the default), rewrites its `state.cache_dir`; returns the node and the free space, the UI decides whether to warn |
 | `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier |
 | `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |

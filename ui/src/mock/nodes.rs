@@ -515,10 +515,37 @@ fn check_name(name: &str, others: &[NodeInfo]) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
-/// The backend's program guard, plus the browser mock's explicit unavailable-Beta state.
-fn check_program(program: &NodeProgram, beta_unavailable: bool) -> Result<(), String> {
-    let Some(channel) = program.channel() else {
-        return Err("Zeal runs only its bundled zebrad so far".into());
+/// The backend's program guard, plus the browser mock's explicit unavailable-Beta state. A
+/// picked file is run first ([`check_program`]), as the backend's registry does.
+async fn check_new_program(
+    kind: NodeKind,
+    program: &NodeProgram,
+    beta_unavailable: bool,
+) -> Result<(), String> {
+    if let NodeProgram::File { path } = program {
+        return check_program(kind, path.clone()).await.map(drop);
+    }
+    check_offered(kind, program, beta_unavailable)
+}
+
+/// [`check_new_program`] for a program that is not a picked file.
+fn check_offered(
+    kind: NodeKind,
+    program: &NodeProgram,
+    beta_unavailable: bool,
+) -> Result<(), String> {
+    let channel = match program {
+        NodeProgram::File { .. } => return Ok(()),
+        NodeProgram::Release { .. } => {
+            return Err("Zeal does not download releases yet: pick a file instead".into());
+        }
+        _ if !kind.bundled() => {
+            return Err(format!(
+                "Zeal bundles zebrad only: pick a {} program for a {kind} node",
+                kind.program()
+            ));
+        }
+        bundled => bundled.channel().expect("a bundled program has a channel"),
     };
     if channel_available(channel, beta_unavailable) {
         Ok(())
@@ -527,6 +554,27 @@ fn check_program(program: &NodeProgram, beta_unavailable: bool) -> Result<(), St
             "the bundled {} channel is not available",
             channel.as_str()
         ))
+    }
+}
+
+/// The file picker for a node's program: the mock picks a zakurad.
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+pub async fn pick_program() -> Option<String> {
+    sleep(300).await;
+    Some("/usr/local/bin/zakurad".into())
+}
+
+/// The backend's `--version` check of a picked file, by its name: one named after the kind's
+/// program (`zakurad`, `zebrad-7.3.0`) answers with a version, any other is another program.
+pub async fn check_program(kind: NodeKind, path: String) -> Result<String, String> {
+    sleep(600).await;
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+    let found = name.split(['-', '.']).next().unwrap_or_default();
+    match (found, kind) {
+        ("", _) => Err("this is a folder, not a program".into()),
+        ("zakurad", NodeKind::Zakura) => Ok("1.9.1".into()),
+        ("zebrad", NodeKind::Zebrad) => Ok(launcher_types::ZebradChannel::Stable.version().into()),
+        (other, _) => Err(format!("this is {other}, not {}", kind.program())),
     }
 }
 
@@ -546,7 +594,7 @@ pub async fn add_node(draft: NodeDraft) -> Result<NodeInfo, String> {
     if !draft.kind.addable() {
         return Err(format!("{} nodes come in a later release", draft.kind));
     }
-    check_program(&draft.program, mock().flags.beta_unavailable)?;
+    check_new_program(draft.kind, &draft.program, mock().flags.beta_unavailable).await?;
     let name = check_name(&draft.name, &nodes)?;
     let mut taken: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
     taken.extend(KEPT.with_borrow(Clone::clone));
@@ -612,6 +660,12 @@ pub async fn update_node(node: &NodeId, update: NodeUpdate) -> Result<NodeInfo, 
             ));
         }
         next.stop_grace_secs = secs;
+    }
+    if let Some(program) = &update.program
+        && *program != current.program
+    {
+        check_new_program(current.kind, program, mock().flags.beta_unavailable).await?;
+        next.program = program.clone();
     }
     if let Some(network) = update.network
         && network != current.network
@@ -743,19 +797,22 @@ mod tests {
 
     #[test]
     fn add_node_checks_pins_and_the_mock_beta_override() {
+        let check = |program: &NodeProgram, beta_unavailable| {
+            check_offered(NodeKind::Zebrad, program, beta_unavailable)
+        };
         for channel in launcher_types::ZebradChannel::ALL {
             let program = NodeProgram::from_channel(channel);
             assert_eq!(
-                check_program(&program, false).is_ok(),
+                check(&program, false).is_ok(),
                 channel.is_available(),
                 "the normal mock must follow the {channel:?} pin"
             );
         }
         assert_eq!(
-            check_program(&NodeProgram::BundledBeta, true),
+            check(&NodeProgram::BundledBeta, true),
             Err("the bundled beta channel is not available".to_owned())
         );
-        assert_eq!(check_program(&NodeProgram::Bundled, true), Ok(()));
-        assert_eq!(check_program(&NodeProgram::BundledNightly, true), Ok(()));
+        assert_eq!(check(&NodeProgram::Bundled, true), Ok(()));
+        assert_eq!(check(&NodeProgram::BundledNightly, true), Ok(()));
     }
 }

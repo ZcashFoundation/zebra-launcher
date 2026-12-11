@@ -18,7 +18,7 @@ use std::sync::Weak;
 use std::{
     ffi::OsString,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc,
@@ -415,6 +415,20 @@ fn set_env(cmd: &mut Command, imp: &Impl) {
         }
     }
     cmd.envs(imp.set_env.iter().copied());
+}
+
+/// `binary --version`, with the environment a node of `imp` gets, its output piped and the
+/// process killed when dropped: how a picked program is asked what it is
+/// ([`crate::impls::check_program`]).
+pub(crate) fn version_command(imp: &Impl, binary: &Path) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--version").stdin(Stdio::null());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    set_env(&mut cmd, imp);
+    #[cfg(windows)]
+    windows::no_window(&mut cmd);
+    cmd
 }
 
 /// Spawns on the calling thread. See the module docs for why that matters.

@@ -8,6 +8,7 @@
 
 use std::{
     fs,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,7 +17,7 @@ use std::{
 };
 
 use launcher_core::{
-    config,
+    config, impls,
     monitor::Cadence,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
@@ -636,7 +637,7 @@ async fn adding_refuses_a_draft_that_breaks_a_rule_and_leaves_nothing_behind() {
             ..draft(Network::Mainnet, "Zakura")
         })
         .await,
-        NodeError::KindNotAddable(NodeKind::Zakura)
+        NodeError::NotBundled(NodeKind::Zakura)
     );
     assert_eq!(
         refused(draft(Network::Testnet, &first.name)).await,
@@ -1561,6 +1562,182 @@ async fn a_zakura_node_runs_its_picked_file_with_its_own_config_file() {
     );
     assert!(contains(&history, &used), "{:#?}", messages(&history));
     within(registry.shutdown()).await;
+}
+
+/// fake-zebrad under the file name `name`, linked into a folder of its own next to it: named
+/// `zakurad` it plays Zakura, and named `…-hangs` it never answers `--version`.
+fn fake_named(name: &str) -> (tempfile::TempDir, PathBuf) {
+    let fake = fake_zebrad();
+    let dir = tempfile::tempdir_in(fake.parent().expect("the fake is in a folder")).expect("dir");
+    let path = dir
+        .path()
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    fs::hard_link(&fake, &path)
+        .or_else(|_| fs::copy(&fake, &path).map(drop))
+        .expect("the fake under another name");
+    (dir, path)
+}
+
+/// §3.6: a picked file runs with `--version` before a node takes it. The right kind gives its
+/// version; the wrong kind, a folder, a file that may not run, a script, another computer's
+/// binary and an answer that never comes are each refused with their sentence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_program_is_checked_before_it_is_accepted() {
+    let check = async |kind, path: &Path| {
+        within(impls::check_program(
+            kind,
+            path.to_path_buf(),
+            impls::VERSION_LIMIT,
+        ))
+        .await
+    };
+    let (_link, zakurad) = fake_named("zakurad");
+    assert_eq!(check(NodeKind::Zakura, &zakurad).await, Ok("1.9.1".into()));
+    let stable = ZebradChannel::Stable.version().trim();
+    assert_eq!(
+        check(NodeKind::Zebrad, &fake_zebrad()).await,
+        Ok(stable.into())
+    );
+    let refused = |why: &str| Err::<String, String>(why.into());
+    assert_eq!(
+        check(NodeKind::Zakura, &fake_zebrad()).await,
+        refused("this is zebrad, not zakurad")
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert_eq!(
+        check(NodeKind::Zebrad, dir.path()).await,
+        refused("this is a folder, not a program")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = |name: &str, text: &[u8], mode: u32| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).expect("write the file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("its mode");
+            path
+        };
+        let elf = b"\x7fELF\x02\x01\x01";
+        let unrunnable = file("zebrad", elf, 0o644);
+        assert_eq!(
+            check(NodeKind::Zebrad, &unrunnable).await,
+            refused("this file is not executable")
+        );
+        let script = file("script", b"#!/bin/sh\necho zebrad 7.0.0\n", 0o755);
+        assert_eq!(
+            check(NodeKind::Zebrad, &script).await,
+            refused("this is a script, not a binary")
+        );
+        let (foreign, sentence) = if cfg!(target_os = "macos") {
+            (&elf[..], "this is a Linux binary")
+        } else {
+            (
+                &[0xcf, 0xfa, 0xed, 0xfe, 0x07][..],
+                "this is a macOS binary",
+            )
+        };
+        let foreign = file("foreign", foreign, 0o755);
+        assert_eq!(check(NodeKind::Zebrad, &foreign).await, refused(sentence));
+    }
+    // An answer that never comes: refused once the limit passes.
+    let (_link, hangs) = fake_named("zebrad-hangs");
+    let limit = Duration::from_millis(500);
+    let refusal = within(impls::check_program(NodeKind::Zebrad, hangs, limit))
+        .await
+        .expect_err("no answer");
+    assert_eq!(refusal, "it did not answer --version within 500ms");
+}
+
+/// §3.6: a Zakura node added with a zakurad the user picked runs it; the bundled zebrad Zeal
+/// finds does not exist. A picked zebrad is refused for it, and leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zakura_node_added_with_a_picked_zakurad_runs_it() {
+    let fx = fixture_from(true, |paths| {
+        let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
+            registry::resolve_program(spec, |_| "/nonexistent/bundled-zebrad".into())
+        });
+        configure_fake(config, nothing_in_use, |_| "ok")
+    })
+    .await;
+    let picked = |path: &Path| NodeProgram::File {
+        path: path.display().to_string(),
+    };
+    let mut ports = zebrad_ports();
+    ports.push(NodePort {
+        role: PortRole::Quic,
+        port: free_ports(1)[0],
+    });
+    let zakura = |program| NodeDraft {
+        kind: NodeKind::Zakura,
+        ports: Some(ports.clone()),
+        program,
+        ..draft(Network::Mainnet, "Zakura")
+    };
+    let err = within(fx.registry.add(zakura(picked(&fake_zebrad()))))
+        .await
+        .expect_err("a zebrad is no zakurad");
+    assert_eq!(
+        err,
+        NodeError::ProgramRefused("this is zebrad, not zakurad".into())
+    );
+    assert_eq!(fx.settings.nodes().len(), 1, "nothing added");
+
+    let (_link, zakurad) = fake_named("zakurad");
+    let info = within(fx.registry.add(zakura(picked(&zakurad))))
+        .await
+        .expect("the picked zakurad is accepted");
+    assert_eq!(info.program, picked(&zakurad));
+    let node = fx.registry.node(&info.id).expect("the node");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("the picked zakurad runs");
+    assert_eq!(node.supervisor.status().phase, Phase::Running);
+    within(fx.registry.shutdown()).await;
+}
+
+/// A new program is given to the node's supervisor as it is saved, so a crash restart of the
+/// running node runs it: here a picked zebrad that reports the Beta version.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_program_runs_from_the_next_spawn_a_crash_restart_too() {
+    let fx = fixture_from(true, |paths| {
+        let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
+            registry::resolve_program(spec, |_| fake_zebrad())
+        });
+        configure_fake(config, nothing_in_use, |_| "ok")
+    })
+    .await;
+    let node = fx.registry.first().expect("the node");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    let first = node.supervisor.status();
+    // The fake reports the Beta pin under a Beta sidecar's name.
+    let (_link, beta) = fake_named("zeal-zebrad-beta-build");
+    let program = NodeProgram::File {
+        path: beta.display().to_string(),
+    };
+    let update = NodeUpdate {
+        program: Some(program.clone()),
+        ..NodeUpdate::default()
+    };
+    let info = within(fx.registry.update(&node.id, update))
+        .await
+        .expect("the picked zebrad is accepted");
+    assert_eq!(info.program, program);
+    let pid = first.pid.expect("zebrad runs");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zebrad");
+    wait_for(&fx.registry, &node.id, "the crash restart running", |s| {
+        s.run > first.run && s.phase == Phase::Running
+    })
+    .await;
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("history");
+    let beta = format!("version: {}+fake", ZebradChannel::Beta.version().trim());
+    assert!(contains(&history, &beta), "{:#?}", messages(&history));
+    within(fx.registry.shutdown()).await;
 }
 
 /// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v30`) into its

@@ -5,9 +5,9 @@ use std::{cell::Cell, fmt};
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeUpdate, OpenTarget,
-    PeerInfo, Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo,
-    UpdateState, events,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeUpdate,
+    OpenTarget, PeerInfo, Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure,
+    UpdateInfo, UpdateState, events,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -523,6 +523,36 @@ pub async fn pick_data_dir() -> ApiResult<Option<String>> {
         return Ok(wire(mock::pick_data_dir().await)?);
     }
     Ok(tauri::invoke0("pick_data_dir").await?)
+}
+
+/// Opens the system's file picker for a node's program. `None` when the user cancelled.
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+pub async fn pick_program() -> ApiResult<Option<String>> {
+    if !is_tauri() {
+        return Ok(wire(mock::nodes::pick_program().await)?);
+    }
+    Ok(tauri::invoke0("pick_program").await?)
+}
+
+#[derive(Serialize)]
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+struct CheckProgramArgs<'a> {
+    kind: NodeKind,
+    path: &'a str,
+}
+
+/// Runs a picked file with `--version`, as the backend does before a node of `kind` takes it:
+/// the version it gives, or why it is refused ("this is zebrad, not zakurad").
+#[expect(dead_code, reason = "the M4 S13 dialogs call it")]
+pub async fn check_program(kind: NodeKind, path: String) -> ApiResult<String> {
+    if !is_tauri() {
+        return Ok(wire(
+            mock::nodes::check_program(kind, path)
+                .await
+                .map_err(ApiError)?,
+        )?);
+    }
+    Ok(tauri::invoke("check_program", &CheckProgramArgs { kind, path: &path }).await?)
 }
 
 #[derive(Serialize)]

@@ -34,6 +34,8 @@
     "allow-get-first-run-info",
     "allow-pick-data-dir",
     "allow-choose-data-dir",
+    "allow-pick-program",
+    "allow-check-program",
     "allow-free-space",
     "allow-import-legacy-state",
     "allow-delete-node-data",

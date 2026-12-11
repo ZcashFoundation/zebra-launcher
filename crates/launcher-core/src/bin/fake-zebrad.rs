@@ -36,7 +36,9 @@
 //! line says only that the database could not be opened, as for any RocksDB error), panics
 //! that unwind (exit 101), and the page `tests/fixtures/zakura-metrics.txt`. It refuses, as a
 //! configuration error, a `ZEBRA_*` or `ZAKURA_*` variable other than the tracing colour ones,
-//! as Zakura's loader fails on a key it does not know.
+//! as Zakura's loader fails on a key it does not know. A fake whose file name starts with
+//! `zakurad` plays Zakura too, so a link to it named so answers `--version` as a picked
+//! Zakura program would; one whose file name ends in `-hangs` never answers `--version`.
 //!
 //! `FAKE_ZEBRAD_STARTUP_DELAY_MS` delays the lines after `Starting zebrad`, and
 //! `FAKE_ZEBRAD_HEARTBEAT_MS` sets the heartbeat interval (default 500 ms).
@@ -210,8 +212,21 @@ enum Shutdown {
 }
 
 fn main() -> ExitCode {
+    // The name it was run by, as a link: `zakurad` or `zebrad-hangs`.
+    let name = std::env::args_os()
+        .next()
+        .and_then(|path| {
+            Some(
+                PathBuf::from(path)
+                    .file_stem()?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .unwrap_or_default();
     ZAKURA.store(
-        std::env::var("FAKE_ZEBRAD_IMPL").is_ok_and(|name| name == "zakura"),
+        std::env::var("FAKE_ZEBRAD_IMPL").is_ok_and(|name| name == "zakura")
+            || name.starts_with("zakurad"),
         Ordering::Relaxed,
     );
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -221,6 +236,9 @@ fn main() -> ExitCode {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--version" | "-V" => {
+                if name.ends_with("-hangs") {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
                 let program = if zakura() { "zakurad" } else { "zebrad" };
                 println!("{program} {}", reported_version());
                 return ExitCode::SUCCESS;

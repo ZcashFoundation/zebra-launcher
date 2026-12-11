@@ -1,8 +1,8 @@
 # Running several nodes
 
 > **Status: phase 1, phase 2a, three-channel sidecars and offline node docs built,
-> 2026-11-03; the rest is a proposal.** Zeal runs up to eight zebrad nodes. It knows how to
-> run Zakura, the one other kind (below), but cannot add a Zakura node yet. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is
+> 2026-11-03; the rest is a proposal.** Zeal runs up to eight nodes: zebrad, and Zakura, the
+> one other kind (below), from a zakurad the user picks. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is
 > built, and [Built differently](#built-differently) lists where the code went another
 > way than this document.
 
@@ -49,7 +49,7 @@ A node is one supervised process and everything Zeal keeps for it:
 | `name` | What the UI shows ("Zebra · Mainnet"), editable. |
 | `kind` | The implementation: `zebrad` or `zakura`. Decides the adapter (below). |
 | `network` | `Mainnet`, `Testnet` or, later, `Regtest`. |
-| `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies; a start before it is downloaded fails, saying so) or `File { path }` (a binary the user picked, unverified). Nodes cannot take a release or a file yet; a node can move to another bundled channel, from its next start. |
+| `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies; a start before it is downloaded fails, saying so) or `File { path }` (a binary the user picked, unverified, checked before a node takes it: [Picked programs](#picked-programs)). Bundled programs are zebrad's; nodes cannot take a release yet. A node can move to another bundled channel or a picked file, from its next spawn. |
 | `data_dir` | The node's chain state. Defaults to `<app data>/nodes/<id>`; a node may use a folder of its own, but no two nodes may share one. |
 | `ports` | The ports the node listens on (P2P, RPC, metrics, health), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
 | `autostart`, `stop_grace_secs` | Today's global settings, per node. |
@@ -109,7 +109,7 @@ newer Zebra can upgrade the database to a format that stable cannot safely
 reopen, and the UI explains this downgrade risk at creation and in Node
 settings. `update_node` accepts a move to another bundled channel, which the
 node's next start runs. A development build from an arbitrary Zebra git ref is
-a `File` program, which nodes can take once picked files are checked.
+a `File` program.
 zebrad halts about 56 days after its release, so every node's end of support is
 shown on its card.
 
@@ -167,6 +167,28 @@ arguments, environment, working directory, stop method) plus the kind's exit cla
 so each kind's messages map to the classes (`ConfigError`, `DbLocked`, `PortInUse`,
 `EosHalt`). Each node keeps its own log ring, log file,
 pidfile and restart policy under `<app data>/nodes/<id>/`.
+
+### Picked programs
+
+A node of either kind may run a file the user picked (`NodeProgram::File`). Picked files are
+**unverified**: Zeal checks only that the file is the kind's program, not who built it or
+what else it does, and runs it with the user's rights. Before a node takes one, at add and
+at update, `impls::check_program(kind, path)` runs it on a blocking task, off the registry
+actor, and refuses it with a sentence unless:
+
+- the path is a full path to a regular file that may be executed (its Unix mode);
+- its first bytes make it a program for this computer: ELF on Linux, Mach-O on macOS, PE on
+  Windows ("this is a Linux binary", "this is a script, not a binary");
+- `--version` answers within 5 s, in the environment the kind's nodes get (`ZEBRA_*`,
+  `ZAKURA_*` and `ZEAL_*` removed), its output read up to 64 KiB;
+- the answer's first word is the kind's program ("this is zebrad, not zakurad").
+
+A `--version` that fails is refused with what the program wrote to stderr: a Zakura x86-64
+build on a CPU without BMI2 or ADX says so itself. A Zakura node needs a picked file (a
+verified release later); a node whose program changes gets it at its next spawn, a crash
+restart too. The path is checked once, as it is picked: a file replaced there later runs
+unchecked. The UI's file picker (`pick_program`) and the check on its own (`check_program`)
+come in the add-node dialog and Node settings.
 
 ### Ports
 
@@ -234,8 +256,9 @@ Every node-scoped command takes a `node` id: `start_node`, `stop_node`, `restart
 the log subscription. `get_node_docs` returns `NodeDocs { channel, book, config, changes }`,
 with absolute local HTML paths in Tauri and illustrative paths in the browser mock. New
 commands manage the list: `list_nodes`, `add_node` (validates a draft spec: ports, folder,
-binary), `update_node`, `remove_node`, `inspect_binary` (runs `--version` and
-guesses the kind) and `suggest_ports`. Events carry the node id (`status { node, status }`,
+binary), `update_node`, `remove_node`, `pick_program` (the file picker),
+`check_program` (runs a picked file with `--version` and checks its kind) and
+`suggest_ports`. Events carry the node id (`status { node, status }`,
 and so on; a `tick` carries each node's id beside its changed values), and `nodes`
 publishes the summaries. The window streams one node's log, the one whose Dashboard or Logs
 page it shows: a new subscription, to any node, ends the last, and `unsubscribe_logs` ends it
@@ -419,9 +442,9 @@ Where phase 2a's code differs from the design above:
   launcher's own folders, so its id is free again once it is removed, even with its data
   kept), the ports (the kind's defaults moved around every other node's, off the other
   network's defaults and around ports in use) and the data folder (a folder of its own).
-  There is no `inspect_binary` or `suggest_ports` yet: the bundled zebrad needs no
-  inspection, and the dialog shows the ports `node_ports` gives around the known nodes, with
-  a note that the backend checks them again.
+  There is no `inspect_binary` or `suggest_ports`: `check_program` checks a picked file
+  against the kind chosen first instead of guessing the kind, and the dialog shows the ports
+  `node_ports` gives around the known nodes, with a note that the backend checks them again.
 - **`update_node` also takes the network, the stop grace and the ports.** The single-node
   Settings page and the first run edit the first two; a node's own Node settings has the name
   and the start at launch so far, and no page edits ports yet.

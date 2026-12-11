@@ -19,13 +19,14 @@ use launcher_core::{
     config::{self, ConfigEditError},
     diagnostics,
     firstrun::{self, LegacyLocations},
+    impls,
     supervisor::StartOptions,
     tick::Visibility,
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeUpdate, OpenTarget, PeerInfo,
-    Settings, Status, ZebradChannel,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate, OpenTarget,
+    PeerInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -69,9 +70,10 @@ pub fn list_nodes(state: State<'_, AppState>) -> Vec<NodeInfo> {
 }
 
 /// Adds the node `draft` describes, stopped, and returns it: at most eight
-/// nodes, zebrad only for now, a name and id no other node has, ports no
-/// other node has and no other program holds, and a data folder that is not
-/// another node's ([`launcher_core::nodes::plan_new_node`]).
+/// nodes, a program of its kind (a picked one is run first), a name and id no
+/// other node has, ports no other node has and no other program holds, and a
+/// data folder that is not another node's
+/// ([`launcher_core::registry::RegistryHandle::add`]).
 #[tauri::command]
 pub async fn add_node(state: State<'_, AppState>, draft: NodeDraft) -> Result<NodeInfo, String> {
     state.registry.add(draft).await.map_err(message)
@@ -505,6 +507,32 @@ pub async fn pick_data_dir<R: Runtime>(app: AppHandle<R>) -> Result<Option<Strin
                 .map_err(message)
         })
         .transpose()
+}
+
+/// Opens the system's file picker for a node's program. `None` when the user cancelled.
+#[tauri::command]
+pub async fn pick_program<R: Runtime>(app: AppHandle<R>) -> Result<Option<String>, String> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose the program the node runs")
+        .pick_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let file = rx.await.map_err(message)?;
+    file.map(|file| {
+        file.into_path()
+            .map(|path| path.display().to_string())
+            .map_err(message)
+    })
+    .transpose()
+}
+
+/// Checks a file picked as the program of a node of `kind` by running it with `--version`
+/// ([`impls::check_program`]): the version it gives, or why a node cannot take it.
+#[tauri::command]
+pub async fn check_program(kind: NodeKind, path: String) -> Result<String, String> {
+    impls::check_program(kind, PathBuf::from(path), impls::VERSION_LIMIT).await
 }
 
 /// Makes `path` the node's data folder: its chain state then lives in
