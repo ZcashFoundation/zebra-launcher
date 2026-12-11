@@ -42,6 +42,15 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 const STALE_AFTER: u32 = 3;
 /// The longest user agent kept, in bytes: zebrad's own limit.
 const MAX_AGENT: usize = 256;
+/// The connection states Zeal knows: zebrad's four, and two of its states' own names.
+const STATES: [&str; 6] = [
+    "connected",
+    "never_connected",
+    "failed",
+    "connecting",
+    "responded",
+    "attempt_pending",
+];
 
 /// How PeerWatch runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -430,10 +439,10 @@ fn missing(from: &List, within: &List) -> [u32; 2] {
     counts
 }
 
-/// The peers of an answer with a usable address, sorted by it, each once, the address canonical
-/// and the user agent [`printable`]; and how many were left out: an address that does not parse
-/// as `ip:port` or `[ip]:port`, is unspecified, or has port 0. An IPv4-mapped IPv6 address
-/// becomes the IPv4 one.
+/// The peers of an answer with a usable address, sorted by it, each once, the address canonical,
+/// the user agent [`printable`] and the state [`known_state`]; and how many were left out: an
+/// address that does not parse as `ip:port` or `[ip]:port`, is unspecified, or has port 0. An
+/// IPv4-mapped IPv6 address becomes the IPv4 one.
 fn validate(peers: Vec<Peer>) -> (List, u32) {
     let mut dropped = 0u32;
     let mut list: List = peers
@@ -454,6 +463,7 @@ fn validate(peers: Vec<Peer>) -> (List, u32) {
             let mut info = PeerInfo::from(peer);
             info.addr = addr.to_string();
             info.user_agent = info.user_agent.as_deref().map(printable);
+            info.state = info.state.as_deref().map(known_state);
             Some((addr, info))
         })
         .collect();
@@ -468,6 +478,15 @@ fn validate(peers: Vec<Peer>) -> (List, u32) {
 fn printable(agent: &str) -> String {
     let ascii = |c: char| if (' '..='~').contains(&c) { c } else { '?' };
     agent.chars().map(ascii).take(MAX_AGENT).collect()
+}
+
+/// A node-written connection state as one of [`STATES`], whatever its case, or `other`: the
+/// field is bounded, and the Dashboard's `responded` check still works.
+fn known_state(state: &str) -> String {
+    let known = STATES
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(state));
+    known.unwrap_or("other").to_owned()
 }
 
 #[cfg(test)]
@@ -505,6 +524,28 @@ mod tests {
         // The 4-byte character across byte 256 is one `?`, and the cut keeps 256 bytes.
         let cut = format!("{}?t", "a".repeat(254));
         assert_eq!(agents, [Some(cut.as_str()), Some("/Zebra?:7.3.0?/")]);
+    }
+
+    #[test]
+    fn a_connection_state_is_a_known_one_or_other() {
+        let peer = |host: u8, state: &str| -> Peer {
+            let addr = format!("192.0.2.{host}:8233");
+            serde_json::from_value(json!({ "addr": addr, "connection_state": state }))
+                .expect("a getpeerinfo entry")
+        };
+        let long = "\u{202E}connected".repeat(100_000);
+        let (list, _) = validate(vec![
+            peer(1, "Responded"),
+            peer(2, "connecting"),
+            peer(3, &long),
+            peer(4, ""),
+        ]);
+        let states: Vec<Option<&str>> =
+            list.iter().map(|(_, peer)| peer.state.as_deref()).collect();
+        assert_eq!(
+            states,
+            [Some("responded"), Some("connecting"), Some("other"), None]
+        );
     }
 
     #[test]

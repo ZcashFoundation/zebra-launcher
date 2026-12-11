@@ -896,7 +896,8 @@ pub struct PeerInfo {
     /// The negotiated protocol version.
     #[serde(default)]
     pub protocol_version: Option<u32>,
-    /// The connection state zebrad reports, such as `connected` or `failed`.
+    /// The connection state zebrad reports, such as `connected` or `failed`; `other` for a
+    /// state Zeal does not know.
     #[serde(default)]
     pub state: Option<String>,
     /// When a message was last exchanged with the peer.

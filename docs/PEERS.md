@@ -49,4 +49,5 @@ Answers are checked before they are kept. An address must parse as `ip:port` or
 `[ip]:port`; an IPv4-mapped IPv6 address becomes the IPv4 one, and an unspecified address or
 port 0 is left out and counted. A user agent is mapped to printable ASCII, anything else
 becoming `?` (so bidi overrides and zero-width characters cannot disguise it), then cut to
-256 bytes.
+256 bytes. A connection state other than zebrad's (`connected`, `never_connected`, `failed`,
+`connecting`, or `responded` and `attempt_pending`) reads `other`.
