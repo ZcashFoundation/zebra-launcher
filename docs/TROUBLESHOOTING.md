@@ -43,11 +43,12 @@ not moved, so delete it afterwards if you no longer need it (see
 Before it starts zebrad, the launcher checks the node's ports; zebrad also stops with
 "already in use" when another program holds one of them. Either way the launcher shows
 the node as failed ("a port zebrad needs is already in use", with the port in the log)
-and does not retry. It cannot move the port for you: the RPC, metrics and health addresses
-are managed by the launcher and are read-only in Configure, and the launcher keeps the P2P
-port it gave the node (Configure changes only its address). Free the port, then press
-Start. If the port was found taken when a save in Configure restarted zebrad, that edit
-was not saved: free the port, save it again, then press Start (see
+and does not retry. Free the port, or give the node another one in **Node settings →
+Ports**, which refuses a port another node or program holds, then press Start. Configure
+shows the ports read-only: the launcher manages the RPC, metrics and health addresses and
+keeps the P2P port it gave the node (Configure changes only its address). If the port
+was found taken when a save in Configure restarted zebrad, that edit was not saved: free
+the port, save it again, then press Start (see
 [Config change rolled back](#config-change-rolled-back)).
 
 | Port | Used for |
@@ -114,18 +115,18 @@ Node settings and add it again.
 
 ## Channel or database version is incompatible
 
-A node's Stable, Beta or Nightly channel is fixed when it is created. This is
-intentional: a newer Zebra can upgrade the database, after which Stable cannot
-safely reopen it. Node settings shows the channel but does not offer a switch.
-Do not work around this by renaming sidecars or pointing a Stable node at a
-Beta or Nightly node's data folder.
+A newer Zebra can upgrade a node's database, after which Stable cannot safely
+reopen it. Node settings can switch a node's Stable, Beta or Nightly channel, and
+warns about this: a Beta or Nightly node switched back to Stable may fail to
+start. Switch it back to the channel it had to reopen its existing state. Do not
+work around this by renaming sidecars or pointing a Stable node at a Beta or
+Nightly node's data folder.
 
-To try another channel, add a separate Zebra node with its own empty data
-folder and ports. Keep the original node on its original channel to reopen its
-existing state. Stable is the recommended channel. Beta is selectable only when
-its semantic version is newer than Stable; otherwise it appears unavailable and
-disabled without blocking the other channels. Both prerelease channels carry a
-warning with their version, short commit and pin date.
+To try another channel without that risk, add a separate Zebra node with its own
+empty data folder and ports. Stable is the recommended channel. Beta is selectable
+only when its semantic version is newer than Stable; otherwise it appears
+unavailable and disabled without blocking the other channels. Both prerelease
+channels carry a warning with their version, short commit and pin date.
 
 After a launcher update, each previously running node must also report its own
 channel's expected zebrad base version through RPC. When the build metadata

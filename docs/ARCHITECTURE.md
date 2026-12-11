@@ -1494,7 +1494,7 @@ For the three-channel work on 2026-11-03: bundle Stable, Beta and Nightly on eve
 despite the installer growth, so channel selection and documentation are fully offline;
 keep Stable as the default, offer Beta only while semver-newer, and warn with the pin
 metadata on prereleases. A node's channel is immutable because newer Zebra databases
-cannot safely be reopened by Stable. Package each exact commit's mdBook, default config
+cannot safely be reopened by Stable (since M4, Node settings switches it with that warning). Package each exact commit's mdBook, default config
 and changes as local resources in a sandboxed, themed asset iframe. Keep the existing
 launcher-version update gate and add per-channel RPC zebrad-version checks. Beta and
 Nightly have manual bump scripts, not a new automatic bumping bot.

@@ -5,7 +5,7 @@ use launcher_types::{NodeDocs, NodeId, NodeKind, ZebradChannel};
 
 use crate::pages::docs::DocsSection;
 
-/// The illustrative paths returned by the mock command, one set for the node's fixed channel.
+/// The illustrative paths returned by the mock command, one set for the node's channel.
 pub fn for_channel(channel: ZebradChannel) -> NodeDocs {
     let root = format!("/mock/zebra-docs/{}", channel.as_str());
     NodeDocs {
@@ -52,10 +52,10 @@ pub fn srcdoc(channel: ZebradChannel, section: DocsSection, dark: bool) -> Strin
     let notice = match channel {
         ZebradChannel::Stable => "Stable is the recommended Zebra release channel.",
         ZebradChannel::Beta => {
-            "Beta preview: this release is still being tested. A node's channel cannot be changed after creation."
+            "Beta preview: this release is still being tested. Stable may be unable to reopen a database it upgraded."
         }
         ZebradChannel::Nightly => {
-            "Nightly preview: experimental development software. A node's channel cannot be changed after creation."
+            "Nightly preview: experimental development software. Stable may be unable to reopen a database it upgraded."
         }
     };
     let title = section.title();

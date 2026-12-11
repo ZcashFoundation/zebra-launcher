@@ -232,9 +232,9 @@ default and recommended channel. Beta is selectable only when its semantic
 version is newer than Stable; otherwise it stays visible as unavailable and
 disabled, a non-fatal state that leaves Stable and Nightly selectable. Beta and
 Nightly display their version, short commit, pin date and a development-software
-warning. A channel cannot be changed after creation because newer Zebra database
-formats cannot safely be reopened by Stable. Create a separate node and data
-folder to try another channel.
+warning. Node settings can switch a node's channel, with a warning: newer Zebra
+database formats cannot safely be reopened by Stable. A separate node and data
+folder is the safe way to try another channel.
 
 The Docs tab exposes Book, Config and Changes through
 `AppState::open_docs(DocsSection)`. Its typed API wrapper calls the backend's
@@ -250,7 +250,7 @@ CSP allowing mdBook's local/inline styles and scripts, `self`/`data:` images and
 local search fetches to `self`, while denying remote origins, frames, objects,
 media, workers, forms and base URIs. External hyperlinks remain available.
 
-The mock covers channel selection and unavailable-Beta state, immutable channel
+The mock covers channel selection and unavailable-Beta state, channel
 details, all three documentation sections and their loading/error states. In
 particular, `?herd` includes a Nightly Zebra node on Testnet so the channel and
 network warnings can be reviewed together.

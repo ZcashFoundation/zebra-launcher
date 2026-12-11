@@ -104,10 +104,10 @@ warning. See
 [SIDECARS.md](SIDECARS.md) for the full pins and build provenance.
 
 Every zebrad node uses its selected channel's binary with its own config, data
-folder and ports. The UI offers the channel only when the node is created: a
-newer Zebra can upgrade the database to a format that stable cannot safely
-reopen, and the UI explains this downgrade risk at creation and in Node
-settings. `update_node` accepts a move to another bundled channel, which the
+folder and ports. The channel is picked as the node is added and can be switched
+in Node settings: a newer Zebra can upgrade the database to a format that stable
+cannot safely reopen, and the UI explains this downgrade risk in both places.
+`update_node` accepts a move to another bundled channel, which the
 node's next start runs. A development build from an arbitrary Zebra git ref is
 a `File` program.
 zebrad halts about 56 days after its release, so every node's end of support is
@@ -386,7 +386,7 @@ A sidebar replaces the top tab bar once there is more than one node:
   of dots.
 - A node's page has tabs scoped to it (Dashboard, Logs, Docs, Configure) plus Node
   settings (name, autostart, stop grace, data folder, ports, binary, remove). Docs offers
-  Book, Config and Changes for that node's fixed channel in a sandboxed, light/dark local
+  Book, Config and Changes for that node's channel in a sandboxed, light/dark local
   asset iframe; released pages come from the exact pinned Zebra commit and need no
   network. The status strip becomes the page header, and prerelease version, short commit,
   date and warning stay visible with the node's identity.
@@ -501,7 +501,8 @@ Decided on 2026-11-03, for phase 2:
    Stable (default), Beta (only when semver-newer than Stable) or Nightly. The choice is
    made at creation and is immutable so Stable never reopens a newer Zebra database;
    trying another channel requires another node and data folder. A zebrad binary the user
-   picks comes with Zakura's programs.
+   picks comes with Zakura's programs. (M4 lets Node settings switch the channel, with
+   this warning.)
 3. No Regtest yet.
 4. At most eight nodes (`MAX_NODES`).
 

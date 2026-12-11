@@ -243,9 +243,10 @@ release ([RELEASING.md](RELEASING.md#bad-release-runbook)). A user who wants to 
 back reinstalls a previous installer from the releases page by hand, which the
 post-update recovery screen links to.
 
-Launcher rollback does not make a Zebra database downgrade safe. Stable, Beta and Nightly
-are immutable per node because newer Zebra state cannot safely be reopened by Stable; do
-not rename sidecars or reuse a prerelease node's state to bypass that rule. The
+Launcher rollback does not make a Zebra database downgrade safe. Newer Zebra state cannot
+safely be reopened by Stable, so Node settings warns before a Beta or Nightly node is
+switched back to Stable, and a separate node is the safe way to try another channel; do
+not rename sidecars or reuse a prerelease node's state to get around it. The
 post-update health gate also rejects a running sidecar whose RPC-reported base version
 does not match its node's channel pin. Build metadata does not relax the base-version
 check: when it reports a commit hash, the hash must also match the pinned commit. A

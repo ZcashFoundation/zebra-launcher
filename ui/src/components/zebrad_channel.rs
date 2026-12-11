@@ -1,5 +1,6 @@
-//! Zebra's bundled release channels: the add-node choice and the compact channel labels used
-//! wherever a node is named. A node's channel is chosen once, before its database is created.
+//! Zebra's bundled release channels: the choice in the add-node dialog and Node settings, and
+//! the compact channel labels used wherever a node is named. A newer channel may upgrade a
+//! node's database to a format Stable cannot open, which the choice warns about.
 
 use launcher_types::{NodeKind, NodeProgram, ZebradChannel};
 use leptos::prelude::*;
@@ -59,10 +60,10 @@ pub fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Experimental preview. Its database may use a newer format that Stable cannot open. The channel cannot be changed after this node is created.",
+            "Experimental preview. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
         ),
         ZebradChannel::Nightly => Some(
-            "Experimental development build; expect breaking changes. Its database may use a newer format that Stable cannot open. The channel cannot be changed after this node is created.",
+            "Experimental development build; expect breaking changes. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
         ),
     }
 }
@@ -269,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn prereleases_warn_about_experimental_databases_and_fixed_channels() {
+    fn prereleases_warn_about_experimental_databases_and_switching_back() {
         assert_eq!(channel_warning(ZebradChannel::Stable), None);
         for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
             let warning = channel_warning(channel)
@@ -278,7 +279,7 @@ mod tests {
             assert!(warning.contains("experimental"), "{warning}");
             assert!(warning.contains("database"), "{warning}");
             assert!(warning.contains("stable cannot open"), "{warning}");
-            assert!(warning.contains("cannot be changed"), "{warning}");
+            assert!(warning.contains("switched back to stable"), "{warning}");
             let build = channel_build(channel);
             assert!(build.contains(channel.version()), "{build}");
             assert!(build.contains(channel.short_commit()), "{build}");
