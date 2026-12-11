@@ -104,6 +104,26 @@ pub fn ports_line(ports: &[NodePort]) -> String {
         .join(" · ")
 }
 
+/// A kind starts with its own program and no pruning, and the suggested ports follow the
+/// kind and the network.
+fn follow_kind(
+    kind: RwSignal<NodeKind>,
+    network: RwSignal<Network>,
+    choice: ProgramChoice,
+    prune: RwSignal<bool>,
+    edited_ports: RwSignal<Option<Vec<NodePort>>>,
+) {
+    Effect::new(move |_| {
+        let kind = kind.get();
+        choice.start_over(kind);
+        prune.set(false);
+    });
+    Effect::new(move |_| {
+        let _ = (kind.get(), network.get());
+        edited_ports.set(None);
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Kind,
@@ -149,17 +169,7 @@ pub fn AddNode(
             error.set(None);
         }
     });
-    // A kind starts with its own program and no pruning, and the suggested ports follow the
-    // kind and the network.
-    Effect::new(move |_| {
-        let kind = kind.get();
-        choice.start_over(kind);
-        prune.set(false);
-    });
-    Effect::new(move |_| {
-        let _ = (kind.get(), network.get());
-        edited_ports.set(None);
-    });
+    follow_kind(kind, network, choice, prune, edited_ports);
     // The name follows the kind and network until the user types one, and is not one that a
     // node already has.
     Effect::new(move |_| {
