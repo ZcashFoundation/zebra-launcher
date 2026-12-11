@@ -893,7 +893,17 @@ the `Authorization` header in a `watch`: the cookie file is read on the first ca
 needs it (calls that need it at once share that read) and again when zebrad answers `401`
 or an empty body (`RpcError::EmptyResponse`), or the request fails other than by timing
 out; the call is then repeated once if the cookie changed, and every clone sends the new
-one. `cookie_reads()` counts the reads, for tests.
+one. `cookie_reads()` counts the reads, for tests. Answers are untrusted, so every body is
+capped at 1 MiB (`BODY_CAP`), or 4 MiB for `getnodeaddresses` (`BOOK_BODY_CAP`): a longer
+Content-Length is refused unread, and a streamed body is counted as it arrives. Either way
+the call fails with `RpcError::TooLarge`, which never re-reads the cookie. Peer lists decode
+through `Bounded<T, N>`, which keeps the first N entries and skips the rest unread, setting
+`truncated`: 1,000 for `getpeerinfo`, whose `addr` is required, and 5,001 for
+`getnodeaddresses` (5,000 verbose), whose `address` and `port` are. `get_node_addresses`
+asks `[0, null, true]` for the whole address book with states (Zebra PR #12847), or `[0]`
+for the addresses the node gossips. A node without `verbose` ignores it and answers the
+gossiped list, which has no `connection_state`. The `Debug` of `Peer`, `NodeAddress` and
+`PeerInfo` prints no address and no user agent.
 
 **Resources.** `resources.rs` measures zebrad's process tree and the computer
 ([RESOURCES.md](RESOURCES.md)). One ResourceHub (`resources/hub.rs`) samples every node: the

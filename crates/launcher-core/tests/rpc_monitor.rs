@@ -202,6 +202,8 @@ async fn rpc_client_calls_every_method() {
         .await
         .expect("in time")
         .expect("getpeerinfo");
+    assert!(!peers.truncated);
+    let peers = peers.items;
     assert_eq!(peers.len(), 8);
     assert_eq!(peers[0].addr, "192.0.2.0:8233");
     assert!(peers[0].inbound);

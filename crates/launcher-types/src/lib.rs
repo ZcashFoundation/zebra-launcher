@@ -830,6 +830,8 @@ pub enum RpcProblemKind {
     Rpc(i64),
     /// The answer was not the JSON expected.
     Invalid,
+    /// The answer's body was longer than the call allows: 1 MiB, or 4 MiB for an address book.
+    TooLarge,
 }
 
 /// The details behind [`NodeStats`], from the same polls of zebrad's JSON-RPC
@@ -879,8 +881,9 @@ pub struct NodeDetails {
 
 /// One peer, from `getpeerinfo`: the `get_node_peers` command asks a running
 /// node for its list, which nothing polls. The UI asks while it shows the
-/// node's peer table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// node's peer table. Its `Debug` prints neither the address nor the user agent, so no log line
+/// can hold one.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     /// The peer's address, `ip:port`.
     pub addr: String,
@@ -901,6 +904,15 @@ pub struct PeerInfo {
     /// The round-trip ping time, in seconds.
     #[serde(default)]
     pub ping_secs: Option<f64>,
+}
+
+impl fmt::Debug for PeerInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerInfo")
+            .field("inbound", &self.inbound)
+            .field("protocol_version", &self.protocol_version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A value pool's balance.
@@ -1659,6 +1671,7 @@ mod tests {
             (RpcProblemKind::Empty, json!("empty")),
             (RpcProblemKind::Rpc(-32601), json!({ "rpc": -32601 })),
             (RpcProblemKind::Invalid, json!("invalid")),
+            (RpcProblemKind::TooLarge, json!("too_large")),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), wire);
             assert_eq!(

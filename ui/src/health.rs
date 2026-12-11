@@ -1073,6 +1073,7 @@ pub fn rpc_kind_text(kind: RpcProblemKind) -> String {
         RpcProblemKind::Empty => "empty answer".to_owned(),
         RpcProblemKind::Rpc(code) => format!("RPC error {code}"),
         RpcProblemKind::Invalid => "unexpected answer".to_owned(),
+        RpcProblemKind::TooLarge => "answer too large".to_owned(),
     }
 }
 

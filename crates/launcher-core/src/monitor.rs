@@ -708,7 +708,7 @@ pub async fn peers(
         return Ok(None);
     };
     match client.get_peer_info().await {
-        Ok(peers) => Ok(Some(peers.into_iter().map(PeerInfo::from).collect())),
+        Ok(peers) => Ok(Some(peers.items.into_iter().map(PeerInfo::from).collect())),
         Err(_) if !running() => Ok(None),
         Err(err) => {
             tracing::debug!(%err, "asking zebrad for its peers failed");
