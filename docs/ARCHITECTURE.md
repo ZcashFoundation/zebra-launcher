@@ -908,7 +908,8 @@ Content-Length is refused unread, and a streamed body is counted as it arrives. 
 the call fails with `RpcError::TooLarge`, which never re-reads the cookie. Peer lists decode
 through `Bounded<T, N>`, which keeps the first N entries and skips the rest unread, setting
 `truncated`: 1,000 for `getpeerinfo`, whose `addr` is required, and 5,001 for
-`getnodeaddresses` (5,000 verbose), whose `address` and `port` are. `get_node_addresses`
+`getnodeaddresses`, whose `address` and `port` are; a verbose ask whose every entry has a
+state is a full book, which is cut to 5,000. `get_node_addresses`
 asks `[0, null, true]` for the whole address book with states (Zebra PR #12847), or `[0]`
 for the addresses the node gossips. A node without `verbose` ignores it and answers the
 gossiped list, which has no `connection_state`. The `Debug` of `Peer`, `NodeAddress` and

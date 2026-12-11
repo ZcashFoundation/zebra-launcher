@@ -504,7 +504,8 @@ impl RpcClient {
     /// 5,000 entries at most, and refuses with `-8` when its RPC has no authentication. Without
     /// (`[0]`), the node lists the addresses it gossips: its book's and its own, 5,001 at most.
     /// A node whose method lacks `verbose` ignores it and answers that list, so the caller tells
-    /// the two apart by `connection_state`.
+    /// the two apart by `connection_state`. The bound follows the answer's shape: only a list
+    /// whose every kept entry has a state is cut to 5,000.
     pub async fn get_node_addresses(
         &self,
         verbose: bool,
@@ -517,7 +518,13 @@ impl RpcClient {
         let mut book: Bounded<NodeAddress, 5_001> = self
             .call_capped("getnodeaddresses", params, REQUEST_TIMEOUT, BOOK_BODY_CAP)
             .await?;
-        if verbose && book.items.len() > 5_000 {
+        if verbose
+            && book.items.len() > 5_000
+            && book
+                .items
+                .iter()
+                .all(|entry| entry.connection_state.is_some())
+        {
             book.items.truncate(5_000);
             book.truncated = true;
         }
@@ -1133,6 +1140,26 @@ mod tests {
 
         let err = client.get_peer_info().await.expect_err("over 1 MiB");
         assert!(matches!(err, RpcError::TooLarge), "{err:?}");
+    }
+
+    /// Asked with `verbose`, a full book (every entry has a state) keeps 5,000 entries, while the
+    /// gossiped set of a node that ignores `verbose` keeps 5,001: its book and its own listener.
+    #[tokio::test]
+    async fn address_books_are_bounded_by_their_shape() {
+        let full = r#"{"address":"192.0.2.1","port":8233,"connection_state":"connected"}"#;
+        let gossiped = r#"{"address":"192.0.2.1","port":8233}"#;
+        for (entry, count, kept, truncated) in [
+            (full, 5_001, 5_000, true),
+            (gossiped, 5_001, 5_001, false),
+            (gossiped, 5_002, 5_001, true),
+        ] {
+            let body = answer(&format!("[{}]", vec![entry; count].join(",")), 0);
+            let (addr, _requests) = answering_server(body, true).await;
+            let (client, _dir) = client_of(addr);
+            let book = client.get_node_addresses(true).await.expect("under 4 MiB");
+            let got = (book.items.len(), book.truncated);
+            assert_eq!(got, (kept, truncated), "{count} entries like {entry}");
+        }
     }
 
     /// 1 MiB of peers keeps the first 1,000 and skips the rest unread: the last entry would
