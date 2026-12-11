@@ -579,27 +579,35 @@ async fn a_stop_ends_a_start_whose_release_is_downloading() {
     within(registry.shutdown()).await;
 }
 
+/// A program changed on disk since its verification is not spawned again, not even by a spawn
+/// that no start prepares, as a crash restart's or the config editor's restart (S12 review: only
+/// a start checked it), nor by a start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_changed_since_its_verification_never_runs() {
     let (addr, _) = serve(site(Archive::Good)).await;
     let root = tempfile::tempdir().expect("tempdir");
     let releases = releases::spawn(config(root.path(), addr));
     let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
-    let program = within(releases.fetch(NodeKind::Zakura, TAG)).await;
-    std::fs::write(
-        program.expect("verified"),
-        "#!/bin/sh
-exec sleep 60
-",
-    )
-    .expect("changed");
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    let program = releases.cached(NodeKind::Zakura, TAG).expect("kept");
+    std::fs::write(program, "#!/bin/sh\nexec sleep 60\n").expect("changed");
+    let refused = |what: &str| {
+        let exit = node.supervisor.status().last_exit.expect("the refusal");
+        assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
+        let why = exit.detail.expect("why");
+        assert_eq!(why, "v1.9.1 does not match its verification", "{what}");
+    };
 
-    let refused = within(node.start(&first_run_done(), StartOptions::default())).await;
-    assert!(refused.is_err(), "{refused:?}");
-    let exit = node.supervisor.status().last_exit.expect("the refusal");
-    assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
-    let why = exit.detail.expect("why");
-    assert_eq!(why, "v1.9.1 does not match its verification");
+    // The config editor's restart: a stop, then the supervisor's start with the program it has.
+    let restarted = within(node.supervisor.restart()).await;
+    assert!(restarted.is_err(), "{restarted:?}");
+    refused("restart");
+
+    let started = within(node.start(&first_run_done(), StartOptions::default())).await;
+    assert!(started.is_err(), "{started:?}");
+    refused("start");
     within(registry.shutdown()).await;
 }
 

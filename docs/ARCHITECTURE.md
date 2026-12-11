@@ -259,15 +259,16 @@ spawns and `AppState` holds) gives it, and without one (tests, other systems) it
 
 **Start with a download.** `NodeHandle::start` (and `restart`) resolves the program before
 the supervisor's start: for a `Release` it awaits `ReleasesHandle::fetch`, which downloads and
-verifies the release unless it is kept, holding the start permit meanwhile, then checks the
-program's size and sha256 against `verified.json` on a blocking thread. A stop sent meanwhile
-ends the start at once and frees its permit, though the supervisor has nothing to stop yet:
-every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches the
-count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`). The
-download goes on. A failure is sent to
-the supervisor as the program's reason, so the spawn fails as `SpawnFailed` with
-`spawned: false` ("release not downloaded: <why>", "<tag> does not match its
-verification"). The registry tells the task which releases are in use (each node's program,
+verifies the release unless it is kept, holding the start permit meanwhile. A stop sent
+meanwhile ends the start at once and frees its permit, though the supervisor has nothing to
+stop yet: every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches
+the count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`).
+The download goes on. A failure is sent to the supervisor as the program's reason, so the
+spawn fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). Before
+every spawn of a release's program, crash restarts and the config editor's restarts included,
+the supervisor checks its size and sha256 against `verified.json` on the blocking thread of
+its spawn step (`check_release`): a program changed or gone since fails the spawn the same
+way ("<tag> does not match its verification"). The registry tells the task which releases are in use (each node's program,
 and the program of a run that has not ended) whenever its summaries change, so a removal
 deletes an unused release outside the window at once; it fetches every release in use in the
 background when it starts, and retires a release whose run halted with `EosHalt`

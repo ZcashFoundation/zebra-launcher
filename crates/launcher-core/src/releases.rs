@@ -294,17 +294,22 @@ impl Verified {
     }
 }
 
-/// Whether `program`, a kept release's, is still the file Zeal verified: the size and sha256
-/// in the `verified.json` beside it, read no further than that size. About 100 ms for 50 MB,
-/// so it runs on a blocking thread. A missing record is a mismatch.
-pub fn is_verified(program: &Path) -> io::Result<bool> {
+/// The `verified.json` beside `program`, a kept release's, if the program is still the file
+/// Zeal verified: the size and sha256 it records, read no further than that size. `None` for a
+/// mismatch or a missing record, and a `NotFound` error for a missing program. About 100 ms
+/// for 50 MB, so it runs on a blocking thread.
+pub fn verified(program: &Path) -> io::Result<Option<Verified>> {
+    let file = fs::File::open(program)?;
     let Some(verified) = program.parent().and_then(Verified::read) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let (mut hasher, file) = (Sha256::new(), fs::File::open(program)?);
-    let mut file = io::Read::take(file, verified.size.saturating_add(1));
-    let size = io::copy(&mut file, &mut hasher)?;
-    Ok(size == verified.size && format!("{:x}", hasher.finalize()) == verified.sha256)
+    let mut hasher = Sha256::new();
+    let size = io::copy(
+        &mut io::Read::take(file, verified.size.saturating_add(1)),
+        &mut hasher,
+    )?;
+    let same = size == verified.size && format!("{:x}", hasher.finalize()) == verified.sha256;
+    Ok(same.then_some(verified))
 }
 
 /// How the releases task runs.

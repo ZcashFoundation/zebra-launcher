@@ -66,7 +66,7 @@ use crate::{
 };
 #[cfg(target_os = "linux")]
 use {
-    crate::releases::{self, InUse, ReleasesHandle},
+    crate::releases::{InUse, ReleasesHandle},
     launcher_types::ExitClass::EosHalt,
 };
 
@@ -440,8 +440,8 @@ impl NodeHandle {
     }
 
     /// Resolves the node's program and gives it to its supervisor, which runs it from its next
-    /// spawn on, crash restarts included: a release is downloaded first unless it is kept, and
-    /// checked ([`Self::release`]). A start's call and an update's may run at once, so
+    /// spawn on, crash restarts included: a release is downloaded first unless it is kept
+    /// ([`Self::release`]). A start's call and an update's may run at once, so
     /// one that resolved an older spec can send after the other: it then resolves and sends
     /// again, until the spec it sent for is still the node's.
     async fn set_program(&self) -> Result<(), SupervisorError> {
@@ -465,26 +465,16 @@ impl NodeHandle {
         }
     }
 
-    /// The program of `spec`'s release, downloaded and verified first unless it is kept, then
-    /// checked against its `verified.json` ([`releases::is_verified`]), or why it does not run.
+    /// The program of `spec`'s release, downloaded and verified first unless it is kept, or why
+    /// it does not run. The supervisor checks it against its `verified.json` before each spawn.
     /// `None` for another program, or without [`RegistryConfig::releases`]: the resolver's.
     #[cfg(target_os = "linux")]
     async fn release(&self, spec: &NodeSpec) -> Option<Result<PathBuf, String>> {
         let (NodeProgram::Release { tag }, Some(releases)) = (&spec.program, &self.releases) else {
             return None;
         };
-        let program = match releases.fetch(spec.kind, tag).await {
-            Ok(program) => program,
-            Err(err) => return Some(Err(format!("release not downloaded: {err}"))),
-        };
-        let checked = program.clone();
-        Some(
-            match blocking(move || releases::is_verified(&checked)).await {
-                Ok(true) => Ok(program),
-                Ok(false) => Err(format!("{tag} does not match its verification")),
-                Err(err) => Err(format!("{tag} could not be checked: {err}")),
-            },
-        )
+        let fetched = releases.fetch(spec.kind, tag).await;
+        Some(fetched.map_err(|err| format!("release not downloaded: {err}")))
     }
 
     /// Off Linux no release runs: [`resolve_program`] says why.

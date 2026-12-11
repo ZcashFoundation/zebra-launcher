@@ -36,6 +36,36 @@ use crate::{
     resources::FinalReadings,
 };
 
+/// Whether `binary`, the program of release `tag`, is still the file Zeal verified
+/// ([`crate::releases::verified`]), on a blocking thread before each of its spawns, crash
+/// restarts and the config editor's restarts included: a program changed or gone since never
+/// runs.
+#[cfg(target_os = "linux")]
+fn check_release(binary: &Path, tag: &str) -> io::Result<()> {
+    match crate::releases::verified(binary) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(io::Error::other(format!(
+            "{tag} does not match its verification"
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("release not downloaded: {tag}'s program is missing"),
+        )),
+        Err(err) => Err(io::Error::other(format!(
+            "{tag} could not be checked: {err}"
+        ))),
+    }
+}
+
+/// No release runs off Linux: a node's never resolves
+/// ([`crate::registry::resolve_program`]).
+#[cfg(not(target_os = "linux"))]
+fn check_release(_: &Path, _: &str) -> io::Result<()> {
+    Err(io::Error::other(
+        "Zebra and Zakura publish Linux binaries only",
+    ))
+}
+
 /// Longer lines are truncated; zebrad's are a few hundred bytes.
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// How long to wait for a stale zebrad to exit after terminating it.
@@ -587,7 +617,9 @@ impl Actor {
     /// [`SupervisorConfig::before_spawn`] runs first and gives the addresses zebrad will listen
     /// on: one that another program holds fails the start, and the run records them, so the
     /// check, the file the step wrote and the run come from one reading of the node. A program
-    /// that did not resolve ([`SupervisorConfig::unresolved`]) fails the start as a spawn would.
+    /// that did not resolve ([`SupervisorConfig::unresolved`]) fails the start as a spawn would,
+    /// and so does a release's program that is no longer the file Zeal verified
+    /// ([`check_release`]).
     async fn launch(
         &mut self,
         options: StartOptions,
@@ -598,13 +630,26 @@ impl Actor {
             task.abort();
         }
 
-        let listeners = match self.config.before_spawn.clone() {
-            // The step logs what fails in it; zebrad starts all the same.
-            Some(BeforeSpawn(step)) => tokio::task::spawn_blocking(move || step(options))
-                .await
-                .map_err(|err| io::Error::other(format!("the start could not be prepared: {err}"))),
-            None => Ok(Vec::new()),
+        let release = match (&self.program, &self.config.unresolved) {
+            (Some(NodeProgram::Release { tag }), None) => {
+                Some((self.config.command.binary.clone(), tag.clone()))
+            }
+            _ => None,
         };
+        let step = self.config.before_spawn.clone();
+        let listeners = tokio::task::spawn_blocking(move || {
+            if let Some((binary, tag)) = release {
+                check_release(&binary, &tag)?;
+            }
+            // The step logs what fails in it; zebrad starts all the same.
+            Ok(step.map_or_else(Vec::new, |BeforeSpawn(step)| step(options)))
+        })
+        .await
+        .unwrap_or_else(|err| {
+            Err(io::Error::other(format!(
+                "the start could not be prepared: {err}"
+            )))
+        });
         let taken = listeners.as_deref().ok().and_then(first_taken);
         if let Some(taken) = taken {
             let detail = format!(

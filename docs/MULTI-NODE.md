@@ -202,11 +202,12 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 
 - **Nodes.** A node takes a release by its tag, one of the window or any typed tag that can
   name a folder; nothing is downloaded then. Its start downloads and verifies the release
-  first, unless Zeal keeps it, and checks the program's size and sha256 against
-  `verified.json` (about 100 ms for 50 MB). A release that is not downloaded fails the start
-  as `SpawnFailed`, "release not downloaded: <why>", and a program changed on disk since its
-  verification as "<tag> does not match its verification"; nothing was spawned, so the run
-  shows as never ran. When Zeal opens, every release a node uses is fetched in the
+  first, unless Zeal keeps it, and every spawn of it, a crash restart or the config editor's
+  restart too, checks the program's size and sha256 against `verified.json` first (about
+  100 ms for 50 MB). A release that is not downloaded fails the start as `SpawnFailed`,
+  "release not downloaded: <why>", and a program changed on disk since its verification as
+  "<tag> does not match its verification"; nothing was spawned, so the run shows as never
+  ran. When Zeal opens, every release a node uses is fetched in the
   background. A node that halts at its end of support retires its release: it leaves the
   window for good, as `releases.json` records.
 

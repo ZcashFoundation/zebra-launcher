@@ -226,9 +226,10 @@ own words, not rejected: its archive's checksum was the signed one, so it is aut
 Anything that fails removes the temporary folder. A release that fails verification is never
 run, and this version of Zeal does not download it again, after a restart either
 (`releases.json` keeps it); a newer Zeal, which may know a newer Sigstore root, tries once
-more. Before every start, the program's size and sha256 are checked against `verified.json`
-again: a program changed on disk since is not run (the start fails before anything is
-spawned, "does not match its verification").
+more. Before every spawn of the program, crash restarts and the config editor's restarts
+included, its size and sha256 are checked against `verified.json` again: a program changed on
+disk since is not run (the spawn fails before anything runs, "does not match its
+verification").
 
 The checksums, signatures and bundles are read up to 64 KiB each.
 
