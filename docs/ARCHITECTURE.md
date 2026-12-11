@@ -1198,22 +1198,23 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   walks three heights down, gallops by 4, 8, 16 and so on to 1,000 blocks below, then bisects,
   trying the pair's last fork first, and reports a split past zebrad's rollback window as
   deep. A node's relation is excluded (stopped, starting, restarting, stopping, halted, no
-  statistics, not counted), catching up (syncing, or in its probation of 2 minutes, 10 s for
+  statistics), catching up (syncing, or in its probation of 2 minutes, 10 s for
   one already at the tip), in agreement (within 2 blocks), racing, lagging, stalled, forked
   or unknown (probes failed twice; it is set aside for 30 s so it holds up no one), with a
-  10 s debounce across two rounds. The herd is off (fewer than two witnesses, or fewer than
-  two running nodes with a vote, when the actor runs no rounds at all), checking,
+  10 s debounce across two rounds. The herd is off (fewer than two nodes, or fewer than
+  two running nodes, when the actor runs no rounds at all), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
   NU7, 25 s from it, from zebrad 7.0.0's activation heights in `herd/upgrades.rs`),
   measured as S_eff between S and 3 S once 30 blocks arrived; Testnet races up to 6 blocks
   and stalls only at attention.
-  zebrad on every channel and Zakura are witnesses; a split that lines up with families
+  zebrad on every channel and Zakura are witnesses, so every node counts and the code has no
+  vote (HERD.md's other votes name kinds Zeal does not run); a split that lines up with families
   (zebrad's channels count as families) reads as implementations that disagree. A round asks
   at most 64 probes; answers more than 1,000 blocks below a tip outlive it.
 - **The actors** (`crates/launcher-core/src/herd/agreement.rs`), one per network, own their
   engine. A small task per node says when its tip, phase or spec changed. While two or more of
-  the network's nodes with a vote are Running, a round runs then (changes within 250 ms make
+  the network's nodes are Running, a round runs then (changes within 250 ms make
   one) and every 10 s, and once more if the tips moved while it ran. With fewer, the actor
   runs one last round, unpublished, so the engine sees the node that left, publishes Off,
   drops its sources, and waits with no timer until a member or a phase changes; the engine

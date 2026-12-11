@@ -185,9 +185,9 @@ adds:
 - **Vote**, derived from the kind and role; the user can override it per node. It says
   whether the node counts when Zeal says "k of n agree":
   - **Witness**: its own peers and its own validation (zebrad, Zakura). Counts. Every node
-    Zeal runs is a witness today.
+    Zeal runs is a witness today, so the code has no vote yet: every node counts.
   - **Validator**: its own consensus code, but it hears only its parent node. Its rejection
-    of a block is an alarm; it is not in "k of n". No kind has it now; the engine keeps it.
+    of a block is an alarm; it is not in "k of n". No kind has it now.
   - **Observer**: shown and flagged, never counted unless promoted: a zebrad the user marks
     "don't count" (a development build under test), and a node bootstrapping from the user's
     own archive (not built).

@@ -9,7 +9,7 @@
 //!                                               │ (a Semaphore per node, a timeout each)
 //! ```
 //!
-//! Rounds run only while two or more of the network's nodes with a vote are Running: then a
+//! Rounds run only while two or more of the network's nodes are Running: then a
 //! round runs when a node's tip or phase changes (changes within 250 ms make one round) and
 //! every 10 s for the engine's timers. With fewer, there is nothing to compare: after one last
 //! round, unpublished, so the engine sees the node that left, the actor publishes
@@ -30,10 +30,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
+use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult};
 use launcher_types::{
     BuildId, Network, NodeId, NodeStats, Phase, Status,
-    herd::{BlockRef, HerdView, Vote},
+    herd::{BlockRef, HerdView},
 };
 use tokio::{
     sync::{Semaphore, mpsc, watch},
@@ -106,9 +106,9 @@ impl MemberInput {
         self.spec.borrow().network
     }
 
-    /// Whether it is Running and holds a chain the herd compares: not a service with no vote.
+    /// Whether it is Running, with a chain the herd compares.
     fn runs(&self) -> bool {
-        self.status.borrow().phase == Phase::Running && vote(self.spec.borrow().kind) != Vote::None
+        self.status.borrow().phase == Phase::Running
     }
 
     fn tip(&self) -> Option<BlockRef> {
@@ -317,7 +317,7 @@ where
         }
     }
 
-    /// Whether two or more of the network's members with a vote run: only then is there
+    /// Whether two or more of the network's members run: only then is there
     /// something to compare.
     fn comparing(&self) -> bool {
         self.members

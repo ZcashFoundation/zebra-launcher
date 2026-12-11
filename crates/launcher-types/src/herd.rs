@@ -19,21 +19,6 @@ pub struct BlockRef {
     pub hash: String,
 }
 
-/// Whether a node counts when Zeal says "k of n agree". Every kind Zeal runs is a witness;
-/// the herd still handles the other votes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Vote {
-    /// Its own peers and its own validation: zebrad on any channel, Zakura. Counts.
-    Witness,
-    /// Its own consensus code, but it hears only the node it follows: shown, never counted.
-    Validator,
-    /// Shown, never counted: a node Zeal cannot rely on alone.
-    Observer,
-    /// Not a full node.
-    None,
-}
-
 /// A build of a node's program: the first 64 bits of the sha256 of the binary it executed
 /// ([`crate::BuildId`]). It travels as 16 hex digits, since a JSON number loses the low bits of
 /// a `u64` in the UI.
@@ -130,8 +115,6 @@ pub enum ExcludedWhy {
     /// Running another network than its herd's: its zebrad.toml was edited by hand, or its
     /// network changed in Settings and it has not been started again.
     OtherNetwork,
-    /// Not a witness ([`Vote`]).
-    NotCounted,
 }
 
 /// Which side of a split a forked node is on.
@@ -191,7 +174,6 @@ pub enum Relation {
 pub struct NodeInHerd {
     pub id: NodeId,
     pub name: String,
-    pub vote: Vote,
     pub family: Family,
     /// Its program for people ([`crate::NodeProgram::label`]), which names its family when
     /// the herd runs more than one build of its kind.
@@ -290,7 +272,6 @@ mod tests {
             nodes: vec![NodeInHerd {
                 id: id.clone(),
                 name: "Zebra · Mainnet".into(),
-                vote: Vote::Witness,
                 family: Family::Zebra {
                     build: BuildTag(0x3f2a_1b9c_4d5e_6f70),
                 },

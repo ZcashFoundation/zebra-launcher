@@ -1,12 +1,12 @@
 //! The herd as the window shows it (docs/HERD.md, UI): the overview's sentence for the
 //! network shown, each node's state on its card, the glyph on the network's tab and the words
 //! a sidebar item's title gains. Pure Rust, tested natively. The views come from the
-//! backend's `herd` event, or from the mock's engine; a network without a herd (one node, or
-//! none with a vote) shows nothing, so one node looks as it always did.
+//! backend's `herd` event, or from the mock's engine; a network without a herd (one node)
+//! shows nothing, so one node looks as it always did.
 
 use launcher_types::{
     Level, Network, NodeId,
-    herd::{HerdState, HerdView, Vote},
+    herd::{HerdState, HerdView},
 };
 
 /// How the herd's words read, as a colour beside the word.
@@ -97,11 +97,9 @@ pub fn sentence(view: Option<&HerdView>) -> Option<(String, HerdTone)> {
 }
 
 /// A node's state in its herd, for its card: its word, its sentence and a tone; `None` when
-/// its network has no herd or the node does not count in it (its vote is not a witness's).
+/// its network has no herd.
 pub fn node_state(view: Option<&HerdView>, node: &NodeId) -> Option<(String, String, HerdTone)> {
-    let node = shown(view)?
-        .node(node)
-        .filter(|node| node.vote == Vote::Witness)?;
+    let node = shown(view)?.node(node)?;
     Some((
         node.word.clone(),
         node.sentence.clone(),
@@ -182,7 +180,7 @@ mod tests {
 
     use launcher_types::{
         Network,
-        herd::{BuildTag, Family, NodeInHerd, Relation, Vote},
+        herd::{BuildTag, Family, NodeInHerd, Relation},
     };
 
     use super::*;
@@ -195,7 +193,6 @@ mod tests {
             nodes: vec![NodeInHerd {
                 id: NodeId::new("zebrad-mainnet-2").unwrap(),
                 name: "Zebra · Mainnet 2".into(),
-                vote: Vote::Witness,
                 family: Family::Zebra {
                     build: BuildTag::UNKNOWN,
                 },
@@ -326,10 +323,6 @@ mod tests {
             node_state(Some(&view), &NodeId::new("zaino-mainnet").unwrap()),
             None
         );
-        // A node that does not count shows no herd words.
-        let mut validator = view.clone();
-        validator.nodes[0].vote = Vote::Validator;
-        assert_eq!(node_state(Some(&validator), &id), None);
         assert_eq!(HerdTone::of(Level::Problem).class(), "herd-tone-problem");
     }
 }

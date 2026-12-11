@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use launcher_types::{
     Network, SYNCED_PROGRESS,
-    herd::{BlockRef, Branch, ExcludedWhy, Family, HerdState, NodeInHerd, Relation, Side, Vote},
+    herd::{BlockRef, Branch, ExcludedWhy, Family, HerdState, NodeInHerd, Relation, Side},
 };
 
 use super::engine::{agrees, counts_in_n};
@@ -70,7 +70,6 @@ pub fn describe(name: &str, relation: &Relation) -> (String, String) {
                 ExcludedWhy::EndOfSupport => "halted at its end of support",
                 ExcludedWhy::NoStats => "not answering its RPC",
                 ExcludedWhy::OtherNetwork => "on another network",
-                ExcludedWhy::NotCounted => "not counted",
             };
             let rest = match why {
                 ExcludedWhy::EndOfSupport => word.to_owned(),
@@ -189,11 +188,7 @@ fn capitalized(text: String) -> String {
 /// behind, stuck or on another chain, with the fork's height.
 pub fn headline(herd: &Herd<'_>) -> String {
     let net = herd.network.as_str();
-    let witnesses: Vec<&NodeInHerd> = herd
-        .nodes
-        .iter()
-        .filter(|node| node.vote == Vote::Witness)
-        .collect();
+    let witnesses: Vec<&NodeInHerd> = herd.nodes.iter().collect();
     let at_tip = |node: &&&NodeInHerd| {
         !matches!(
             node.relation,

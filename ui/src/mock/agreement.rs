@@ -1,7 +1,7 @@
 //! The herd's agreement in the mock (docs/HERD.md): the real engine
 //! ([`launcher_herd::herd::Engine`]) runs a round every 5 s per network over the mock's nodes
 //! (the backend's actors, every 10 s), and answers its probes from a scripted chain. As in the
-//! backend, a network with fewer than two running nodes with a vote is Off; its engine keeps
+//! backend, a network with fewer than two running nodes is Off; its engine keeps
 //! running, which costs a demo nothing. Every node's best block comes from [`best`]: on the
 //! main chain, or on a branch of its own where a scenario puts it.
 //!
@@ -38,10 +38,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
+use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult};
 use launcher_types::{
     Network, NodeId, NodeProgram, NodeStats, Phase, SYNCED_PROGRESS,
-    herd::{BlockRef, BuildTag, HerdView, Vote},
+    herd::{BlockRef, BuildTag, HerdView},
 };
 use leptos::prelude::*;
 
@@ -344,7 +344,7 @@ fn mono(now: SystemTime) -> Duration {
     WARMUP + now.duration_since(zero).unwrap_or_default()
 }
 
-/// One live round on `network`, published. With fewer than two running nodes with a vote
+/// One live round on `network`, published. With fewer than two running nodes
 /// there is nothing to compare, and the view is Off. The engine runs all the same, so it
 /// keeps the warm-up's history and sees every node leave and come back.
 fn round(network: Network) {
@@ -352,7 +352,7 @@ fn round(network: Network) {
     let wall = clock::now();
     let running = facts
         .iter()
-        .filter(|fact| fact.phase == Phase::Running && vote(fact.kind) != Vote::None)
+        .filter(|fact| fact.phase == Phase::Running)
         .count();
     let now = Now {
         mono: mono(wall),

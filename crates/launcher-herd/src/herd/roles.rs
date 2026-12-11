@@ -1,18 +1,11 @@
-//! What a node is to the herd, from its kind and the build it runs: its vote and its family
-//! (docs/HERD.md, Roles).
+//! What a node is to the herd, from its kind and the build it runs: its family (docs/HERD.md,
+//! Roles). Every kind Zeal runs, zebrad on any channel and Zakura, has its own peers and
+//! validation, so every node counts when Zeal says "k of n agree".
 
 use launcher_types::{
     NodeKind,
-    herd::{BuildTag, Family, Vote},
+    herd::{BuildTag, Family},
 };
-
-/// Whether a node of `kind` counts when Zeal says "k of n agree": zebrad (on any channel) and
-/// Zakura have their own peers and validation, so both count.
-pub fn vote(kind: NodeKind) -> Vote {
-    match kind {
-        NodeKind::Zebrad | NodeKind::Zakura => Vote::Witness,
-    }
-}
 
 /// The consensus code a node of `kind` runs: one family per build of its binary. A node whose
 /// binary is not hashed yet (`None`) has [`BuildTag::UNKNOWN`], so until then its kind alone
