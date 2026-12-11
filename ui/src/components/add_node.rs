@@ -348,6 +348,7 @@ pub fn AddNode(
             data_dir: chosen_dir.get_untracked(),
             program: info.program,
             autostart: true,
+            prune: false,
         };
         busy.set(true);
         error.set(None);

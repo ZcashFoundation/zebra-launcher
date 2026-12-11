@@ -492,16 +492,17 @@ counts the processes the thread spawned.
 
 **Exit classification.** Reader tasks drain stdout and stderr to EOF before an exit is
 classified (`logs::classify_exit`, then `finalize` in `supervisor/actor.rs`). The
-deterministic causes are detected from zebrad's own lines and win over the exit code
-(zebrad exits 1 for a config error and aborts with 134 for the panics, which alone say
+deterministic causes are detected from the node's own lines, read in its implementation's
+`LogDialect` (`logs::Detector`), and win over the exit code (zebrad exits 1 for a config
+error and aborts with 134 for the panics, Zakura's panics unwind with 101, which alone say
 little). `ExitClass` has these variants:
 
 | Class | Set when | Then |
 | --- | --- | --- |
-| `ConfigError` | stderr `Zebra could not load the provided configuration` | `Failed`, not retried |
-| `EosHalt` | panic `Zebra refuses to run` | `Failed`, not retried |
-| `DbLocked` | panic `Database likely already open` | `Failed`, not retried |
-| `PortInUse` | panic `... already in use` (on Windows `os error 10048` or `kind: AddrInUse`, since the OS text is localized) while opening a listener, or the check before the spawn found one of the node's ports held (`spawned: false`) | `Failed`, not retried |
+| `ConfigError` | stderr `Zebra could not load the provided configuration` (Zakura: `Zakura could not …`) | `Failed`, not retried |
+| `EosHalt` | panic `Zebra refuses to run` (Zakura: `Zakura refuses to run`) | `Failed`, not retried |
+| `DbLocked` | panic `Database likely already open` (zebrad 7.0) or `is locked by another process` (7.1 on); Zakura's `shutting down Zakura due to an error` line saying `another process holds the database lock` | `Failed`, not retried |
+| `PortInUse` | panic `... already in use` (on Windows `os error 10048` or `kind: AddrInUse`, since the OS text is localized) while opening a listener, or the `shutting down … due to an error` line saying so (ERROR from zebrad's light wallet listener, WARN from Zakura, whose QUIC listener ends this way), or the check before the spawn found one of the node's ports held (`spawned: false`; Zakura's QUIC port is probed over UDP) | `Failed`, not retried |
 | `SpawnFailed` | the process could not be started, for example because the sidecar is missing (`spawned: false`) | `Failed`, not retried |
 | `Crash` | any other exit the launcher did not ask for: non-zero code, signal or panic | `Backoff`: 1 s doubling to 60 s; `Failed{Crash}` after 5 crashes in 10 min |
 | `Clean` | exit code 0, a kill by the launcher after the grace period (`detail: "killed by the launcher"`), or a stop's `SIGTERM` that ended zebrad before it handles signals (it does from just after `Starting zebrad`); a non-zero exit or panic during a requested stop keeps its own class and is still not restarted | `Stopped` |
@@ -518,11 +519,13 @@ normally `Crash`. The log lines these depend on are pinned by fixtures captured 
 zebrad; see
 [`crates/launcher-core/tests/fixtures/README.md`](../crates/launcher-core/tests/fixtures/README.md).
 
-**Spawn environment.** `zebrad -c <the node's zebrad.toml> start`. Every inherited
-`ZEBRA_*` variable is removed with `env_remove` (never `env_clear`, which would drop
-`PATH`, `HOME`, `SystemRoot` and `LOCALAPPDATA`). `ZEBRA_TRACING__USE_COLOR=false` and
-`ZEBRA_TRACING__FORCE_USE_COLOR=false` are forced; `ZEBRA_TRACING__PROGRESS_BAR` and
-`ZEBRA_TRACING__LOG_FILE` are unset.
+**Spawn environment.** `zebrad -c <the node's zebrad.toml> start`, or `zakurad -c <the
+node's zakura.toml> start` (`impls::Impl`). Every inherited `ZEBRA_*`, `ZAKURA_*` and
+`ZEAL_*` variable, in any case, is removed with `env_remove` (never `env_clear`, which
+would drop `PATH`, `HOME`, `SystemRoot` and `LOCALAPPDATA`): Zakura reads both prefixes
+and fails on a key it does not know. `ZEBRA_TRACING__USE_COLOR=false` and
+`ZEBRA_TRACING__FORCE_USE_COLOR=false` are forced (`ZAKURA_…` for Zakura);
+`ZEBRA_TRACING__PROGRESS_BAR` and `ZEBRA_TRACING__LOG_FILE` are unset.
 
 ## Process control per OS
 
@@ -601,6 +604,9 @@ never share a port, a folder, a cookie or a peer cache (`NodeSpec::managed_keys`
 | `health.enforce_on_test_networks` | `true`, so `/ready` on Testnet says whether the node is synced too |
 | `state.cache_dir` | `<the node's data folder>/state` |
 | `zcashd_compat` | forced off (unsupported) |
+| `network.identity_dir` | Zakura only: `<the node's folder>/identity`, so nodes do not share an iroh key |
+| `network.zakura.listen_addr` | Zakura only: `0.0.0.0:<the node's QUIC port>` |
+| `state.storage_mode` | Zakura only, for a node pruned when it was added: `"pruned"`; otherwise as written |
 
 **Configuration form.** The Configure page shows every key of the bundled zebrad's
 `zebrad.toml` as a form beside the file itself (`ui/src/config_form.rs`, schema in
@@ -614,7 +620,7 @@ keys and the keys the launcher forces through environment variables are read-onl
 and the text view edit one draft; saving goes through `apply_config`, with conflict
 detection and rollback. A unit test pins the schema to the `zebrad generate`
 fixture, so a zebrad bump that adds, removes or re-defaults a key fails `cargo test -p ui`
-until the schema is updated.
+until the schema is updated. A Zakura node's `zakura.toml` is edited as text only.
 
 The managed keys are launcher-owned: the supervisor and the RPC monitor rely on them.
 `config::ensure` brings them up to date for every node at launch, before every spawn

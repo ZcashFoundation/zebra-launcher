@@ -687,7 +687,7 @@ impl Actor {
         self.run = Some(Run {
             id,
             handle,
-            detector: Detector::new(),
+            detector: Detector::new(self.config.command.imp.dialect),
             deterministic_cause: None,
             detail: None,
             stdout_eof: false,
@@ -1178,12 +1178,9 @@ impl Actor {
 }
 
 /// The first of `listeners` whose address another program holds
-/// ([`super::addr_in_use`]).
+/// ([`super::taken`]).
 fn first_taken(listeners: &[Listener]) -> Option<Listener> {
-    listeners
-        .iter()
-        .copied()
-        .find(|listener| super::addr_in_use(listener.addr))
+    listeners.iter().copied().find(super::taken)
 }
 
 async fn sleep_until_or_never(deadline: Option<Instant>) {

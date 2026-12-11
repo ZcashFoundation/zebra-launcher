@@ -13,6 +13,7 @@ pub mod firstrun;
 mod fsutil;
 pub mod gates;
 pub mod herd;
+pub mod impls;
 pub mod instance;
 pub mod log_span;
 pub mod logfile;

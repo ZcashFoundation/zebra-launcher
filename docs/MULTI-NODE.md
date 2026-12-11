@@ -1,8 +1,8 @@
 # Running several nodes
 
 > **Status: phase 1, phase 2a, three-channel sidecars and offline node docs built,
-> 2026-11-03; the rest is a proposal.** Zeal runs up to eight zebrad nodes; Zakura, the one
-> other kind, is still a design. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is
+> 2026-11-03; the rest is a proposal.** Zeal runs up to eight zebrad nodes. It knows how to
+> run Zakura, the one other kind (below), but cannot add a Zakura node yet. [ARCHITECTURE.md](ARCHITECTURE.md#nodes) describes what is
 > built, and [Built differently](#built-differently) lists where the code went another
 > way than this document.
 
@@ -56,22 +56,24 @@ A node is one supervised process and everything Zeal keeps for it:
 
 ### Kind adapter
 
-Everything that differs between implementations sits behind one adapter per kind in
-`launcher-core`, so the supervisor, the registry and the UI stay generic:
+What differs between implementations is data, not a trait: one `Impl` per kind in
+`launcher-core/src/impls.rs`, which a node's kind picks (`impls::of`), so the supervisor,
+the registry and the UI stay generic:
 
-| The adapter answers | zebrad today |
-| --- | --- |
-| Default ports per network, and which config keys or flags carry them | P2P, RPC, metrics and health: 8233/8232/9999/8080 on Mainnet, 18233/18232/9999/18080 on Testnet |
-| The command line and environment | `zebrad -c <file> start`, `ZEBRA_*` removed, colour off |
-| The managed configuration: file name, format, the keys Zeal owns | `zebrad.toml`, TOML, the managed keys in ARCHITECTURE.md |
-| How to read the node: RPC flavour, auth, metrics page | zebrad JSON-RPC with a cookie, Prometheus `/metrics` |
-| How to read its logs: line format, exit classes, milestones | `logs.rs`, `insights.rs` |
-| How to stop it | stdin close or `SIGTERM`, job termination on Windows |
-| Which UI it gets | the full dashboard, the configuration form, log analysis |
+| | zebrad | Zakura |
+| --- | --- | --- |
+| Command | `zebrad -c <node>/zebrad.toml start` | `zakurad -c <node>/zakura.toml start`; `-c` is always passed, or Zakura reads `~/.config/zebrad.toml` |
+| Environment | `ZEBRA_*`, `ZAKURA_*` and `ZEAL_*` removed, in any case; `ZEBRA_TRACING__USE_COLOR` and `…FORCE_USE_COLOR` false | the same removed (Zakura reads both prefixes and fails on a key it does not know); `ZAKURA_TRACING__USE_COLOR` and `…FORCE_USE_COLOR` false |
+| Ports | P2P, RPC, metrics and health: 8233/8232/9999/8080 on Mainnet, 18233/18232/9999/18080 on Testnet | the same, plus QUIC on UDP: 8234, 18234 on Testnet |
+| Managed keys | those in [ARCHITECTURE.md](ARCHITECTURE.md#config-protocol) | the same, plus `network.identity_dir = <node>/identity` (else nodes share one iroh key), `network.zakura.listen_addr = 0.0.0.0:<QUIC port>`, and `state.storage_mode = "pruned"` for a pruned node |
+| Logs | `zebrad::` and `zebra_` targets, "Zebra" in messages | `zakurad::` and `zakura_` targets, read as zebrad's for analysis (`canonical_target`) and shown as written; "Zakura" and "zakura" in its configuration and fatal errors |
+| Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a locked database and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101) |
+| Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
+| Pruning | not offered | chosen when the node is added, for good; keeps Zakura's minimum of 10,000 blocks of transactions |
+| Configure page | the form and the file as text | the file as text only: the form's schema is zebrad's |
 
-An adapter declares capabilities (`config_form`, `metrics`, `sync_progress`, `peers`,
-`log_analysis`) and the UI shows what a kind supports: Zakura gets the configuration file's
-text editor, not zebrad's form.
+A `launcher.json` whose Zakura node runs a bundled program breaks the list's rules, as two
+nodes with one port do, and is moved to `launcher.json.corrupt`.
 
 ## The kinds
 
@@ -123,8 +125,8 @@ A Zcash full node forked from Zebra by Valar Group and Project Tachyon
 - It reads `ZAKURA_*` and, deprecated, `ZEBRA_*` variables: Zeal removes both from its
   environment, as it removes `ZEBRA_*` for zebrad.
 - RPC and metrics are off until configured; cookie auth is on by default. P2P is 8233 or
-  18233, plus an experimental QUIC listener on 8234 that is on by default off Mainnet, which
-  port assignment has to count.
+  18233, plus a QUIC listener on 8234 (UDP) that is on by default off Mainnet: Zeal gives
+  every Zakura node a QUIC port and sets it on every network.
 - Pruning: `[state] storage_mode = "pruned"` (keeping at least 10,000 blocks of
   transactions), one way only. Pruned snapshots (about 12 GiB) and archive ones (256 GiB) are
   published with a `latest.json` and SHA-256 sums but no signature: Zeal can offer "start

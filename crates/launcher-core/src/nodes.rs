@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::ManagedKeys,
+    impls,
     paths::{NodePaths, Paths},
 };
 
@@ -78,6 +79,10 @@ pub struct NodeSpec {
     /// Who sets `network.cache_dir`.
     #[serde(default)]
     pub peer_cache: PeerCache,
+    /// Keeps only the recent blocks' transactions ([`NodeDraft::prune`]): Zakura only, set
+    /// when the node is added, for good.
+    #[serde(default)]
+    pub prune: bool,
 }
 
 fn autostart_default() -> bool {
@@ -106,15 +111,18 @@ impl NodeSpec {
             stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
             layout: NodeLayout::Launcher,
             peer_cache: PeerCache::Own,
+            prune: false,
         }
     }
 
-    /// Where the node's own files are: `zebrad.toml`, pid file, cookie, log.
+    /// Where the node's own files are: its implementation's config file, pid file, cookie,
+    /// log.
     pub fn paths(&self, launcher: &Paths) -> NodePaths {
-        match self.layout {
+        let files = match self.layout {
             NodeLayout::Launcher => launcher.launcher_node(),
             NodeLayout::Folder => launcher.node_folder(&self.id),
-        }
+        };
+        files.with_config_file(impls::of(self.kind).config_file)
     }
 
     /// The node's data folder: the one the user chose, or its layout's.
@@ -147,16 +155,14 @@ impl NodeSpec {
     }
 
     /// The `zebrad.toml` keys the launcher manages for the node: its network,
-    /// its ports, its peer cache, its cookie and its state folder. A role the
+    /// its ports, its peer cache, its cookie and its state folder, and the keys
+    /// only its implementation has ([`impls::Impl::own_keys`]). A role the
     /// node has no port for gets the network's default.
     pub fn managed_keys(&self, launcher: &Paths) -> ManagedKeys {
-        let defaults = ManagedKeys::defaults(
-            self.network,
-            &self.paths(launcher),
-            self.state_dir(launcher),
-        );
+        let files = self.paths(launcher);
+        let defaults = ManagedKeys::defaults(self.network, &files, self.state_dir(launcher));
         let loopback = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        ManagedKeys {
+        let mut keys = ManagedKeys {
             p2p_port: self.port(PortRole::P2p).unwrap_or(defaults.p2p_port),
             peer_cache_dir: self.peer_cache_dir(launcher),
             rpc_addr: self.port(PortRole::Rpc).map_or(defaults.rpc_addr, loopback),
@@ -167,7 +173,10 @@ impl NodeSpec {
                 .port(PortRole::Health)
                 .map_or(defaults.health_addr, loopback),
             ..defaults
-        }
+        };
+        let quic = self.port(PortRole::Quic);
+        impls::of(self.kind).own_keys(&mut keys, files.data_dir(), quic, self.prune);
+        keys
     }
 
     /// The node as the UI sees it.
@@ -206,11 +215,18 @@ pub enum NodeListError {
     /// A node's stop grace period is outside the bounds.
     #[error("the stop grace period of {0} must be between {min} and {max} s", min = STOP_GRACE_SECS.start(), max = STOP_GRACE_SECS.end())]
     StopGrace(NodeId),
+    /// A node runs a program of another kind: a bundled zebrad on a Zakura node.
+    #[error("the node {0} runs a program of another kind")]
+    KindMismatch(NodeId),
+    /// A port is given twice, in one node or in two.
+    #[error("the port {1} of {0} is given twice")]
+    DuplicatePort(NodeId, u16),
 }
 
 /// Checks the rules every saved node list keeps: at least one node, unique
-/// ids, at most one node in the launcher's directories, a name each, and stop
-/// grace periods within bounds.
+/// ids, at most one node in the launcher's directories, a name each, stop
+/// grace periods within bounds, programs of the node's kind, and no port
+/// given twice.
 pub fn check_list(nodes: &[NodeSpec]) -> Result<(), NodeListError> {
     if nodes.is_empty() {
         return Err(NodeListError::Empty);
@@ -224,6 +240,20 @@ pub fn check_list(nodes: &[NodeSpec]) -> Result<(), NodeListError> {
         }
         if !STOP_GRACE_SECS.contains(&node.stop_grace_secs) {
             return Err(NodeListError::StopGrace(node.id.clone()));
+        }
+        // Zeal bundles zebrad only.
+        if node.program.channel().is_some() && !node.kind.bundled() {
+            return Err(NodeListError::KindMismatch(node.id.clone()));
+        }
+        let earlier = nodes[..index].iter().flat_map(|other| &other.ports);
+        for (at, port) in node.ports.iter().enumerate() {
+            if earlier
+                .clone()
+                .chain(&node.ports[..at])
+                .any(|p| p.port == port.port)
+            {
+                return Err(NodeListError::DuplicatePort(node.id.clone(), port.port));
+            }
         }
     }
     let shared = nodes
@@ -249,6 +279,9 @@ pub enum NodeError {
     /// The kind cannot be added in this release ([`NodeKind::addable`]).
     #[error("{0} nodes come in a later release")]
     KindNotAddable(NodeKind),
+    /// Pruning was asked for a kind that cannot prune.
+    #[error("{0} nodes cannot be pruned")]
+    NotPrunable(NodeKind),
     /// The bundled channel cannot be selected with the current version pins.
     #[error("the bundled {} channel is not available", .0.as_str())]
     ProgramUnavailable(ZebradChannel),
@@ -403,8 +436,11 @@ pub fn add_missing_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) 
     let mut added = false;
     for index in 0..nodes.len() {
         let node = &nodes[index];
-        let roles = node.kind.default_ports(node.network);
-        if roles.iter().all(|port| node.port(port.role).is_some()) {
+        if impls::of(node.kind)
+            .roles
+            .iter()
+            .all(|&role| node.port(role).is_some())
+        {
             continue;
         }
         let free = assign_free_ports(node.kind, node.network, nodes, in_use);
@@ -442,6 +478,9 @@ pub fn plan_new_node(
     if !draft.kind.addable() {
         return Err(NodeError::KindNotAddable(draft.kind));
     }
+    if draft.prune && !impls::of(draft.kind).prunable {
+        return Err(NodeError::NotPrunable(draft.kind));
+    }
     check_program(&draft.program)?;
     let name = check_name(&draft.name, nodes)?;
     let has_files = |id: &NodeId| paths.node_folder(id).data_dir().exists();
@@ -470,12 +509,7 @@ pub fn plan_new_node(
     let ports = match &draft.ports {
         None => assign_free_ports(draft.kind, draft.network, nodes, in_use),
         Some(ports) => {
-            for role in draft
-                .kind
-                .default_ports(draft.network)
-                .into_iter()
-                .map(|port| port.role)
-            {
+            for &role in impls::of(draft.kind).roles {
                 if !ports.iter().any(|port| port.role == role) {
                     return Err(NodeError::MissingPort(role));
                 }
@@ -526,6 +560,7 @@ pub fn plan_new_node(
         stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
         layout: NodeLayout::Folder,
         peer_cache: PeerCache::Own,
+        prune: draft.prune,
     };
     check_data_dir(&node, nodes, paths)?;
     Ok(node)
@@ -748,6 +783,7 @@ mod tests {
             data_dir: None,
             program: NodeProgram::Bundled,
             autostart: true,
+            prune: false,
         }
     }
 
@@ -925,6 +961,13 @@ mod tests {
                 ..draft(Network::Mainnet, "Zakura")
             }),
             NodeError::KindNotAddable(NodeKind::Zakura)
+        );
+        assert_eq!(
+            refused(NodeDraft {
+                prune: true,
+                ..draft(Network::Testnet, "Pruned")
+            }),
+            NodeError::NotPrunable(NodeKind::Zebrad)
         );
         assert_eq!(refused(draft(Network::Testnet, "  ")), NodeError::NoName);
         assert_eq!(
@@ -1235,6 +1278,7 @@ mod tests {
         let second = NodeSpec {
             id: NodeId::new("zebrad-testnet").unwrap(),
             layout: NodeLayout::Folder,
+            ports: node_ports(NodeKind::Zebrad, Network::Testnet, &[9999]),
             ..NodeSpec::first(Network::Testnet)
         };
         assert_eq!(check_list(&[first.clone(), second.clone()]), Ok(()));
@@ -1264,8 +1308,37 @@ mod tests {
             ..second.clone()
         };
         assert_eq!(
-            check_list(&[first, hasty]),
-            Err(NodeListError::StopGrace(second.id))
+            check_list(&[first.clone(), hasty]),
+            Err(NodeListError::StopGrace(second.id.clone()))
         );
+
+        // Row 3 / seed 6: no port twice, in two nodes or in one, and no bundled zebrad on a
+        // Zakura node.
+        let mut clash = second.clone();
+        clash.ports[2].port = 9999;
+        assert_eq!(
+            check_list(&[first.clone(), clash.clone()]),
+            Err(NodeListError::DuplicatePort(second.id.clone(), 9999))
+        );
+        clash.ports[2].port = 18232;
+        assert_eq!(
+            check_list(&[first.clone(), clash]),
+            Err(NodeListError::DuplicatePort(second.id.clone(), 18232))
+        );
+        let zakura = NodeSpec {
+            kind: NodeKind::Zakura,
+            ..second.clone()
+        };
+        assert_eq!(
+            check_list(&[first.clone(), zakura.clone()]),
+            Err(NodeListError::KindMismatch(second.id.clone()))
+        );
+        let picked = NodeSpec {
+            program: NodeProgram::File {
+                path: "/opt/zakurad".into(),
+            },
+            ..zakura
+        };
+        assert_eq!(check_list(&[first, picked]), Ok(()));
     }
 }

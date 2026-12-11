@@ -1,7 +1,7 @@
 //! Nodes: the processes Zeal runs. Each is one implementation ([`NodeKind`]) of a Zcash full
 //! node, on one [`Network`]. See docs/MULTI-NODE.md.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -146,12 +146,16 @@ impl NodeKind {
         let testnet = network == Network::Testnet;
         let pick = |mainnet: u16, testnet_port: u16| if testnet { testnet_port } else { mainnet };
         let port = |role, port| NodePort { role, port };
-        vec![
+        let mut ports = vec![
             port(PortRole::P2p, pick(8233, 18233)),
             port(PortRole::Rpc, pick(8232, 18232)),
             port(PortRole::Metrics, 9999),
             port(PortRole::Health, pick(8080, 18080)),
-        ]
+        ];
+        if self == NodeKind::Zakura {
+            ports.push(port(PortRole::Quic, pick(8234, 18234)));
+        }
+        ports
     }
 }
 
@@ -226,6 +230,51 @@ pub fn assign_ports(wanted: &[NodePort], taken: &[u16]) -> Vec<NodePort> {
         .collect()
 }
 
+/// How an implementation names itself in its logs: the words Zeal's log detectors key on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogDialect {
+    /// Its binary, the first part of its own targets: `zebrad::signal`.
+    pub bin: &'static str,
+    /// The prefix of its libraries' targets: `zebra_state::service`.
+    pub crates: &'static str,
+    /// Its name in messages: "Zebra could not load the provided configuration".
+    pub product: &'static str,
+    /// Its name in the fatal error line: "error: zebrad fatal error: ".
+    pub fatal: &'static str,
+}
+
+impl LogDialect {
+    pub const ZEBRAD: LogDialect = LogDialect {
+        bin: "zebrad",
+        crates: "zebra",
+        product: "Zebra",
+        fatal: "zebrad",
+    };
+    pub const ZAKURA: LogDialect = LogDialect {
+        bin: "zakurad",
+        crates: "zakura",
+        product: "Zakura",
+        fatal: "zakura",
+    };
+}
+
+/// `target` as zebrad names it, so one rule reads both implementations' lines: Zakura's
+/// `zakurad::` becomes `zebrad::` and `zakura_` becomes `zebra_`. For reading lines only:
+/// they are shown as written.
+pub fn canonical_target(target: &str) -> Cow<'_, str> {
+    let (zakura, zebrad) = (LogDialect::ZAKURA, LogDialect::ZEBRAD);
+    if let Some(rest) = target
+        .strip_prefix(zakura.bin)
+        .filter(|r| r.starts_with("::"))
+    {
+        return Cow::Owned(format!("{}{rest}", zebrad.bin));
+    }
+    match target.strip_prefix(zakura.crates) {
+        Some(rest) if rest.starts_with('_') => Cow::Owned(format!("{}{rest}", zebrad.crates)),
+        _ => Cow::Borrowed(target),
+    }
+}
+
 impl fmt::Display for NodeKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
@@ -246,6 +295,8 @@ pub enum PortRole {
     Grpc,
     /// The health endpoint, whose `/ready` says whether the node is near the network's tip.
     Health,
+    /// Zakura's QUIC listener for other Zakura nodes, on UDP.
+    Quic,
 }
 
 impl PortRole {
@@ -256,6 +307,7 @@ impl PortRole {
             PortRole::Metrics => "metrics",
             PortRole::Grpc => "gRPC",
             PortRole::Health => "health",
+            PortRole::Quic => "QUIC",
         }
     }
 }
@@ -442,6 +494,10 @@ pub struct NodeDraft {
     pub program: NodeProgram,
     #[serde(default = "autostart_default")]
     pub autostart: bool,
+    /// Keep only the recent blocks' transactions: Zakura only, chosen when the node is added,
+    /// for good (a pruned database cannot become an archive again).
+    #[serde(default)]
+    pub prune: bool,
 }
 
 /// A change to a node (`update_node`): each field that is set replaces the node's.
@@ -536,14 +592,14 @@ mod tests {
         let numbers: Vec<u16> = second.iter().map(|port| port.port).collect();
         // The P2P port skips Testnet's default, 18233, which a Testnet primary listener may
         // still want; the RPC port may take 18232.
-        assert_eq!(numbers, [28233, 18232, 19999, 18080]);
+        assert_eq!(numbers, [28233, 18232, 19999, 18080, 8234]);
         // A Testnet zebrad already holds 18233 and 18232: the next step is 28233.
         let third = assign_ports(
             &NodeKind::Zakura.default_ports(Network::Mainnet),
             &[8233, 8232, 18233, 18232],
         );
         let numbers: Vec<u16> = third.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [28233, 28232, 9999, 8080]);
+        assert_eq!(numbers, [28233, 28232, 9999, 8080, 8234]);
         // A fourth Mainnet node goes on to 38233.
         let fourth = assign_ports(
             &NodeKind::Zebrad.default_ports(Network::Mainnet),

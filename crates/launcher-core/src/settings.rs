@@ -493,7 +493,7 @@ fn corrupt_path(path: &std::path::Path) -> PathBuf {
 mod tests {
     use std::time::Duration;
 
-    use launcher_types::{NodeKind, UpdateMode};
+    use launcher_types::{NodeKind, UpdateMode, node_ports};
     use tokio::time::timeout;
 
     use super::*;
@@ -815,6 +815,11 @@ mod tests {
             id: launcher_types::NodeId::new("zebrad-mainnet-2").expect("id"),
             name: "Zebra · Mainnet 2".into(),
             layout: NodeLayout::Folder,
+            ports: node_ports(
+                NodeKind::Zebrad,
+                Network::Mainnet,
+                &[8233, 8232, 9999, 8080],
+            ),
             ..NodeSpec::first(Network::Mainnet)
         };
         let mut json: serde_json::Value =
@@ -850,6 +855,7 @@ mod tests {
         nodes.push(NodeSpec {
             id: launcher_types::NodeId::new("zebrad-testnet").expect("id"),
             layout: NodeLayout::Folder,
+            ports: node_ports(NodeKind::Zebrad, Network::Testnet, &[9999]),
             ..NodeSpec::first(Network::Testnet)
         });
         timeout(T, store.save_nodes(nodes.clone()))
@@ -921,6 +927,24 @@ mod tests {
             store.nodes()[0].network,
             Network::Testnet,
             "the rest is kept"
+        );
+    }
+
+    /// Row 3 / seed 6: a Zakura node whose program is the bundled zebrad loaded, and ran
+    /// zebrad under Zakura's name. It breaks a rule, so the file counts as corrupt.
+    #[tokio::test]
+    async fn a_zakura_node_with_a_bundled_program_is_refused_at_load() {
+        let (_dir, paths) = paths();
+        let mut node = serde_json::to_value(NodeSpec::first(Network::Mainnet)).expect("json");
+        node["kind"] = serde_json::json!("zakura");
+        node["id"] = serde_json::json!("zakura-mainnet");
+        let zakura = serde_json::json!({ "schema_version": 3, "nodes": [node] }).to_string();
+        version_2_install(&paths, &zakura, None);
+        let store = SettingsStore::open(&paths).expect("open");
+        assert_eq!(store.nodes(), [NodeSpec::first(Network::Mainnet)]);
+        assert_eq!(
+            fs::read_to_string(corrupt_path(&paths.settings_file())).expect("backup"),
+            zakura
         );
     }
 

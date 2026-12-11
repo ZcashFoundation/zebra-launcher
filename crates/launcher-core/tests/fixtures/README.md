@@ -38,3 +38,14 @@ release's `SHA256SUMS` by hand, without the cosign signature) on Linux,
 
 Re-capture when the pinned zebrad changes log wording; the parser tests pin
 the exact lines the supervisor relies on.
+
+Written by hand, not captured, from the metric names in the Zakura source
+(`zakura-src-main`: `zakura-state/src/service/finalized_state/disk_db.rs`,
+`zakura-network/src/protocol/external/codec.rs`, `zakura-quic/src/driver/connection.rs`),
+in the exporter's format of the zebrad page above:
+
+- `zakura-metrics.txt`: a Zakura page's `zakura_state_rocksdb_*` gauges, its TCP
+  `zcash_net_{in,out}_bytes_total` and its QUIC `zakura_quic_bytes_{received,sent}`
+  counters, with a few families Zeal keeps from zebrad's page. `fake-zebrad` serves it
+  with `FAKE_ZEBRAD_IMPL=zakura`. Replace it with a captured page once a Zakura node runs
+  in Zeal.

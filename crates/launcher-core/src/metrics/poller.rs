@@ -4,7 +4,8 @@
 //! The poller follows the supervisor's `watch<Status>` like the RPC monitor
 //! ([`crate::monitor`]): while the phase is [`Phase::Running`] and a metrics
 //! address is known, it reads the page every interval and publishes the parsed
-//! snapshot, reduced to the families in [`KEPT_FAMILIES`]; otherwise it
+//! snapshot, its families named as zebrad names them ([`Impl::metric_renames`])
+//! and reduced to those in [`KEPT_FAMILIES`]; otherwise it
 //! publishes `None`. [`FAILURE_LIMIT`] consecutive
 //! failed reads also publish `None`, with one warning in the launcher log,
 //! until a read succeeds again. Each read is added to the node's request
@@ -20,11 +21,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES};
+use launcher_types::{
+    MetricFamily, MetricSample, MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES,
+};
 use tokio::sync::watch;
 
 use super::{ParseError, parse};
-use crate::log_span::LogSpan;
+use crate::{impls::Impl, log_span::LogSpan};
 
 /// How long one read may take. zebrad answers from memory, on loopback.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -45,18 +48,20 @@ pub enum MetricsError {
     Parse(#[from] ParseError),
 }
 
-/// Starts the polling task, which reads the page every `interval` while zebrad runs, logging in
-/// `span` and adding each read to `requests`. A node's runtime gives the node's spec, so the
-/// lines of a renamed node name its new id, and the node's request counter, which its RPC
-/// clients add to as well. Must be called inside a Tokio runtime.
+/// Starts the polling task, which reads the page of a node of `imp` every `interval` while it
+/// runs, logging in `span` and adding each read to `requests`. A node's runtime gives the
+/// node's spec, so the lines of a renamed node name its new id, and the node's request
+/// counter, which its RPC clients add to as well. Must be called inside a Tokio runtime.
 pub fn spawn(
     status: watch::Receiver<Status>,
     interval: Duration,
     span: LogSpan,
     requests: Arc<AtomicU64>,
+    imp: &'static Impl,
 ) -> watch::Receiver<Option<MetricsSnapshot>> {
     let (tx, rx) = watch::channel(None);
-    tokio::spawn(span.here().instrument(run(status, interval, tx, requests)));
+    let task = run(status, interval, tx, requests, imp.metric_renames);
+    tokio::spawn(span.here().instrument(task));
     rx
 }
 
@@ -71,12 +76,14 @@ pub fn client() -> reqwest::Client {
         .expect(crate::rpc::BUILDS)
 }
 
-/// Reads and parses `http://<addr>/metrics` once, and keeps only the families
-/// in [`KEPT_FAMILIES`]: about 1 KB of the page's 17 KB as JSON, which every
-/// tick to the UI carries.
+/// Reads and parses `http://<addr>/metrics` once, renames its families with
+/// `renames` ([`Impl::metric_renames`]) and keeps only those in
+/// [`KEPT_FAMILIES`]: about 1 KB of the page's 17 KB as JSON, which every tick
+/// to the UI carries.
 pub async fn fetch(
     client: &reqwest::Client,
     addr: SocketAddr,
+    renames: &[(&str, &str)],
 ) -> Result<MetricsSnapshot, MetricsError> {
     let response = client.get(format!("http://{addr}/metrics")).send().await?;
     let status = response.status();
@@ -85,10 +92,47 @@ pub async fn fetch(
     }
     let text = response.text().await?;
     let mut snapshot = parse(&text, SystemTime::now())?;
-    snapshot
-        .families
-        .retain(|family| KEPT_FAMILIES.contains(&family.name.as_str()));
+    let mut kept: Vec<MetricFamily> = Vec::new();
+    for mut family in snapshot.families {
+        if let Some(name) = renamed(&family.name, renames) {
+            family.name = name;
+            for sample in &mut family.samples {
+                if let Some(name) = renamed(&sample.name, renames) {
+                    sample.name = name;
+                }
+            }
+        }
+        if !KEPT_FAMILIES.contains(&family.name.as_str()) {
+            continue;
+        }
+        match kept.iter_mut().find(|other| other.name == family.name) {
+            // One sample with the sum, which the dashboard reads as the family's value.
+            Some(other) => {
+                let sum = other.total().unwrap_or(0.0) + family.total().unwrap_or(0.0);
+                let name = other.name.clone();
+                other.samples = vec![MetricSample {
+                    name,
+                    labels: Vec::new(),
+                    value: sum,
+                }];
+            }
+            None => kept.push(family),
+        }
+    }
+    snapshot.families = kept;
     Ok(snapshot)
+}
+
+/// `name` renamed by the first of `renames` that applies: a `from` ending in `_` to every
+/// name it starts, any other to the one name it is.
+fn renamed(name: &str, renames: &[(&str, &str)]) -> Option<String> {
+    renames.iter().find_map(|&(from, to)| {
+        if from.ends_with('_') {
+            name.strip_prefix(from).map(|rest| format!("{to}{rest}"))
+        } else {
+            (name == from).then(|| to.to_owned())
+        }
+    })
 }
 
 /// The polling task.
@@ -97,6 +141,7 @@ async fn run(
     interval: Duration,
     tx: watch::Sender<Option<MetricsSnapshot>>,
     requests: Arc<AtomicU64>,
+    renames: &'static [(&'static str, &'static str)],
 ) {
     let client = client();
     let mut failures = 0u32;
@@ -119,7 +164,7 @@ async fn run(
         };
 
         requests.fetch_add(1, Ordering::Relaxed);
-        let result = fetch(&client, addr).await;
+        let result = fetch(&client, addr, renames).await;
         // A status change during the read makes the result stale: re-evaluate.
         if !status.has_changed().unwrap_or(true) {
             match result {
@@ -167,7 +212,13 @@ mod tests {
     async fn nothing_is_polled_until_running_with_an_address() {
         let (status_tx, status_rx) = watch::channel(Status::default());
         let ten_ms = Duration::from_millis(10);
-        let mut metrics = spawn(status_rx, ten_ms, LogSpan::Current, Arc::default());
+        let mut metrics = spawn(
+            status_rx,
+            ten_ms,
+            LogSpan::Current,
+            Arc::default(),
+            &crate::impls::ZEBRAD,
+        );
         assert_eq!(*metrics.borrow(), None);
 
         // Starting with the address known, then Running without it: still nothing.
@@ -202,7 +253,13 @@ mod tests {
             ..Status::default()
         });
         let ten_ms = Duration::from_millis(10);
-        let metrics = spawn(status_rx, ten_ms, LogSpan::Current, Arc::default());
+        let metrics = spawn(
+            status_rx,
+            ten_ms,
+            LogSpan::Current,
+            Arc::default(),
+            &crate::impls::ZEBRAD,
+        );
         // Well past FAILURE_LIMIT reads.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!metrics.has_changed().expect("the poller is alive"));
@@ -236,9 +293,9 @@ mod tests {
             }
         });
         let client = client();
-        let err = fetch(&client, addr).await.expect_err("404");
+        let err = fetch(&client, addr, &[]).await.expect_err("404");
         assert!(matches!(err, MetricsError::Status(404)), "{err}");
-        let err = fetch(&client, addr).await.expect_err("html");
+        let err = fetch(&client, addr, &[]).await.expect_err("html");
         assert!(matches!(err, MetricsError::Parse(_)), "{err}");
         assert!(err.to_string().starts_with("metrics line 1: "), "{err}");
     }

@@ -4,6 +4,7 @@
 use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
 
 use launcher_core::{
+    impls::{self, Impl},
     log_span::LogSpan,
     metrics::poller::{self, FAILURE_LIMIT},
     supervisor::Listener,
@@ -64,6 +65,7 @@ async fn a_snapshot_appears_while_running_and_clears_on_stop() {
         Duration::from_millis(200),
         LogSpan::Current,
         Arc::default(),
+        &impls::ZEBRAD,
     );
     assert_eq!(*metrics.borrow(), None);
 
@@ -106,7 +108,8 @@ struct Fake {
     _dir: tempfile::TempDir,
 }
 
-async fn spawn_fake() -> Fake {
+/// fake-zebrad started by hand as `imp`, serving its metrics page.
+async fn spawn_fake(imp: &Impl) -> Fake {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = dir.path().join("zebrad.toml");
     std::fs::write(&config, METRICS_CONFIG).expect("write config");
@@ -115,6 +118,7 @@ async fn spawn_fake() -> Fake {
         .arg(&config)
         .arg("start")
         .env("FAKE_ZEBRAD_HEARTBEAT_MS", "60000")
+        .env("FAKE_ZEBRAD_IMPL", imp.kind.slug())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -149,14 +153,20 @@ async fn spawn_fake() -> Fake {
 /// withdraw it.
 #[tokio::test]
 async fn the_snapshot_holds_only_the_kept_families_until_reads_fail() {
-    let mut fake = spawn_fake().await;
+    let mut fake = spawn_fake(&impls::ZEBRAD).await;
     let (status_tx, status_rx) = watch::channel(Status {
         phase: Phase::Running,
         metrics_addr: Some(fake.metrics_addr),
         ..Status::default()
     });
     let interval = Duration::from_millis(100);
-    let mut metrics = poller::spawn(status_rx, interval, LogSpan::Current, Arc::default());
+    let mut metrics = poller::spawn(
+        status_rx,
+        interval,
+        LogSpan::Current,
+        Arc::default(),
+        &impls::ZEBRAD,
+    );
     let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
         .await
         .expect("some");
@@ -203,4 +213,39 @@ async fn the_snapshot_holds_only_the_kept_families_until_reads_fail() {
         started.elapsed()
     );
     drop(status_tx);
+}
+
+/// Seed 13: Zakura names its database families `zakura_state_rocksdb_*`, so a Zakura node's
+/// database size, memory and cache were empty, and its QUIC traffic was in neither network
+/// total. They read as zebrad's, the QUIC bytes added to the TCP ones.
+#[tokio::test]
+async fn a_zakura_page_reads_as_zebrads_with_its_quic_bytes() {
+    let fake = spawn_fake(&impls::ZAKURA).await;
+    let (_status_tx, status_rx) = watch::channel(Status {
+        phase: Phase::Running,
+        metrics_addr: Some(fake.metrics_addr),
+        ..Status::default()
+    });
+    let interval = Duration::from_millis(100);
+    let mut metrics = poller::spawn(
+        status_rx,
+        interval,
+        LogSpan::Current,
+        Arc::default(),
+        &impls::ZAKURA,
+    );
+    let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
+        .await
+        .expect("some");
+    assert_eq!(snapshot.gauge(names::DISK_BYTES), Some(1_048_576.0));
+    assert_eq!(snapshot.gauge(names::MEMORY_BYTES), Some(61_440.0));
+    assert_eq!(snapshot.gauge(names::BLOCK_CACHE_BYTES), Some(87.0));
+    // TCP plus QUIC, as the dashboard and the history read them.
+    for (name, bytes) in [
+        (names::NET_IN_BYTES, 6_000.0),
+        (names::NET_OUT_BYTES, 2_400.0),
+    ] {
+        assert_eq!(snapshot.counter(name), Some(bytes), "{name}");
+        assert_eq!(snapshot.total(name), Some(bytes), "{name}");
+    }
 }

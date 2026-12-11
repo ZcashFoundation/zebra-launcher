@@ -10,7 +10,9 @@
 //! `network.listen_addr`, `network.cache_dir`, `rpc.listen_addr`,
 //! `rpc.enable_cookie_auth`, `rpc.cookie_dir`, `metrics.endpoint_addr`,
 //! `health.listen_addr`, `health.enforce_on_test_networks` and
-//! `state.cache_dir`) are launcher-owned: the supervisor and the RPC monitor
+//! `state.cache_dir`, and Zakura's `network.identity_dir`,
+//! `network.zakura.listen_addr` and, when pruned, `state.storage_mode`) are
+//! launcher-owned: the supervisor and the RPC monitor
 //! rely on their values, and two nodes must not share a port, a cookie, a
 //! state folder or a peer cache. [`ensure`] rewrites them before every spawn
 //! of zebrad, crash restarts included, and [`begin_apply_with_managed`]
@@ -39,7 +41,7 @@ use std::{
 
 pub use launcher_types::ConfigDocument;
 use launcher_types::Network;
-use toml_edit::{DocumentMut, Item, Table, Value};
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value};
 
 use crate::{fsutil, paths::NodePaths};
 
@@ -97,6 +99,13 @@ pub struct ManagedKeys {
     pub cookie_dir: PathBuf,
     /// `state.cache_dir`, where the chain state lives.
     pub state_dir: PathBuf,
+    /// Zakura's `network.identity_dir`, where it keeps its iroh key; `None` for zebrad.
+    pub identity_dir: Option<PathBuf>,
+    /// Zakura's `network.zakura.listen_addr`, its QUIC listener; `None` for zebrad.
+    pub quic_addr: Option<SocketAddr>,
+    /// `state.storage_mode = "pruned"` for a pruned Zakura node; otherwise the key stays as
+    /// written.
+    pub pruned: bool,
 }
 
 impl ManagedKeys {
@@ -120,12 +129,16 @@ impl ManagedKeys {
             health_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, health_port)),
             cookie_dir: paths.rpc_cookie_dir(),
             state_dir: state_dir.into(),
+            identity_dir: None,
+            quic_addr: None,
+            pruned: false,
         }
     }
 
-    /// The `(section, key, value)` triples, in file order.
-    fn entries(&self) -> Result<[(&'static str, &'static str, Value); 8], ConfigError> {
-        Ok([
+    /// The `(section, key, value)` triples, in file order; a section may be dotted
+    /// (`network.zakura`).
+    fn entries(&self) -> Result<Vec<(&'static str, &'static str, Value)>, ConfigError> {
+        let mut entries = vec![
             ("network", "network", Value::from(self.network.as_str())),
             ("rpc", "listen_addr", Value::from(self.rpc_addr.to_string())),
             ("rpc", "enable_cookie_auth", Value::from(true)),
@@ -150,7 +163,22 @@ impl ManagedKeys {
                 "cache_dir",
                 Value::from(path_str("state.cache_dir", &self.state_dir)?),
             ),
-        ])
+        ];
+        if let Some(dir) = &self.identity_dir {
+            let dir = path_str("network.identity_dir", dir)?;
+            entries.push(("network", "identity_dir", Value::from(dir)));
+        }
+        if let Some(addr) = self.quic_addr {
+            entries.push((
+                "network.zakura",
+                "listen_addr",
+                Value::from(addr.to_string()),
+            ));
+        }
+        if self.pruned {
+            entries.push(("state", "storage_mode", Value::from("pruned")));
+        }
+        Ok(entries)
     }
 }
 
@@ -397,21 +425,24 @@ pub fn read_peer_cache(paths: &NodePaths) -> Result<PeerCacheKey, ConfigError> {
     })
 }
 
-/// Sets `section.key` to `new`, keeping the existing key's comments.
+/// Sets `section.key` to `new`, keeping the existing key's comments; a dotted `section` is a
+/// table in a table (`network.zakura`).
 fn set_key(
     doc: &mut DocumentMut,
     section: &str,
     key: &str,
     new: Value,
 ) -> Result<bool, ConfigError> {
-    let root = doc.as_table_mut();
-    if !root.contains_key(section) {
-        root.insert(section, Item::Table(Table::new()));
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    for name in section.split('.') {
+        if !table.contains_key(name) {
+            table.insert(name, Item::Table(Table::new()));
+        }
+        table = table
+            .get_mut(name)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| ConfigError::NotATable(section.to_string()))?;
     }
-    let table = root
-        .get_mut(section)
-        .and_then(Item::as_table_like_mut)
-        .ok_or_else(|| ConfigError::NotATable(section.to_string()))?;
     match table.get_mut(key) {
         Some(Item::Value(old)) => {
             if same_value(old, &new) {
@@ -831,6 +862,50 @@ cache_dir = \"/chain/state\"
         assert_eq!(text, expected);
         validate(&text).expect("the managed file passes validation");
         assert_eq!(files(paths.config_dir()), ["zebrad.toml"]);
+    }
+
+    /// Zakura's own keys, one in a dotted section (`network.zakura`), are written, left alone
+    /// once right, and put back after an edit, which keeps the user's key and comment beside
+    /// them, whether the section is a table or dotted keys in `[network]`.
+    #[test]
+    fn zakuras_dotted_section_keys_round_trip_through_ensure() {
+        let (_dir, paths, keys) = setup();
+        let keys = ManagedKeys {
+            identity_dir: Some("/node/identity".into()),
+            quic_addr: Some("0.0.0.0:8234".parse().expect("an address")),
+            pruned: true,
+            ..keys
+        };
+        assert!(ensure(&paths, &keys).expect("ensure"), "written");
+        let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+        for written in [
+            "identity_dir = \"/node/identity\"",
+            "[network.zakura]\nlisten_addr = \"0.0.0.0:8234\"",
+            "storage_mode = \"pruned\"",
+        ] {
+            assert!(text.contains(written), "{written:?} missing from:\n{text}");
+        }
+        assert!(!ensure(&paths, &keys).expect("ensure"), "already right");
+
+        let table = text.replace(
+            "listen_addr = \"0.0.0.0:8234\"",
+            "# mine\nlisten_addr = \"0.0.0.0:9\"\nbootstrap_peers = []",
+        );
+        let dotted = "[network]\nzakura.listen_addr = \"0.0.0.0:9\"\nzakura.bootstrap_peers = []\n";
+        for edited in [table.as_str(), dotted] {
+            fs::write(paths.zebrad_config(), edited).expect("edit");
+            assert!(ensure(&paths, &keys).expect("ensure"), "{edited}");
+            let text = fs::read_to_string(paths.zebrad_config()).expect("read");
+            let doc: DocumentMut = text.parse().expect("TOML");
+            let zakura = &doc["network"]["zakura"];
+            assert_eq!(
+                zakura["listen_addr"].as_str(),
+                Some("0.0.0.0:8234"),
+                "{text}"
+            );
+            assert!(zakura["bootstrap_peers"].is_array(), "{text}");
+            assert_eq!(text.contains("# mine\n"), edited == table, "{text}");
+        }
     }
 
     #[test]

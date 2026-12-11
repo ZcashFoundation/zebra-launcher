@@ -169,19 +169,20 @@ pub fn resolve_program(
 }
 
 /// Where zebrad listens on `port` for `role`, for a check that binds it:
-/// every address for P2P, loopback for the rest.
+/// every address for P2P and QUIC, loopback for the rest.
 pub fn listen_addr(role: PortRole, port: u16) -> SocketAddr {
     let ip = match role {
-        PortRole::P2p => Ipv4Addr::UNSPECIFIED,
+        PortRole::P2p | PortRole::Quic => Ipv4Addr::UNSPECIFIED,
         _ => Ipv4Addr::LOCALHOST,
     };
     SocketAddr::from((ip, port))
 }
 
 /// Whether another program holds `port`: binding [`listen_addr`] fails with
-/// `AddrInUse` ([`supervisor::addr_in_use`], which never listens).
+/// `AddrInUse` ([`supervisor::taken`], which never listens).
 pub fn port_in_use(role: PortRole, port: u16) -> bool {
-    supervisor::addr_in_use(listen_addr(role, port))
+    let addr = listen_addr(role, port);
+    supervisor::taken(&Listener { role, addr })
 }
 
 /// The addresses a node's supervisor checks before every start.

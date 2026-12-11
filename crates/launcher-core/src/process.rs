@@ -33,6 +33,8 @@ use tokio::{
     sync::oneshot,
 };
 
+use crate::impls::{Impl, ZEBRAD};
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -158,9 +160,12 @@ pub struct ZebradCommand {
     pub config: PathBuf,
     /// Extra arguments after `start`.
     pub extra_args: Vec<OsString>,
-    /// Extra environment variables. Inherited `ZEBRA_*` variables are removed
-    /// first, so the launcher's config is not silently overridden.
+    /// Extra environment variables, set after the implementation's own. Inherited `ZEBRA_*`,
+    /// `ZAKURA_*` and `ZEAL_*` variables are removed first ([`Impl::scrub_env`]), so the
+    /// launcher's config is not silently overridden.
     pub env: Vec<(OsString, OsString)>,
+    /// The implementation it runs: its environment, and how its lines are read.
+    pub imp: &'static Impl,
     /// Pass [`SHUTDOWN_ON_STDIN_CLOSE_ARG`] and keep a pipe to zebrad's stdin,
     /// so dropping the pipe is a graceful stop on every platform, also when
     /// the launcher dies. Needs a zebrad that understands the flag.
@@ -177,7 +182,7 @@ pub struct ZebradCommand {
 }
 
 impl ZebradCommand {
-    /// `binary -c config start`, with the stdin-close mode off and the Windows
+    /// `binary -c config start` as zebrad, with the stdin-close mode off and the Windows
     /// kill-on-exit job limit on.
     pub fn new(binary: impl Into<PathBuf>, config: impl Into<PathBuf>) -> Self {
         Self {
@@ -185,6 +190,7 @@ impl ZebradCommand {
             config: config.into(),
             extra_args: Vec::new(),
             env: Vec::new(),
+            imp: &ZEBRAD,
             shutdown_on_stdin_close: false,
             kill_on_launcher_exit: true,
         }
@@ -391,13 +397,14 @@ impl Spawner {
     }
 }
 
-/// Whether `key` is a variable zebrad's config loader reads. The loader
-/// lowercases keys and Windows variable names ignore case, so `zebra_` and
-/// `Zebra_` count too.
-fn is_zebra_env_var(key: &std::ffi::OsStr) -> bool {
-    key.as_encoded_bytes()
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ZEBRA_"))
+/// Whether `key` starts with one of `prefixes`, ignoring ASCII case: Windows variable names
+/// ignore case, so `zebra_` and `Zebra_` count too.
+fn is_scrubbed(key: &std::ffi::OsStr, prefixes: &[&str]) -> bool {
+    let key = key.as_encoded_bytes();
+    prefixes.iter().any(|prefix| {
+        key.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
 }
 
 /// Spawns on the calling thread. See the module docs for why that matters.
@@ -416,12 +423,11 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
     }
     cmd.args(&command.extra_args);
     for (key, _) in std::env::vars_os() {
-        if is_zebra_env_var(&key) {
+        if is_scrubbed(&key, command.imp.scrub_env) {
             cmd.env_remove(key);
         }
     }
-    cmd.env("ZEBRA_TRACING__USE_COLOR", "false");
-    cmd.env("ZEBRA_TRACING__FORCE_USE_COLOR", "false");
+    cmd.envs(command.imp.set_env.iter().copied());
     cmd.envs(
         command
             .env
@@ -481,7 +487,7 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{Launched, ZebradCommand, is_zebra_env_var, launched_here};
+    use super::{Launched, ZebradCommand, is_scrubbed, launched_here};
 
     /// The spawner counts the processes its thread spawned, for every clone, and not a
     /// spawn that failed.
@@ -537,18 +543,25 @@ mod tests {
         assert!(command.stop_is_graceful());
     }
 
+    /// Zakura reads `ZAKURA_*` as well as `ZEBRA_*`, and fails on a key it does not know:
+    /// both prefixes, and Zeal's own, are removed in any case, for either implementation.
     #[test]
-    fn zebra_env_vars_match_in_any_case() {
-        for key in [
-            "ZEBRA_NETWORK__NETWORK",
-            "zebra_rpc__listen_addr",
-            "Zebra_X",
-            "ZEBRA_",
-        ] {
-            assert!(is_zebra_env_var(OsStr::new(key)), "{key}");
-        }
-        for key in ["ZEBRA", "ZEBRAD_X", "PATH", "MY_ZEBRA_X", ""] {
-            assert!(!is_zebra_env_var(OsStr::new(key)), "{key}");
+    fn both_prefixes_and_zeals_are_removed_in_any_case() {
+        for imp in [&crate::impls::ZEBRAD, &crate::impls::ZAKURA] {
+            for key in [
+                "ZEBRA_NETWORK__NETWORK",
+                "zebra_rpc__listen_addr",
+                "Zebra_X",
+                "ZEBRA_",
+                "ZAKURA_X",
+                "zakura_network__network",
+                "Zeal_Footprint_Secs",
+            ] {
+                assert!(is_scrubbed(OsStr::new(key), imp.scrub_env), "{key}");
+            }
+            for key in ["ZEBRA", "ZEBRAD_X", "ZAKURAD_X", "PATH", "MY_ZAKURA_X", ""] {
+                assert!(!is_scrubbed(OsStr::new(key), imp.scrub_env), "{key}");
+            }
         }
     }
 

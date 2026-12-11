@@ -475,6 +475,7 @@ async fn add(
         data_dir: None,
         program: NodeProgram::Bundled,
         autostart: false,
+        prune: false,
     };
     within_limit(CALL_LIMIT, "adding a node", registry.add(draft))
         .await

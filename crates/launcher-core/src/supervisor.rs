@@ -191,6 +191,18 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
     matches!(socket.bind(addr), Err(err) if err.kind() == io::ErrorKind::AddrInUse)
 }
 
+/// Whether another socket holds `listener`'s address: [`addr_in_use`] for a TCP
+/// listener, a UDP bind for Zakura's QUIC one.
+pub fn taken(listener: &Listener) -> bool {
+    match listener.role {
+        PortRole::Quic => matches!(
+            std::net::UdpSocket::bind(listener.addr),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse
+        ),
+        _ => addr_in_use(listener.addr),
+    }
+}
+
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
     /// task shutdown timeout is 20 s), [`START_REPLY_WAIT`], 2,000 lines of history, the default

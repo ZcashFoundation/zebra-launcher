@@ -94,6 +94,7 @@ fn configure_fake(
         supervisor.command.env = vec![
             ("FAKE_ZEBRAD_MODE".into(), mode(spec).into()),
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "50".into()),
+            ("FAKE_ZEBRAD_IMPL".into(), spec.kind.slug().into()),
         ];
         supervisor.stop_grace = Duration::from_secs(3);
         supervisor.exit_drain = Duration::from_millis(500);
@@ -161,6 +162,7 @@ fn draft(network: Network, name: &str) -> NodeDraft {
         data_dir: None,
         program: NodeProgram::Bundled,
         autostart: true,
+        prune: false,
     }
 }
 
@@ -1388,6 +1390,54 @@ async fn a_release_not_downloaded_fails_its_start_before_anything_runs() {
         exit.detail.as_deref(),
         Some("release not downloaded: Linux downloads come later")
     );
+    within(registry.shutdown()).await;
+}
+
+/// Row 3 / seed 6: a node's kind is honoured. A Zakura node runs its picked file with
+/// `-c <node>/zakura.toml`, where every node ran with `zebrad.toml` as zebrad.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zakura_node_runs_its_picked_file_with_its_own_config_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let zakura = NodeSpec {
+        id: id("zakura-mainnet"),
+        name: "Zakura · Mainnet".into(),
+        kind: NodeKind::Zakura,
+        program: NodeProgram::File {
+            path: fake_zebrad().display().to_string(),
+        },
+        ports: zebrad_ports(),
+        layout: NodeLayout::Folder,
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![zakura]))
+        .await
+        .expect("the node list");
+    let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
+        registry::resolve_program(spec, |_| "/nonexistent/bundled-zebrad".into())
+    });
+    let config = configure_fake(config, nothing_in_use, |_| "ok");
+    let registry = registry::spawn(config, settings).expect("Zeal opens");
+    let node = registry.first().expect("the node");
+
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("the picked file runs");
+    assert_eq!(node.supervisor.status().phase, Phase::Running);
+    let config_file = paths
+        .node_folder(&id("zakura-mainnet"))
+        .data_dir()
+        .join("zakura.toml");
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("history");
+    let used = format!(
+        "Using config file at: {:?}",
+        config_file.display().to_string()
+    );
+    assert!(contains(&history, &used), "{:#?}", messages(&history));
     within(registry.shutdown()).await;
 }
 

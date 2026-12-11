@@ -11,7 +11,7 @@ use std::{
 };
 
 use launcher_core::{
-    clock,
+    clock, impls,
     logfile::RotatingLogConfig,
     logs::Detector,
     pidfile,
@@ -20,7 +20,9 @@ use launcher_core::{
         self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError, SupervisorHandle,
     },
 };
-use launcher_types::{ExitClass, LogCounts, LogEvent, LogLevel, LogStream, Phase, PortRole};
+use launcher_types::{
+    ExitClass, LogCounts, LogDialect, LogEvent, LogLevel, LogStream, Phase, PortRole,
+};
 use tokio::time::timeout;
 
 #[path = "support/helpers.rs"]
@@ -69,6 +71,15 @@ fn fixture_with(mode: &str, rpc_keys: &str) -> Fixture {
         rpc,
         cookie_file: cookie_dir.join(".cookie"),
     }
+}
+
+/// [`fixture`] as Zakura: fake-zebrad plays it, and the supervisor runs it as Zakura.
+fn zakura_fixture(mode: &str) -> Fixture {
+    let mut fx = fixture(mode);
+    fx.config.command.imp = &impls::ZAKURA;
+    let zakura = ("FAKE_ZEBRAD_IMPL".into(), "zakura".into());
+    fx.config.command.env.push(zakura);
+    fx
 }
 
 async fn wait_phase(
@@ -186,6 +197,70 @@ async fn a_node_logging_only_warnings_reaches_running() {
         messages(&history)
     );
     within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// Seed 8: Zakura logs under `zakurad::` and `zakura_` targets and says "Zakura" where zebrad
+/// says "Zebra"; it ends a locked database or a QUIC port in use with a WARN line where zebrad
+/// panics, and its panics exit 101. A Zakura node reaches Running through its RPC, stops
+/// cleanly, and each failure is classified, a stray `ZAKURA_*` variable its loader refuses
+/// included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zakura_node_runs_stops_and_is_classified() {
+    let fx = zakura_fixture("ok");
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    assert_eq!(handle.status().phase, Phase::Running);
+    within(handle.stop()).await.expect("stop");
+    let exit = handle.status().last_exit.expect("exit recorded");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    within(handle.shutdown()).await.expect("shutdown");
+
+    let cases = [
+        (
+            "db-locked",
+            None,
+            ExitClass::DbLocked,
+            1,
+            "holds the database lock",
+        ),
+        (
+            "quic-in-use",
+            None,
+            ExitClass::PortInUse,
+            1,
+            "Address already in use",
+        ),
+        ("panic", None, ExitClass::Crash, 101, "simulated panic"),
+        (
+            "ok",
+            Some("zakura_x"),
+            ExitClass::ConfigError,
+            1,
+            "`ZAKURA_X`",
+        ),
+    ];
+    for (mode, stray, class, code, detail) in cases {
+        let mut fx = zakura_fixture(mode);
+        if let Some(stray) = stray {
+            // Set by the command itself, so not removed as an inherited one would be.
+            fx.config.command.env.push((stray.into(), "1".into()));
+        }
+        let handle = fx.spawn();
+        let err = within(handle.start())
+            .await
+            .expect_err("it exits before its RPC opens");
+        let SupervisorError::ExitedDuringStart(info) = err else {
+            panic!("{mode}: {err}");
+        };
+        assert_eq!(
+            (info.class, info.code),
+            (class, Some(code)),
+            "{mode}: {info:?}"
+        );
+        let text = info.detail.as_deref().unwrap_or_default();
+        assert!(text.contains(detail), "{mode}: {info:?}");
+        within(handle.shutdown()).await.expect("shutdown");
+    }
 }
 
 /// Only the current run's Ready makes it Running: one from an earlier run, sent before a
@@ -943,7 +1018,7 @@ async fn an_end_of_support_warning_keeps_zebrad_running() {
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
     within(handle.start()).await.expect("start");
     // The warning is detected as `EosWarn` from the heartbeat lines.
-    let mut detector = Detector::new();
+    let mut detector = Detector::new(LogDialect::ZEBRAD);
     loop {
         let line = within(sub.live.recv()).await.expect("live line");
         if let Some(LogEvent::EosWarn { message }) = detector.detect(&line) {

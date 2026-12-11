@@ -16,7 +16,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{LogLevel, LogLine, LogStream};
+use launcher_types::{LogLevel, LogLine, LogStream, canonical_target};
 
 use fields::{
     epoch_minute, field, height_of, message_text, minute_start, parse_timestamp, pattern_of,
@@ -646,7 +646,8 @@ impl Insights {
             return;
         }
         self.in_metadata = false;
-        let target = line.target.as_deref().unwrap_or("");
+        // Zakura's targets read as zebrad's; the line itself is shown as written.
+        let target = &*canonical_target(line.target.as_deref().unwrap_or(""));
 
         if target == "zebrad::components::tracing::component"
             && message.starts_with("started tracing component")

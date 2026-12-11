@@ -2,7 +2,7 @@
 //! See `tests/fixtures/README.md` for how the files were produced.
 
 use launcher_core::logs::{Detector, classify_event, classify_exit, parse_line};
-use launcher_types::{ExitClass, LogEvent, LogLine, LogStream};
+use launcher_types::{ExitClass, LogDialect, LogEvent, LogLine, LogStream};
 
 fn parse_all(stream: LogStream, text: &str) -> Vec<LogLine> {
     text.lines()
@@ -12,7 +12,7 @@ fn parse_all(stream: LogStream, text: &str) -> Vec<LogLine> {
 }
 
 fn detect_all(lines: &[LogLine]) -> Vec<LogEvent> {
-    let mut detector = Detector::new();
+    let mut detector = Detector::new(LogDialect::ZEBRAD);
     lines
         .iter()
         .filter_map(|line| detector.detect(line))

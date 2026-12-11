@@ -26,8 +26,9 @@ mod zebrad;
 
 pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
 pub use nodes::{
-    MAX_NODES, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram, NodeUpdate,
-    PortRole, REFUSED_P2P_PORTS, RESERVED_PORTS, assign_ports, node_ports,
+    LogDialect, MAX_NODES, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
+    NodeUpdate, PortRole, REFUSED_P2P_PORTS, RESERVED_PORTS, assign_ports, canonical_target,
+    node_ports,
 };
 pub use resources::{
     MAX_MEMBERS, MachineResources, MemoryPressure, NodeResources, Platform, ProcessUsage,

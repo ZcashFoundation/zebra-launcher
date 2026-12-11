@@ -13,6 +13,7 @@
 
 use std::time::Duration;
 
+use launcher_types::NodeKind;
 use leptos::{html, prelude::*};
 use wasm_bindgen::{JsCast, closure::Closure};
 
@@ -59,6 +60,13 @@ pub fn Configure() -> impl IntoView {
     let state = AppState::get();
     let editor = ConfigEditor::new();
     let has_document = move || editor.document.with(Option::is_some);
+    // The form's schema is zebrad's: a Zakura node's file is edited as text only.
+    let form_offered = move || state.node().info.with(|info| info.kind == NodeKind::Zebrad);
+    Effect::new(move |_| {
+        if has_document() && !form_offered() && !editor.text_mode.get_untracked() {
+            editor.set_text_mode(true);
+        }
+    });
     // Ctrl (or Cmd) + S saves, from anywhere on the page.
     let on_key = move |event: web_sys::KeyboardEvent| {
         if (event.ctrl_key() || event.meta_key())
@@ -239,7 +247,7 @@ pub fn Configure() -> impl IntoView {
                 // The first control on the page, so the text editor is a Tab away and not
                 // behind every form control. One label with the pressed state, like the other
                 // toggles in the UI.
-                <div class="buttons" hidden=move || !has_document()>
+                <div class="buttons" hidden=move || !has_document() || !form_offered()>
                     <button
                         type="button"
                         class="cfg-text-toggle"
@@ -260,7 +268,7 @@ pub fn Configure() -> impl IntoView {
                     move || pane_room.get().map_or(String::new(), |px| format!("{px}px")),
                 )
             >
-                <div class="cfg-pane-form">
+                <div class="cfg-pane-form" hidden=move || !form_offered()>
                     <ZebradConfigForm editor />
                 </div>
                 <FilePane editor />

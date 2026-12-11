@@ -14,6 +14,7 @@ use tokio::sync::{Semaphore, watch};
 
 use crate::{
     config::{self, ConfigError, Recovered},
+    impls,
     log_span::{self, LogSpan},
     logfile::RotatingLogConfig,
     metrics::poller,
@@ -175,7 +176,11 @@ pub fn spawn(
     let _entered = log_span::node_span(&current.id).entered();
     let log_span = LogSpan::Node(spec.clone());
     let node = current.paths(&config.paths);
-    let command = ZebradCommand::new(current.kind.program(), node.zebrad_config());
+    let imp = impls::of(current.kind);
+    let command = ZebradCommand {
+        imp,
+        ..ZebradCommand::new(imp.program, node.zebrad_config())
+    };
     let mut supervisor_config = SupervisorConfig::new(command);
     supervisor_config.unresolved = Some("the node's program is resolved when it starts".into());
     let (launcher, files, keys_of) = (config.paths.clone(), node.clone(), spec.clone());
@@ -215,6 +220,7 @@ pub fn spawn(
         config.metrics_interval,
         log_span,
         Arc::clone(&requests),
+        imp,
     );
     let (resources, ended) = hub.track(spec, supervisor.watch_probe(), Some(final_requests));
     Ok(NodeActors {
@@ -419,8 +425,15 @@ mod tests {
                 MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval)),
             )
         });
-        let _metrics =
-            span.in_scope(|| poller::spawn(status, interval, LogSpan::Current, Arc::default()));
+        let _metrics = span.in_scope(|| {
+            poller::spawn(
+                status,
+                interval,
+                LogSpan::Current,
+                Arc::default(),
+                &impls::ZEBRAD,
+            )
+        });
 
         for seen in wait_for(
             &mut events,
@@ -458,7 +471,13 @@ mod tests {
                 ..MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval))
             },
         );
-        let _metrics = poller::spawn(status, interval, LogSpan::Node(spec), Arc::default());
+        let _metrics = poller::spawn(
+            status,
+            interval,
+            LogSpan::Node(spec),
+            Arc::default(),
+            &impls::ZEBRAD,
+        );
         let needles = ["polling zebrad failed", "reading zebrad's metrics failed"];
         for seen in wait_for(&mut events, &needles).await {
             assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
