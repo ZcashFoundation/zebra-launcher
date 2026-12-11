@@ -161,7 +161,9 @@ pub async fn log_history(
     Ok(lines.iter().map(|line| LogLine::clone(line)).collect())
 }
 
-/// Starts the node and waits until zebrad accepted its configuration. Fails
+/// Starts the node and waits until zebrad's RPC answers (phase `Running`), or
+/// at most `START_REPLY_WAIT` (30 s) with zebrad still `Starting`; a stop sent
+/// meanwhile ends the wait, and the start returns `Ok`. Fails
 /// when a zebrad from an earlier launcher run is still alive (see
 /// `status.stale`); `start_node_killing_stale` handles that case. Fails
 /// before the first run is done ([`firstrun::start_allowed`]).

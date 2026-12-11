@@ -406,7 +406,9 @@ pub trait NodeControl: Clone + Send + Sync + 'static {
     /// Stops zebrad gracefully (then by force after the grace period) and
     /// waits until it exited.
     fn stop(&self) -> impl Future<Output = Result<(), String>> + Send;
-    /// Starts zebrad and waits until it accepted its configuration.
+    /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
+    /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT) with
+    /// zebrad still `Starting`.
     fn start(&self) -> impl Future<Output = Result<(), String>> + Send;
     /// The nodes that run now, or will without the user, for
     /// [`PendingUpdate::running_nodes`]; asked right before [`Self::stop`].

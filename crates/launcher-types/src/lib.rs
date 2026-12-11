@@ -371,7 +371,7 @@ pub enum Phase {
 
 impl Phase {
     /// zebrad runs, or will without the user doing anything: it was spawned
-    /// ([`Phase::Starting`]), accepted its configuration ([`Phase::Running`])
+    /// ([`Phase::Starting`]), its RPC answered ([`Phase::Running`])
     /// or crashed and is scheduled to restart ([`Phase::Backoff`]). Such a
     /// node is restarted by a configuration change and brought back after a
     /// launcher update; a [`Phase::Stopping`] node is left stopped, unless a
