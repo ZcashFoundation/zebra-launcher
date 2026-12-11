@@ -369,7 +369,7 @@ pub struct NodeView {
     /// The run the status names, the sha256 of the binary it executed once hashed, and how
     /// Zeal came by its program.
     build: (u64, Option<String>, Option<&'static str>),
-    /// The version the node reports.
+    /// The version the node reports, when short enough to be one ([`MAX_VERSION`]).
     version: Option<String>,
     height: Option<u32>,
     estimated: Option<u32>,
@@ -410,8 +410,9 @@ impl NodeView {
                 .stats
                 .borrow()
                 .as_ref()
-                .map(|stats| stats.zebrad_version.clone())
-                .filter(|version| !version.is_empty()),
+                .map(|stats| &stats.zebrad_version)
+                .filter(|version| !version.is_empty() && version.len() <= MAX_VERSION)
+                .cloned(),
             height: stats.map(|stats| stats.0),
             estimated: stats.map(|stats| stats.1),
             peers: stats.map(|stats| stats.2),
@@ -436,6 +437,10 @@ impl NodeView {
         self.probe.is_some_and(|(live, _)| live == run)
     }
 }
+
+/// The longest version a `runs.jsonl` line keeps, in bytes. It is the node's `getinfo`
+/// answer, which nothing bounds: a longer one is no version, and is left out.
+const MAX_VERSION: usize = 64;
 
 /// How Zeal came by `program`, for `runs.jsonl`. A release's names the commit its verification
 /// recorded, which comes with the start of a verified release: none runs yet.

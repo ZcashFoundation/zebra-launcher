@@ -592,6 +592,36 @@ fn lifetime_counters_never_fall_across_runs() {
     );
 }
 
+/// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a
+/// version stays out of `runs.jsonl`, which keeps a line per run for 2 years and is read
+/// whole at every start.
+#[test]
+fn a_version_too_long_to_be_one_is_not_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = FakeNode::new(&Paths::under(dir.path()));
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.stats.send_replace(Some(NodeStats {
+        zebrad_version: "7".repeat(100_000),
+        ..stats(100, 8)
+    }));
+    for secs in [10, 20] {
+        node.sample(sample(1, T0, T0 + secs, 1.0, 10, GIB));
+        tick(&mut recorder, &mut rows);
+    }
+    tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+    node.stop();
+    tick(&mut recorder, &mut rows);
+    let lines = runs(&node.files);
+    assert_eq!(lines.len(), 1);
+    let version = lines[0].build.version.as_ref().map(String::len);
+    assert_eq!(version, None, "a version of this many bytes was kept");
+}
+
 /// While `runs.jsonl` cannot be written (a full disk, or a file another program holds for a
 /// moment on Windows), a run that closes still joins the base: the rows never fall, the next
 /// run counts on top of it, and each line is written once the file can be.

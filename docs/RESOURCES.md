@@ -774,7 +774,8 @@ rows.
   class and code, CPU-seconds, bytes read and written, heights at the start and the end,
   and `exact`. Runs leave it 2 years after their end. A node's line also says what the run
   ran, each key only when known: `sha256`, of the binary it executed (`Status.build`);
-  `version`, the one it reported (`getinfo`'s `build`); and `verification`, how Zeal came by
+  `version`, the one it reported (`getinfo`'s `build`, left out when longer than 64 bytes,
+  since the node's answer is not trusted to be short); and `verification`, how Zeal came by
   the binary: `bundled`, `picked`, or `release:<commit>` for a verified release, from the
   program the run was spawned with (`Status.program`), not one saved since. They are
   taken while the run is live, so a run Zeal did not see end has none.
