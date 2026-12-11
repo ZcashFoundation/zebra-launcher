@@ -1787,7 +1787,8 @@ fn a_refresh_from_the_answers_time_loses_no_row() {
 
 /// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
 /// launcher's data, beside a node's from its own; a name with no series gets none. Asked
-/// through the handle, so the Recorder's thread answers between its ticks.
+/// through the handle, so the Recorder's thread answers between its ticks, as it answers peer
+/// history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn machine_and_zeal_series_come_from_their_folders() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1855,6 +1856,19 @@ async fn machine_and_zeal_series_come_from_their_folders() {
         };
         assert_rate(&stored, cores, &series.node);
     }
+
+    // Peer history comes between the ticks too: the next is an hour away, and the handle
+    // gives up after 10 s.
+    let node = NodeId::new(NODE).expect("a valid id");
+    let history = within_limit(
+        LIMIT,
+        "the peer history",
+        handle.peer_history(vec![node.clone()], Some(900), None),
+    )
+    .await
+    .expect("the recorder answers between its ticks");
+    assert_eq!(history.at, latest.borrow().at);
+    assert_eq!(history.nodes.first().map(|(id, _)| id), Some(&node));
     assert!(handle.flush().await, "the flush is answered");
 }
 

@@ -1004,7 +1004,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   ring or tier with the rows not written yet and reaches back its length from the last
   tick; `since` gives only the points of newer rows, the first a rate from the row before
   them; a series has at most 720 points, each still the run's rate; `zeal` and `machine`
-  read their folders, through the thread's oneshot; `pc` counts on from `node.json`'s base
+  read their folders, through the thread's oneshot, as peer history comes; `pc` counts on from `node.json`'s base
   across a run's close and a restart, only from samples of the node's serial and run, and
   rides `Latest` and the coarse rows but no 10 s line; peer history reads each range's tier
   in its column width, and from `since`, All's too; and a crash: the test binary runs
