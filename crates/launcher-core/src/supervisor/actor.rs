@@ -39,11 +39,11 @@ use crate::{
 /// Whether `binary`, the program of release `tag`, is still the file Zeal verified
 /// ([`crate::releases::verified`]), on a blocking thread before each of its spawns, crash
 /// restarts and the config editor's restarts included: a program changed or gone since never
-/// runs.
+/// runs. Gives the commit its verification recorded.
 #[cfg(target_os = "linux")]
-fn check_release(binary: &Path, tag: &str) -> io::Result<()> {
+fn check_release(binary: &Path, tag: &str) -> io::Result<Option<String>> {
     match crate::releases::verified(binary) {
-        Ok(Some(_)) => Ok(()),
+        Ok(Some(verified)) => Ok(verified.commit),
         Ok(None) => Err(io::Error::other(format!(
             "{tag} does not match its verification"
         ))),
@@ -60,7 +60,7 @@ fn check_release(binary: &Path, tag: &str) -> io::Result<()> {
 /// No release runs off Linux: a node's never resolves
 /// ([`crate::registry::resolve_program`]).
 #[cfg(not(target_os = "linux"))]
-fn check_release(_: &Path, _: &str) -> io::Result<()> {
+fn check_release(_: &Path, _: &str) -> io::Result<Option<String>> {
     Err(io::Error::other(
         "Zebra and Zakura publish Linux binaries only",
     ))
@@ -637,12 +637,14 @@ impl Actor {
             _ => None,
         };
         let step = self.config.before_spawn.clone();
-        let listeners = tokio::task::spawn_blocking(move || {
-            if let Some((binary, tag)) = release {
-                check_release(&binary, &tag)?;
-            }
+        let prepared = tokio::task::spawn_blocking(move || {
+            let commit = match release {
+                Some((binary, tag)) => check_release(&binary, &tag)?,
+                None => None,
+            };
             // The step logs what fails in it; zebrad starts all the same.
-            Ok(step.map_or_else(Vec::new, |BeforeSpawn(step)| step(options)))
+            let listeners = step.map_or_else(Vec::new, |BeforeSpawn(step)| step(options));
+            Ok((listeners, commit))
         })
         .await
         .unwrap_or_else(|err| {
@@ -650,7 +652,7 @@ impl Actor {
                 "the start could not be prepared: {err}"
             )))
         });
-        let taken = listeners.as_deref().ok().and_then(first_taken);
+        let taken = (prepared.as_ref().ok()).and_then(|(listeners, _)| first_taken(listeners));
         if let Some(taken) = taken {
             let detail = format!(
                 "the {} port {} is already in use by another program",
@@ -678,17 +680,19 @@ impl Actor {
             return;
         }
 
-        let spawned = match (listeners, &self.config.unresolved) {
+        let spawned = match (prepared, &self.config.unresolved) {
             (Err(err), _) => Err(err),
             (Ok(_), Some(why)) => Err(io::Error::new(io::ErrorKind::NotFound, why.clone())),
-            (Ok(listeners), None) => self
+            (Ok(prepared), None) => self
                 .spawner
                 .spawn(self.config.command.clone())
                 .await
-                .map(|spawned| (spawned, listeners)),
+                .map(|spawned| (spawned, prepared)),
         };
         match spawned {
-            Ok((spawned, listeners)) => self.install_run(spawned, &listeners, start_replies),
+            Ok((spawned, (listeners, commit))) => {
+                self.install_run(spawned, &listeners, commit, start_replies)
+            }
             Err(err) => {
                 self.note(format!("could not start zebrad: {err}"));
                 let info = ExitInfo {
@@ -715,11 +719,13 @@ impl Actor {
         }
     }
 
-    /// Makes `spawned` the current run, listening on `listeners`.
+    /// Makes `spawned` the current run, listening on `listeners`, of a release built from
+    /// `commit` if its verification named one.
     fn install_run(
         &mut self,
         spawned: SpawnedChild,
         listeners: &[Listener],
+        commit: Option<String>,
         start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     ) {
         let SpawnedChild {
@@ -800,6 +806,7 @@ impl Actor {
             s.health_addr = health_addr;
             s.build = None;
             s.program.clone_from(&self.program);
+            s.commit = commit;
         });
         self.note(format!("zebrad started (pid {pid})"));
     }

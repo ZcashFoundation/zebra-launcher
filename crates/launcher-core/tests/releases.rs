@@ -568,17 +568,28 @@ async fn a_node_on_a_release_starts_after_its_download_and_runs_it() {
     within(node.start(&first_run_done(), StartOptions::default()))
         .await
         .expect("it starts once downloaded");
-    assert!(releases.cached(NodeKind::Zakura, TAG).is_some());
+    let program = releases.cached(NodeKind::Zakura, TAG).expect("kept");
     let status = node.supervisor.status();
     assert_eq!(
-        (status.phase, status.program),
-        (Phase::Running, Some(on_release()))
+        (status.phase, status.program, status.commit),
+        (Phase::Running, Some(on_release()), None),
+        "a Zakura release's signature names no commit"
     );
     let log = within(node.supervisor.history_since(0)).await.expect("log");
     assert!(
         contains(&log, "fake zakurad v1.9.1 runs"),
         "the verified program ran"
     );
+
+    // Each spawn names the commit the record it was checked against holds, as Zebra's do.
+    let folder = program.parent().expect("its folder");
+    let mut record = Verified::read(folder).expect("verified.json");
+    record.commit = Some("9dbdddd6".into());
+    let json = serde_json::to_vec(&record).expect("json");
+    std::fs::write(folder.join("verified.json"), json).expect("written");
+    within(node.supervisor.restart()).await.expect("restarted");
+    let commit = node.supervisor.status().commit;
+    assert_eq!(commit.as_deref(), Some("9dbdddd6"));
     within(registry.shutdown()).await;
 }
 

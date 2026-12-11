@@ -484,6 +484,12 @@ pub struct Status {
     /// the first spawn. A status from a backend without the field reads as none.
     #[serde(default)]
     pub program: Option<NodeProgram>,
+    /// The commit run `run`'s release was built from, as the `verified.json` its program was
+    /// checked against at the spawn records it (Zebra's releases name one); `None` for any
+    /// other program, and before the first spawn. A status from a backend without the field
+    /// reads as none.
+    #[serde(default)]
+    pub commit: Option<String>,
 }
 
 /// The binary a run executed: on Linux the file the process runs, even if its path was
@@ -537,6 +543,7 @@ impl Default for Status {
             last_stop: None,
             build: None,
             program: None,
+            commit: None,
         }
     }
 }

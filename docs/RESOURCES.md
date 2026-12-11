@@ -776,8 +776,10 @@ rows.
   ran, each key only when known: `sha256`, of the binary it executed (`Status.build`);
   `version`, the one it reported (`getinfo`'s `build`, left out when longer than 64 bytes,
   since the node's answer is not trusted to be short); and `verification`, how Zeal came by
-  the binary: `bundled`, `picked`, or `release:<commit>` for a verified release, from the
-  program the run was spawned with (`Status.program`), not one saved since. They are
+  the binary: `bundled`, `picked`, or `release:<commit>` for a verified release (`release`
+  when its signature names no commit, as Zakura's), from the program the run was spawned
+  with (`Status.program`), not one saved since, and the commit in the `verified.json` its
+  spawn checked it against (`Status.commit`). They are
   taken while the run is live, so a run Zeal did not see end has none.
 - **A run's start and end** (`start_run`, `end_run`) change the store's base and open run
   first, whatever the writes of `node.json` and `runs.jsonl` do, so the rows (the base plus

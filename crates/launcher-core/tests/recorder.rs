@@ -622,6 +622,38 @@ fn a_version_too_long_to_be_one_is_not_recorded() {
     assert_eq!(version, None, "a version of this many bytes was kept");
 }
 
+/// S12 review: a release's run had no `verification` in `runs.jsonl`. It names the commit the
+/// run's spawn read in the release's `verified.json`.
+#[test]
+fn a_release_run_records_the_commit_it_was_verified_with() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = FakeNode::new(&Paths::under(dir.path()));
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.status.send_replace(Status {
+        run: 1,
+        program: Some(NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        }),
+        commit: Some("9dbdddd6".into()),
+        ..Status::default()
+    });
+    for secs in [10, 20] {
+        node.sample(sample(1, T0, T0 + secs, 1.0, 10, GIB));
+        tick(&mut recorder, &mut rows);
+    }
+    tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+    node.stop();
+    tick(&mut recorder, &mut rows);
+    let lines = runs(&node.files);
+    let verification = lines[0].build.verification.as_deref();
+    assert_eq!(verification, Some("release:9dbdddd6"));
+}
+
 /// While `runs.jsonl` cannot be written (a full disk, or a file another program holds for a
 /// moment on Windows), a run that closes still joins the base: the rows never fall, the next
 /// run counts on top of it, and each line is written once the file can be.

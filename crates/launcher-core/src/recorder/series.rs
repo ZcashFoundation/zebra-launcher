@@ -368,7 +368,7 @@ pub struct NodeView {
     exit: Option<(SystemTime, ExitClass, Option<i32>)>,
     /// The run the status names, the sha256 of the binary it executed once hashed, and how
     /// Zeal came by its program.
-    build: (u64, Option<String>, Option<&'static str>),
+    build: (u64, Option<String>, Option<String>),
     /// The version the node reports, when short enough to be one ([`MAX_VERSION`]).
     version: Option<String>,
     height: Option<u32>,
@@ -404,7 +404,8 @@ impl NodeView {
             build: (
                 status.run,
                 status.build.as_ref().map(|build| build.sha256.clone()),
-                status.program.as_ref().and_then(verification),
+                (status.program.as_ref())
+                    .map(|program| verification(program, status.commit.as_deref())),
             ),
             version: feed
                 .stats
@@ -442,15 +443,16 @@ impl NodeView {
 /// answer, which nothing bounds: a longer one is no version, and is left out.
 const MAX_VERSION: usize = 64;
 
-/// How Zeal came by `program`, for `runs.jsonl`. A release's names the commit its verification
-/// recorded, which comes with the start of a verified release: none runs yet.
-fn verification(program: &NodeProgram) -> Option<&'static str> {
-    match program {
-        NodeProgram::Bundled | NodeProgram::BundledBeta | NodeProgram::BundledNightly => {
-            Some("bundled")
+/// How Zeal came by `program`, for `runs.jsonl`: a release's names the `commit` its
+/// verification recorded, as the run's spawn checked it (Zebra's; Zakura's name none).
+fn verification(program: &NodeProgram, commit: Option<&str>) -> String {
+    match (program, commit) {
+        (NodeProgram::Bundled | NodeProgram::BundledBeta | NodeProgram::BundledNightly, _) => {
+            "bundled".into()
         }
-        NodeProgram::File { .. } => Some("picked"),
-        NodeProgram::Release { .. } => None,
+        (NodeProgram::File { .. }, _) => "picked".into(),
+        (NodeProgram::Release { .. }, Some(commit)) => format!("release:{commit}"),
+        (NodeProgram::Release { .. }, None) => "release".into(),
     }
 }
 
@@ -645,7 +647,7 @@ impl NodeSeries {
                 let (run, sha256, verification) = &view.build;
                 if *run == live.run {
                     self.run_build.sha256.clone_from(sha256);
-                    self.run_build.verification = verification.map(str::to_owned);
+                    self.run_build.verification.clone_from(verification);
                 }
                 if view.version.is_some() {
                     self.run_build.version.clone_from(&view.version);
@@ -776,7 +778,7 @@ impl NodeSeries {
     fn start(&mut self, live: &Live, now: u64) {
         let (run, _, verification) = &self.view.build;
         self.run_build = RunBuild {
-            verification: verification.filter(|_| *run == live.run).map(str::to_owned),
+            verification: verification.clone().filter(|_| *run == live.run),
             ..RunBuild::default()
         };
         if let Some(store) = &mut self.series.store {
