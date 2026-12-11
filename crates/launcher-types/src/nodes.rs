@@ -118,7 +118,7 @@ impl NodeKind {
     }
 
     /// The configuration file a node of the kind has in its folder.
-    pub fn config_file(self) -> &'static str {
+    pub const fn config_file(self) -> &'static str {
         match self {
             NodeKind::Zebrad => "zebrad.toml",
             NodeKind::Zakura => "zakura.toml",
