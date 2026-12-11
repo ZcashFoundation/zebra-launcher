@@ -176,6 +176,10 @@ fn unpack(
     created: &mut bool,
 ) -> Result<(), VerifyError> {
     let unreadable = |e: io::Error| rejected(format!("the archive does not read: {e}"));
+    let too_big = || {
+        let mib = MAX_UNPACKED / 1024 / 1024;
+        rejected(format!("the archive unpacks to over {mib} MiB"))
+    };
     // The bound covers what tar reads on its own too, such as a long name.
     let mut archive = tar::Archive::new(MultiGzDecoder::new(archive).take(MAX_UNPACKED));
     for entry in archive.entries().map_err(unreadable)? {
@@ -195,10 +199,7 @@ fn unpack(
         }
         let end = entry.raw_file_position().checked_add(entry.size());
         if end.is_none_or(|end| end > MAX_UNPACKED) {
-            return Err(rejected(format!(
-                "the archive unpacks to over {} MiB",
-                MAX_UNPACKED / 1024 / 1024
-            )));
+            return Err(too_big());
         }
         let kind = entry.header().entry_type();
         let is_member = path
@@ -240,6 +241,11 @@ fn unpack(
                 )));
             }
         }
+    }
+    // The bound falls between blocks, so tar takes it for the archive's end, leaving the rest
+    // unread. Reaching it is refused: even a whole archive's second end block lies past it.
+    if archive.into_inner().limit() == 0 {
+        return Err(too_big());
     }
     Ok(())
 }
@@ -381,6 +387,27 @@ mod tests {
         gz(&tar)
     }
 
+    /// A good zebrad, then a file of zeros that ends exactly at [`MAX_UNPACKED`], then a symbolic
+    /// link named zebrad. Cheap to build: the zeros are copies of one small gzip member.
+    fn filled_to_the_bound() -> Vec<u8> {
+        const MIB: usize = 1024 * 1024;
+        // zebrad's header and data block, then the filler's header.
+        let filler = MAX_UNPACKED - 3 * 512;
+        let mut head = [good(), entry("filler", EntryType::Regular, b"", filler)].concat();
+        head.resize(MIB, 0);
+        let mut archive = gz(&head);
+        let zeros = gz(&vec![0; MIB]);
+        for _ in 1..MAX_UNPACKED / 1024 / 1024 {
+            archive.extend_from_slice(&zeros);
+        }
+        archive.extend(tarball(&[entry("zebrad", EntryType::Symlink, b"", 0)]));
+        archive
+    }
+
+    fn good() -> Vec<u8> {
+        file("zebrad", b"x")
+    }
+
     #[test]
     fn only_the_named_regular_file_is_extracted() {
         let outer = tempfile::tempdir().expect("temp dir");
@@ -404,7 +431,6 @@ mod tests {
         fs::remove_file(&path).expect("written");
 
         // Each beside a good zebrad where it can be, so only its own rule refuses the archive.
-        let good = || file("zebrad", b"x");
         let refused = [
             (
                 tarball(&[entry("zebrad", EntryType::Symlink, b"", 0)]),
@@ -432,6 +458,7 @@ mod tests {
                 tarball(&[entry("zebrad", EntryType::Regular, b"", MAX_UNPACKED)]),
                 "over 512 MiB",
             ),
+            (filled_to_the_bound(), "over 512 MiB"),
             (
                 tarball(&[file("zebra", b"x"), file("bin/zebrad", b"x")]),
                 "holds no zebrad",
