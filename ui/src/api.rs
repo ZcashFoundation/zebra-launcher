@@ -5,11 +5,12 @@ use std::{cell::Cell, fmt};
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeUpdate,
-    OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
+    Network, NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind,
+    NodeUpdate, OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
     UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
+    peers::{PeerHistory, PeersQuery, PeersReport},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -474,6 +475,51 @@ pub async fn get_node_peers(node: &NodeId) -> ApiResult<Option<Vec<PeerInfo>>> {
         )?);
     }
     Ok(tauri::invoke("get_node_peers", &NodeArgs { node }).await?)
+}
+
+#[derive(Serialize)]
+struct PeersArgs {
+    query: PeersQuery,
+}
+
+/// The connected sets or the address books of `query.network`'s Running nodes, the first 8 in
+/// node order, compared by IP, from what the backend's PeerWatch holds: no node is asked. A
+/// book a node has not listed yet is `Waiting`: asking for it starts its fetch.
+pub async fn get_peers(query: PeersQuery) -> ApiResult<PeersReport> {
+    if !is_tauri() {
+        return Ok(wire(mock::peers::get_peers(query).await)?);
+    }
+    Ok(tauri::invoke("get_peers", &PeersArgs { query }).await?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerHistoryArgs {
+    network: Network,
+    range_secs: Option<u64>,
+    since: Option<u64>,
+}
+
+/// The peer history of `network`'s Running nodes, the first 8 in node order, from the stored
+/// rows: each node's address book and the peers that joined and left, in at most 60 columns,
+/// over `range_secs` back from the newest row, or over all of it without. `since` is as
+/// [`get_series`] takes it.
+pub async fn get_peer_history(
+    network: Network,
+    range_secs: Option<u64>,
+    since: Option<u64>,
+) -> ApiResult<PeerHistory> {
+    if !is_tauri() {
+        return Ok(wire(
+            mock::peers::get_peer_history(network, range_secs).await,
+        )?);
+    }
+    let args = PeerHistoryArgs {
+        network,
+        range_secs,
+        since,
+    };
+    Ok(tauri::invoke("get_peer_history", &args).await?)
 }
 
 #[derive(Serialize)]

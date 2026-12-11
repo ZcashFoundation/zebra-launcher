@@ -69,12 +69,14 @@ mod pages {
     pub mod logs;
     pub mod node_settings;
     pub mod overview;
+    pub mod peers;
     pub mod settings;
 }
 
 // Trunk does not copy files referenced only by CSS @import, so these ship inside the Wasm app.
 const CHANNELS_CSS: &str = include_str!("../styles/channels.css");
 const DOCS_CSS: &str = include_str!("../styles/docs.css");
+const PEERS_CSS: &str = include_str!("../styles/peers.css");
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

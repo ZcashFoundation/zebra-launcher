@@ -234,7 +234,7 @@ impl PeerAsks {
 
 /// While `wanted` holds a value: `first` with it at once, then `again` every `every`. A change
 /// of the value, and the page going, clear the interval.
-fn ask_while<T: Clone + PartialEq + Send + Sync + 'static>(
+pub(crate) fn ask_while<T: Clone + PartialEq + Send + Sync + 'static>(
     wanted: Memo<Option<T>>,
     every: Duration,
     first: impl Fn(&T) + 'static,

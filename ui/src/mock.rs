@@ -63,6 +63,7 @@ pub mod agreement;
 pub mod docs;
 pub mod herd;
 pub mod nodes;
+pub mod peers;
 
 use std::{
     sync::{

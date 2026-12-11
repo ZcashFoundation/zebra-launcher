@@ -1,0 +1,756 @@
+//! The Peers page (docs/PEERS.md): the Running nodes on the selected node's network, the first
+//! [`MAX_COMPARED`] in node order, compared. Chips pick the nodes, a toggle the set (connected
+//! peers or address books), a state row the book's entries. While the page is on screen in a
+//! visible window it asks for the report and the history every [`PEERS_EVERY`], which the
+//! backend answers without asking a node; a chip change only projects the report ([`project`]).
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use launcher_types::{
+    Network, NodeId, NodeKind, Phase,
+    peers::{
+        BookState, MAX_COMPARED, NodePeers, PEERS_EVERY, PeerHistory, PeerSetKind, PeersQuery,
+        PeersReport, SetSource, project,
+    },
+};
+use leptos::{prelude::*, task::spawn_local};
+
+use crate::{
+    api::{self, ApiResult},
+    app::{AppState, Tab},
+    charts::{Range, widgets::RangeControl},
+    components::icons::warning_icon,
+    format::{relative, thousands},
+    health::rpc_kind_text,
+    node_state::NodeState,
+    pages::dashboard::ask_while,
+};
+
+/// While a node's book is `Waiting`, its fetch takes seconds: the page asks again this soon,
+/// [`RETRIES`] times at most for one query.
+const RETRY_EVERY: Duration = Duration::from_secs(5);
+const RETRIES: u8 = 6;
+/// The state row, in zebrad's words.
+const STATES: [(Option<BookState>, &str); 7] = [
+    (None, "All"),
+    (Some(BookState::Live), "live"),
+    (Some(BookState::Stale), "stale"),
+    (Some(BookState::Pending), "connecting"),
+    (Some(BookState::New), "never connected"),
+    (Some(BookState::Failed), "failed"),
+    (Some(BookState::Other), "unknown"),
+];
+const NO_NODE: &str = "Start a node to see its peers.";
+const FIRST_SAMPLE: &str = "Reading peers: asked once a minute.";
+const COLLECTING: &str = "Collecting: one point a minute.";
+const NO_METRICS: &str = "Needs the node's metrics endpoint";
+const GOSSIPED_TIMES: &str =
+    "Last-seen times of gossiped entries are untrusted: from gossip or a peer's handshake";
+const AT_MOST: &str = "8 at most";
+
+/// A Running node and its run, which has `getnodeaddresses` or not.
+type Run = (NodeId, u64);
+
+/// The page apart from its view and timers, so a native test can drive it.
+#[derive(Clone, Copy)]
+struct PeersPage {
+    /// The network's Running nodes, in node order.
+    running: Memo<Vec<Run>>,
+    /// The nodes whose chips are off.
+    off: RwSignal<Vec<NodeId>>,
+    set: RwSignal<PeerSetKind>,
+    range: RwSignal<Range>,
+    /// What to ask for: nothing unless the page is on screen in a visible window and a node
+    /// runs. The chips do not change it.
+    wanted: Memo<Option<(PeersQuery, Range, Vec<Run>)>>,
+    report: RwSignal<Option<PeersReport>>,
+    history: RwSignal<Option<PeerHistory>>,
+    /// The runs a book report found without `getnodeaddresses`.
+    no_book: RwSignal<Vec<Run>>,
+    /// The quick asks made for the wanted query.
+    retries: StoredValue<u8>,
+    /// The last ask for the report, and for the history, failed: only the first failure of a
+    /// streak goes to the banner.
+    failing: StoredValue<[bool; 2]>,
+}
+
+impl PeersPage {
+    fn new(
+        tab: RwSignal<Tab>,
+        shown: RwSignal<bool>,
+        network: Signal<Network>,
+        nodes: Signal<Vec<NodeState>>,
+    ) -> Self {
+        let running = Memo::new(move |_| {
+            let run = |node: &NodeState| {
+                let status = node.status.read();
+                (status.phase == Phase::Running).then(|| (node.id(), status.run))
+            };
+            nodes.with(|nodes| nodes.iter().filter_map(run).collect::<Vec<_>>())
+        });
+        let set = RwSignal::new(PeerSetKind::Connected);
+        let range = RwSignal::new(Range::Hour4);
+        let wanted = Memo::new(move |_| {
+            let (network, set) = (network.get(), set.get());
+            let runs = (tab.get() == Tab::Peers && shown.get()).then(|| running.get());
+            let runs = runs.filter(|runs| !runs.is_empty());
+            runs.map(|runs| (PeersQuery { network, set }, range.get(), runs))
+        });
+        PeersPage {
+            running,
+            off: RwSignal::new(Vec::new()),
+            set,
+            range,
+            wanted,
+            report: RwSignal::new(None),
+            history: RwSignal::new(None),
+            no_book: RwSignal::new(Vec::new()),
+            retries: StoredValue::new(0),
+            failing: StoredValue::new([false; 2]),
+        }
+    }
+
+    /// Asks for the wanted report with `call` and keeps it while still wanted. Returns when to
+    /// ask again early ([`RETRY_EVERY`] while a book is `Waiting`) and the banner's text.
+    async fn ask(
+        self,
+        call: impl AsyncFnOnce(PeersQuery) -> ApiResult<PeersReport>,
+    ) -> (Option<Duration>, Option<String>) {
+        // A page that went (it is mounted only while shown) asks nothing.
+        let Some(wanted) = self.wanted.try_get_untracked().flatten() else {
+            return (None, None);
+        };
+        let report = match self.failed(0, call(wanted.0).await) {
+            Ok(report) => report,
+            Err(text) => return (None, text.map(|text| format!("Reading the peers: {text}"))),
+        };
+        if self.wanted.try_get_untracked().flatten() != Some(wanted.clone()) {
+            return (None, None);
+        }
+        let book = wanted.0.set != PeerSetKind::Connected;
+        let lacks = |(id, _): &&Run| {
+            let mut nodes = report.nodes.iter();
+            nodes.any(|node| node.node == *id && node.source == SetSource::NoBook)
+        };
+        if book {
+            let lacking: Vec<Run> = wanted.2.iter().filter(lacks).cloned().collect();
+            self.no_book.set(lacking);
+        }
+        let mut sources = report.nodes.iter().map(|node| node.source);
+        let waiting = book && sources.any(|source| source == SetSource::Waiting);
+        self.report.set(Some(report));
+        let quick = |retries: &mut u8| (*retries < RETRIES).then(|| *retries += 1).is_some();
+        let again = waiting && self.retries.try_update_value(quick) == Some(true);
+        (again.then_some(RETRY_EVERY), None)
+    }
+
+    /// Asks for the wanted history with `call`, as [`PeersPage::ask`] does the report.
+    async fn ask_history(
+        self,
+        call: impl AsyncFnOnce(Network, Option<u64>) -> ApiResult<PeerHistory>,
+    ) -> Option<String> {
+        let wanted = self.wanted.try_get_untracked().flatten()?;
+        let range = wanted.1.span().map(|span| span.as_secs());
+        match self.failed(1, call(wanted.0.network, range).await) {
+            Ok(history) if self.wanted.try_get_untracked().flatten() == Some(wanted) => {
+                self.history.set(Some(history));
+                None
+            }
+            Ok(_) => None,
+            Err(text) => text.map(|text| format!("Reading the peer history: {text}")),
+        }
+    }
+
+    /// Notes whether the last ask for the report (`which` 0) or the history (1) failed: the
+    /// error's text for the first failure of a streak only.
+    fn failed<T>(self, which: usize, result: ApiResult<T>) -> Result<T, Option<String>> {
+        let was = |failing: &mut [bool; 2]| std::mem::replace(&mut failing[which], result.is_err());
+        let was = self.failing.try_update_value(was);
+        result.map_err(|error| (was == Some(false)).then(|| error.to_string()))
+    }
+
+    /// Asks at once and every [`PEERS_EVERY`] while wanted, and early while a book waits.
+    fn ask_while_wanted(self, banner: RwSignal<Option<String>>) {
+        let both = move |_: &_| {
+            self.ask_report(banner);
+            spawn_local(async move {
+                let call = async |network, range| api::get_peer_history(network, range, None).await;
+                if let Some(text) = self.ask_history(call).await {
+                    banner.set(Some(text));
+                }
+            });
+        };
+        let first = move |wanted: &_| {
+            self.retries.set_value(0);
+            both(wanted);
+        };
+        ask_while(self.wanted, PEERS_EVERY, first, both);
+    }
+
+    fn ask_report(self, banner: RwSignal<Option<String>>) {
+        spawn_local(async move {
+            let (again, text) = self.ask(async |query| api::get_peers(query).await).await;
+            if text.is_some() {
+                banner.set(text);
+            }
+            if let Some(delay) = again {
+                set_timeout(move || self.ask_report(banner), delay);
+            }
+        });
+    }
+}
+
+/// The chips of the `running` nodes, on or off, or `None` (greyed) past the first
+/// [`MAX_COMPARED`]: by default the selected node and every other Running node on its network.
+fn chips(running: &[NodeId], off: &[NodeId]) -> Vec<Option<bool>> {
+    let chip = |(index, id): (usize, &NodeId)| (index < MAX_COMPARED).then(|| !off.contains(id));
+    running.iter().enumerate().map(chip).collect()
+}
+
+/// The report's nodes whose chips are on, as a mask: its node `i` is bit `i`.
+fn chosen(report: &PeersReport, off: &[NodeId]) -> u8 {
+    let nodes = report.nodes.iter().take(MAX_COMPARED).enumerate();
+    let on = nodes.filter(|(_, node)| !off.contains(&node.node));
+    on.fold(0, |mask, (bit, _)| mask | 1 << bit)
+}
+
+/// Book's tooltip while it cannot be picked: a book report found every chosen run without
+/// `getnodeaddresses`. A run not asked about yet may have it.
+fn book_refused(running: &[Run], off: &[NodeId], no_book: &[Run]) -> Option<&'static str> {
+    let mut chosen = (running.iter().take(MAX_COMPARED)).filter(|(id, _)| !off.contains(id));
+    let none = chosen.all(|run| no_book.contains(run));
+    none.then_some("No chosen node has getnodeaddresses, so no address book can be listed")
+}
+
+/// The state row: none for connected peers, and "unknown" only while a full book has an entry
+/// in a state Zeal does not know, or it is picked.
+fn state_choices(
+    set: PeerSetKind,
+    report: Option<&PeersReport>,
+) -> Vec<(Option<BookState>, &'static str)> {
+    let PeerSetKind::Book { state } = set else {
+        return Vec::new();
+    };
+    let other = |node: &NodePeers| node.book.is_some_and(|book| book.states[5] != [0, 0]);
+    let unknown = state == Some(BookState::Other)
+        || report.is_some_and(|report| report.nodes.iter().any(other));
+    let shown =
+        |(choice, _): &(Option<BookState>, &str)| unknown || *choice != Some(BookState::Other);
+    STATES.into_iter().filter(shown).collect()
+}
+
+/// A node's set (§4.6): its source and age, or why it has none. `version` is its zebrad's.
+fn source_text(
+    name: &str,
+    kind: NodeKind,
+    version: &str,
+    peers: &NodePeers,
+    now: SystemTime,
+) -> String {
+    let ago = |at: u64| match UNIX_EPOCH.checked_add(Duration::from_secs(at)) {
+        Some(time) => relative(time, now),
+        None => String::new(),
+    };
+    let gossips = "showing the addresses it gossips";
+    match peers.source {
+        SetSource::Connected { at } => format!("{name}: connected peers, {}", ago(at)),
+        SetSource::Book { at } => format!("{name}: address book, {}", ago(at)),
+        SetSource::Gossiped { refused: true, .. } => {
+            format!("{name} refuses verbose because its RPC has no authentication: {gossips}")
+        }
+        SetSource::Gossiped { .. } => format!("{name} ignores verbose: {gossips}"),
+        SetSource::Waiting => format!("{name}: waiting for its first list"),
+        SetSource::NoBook if kind == NodeKind::Zakura => {
+            format!("{name}: Zakura has no getnodeaddresses")
+        }
+        SetSource::NoBook => format!(
+            "{name}: {} has no getnodeaddresses: its address book cannot be listed",
+            format!("zebrad {version}").trim_end()
+        ),
+    }
+}
+
+/// Overlap over the `chosen` nodes' `patterns`, or which node to pick.
+fn overlap_text(patterns: &[(u8, u32)], chosen: u8, network: Network) -> String {
+    if chosen.count_ones() < 2 {
+        return format!("Pick a second node on {} to compare", network.as_str());
+    }
+    let (mut union, mut all) = (0u32, 0);
+    for &(mask, count) in patterns {
+        union = union.saturating_add(count);
+        all += if mask == chosen { count } else { 0 };
+    }
+    let (union, all) = (thousands(union.into()), thousands(all.into()));
+    format!("{union} IPs in the chosen sets · {all} in all of them")
+}
+
+/// The history is too short to draw: no node has 2 columns yet.
+fn collecting(history: Option<&PeerHistory>) -> bool {
+    history.is_none_or(|history| history.nodes.iter().all(|(_, columns)| columns.len() < 2))
+}
+
+#[component]
+pub fn Peers() -> impl IntoView {
+    let state = AppState::get();
+    let network = Signal::derive(move || state.node().info.with(|info| info.network));
+    let nodes = Signal::derive(move || state.nodes_on(network.get()));
+    let page = PeersPage::new(state.tab, state.shown, network, nodes);
+    page.ask_while_wanted(state.backend_error);
+    let running = move || {
+        let runs = page.running.get();
+        runs.iter()
+            .filter_map(|(id, _)| state.find(id))
+            .collect::<Vec<_>>()
+    };
+    // The report's set of the node `id`, if it has one.
+    let peers = move |id: &NodeId| {
+        let report = page.report.read();
+        let mut nodes = report.iter().flat_map(|report| &report.nodes);
+        nodes.find(|node| node.node == *id).cloned()
+    };
+    let chip_row = move || {
+        let (nodes, off) = (running(), page.off.get());
+        let ids: Vec<NodeId> = nodes.iter().map(NodeState::id).collect();
+        let chip = move |(node, on): (NodeState, Option<bool>)| {
+            let id = node.id();
+            let kind = peers(&id)
+                .and_then(|peers| peers.problem)
+                .map(rpc_kind_text);
+            let failing = kind.map(|kind| format!("its peers cannot be read: {kind}"));
+            let title = on.map_or(Some(AT_MOST.to_owned()), |_| failing.clone());
+            let toggle = move |_| {
+                page.off
+                    .update(|off| match off.iter().position(|other| *other == id) {
+                        Some(at) => drop(off.remove(at)),
+                        None => off.push(id.clone()),
+                    })
+            };
+            view! {
+                <button type="button" class="peers-chip" aria-pressed=(on == Some(true)).to_string()
+                    disabled=on.is_none() title=title on:click=toggle>
+                    {failing.map(|text| view! { {warning_icon()} <span class="visually-hidden">{text}</span> })}
+                    {node.info.with(|info| info.name.clone())}
+                </button>
+            }
+        };
+        let chips = nodes.into_iter().zip(chips(&ids, &off)).map(chip);
+        (
+            chips.collect_view(),
+            (ids.len() > MAX_COMPARED).then_some(AT_MOST),
+        )
+    };
+    let refused = move || {
+        let (runs, off, no_book) = (page.running.read(), page.off.read(), page.no_book.read());
+        book_refused(&runs, &off, &no_book)
+    };
+    let pick = move |set: PeerSetKind| {
+        move |_| {
+            if set == PeerSetKind::Connected || refused().is_none() {
+                page.set.set(set);
+            }
+        }
+    };
+    let checked = move |set: PeerSetKind| move || (page.set.get() == set).to_string();
+    let books = move || page.set.get() != PeerSetKind::Connected;
+    let state_row = move || {
+        let set = page.set.get();
+        let choices = page
+            .report
+            .with(|report| state_choices(set, report.as_ref()));
+        let choice = move |(state, label): (Option<BookState>, &'static str)| {
+            let set = PeerSetKind::Book { state };
+            view! { <button type="button" role="radio" aria-checked=checked(set) on:click=pick(set)>{label}</button> }
+        };
+        let row = choices.into_iter().map(choice).collect_view();
+        books().then(|| view! { <div class="dash-segmented" role="radiogroup" aria-label="Book entries">{row}</div> })
+    };
+    let notes = move || {
+        let now = state.now.get();
+        let mut notes = Vec::new();
+        for node in running() {
+            let (name, kind) = node.info.with(|info| (info.name.clone(), info.kind));
+            let stats = node.stats.read();
+            let version = stats.as_ref().map_or("", |stats| &stats.zebrad_version);
+            let set = peers(&node.id());
+            notes.extend(set.map(|peers| source_text(&name, kind, version, &peers, now)));
+            let gauges = node
+                .metrics
+                .with(|metrics| metrics.as_ref().map(|m| m.peers));
+            if gauges.flatten().is_none() {
+                notes.push(format!("{name}: {NO_METRICS}"));
+            }
+        }
+        notes.extend(books().then(|| GOSSIPED_TIMES.to_owned()));
+        let short = page.history.with(|history| collecting(history.as_ref()));
+        notes.extend(short.then(|| COLLECTING.to_owned()));
+        notes
+            .into_iter()
+            .map(|note| view! { <li>{note}</li> })
+            .collect_view()
+    };
+    let overlap = move || {
+        let report = page.report.read();
+        let report = report.as_ref()?;
+        let mask = page.off.with(|off| chosen(report, off));
+        Some(overlap_text(
+            &project(&report.masks, mask),
+            mask,
+            network.get(),
+        ))
+    };
+    let first = move || page.report.with(Option::is_none).then_some(FIRST_SAMPLE);
+    view! {
+        <style>{crate::PEERS_CSS}</style>
+        <div class="peers">
+            <Show when=move || !page.running.read().is_empty() fallback=|| view! { <p class="muted">{NO_NODE}</p> }>
+                <div class="peers-controls">
+                    <div class="peers-chips" role="group" aria-label="Nodes compared">{chip_row}</div>
+                    <div class="dash-segmented" role="radiogroup" aria-label="Peer set">
+                        <button type="button" role="radio" aria-checked=checked(PeerSetKind::Connected)
+                            on:click=pick(PeerSetKind::Connected)>"Connected"</button>
+                        <button type="button" role="radio" aria-checked=move || books().to_string()
+                            aria-disabled=move || refused().is_some().to_string() title=refused
+                            on:click=pick(PeerSetKind::Book { state: None })>"Address book"</button>
+                    </div>
+                    {state_row}
+                    <RangeControl value=page.range />
+                </div>
+                {move || first().map(|text| view! { <p class="muted">{text}</p> })}
+                <ul class="peers-sources">{notes}</ul>
+                <section class="card peers-card"><h2>"Overlap"</h2><p>{overlap}</p></section>
+            </Show>
+        </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use launcher_types::{NodeInfo, RpcProblemKind, Status, peers::BookCounts};
+
+    use super::*;
+    use crate::api::ApiError;
+
+    fn id(text: &str) -> NodeId {
+        NodeId::new(text).expect("the tests name their nodes with lowercase slugs")
+    }
+
+    fn running_node(name: &str, run: u64) -> NodeState {
+        let info = NodeInfo {
+            id: id(name),
+            name: name.to_owned(),
+            ..crate::node_state::placeholder()
+        };
+        let node = NodeState::new_at(info, UNIX_EPOCH);
+        let status = Status {
+            phase: Phase::Running,
+            run,
+            ..Status::default()
+        };
+        node.record_status_at(status, UNIX_EPOCH);
+        node
+    }
+
+    fn node_peers(name: &str, source: SetSource) -> NodePeers {
+        NodePeers {
+            node: id(name),
+            source,
+            dropped: 0,
+            truncated: false,
+            counts: Default::default(),
+            book: None,
+            problem: None,
+        }
+    }
+
+    fn report(nodes: Vec<NodePeers>, masks: Vec<(u8, u32)>) -> PeersReport {
+        PeersReport {
+            at: 100,
+            nodes,
+            masks,
+            ..PeersReport::default()
+        }
+    }
+
+    /// A page on Mainnet over `nodes`, with its tab and window signals.
+    fn page(nodes: Vec<NodeState>) -> (PeersPage, RwSignal<Tab>, RwSignal<bool>) {
+        let (tab, shown) = (RwSignal::new(Tab::Peers), RwSignal::new(true));
+        let network = Signal::stored(Network::Mainnet);
+        let page = PeersPage::new(tab, shown, network, Signal::stored(nodes));
+        (page, tab, shown)
+    }
+
+    /// Runs `ask`, whose fake call answers at once.
+    fn ready<T>(ask: impl Future<Output = T>) -> T {
+        match pin!(ask).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(out) => out,
+            Poll::Pending => panic!("the fake call answers at once"),
+        }
+    }
+
+    #[test]
+    fn the_first_8_running_nodes_are_chosen_and_the_rest_greyed() {
+        let ids: Vec<NodeId> = (0..10).map(|n| id(&format!("node-{n}"))).collect();
+        let on = [vec![Some(true); 8], vec![None; 2]].concat();
+        assert_eq!(chips(&ids, &[]), on, "by default every comparable node");
+        let off = [ids[1].clone(), ids[9].clone()];
+        let states = chips(&ids, &off);
+        assert_eq!(
+            (states[0], states[1], states[9]),
+            (Some(true), Some(false), None)
+        );
+        assert!(AT_MOST.starts_with(&MAX_COMPARED.to_string()));
+    }
+
+    /// §4.6: the page asks only while it is on screen in a visible window and a node runs; the
+    /// chips do not change what it asks, so a chip change projects the report it holds.
+    #[test]
+    fn asks_wait_for_the_tab_and_the_window_and_a_chip_change_asks_nothing() {
+        Owner::new().with(|| {
+            let (a, b) = (running_node("zebra-a", 1), running_node("zebra-b", 1));
+            let (page, tab, shown) = page(vec![a, b]);
+            let asked = page.wanted.get_untracked().expect("on screen");
+            assert_eq!(
+                (asked.0.set, asked.1),
+                (PeerSetKind::Connected, Range::Hour4)
+            );
+            tab.set(Tab::Dashboard);
+            assert_eq!(page.wanted.get_untracked(), None, "another tab");
+            tab.set(Tab::Peers);
+            shown.set(false);
+            assert_eq!(page.wanted.get_untracked(), None, "a hidden window");
+            shown.set(true);
+
+            let held = report(
+                vec![
+                    node_peers("zebra-a", SetSource::Waiting),
+                    node_peers("zebra-b", SetSource::Waiting),
+                ],
+                vec![(0b01, 3), (0b11, 2), (0b10, 4)],
+            );
+            let overlap = |off: &[NodeId]| {
+                let mask = chosen(&held, off);
+                overlap_text(&project(&held.masks, mask), mask, Network::Mainnet)
+            };
+            assert_eq!(overlap(&[]), "9 IPs in the chosen sets · 2 in all of them");
+            page.off.set(vec![id("zebra-b")]);
+            assert_eq!(
+                page.wanted.get_untracked(),
+                Some(asked.clone()),
+                "nothing asked"
+            );
+            assert_eq!(
+                overlap(&page.off.get_untracked()),
+                "Pick a second node on Mainnet to compare"
+            );
+            assert_eq!(project(&held.masks, 0b01), [(0b01, 5)]);
+
+            page.set.set(PeerSetKind::Book { state: None });
+            assert_ne!(
+                page.wanted.get_untracked(),
+                Some(asked),
+                "a set change asks"
+            );
+            b.record_status_at(Status::default(), UNIX_EPOCH);
+            a.record_status_at(Status::default(), UNIX_EPOCH);
+            assert_eq!(page.wanted.get_untracked(), None, "no node runs");
+        });
+    }
+
+    /// §4.6: after a book report with a node still `Waiting`, the page asks again in 5 s, 6
+    /// times at most for one query; a connected report or a listed book is not asked early.
+    #[test]
+    fn a_waiting_book_is_asked_again_6_times_5_s_apart() {
+        Owner::new().with(|| {
+            let (page, ..) = page(vec![running_node("zebra-a", 1)]);
+            let answer = |source| Ok(report(vec![node_peers("zebra-a", source)], vec![]));
+            let ask = |source| ready(page.ask(async |_| answer(source)));
+            assert_eq!(ask(SetSource::Waiting), (None, None), "connected peers");
+            page.set.set(PeerSetKind::Book { state: None });
+            for _ in 0..6 {
+                assert_eq!(ask(SetSource::Waiting), (Some(RETRY_EVERY), None));
+            }
+            assert_eq!(ask(SetSource::Waiting), (None, None), "6 at most");
+            page.retries.set_value(0);
+            assert_eq!(ask(SetSource::Book { at: 90 }), (None, None), "listed");
+            assert_eq!(RETRY_EVERY, Duration::from_secs(5));
+
+            let fail = |text: &str| ready(page.ask(async |_| Err(ApiError(text.into()))));
+            assert_eq!(
+                fail("refused").1.as_deref(),
+                Some("Reading the peers: refused")
+            );
+            assert_eq!(fail("refused"), (None, None), "the same streak");
+            assert!(
+                page.report.get_untracked().is_some(),
+                "the last report stays"
+            );
+        });
+    }
+
+    /// Book is refused only once a book report found every chosen node's run without
+    /// `getnodeaddresses`; a restarted run may have it.
+    #[test]
+    fn book_is_refused_when_no_chosen_run_has_the_rpc() {
+        Owner::new().with(|| {
+            let (page, ..) = page(vec![
+                running_node("zebra-a", 1),
+                running_node("zakura-b", 4),
+            ]);
+            let refused = || {
+                let (runs, off) = (page.running.get_untracked(), page.off.get_untracked());
+                book_refused(&runs, &off, &page.no_book.get_untracked())
+            };
+            assert_eq!(refused(), None, "not asked yet");
+            page.set.set(PeerSetKind::Book { state: None });
+            let found = report(
+                vec![
+                    node_peers(
+                        "zebra-a",
+                        SetSource::Gossiped {
+                            at: 90,
+                            refused: false,
+                        },
+                    ),
+                    node_peers("zakura-b", SetSource::NoBook),
+                ],
+                vec![],
+            );
+            ready(page.ask(async |_| Ok(found)));
+            assert_eq!(page.no_book.get_untracked(), [(id("zakura-b"), 4)]);
+            assert_eq!(refused(), None, "zebra-a has it");
+            page.off.set(vec![id("zebra-a")]);
+            assert!(
+                refused()
+                    .unwrap_or_default()
+                    .starts_with("No chosen node has getnodeaddresses")
+            );
+            let restarted = [(id("zebra-a"), 1), (id("zakura-b"), 5)];
+            assert_eq!(
+                book_refused(&restarted, &[id("zebra-a")], &page.no_book.get_untracked()),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn the_state_row_shows_for_the_book_only_with_unknown_when_an_entry_has_it() {
+        let labels = |set, report: Option<&PeersReport>| -> Vec<&str> {
+            state_choices(set, report)
+                .into_iter()
+                .map(|(_, label)| label)
+                .collect()
+        };
+        assert!(labels(PeerSetKind::Connected, None).is_empty());
+        let all = PeerSetKind::Book { state: None };
+        let known = [
+            "All",
+            "live",
+            "stale",
+            "connecting",
+            "never connected",
+            "failed",
+        ];
+        assert_eq!(labels(all, None), known);
+        let mut node = node_peers("zebra-a", SetSource::Book { at: 90 });
+        node.book = Some(BookCounts {
+            at: 90,
+            states: [[3, 1], [0, 0], [0, 0], [9, 0], [2, 2], [0, 0]],
+        });
+        assert_eq!(
+            labels(all, Some(&report(vec![node.clone()], vec![]))),
+            known
+        );
+        node.book = node.book.map(|book| BookCounts {
+            states: [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 1]],
+            ..book
+        });
+        let unknown = [known.as_slice(), &["unknown"]].concat();
+        assert_eq!(labels(all, Some(&report(vec![node], vec![]))), unknown);
+        let picked = PeerSetKind::Book {
+            state: Some(BookState::Other),
+        };
+        assert_eq!(labels(picked, None), unknown, "still picked");
+    }
+
+    /// Every state of §4.6 says what it is.
+    #[test]
+    fn every_state_has_its_text() {
+        assert_eq!(NO_NODE, "Start a node to see its peers.");
+        assert_eq!(FIRST_SAMPLE, "Reading peers: asked once a minute.");
+        assert_eq!(NO_METRICS, "Needs the node's metrics endpoint");
+        assert!(GOSSIPED_TIMES.starts_with("Last-seen times of gossiped entries are untrusted"));
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let text = |kind, version, source| {
+            source_text("Zebra", kind, version, &node_peers("zebra-a", source), now)
+        };
+        let zebrad = NodeKind::Zebrad;
+        let texts = [
+            (
+                SetSource::Connected { at: 880 },
+                "Zebra: connected peers, 2 min ago",
+            ),
+            (
+                SetSource::Book { at: 700 },
+                "Zebra: address book, 5 min ago",
+            ),
+            (SetSource::Waiting, "Zebra: waiting for its first list"),
+            (
+                SetSource::Gossiped {
+                    at: 900,
+                    refused: true,
+                },
+                "Zebra refuses verbose because its RPC has no authentication: showing the addresses it gossips",
+            ),
+            (
+                SetSource::Gossiped {
+                    at: 900,
+                    refused: false,
+                },
+                "Zebra ignores verbose: showing the addresses it gossips",
+            ),
+            (
+                SetSource::Connected { at: u64::MAX },
+                "Zebra: connected peers, ",
+            ),
+        ];
+        for (source, expected) in texts {
+            assert_eq!(text(zebrad, "", source), expected);
+        }
+        assert_eq!(
+            text(zebrad, "7.3.0", SetSource::NoBook),
+            "Zebra: zebrad 7.3.0 has no getnodeaddresses: its address book cannot be listed"
+        );
+        assert_eq!(
+            text(NodeKind::Zakura, "1.9.1", SetSource::NoBook),
+            "Zebra: Zakura has no getnodeaddresses"
+        );
+        assert_eq!(
+            overlap_text(&[(1, 4)], 1, Network::Testnet),
+            "Pick a second node on Testnet to compare"
+        );
+        assert_eq!(COLLECTING, "Collecting: one point a minute.");
+        assert!(collecting(None));
+        let column = launcher_types::peers::PeerColumn {
+            t: 0,
+            book: None,
+            churn: None,
+        };
+        let history = |columns: usize| PeerHistory {
+            nodes: vec![(id("zebra-a"), vec![column; columns])],
+            ..PeerHistory::default()
+        };
+        assert!(collecting(Some(&history(1))));
+        assert!(!collecting(Some(&history(2))));
+        assert_eq!(
+            rpc_kind_text(RpcProblemKind::Timeout),
+            "no answer in time",
+            "a failing chip's"
+        );
+    }
+}

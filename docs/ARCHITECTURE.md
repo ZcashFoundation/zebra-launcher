@@ -16,8 +16,8 @@ kept as the historical design record; where the two differ, this file describes 
 +-------------------------------- Zeal (one process) --------------------------------+
 |                                                                                    |
 |  ui/  Leptos CSR (wasm) --- invoke / Channel<Vec<LogLine>> ---> src-tauri/         |
-|   |   Dashboard, Logs, Grafana, Configure, Docs, Node settings,      commands,     |
-|   |   Settings                                                   tray, updater,    |
+|   |   Dashboard, Peers, Logs, Grafana, Configure, Docs, Node         commands,     |
+|   |   settings, Settings                                         tray, updater,    |
 |   +-- <iframe> Grafana or local Docs assets (sandboxed, no IPC)      exit          |
 |                                                                      v             |
 |  crates/launcher-core  (no Tauri)                                                  |
@@ -1134,6 +1134,21 @@ statistics, the details, the settings, the metrics and the log facts. A stopped 
 card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
 outlive the page, which is mounted only while it is shown. Every other slot
 renders in every state: loading, running, stopped and refetching replace values in place.
+
+**Peers page.** `ui/src/pages/peers.rs` compares the Running nodes on the selected node's
+network, the first 8 in node order, as `get_peers` reports them ([PEERS.md](PEERS.md)). Each
+node has a chip, on by default; the rest are greyed ("8 at most"), and a chip whose node's poll
+fails has a warning mark with the failure's kind. A chip change narrows the report's masks to the
+chosen nodes in the UI (`project`) and asks nothing. A toggle picks the connected peers or the
+address books. Address book is refused, with a tooltip, once a book report found that no chosen
+node's run has `getnodeaddresses`. A book's state row (All, live, stale, connecting, never
+connected, failed, and unknown while an entry has a state Zeal does not know) picks its entries,
+and the range control (4 h by default) the history. The page asks for the report and the history
+(`get_peer_history`) at once and every 60 s (`PEERS_EVERY`) while it is the shown tab in a
+visible window and a node runs, and again when the set, the range or the Running nodes change,
+but not for a chip. While a book is `Waiting` it asks again every 5 s, 6 times at most for one
+query. Under the controls, one line per node says where its set comes from and how old it is,
+or why there is none.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
 summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing, near
