@@ -685,7 +685,7 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
     if !releases_offered() {
         return Err(NOT_OFFERED.into());
     }
-    if FETCHED.with_borrow(|fetched| fetched.contains(&(kind, tag.clone()))) {
+    if is_fetched(kind, &tag) {
         return Ok(());
     }
     DOWNLOADING.with_borrow_mut(|downloading| {
@@ -709,11 +709,7 @@ pub async fn fetch_release(kind: NodeKind, tag: String) -> Result<(), String> {
     if !tag.starts_with('v') {
         return Err(format!("{tag} has no {} release", kind.label()));
     }
-    FETCHED.with_borrow_mut(|fetched| {
-        if !fetched.contains(&(kind, tag.clone())) {
-            fetched.push((kind, tag));
-        }
-    });
+    mark_fetched(kind, &tag);
     Ok(())
 }
 
