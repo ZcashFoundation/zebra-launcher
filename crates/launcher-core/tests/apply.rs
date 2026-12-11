@@ -6,44 +6,52 @@
 //!
 //! Every await is bounded by [`within`], so a hang fails fast.
 
-use std::fs;
+use std::{fs, net::SocketAddr};
 
 use launcher_core::{
     apply,
     config::{self, ManagedKeys},
     paths::{NodePaths, Paths},
-    supervisor::{self, SupervisorError, SupervisorHandle},
+    supervisor::{Listener, SupervisorError},
 };
-use launcher_types::{ApplyOutcome, ConfigDocument, ExitClass, Network, Phase};
+use launcher_types::{ApplyOutcome, ConfigDocument, ExitClass, Network, Phase, PortRole};
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{LIMIT, fake_zebrad_command, fast_supervisor_config, within};
+use support::{
+    LIMIT, Monitored, fake_zebrad_command, fast_supervisor_config, free_ports, spawn_monitored,
+    within,
+};
 
 struct Fixture {
     _dir: tempfile::TempDir,
     paths: NodePaths,
     keys: ManagedKeys,
     original: ConfigDocument,
-    handle: SupervisorHandle,
+    handle: Monitored,
 }
 
 /// A managed `zebrad.toml` in a temporary layout and a supervisor running
-/// fake-zebrad in `mode` on it. The RPC listener takes any free port, so
-/// tests do not collide.
+/// fake-zebrad in `mode` on it. The RPC listener is on a port free a moment
+/// ago, so tests do not collide.
 fn fixture(mode: &str) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let launcher = Paths::under(dir.path());
     launcher.ensure_dirs().expect("dirs");
     let paths = launcher.launcher_node();
     let mut keys = ManagedKeys::defaults(Network::Mainnet, &paths, paths.default_state_dir());
-    keys.rpc_addr = "127.0.0.1:0".parse().expect("socket address");
+    keys.rpc_addr = SocketAddr::from(([127, 0, 0, 1], free_ports(1)[0]));
     config::ensure(&paths, &keys).expect("ensure");
     let original = config::read(&paths).expect("read");
 
     let mut config = fast_supervisor_config(fake_zebrad_command(mode, &paths.zebrad_config()));
     config.pidfile = Some(paths.pidfile());
-    let handle = supervisor::spawn(config).expect("spawn supervisor");
+    let rpc = Listener {
+        role: PortRole::Rpc,
+        addr: keys.rpc_addr,
+    };
+    config.listeners = tokio::sync::watch::channel(vec![rpc]).1;
+    let handle = spawn_monitored(config, paths.rpc_cookie_file());
     Fixture {
         _dir: dir,
         paths,
@@ -60,7 +68,7 @@ fn new_text(original: &ConfigDocument) -> String {
 async fn apply(fx: &Fixture) -> Result<ApplyOutcome, launcher_types::ApplyError> {
     within(apply::apply_and_restart(
         &fx.paths,
-        &fx.handle,
+        &fx.handle.handle,
         new_text(&fx.original),
         fx.original.token.clone(),
         &fx.keys,

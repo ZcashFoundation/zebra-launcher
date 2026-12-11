@@ -7,6 +7,7 @@
 
 use std::{
     future::Future,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -16,11 +17,12 @@ use std::{
 };
 
 use launcher_core::{
+    monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     policy::RestartPolicy,
     process::ZebradCommand,
-    supervisor::{SupervisorConfig, SupervisorHandle},
+    supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
 };
-use launcher_types::{LogLine, Status};
+use launcher_types::{LogLine, PortRole, Status};
 use tokio::{sync::mpsc, time::timeout};
 use tracing::{
     Event, Level, Subscriber,
@@ -72,6 +74,53 @@ pub fn free_ports(n: usize) -> Vec<u16> {
         held.push(listener);
     }
     ports
+}
+
+/// The `[rpc]` table of a test zebrad's `zebrad.toml`, with its endpoint on a loopback port
+/// free a moment ago and its cookie in `cookie_dir`, and the listener a supervisor checks
+/// before each spawn and reports as the run's `Status.rpc_addr`.
+pub fn rpc_endpoint(cookie_dir: &Path) -> (String, Listener) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], free_ports(1)[0]));
+    let dir = toml_edit::Value::from(cookie_dir.to_str().expect("a UTF-8 test directory"));
+    let toml = format!("[rpc]\nlisten_addr = \"{addr}\"\ncookie_dir = {dir}\n");
+    (
+        toml,
+        Listener {
+            role: PortRole::Rpc,
+            addr,
+        },
+    )
+}
+
+/// A supervisor with the RPC monitor a node's runtime gives it, which marks each run ready
+/// once its zebrad answers `getblockchaininfo`. It dereferences to the supervisor's handle;
+/// the monitor stops with its outputs, so they are kept here.
+#[derive(Clone, Debug)]
+pub struct Monitored {
+    pub handle: SupervisorHandle,
+    pub monitor: MonitorOutput,
+}
+
+impl std::ops::Deref for Monitored {
+    type Target = SupervisorHandle;
+
+    fn deref(&self) -> &SupervisorHandle {
+        &self.handle
+    }
+}
+
+/// Spawns `config`'s supervisor and its RPC monitor, which reads zebrad's cookie at
+/// `cookie_file` and polls every 50 ms.
+pub fn spawn_monitored(config: SupervisorConfig, cookie_file: PathBuf) -> Monitored {
+    let handle = supervisor::spawn(config).expect("spawn supervisor");
+    let monitor = monitor::spawn(
+        handle.watch_status(),
+        MonitorConfig {
+            supervisor: Some(handle.clone()),
+            ..MonitorConfig::new(cookie_file, Cadence::uniform(Duration::from_millis(50)))
+        },
+    );
+    Monitored { handle, monitor }
 }
 
 /// The `fake-zebrad` binary Cargo built for these tests.

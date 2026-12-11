@@ -123,7 +123,8 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
 /// handle set its program (it resolves it at every start, so a program that
 /// does not resolve now does not keep Zeal from opening), checks `listeners`
 /// before every start and kills zebrad when a stop takes
-/// longer than the node's stop grace, its RPC monitor and its metrics poller,
+/// longer than the node's stop grace, its RPC monitor, which marks each run
+/// ready once its RPC answers, and its metrics poller,
 /// which count their requests on one counter for the node; and tracks the
 /// node on `hub`, which reads the process tree of each of the supervisor's
 /// runs. The node is registered on the hub before its supervisor exists, so
@@ -173,6 +174,7 @@ pub fn spawn(
         MonitorConfig {
             requests: Arc::clone(&requests),
             span: log_span.clone(),
+            supervisor: Some(supervisor.clone()),
             ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_cadence)
         },
     );

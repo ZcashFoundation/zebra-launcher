@@ -7,10 +7,10 @@
 //! ZEBRAD_BIN=/path/to/zebrad cargo test -p launcher-core --test real_zebrad -- --include-ignored --nocapture
 //! ```
 //!
-//! They start zebrad on Regtest through the supervisor, with every listener on
-//! loopback and all state in a temporary directory, and check the log lines and
-//! exit behaviour the supervisor relies on. Every await is bounded by a timeout
-//! generous enough for a slow CI machine.
+//! They start zebrad on Regtest through the supervisor and the RPC monitor that marks
+//! its runs ready, with every listener on loopback and all state in a temporary
+//! directory, and check the log lines and exit behaviour the supervisor relies on.
+//! Every await is bounded by a timeout generous enough for a slow CI machine.
 
 use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener},
@@ -20,15 +20,15 @@ use std::{
 
 use launcher_core::{
     logfile::RotatingLogConfig,
-    logs::Detector,
     process::ZebradCommand,
-    supervisor::{self, SupervisorConfig, SupervisorError, SupervisorHandle},
+    supervisor::{Listener, SupervisorConfig, SupervisorError},
 };
-use launcher_types::{ExitClass, LogEvent, Phase};
+use launcher_types::{ExitClass, Phase, PortRole};
+use tokio::sync::watch;
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{contains, dump, wait_status, within_limit};
+use support::{Monitored, contains, dump, free_ports, spawn_monitored, wait_status, within_limit};
 
 /// Starting includes opening the state database, which can be slow on CI.
 const START_LIMIT: Duration = Duration::from_secs(120);
@@ -57,12 +57,6 @@ fn zebrad_bin() -> Option<PathBuf> {
     }
 }
 
-/// A loopback port that was free a moment ago.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a free port");
-    listener.local_addr().expect("local addr").port()
-}
-
 /// A TOML literal string for a path (no escapes, so Windows paths work).
 fn toml_path(path: &Path) -> String {
     let text = path.display().to_string();
@@ -72,16 +66,27 @@ fn toml_path(path: &Path) -> String {
 
 /// One zebrad instance: its config, cookie dir and supervisor config.
 struct Instance {
-    metrics_port: u16,
+    rpc_addr: SocketAddr,
+    metrics_addr: SocketAddr,
     cookie_dir: PathBuf,
     config: SupervisorConfig,
 }
 
-/// Writes a Regtest config under `dir` that keeps state in `state_dir`, and a
-/// supervisor config with a pid file, a log file and a 60 s stop grace.
+impl Instance {
+    /// Its supervisor, with the RPC monitor that marks its runs ready.
+    fn spawn(&self) -> Monitored {
+        spawn_monitored(self.config.clone(), self.cookie_dir.join(".cookie"))
+    }
+}
+
+/// Writes a Regtest config under `dir` that keeps state in `state_dir`, with its RPC and
+/// metrics on ports free a moment ago, and a supervisor config with a pid file, a log file
+/// and a 60 s stop grace.
 fn instance(zebrad: &Path, dir: &Path, state_dir: &Path) -> Instance {
     std::fs::create_dir_all(dir).expect("instance dir");
-    let metrics_port = free_port();
+    let ports = free_ports(2);
+    let loopback = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let (rpc_addr, metrics_addr) = (loopback(ports[0]), loopback(ports[1]));
     let cookie_dir = dir.join("rpc");
     let config_path = dir.join("zebrad.toml");
     let toml = format!(
@@ -94,11 +99,11 @@ fn instance(zebrad: &Path, dir: &Path, state_dir: &Path) -> Instance {
          cache_dir = {state}\n\
          \n\
          [rpc]\n\
-         listen_addr = \"127.0.0.1:0\"\n\
+         listen_addr = \"{rpc_addr}\"\n\
          cookie_dir = {cookie}\n\
          \n\
          [metrics]\n\
-         endpoint_addr = \"127.0.0.1:{metrics_port}\"\n\
+         endpoint_addr = \"{metrics_addr}\"\n\
          \n\
          [tracing]\n\
          use_color = false\n",
@@ -111,29 +116,23 @@ fn instance(zebrad: &Path, dir: &Path, state_dir: &Path) -> Instance {
     config.stop_grace = Duration::from_secs(60);
     config.pidfile = Some(dir.join("zebrad.pid"));
     config.log_file = Some(RotatingLogConfig::new(dir.join("zebrad.log")));
+    let listener = |role, addr| Listener { role, addr };
+    config.listeners = watch::channel(vec![
+        listener(PortRole::Rpc, rpc_addr),
+        listener(PortRole::Metrics, metrics_addr),
+    ])
+    .1;
     Instance {
-        metrics_port,
+        rpc_addr,
+        metrics_addr,
         cookie_dir,
         config,
     }
 }
 
-/// The name of each startup event the supervisor depends on.
-fn startup_event_name(event: &LogEvent) -> Option<&'static str> {
-    Some(match event {
-        LogEvent::TracingStarted => "TracingStarted",
-        LogEvent::MetricsOpened { .. } => "MetricsOpened",
-        LogEvent::StartingZebrad => "StartingZebrad",
-        LogEvent::P2pOpened { .. } => "P2pOpened",
-        LogEvent::RpcCookieWritten => "RpcCookieWritten",
-        LogEvent::RpcOpened { .. } => "RpcOpened",
-        _ => return None,
-    })
-}
-
-/// Starts `config` and waits until zebrad's RPC and metrics endpoints are open.
-async fn start_running(config: SupervisorConfig) -> SupervisorHandle {
-    let handle = supervisor::spawn(config).expect("spawn supervisor");
+/// Starts `node` and waits until its RPC answers (phase `Running`).
+async fn start_running(node: &Instance) -> Monitored {
+    let handle = node.spawn();
     if let Err(err) = within_limit(START_LIMIT, "start", handle.start()).await {
         let history = within_limit(CMD_LIMIT, "history", handle.history_since(0))
             .await
@@ -141,8 +140,8 @@ async fn start_running(config: SupervisorConfig) -> SupervisorHandle {
         dump(&history);
         panic!("zebrad did not start: {err}");
     }
-    wait_status(&handle, START_LIMIT, "RPC and metrics open", |s| {
-        s.rpc_addr.is_some() && s.metrics_addr.is_some()
+    wait_status(&handle, START_LIMIT, "RPC answering", |s| {
+        s.phase == Phase::Running
     })
     .await;
     handle
@@ -159,49 +158,13 @@ async fn regtest_starts_reports_and_stops_cleanly() {
     let pidfile = node.config.pidfile.clone().expect("pidfile");
     let log_file = node.config.log_file.clone().expect("log file").path;
 
-    let handle = start_running(node.config.clone()).await;
+    let handle = start_running(&node).await;
     let status = handle.status();
     assert_eq!(status.phase, Phase::Running);
     assert!(status.pid.is_some());
     assert!(pidfile.exists(), "pid file written while running");
-    assert_eq!(
-        status.metrics_addr,
-        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, node.metrics_port)))
-    );
-    let rpc_addr = status.rpc_addr.expect("rpc addr");
-    assert!(rpc_addr.ip().is_loopback(), "{rpc_addr}");
-    assert_ne!(rpc_addr.port(), 0, "the real port is reported, not 0");
-
-    // The startup events, recomputed from the history, in the order zebrad logs them.
-    let sub = within_limit(CMD_LIMIT, "subscribe", handle.subscribe())
-        .await
-        .expect("subscribe");
-    let mut detector = Detector::new();
-    let events: Vec<LogEvent> = sub
-        .history
-        .iter()
-        .filter_map(|line| detector.detect(line))
-        .collect();
-    let names: Vec<_> = events.iter().filter_map(startup_event_name).collect();
-    if names
-        != [
-            "TracingStarted",
-            "MetricsOpened",
-            "StartingZebrad",
-            "P2pOpened",
-            "RpcCookieWritten",
-            "RpcOpened",
-        ]
-    {
-        dump(&sub.history);
-        panic!("unexpected startup events: {events:#?}");
-    }
-    assert!(events.contains(&LogEvent::RpcOpened { addr: rpc_addr }));
-    for event in &events {
-        if let LogEvent::P2pOpened { addr } = event {
-            assert!(addr.ip().is_loopback(), "{addr}");
-        }
-    }
+    assert_eq!(status.rpc_addr, Some(node.rpc_addr));
+    assert_eq!(status.metrics_addr, Some(node.metrics_addr));
 
     // zebrad wrote its RPC cookie where the config said, in `__cookie__:<base64>` form.
     let cookie = std::fs::read_to_string(node.cookie_dir.join(".cookie")).expect("read .cookie");
@@ -287,11 +250,11 @@ async fn second_instance_on_the_same_state_fails_with_db_locked() {
     let first = instance(&zebrad, &dir.path().join("first"), &state);
     let second = instance(&zebrad, &dir.path().join("second"), &state);
 
-    let first_handle = start_running(first.config).await;
+    let first_handle = start_running(&first).await;
 
-    let second_handle = supervisor::spawn(second.config).expect("spawn supervisor");
-    // zebrad logs "Starting zebrad" before it opens the state, so the start can
-    // succeed and the lock panic follow it, or zebrad can exit first.
+    let second_handle = second.spawn();
+    // zebrad opens the state before its RPC, so the start normally learns of the
+    // lock panic; it is not relied on.
     match within_limit(START_LIMIT, "second start", second_handle.start()).await {
         Ok(()) => eprintln!("second zebrad reached Running before the lock panic"),
         Err(SupervisorError::ExitedDuringStart(info)) => {
@@ -382,8 +345,8 @@ async fn a_taken_light_wallet_port_fails_as_port_in_use() {
     let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
     add_light_endpoint(&node, taken.local_addr().expect("addr"));
 
-    let handle = supervisor::spawn(node.config.clone()).expect("spawn supervisor");
-    // zebrad logs `Starting zebrad` before it opens the endpoint, so the start may succeed.
+    let handle = node.spawn();
+    // zebrad opens its RPC before the light wallet endpoint, so the start may succeed.
     match within_limit(START_LIMIT, "start", handle.start()).await {
         Ok(()) | Err(SupervisorError::ExitedDuringStart(_)) => {}
         Err(err) => panic!("start: {err}"),

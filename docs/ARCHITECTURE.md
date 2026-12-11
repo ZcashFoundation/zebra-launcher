@@ -269,14 +269,26 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 
 | Channel | Direction | Carries |
 | --- | --- | --- |
-| `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
-| `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`) |
-| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `pid`, `started_at`, the `rpc_addr` and `metrics_addr` zebrad logged as opened, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
+| `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`), `Ready{run}` (the RPC monitor's: that run's RPC answered) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
+| `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`); the RPC and metrics ones are each run's `Status.rpc_addr` and `metrics_addr` |
+| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `run` (the current or last run's id), `pid`, `started_at`, the run's `rpc_addr` and `metrics_addr`, set from the node's listeners at the spawn, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
 | `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (a `FinalReadings` whose requests the hub takes): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
 | `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream, with the WARN and ERROR lines of every run (`LogCounts{run, warn, error, stderr, problems_total}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, the run's counts started again from 0 under the new run's id in `install_run` while `problems_total` carries on, and published as they move; the tick carries them at most every 5 s. The UI badges every node from them (**Log analysis** under [Status and metrics](#status-and-metrics)) |
 | `oneshot` | reply | each command's answer; `History{since}` returns lines from the 2,000-line `VecDeque` ring (`SupervisorConfig::history_capacity`), for late subscribers; a `Subscribe` replays the whole ring, so the replay is at most 2,000 lines too; `LogSubscription::from_seq` keeps of it the lines a subscriber does not hold yet |
+
+**Readiness.** A run is `Starting` from its spawn until the node's RPC monitor gets its
+first answer to `getblockchaininfo` at the node's RPC address and sends `Ready{run}`
+(`SupervisorHandle::mark_ready`); then it is `Running`. A `Ready` for any other run, sent
+before a restart, is ignored. No log line gates this, so a zebrad with
+`[tracing] filter = "warn"`, a coloured log, or another implementation's targets gets there
+too: the log events only classify how a run ends. A start is answered once its run is ready,
+or after `START_REPLY_WAIT` (30 s, `SupervisorConfig::start_reply_wait`) with `Ok` and the
+node still `Starting`, so the start IPC returns and its start permit drops. For the first
+30 s of a start the monitor counts a refused call or a cookie not written yet as no RPC
+problem, since zebrad is not listening yet; after that, `rpc_error` says why it does not
+answer.
 
 The actor also writes a rotating `zebrad.log` for post-crash support
 (`crates/launcher-core/src/logfile.rs`), on a thread of its own (`zebrad-log-writer`)
@@ -643,7 +655,7 @@ file against the new zebrad, and a key the new version rejects fails that start 
 the start fails, the launcher does not retry, and a node's ports cannot be moved in the
 launcher yet (except with its network), so the user frees the port
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#a-port-is-already-in-use)). The RPC monitor polls
-the address zebrad logged as opened (`Status.rpc_addr`), which is the managed one.
+the node's RPC address (`Status.rpc_addr`, from its port), which is the managed one.
 
 Launcher settings live in `launcher.json` (schema version 3), owned by a settings actor
 that is the file's only writer: the launcher's own settings (updates, close to tray,
@@ -766,7 +778,9 @@ no date (`end_of_support`); the dashboard's countdown, the health verdict and th
 `eos_within` read the corrected date. The monitor publishes `watch<Option<NodeStats>>`
 (`best`, the best block's height and hash from one state read, which the herd compares;
 `warning`, zebrad's own `getinfo.errors`; `ready`, `None` until Zeal asks zebrad's `/ready`)
-and `watch<Option<NodeDetails>>`. Only the tip is asked until it answers; both appear once
+and `watch<Option<NodeDetails>>`. Only the tip is asked until it answers, and its first
+answer in a `Starting` run makes the run `Running` (**Readiness** under
+[Supervisor](#supervisor)); both appear once
 `getinfo` and `getmempoolinfo`, asked then, have come back. A tier that fails keeps the
 values it last answered, and only the tip's answers refresh `updated_at`. The first failed
 call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's

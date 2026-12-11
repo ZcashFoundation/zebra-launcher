@@ -49,7 +49,7 @@ impl NodeGates {
         })
     }
 
-    /// A start holds a permit until zebrad accepted its configuration, and a
+    /// A start holds a permit until zebrad's RPC answered (at most 30 s), and a
     /// restart or a config apply holds one across its stop and its start: so
     /// while one is held, zebrad runs again without the user. A data change
     /// or a removal, which holds every permit, is not a start.

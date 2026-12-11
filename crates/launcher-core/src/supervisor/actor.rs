@@ -8,7 +8,7 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase,
+    ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase, PortRole,
     StaleProcessInfo, Status, StopReport,
 };
 use tokio::{
@@ -119,9 +119,9 @@ impl Exited {
 /// Where a run is in its life. Every handler matches on this, so a command
 /// that arrives after the child exited cannot act on a reaped pid.
 enum RunState {
-    /// Spawned; waiting for `Starting zebrad`.
+    /// Spawned; waiting for its RPC to answer (`Cmd::Ready`).
     Starting,
-    /// zebrad accepted its configuration.
+    /// Its RPC answered.
     Running,
     /// A stop was requested; waiting for the child to exit.
     Stopping(StopState),
@@ -184,7 +184,8 @@ struct Run {
     /// ([`ChildEvent::ExitSeen`]); its `Exited` has not come yet. A stop under way then has
     /// nothing left to stop, so its deadline is not armed and it is never escalated.
     exit_seen: bool,
-    /// Callers waiting for this run to reach `Running`.
+    /// Callers waiting for this run to reach `Running`, for at most
+    /// [`SupervisorConfig::start_reply_wait`] from its spawn.
     start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     started_at: Instant,
     tasks: Vec<JoinHandle<()>>,
@@ -328,6 +329,9 @@ impl Actor {
         let mut deadline = self.backoff_until;
         if let Some(run) = &self.run {
             let run_deadline = match &run.state {
+                RunState::Starting if !run.start_replies.is_empty() => {
+                    run.started_at.checked_add(self.config.start_reply_wait)
+                }
                 RunState::Stopping(stop) if !stop.escalated && !run.exit_seen => {
                     Some(stop.deadline)
                 }
@@ -369,6 +373,7 @@ impl Actor {
                 }
                 Err(why) => self.config.unresolved = Some(why),
             },
+            Cmd::Ready { run } => self.on_ready(run),
         }
     }
 
@@ -636,6 +641,11 @@ impl Actor {
         let spawned_at = SystemTime::now();
         let spawned = Instant::now();
         let probe = handle.probe(id, spawned_at, spawned);
+        let (rpc_addr, metrics_addr) = {
+            let listeners = self.config.listeners.borrow();
+            let addr = |role: PortRole| listeners.iter().find(|l| l.role == role).map(|l| l.addr);
+            (addr(PortRole::Rpc), addr(PortRole::Metrics))
+        };
 
         // A spawned task does not inherit the actor's span: the exit waiter, which logs, runs in
         // the node's own. The pumps log nothing, so they are not entered into it on every line.
@@ -681,10 +691,11 @@ impl Actor {
         self.probe.send_replace(Some(probe));
         self.status.send_modify(|s| {
             s.phase = Phase::Starting;
+            s.run = id;
             s.pid = Some(pid);
             s.started_at = Some(spawned_at);
-            s.rpc_addr = None;
-            s.metrics_addr = None;
+            s.rpc_addr = rpc_addr;
+            s.metrics_addr = metrics_addr;
         });
         self.note(format!("zebrad started (pid {pid})"));
     }
@@ -785,7 +796,19 @@ impl Actor {
         if let Some(run) = self.run.as_mut() {
             // zebrad has exited, held for its final reading: the stop is done.
             let exited = run.exit_seen;
+            let wait = self.config.start_reply_wait;
+            let answer_starts = run.started_at.checked_add(wait).is_some_and(|at| now >= at);
             match &mut run.state {
+                // The run's RPC has not answered in time: the starts return, and the status
+                // shows it still starting.
+                RunState::Starting if answer_starts && !run.start_replies.is_empty() => {
+                    for reply in run.start_replies.drain(..) {
+                        let _ = reply.send(Ok(()));
+                    }
+                    self.note(format!(
+                        "zebrad's RPC did not answer within {wait:?}; it is still starting"
+                    ));
+                }
                 RunState::Stopping(stop) if !stop.escalated && !exited && now >= stop.deadline => {
                     stop.escalated = true;
                     stop.forced = true;
@@ -1086,35 +1109,21 @@ impl Actor {
             if run.deterministic_cause.is_none() {
                 run.deterministic_cause = classify_event(&event);
             }
-            self.apply_event(event);
-        }
-    }
-
-    fn apply_event(&mut self, event: LogEvent) {
-        let Some(run) = self.run.as_mut() else {
-            return;
-        };
-        match event {
-            LogEvent::StartingZebrad => self.on_ready(),
-            LogEvent::RpcOpened { addr } => self.status.send_modify(|s| s.rpc_addr = Some(addr)),
-            LogEvent::MetricsOpened { addr } => {
-                self.status.send_modify(|s| s.metrics_addr = Some(addr));
-            }
-            LogEvent::FatalError { message }
+            if let LogEvent::FatalError { message }
             | LogEvent::Panic { message }
             | LogEvent::DbLocked { message }
             | LogEvent::PortInUse { message }
-            | LogEvent::EosHalt { message } => {
+            | LogEvent::EosHalt { message } = event
+            {
                 run.detail.get_or_insert(message);
             }
-            _ => {}
         }
     }
 
-    /// The current run is ready: a run still starting is Running, and the starts waiting on it
-    /// learn that it came up.
-    fn on_ready(&mut self) {
-        let Some(run) = self.run.as_mut() else {
+    /// Run `id`'s RPC answered: a run still starting is Running, and the starts waiting on it
+    /// learn that it came up. Another run's Ready, sent before a restart, changes nothing.
+    fn on_ready(&mut self, id: u64) {
+        let Some(run) = self.run.as_mut().filter(|run| run.id == id) else {
             return;
         };
         match run.state {
@@ -1132,8 +1141,8 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                 }
             }
-            // Already running, or the child exited before this line was
-            // processed: an exited run never becomes Running.
+            // Already running, or the child exited before this was handled:
+            // an exited run never becomes Running.
             RunState::Running | RunState::Exited(_) => {}
         }
     }

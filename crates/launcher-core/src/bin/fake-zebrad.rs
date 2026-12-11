@@ -25,6 +25,7 @@
 //! | `stderr-flood` | writes 20 000 lines to stderr after start-up, then behaves like `ok` |
 //! | `non-utf8` | writes a line of invalid UTF-8 to stdout, then behaves like `ok` |
 //! | `close-on-wrong-cookie` | like `ok`, but closes an RPC connection with a wrong or missing cookie without an answer, as zebrad 7.0.0 does, where `ok` answers `401` |
+//! | `filter-warn` | like `ok`, but prints no INFO line, as zebrad with `[tracing] filter = "warn"`: no `Starting zebrad` and no `Opened` lines, while it still serves RPC and metrics |
 //!
 //! `FAKE_ZEBRAD_STARTUP_DELAY_MS` delays the lines after `Starting zebrad`, and
 //! `FAKE_ZEBRAD_HEARTBEAT_MS` sets the heartbeat interval (default 500 ms).
@@ -116,7 +117,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -134,6 +135,8 @@ use tokio::{
 mod chain;
 
 const RPC_ADDR: &str = "127.0.0.1:8232";
+/// Set in `filter-warn` mode: [`log`] prints no INFO line.
+static NO_INFO: AtomicBool = AtomicBool::new(false);
 const METRICS_ADDR: &str = "127.0.0.1:9999";
 /// The page the metrics endpoint serves: a real zebrad's, see the fixtures README.
 const METRICS_PAGE: &str = include_str!("../../tests/fixtures/zebrad-7.0.0-metrics.txt");
@@ -223,6 +226,7 @@ fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
     let mode = std::env::var("FAKE_ZEBRAD_MODE").unwrap_or_else(|_| "ok".to_string());
     let startup_delay = env_millis("FAKE_ZEBRAD_STARTUP_DELAY_MS", 0);
     let heartbeat = env_millis("FAKE_ZEBRAD_HEARTBEAT_MS", 500);
+    NO_INFO.store(mode == "filter-warn", Ordering::Relaxed);
 
     if mode == "config-error" {
         eprintln!(
@@ -289,9 +293,12 @@ async fn run(
         "started tracing component filter=\"info\" TRACING_STATIC_MAX_LEVEL=LevelFilter::INFO LOG_STATIC_MAX_LEVEL=Info",
     );
     log("INFO", None, "zebrad::application", "Diagnostic metadata:");
-    println!("version: {}+fake", reported_version());
-    println!("Zcash network: Regtest");
-    println!("features: fake");
+    // The rest of that INFO message.
+    if !NO_INFO.load(Ordering::Relaxed) {
+        println!("version: {}+fake", reported_version());
+        println!("Zcash network: Regtest");
+        println!("features: fake");
+    }
     match &config {
         Some(path) => log(
             "INFO",
@@ -1299,8 +1306,12 @@ fn wait_for_signal() -> impl std::future::Future<Output = Shutdown> + 'static {
     }
 }
 
-/// Prints a line in zebrad's `tracing` Full format.
+/// Prints a line in zebrad's `tracing` Full format, unless it is an INFO line in `filter-warn`
+/// mode.
 fn log(level: &str, spans: Option<&str>, target: &str, message: &str) {
+    if level == "INFO" && NO_INFO.load(Ordering::Relaxed) {
+        return;
+    }
     let spans = spans.map(|s| format!("{s}: ")).unwrap_or_default();
     println!(
         "{} {level:>5} {spans}{target}: {message}",

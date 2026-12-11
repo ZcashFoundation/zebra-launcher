@@ -6,9 +6,9 @@ use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
 use launcher_core::{
     log_span::LogSpan,
     metrics::poller::{self, FAILURE_LIMIT},
-    supervisor,
+    supervisor::Listener,
 };
-use launcher_types::{MetricsSnapshot, Phase, Status, metrics::names};
+use launcher_types::{MetricsSnapshot, Phase, PortRole, Status, metrics::names};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -18,7 +18,8 @@ use tokio::{
 #[path = "support/helpers.rs"]
 mod support;
 use support::{
-    LIMIT, fake_zebrad, fake_zebrad_command, fast_supervisor_config, within, within_limit,
+    LIMIT, fake_zebrad, fake_zebrad_command, fast_supervisor_config, free_ports, rpc_endpoint,
+    spawn_monitored, within, within_limit,
 };
 
 /// A fake-zebrad config that binds its metrics endpoint to a free loopback port.
@@ -44,9 +45,20 @@ async fn wait_for(
 async fn a_snapshot_appears_while_running_and_clears_on_stop() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("zebrad.toml");
-    std::fs::write(&config_path, METRICS_CONFIG).expect("write config");
-    let config = fast_supervisor_config(fake_zebrad_command("ok", &config_path));
-    let handle = supervisor::spawn(config).expect("spawn supervisor");
+    let cookie_dir = dir.path().join("rpc");
+    let (rpc_table, rpc) = rpc_endpoint(&cookie_dir);
+    let endpoint = Listener {
+        role: PortRole::Metrics,
+        addr: SocketAddr::from(([127, 0, 0, 1], free_ports(1)[0])),
+    };
+    let toml = format!(
+        "[network]\nnetwork = \"Regtest\"\n{rpc_table}[metrics]\nendpoint_addr = \"{}\"\n",
+        endpoint.addr
+    );
+    std::fs::write(&config_path, toml).expect("write config");
+    let mut config = fast_supervisor_config(fake_zebrad_command("ok", &config_path));
+    config.listeners = watch::channel(vec![rpc, endpoint]).1;
+    let handle = spawn_monitored(config, cookie_dir.join(".cookie"));
     let mut metrics = poller::spawn(
         handle.watch_status(),
         Duration::from_millis(200),
@@ -64,8 +76,7 @@ async fn a_snapshot_appears_while_running_and_clears_on_stop() {
     )
     .await
     .expect("some");
-    let addr = handle.status().metrics_addr.expect("metrics address");
-    assert_ne!(addr.port(), 0, "the fake printed its bound port");
+    assert_eq!(handle.status().metrics_addr, Some(endpoint.addr));
     assert_eq!(snapshot.gauge(names::READY_PEERS), Some(0.0));
     assert_eq!(snapshot.counter(names::VERIFIED_BLOCKS), Some(1.0));
     assert!(snapshot.at <= std::time::SystemTime::now());

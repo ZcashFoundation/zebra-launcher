@@ -366,8 +366,8 @@ impl NodeHandle {
 
     /// Starts the node the way every start does: not before the first run is
     /// done ([`firstrun::start_allowed`]) and not while its data is being
-    /// changed, holding a start permit until zebrad accepted its
-    /// configuration, after [`Self::prepare`].
+    /// changed, holding a start permit until zebrad's RPC answered, or at most
+    /// [`supervisor::START_REPLY_WAIT`], after [`Self::prepare`].
     pub async fn start(
         &self,
         settings: &Settings,

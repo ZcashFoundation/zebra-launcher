@@ -48,25 +48,9 @@ fn regtest_start_and_graceful_shutdown() {
     let events = detect_all(&lines);
     assert_eq!(
         events,
-        vec![
-            LogEvent::TracingStarted,
-            LogEvent::MetricsOpened {
-                addr: "127.0.0.1:19999".parse().unwrap()
-            },
-            LogEvent::StartingZebrad,
-            LogEvent::P2pOpened {
-                addr: "127.0.0.1:46417".parse().unwrap()
-            },
-            LogEvent::RpcCookieWritten,
-            LogEvent::RpcOpened {
-                addr: "127.0.0.1:45221".parse().unwrap()
-            },
-            LogEvent::ShutdownRequested {
-                reason: "SIGTERM".into()
-            },
-            LogEvent::ShuttingDown,
-            LogEvent::Stopped,
-        ]
+        vec![LogEvent::ShutdownRequested {
+            reason: "SIGTERM".into()
+        }]
     );
     assert_eq!(classify_exit(Some(0), cause(&events)), ExitClass::Clean);
 }

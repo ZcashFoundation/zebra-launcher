@@ -63,6 +63,23 @@ for a second Mainnet node, 19999 for a second node's metrics), shown in its Node
 The usual cause is a second zebrad, for example one started from a terminal. Find it with
 `lsof -i :8233` (Linux, macOS) or `Get-NetTCPConnection -LocalPort 8233` (Windows).
 
+## A node stays Starting
+
+A node is Starting from the moment the launcher starts zebrad until zebrad's RPC answers on
+the node's RPC port; then it is Running. No log line decides it, so a
+`[tracing] filter = "warn"` set in Configure does not keep a node Starting. A start waits
+at most 30 s for the RPC: then the start returns with the node still Starting, so the node
+can be removed (a start under way refuses that). For those first 30 s the launcher shows no RPC problem while
+zebrad is not listening yet; after that the node's RPC problem says why its calls fail:
+
+- refused: zebrad has not opened its RPC port yet. Opening the state, or upgrading its
+  database, can take minutes; zebrad's log shows what it is doing. After 5 minutes the
+  node shows "Slow start".
+- the cookie cannot be read: zebrad has not written it yet.
+- a timeout: zebrad listens but is too busy to answer.
+
+If zebrad exits meanwhile, the node shows how it ended, as for any run.
+
 ## Database likely already open
 
 Another zebrad is using the same state directory, which is locked. The launcher does not

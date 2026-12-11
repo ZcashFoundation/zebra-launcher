@@ -818,6 +818,7 @@ mod tests {
             phase: Phase::Running,
             pid: Some(pid),
             started_at: Some(at(10)),
+            run: 1,
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: None,
             last_exit: None,

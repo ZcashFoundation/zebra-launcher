@@ -284,28 +284,13 @@ impl LogCounts {
     }
 }
 
-/// A notable event detected in zebrad's output.
+/// A notable event detected in zebrad's output: what classifies how a run ends, and the
+/// end-of-support warning. No log line gates readiness: a run is Running once its RPC answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LogEvent {
-    /// zebrad's tracing component is up: the first line of every run.
-    TracingStarted,
-    /// The Prometheus metrics listener is bound.
-    MetricsOpened { addr: SocketAddr },
-    /// The Zcash P2P listener is bound.
-    P2pOpened { addr: SocketAddr },
-    /// The RPC auth cookie file has been written.
-    RpcCookieWritten,
-    /// The JSON-RPC listener is bound.
-    RpcOpened { addr: SocketAddr },
-    /// `Starting zebrad`: the configuration loaded and the components initialised.
-    StartingZebrad,
     /// A shutdown was requested; `reason` is `SIGTERM`, `SIGINT`, `Ctrl-C`, or similar.
     ShutdownRequested { reason: String },
-    /// Tasks are being shut down.
-    ShuttingDown,
-    /// `stopping zebrad`: the last line of a graceful shutdown.
-    Stopped,
     /// End-of-support warning: this release halts soon.
     EosWarn { message: String },
     /// End-of-support halt: this release is too old and refuses to run.
@@ -364,9 +349,9 @@ pub enum Phase {
     /// No zebrad is running and none is scheduled.
     #[default]
     Stopped,
-    /// zebrad was spawned and is loading its configuration.
+    /// zebrad was spawned, and its RPC has not answered yet.
     Starting,
-    /// zebrad accepted its configuration and is running.
+    /// zebrad's RPC answered in this run.
     Running,
     /// A stop was requested; waiting for zebrad to exit.
     Stopping,
@@ -445,9 +430,13 @@ pub struct Status {
     pub pid: Option<u32>,
     /// When the current run was spawned.
     pub started_at: Option<SystemTime>,
-    /// The RPC address zebrad reported as opened in this run.
+    /// The id of the current run, or of the last one: 1 for the first spawn, 0 before it. A
+    /// status from a backend without the field reads as 0.
+    #[serde(default)]
+    pub run: u64,
+    /// The current run's RPC address: the node's own, set at the spawn.
     pub rpc_addr: Option<SocketAddr>,
-    /// The metrics address zebrad reported as opened in this run.
+    /// The current run's metrics address: the node's own, set at the spawn.
     pub metrics_addr: Option<SocketAddr>,
     /// How the previous run ended.
     pub last_exit: Option<ExitInfo>,
@@ -499,6 +488,7 @@ impl Default for Status {
             phase: Phase::Stopped,
             pid: None,
             started_at: None,
+            run: 0,
             rpc_addr: None,
             metrics_addr: None,
             last_exit: None,

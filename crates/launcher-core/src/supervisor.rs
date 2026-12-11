@@ -15,6 +15,12 @@
 //!                 stdout/stderr readers, exit waiter ──ChildEvent──┘
 //! ```
 //!
+//! A run is [`Phase::Starting`](launcher_types::Phase::Starting) from its spawn until the
+//! node's RPC monitor finds its RPC answering and marks it ready
+//! ([`SupervisorHandle::mark_ready`]); then it is `Running`. No log line gates that, so a zebrad
+//! that logs only warnings, or another implementation's lines, gets there too. A start waits for
+//! it at most [`SupervisorConfig::start_reply_wait`].
+//!
 //! The actor counts the WARN, ERROR and stderr lines of the current run as it records them
 //! ([`LogCounts`]), with a total of the warnings and errors of all its runs, and publishes the
 //! counts as they move, so a node whose log nobody streams still has its problems counted.
@@ -63,6 +69,9 @@ const MIN_SHUTDOWN_CAP: Duration = Duration::from_secs(70);
 /// How long the exit waiter holds an exited zebrad, unreaped, for the ResourceHub's final
 /// reading of its run ([`SupervisorConfig::final_readings`]).
 pub const FINAL_READING_WAIT: Duration = Duration::from_secs(2);
+/// How long a start waits for its run to be ready before it is answered anyway, with zebrad
+/// still starting: the default [`SupervisorConfig::start_reply_wait`].
+pub const START_REPLY_WAIT: Duration = Duration::from_secs(30);
 
 /// How long to wait for zebrad to stop, given the stop grace period, before
 /// giving up on a clean shutdown. Callers of a running supervisor use
@@ -91,6 +100,9 @@ pub struct SupervisorConfig {
     /// After zebrad exits, how long to wait for its pipes to close before the
     /// run is classified (a grandchild could keep them open).
     pub exit_drain: Duration,
+    /// How long a start waits for its run to be ready ([`SupervisorHandle::mark_ready`]) before
+    /// it is answered with zebrad still starting.
+    pub start_reply_wait: Duration,
     /// How many log lines to keep for late subscribers: a new subscription's replay and
     /// [`SupervisorHandle::history_since`] come from these.
     pub history_capacity: usize,
@@ -109,6 +121,7 @@ pub struct SupervisorConfig {
     /// supervisor. zebrad's own detection of a port in use stays the
     /// backstop: the check binds each address briefly ([`addr_in_use`]),
     /// which some systems allow even while another program listens there.
+    /// The RPC and metrics ones are each run's `Status::rpc_addr` and `metrics_addr`.
     pub listeners: watch::Receiver<Vec<Listener>>,
     /// Where the actor, its log-file writer and each run's exit waiter log. By default the span
     /// current at [`spawn`]; a node's runtime gives the node's spec, so the
@@ -165,7 +178,7 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
 
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
-    /// task shutdown timeout is 20 s), 2,000 lines of history, the default
+    /// task shutdown timeout is 20 s), [`START_REPLY_WAIT`], 2,000 lines of history, the default
     /// restart policy, no pid file, no log file, no listeners to check, logs
     /// in the span current at [`spawn`], no final readings and a spawner thread
     /// of its own.
@@ -175,6 +188,7 @@ impl SupervisorConfig {
             unresolved: None,
             stop_grace: Duration::from_secs(60),
             exit_drain: Duration::from_secs(2),
+            start_reply_wait: START_REPLY_WAIT,
             history_capacity: 2_000,
             broadcast_capacity: 1024,
             restart: RestartPolicy::default(),
@@ -294,6 +308,10 @@ enum Cmd {
     Note(Note),
     /// The program of the next spawn: see [`SupervisorHandle::set_command`].
     SetCommand(ProgramCommand),
+    /// Run `run` is ready: see [`SupervisorHandle::mark_ready`].
+    Ready {
+        run: u64,
+    },
 }
 
 /// A cloneable handle to the supervisor actor.
@@ -392,8 +410,9 @@ impl SupervisorHandle {
         }
     }
 
-    /// Starts zebrad and waits until it accepts its configuration (phase
-    /// `Running`). Also cancels a pending crash restart and resets the crash
+    /// Starts zebrad and waits until its run is ready (phase `Running`), or for
+    /// [`SupervisorConfig::start_reply_wait`], after which it answers `Ok` with zebrad still
+    /// `Starting`. Also cancels a pending crash restart and resets the crash
     /// history, since the user asked explicitly.
     pub async fn start(&self) -> Result<(), SupervisorError> {
         self.start_with(StartOptions::default()).await
@@ -420,6 +439,13 @@ impl SupervisorHandle {
     /// or why there is none ([`ProgramCommand`]). Sent before a start, it is in place for it.
     pub async fn set_command(&self, program: ProgramCommand) -> Result<(), SupervisorError> {
         self.send(Cmd::SetCommand(program)).await
+    }
+
+    /// Run `run`'s RPC answered: if it is the current run and still starting, it is `Running`
+    /// and the starts waiting on it are answered. Any other run's is ignored. The node's RPC
+    /// monitor sends it.
+    pub async fn mark_ready(&self, run: u64) -> Result<(), SupervisorError> {
+        self.send(Cmd::Ready { run }).await
     }
 
     /// Stops zebrad (gracefully, then by force after the grace period) and

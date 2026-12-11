@@ -16,8 +16,6 @@
 //! The exact wording matched here is pinned by the fixtures in `tests/fixtures`;
 //! re-capture them when the bundled zebrad changes.
 
-use std::net::SocketAddr;
-
 use launcher_types::{ExitClass, LogEvent, LogLevel, LogLine, LogStream};
 
 /// Parses one line of zebrad output.
@@ -315,32 +313,12 @@ fn is_address_in_use(message: &str) -> bool {
 
 fn detect_stdout(target: &str, level: LogLevel, message: &str) -> Option<LogEvent> {
     let event = match target {
-        "zebrad::components::tracing::component"
-            if message.starts_with("started tracing component") =>
-        {
-            LogEvent::TracingStarted
-        }
-        "zebrad::components::metrics" => LogEvent::MetricsOpened {
-            addr: addr_after(message, "Opened metrics endpoint at ")?,
-        },
-        "zebra_network::peer_set::initialize" => LogEvent::P2pOpened {
-            addr: addr_after(message, "Opened Zcash protocol endpoint at ")?,
-        },
-        "zebra_rpc::server::cookie" if message == "RPC auth cookie written to disk" => {
-            LogEvent::RpcCookieWritten
-        }
-        "zebra_rpc::server" => LogEvent::RpcOpened {
-            addr: addr_after(message, "Opened RPC endpoint at ")?,
-        },
-        "zebrad::commands::start" if message == "Starting zebrad" => LogEvent::StartingZebrad,
-        "zebrad::commands::start" if message == "stopping zebrad" => LogEvent::Stopped,
         "zebrad::signal" => LogEvent::ShutdownRequested {
             reason: message
                 .strip_prefix("received ")?
                 .strip_suffix(", starting shutdown")?
                 .to_string(),
         },
-        "zebrad::components::tokio" if message == "shutting down Zebra" => LogEvent::ShuttingDown,
         "zebrad::components::sync::end_of_support"
             if level == LogLevel::Warn && message.starts_with("Your Zebra release is too old") =>
         {
@@ -351,16 +329,6 @@ fn detect_stdout(target: &str, level: LogLevel, message: &str) -> Option<LogEven
         _ => return None,
     };
     Some(event)
-}
-
-/// Parses the socket address that follows `prefix` in `message`.
-fn addr_after(message: &str, prefix: &str) -> Option<SocketAddr> {
-    message
-        .strip_prefix(prefix)?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
 }
 
 fn classify_panic(message: &str) -> LogEvent {
@@ -594,12 +562,6 @@ mod tests {
         let mut detector = Detector::new();
         let cases = [
             (
-                "2026-01-01T00:00:00Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:45221",
-                LogEvent::RpcOpened {
-                    addr: "127.0.0.1:45221".parse().unwrap(),
-                },
-            ),
-            (
                 "2026-01-01T00:00:00Z  INFO sig{kind=SignalKind(2) name=\"SIGINT\"}: zebrad::signal: received SIGINT, starting shutdown",
                 LogEvent::ShutdownRequested {
                     reason: "SIGINT".into(),
@@ -616,12 +578,13 @@ mod tests {
         for (raw, expected) in cases {
             assert_eq!(detector.detect(&stdout(raw)), Some(expected), "{raw}");
         }
-        assert_eq!(
-            detector.detect(&stdout(
-                "2026-01-01T00:00:00Z  INFO zebra_rpc::server: something else"
-            )),
-            None
-        );
+        // No line gates readiness.
+        for raw in [
+            "2026-01-01T00:00:00Z  INFO zebrad::commands::start: Starting zebrad",
+            "2026-01-01T00:00:00Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:45221",
+        ] {
+            assert_eq!(detector.detect(&stdout(raw)), None, "{raw}");
+        }
     }
 
     #[test]
@@ -717,8 +680,9 @@ mod tests {
             LogEvent::EosWarn {
                 message: "x".into(),
             },
-            LogEvent::StartingZebrad,
-            LogEvent::Stopped,
+            LogEvent::ShutdownRequested {
+                reason: "SIGTERM".into(),
+            },
         ] {
             assert_eq!(classify_event(&event), None, "{event:?}");
         }

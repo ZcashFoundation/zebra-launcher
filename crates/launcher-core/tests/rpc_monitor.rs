@@ -14,10 +14,11 @@ use launcher_core::{
     nodes::NodeSpec,
     paths::Paths,
     process::Spawner,
-    registry::RegistryConfig,
+    registry::{self, RegistryConfig},
     resources,
     rpc::{BlockchainInfo, DeprecationInfo, Info, MempoolInfo, RpcClient, RpcError},
     runtime::{self, NodeActors},
+    supervisor::Listener,
 };
 use launcher_herd::herd::ProbeResult;
 use launcher_types::{Network, NodePort, Phase, PortRole, RpcProblemKind, Status};
@@ -352,7 +353,11 @@ async fn the_request_counter_matches_what_the_fake_received() {
     let paths = Paths::under(dir.path().join("app"));
     paths.ensure_dirs().expect("the launcher's folders");
     let mut config = RegistryConfig::new(paths.clone(), env!("CARGO_BIN_EXE_fake-zebrad"));
-    config.monitor_cadence = Cadence::uniform(Duration::from_secs(3600));
+    // The tip is asked every 50 ms only until the run is ready.
+    config.monitor_cadence = Cadence {
+        starting: Duration::from_millis(50),
+        ..Cadence::uniform(Duration::from_secs(3600))
+    };
     config.metrics_interval = Duration::from_secs(3600);
     config.customize = Some(Arc::new(|_, supervisor| {
         supervisor.command.env = vec![("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into())];
@@ -366,7 +371,11 @@ async fn the_request_counter_matches_what_the_fake_received() {
     let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
     let spawner = Spawner::new(Handle::current()).expect("a spawner");
     let (_spec_tx, spec_rx) = watch::channel(spec.clone());
-    let (_listeners_tx, listeners) = watch::channel(Vec::new());
+    let node_listeners = spec.ports.iter().map(|port| Listener {
+        role: port.role,
+        addr: registry::listen_addr(port.role, port.port),
+    });
+    let (_listeners_tx, listeners) = watch::channel(node_listeners.collect());
     let NodeActors {
         supervisor,
         mut stats,

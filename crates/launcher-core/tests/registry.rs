@@ -440,6 +440,36 @@ async fn the_registrys_nodes_spawn_through_one_thread() {
     within(fx.registry.shutdown()).await;
 }
 
+/// Bugs-deferred row 1: a start waited, with no time limit, for zebrad's `Starting zebrad`
+/// line, holding the node's start permit, so a zebrad that logs no INFO line and whose RPC
+/// does not answer yet held the start IPC and the permit for good. The start now returns
+/// after its wait with the node still Starting, and the permit is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_whose_rpc_never_answers_returns_and_frees_the_permit() {
+    let fx = fixture_from(true, |paths| {
+        let mut config = config_with_modes(paths, nothing_in_use, |_| "filter-warn");
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            // The fake opens its RPC endpoint only after this delay.
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "600000".into()));
+            supervisor.start_reply_wait = Duration::from_secs(1);
+        }));
+        config
+    })
+    .await;
+    let node = fx.registry.first().expect("the first node");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("the start returns");
+    assert_eq!(node.supervisor.status().phase, Phase::Starting);
+    assert!(!node.gates.start_in_flight(), "the start permit is free");
+    within(fx.registry.shutdown()).await;
+}
+
 /// Each node's process tree is sampled on its own, by the registry's one hub:
 /// the second node's fake zebrad holds 128 MiB, which shows in its samples
 /// only, and each node's samples name its own zebrad. A node that stops has no

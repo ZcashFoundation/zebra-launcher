@@ -34,7 +34,7 @@ use crate::{
 pub const RPC_FIRST_ANSWER: Duration = Duration::from_secs(60);
 /// A silent RPC this long is a problem, not a warning.
 pub const RPC_SILENT_PROBLEM: Duration = Duration::from_secs(5 * 60);
-/// A start without an RPC endpoint this long is slow.
+/// A start whose RPC has not answered this long is slow.
 pub const SLOW_START: Duration = Duration::from_secs(5 * 60);
 /// Fewer peers than this for [`FEW_PEERS_FOR`] wants a look.
 pub const FEW_PEERS: u32 = 3;
@@ -642,7 +642,7 @@ impl<'a> Facts<'a> {
     // Rule 6.
     fn starting(&self) -> Verdict {
         let elapsed = self.run_for();
-        let slow = self.status().rpc_addr.is_none() && elapsed >= SLOW_START;
+        let slow = elapsed >= SLOW_START;
         let step = self
             .run()
             .and_then(|run| run.milestones.last())
@@ -1402,6 +1402,7 @@ mod tests {
             phase: Phase::Running,
             pid: Some(4242),
             started_at: Some(t(0)),
+            run: 1,
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: "127.0.0.1:9999".parse().ok(),
             last_exit: None,
@@ -2112,16 +2113,14 @@ mod tests {
         assert_eq!(verdict.title(), "Starting");
         assert_eq!(verdict.reason, "State database opened · for 20 s");
         assert!(verdict.actions.is_empty());
-        // Five minutes without an RPC endpoint is slow.
+        // Five minutes without an answer from its RPC is slow.
         scene.now = t(5 * 60);
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (6, Level::Attention));
         assert_eq!(verdict.headline, "Slow start");
         assert_eq!(verdict.reason, "State database opened · for 5 min");
         assert_eq!(verdict.actions, vec![Action::ShowInLogs(String::new())]);
-        // With the RPC open it is a long start, not a slow one; a run from before this start
-        // lends no milestone.
-        scene.status.rpc_addr = "127.0.0.1:8232".parse().ok();
+        // Four minutes is not slow; a run from before this start lends no milestone.
         scene.insights = insights(&[tracing_started(0, 0)]);
         scene.status.started_at = Some(t(10));
         let verdict = scene.verdict();
