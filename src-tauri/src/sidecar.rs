@@ -11,7 +11,10 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use launcher_core::paths::Paths;
@@ -21,8 +24,23 @@ use launcher_types::ZebradChannel;
 pub const SIDECAR_NAME: &str = "zeal-zebrad";
 
 /// The zebrad binary to run for `channel`. Never fails: when something is
-/// wrong the supervisor reports the spawn failure to the user.
+/// wrong the supervisor reports the spawn failure to the user. Found, and in
+/// an AppImage copied out, once per channel while Zeal runs: the bundled files
+/// do not change meanwhile and the app has one data directory, so a start
+/// does not compare the sidecar with its copy again. Callers that ask at once
+/// wait for the first one's answer.
 pub fn resolve(paths: &Paths, channel: ZebradChannel) -> PathBuf {
+    static RESOLVED: [OnceLock<PathBuf>; ZebradChannel::ALL.len()] =
+        [const { OnceLock::new() }; ZebradChannel::ALL.len()];
+    let index = ZebradChannel::ALL
+        .iter()
+        .position(|listed| *listed == channel)
+        .expect("ZebradChannel::ALL lists every channel");
+    RESOLVED[index].get_or_init(|| find(paths, channel)).clone()
+}
+
+/// What [`resolve`] answers for `channel`, found now.
+fn find(paths: &Paths, channel: ZebradChannel) -> PathBuf {
     let bundled = match bundled_path(&channel) {
         Ok(path) => path,
         Err(err) => {

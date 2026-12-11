@@ -555,10 +555,11 @@ zebrad; see
   exits, also when it outlived the 5 s wait after "kill".
 - **AppImage:** a node's selected channel sidecar is copied out of the FUSE mount into a
   channel- and launcher-version-specific app data directory and run from there, so zebrad
-  survives the mount going away. An identical existing copy is reused after a content
-  comparison, and cleanup for one channel leaves the other channels' copies intact. Each
-  copy is written to a temporary file of its own and renamed into place, so nodes on one
-  channel that start at once never write the same file.
+  survives the mount going away. A channel is found and copied once while Zeal runs, at
+  its first start or diagnostics copy. An identical existing copy is reused after a
+  content comparison, and cleanup for one channel leaves the other channels' copies
+  intact. Each copy is written to a temporary file of its own and renamed into place, so
+  nodes on one channel that start at once never write the same file.
 
 ### Measured shutdown times
 
