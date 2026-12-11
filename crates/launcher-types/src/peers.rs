@@ -12,6 +12,11 @@ use crate::{
 /// How often Zeal asks each Running node for its connected peers (`getpeerinfo`).
 pub const PEERS_EVERY: Duration = Duration::from_secs(60);
 
+/// How often a book view fetches a node's address book (`getnodeaddresses`), at most.
+pub const BOOK_EVERY: Duration = Duration::from_secs(300);
+/// How long Zeal keeps a node's address book after a book view last asked for it.
+pub const BOOK_KEEP: Duration = Duration::from_secs(600);
+
 /// The most Running nodes of one network that a peer report compares: a node is a bit of a `u8`.
 pub const MAX_COMPARED: usize = 8;
 
@@ -24,6 +29,22 @@ pub const MAX_MEMBERS: usize = 200;
 pub enum PeerSetKind {
     /// Its connected peers, from its latest `getpeerinfo`.
     Connected,
+    /// Its address book's entries in `state`, or all; a gossiped set takes part in all only.
+    Book { state: Option<BookState> },
+}
+
+/// An address-book entry's state: zebrad's `connected` split into live (a message within
+/// 119 s of Zeal's fetch) and stale, `connecting`, `never_connected`, `failed`, and any other
+/// (a connected entry whose last message is in the future too).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookState {
+    Live,
+    Stale,
+    Pending,
+    New,
+    Failed,
+    Other,
 }
 
 /// What `get_peers` asks.
@@ -62,8 +83,18 @@ pub struct NodePeers {
     /// It listed more peers than Zeal keeps.
     pub truncated: bool,
     pub counts: PeerCounts,
+    /// Its whole address book by state, for a full book only; desktop only.
+    pub book: Option<BookCounts>,
     /// Its last poll's failure; `None` once a poll succeeds.
     pub problem: Option<RpcProblemKind>,
+}
+
+/// A full address book fetched at `at` (Unix seconds): its entries by [`BookState`], in its
+/// order, and direction, `[not inbound, inbound]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookCounts {
+    pub at: u64,
+    pub states: [[u32; 2]; 6],
 }
 
 /// Where a node's set in a report comes from.
@@ -72,8 +103,16 @@ pub struct NodePeers {
 pub enum SetSource {
     /// Its latest `getpeerinfo`, taken at `at` (Unix seconds).
     Connected { at: u64 },
-    /// No list: before its run's first good poll, or after 3 failed polls in a row.
+    /// Its whole address book, fetched at `at`.
+    Book { at: u64 },
+    /// The set it gossips, fetched at `at`: it `refused` verbose (its RPC has no
+    /// authentication) or ignored it.
+    Gossiped { at: u64, refused: bool },
+    /// No list: before its run's first good poll, after 3 failed polls in a row, or before its
+    /// first book.
     Waiting,
+    /// It has no `getnodeaddresses`, so its book cannot be listed.
+    NoBook,
 }
 
 /// A peer set in numbers only, which the website may serve.
@@ -373,18 +412,26 @@ mod tests {
             nodes: vec![
                 NodePeers {
                     node: node("a"),
-                    source: SetSource::Connected { at: T0 - 5 },
+                    source: SetSource::Book { at: T0 - 5 },
                     dropped: 1,
                     truncated: true,
                     counts,
+                    book: Some(BookCounts {
+                        at: T0 - 5,
+                        states: [[1, 0], [0, 0], [0, 0], [1, 0], [0, 1], [0, 0]],
+                    }),
                     problem: None,
                 },
                 NodePeers {
                     node: node("b"),
-                    source: SetSource::Waiting,
+                    source: SetSource::Gossiped {
+                        at: T0,
+                        refused: true,
+                    },
                     dropped: 0,
                     truncated: false,
                     counts: PeerCounts::default(),
+                    book: None,
                     problem: Some(RpcProblemKind::Rpc(-32601)),
                 },
             ],
@@ -400,13 +447,17 @@ mod tests {
         assert_eq!(back, report);
 
         let query = |network: &str| {
-            let json = format!(r#"{{"network":"{network}","set":"connected","members":[3,1]}}"#);
+            let set = r#"{"book":{"state":"live"}}"#;
+            let json = format!(r#"{{"network":"{network}","set":{set},"members":[3,1]}}"#);
             serde_json::from_str::<PeersQuery>(&json)
         };
         let testnet = query("testnet").expect("a known network");
+        let live = PeerSetKind::Book {
+            state: Some(BookState::Live),
+        };
         assert_eq!(
-            (testnet.network, testnet.members),
-            (Network::Testnet, Some((3, 1)))
+            (testnet.network, testnet.set, testnet.members),
+            (Network::Testnet, live, Some((3, 1)))
         );
         assert!(
             query("regtest").is_err(),

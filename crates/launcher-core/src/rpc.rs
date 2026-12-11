@@ -712,7 +712,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RpcError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -788,7 +788,7 @@ mod tests {
 
     /// A client of `addr` with a cookie file that holds `__cookie__:x`, and the folder that
     /// keeps the file.
-    fn client_of(addr: SocketAddr) -> (RpcClient, tempfile::TempDir) {
+    pub(crate) fn client_of(addr: SocketAddr) -> (RpcClient, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let cookie_file = dir.path().join(".cookie");
         std::fs::write(&cookie_file, "__cookie__:x").expect("write");
@@ -1053,7 +1053,7 @@ mod tests {
     /// A loopback server that answers every request with `body` and closes the connection, with
     /// a Content-Length when `length` and else streamed until it closes, and sends each
     /// request's JSON on the channel.
-    async fn answering_server(
+    pub(crate) async fn answering_server(
         body: Vec<u8>,
         length: bool,
     ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Value>) {

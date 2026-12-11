@@ -1,6 +1,6 @@
-//! A peer report (docs/PEERS.md): the connected sets of a network's Running nodes compared by
-//! IP, each set in numbers, and the strings behind them for the desktop. A pure function over
-//! PeerWatch's lists, which asks no node.
+//! A peer report (docs/PEERS.md): the connected sets or the address books of a network's
+//! Running nodes compared by IP, each set in numbers, and the strings behind them for the
+//! desktop. A pure function over PeerWatch's lists and books, which asks no node.
 
 use std::{
     collections::HashMap,
@@ -10,12 +10,12 @@ use std::{
 use launcher_types::{
     Network, NodeId, PeerInfo,
     peers::{
-        Groups, MAX_COMPARED, MAX_MEMBERS, NodePeers, PeerCounts, PeerSetKind, PeersQuery,
-        PeersReport, SetSource, project,
+        BOOK_EVERY, BookState, Groups, MAX_COMPARED, MAX_MEMBERS, NodePeers, PeerCounts,
+        PeerSetKind, PeersQuery, PeersReport, SetSource, project,
     },
 };
 
-use super::{RunPeers, unix};
+use super::{RunPeers, Support, book::Book, unix};
 
 /// The report at `at` (Unix seconds) on `nodes`, the network's Running nodes in the list's
 /// order, each with its run's peers when PeerWatch watches it. Only the first
@@ -25,29 +25,36 @@ pub(super) fn report(
     query: PeersQuery,
     nodes: &[(NodeId, Option<&RunPeers>)],
 ) -> PeersReport {
-    let PeerSetKind::Connected = query.set;
     let mut masks: HashMap<IpAddr, u8> = HashMap::new();
     let mut report = PeersReport {
         at,
         ..PeersReport::default()
     };
     for (bit, (node, peers)) in nodes.iter().take(MAX_COMPARED).enumerate() {
-        let list = peers.and_then(|peers| peers.list.as_deref());
-        for (addr, _) in list.into_iter().flatten() {
-            *masks.entry(addr.ip()).or_default() |= 1 << bit;
-        }
-        let (counts, labels, agents) = tally(list.unwrap_or_default(), query.network);
-        let taken = peers.and_then(|peers| peers.last.filter(|_| list.is_some()));
-        report.nodes.push(NodePeers {
+        let mut out = NodePeers {
             node: node.clone(),
-            source: taken.map_or(SetSource::Waiting, |(taken, ..)| SetSource::Connected {
-                at: unix(taken),
-            }),
-            dropped: peers.map_or(0, |peers| peers.dropped),
-            truncated: peers.is_some_and(|peers| peers.truncated),
-            counts,
-            problem: peers.and_then(|peers| peers.problem),
-        });
+            source: SetSource::Waiting,
+            dropped: 0,
+            truncated: false,
+            counts: PeerCounts::default(),
+            book: None,
+            problem: None,
+        };
+        let set = match (query.set, peers) {
+            (_, None) => Vec::new(),
+            (PeerSetKind::Connected, Some(peers)) => connected(&mut out, peers),
+            (PeerSetKind::Book { state }, Some(peers)) => booked(&mut out, peers, state, at),
+        };
+        for seen in &set {
+            *masks.entry(seen.addr.ip()).or_default() |= 1 << bit;
+        }
+        let (counts, labels, agents) = count(&set, query.network);
+        let gossiped = matches!(out.source, SetSource::Gossiped { .. });
+        out.counts = PeerCounts {
+            inbound: counts.inbound.filter(|_| !gossiped),
+            ..counts
+        };
+        report.nodes.push(out);
         report.detail.group_labels.push(labels);
         report.detail.agents.push(agents);
     }
@@ -65,13 +72,97 @@ pub(super) fn report(
     report
 }
 
-/// A list's counts, with its largest groups' prefixes and its 5 most common user agents. The
-/// list is sorted by address, so an IP's entries are adjacent: its implementation, version and
-/// agent count once, each from its newest entry that has one.
-pub(super) fn tally(
-    list: &[(SocketAddr, PeerInfo)],
-    network: Network,
-) -> (PeerCounts, Vec<String>, Vec<(String, u32)>) {
+/// The run's connected set, with its source, drops and failure in `out`.
+fn connected<'a>(out: &mut NodePeers, peers: &'a RunPeers) -> Vec<Seen<'a>> {
+    (out.dropped, out.truncated) = (peers.dropped, peers.truncated);
+    out.problem = peers.problem;
+    let (Some(list), Some((taken, ..))) = (&peers.list, peers.last) else {
+        return Vec::new();
+    };
+    out.source = SetSource::Connected { at: unix(taken) };
+    list.iter().map(Seen::from).collect()
+}
+
+/// The run's book entries in `state`, or all, with its source, drops, failure and the full
+/// book's counts in `out`. A book stays shown until it is 2 [`BOOK_EVERY`] old; the gossiped
+/// set takes part with every entry only.
+fn booked<'a>(
+    out: &mut NodePeers,
+    peers: &'a RunPeers,
+    state: Option<BookState>,
+    at: u64,
+) -> Vec<Seen<'a>> {
+    out.problem = peers.book_problem;
+    if peers.support == Support::NoMethod {
+        out.source = SetSource::NoBook;
+        return Vec::new();
+    }
+    let shown = |book: &&Book| at.saturating_sub(book.at) <= 2 * BOOK_EVERY.as_secs();
+    let Some(book) = peers.book.as_ref().filter(shown) else {
+        return Vec::new();
+    };
+    (out.dropped, out.truncated, out.book) = (book.dropped, book.truncated, book.counts());
+    let at = book.at;
+    let refused = peers.support == Support::Gossiped { refused: true };
+    out.source = match book.full {
+        true => SetSource::Book { at },
+        false => SetSource::Gossiped { at, refused },
+    };
+    if !book.full && state.is_some() {
+        return Vec::new();
+    }
+    (book.entries.iter())
+        .filter(|entry| state.is_none_or(|state| entry.state == state))
+        .map(|entry| Seen {
+            addr: entry.addr,
+            inbound: entry.inbound,
+            newest: u64::from(entry.times[0]),
+            agent: (entry.agent)
+                .and_then(|slot| book.agents.get(usize::from(slot)))
+                .map(|agent| &**agent),
+            implementation: entry.implementation.map(usize::from),
+            version: entry.version,
+        })
+        .collect()
+}
+
+/// One entry of a set, as a report counts it: when its last message came (Unix seconds), and
+/// its agent's [`implementation`], which a book entry keeps when its agent was not kept.
+struct Seen<'a> {
+    addr: SocketAddr,
+    inbound: bool,
+    newest: u64,
+    agent: Option<&'a str>,
+    implementation: Option<usize>,
+    /// 0 when unknown.
+    version: u32,
+}
+
+impl<'a> From<&'a (SocketAddr, PeerInfo)> for Seen<'a> {
+    fn from((addr, peer): &'a (SocketAddr, PeerInfo)) -> Self {
+        let agent = peer.user_agent.as_deref();
+        Seen {
+            addr: *addr,
+            inbound: peer.inbound,
+            newest: peer.last_seen.map_or(0, unix),
+            agent,
+            implementation: agent.map(implementation),
+            version: peer.protocol_version.unwrap_or(0),
+        }
+    }
+}
+
+/// A set's counts, with its largest groups' prefixes and its 5 most common user agents.
+type Tally = (PeerCounts, Vec<String>, Vec<(String, u32)>);
+
+/// A connected list's [`Tally`].
+pub(super) fn tally(list: &[(SocketAddr, PeerInfo)], network: Network) -> Tally {
+    count(&list.iter().map(Seen::from).collect::<Vec<_>>(), network)
+}
+
+/// A set's [`Tally`]. The set is sorted by address, so an IP's entries are adjacent: its
+/// implementation, version and agent count once, each from its newest entry that has one.
+fn count(set: &[Seen], network: Network) -> Tally {
     let port = match network {
         Network::Mainnet => 8233,
         Network::Testnet => 18233,
@@ -79,31 +170,37 @@ pub(super) fn tally(
     let add = |count: &mut u32| *count = count.saturating_add(1);
     let (mut counts, mut inbound) = (PeerCounts::default(), 0);
     let (mut groups, mut versions, mut agents) = (HashMap::new(), HashMap::new(), HashMap::new());
-    for (addr, peer) in list {
+    for seen in set {
         add(&mut counts.total);
-        add(&mut counts.family[usize::from(addr.is_ipv6())]);
-        if peer.inbound {
+        add(&mut counts.family[usize::from(seen.addr.is_ipv6())]);
+        if seen.inbound {
             add(&mut inbound);
-        } else if addr.port() == port {
+        } else if seen.addr.port() == port {
             add(&mut counts.canonical_port);
         }
-        add(groups.entry(group(addr.ip())).or_default());
+        add(groups.entry(group(seen.addr.ip())).or_default());
     }
     counts.inbound = Some(inbound);
-    for same in list.chunk_by(|(one, _), (other, _)| one.ip() == other.ip()) {
-        let peers = same.iter().map(|(_, peer)| peer);
-        let agent = (peers.clone())
-            .filter_map(|peer| Some((peer.last_seen, peer.user_agent.as_deref()?)))
-            .max();
-        if let Some((_, agent)) = agent {
-            add(&mut counts.implementations[implementation(agent)]);
-            add(agents.entry(agent).or_default());
+    for same in set.chunk_by(|one, other| one.addr.ip() == other.addr.ip()) {
+        let newest = |seen: &&Seen| seen.newest;
+        let agent = (same.iter())
+            .filter(|seen| seen.implementation.is_some())
+            .max_by_key(newest);
+        if let Some(seen) = agent {
+            let slot = seen
+                .implementation
+                .and_then(|i| counts.implementations.get_mut(i));
+            slot.into_iter().for_each(add);
+            seen.agent
+                .into_iter()
+                .for_each(|agent| add(agents.entry(agent).or_default()));
         }
-        let version = peers
-            .filter_map(|peer| Some((peer.last_seen, peer.protocol_version.filter(|&v| v != 0)?)))
-            .max();
-        if let Some((_, version)) = version {
-            add(versions.entry(version).or_default());
+        let version = same
+            .iter()
+            .filter(|seen| seen.version != 0)
+            .max_by_key(newest);
+        if let Some(seen) = version {
+            add(versions.entry(seen.version).or_default());
         }
     }
     let distinct = u32::try_from(groups.len()).unwrap_or(u32::MAX);
@@ -138,7 +235,7 @@ fn group(ip: IpAddr) -> IpAddr {
 
 /// Which of [`PeerCounts::implementations`] a user agent counts toward, as zebrad's own
 /// connection metrics tell them apart.
-fn implementation(agent: &str) -> usize {
+pub(super) fn implementation(agent: &str) -> usize {
     let prefixes = ["/Zebra:", "/Zakura:", "/MagicBean:"];
     (prefixes.iter())
         .position(|prefix| agent.starts_with(prefix))
@@ -373,6 +470,112 @@ mod tests {
         assert_eq!(
             counts.versions,
             [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (0, 3)]
+        );
+    }
+
+    #[test]
+    fn a_book_report_filters_by_state_and_counts_each_ip_once() {
+        use launcher_types::peers::{BookCounts, BookState};
+        use serde_json::json;
+
+        use crate::peers::{RpcProblemKind, Support};
+
+        const AT: u64 = 1_800_000_000;
+        let time = u32::try_from(AT).expect("a 32-bit time");
+        let answer = |entries: Vec<serde_json::Value>| {
+            let items = entries
+                .into_iter()
+                .map(|entry| serde_json::from_value(entry).expect("a getnodeaddresses entry"));
+            Ok(crate::rpc::Bounded {
+                items: items.collect(),
+                truncated: false,
+            })
+        };
+        // A full book: one IP live outbound and failed inbound, one never connected, and one
+        // IP with 1,000 failed inbound entries of distinct agents.
+        let mut entries = vec![
+            json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected",
+                   "last_response": time - 5, "subver": "/Zebra:7.3.0/", "version": 170_140}),
+            json!({"address": "192.0.2.1", "port": 40_001, "connection_state": "failed",
+                   "inbound": true, "last_response": time - 900, "subver": "/MagicBean:6.10.0/"}),
+            json!({"address": "192.0.2.2", "port": 8233, "connection_state": "never_connected"}),
+        ];
+        entries.extend((1..=1_000u32).map(|port| {
+            json!({"address": "198.51.100.9", "port": port, "connection_state": "failed",
+                   "inbound": true, "last_response": time - 10_000 + port,
+                   "subver": format!("/Zakura:{port}/"), "version": 170_100})
+        }));
+        let mut full = RunPeers::new(1, 1);
+        full.took_book(answer(entries), AT);
+        // The gossiped set of a node that refused verbose, a node without the method, and one
+        // with no book yet.
+        let mut gossiped = RunPeers::new(1, 1);
+        let bare = |host: u8| json!({"address": format!("192.0.2.{host}"), "port": 8233});
+        gossiped.support = Support::Gossiped { refused: true };
+        gossiped.took_book(answer(vec![bare(1), bare(3)]), AT);
+        let mut missing = RunPeers::new(1, 1);
+        missing.took_book(Err(RpcProblemKind::Rpc(-32601)), AT);
+        let waiting = RunPeers::new(1, 1);
+        let runs = [&full, &gossiped, &missing, &waiting];
+        let ids: Vec<(NodeId, Option<&RunPeers>)> = (runs.iter().enumerate())
+            .map(|(i, run)| (NodeId::new(format!("n{i}")).expect("an id"), Some(*run)))
+            .collect();
+        let book = |state: Option<BookState>, members| PeersQuery {
+            network: Network::Mainnet,
+            set: PeerSetKind::Book { state },
+            members,
+        };
+
+        let all = report(AT + 10, book(None, None), &ids);
+        let sources: Vec<SetSource> = all.nodes.iter().map(|node| node.source).collect();
+        let fetched = SetSource::Gossiped {
+            at: AT,
+            refused: true,
+        };
+        let want = [
+            SetSource::Book { at: AT },
+            fetched,
+            SetSource::NoBook,
+            SetSource::Waiting,
+        ];
+        assert_eq!(sources, want);
+        assert_eq!(all.masks, [(1, 2), (2, 1), (3, 1)]);
+        let mut states = [[0; 2]; 6];
+        states[BookState::Live as usize] = [1, 0];
+        states[BookState::New as usize] = [1, 0];
+        states[BookState::Failed as usize] = [0, 1_001];
+        assert_eq!(all.nodes[0].book, Some(BookCounts { at: AT, states }));
+        assert_eq!(all.nodes[1].book, None, "the gossiped set has no states");
+        // Each IP counts once, by its newest entry with an agent or a version.
+        let counts = &all.nodes[0].counts;
+        assert_eq!((counts.total, counts.inbound), (1_003, Some(1_001)));
+        assert_eq!(counts.implementations, [1, 1, 0, 0]);
+        assert_eq!(counts.versions, [(170_100, 1), (170_140, 1)]);
+        let agent = |name: &str| (name.to_owned(), 1);
+        let agents = [agent("/Zakura:1000/"), agent("/Zebra:7.3.0/")];
+        assert_eq!(all.detail.agents[0], agents);
+        assert_eq!(
+            all.nodes[1].counts.inbound, None,
+            "the gossiped set does not tell"
+        );
+
+        // An IP is in a state's set when any of its entries is in it; the gossiped set takes
+        // part under every state only.
+        let failed = report(AT + 10, book(Some(BookState::Failed), Some((3, 1))), &ids);
+        assert_eq!(failed.nodes[1].source, fetched);
+        assert_eq!(failed.masks, [(1, 2)]);
+        let members = failed.detail.members.expect("asked");
+        assert_eq!(members, ["192.0.2.1", "198.51.100.9"]);
+        assert_eq!(failed.nodes[0].counts.implementations, [0, 1, 1, 0]);
+        let live = report(AT + 10, book(Some(BookState::Live), None), &ids);
+        assert_eq!((live.masks, live.nodes[0].counts.total), (vec![(1, 1)], 1));
+
+        // A book 2 BOOK_EVERY old is no longer shown.
+        let late = AT + 2 * BOOK_EVERY.as_secs() + 1;
+        let stale = report(late, book(None, None), &ids);
+        assert_eq!(
+            (stale.nodes[0].source, stale.masks),
+            (SetSource::Waiting, vec![])
         );
     }
 }

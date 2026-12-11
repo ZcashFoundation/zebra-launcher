@@ -71,7 +71,7 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the bridge's tick |
 | Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the bridge's tick |
 | Herd, one per network | a task, started again by the task beside it after a panic | its agreement engine | `watch<HerdView>` | the bridge, `get_herd` |
-| PeerWatch, one | a task, which starts its actor again after a panic | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; lists and reports over its command channel | the Recorder (each tick); `get_node_peers` and `get_peers` ask it |
+| PeerWatch, one | a task, which starts its actor again after a panic | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts; while a book view asks, each node's address book ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; lists and reports over its command channel | the Recorder (each tick); `get_node_peers` and `get_peers` ask it |
 | Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series and peer-history answers | `get_series`, `get_peer_history` |
 | Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
 | Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
@@ -379,7 +379,8 @@ PeerWatch, which asks the node nothing), `choose_data_dir`, `delete_node_data`, 
 `open_path` for a node's folders and metrics page; `unsubscribe_logs` ends the window's log subscription, whichever node it
 streams. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list. `get_peers {query}` compares
-the connected peers of a network's Running nodes, asking no node ([PEERS.md](PEERS.md#comparing-nodes)).
+the connected peers of a network's Running nodes, asking no node, or their address books
+([PEERS.md](PEERS.md#comparing-nodes)).
 `get_peer_history {network, range_secs, since}` returns their address books and churn from the
 stored history, in at most 60 columns of the answer's `width` (`PeerHistory`; see "Peer
 history" in [The Recorder thread](RESOURCES.md#the-recorder-thread)).
@@ -885,7 +886,10 @@ stale and the list is dropped. Each sample also carries the list's `PeerCounts`,
 `get_peers {query}` compares the lists of a network's first 8 `Running` nodes by IP, within 5 s
 and from memory: `peers/report.rs` builds a `PeersReport` of each IP-membership mask's count,
 each node's counts, and for the desktop the group prefixes, top agents and at most 200 IPs of
-one pattern ([PEERS.md](PEERS.md#comparing-nodes)).
+one pattern ([PEERS.md](PEERS.md#comparing-nodes)). With `set: book` it compares address books
+(`peers/book.rs`): it starts a `getnodeaddresses` fetch for each compared node whose
+last one is 5 min old, one at a time, answers with the books it holds, and drops a book 10 min
+after a book view last asked ([PEERS.md](PEERS.md#address-books)).
 `get_node_peers` answers from the list within 5 s, `None`
 while the node is not `Running` and before its run's first list, and no tick carries it: the
 Dashboard asks every 15 s while it shows a running node in a visible window (below). Peer

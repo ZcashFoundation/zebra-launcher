@@ -69,10 +69,78 @@ peers keep one connection per IP by default (zcashd peers have no such limit). S
 machine rarely share a Zebra or Zakura peer, and a low overlap of their connected sets does not
 mean they see different networks.
 
+## Address books
+
+While the desktop shows a book view, `get_peers` with `set: book` compares the nodes' address
+books instead, read with `getnodeaddresses`, which Zebra PR #12847 adds (not yet released).
+Headless and the website never read a book.
+
+- **When.** Each such ask starts a fetch for every node it compares whose last fetch is 5
+  minutes old (`BOOK_EVERY`), one fetch at a time across all nodes, and answers at once with
+  the books Zeal holds; a node with none yet is waiting. A failed fetch (a timeout,
+  an answer over 4 MiB, a body that does not decode) also waits 5 minutes, and the last good
+  book is shown until it is 10 minutes old, with the failure.
+- **What is asked.** `getnodeaddresses [0, null, true]`, every entry with `verbose`. What the
+  node does is learnt from its answers, once per run, so a restarted node is asked afresh:
+  - every entry has a `connection_state`: the full book;
+  - an entry lacks one: the node ignored `verbose` (its method takes only bitcoind's two
+    parameters) and listed the set it gossips, so it is asked `[0]` from then on;
+  - `-8`: zebrad refuses `verbose` when its RPC has no authentication, so it is asked again
+    at once with `[0]`, and with `[0]` from then on;
+  - `-32601`: the node has no such method (zebrad 7.3.0 and older, Zakura), so it is not asked
+    again, and its book shows as unavailable;
+  - an empty answer decides nothing: the next fetch asks with `verbose` again.
+
+### The full book
+
+Every entry zebrad keeps, at most 5,000. Zeal reads each entry's address, state, `inbound`
+flag, times (`last_response`, `untrusted_last_seen`, `last_attempt`, `last_failure`), user
+agent and protocol version; `time`, `services`, `network` and `source` are not read. The
+states, as `BookState` names them:
+
+- **live** and **stale**: zebrad's `connected`, a handshake that succeeded with nothing failed
+  since. That is not "connected now". Zeal calls an entry live when its last message came
+  within 119 s of Zeal's fetch, as zebrad's own gauge does, and stale otherwise. zebrad answers
+  from a snapshot up to 30 s old, so the split can be up to 30 s off.
+- **pending**: `connecting`, an outbound attempt has started.
+- **new**: `never_connected`, learnt from the seeders, the config, the peer cache, `addnode`,
+  gossip or a peer's handshake, and never tried.
+- **failed**: the last attempt failed or a connection closed. zebrad records every closed
+  connection as a failure, inbound ones included, so disconnected inbound peers are failed.
+- **other**: a state Zeal does not know, or a connected entry whose last message is more than
+  10 minutes after Zeal's fetch. Such a "future" time is kept out of every age.
+
+**Inbound** is a flag, not a state: an inbound connection created the entry, so its port is
+the remote's ephemeral one. zebrad also keeps an inbound peer's IP with the port it
+advertised, as a new entry that is not inbound, so inbound counts are lower bounds.
+`untrusted_last_seen` is what a gossiping peer claimed, or zebrad's own time at an inbound
+handshake, and is untrusted.
+
+A report counts each full book by state and direction (`BookCounts`), and can keep one state:
+an IP is in a node's set when any of its entries is in that state. Implementations, versions
+and agents count each IP once, from its entry with the newest `last_response`, so an IP with
+thousands of inbound entries counts once.
+
+### The gossiped set
+
+The default answer is what zebrad gossips to its peers: entries active in the last 3 hours,
+without those that inbound connections created, with rounded times and no states. A node that
+lists only this set takes part in a book report under all states only, marked as refused or
+ignored.
+
+### What `verbose` exposes
+
+The full book is the node's peer history: past inbound peers' IPs and source ports, the
+addresses it dialled and when they failed, and the user agents peers sent (zebrad keeps only
+their letters, digits and ` .-/:`). zebrad answers it to an authenticated RPC caller only; the
+nodes Zeal starts always use cookie authentication.
+
 ## What Zeal keeps
 
 Peer addresses and user agents stay in PeerWatch's memory, the latest list per node, until
-the run ends or the node is removed. They are never written to disk or to the logs: errors are
+the run ends or the node is removed. A book stays there too, on the desktop only, the latest
+per node, until the run ends, the node is removed, or 10 minutes pass without a book view
+asking for it (`BOOK_KEEP`); it never enters PeerWatch's samples, the Recorder or the website. They are never written to disk or to the logs: errors are
 logged by their kind only, the code that reads an answer runs where a panic's message is never
 logged, and the types that hold an address print none in their `Debug` output. What PeerWatch
 publishes to the rest of Zeal is counts only; a report adds the prefixes, the agents and the
@@ -91,3 +159,8 @@ becoming `?` (so bidi overrides and zero-width characters cannot disguise it), t
 256 bytes. How many entries were left out, whether the node listed more than the 1,000 peers
 kept, and the last poll's failure are kept with the counts. A connection state other than zebrad's (`connected`, `never_connected`, `failed`,
 `connecting`, or `responded` and `attempt_pending`) reads `other`.
+
+A book is checked the same way, up to 5,000 entries. Its agents are mapped to printable ASCII
+first, and each IP keeps one, from its entry with the newest `last_response`. A book keeps at
+most 256 distinct agents: an IP whose agent finds no room is counted as dropped, but its
+entries keep the implementation and version read from it.
