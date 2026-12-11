@@ -810,7 +810,7 @@ impl ConfigEditor {
         self.values.with_untracked(|values| {
             self.errors.with_untracked(|errors| {
                 draft_must_be_kept(
-                    self.text_mode.get_untracked() || !self.form.get_untracked(),
+                    self.shows_text_untracked(),
                     current.as_ref(),
                     &saved,
                     &draft,
@@ -958,6 +958,18 @@ impl ConfigEditor {
     pub fn set_text_mode(self, on: bool) {
         self.sync_draft();
         self.text_mode.set(on);
+    }
+
+    /// Whether the draft shows as text, tracked: the user asked for it, or the node's file has
+    /// no form (a Zakura node's). Derived, so a node without a form leaves the user's choice
+    /// for the next one that has one.
+    pub fn shows_text(self) -> bool {
+        self.text_mode.get() || !self.form.get()
+    }
+
+    /// [`Self::shows_text`], untracked.
+    pub fn shows_text_untracked(self) -> bool {
+        self.text_mode.get_untracked() || !self.form.get_untracked()
     }
 
     /// The node's program, tracked: `zebrad` or `zakurad`, as the page names it.

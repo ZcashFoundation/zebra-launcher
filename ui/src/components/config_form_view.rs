@@ -163,7 +163,7 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
             parsed.as_ref().err().map(|error| {
                 view! {
                     <div class="banner banner-error error-panel cfg-invalid" role="alert">
-                        <strong>{move || invalid_toml_text(editor.text_mode.get())}</strong>
+                        <strong>{move || invalid_toml_text(editor.shows_text())}</strong>
                         <pre>{error.clone()}</pre>
                     </div>
                 }

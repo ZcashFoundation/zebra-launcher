@@ -64,11 +64,6 @@ pub fn Configure() -> impl IntoView {
     let has_document = move || editor.document.with(Option::is_some);
     let form_offered = move || editor.form.get();
     let program = move || editor.program();
-    Effect::new(move |_| {
-        if has_document() && !form_offered() && !editor.text_mode.get_untracked() {
-            editor.set_text_mode(true);
-        }
-    });
     // Ctrl (or Cmd) + S saves, from anywhere on the page.
     let on_key = move |event: web_sys::KeyboardEvent| {
         if (event.ctrl_key() || event.meta_key())
@@ -380,7 +375,7 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
         let Some((section, key)) = editor.last_edited.get() else {
             return;
         };
-        if editor.text_mode.get_untracked() {
+        if editor.shows_text_untracked() {
             return;
         }
         let Some(number) = editor
@@ -406,7 +401,7 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
     });
 
     let body_view = move || {
-        if editor.text_mode.get() {
+        if editor.shows_text() {
             view! {
                 <textarea
                     class="config-edit cfg-text"
