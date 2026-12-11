@@ -305,7 +305,9 @@ stops every node, each within its own stop grace.
 ```
 
 Each card carries the node's verdict from today's health rules where the kind supports
-them, so "Sync stalled" or "Crash loop" shows on the overview, and its actions.
+them, so "Sync stalled" or "Crash loop" shows on the overview, and its actions. Start all
+starts the nodes side by side, since each start waits for its node's RPC (up to 30 s); Stop
+all stops them one after the other.
 
 ### Adding a node
 

@@ -33,32 +33,56 @@ pub fn herd_line(phases: &[launcher_types::Phase]) -> String {
     parts.join(" · ")
 }
 
-/// Starts (`starting`) or stops `nodes` one after the other through `act`, the node's start or
-/// stop call, each whose phase allows it; a failure goes to the banner (`backend_error`),
-/// named after its node.
+/// Starts (`starting`) or stops `nodes` through `act`, the node's start or stop call, each
+/// whose phase allows it; a failure goes to the banner (`backend_error`), named after its node.
+/// The starts run side by side, since each waits for its node's RPC (up to 30 s); the stops
+/// run one after the other.
 async fn run_each<Act: Future<Output = ApiResult<()>>>(
     nodes: Vec<NodeState>,
     starting: bool,
     act: impl Fn(NodeState) -> Act,
     backend_error: RwSignal<Option<String>>,
 ) {
-    for node in nodes {
-        // A node removed while the ones before it started or stopped is skipped: its
-        // state went with it. Its name is read now for the same reason.
-        if node.is_disposed() {
-            continue;
-        }
-        let can = node.status.with_untracked(|status| controls(&status.phase));
-        let name = node.info.with_untracked(|info| info.name.clone());
-        let result = if (starting && can.start) || (!starting && can.stop) {
-            act(node).await
+    let one = |node: NodeState| {
+        // A node removed while the ones before it stopped is skipped: its state went with
+        // it. Its name is read now for the same reason.
+        let call = if node.is_disposed() {
+            None
         } else {
-            Ok(())
+            let can = node.status.with_untracked(|status| controls(&status.phase));
+            let name = node.info.with_untracked(|info| info.name.clone());
+            let allowed = if starting { can.start } else { can.stop };
+            allowed.then(|| (name, act(node)))
         };
-        if let Err(error) = result {
-            backend_error.set(Some(format!("{name}: {error}")));
+        async move {
+            if let Some((name, call)) = call
+                && let Err(error) = call.await
+            {
+                backend_error.set(Some(format!("{name}: {error}")));
+            }
+        }
+    };
+    if starting {
+        join_all(nodes.into_iter().map(one).collect()).await;
+    } else {
+        for node in nodes {
+            one(node).await;
         }
     }
+}
+
+/// Runs `tasks` side by side until every one is done.
+async fn join_all<F: Future<Output = ()>>(tasks: Vec<F>) {
+    let mut tasks: Vec<_> = tasks.into_iter().map(Box::pin).collect();
+    std::future::poll_fn(|context| {
+        tasks.retain_mut(|task| task.as_mut().poll(context).is_pending());
+        if tasks.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 #[component]
@@ -367,40 +391,44 @@ fn FoldersTable() -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::Phase;
+    use std::{
+        cell::{Cell, RefCell},
+        future::poll_fn,
+        pin::pin,
+        rc::Rc,
+        task::{Context, Poll, Waker},
+        time::UNIX_EPOCH,
+    };
+
+    use launcher_types::{NodeId, Phase, Status};
 
     use super::*;
+    use crate::api::ApiError;
+
+    /// A node named after its `id`, in `phase`.
+    fn node_in(id: &str, phase: Phase) -> NodeState {
+        let info = NodeInfo {
+            id: NodeId::new(id).expect("the test's ids are valid slugs"),
+            name: id.to_owned(),
+            ..crate::node_state::placeholder()
+        };
+        let node = NodeState::new_at(info, UNIX_EPOCH);
+        node.status.set(Status {
+            phase,
+            ..Status::default()
+        });
+        node
+    }
 
     /// Bugs-deferred row 11 (S36 review): a node removed while Stop all waits on the nodes
     /// before it (each stop waits out its node's grace period) is skipped. Its state went with
     /// it, and a read of it panics, which in wasm stops the whole UI.
     #[test]
     fn stop_all_skips_a_node_removed_meanwhile() {
-        use std::{
-            cell::{Cell, RefCell},
-            future::poll_fn,
-            pin::pin,
-            rc::Rc,
-            task::{Context, Poll, Waker},
-            time::UNIX_EPOCH,
-        };
-
-        use launcher_types::{NodeId, Status};
-
-        let running = |id: &str| {
-            let info = NodeInfo {
-                id: NodeId::new(id).expect("the test's ids are valid slugs"),
-                name: id.to_owned(),
-                ..crate::node_state::placeholder()
-            };
-            let node = NodeState::new_at(info, UNIX_EPOCH);
-            node.status.set(Status {
-                phase: Phase::Running,
-                ..Status::default()
-            });
-            node
-        };
-        let (a, b) = (running("zebrad-mainnet"), running("zebrad-mainnet-2"));
+        let (a, b) = (
+            node_in("zebrad-mainnet", Phase::Running),
+            node_in("zebrad-mainnet-2", Phase::Running),
+        );
         // Each stop is answered once `stopped` is set.
         let (asked, stopped) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
         let act = {
@@ -431,6 +459,48 @@ mod tests {
         assert!(run.as_mut().poll(&mut context).is_ready());
         assert_eq!(*asked.borrow(), [a.id()], "b was skipped");
         assert_eq!(banner.get_untracked(), None);
+    }
+
+    /// S04 review: Start all starts the nodes side by side. A start waits for its node's RPC,
+    /// up to 30 s, so starting them one after the other spawned the fourth of four slow nodes
+    /// about 90 s after the first. A failure still goes to the banner under its node's name.
+    #[test]
+    fn start_all_starts_the_nodes_side_by_side() {
+        let (a, b) = (
+            node_in("zebrad-mainnet", Phase::Stopped),
+            node_in("zebrad-mainnet-2", Phase::Stopped),
+        );
+        // Each start is answered once `answered` is set; a's fails.
+        let (asked, answered) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
+        let act = {
+            let (asked, answered, failing) = (asked.clone(), answered.clone(), a.id());
+            move |node: NodeState| {
+                let id = node.id();
+                asked.borrow_mut().push(id.clone());
+                let (answered, fails) = (answered.clone(), id == failing);
+                poll_fn(move |_| match (answered.get(), fails) {
+                    (false, _) => Poll::Pending,
+                    (true, true) => Poll::Ready(Err(ApiError("boom".to_owned()))),
+                    (true, false) => Poll::Ready(Ok(())),
+                })
+            }
+        };
+        let banner = RwSignal::new(None);
+        let mut run = pin!(run_each(vec![a, b], true, act, banner));
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(run.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            *asked.borrow(),
+            [a.id(), b.id()],
+            "b's start does not wait for a's"
+        );
+        answered.set(true);
+        assert!(run.as_mut().poll(&mut context).is_ready());
+        assert_eq!(
+            banner.get_untracked().as_deref(),
+            Some("zebrad-mainnet: boom")
+        );
     }
 
     #[test]
