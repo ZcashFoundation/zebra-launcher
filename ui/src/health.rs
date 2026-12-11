@@ -1405,6 +1405,7 @@ mod tests {
             run: 1,
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: "127.0.0.1:9999".parse().ok(),
+            health_addr: None,
             last_exit: None,
             stale: None,
             stop_is_graceful: true,

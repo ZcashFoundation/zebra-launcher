@@ -51,7 +51,7 @@ A node is one supervised process and everything Zeal keeps for it:
 | `network` | `Mainnet`, `Testnet` or, later, `Regtest`. |
 | `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies; a start before it is downloaded fails, saying so) or `File { path }` (a binary the user picked, unverified). Nodes cannot take a release or a file yet; a node can move to another bundled channel, from its next start. |
 | `data_dir` | The node's chain state. Defaults to `<app data>/nodes/<id>`; a node may use a folder of its own, but no two nodes may share one. |
-| `ports` | The ports the node listens on (P2P, RPC, metrics), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
+| `ports` | The ports the node listens on (P2P, RPC, metrics, health), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
 | `autostart`, `stop_grace_secs` | Today's global settings, per node. |
 
 ### Kind adapter
@@ -61,7 +61,7 @@ Everything that differs between implementations sits behind one adapter per kind
 
 | The adapter answers | zebrad today |
 | --- | --- |
-| Default ports per network, and which config keys or flags carry them | 8233/8232/9999 on Mainnet, 18233/18232 on Testnet |
+| Default ports per network, and which config keys or flags carry them | P2P, RPC, metrics and health: 8233/8232/9999/8080 on Mainnet, 18233/18232/9999/18080 on Testnet |
 | The command line and environment | `zebrad -c <file> start`, `ZEBRA_*` removed, colour off |
 | The managed configuration: file name, format, the keys Zeal owns | `zebrad.toml`, TOML, the managed keys in ARCHITECTURE.md |
 | How to read the node: RPC flavour, auth, metrics page | zebrad JSON-RPC with a cookie, Prometheus `/metrics` |
@@ -180,6 +180,14 @@ the node's spec. The managed config keys or flags carry the ports, so zebrad's m
 again at every start; a port taken by something outside Zeal fails the start as
 `PortInUse` with the owner named where the OS tells. The overview lists every node's ports
 in one table.
+
+Every node also has a health port, 8080 (18080 on Testnet), probed on loopback like the RPC
+and metrics ports: zebrad serves `/healthy` and `/ready` there (`health.listen_addr`, with
+`health.enforce_on_test_networks = true` so that a Testnet node's `/ready` says whether it is
+synced too), and Zeal reads `/ready` once a minute while the node runs
+([ARCHITECTURE.md](ARCHITECTURE.md#status-and-metrics)). A node saved before Zeal gave nodes
+a health port gets a free one when Zeal opens, out of every other node's way and probed like
+a new node's, and the list is saved once with it.
 
 ### Data and disk
 

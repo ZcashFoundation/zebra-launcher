@@ -270,8 +270,8 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | Channel | Direction | Carries |
 | --- | --- | --- |
 | `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`), `Ready{run}` (the RPC monitor's: that run's RPC answered) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
-| `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`); the RPC and metrics ones are each run's `Status.rpc_addr` and `metrics_addr` |
-| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `run` (the current or last run's id), `pid`, `started_at`, the run's `rpc_addr` and `metrics_addr`, set from the node's listeners at the spawn, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
+| `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`); the RPC, metrics and health ones are each run's `Status.rpc_addr`, `metrics_addr` and `health_addr` |
+| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `run` (the current or last run's id), `pid`, `started_at`, the run's `rpc_addr`, `metrics_addr` and `health_addr`, set from the node's listeners at the spawn, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
 | `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (a `FinalReadings` whose requests the hub takes): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
@@ -595,6 +595,8 @@ never share a port, a folder, a cookie or a peer cache (`NodeSpec::managed_keys`
 | `rpc.enable_cookie_auth` | `true` |
 | `rpc.cookie_dir` | the node's `rpc` folder: `<app_local_data_dir>/rpc` for the first node |
 | `metrics.endpoint_addr` | `127.0.0.1:<the node's metrics port>`: `9999` for a single node |
+| `health.listen_addr` | `127.0.0.1:<the node's health port>`: `8080` (`18080` on Testnet) for a single node; the monitor reads `/ready` there |
+| `health.enforce_on_test_networks` | `true`, so `/ready` on Testnet says whether the node is synced too |
 | `state.cache_dir` | `<the node's data folder>/state` |
 | `zcashd_compat` | forced off (unsupported) |
 
@@ -775,17 +777,22 @@ Each node has its own RPC monitor and metrics poller, which follow its superviso
 status. The monitor makes one `RpcClient` for each run and publishes it as
 `NodeHandle.rpc` (`watch<Option<RpcClient>>`, `None` while the node is not running); the
 herd's probes use its clones. Every request Zeal sends a node, the metrics poller's reads
-included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's runs.
+and `/ready` included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's
+runs.
 `monitor.rs` polls zebrad's RPC in tiers, each on its own `Cadence` and time limit and apart
 from the others, so a slow or failing call holds up no other tier (`Cadence::default`: the
-tip every 10 s, every 2 s early in a start; `getinfo` and `getmempoolinfo` every minute;
-`getdeprecationinfo` hourly, on Mainnet only). zebrad dates its end of support from its own
+tip every 10 s, every 2 s early in a start; `getinfo`, `getmempoolinfo` and `/ready` every
+minute; `getdeprecationinfo` hourly, on Mainnet only). zebrad dates its end of support from its own
 tip, so `eos_from` moves the date earlier by the node's lag, and a node with no tip yet gets
 no date (`end_of_support`); the dashboard's countdown, the health verdict and the updater's
 `eos_within` read the corrected date. The monitor publishes `watch<Option<NodeStats>>`
 (`best`, the best block's height and hash from one state read, which the herd compares;
-`warning`, zebrad's own `getinfo.errors`; `ready`, `None` until Zeal asks zebrad's `/ready`)
-and `watch<Option<NodeDetails>>`. Only the tip is asked until it answers, and its first
+`warning`, zebrad's own `getinfo.errors`; `ready`, whether `/ready` last answered 200)
+and `watch<Option<NodeDetails>>`. `/ready` is asked only while the node is `Running` with a
+health address (`Status.health_addr`, from its health port), through the run's client
+(`RpcClient::ready`), which reads the status and never the body; `ready` is `None` for a node
+without a health port and until the first answer. A failed `/ready` keeps the last answer and
+is no RPC problem. Only the tip is asked until it answers, and its first
 answer in a `Starting` run makes the run `Running` (**Readiness** under
 [Supervisor](#supervisor)); both appear once
 `getinfo` and `getmempoolinfo`, asked then, have come back. A tier that fails keeps the
@@ -1383,7 +1390,11 @@ that load, so the target is likely missed there too.
 The Dashboard asks for the node it shows: its peer list every 15 s and its stored history
 every 30 s. The peer list takes that node from Zeal's 10 requests a minute to 14 while the
 page is shown, above the ≤11 a synced node is allowed: the target's arithmetic counts only
-the polls. The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while
+the polls. M4's `/ready`, once a minute, makes it 11 a minute for every node not on screen,
+syncing or synced (the ≤16 for a syncing node had allowed `/ready` every 10 s until its first
+200), and 15 for the node on screen while shown; the footprint test checks both. A 180 s run
+on 2026-12-11 measured 11.0 a minute to each of the three fakes not on screen (`/ready` 1.0)
+and 13.0 to the node on screen. The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while
 its page is shown. The fakes share one tip, so the herd's block hash probes of nodes at
 different heights are not in these figures. The history's rows came out larger than the
 170 B its target assumed ([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)).

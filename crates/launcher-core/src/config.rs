@@ -8,7 +8,8 @@
 //!
 //! The managed keys ([`ManagedKeys`]: `network.network`, the port of
 //! `network.listen_addr`, `network.cache_dir`, `rpc.listen_addr`,
-//! `rpc.enable_cookie_auth`, `rpc.cookie_dir`, `metrics.endpoint_addr` and
+//! `rpc.enable_cookie_auth`, `rpc.cookie_dir`, `metrics.endpoint_addr`,
+//! `health.listen_addr`, `health.enforce_on_test_networks` and
 //! `state.cache_dir`) are launcher-owned: the supervisor and the RPC monitor
 //! rely on their values, and two nodes must not share a port, a cookie, a
 //! state folder or a peer cache. [`ensure`] rewrites them before every spawn
@@ -52,6 +53,10 @@ pub const MAINNET_RPC_PORT: u16 = 8232;
 pub const TESTNET_RPC_PORT: u16 = 18232;
 /// The default Prometheus metrics port.
 pub const METRICS_PORT: u16 = 9999;
+/// The default Mainnet health port.
+pub const MAINNET_HEALTH_PORT: u16 = 8080;
+/// The default Testnet health port.
+pub const TESTNET_HEALTH_PORT: u16 = 18080;
 
 /// The comment at the top of a newly created `zebrad.toml`.
 const HEADER: &str = "\
@@ -59,7 +64,8 @@ const HEADER: &str = "\
 #
 # The launcher keeps network.network, the port of network.listen_addr,
 # network.cache_dir, rpc.listen_addr, rpc.enable_cookie_auth,
-# rpc.cookie_dir, metrics.endpoint_addr and state.cache_dir up to date.
+# rpc.cookie_dir, metrics.endpoint_addr, health.listen_addr,
+# health.enforce_on_test_networks and state.cache_dir up to date.
 # Add your own settings below; the reference shows every option with its
 # default. Keys you do not set use zebrad's defaults.
 
@@ -83,6 +89,10 @@ pub struct ManagedKeys {
     pub rpc_addr: SocketAddr,
     /// `metrics.endpoint_addr`. Always loopback.
     pub metrics_addr: SocketAddr,
+    /// `health.listen_addr`, where the monitor asks `/ready`. Always loopback.
+    /// `health.enforce_on_test_networks` is always true beside it, so `/ready`
+    /// on Testnet says whether the node is synced too.
+    pub health_addr: SocketAddr,
     /// `rpc.cookie_dir`, where zebrad writes its auth cookie.
     pub cookie_dir: PathBuf,
     /// `state.cache_dir`, where the chain state lives.
@@ -92,13 +102,14 @@ pub struct ManagedKeys {
 impl ManagedKeys {
     /// The defaults for `network`: P2P on zebrad's default port, RPC on
     /// `127.0.0.1:8232` (Mainnet) or `127.0.0.1:18232` (Testnet), metrics on
-    /// `127.0.0.1:9999`, and the cookie in [`NodePaths::rpc_cookie_dir`].
+    /// `127.0.0.1:9999`, health on `127.0.0.1:8080` (Mainnet) or
+    /// `127.0.0.1:18080` (Testnet), and the cookie in [`NodePaths::rpc_cookie_dir`].
     /// The peer cache is left as written; a node's spec sets it
     /// (`NodeSpec::managed_keys`).
     pub fn defaults(network: Network, paths: &NodePaths, state_dir: impl Into<PathBuf>) -> Self {
-        let rpc_port = match network {
-            Network::Mainnet => MAINNET_RPC_PORT,
-            Network::Testnet => TESTNET_RPC_PORT,
+        let (rpc_port, health_port) = match network {
+            Network::Mainnet => (MAINNET_RPC_PORT, MAINNET_HEALTH_PORT),
+            Network::Testnet => (TESTNET_RPC_PORT, TESTNET_HEALTH_PORT),
         };
         Self {
             network,
@@ -106,13 +117,14 @@ impl ManagedKeys {
             peer_cache_dir: None,
             rpc_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, rpc_port)),
             metrics_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, METRICS_PORT)),
+            health_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, health_port)),
             cookie_dir: paths.rpc_cookie_dir(),
             state_dir: state_dir.into(),
         }
     }
 
     /// The `(section, key, value)` triples, in file order.
-    fn entries(&self) -> Result<[(&'static str, &'static str, Value); 6], ConfigError> {
+    fn entries(&self) -> Result<[(&'static str, &'static str, Value); 8], ConfigError> {
         Ok([
             ("network", "network", Value::from(self.network.as_str())),
             ("rpc", "listen_addr", Value::from(self.rpc_addr.to_string())),
@@ -127,6 +139,12 @@ impl ManagedKeys {
                 "endpoint_addr",
                 Value::from(self.metrics_addr.to_string()),
             ),
+            (
+                "health",
+                "listen_addr",
+                Value::from(self.health_addr.to_string()),
+            ),
+            ("health", "enforce_on_test_networks", Value::from(true)),
             (
                 "state",
                 "cache_dir",
@@ -778,6 +796,8 @@ mod tests {
         assert_eq!(main.rpc_addr.to_string(), "127.0.0.1:8232");
         assert_eq!(test.rpc_addr.to_string(), "127.0.0.1:18232");
         assert_eq!(main.metrics_addr.to_string(), "127.0.0.1:9999");
+        assert_eq!(main.health_addr.to_string(), "127.0.0.1:8080");
+        assert_eq!(test.health_addr.to_string(), "127.0.0.1:18080");
         assert_eq!(main.cookie_dir, paths.rpc_cookie_dir());
     }
 
@@ -798,6 +818,10 @@ cookie_dir = {cookie}
 
 [metrics]
 endpoint_addr = \"127.0.0.1:9999\"
+
+[health]
+listen_addr = \"127.0.0.1:8080\"
+enforce_on_test_networks = true
 
 [state]
 cache_dir = \"/chain/state\"
@@ -1166,6 +1190,9 @@ listen_addr = \"127.0.0.1:1234\"
 cookie_dir = \"/elsewhere\"
 [state]
 cache_dir = \"/other/state\"
+[health]
+listen_addr = \"127.0.0.1:1235\"
+enforce_on_test_networks = false
 [mempool]
 tx_cost_limit = 1000
 ";
@@ -1180,11 +1207,13 @@ tx_cost_limit = 1000
             "enable_cookie_auth = true",
             "cache_dir = \"/chain/state\"",
             "endpoint_addr = \"127.0.0.1:9999\"",
+            "listen_addr = \"127.0.0.1:8080\"",
+            "enforce_on_test_networks = true",
             "tx_cost_limit = 1000",
         ] {
             assert!(text.contains(kept), "{kept:?} missing from:\n{text}");
         }
-        for gone in ["Testnet", "1234", "/elsewhere", "/other/state"] {
+        for gone in ["Testnet", "1234", "1235", "/elsewhere", "/other/state"] {
             assert!(!text.contains(gone), "{gone:?} kept in:\n{text}");
         }
         // The result is what ensure would produce: it has nothing to change.

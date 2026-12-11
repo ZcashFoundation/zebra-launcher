@@ -12,10 +12,13 @@
 //! appear once `getinfo` and `getmempoolinfo` have then come back, and only the tip's answers
 //! refresh their `updated_at`. The first failed call of any tier sets the RPC problem, which
 //! the next answer of the tip clears. The end of support is dated by the node's lag
-//! (`end_of_support`); the peer list is no tier ([`peers`]).
+//! (`end_of_support`); the peer list is no tier ([`peers`]). A running node with a health
+//! address is asked its `/ready` ([`Tier::Ready`]), which is no RPC call: its failures are no
+//! RPC problem.
 
 use std::{
     future::Future,
+    net::SocketAddr,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, atomic::AtomicU64},
@@ -44,7 +47,7 @@ use crate::{
 const METHOD_NOT_FOUND: i64 = -32601;
 
 /// How many tiers there are.
-const TIERS: usize = 4;
+const TIERS: usize = 5;
 /// How long a call of the tip may take.
 const TIP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a call of any other tier may take.
@@ -63,11 +66,13 @@ pub enum Tier {
     /// dates its end of support from, then, once they show a tip, `getdeprecationinfo`, its date
     /// corrected by them ([`eos_from`]).
     Eos,
+    /// `GET /ready` on the health address of a [`Phase::Running`] node: [`NodeStats::ready`].
+    Ready,
 }
 
 impl Tier {
     /// Every tier.
-    pub const ALL: [Tier; TIERS] = [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Eos];
+    pub const ALL: [Tier; TIERS] = [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Eos, Tier::Ready];
 
     /// Its place in [`Tier::ALL`].
     fn index(self) -> usize {
@@ -76,6 +81,7 @@ impl Tier {
             Tier::Info => 1,
             Tier::Mempool => 2,
             Tier::Eos => 3,
+            Tier::Ready => 4,
         }
     }
 
@@ -83,7 +89,7 @@ impl Tier {
     pub fn timeout(self) -> Duration {
         match self {
             Tier::Tip => TIP_TIMEOUT,
-            Tier::Info | Tier::Mempool | Tier::Eos => CALL_TIMEOUT,
+            Tier::Info | Tier::Mempool | Tier::Eos | Tier::Ready => CALL_TIMEOUT,
         }
     }
 }
@@ -107,11 +113,13 @@ pub struct Cadence {
     /// Between two end-of-support checks, on Mainnet only. A check that failed in a way that
     /// may pass next time, or found no tip to date from, is due again after [`Cadence::tip`].
     pub eos: Duration,
+    /// Between two `/ready` calls.
+    pub ready: Duration,
 }
 
 impl Default for Cadence {
-    /// The tip every 10 s (every 2 s for the first 2 minutes of a start), `getinfo` and
-    /// `getmempoolinfo` every minute, end of support hourly.
+    /// The tip every 10 s (every 2 s for the first 2 minutes of a start), `getinfo`,
+    /// `getmempoolinfo` and `/ready` every minute, end of support hourly.
     fn default() -> Self {
         Cadence {
             tip: Duration::from_secs(10),
@@ -120,6 +128,7 @@ impl Default for Cadence {
             info: Duration::from_secs(60),
             mempool: Duration::from_secs(60),
             eos: Duration::from_secs(60 * 60),
+            ready: Duration::from_secs(60),
         }
     }
 }
@@ -133,6 +142,7 @@ impl Cadence {
             starting: every,
             info: every,
             mempool: every,
+            ready: every,
             ..Self::default()
         }
     }
@@ -147,6 +157,7 @@ impl Cadence {
             Tier::Mempool => self.mempool,
             Tier::Eos if polled.eos_retry => self.tip,
             Tier::Eos => self.eos,
+            Tier::Ready => self.ready,
         }
     }
 
@@ -324,6 +335,7 @@ enum Answer {
     Info(Result<Info, RpcError>),
     Mempool(Result<MempoolInfo, RpcError>),
     Eos(Result<EosCheck, RpcError>),
+    Ready(Result<bool, RpcError>),
 }
 
 /// What an end-of-support check found.
@@ -343,6 +355,7 @@ impl Answer {
             Answer::Info(_) => Tier::Info,
             Answer::Mempool(_) => Tier::Mempool,
             Answer::Eos(_) => Tier::Eos,
+            Answer::Ready(_) => Tier::Ready,
         }
     }
 }
@@ -367,6 +380,10 @@ struct Run {
     mempool: Option<MempoolInfo>,
     /// The end of support, dated by the node's lag when it was asked.
     eos: Option<EosInfo>,
+    /// The health address while the run is [`Phase::Running`].
+    health: Option<SocketAddr>,
+    /// Whether `/ready` last answered 200.
+    ready: Option<bool>,
 }
 
 impl Run {
@@ -382,22 +399,26 @@ impl Run {
             info: None,
             mempool: None,
             eos: None,
+            health: None,
+            ready: None,
         }
     }
 
     /// The tiers this run polls: only the tip until it has answered, so no other call fails
     /// while the node does not answer yet, and end of support only once the tip says Mainnet,
-    /// where it is enforced.
+    /// where it is enforced, and `/ready` only with a health address.
     fn tiers(&self) -> impl Iterator<Item = Tier> + use<> {
         let answered = self.tip.is_some();
         let mainnet = self
             .tip
             .as_ref()
             .is_some_and(|(chain, _)| chain.chain == "main");
+        let health = self.health.is_some();
         Tier::ALL.into_iter().filter(move |tier| match tier {
             Tier::Tip => true,
             Tier::Info | Tier::Mempool => answered,
             Tier::Eos => mainnet,
+            Tier::Ready => health,
         })
     }
 
@@ -446,6 +467,12 @@ impl Run {
             Tier::Eos => {
                 Box::pin(async move { Answer::Eos(end_of_support(&client, timeout).await) })
             }
+            Tier::Ready => {
+                let health = self
+                    .health
+                    .expect("Run::tiers polls /ready only with an address");
+                Box::pin(async move { Answer::Ready(client.ready(health, timeout).await) })
+            }
         }
     }
 
@@ -472,6 +499,8 @@ impl Run {
             }
             Answer::Info(Ok(info)) => self.info = Some(info),
             Answer::Mempool(Ok(mempool)) => self.mempool = Some(mempool),
+            Answer::Ready(Ok(ready)) => self.ready = Some(ready),
+            Answer::Ready(Err(err)) => tracing::debug!(%err, "asking zebrad's /ready failed"),
             Answer::Eos(Ok(EosCheck::Dated(eos))) => {
                 self.polled.retry_eos(false);
                 self.eos = eos;
@@ -533,7 +562,7 @@ impl Run {
             chain: chain.chain.clone(),
             zebrad_version: info.map(Info::release).unwrap_or_default(),
             warning: info.and_then(Info::last_error).map(str::to_string),
-            ready: None,
+            ready: self.ready,
             eos: self.eos.clone(),
             updated_at: *at,
         })
@@ -607,12 +636,12 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
     let mut current: Option<Run> = None;
     let mut problem: Option<RpcProblem> = None;
     loop {
-        let (rpc_addr, starting, run_id) = {
+        let (rpc_addr, starting, run_id, health) = {
             let status = status.borrow_and_update();
             match status.phase {
-                Phase::Starting => (status.rpc_addr, true, status.run),
-                Phase::Running => (status.rpc_addr, false, status.run),
-                _ => (None, false, status.run),
+                Phase::Starting => (status.rpc_addr, true, status.run, None),
+                Phase::Running => (status.rpc_addr, false, status.run, status.health_addr),
+                _ => (None, false, status.run, None),
             }
         };
         let Some(addr) = rpc_addr else {
@@ -636,6 +665,7 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
                 current.insert(Run::new(client, run_id))
             }
         };
+        run.health = health;
 
         let now = Instant::now();
         // From when the monitor first sees the run starting: the tip is polled more often in

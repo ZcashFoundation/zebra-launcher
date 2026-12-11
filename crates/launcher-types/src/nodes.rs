@@ -150,6 +150,7 @@ impl NodeKind {
             port(PortRole::P2p, pick(8233, 18233)),
             port(PortRole::Rpc, pick(8232, 18232)),
             port(PortRole::Metrics, 9999),
+            port(PortRole::Health, pick(8080, 18080)),
         ]
     }
 }
@@ -243,6 +244,8 @@ pub enum PortRole {
     Metrics,
     /// A gRPC interface, such as an indexer's lightwalletd-compatible one.
     Grpc,
+    /// The health endpoint, whose `/ready` says whether the node is near the network's tip.
+    Health,
 }
 
 impl PortRole {
@@ -252,6 +255,7 @@ impl PortRole {
             PortRole::Rpc => "RPC",
             PortRole::Metrics => "metrics",
             PortRole::Grpc => "gRPC",
+            PortRole::Health => "health",
         }
     }
 }
@@ -532,21 +536,21 @@ mod tests {
         let numbers: Vec<u16> = second.iter().map(|port| port.port).collect();
         // The P2P port skips Testnet's default, 18233, which a Testnet primary listener may
         // still want; the RPC port may take 18232.
-        assert_eq!(numbers, [28233, 18232, 19999]);
+        assert_eq!(numbers, [28233, 18232, 19999, 18080]);
         // A Testnet zebrad already holds 18233 and 18232: the next step is 28233.
         let third = assign_ports(
             &NodeKind::Zakura.default_ports(Network::Mainnet),
             &[8233, 8232, 18233, 18232],
         );
         let numbers: Vec<u16> = third.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [28233, 28232, 9999]);
+        assert_eq!(numbers, [28233, 28232, 9999, 8080]);
         // A fourth Mainnet node goes on to 38233.
         let fourth = assign_ports(
             &NodeKind::Zebrad.default_ports(Network::Mainnet),
             &[8233, 8232, 9999, 28233, 28232, 19999],
         );
         let numbers: Vec<u16> = fourth.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [38233, 18232, 29999]);
+        assert_eq!(numbers, [38233, 18232, 29999, 8080]);
         // Near the top of the range the step is one.
         let high = assign_ports(
             &[NodePort {
@@ -599,24 +603,24 @@ mod tests {
         let zebrad = NodeKind::Zebrad;
         // Beside the first Mainnet node, a Testnet node keeps Testnet's defaults but the
         // metrics port both share...
-        let first = [8233, 8232, 9999];
+        let first = [8233, 8232, 9999, 8080];
         assert_eq!(
             numbers(node_ports(zebrad, Network::Testnet, &first)),
-            [18233, 18232, 19999]
+            [18233, 18232, 19999, 18080]
         );
         // ...and a second Mainnet node skips Testnet's.
         assert_eq!(
             numbers(node_ports(zebrad, Network::Mainnet, &first)),
-            [28233, 28232, 19999]
+            [28233, 28232, 19999, 28080]
         );
         // A Testnet node after that still gets Testnet's own.
         assert_eq!(
             numbers(node_ports(
                 zebrad,
                 Network::Testnet,
-                &[8233, 8232, 9999, 28233, 28232, 19999]
+                &[8233, 8232, 9999, 8080, 28233, 28232, 19999, 28080]
             )),
-            [18233, 18232, 29999]
+            [18233, 18232, 29999, 18080]
         );
         // With nothing else, the defaults.
         assert_eq!(

@@ -89,6 +89,7 @@ it, rebuilding on changes. Useful environment variables:
 | `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_ALLOC_MB`, `FAKE_ZEBRAD_WRITE_MB`, `FAKE_ZEBRAD_CHILD`, `FAKE_ZEBRAD_EXIT_AFTER_MS` | Give fake-zebrad's process tree a busy thread, held memory, written bytes or a child (`busy`, `session`, `short`, `late`), for the dashboard's Resources card on Linux, macOS and Windows, and end the run that long after start-up, once the burn and the write are done; the table at the top of [`fake-zebrad.rs`](../crates/launcher-core/src/bin/fake-zebrad.rs) says what each does. `RUST_LOG=info,launcher_core::resources=debug` logs each reading's time. |
 | `FAKE_ZEBRAD_GETINFO_ERRORS='text'` | fake-zebrad's `getinfo` reports `text` in `errors`, logged 3 hours ago (`errorstimestamp`), the way zebrad reports its own last warning; the monitor carries it in `NodeStats.warning`. |
 | `FAKE_ZEBRAD_NO_TIP_ANSWERS=N` | fake-zebrad answers its first `N` `getblockchaininfo` calls as zebrad does before its state has a block (height 0, estimated height 0), and meanwhile dates its end of support from its highest checkpoint, as a new node does in its first moments. |
+| `FAKE_ZEBRAD_READY_AT_MS=N` | fake-zebrad's health endpoint (served on `health.listen_addr`) answers `/ready` with 503 until `N` ms after start-up, then 200, as a syncing zebrad does until it reaches the tip; the monitor carries it in `NodeStats.ready`. |
 | `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>`, `FAKE_ZEBRAD_FAIL_METHOD=<method>` | fake-zebrad answers every call of that RPC method that much later, or fails it with the JSON-RPC error `-32000`; several methods are separated by commas. A call is counted as it arrives. |
 | `LAUNCHER_STDIN_CLOSE=1` | Spawn zebrad with `--shutdown-on-stdin-close` and stop it by closing its stdin (fake-zebrad, or a zebrad with the proposed upstream flag; the pinned zebrad does not have it yet). |
 
@@ -362,7 +363,7 @@ longer than asked, and its shown half ends with the moments it waits after the h
 | Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
 | Storage written by the history and by the node log writers: the pages each dirtied, a page counting again each time an append dirties it after it was written back | `write_bytes` of `/proc/self/task/<tid>/io` of the `zeal-recorder` thread and of each `zebrad-log-writer` thread |
 | History files: growth per minute, and the bytes of a row, on average and in the largest series, times the 10,224 rows a series stores a day. The Recorder appends every 5 minutes, so a window shorter than 10 minutes says little of the growth | the tier files (`10s-`, `1m-`, `10m-`) in every series' folder |
-| Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
+| Requests per minute to each fake: per method, `GET /metrics`, `GET /ready`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
 | Events, replies to the Dashboard's asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered while shown | the bridge model |
 | `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
@@ -372,7 +373,7 @@ host:
 
 | Check | Limit |
 |---|---|
-| Requests to each fake, in each half | ≤16 a minute while it syncs, ≤11 at the tip (the fakes sync), plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`) for the half's edges, and one more for the peer list of the node on screen while shown. Each half on its own, so the hidden half does not dilute what the node on screen gets |
+| Requests to each fake, in each half | ≤11 a minute, syncing or synced, and ≤15 for the node on screen while shown (its peer list four times a minute), plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`, `/ready`) for the half's edges, and one more for the peer list of the node on screen while shown. Each half on its own, so the hidden half does not dilute what the node on screen gets |
 | `getpeerinfo` | ≤4 a minute to the node on screen while shown, plus one for the edge; none to the others, and none while hidden |
 | Ticks while shown | ≤12 a minute (one per 5 s), plus one for the edge and one per phase change |
 | Ticks, herd events, log batches and replies to the Dashboard's asks while hidden | none; statuses and the node list still go out |
@@ -406,11 +407,11 @@ is left is Zeal's own cadence, and the write syscalls are then mostly the socket
 wakeups'. A log batcher has no idle wakeups by construction: it polls its 100 ms deadline only
 while a batch waits (`pump_logs`). The "Events and replies, log batches left out" row is what Zeal itself
 sends the UI: the log batches' size is the shown node's logging, not Zeal's. The node on
-screen gets about 14 requests a minute while shown, its peer list four times on top of the
-polls, against 10 for the others. The four fakes share one tip, 2,500,000 of an estimated
-3,000,000, so they count as syncing and the herd never asks them for a block hash
-(`getblockhash` stays 0): the figures leave out the herd's probes of nodes at different
-heights, and the synced limit is checked by the unit tests only. Compare runs only on a quiet
+screen gets about 15 requests a minute while shown, its peer list four times on top of the
+polls, against 11 for the others, `/ready` once a minute included (each fake has a health
+port). The four fakes share one tip, 2,500,000 of an estimated 3,000,000, so the herd never
+asks them for a block hash (`getblockhash` stays 0): the figures leave out the herd's probes
+of nodes at different heights. Compare runs only on a quiet
 machine; the load average shows what else ran. [ARCHITECTURE.md](ARCHITECTURE.md#footprint)
 has the latest figures.
 

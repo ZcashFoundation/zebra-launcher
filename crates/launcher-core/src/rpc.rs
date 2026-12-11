@@ -4,7 +4,8 @@
 //! start and expects it back as HTTP Basic credentials. A node's monitor makes
 //! one [`RpcClient`] for each run, and the node's other callers (the herd's
 //! probes) use its clones: they read the cookie once, on the first call that
-//! needs it, and share the connections reqwest's pool keeps alive. zebrad and
+//! needs it, and share the connections reqwest's pool keeps alive; the monitor
+//! asks the node's `/ready` through it too ([`RpcClient::ready`]). zebrad and
 //! Zakura refuse a wrong cookie with a `401`, an empty body or a closed
 //! connection, so after such an answer the client reads the cookie once more
 //! and, if it changed, repeats the call with it. Every request is added to the
@@ -374,6 +375,16 @@ impl RpcClient {
     /// Whether `other` is this client or a clone of it.
     pub fn same_client(&self, other: &RpcClient) -> bool {
         Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
+    /// Whether the node's health endpoint at `health` answers `GET /ready` with 200, within
+    /// `timeout`, counted. Only the status is read: the body is left unread, so its size costs
+    /// nothing.
+    pub async fn ready(&self, health: SocketAddr, timeout: Duration) -> Result<bool, RpcError> {
+        self.shared.requests.fetch_add(1, Ordering::Relaxed);
+        let url = format!("http://{health}/ready");
+        let response = self.shared.http.get(url).timeout(timeout).send().await?;
+        Ok(response.status() == reqwest::StatusCode::OK)
     }
 
     /// `getpeerinfo`: one entry per peer; the count is the length.

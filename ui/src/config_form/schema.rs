@@ -734,7 +734,10 @@ pub const FIELDS: &[Field] = &[
         doc: "The address and port of the health HTTP server with its /healthy and /ready \
               endpoints. Unset by default, so it is off. The launcher requires a loopback \
               address.",
-        control: Control::User,
+        control: Control::Managed {
+            note: "The launcher keeps the health server on 127.0.0.1, on the port it gave the \
+                   node, and reads /ready from it.",
+        },
     },
     Field {
         section: "health",
@@ -767,7 +770,9 @@ pub const FIELDS: &[Field] = &[
         default: Some("false"),
         doc: "When false, /ready always succeeds on Testnet and regtest. Turn it on to apply \
               the readiness checks there too.",
-        control: Control::User,
+        control: Control::Managed {
+            note: "The launcher keeps it on, so /ready says whether a Testnet node is synced too.",
+        },
     },
     Field {
         section: "health",

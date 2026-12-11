@@ -135,7 +135,8 @@ pub struct SupervisorConfig {
     /// supervisor. zebrad's own detection of a port in use stays the
     /// backstop: the check binds each address briefly ([`addr_in_use`]),
     /// which some systems allow even while another program listens there.
-    /// The RPC and metrics ones are each run's `Status::rpc_addr` and `metrics_addr`.
+    /// The RPC, metrics and health ones are each run's `Status::rpc_addr`,
+    /// `metrics_addr` and `health_addr`.
     pub listeners: watch::Receiver<Vec<Listener>>,
     /// Where the actor, its log-file writer and each run's exit waiter log. By default the span
     /// current at [`spawn`]; a node's runtime gives the node's spec, so the

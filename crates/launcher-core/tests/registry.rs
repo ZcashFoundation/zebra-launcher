@@ -46,23 +46,16 @@ use tracing_subscriber::layer::SubscriberExt;
 mod support;
 use support::{LIMIT, Line, Lines, contains, fake_zebrad, free_ports, messages, within};
 
-/// A zebrad node's three ports, free a moment ago.
+/// A zebrad node's four ports, free a moment ago.
 fn zebrad_ports() -> Vec<NodePort> {
-    let ports = free_ports(3);
-    vec![
-        NodePort {
-            role: PortRole::P2p,
-            port: ports[0],
-        },
-        NodePort {
-            role: PortRole::Rpc,
-            port: ports[1],
-        },
-        NodePort {
-            role: PortRole::Metrics,
-            port: ports[2],
-        },
-    ]
+    let roles = [
+        PortRole::P2p,
+        PortRole::Rpc,
+        PortRole::Metrics,
+        PortRole::Health,
+    ];
+    let ports = roles.into_iter().zip(free_ports(roles.len()));
+    ports.map(|(role, port)| NodePort { role, port }).collect()
 }
 
 struct Fixture {
@@ -320,6 +313,10 @@ async fn two_nodes_run_side_by_side_on_their_own_ports_folders_and_cookies() {
     assert_eq!(
         b.metrics_addr.unwrap().port(),
         port(&second.spec(), PortRole::Metrics)
+    );
+    assert_eq!(
+        b.health_addr.map(|addr| addr.port()),
+        Some(port(&second.spec(), PortRole::Health))
     );
     assert_ne!(a.pid, b.pid);
 
@@ -2537,6 +2534,77 @@ async fn the_node_list_and_its_changes_survive_a_restart() {
     assert_eq!(infos[1], renamed);
     assert_eq!(settings.nodes()[1].layout, NodeLayout::Folder);
     within(registry.shutdown()).await;
+}
+
+/// A node saved before Zeal gave nodes a health port gets one at the registry's start, probed
+/// and out of every other node's way, and the list is saved with it once: the next start
+/// finds nothing to give and leaves launcher.json as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_saved_without_a_health_port_gets_a_probed_one_saved_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let without_health = || {
+        let mut ports = zebrad_ports();
+        ports.retain(|port| port.role != PortRole::Health);
+        ports
+    };
+    let second = NodeSpec {
+        id: id("zebrad-mainnet-2"),
+        name: "Zebra · Mainnet 2".into(),
+        layout: NodeLayout::Folder,
+        ports: without_health(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    let first = NodeSpec {
+        ports: without_health(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![first, second]))
+        .await
+        .expect("two nodes without a health port");
+    // Another program holds the default, 8080.
+    let in_use: fn(PortRole, u16) -> bool = |role, port| role == PortRole::Health && port == 8080;
+    let registry = registry::spawn(config(&paths, in_use), settings.clone()).expect("registry");
+    let specs: Vec<NodeSpec> = registry.nodes().iter().map(|node| node.spec()).collect();
+    let health: Vec<u16> = specs
+        .iter()
+        .map(|spec| spec.port(PortRole::Health).expect("a health port"))
+        .collect();
+    assert!(!health.contains(&8080), "probed: {health:?}");
+    let all: Vec<u16> = specs
+        .iter()
+        .flat_map(|spec| spec.ports.iter().map(|port| port.port))
+        .collect();
+    for port in &health {
+        assert_eq!(all.iter().filter(|&p| p == port).count(), 1, "{all:?}");
+    }
+    within(async {
+        while settings.nodes() != specs {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(registry.shutdown()).await;
+    drop((registry, settings));
+
+    let saved = || {
+        let file = paths.settings_file();
+        let modified = fs::metadata(&file).and_then(|meta| meta.modified());
+        (
+            fs::read(&file).expect("launcher.json"),
+            modified.expect("a time"),
+        )
+    };
+    let settings = SettingsStore::open(&paths).expect("reopen");
+    let before = saved();
+    let registry = registry::spawn(config(&paths, in_use), settings.clone()).expect("registry");
+    assert_eq!(settings.nodes(), specs, "the ports stay");
+    // Anything the start sent the actor is done once it answers this.
+    within(registry.take_stopped_for_update()).await;
+    within(registry.shutdown()).await;
+    assert!(saved() == before, "the second start saved nothing");
 }
 
 /// A node stopping on its way to a start (a restart, a config apply) runs

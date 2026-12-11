@@ -874,7 +874,7 @@ mod tests {
             // `rpc.listen_addr`, is overwritten with the launcher's value).
             (
                 format!(
-                    "{}\n[health]\nlisten_addr = \"0.0.0.0:8080\"\n",
+                    "{}\n[tracing]\nendpoint_addr = \"0.0.0.0:3000\"\n",
                     original.text
                 ),
                 original.token.clone(),

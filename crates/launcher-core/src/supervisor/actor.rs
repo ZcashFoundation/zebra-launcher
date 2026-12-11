@@ -649,10 +649,14 @@ impl Actor {
         let spawned_at = SystemTime::now();
         let spawned = Instant::now();
         let probe = handle.probe(id, spawned_at, spawned);
-        let (rpc_addr, metrics_addr) = {
+        let (rpc_addr, metrics_addr, health_addr) = {
             let listeners = self.config.listeners.borrow();
             let addr = |role: PortRole| listeners.iter().find(|l| l.role == role).map(|l| l.addr);
-            (addr(PortRole::Rpc), addr(PortRole::Metrics))
+            (
+                addr(PortRole::Rpc),
+                addr(PortRole::Metrics),
+                addr(PortRole::Health),
+            )
         };
 
         // A spawned task does not inherit the actor's span: the exit waiter, which logs, runs in
@@ -704,6 +708,7 @@ impl Actor {
             s.started_at = Some(spawned_at);
             s.rpc_addr = rpc_addr;
             s.metrics_addr = metrics_addr;
+            s.health_addr = health_addr;
         });
         self.note(format!("zebrad started (pid {pid})"));
     }
@@ -968,6 +973,7 @@ impl Actor {
             s.started_at = None;
             s.rpc_addr = None;
             s.metrics_addr = None;
+            s.health_addr = None;
             s.last_exit = Some(info.clone());
             if let Some(report) = last_stop {
                 s.last_stop = Some(report);

@@ -95,6 +95,11 @@
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
 //!
+//! When the config sets `health.listen_addr`, the fake binds it as zebrad's
+//! health endpoint, the same way, and answers `GET /healthy` with 200 and
+//! `GET /ready` with 503 until `FAKE_ZEBRAD_READY_AT_MS` (default 0) have
+//! passed since `Starting zebrad`, then with 200.
+//!
 //! `fakegetcallcounts` answers an object with one count per key, since the
 //! start; its own calls are not counted:
 //!
@@ -102,6 +107,7 @@
 //! |---|---|
 //! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash` | the calls of that method |
 //! | `metrics` | `GET /metrics` requests on the metrics endpoint |
+//! | `ready` | `GET /ready` requests on the health endpoint |
 //! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
 //! | `unknown` | calls of any other method, answered `-32601` |
 //!
@@ -117,7 +123,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -140,6 +149,8 @@ static NO_INFO: AtomicBool = AtomicBool::new(false);
 const METRICS_ADDR: &str = "127.0.0.1:9999";
 /// The page the metrics endpoint serves: a real zebrad's, see the fixtures README.
 const METRICS_PAGE: &str = include_str!("../../tests/fixtures/zebrad-7.0.0-metrics.txt");
+/// When the fake printed `Starting zebrad`, which `/ready` counts from.
+static STARTED: OnceLock<Instant> = OnceLock::new();
 
 fn version_for_file_name(file_name: &str) -> &'static str {
     let channel = if file_name.starts_with("zeal-zebrad-beta-") {
@@ -316,8 +327,11 @@ async fn run(
     let global = Some("{zebrad=\"fake\" net=\"Regtest\"}");
     // With a configured endpoint the listener is real; otherwise only the
     // lines the log detectors key on are printed.
-    let metrics_addr = match config.as_deref().and_then(metrics_config) {
-        Some(addr) => match start_metrics_server(addr).await {
+    let metrics_addr = match config
+        .as_deref()
+        .and_then(|path| addr_config(path, "metrics", "endpoint_addr"))
+    {
+        Some(addr) => match start_page_server(addr, metrics_page).await {
             Ok(bound) => bound.to_string(),
             // Unlike zebrad (see the `port-in-use` mode), carry on without
             // the listener: the tests run many fakes on the launcher's
@@ -357,7 +371,7 @@ async fn run(
         &format!("Opened metrics endpoint at {metrics_addr}"),
     );
     log("INFO", None, "zebrad::commands::start", "Starting zebrad");
-    let started = Instant::now();
+    let started = *STARTED.get_or_init(Instant::now);
     // The memory is held until the fake exits.
     let Load {
         memory: _memory,
@@ -418,7 +432,37 @@ async fn run(
         "zebra_rpc::server",
         &format!("Opened RPC endpoint at {rpc_addr}"),
     );
-    if let Some(addr) = config.as_deref().and_then(lightwalletd_config) {
+    if let Some(addr) = config
+        .as_deref()
+        .and_then(|path| addr_config(path, "health", "listen_addr"))
+    {
+        let target = "zebrad::components::health";
+        log(
+            "INFO",
+            None,
+            target,
+            &format!("opening health endpoint at {addr}..."),
+        );
+        match start_page_server(addr, health_page).await {
+            Ok(bound) => log(
+                "INFO",
+                None,
+                target,
+                &format!("opened health endpoint at {bound}"),
+            ),
+            // As for the metrics: carry on without it.
+            Err(err) => log(
+                "WARN",
+                global,
+                "fake_zebrad",
+                &format!("could not bind the health endpoint at {addr}: {err}"),
+            ),
+        }
+    }
+    if let Some(addr) = config
+        .as_deref()
+        .and_then(|path| addr_config(path, "rpc", "lightwalletd_listen_addr"))
+    {
         log(
             "INFO",
             None,
@@ -752,13 +796,13 @@ fn rpc_config(path: &Path) -> Option<RpcConfig> {
     })
 }
 
-/// Reads `rpc.lightwalletd_listen_addr`. Returns `None` when the file is
-/// unreadable or sets no endpoint.
-fn lightwalletd_config(path: &Path) -> Option<SocketAddr> {
+/// Reads the address `section.key`, such as `rpc.lightwalletd_listen_addr`.
+/// Returns `None` when the file is unreadable or sets no address there.
+fn addr_config(path: &Path, section: &str, key: &str) -> Option<SocketAddr> {
     let doc: toml_edit::DocumentMut = std::fs::read_to_string(path).ok()?.parse().ok()?;
-    doc.get("rpc")?
+    doc.get(section)?
         .as_table_like()?
-        .get("lightwalletd_listen_addr")?
+        .get(key)?
         .as_str()?
         .parse()
         .ok()
@@ -777,21 +821,38 @@ async fn start_lightwalletd_server(addr: SocketAddr) -> std::io::Result<SocketAd
     Ok(bound)
 }
 
-/// Reads `metrics.endpoint_addr`. Returns `None` when the file is unreadable
-/// or sets no endpoint.
-fn metrics_config(path: &Path) -> Option<SocketAddr> {
-    let doc: toml_edit::DocumentMut = std::fs::read_to_string(path).ok()?.parse().ok()?;
-    doc.get("metrics")?
-        .as_table_like()?
-        .get("endpoint_addr")?
-        .as_str()?
-        .parse()
-        .ok()
+/// What a page server answers a `GET` of a path with: the status, and the body.
+type Page = fn(&str) -> (&'static str, &'static str);
+
+/// The metrics endpoint: [`METRICS_PAGE`] at `/metrics`, counted.
+fn metrics_page(path: &str) -> (&'static str, &'static str) {
+    if path != "/metrics" {
+        return ("404 Not Found", "");
+    }
+    METRICS_PAGES.fetch_add(1, Ordering::Relaxed);
+    ("200 OK", METRICS_PAGE)
 }
 
-/// Binds the metrics listener and serves [`METRICS_PAGE`] in the background.
+/// zebrad's health endpoint: `/healthy` always, and `/ready`, counted, once
+/// `FAKE_ZEBRAD_READY_AT_MS` have passed since `Starting zebrad`.
+fn health_page(path: &str) -> (&'static str, &'static str) {
+    match path {
+        "/healthy" => ("200 OK", "ok"),
+        "/ready" => {
+            READY_ASKS.fetch_add(1, Ordering::Relaxed);
+            let ready_at = env_millis("FAKE_ZEBRAD_READY_AT_MS", 0);
+            match STARTED.get() {
+                Some(started) if started.elapsed() >= ready_at => ("200 OK", "ok"),
+                _ => ("503 Service Unavailable", "syncing"),
+            }
+        }
+        _ => ("404 Not Found", ""),
+    }
+}
+
+/// Binds `addr` and answers every request with `page` in the background.
 /// Returns the bound address.
-async fn start_metrics_server(addr: SocketAddr) -> std::io::Result<SocketAddr> {
+async fn start_page_server(addr: SocketAddr, page: Page) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
@@ -800,7 +861,7 @@ async fn start_metrics_server(addr: SocketAddr) -> std::io::Result<SocketAddr> {
                 Ok((stream, _)) => {
                     tokio::spawn(async move {
                         let _ =
-                            tokio::time::timeout(Duration::from_secs(10), serve_metrics(stream))
+                            tokio::time::timeout(Duration::from_secs(10), serve_page(stream, page))
                                 .await;
                     });
                 }
@@ -811,9 +872,9 @@ async fn start_metrics_server(addr: SocketAddr) -> std::io::Result<SocketAddr> {
     Ok(addr)
 }
 
-/// Serves one HTTP/1.1 request: the page for `GET /metrics`, 404 for anything
+/// Serves one HTTP/1.1 request: `page`'s answer to a `GET`, 404 for anything
 /// else, then closes the connection.
-async fn serve_metrics(stream: TcpStream) -> std::io::Result<()> {
+async fn serve_page(stream: TcpStream, page: Page) -> std::io::Result<()> {
     const MAX_HEADER_LINES: usize = 100;
 
     let (read, mut write) = stream.into_split();
@@ -822,19 +883,16 @@ async fn serve_metrics(stream: TcpStream) -> std::io::Result<()> {
     if reader.read_line(&mut line).await? == 0 {
         return Ok(());
     }
-    let is_metrics = line.split_whitespace().take(2).collect::<Vec<_>>() == ["GET", "/metrics"];
+    let (status, body) = match line.split_whitespace().take(2).collect::<Vec<_>>()[..] {
+        ["GET", path] => page(path),
+        _ => ("404 Not Found", ""),
+    };
     for _ in 0..MAX_HEADER_LINES {
         line.clear();
         if reader.read_line(&mut line).await? == 0 || line.trim_end().is_empty() {
             break;
         }
     }
-    let (status, body) = if is_metrics {
-        METRICS_PAGES.fetch_add(1, Ordering::Relaxed);
-        ("200 OK", METRICS_PAGE)
-    } else {
-        ("404 Not Found", "")
-    };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -974,6 +1032,8 @@ const METHODS: [&str; 6] = [
 static CALL_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// `GET /metrics` requests on the metrics endpoint.
 static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
+/// `GET /ready` requests on the health endpoint.
+static READY_ASKS: AtomicU64 = AtomicU64::new(0);
 /// Requests refused for a wrong or missing cookie, by a `401` or by closing the connection.
 static UNAUTHORIZED: AtomicU64 = AtomicU64::new(0);
 /// Calls of a method the fake does not answer.
@@ -989,6 +1049,7 @@ async fn handle_rpc(body: &[u8]) -> Value {
     if method == "fakegetcallcounts" {
         let others = [
             ("metrics", &METRICS_PAGES),
+            ("ready", &READY_ASKS),
             ("unauthorized", &UNAUTHORIZED),
             ("unknown", &UNKNOWN),
         ];

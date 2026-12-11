@@ -283,7 +283,12 @@ fn NodeCard(node: NodeState) -> impl IntoView {
 #[component]
 fn PortsTable() -> impl IntoView {
     let state = AppState::get();
-    let roles = [PortRole::P2p, PortRole::Rpc, PortRole::Metrics];
+    let roles = [
+        PortRole::P2p,
+        PortRole::Rpc,
+        PortRole::Metrics,
+        PortRole::Health,
+    ];
     let port_of = |info: &NodeInfo, role: PortRole| {
         info.ports
             .iter()

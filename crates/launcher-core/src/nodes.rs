@@ -163,6 +163,9 @@ impl NodeSpec {
             metrics_addr: self
                 .port(PortRole::Metrics)
                 .map_or(defaults.metrics_addr, loopback),
+            health_addr: self
+                .port(PortRole::Health)
+                .map_or(defaults.health_addr, loopback),
             ..defaults
         }
     }
@@ -391,6 +394,28 @@ pub fn assign_free_ports(
         taken.extend(busy);
     }
     node_ports(kind, network, &taken)
+}
+
+/// Gives each of `nodes` a port for every role its kind listens on that it has none for, as a
+/// node saved before Zeal gave the role a port: the one [`assign_free_ports`] gives the role,
+/// out of the way of every node's ports, those given here included. Whether any node got one.
+pub fn add_missing_ports(nodes: &mut [NodeSpec], in_use: &dyn Fn(PortRole, u16) -> bool) -> bool {
+    let mut added = false;
+    for index in 0..nodes.len() {
+        let node = &nodes[index];
+        let roles = node.kind.default_ports(node.network);
+        if roles.iter().all(|port| node.port(port.role).is_some()) {
+            continue;
+        }
+        let free = assign_free_ports(node.kind, node.network, nodes, in_use);
+        let node = &mut nodes[index];
+        let missing = free
+            .into_iter()
+            .filter(|port| node.port(port.role).is_none());
+        node.ports.extend(missing.collect::<Vec<_>>());
+        added = true;
+    }
+    added
 }
 
 /// Whether two chain state folders are the same or one holds the other.
@@ -675,6 +700,10 @@ mod tests {
                     role: PortRole::Metrics,
                     port: 19999,
                 },
+                NodePort {
+                    role: PortRole::Health,
+                    port: 28080,
+                },
             ],
             ..NodeSpec::first(Network::Mainnet)
         };
@@ -683,6 +712,7 @@ mod tests {
         assert_eq!(keys.p2p_port, 18233);
         assert_eq!(keys.rpc_addr.to_string(), "127.0.0.1:18232");
         assert_eq!(keys.metrics_addr.to_string(), "127.0.0.1:19999");
+        assert_eq!(keys.health_addr.to_string(), "127.0.0.1:28080");
         assert_eq!(keys.cookie_dir, folder.join("rpc"));
         assert_eq!(keys.state_dir, folder.join("state"));
         assert_eq!(keys.peer_cache_dir, Some(folder.clone()));
@@ -749,7 +779,7 @@ mod tests {
         // Testnet's own P2P and RPC defaults; the metrics port is 9999 on both
         // networks, so it moves.
         let numbers: Vec<u16> = testnet.ports.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [18233, 18232, 19999]);
+        assert_eq!(numbers, [18233, 18232, 19999, 18080]);
         assert_eq!(
             testnet.paths(&paths),
             paths.node_folder(&testnet.id),
@@ -767,7 +797,7 @@ mod tests {
         .expect("a second Mainnet node");
         assert_eq!(second.id.as_str(), "zebrad-mainnet-2");
         let numbers: Vec<u16> = second.ports.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [28233, 28232, 19999]);
+        assert_eq!(numbers, [28233, 28232, 19999, 28080]);
 
         // A port another program holds is skipped too.
         let held = |_: PortRole, port: u16| port == 28232;
@@ -931,7 +961,8 @@ mod tests {
             refused(with_ports(&[
                 (PortRole::P2p, 18233),
                 (PortRole::Rpc, 8232),
-                (PortRole::Metrics, 19999)
+                (PortRole::Metrics, 19999),
+                (PortRole::Health, 18080)
             ])),
             NodeError::PortTaken {
                 role: PortRole::Rpc,
@@ -943,7 +974,8 @@ mod tests {
             refused(with_ports(&[
                 (PortRole::P2p, 18233),
                 (PortRole::Rpc, 18233),
-                (PortRole::Metrics, 19999)
+                (PortRole::Metrics, 19999),
+                (PortRole::Health, 18080)
             ])),
             NodeError::BadPort { port: 18233, .. }
         ));
@@ -951,7 +983,8 @@ mod tests {
             refused(with_ports(&[
                 (PortRole::P2p, 0),
                 (PortRole::Rpc, 18232),
-                (PortRole::Metrics, 19999)
+                (PortRole::Metrics, 19999),
+                (PortRole::Health, 18080)
             ])),
             NodeError::BadPort { port: 0, .. }
         ));
@@ -968,7 +1001,8 @@ mod tests {
                 &with_ports(&[
                     (PortRole::P2p, 18233),
                     (PortRole::Rpc, 18232),
-                    (PortRole::Metrics, 19999)
+                    (PortRole::Metrics, 19999),
+                    (PortRole::Health, 18080)
                 ]),
                 &nodes,
                 &paths,
@@ -1137,7 +1171,7 @@ mod tests {
         let moved =
             plan_update(&named, &to_testnet, std::slice::from_ref(&other), true).expect("update");
         let numbers: Vec<u16> = moved.ports.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [28233, 28232, 19999]);
+        assert_eq!(numbers, [28233, 28232, 19999, 28080]);
         assert_eq!(moved.name, "Archive");
         assert_eq!(moved.id.as_str(), "zebrad-testnet-2");
 

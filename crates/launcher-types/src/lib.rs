@@ -438,6 +438,10 @@ pub struct Status {
     pub rpc_addr: Option<SocketAddr>,
     /// The current run's metrics address: the node's own, set at the spawn.
     pub metrics_addr: Option<SocketAddr>,
+    /// The current run's health address, where `/ready` answers: the node's own, set at the
+    /// spawn. A status from a backend without the field reads as none.
+    #[serde(default)]
+    pub health_addr: Option<SocketAddr>,
     /// How the previous run ended.
     pub last_exit: Option<ExitInfo>,
     /// A zebrad from an earlier launcher run that is still alive, if detected.
@@ -491,6 +495,7 @@ impl Default for Status {
             run: 0,
             rpc_addr: None,
             metrics_addr: None,
+            health_addr: None,
             last_exit: None,
             stale: None,
             stop_is_graceful: true,
@@ -691,8 +696,9 @@ pub struct NodeStats {
     /// node's [`RpcProblem`]; a failed poll keeps it.
     #[serde(default)]
     pub warning: Option<String>,
-    /// Whether zebrad's `/ready` endpoint answered 200. `None` while Zeal
-    /// does not ask it, which it does not yet.
+    /// Whether zebrad's `/ready` endpoint last answered 200, asked every
+    /// minute while the node runs. `None` for a node without a health port,
+    /// and until its first answer.
     #[serde(default)]
     pub ready: Option<bool>,
     /// When this release stops running, on Mainnet.

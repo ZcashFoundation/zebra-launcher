@@ -618,8 +618,11 @@ impl LinkCheck {
 /// started here ([`RegistryHandle::hub`]), and spawns its zebrad from the one spawner
 /// thread started here ([`RegistryHandle::spawner`]).
 ///
-/// Before a node's runtime starts, a configuration change that a launcher
-/// exit interrupted is rolled back ([`config::recover`]) and the managed keys
+/// A node saved without a port its kind listens on gets a free one first
+/// ([`nodes::add_missing_ports`], probed with [`RegistryConfig::port_in_use`]),
+/// and the list is saved once with them. Before a node's runtime starts, a
+/// configuration change that a launcher exit interrupted is rolled back
+/// ([`config::recover`]) and the managed keys
 /// of its `zebrad.toml` are brought up to date ([`config::ensure`]); a
 /// failure of either is logged, not fatal, as zebrad reports a broken file
 /// and the editor can fix it. No node is started. What cut-short deletions
@@ -651,7 +654,9 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes_tx: watch::channel(Arc::new(Vec::new())).0,
         summaries_tx: watch::channel(Vec::new()).0,
     };
-    for spec in actor.settings.nodes() {
+    let mut specs = actor.settings.nodes();
+    let added = nodes::add_missing_ports(&mut specs, &*actor.config.port_in_use);
+    for spec in specs {
         runtime::prepare_files(&actor.config.paths, &spec);
         let runtime = actor.new_runtime(spec)?;
         actor.nodes.push(runtime);
@@ -669,7 +674,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         recorder: actor.config.recorder.clone(),
         log_generation: Arc::new(watch::Sender::new(0)),
     };
-    tokio::spawn(actor.run());
+    tokio::spawn(actor.run(added));
     Ok(handle)
 }
 
@@ -1231,7 +1236,14 @@ struct Actor {
 }
 
 impl Actor {
-    async fn run(mut self) {
+    /// The actor's loop, after saving the list first when `ports_added` ([`spawn`]).
+    async fn run(mut self, ports_added: bool) {
+        if ports_added {
+            match self.save(self.specs()).await {
+                Ok(()) => tracing::info!("gave the nodes saved without them the ports they need"),
+                Err(err) => tracing::warn!(%err, "could not save the ports given to the nodes"),
+            }
+        }
         loop {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => match cmd {
