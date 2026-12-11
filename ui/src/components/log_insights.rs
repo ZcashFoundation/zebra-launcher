@@ -5,7 +5,6 @@
 //! ([`crate::insights::text`] and the helpers here) are pure functions, tested natively; the
 //! components only wire them to signals.
 
-use crate::format::named;
 use std::time::SystemTime;
 
 use leptos::prelude::*;
@@ -23,7 +22,7 @@ use crate::{
         icons::{check_icon, clock_icon, cross_icon, warning_icon},
         rows::{Rows, text_rows},
     },
-    format::{percent, relative, thousands},
+    format::{named, percent, relative, thousands},
     insights::{
         ACTIVITY_MINUTES, Problem, ProblemLevel, Run, RunEvent, SyncSnapshot, Tone, elapsed_text,
         order_problems, pick_filter,

@@ -2,13 +2,12 @@
 //! both places. Pure Rust, tested natively. The dashboard's full verdict is
 //! [`crate::health`]; this is the line that fits beside a name.
 
-use crate::format::named;
 use std::time::SystemTime;
 
 use launcher_types::{NodeStats, Phase, Status};
 
 use crate::{
-    format::{exit_class_text, is_synced, relative, sync_percent},
+    format::{exit_class_text, is_synced, named, relative, sync_percent},
     health::{RPC_SILENT_PROBLEM, STALE_AFTER},
 };
 

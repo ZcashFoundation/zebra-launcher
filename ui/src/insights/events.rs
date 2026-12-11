@@ -4,7 +4,6 @@
 //! (the log and the session) into one list without saying the same thing twice. Pure Rust,
 //! tested natively.
 
-use crate::format::named;
 use std::{
     cmp::Reverse,
     mem::discriminant,
@@ -16,7 +15,7 @@ use launcher_types::{
 };
 
 use crate::{
-    format::{exit_class_text, exit_code_words, rough_duration},
+    format::{exit_class_text, exit_code_words, named, rough_duration},
     update_text::update_failure_title,
 };
 

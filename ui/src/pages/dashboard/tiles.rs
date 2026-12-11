@@ -6,7 +6,6 @@
 //! page's own samples, whose words name when they start when that is after the range's start
 //! ([`Range::since`]). The sentences are pure functions, tested natively.
 
-use crate::format::named;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{ExitInfo, Phase, history::SeriesKind, metrics::METRICS_INTERVAL};
@@ -18,7 +17,9 @@ use crate::{
         widgets::{RangeControl, StatTile, Tone},
     },
     clock,
-    format::{bytes, exit_class_text, exit_code_note, local_datetime_short, relative, thousands},
+    format::{
+        bytes, exit_class_text, exit_code_note, local_datetime_short, named, relative, thousands,
+    },
     health::STALE_AFTER,
     machine_history::volume_fresh,
     series::{self, Change, DashSeries},

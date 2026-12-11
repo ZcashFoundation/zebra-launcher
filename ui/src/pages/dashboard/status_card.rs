@@ -3,7 +3,6 @@
 //! [`crate::health::health_verdict`]; this card maps its level to an icon, a word and a colour
 //! class, and its actions to the backend calls. The pure parts are tested natively.
 
-use crate::format::named;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{NodeId, OpenTarget};
@@ -18,7 +17,7 @@ use crate::{
         node_commands::NodeCommands, reset_config::ResetConfigButton, transient::Transient,
         updates::CheckForUpdate,
     },
-    format::thousands,
+    format::{named, thousands},
     health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
     stats_history::{HERO_RATE_WINDOW, StatsHistory},

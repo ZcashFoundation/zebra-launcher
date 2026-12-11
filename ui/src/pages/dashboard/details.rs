@@ -3,7 +3,6 @@
 //! exit, restarts and last known version; the chain card keeps the last values, muted. The
 //! sentences are pure functions, tested natively.
 
-use crate::format::named;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
@@ -20,8 +19,8 @@ use crate::{
         transient::Transient,
     },
     format::{
-        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, pools_text,
-        relative, rough_duration, short_hash, thousands, zec_text,
+        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
+        pools_text, relative, rough_duration, short_hash, thousands, zec_text,
     },
     health::warning_text,
     stats_history::{Sample, StatsHistory},

@@ -1,6 +1,5 @@
 //! The strip under the tabs: zebrad's phase, chain progress and the Start/Stop/Restart buttons.
 
-use crate::format::named;
 use std::time::SystemTime;
 
 use launcher_types::{NodeStats, Phase, RpcProblem, Status};
@@ -10,8 +9,8 @@ use crate::{
     app::AppState,
     components::node_commands::NodeCommands,
     format::{
-        self, Controls, controls, exit_class_text, is_synced, percent, phase_class, phase_label,
-        sync_percent, thousands,
+        self, Controls, controls, exit_class_text, is_synced, named, percent, phase_class,
+        phase_label, sync_percent, thousands,
     },
     health::rpc_problem_text,
     pages::docs::DocsSection,
