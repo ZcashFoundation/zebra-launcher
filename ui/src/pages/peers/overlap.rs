@@ -55,17 +55,16 @@ fn upset(report: &PeersReport, chosen: u8, network: Network) -> Result<Upset, St
 
 /// A column's source: connected peers, a full book in the state picked, a gossiped set, or none.
 fn source_label(source: SetSource, set: PeerSetKind) -> String {
-    let PeerSetKind::Book { state } = set else {
-        return "connected".into();
+    let state = match (source, set) {
+        (SetSource::Connected { .. }, _) => return "connected".into(),
+        (SetSource::Book { .. }, PeerSetKind::Book { state }) => state,
+        (SetSource::Gossiped { .. }, _) => return "gossiped set".into(),
+        (SetSource::NoBook, _) => return "no book".into(),
+        _ => return "waiting".into(),
     };
     let label = STATES.iter().find(|(picked, _)| *picked == state);
     let label = label.map_or("", |(_, label)| label).to_lowercase();
-    match source {
-        SetSource::Book { .. } => format!("full book, {label}"),
-        SetSource::Gossiped { .. } => "gossiped set".into(),
-        SetSource::NoBook => "no book".into(),
-        _ => "waiting".into(),
-    }
+    format!("full book, {label}")
 }
 
 /// The card's captions for the `set` of nodes whose sets come from `sources`.
@@ -219,6 +218,8 @@ mod tests {
         let connected = SetSource::Connected { at: 1 };
         assert_eq!(captions(PeerSetKind::Connected, &[connected]), [ONE_PER_IP]);
         assert_eq!(source_label(connected, PeerSetKind::Connected), "connected");
+        let waiting = source_label(SetSource::Waiting, PeerSetKind::Connected);
+        assert_eq!(waiting, "waiting", "no list yet is not an empty one");
         let all = PeerSetKind::Book { state: None };
         assert_eq!(captions(all, &[FULL, FULL]), [BOOK_STATES]);
         let mixed = [FULL, SetSource::NoBook, gossiped];
