@@ -2,11 +2,14 @@
 //! [`MAX_COMPARED`] in node order, compared. Chips pick the nodes, a toggle the set (connected
 //! peers or address books), a state row the book's entries. While the page is on screen in a
 //! visible window it asks for the report and the history every [`PEERS_EVERY`], which the
-//! backend answers without asking a node; a chip change only projects the report ([`project`]).
-//! The cards are in `peers/`: Makeup and Churn.
+//! backend answers without asking a node; a chip change only projects the report
+//! ([`launcher_types::peers::project`]).
+//! The cards are in `peers/`: Makeup, Churn, Overlap and Diversity.
 
 mod churn;
+mod diversity;
 mod makeup;
+mod overlap;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +17,7 @@ use launcher_types::{
     Network, NodeId, NodeKind, Phase,
     peers::{
         BookState, COLUMNS, MAX_COMPARED, NodePeers, PEERS_EVERY, PeerColumn, PeerGauges,
-        PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource, project,
+        PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource,
     },
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -28,7 +31,7 @@ use crate::{
         widgets::RangeControl,
     },
     components::icons::warning_icon,
-    format::{relative, thousands},
+    format::relative,
     health::rpc_kind_text,
     node_state::NodeState,
     pages::dashboard::ask_while,
@@ -332,18 +335,16 @@ fn source_text(
     }
 }
 
-/// Overlap over the `chosen` nodes' `patterns`, or which node to pick.
-fn overlap_text(patterns: &[(u8, u32)], chosen: u8, network: Network) -> String {
-    if chosen.count_ones() < 2 {
-        return format!("Pick a second node on {} to compare", network.as_str());
-    }
-    let (mut union, mut all) = (0u32, 0);
-    for &(mask, count) in patterns {
-        union = union.saturating_add(count);
-        all += if mask == chosen { count } else { 0 };
-    }
-    let (union, all) = (thousands(union.into()), thousands(all.into()));
-    format!("{union} IPs in the chosen sets · {all} in all of them")
+/// The report's nodes in `mask`, with their bits.
+fn compared_sets(report: &PeersReport, mask: u8) -> impl Iterator<Item = (usize, &NodePeers)> {
+    let nodes = report.nodes.iter().take(MAX_COMPARED).enumerate();
+    nodes.filter(move |(bit, _)| mask & 1 << bit != 0)
+}
+
+/// The node `id`'s name, as the node list has it.
+fn name(id: &NodeId) -> String {
+    let node = AppState::get().find(id);
+    node.map_or_else(String::new, |node| node.info.with(|info| info.name.clone()))
 }
 
 /// The `held` history with `new` laid over it: from the column holding the `since` it was asked
@@ -534,16 +535,6 @@ pub fn Peers() -> impl IntoView {
             .map(|note| view! { <li>{note}</li> })
             .collect_view()
     };
-    let overlap = move || {
-        let report = page.report.read();
-        let report = report.as_ref()?;
-        let mask = page.off.with(|off| chosen(report, off));
-        Some(overlap_text(
-            &project(&report.masks, mask),
-            mask,
-            network.get(),
-        ))
-    };
     let first = move || page.report.with(|report| first_sample(report.as_ref()));
     // The nodes whose chips are on, of the first MAX_COMPARED.
     let compared = Signal::derive(move || {
@@ -571,7 +562,8 @@ pub fn Peers() -> impl IntoView {
                 <ul class="peers-sources">{notes}</ul>
                 <makeup::Makeup page compared />
                 <churn::Churn page compared />
-                <section class="card peers-card"><h2>"Overlap"</h2><p>{overlap}</p></section>
+                <overlap::Overlap page network />
+                <diversity::Diversity page />
             </Show>
         </div>
     }
@@ -587,7 +579,10 @@ mod tests {
         task::{Context, Poll, Waker},
     };
 
-    use launcher_types::{NodeInfo, RpcProblemKind, Status, peers::BookCounts};
+    use launcher_types::{
+        NodeInfo, RpcProblemKind, Status,
+        peers::{BookCounts, project},
+    };
 
     use super::*;
     use crate::api::ApiError;
@@ -695,17 +690,10 @@ mod tests {
                 ],
                 vec![(0b01, 3), (0b11, 2), (0b10, 4)],
             );
-            let overlap = |off: &[NodeId]| {
-                let mask = chosen(&held, off);
-                overlap_text(&project(&held.masks, mask), mask, Network::Mainnet)
-            };
-            assert_eq!(overlap(&[]), "9 IPs in the chosen sets · 2 in all of them");
+            assert_eq!(chosen(&held, &[]), 0b11);
             page.off.set(vec![id("zebra-b")]);
             assert_eq!(asks(), asked, "nothing asked");
-            assert_eq!(
-                overlap(&page.off.get_untracked()),
-                "Pick a second node on Mainnet to compare"
-            );
+            assert_eq!(chosen(&held, &page.off.get_untracked()), 0b01);
             assert_eq!(project(&held.masks, 0b01), [(0b01, 5)]);
 
             page.set.set(PeerSetKind::Book { state: None });
@@ -975,10 +963,6 @@ mod tests {
         assert_eq!(
             text(NodeKind::Zakura, "1.9.1", SetSource::NoBook),
             "Zebra: Zakura has no getnodeaddresses"
-        );
-        assert_eq!(
-            overlap_text(&[(1, 4)], 1, Network::Testnet),
-            "Pick a second node on Testnet to compare"
         );
         assert_eq!(COLLECTING, "Collecting: one point a minute.");
 

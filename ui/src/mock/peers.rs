@@ -37,10 +37,11 @@ use crate::clock;
 const POOL: usize = 600;
 /// How long the first book fetch takes.
 const FETCH: Duration = Duration::from_secs(3);
+/// One per implementation, in `PeerCounts::implementations`' order.
 const AGENTS: [&str; 4] = [
     "/Zebra:7.3.0/",
-    "/MagicBean:6.10.0/",
     "/Zakura:1.9.1/",
+    "/MagicBean:6.10.0/",
     "/Ywallet:1.0/",
 ];
 const STATES: [BookState; 10] = [

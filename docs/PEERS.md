@@ -172,6 +172,38 @@ in the history, or after a counter fell, is outlined.
 
 Both cards say "Collecting: one point a minute." for a node with fewer than 2 columns.
 
+### Overlap
+
+With two or more nodes chosen, an UpSet table. Each chosen node has a column, headed by its
+name, the IPs in its set and the set's source: connected, the full book with the state picked,
+the gossiped set, waiting, or no book. Each membership pattern has a row: ● for the nodes whose
+sets hold its IPs and ○ for the others, then a bar of its IPs as a share of the largest
+row's, and the IPs. The 15 largest patterns get a row each, largest first, and "other patterns (n)" holds the
+rest, so the rows add up to the union of the sets. A chip change narrows the report's patterns
+to the chosen nodes, which gives the rows a fresh report on those nodes would give. With one
+node chosen the card says "Pick a second node on Mainnet to compare" (or Testnet). No row lists
+an IP.
+
+The captions follow the set. For connected peers: Zebra and Zakura peers keep one connection
+per IP, so the address books show more ([One connection per IP](#comparing-nodes)). For a book:
+what live, stale and failed mean, and, when such a node is chosen, that a node without
+`getnodeaddresses` has no book to compare, and that a gossiped set has no states and no inbound
+entries, so it takes part under All only.
+
+### Diversity
+
+A concentration table with a row for each chosen node that has a set: its entries, the IPv4
+and IPv6 shares, the share on the network's own port among the entries that are not inbound,
+the inbound share (≥ for a book, whose inbound counts are lower bounds; a dash for a gossiped
+set, which does not tell),
+its distinct groups, the largest group's entries and share, and the 3 largest groups' share.
+
+Then, per node, a bar for each of its 10 largest groups and one for the rest, each a share of
+its entries, labelled by prefix (a view without prefixes names them by rank), and two 100 %
+bars of its IPs with a user agent: by implementation (Zebra, Zakura, zcashd, other) and by agent
+(the 5 most common, then other). Both count each IP once. For a book every figure counts the
+entries in the state picked. The Table button shows the bars as tables.
+
 ## What Zeal keeps
 
 Peer addresses and user agents stay in PeerWatch's memory, the latest list per node, until

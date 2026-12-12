@@ -130,3 +130,97 @@
   grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
   gap: 4px 24px;
 }
+
+/* Overlap (pages/peers/overlap.rs): an UpSet table, a column per node with its IPs and source
+   under its name, a ●/○ per node in each pattern's row, then a bar of the pattern's IPs as a
+   share of the largest row's, and the IPs. */
+.peers-upset {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.peers-upset th,
+.peers-upset td {
+  padding: 3px 10px;
+  text-align: center;
+  border-bottom: 1px solid var(--grid);
+}
+
+.peers-upset th {
+  font-weight: 600;
+  vertical-align: bottom;
+}
+
+.peers-upset th .muted {
+  display: block;
+  font-weight: 400;
+}
+
+.peers-upset td {
+  font-size: 14px;
+}
+
+.peers-upset td:nth-last-child(2):not([colspan]) {
+  width: 200px;
+  text-align: left;
+}
+
+.peers-upset td:last-child {
+  font-size: 12px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.peers-upset td[colspan] {
+  font-size: 12px;
+  text-align: left;
+  color: var(--text-secondary);
+}
+
+.peers-upset-bar {
+  display: block;
+  height: 10px;
+  background: var(--series-1);
+  border-radius: 2px;
+}
+
+/* Diversity (pages/peers/diversity.rs): the card's title beside its Table toggle, and a group's
+   bar: its label, a track of the node's entries, its entries and share. */
+.peers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.peers-share {
+  display: grid;
+  grid-template-columns: minmax(110px, 30%) 1fr 11ch;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.peers-share > :last-child {
+  text-align: right;
+}
+
+.peers-share > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.peers-share-bar {
+  height: 10px;
+  background: var(--series-track);
+  border-radius: 2px;
+}
+
+.peers-share-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--series-1);
+  border-radius: 2px;
+}

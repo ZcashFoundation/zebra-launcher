@@ -219,8 +219,8 @@ hidden.
   - `otherchain`: Zakura · Mainnet catches up on another chain: "… is on another chain while
     it catches up: another network or a damaged database" (a problem).
 - the Peers tab (Ctrl+2; docs/PEERS.md): a chip for each Running node on the selected node's
-  network, all on at first, each a toggle that recomputes the overlap line from the report
-  the page holds, without asking again; with `?rpcfail` the mock zebrad's chip has a warning
+  network, all on at first, each a toggle that recomputes Overlap and Diversity from the
+  report the page holds, without asking again; with `?rpcfail` the mock zebrad's chip has a warning
   mark and the failure's kind in its title. Connected gives each node about 16 peers, some
   shared; Address book shows the books as Waiting for 3 s, which the page asks about again
   every 5 s, then the mock zebrad's full book, with a few entries in an unknown state, so
@@ -228,7 +228,9 @@ hidden.
   verbose, the others ignore it), and Zakura has no `getnodeaddresses`. Every address is in
   a documentation range (`src/mock/peers.rs`). Herd nodes have no metrics page, so their
   Makeup bar says it needs one. Makeup and Churn draw every node's history, a column a minute
-  (4 minutes over 4 h, the run's first without churn), asked again each minute with `since`;
+  (4 minutes over 4 h, the run's first without churn), asked again each minute with `since`.
+  Overlap compares the chosen nodes' sets, and Diversity counts them, with the mock's group
+  prefixes and agents;
 - the chain: the default mock syncs and does not follow the tip. `?attip` puts zebrad at the
   tip near block 3,551,000 (past NU7, a block every 25 s); `?tip=<h>` does the same at height
   `h`. The dashboard's best block is the node's own, and its pools, supply, difficulty and
