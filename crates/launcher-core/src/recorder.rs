@@ -817,8 +817,10 @@ impl Recorder {
     /// columns of its 60th rounded up to a minute; without one, the 10-minute rows since the
     /// oldest of any of the nodes (`Series::oldest`), in columns of that span's 60th
     /// rounded up to 10 minutes. `since` is as [`Self::series`] takes it. The rows are read
-    /// back from the newest only as far as the first column's churn needs, so a refresh with
-    /// `since` reads a few columns of rows, not the 2 years of 10-minute rows.
+    /// back from the newest only as far as the first column's churn needs: a refresh with
+    /// `since` reads to a step before its first column, where the row that churn starts from
+    /// is unless a gap moved it, so about one column of rows, not 4 columns of 10-minute rows
+    /// that each span days.
     pub fn peer_history(
         &self,
         nodes: &[NodeId],
@@ -846,10 +848,14 @@ impl Recorder {
         let column = now.saturating_sub(start).div_ceil(COLUMNS as u64);
         let width = column.div_ceil(step).max(1).saturating_mul(step);
         let from = since.map_or(start, |since| since.max(start));
-        // The first column counts its churn from up to GAP_STEPS columns before it.
+        // The first column counts its churn from the newest row before it, up to GAP_STEPS
+        // columns back.
+        let first = from - from % width;
         let back_to = from.saturating_sub(width.saturating_mul(GAP_STEPS + 1));
         let columns = |node: &&NodeSeries| {
-            let rows = node.series.rows(span, back_to, now);
+            let near = since.map(|_| node.series.rows(span, first.saturating_sub(step), now));
+            let near = near.filter(|rows| rows.iter().any(|row| row.t < first));
+            let rows = near.unwrap_or_else(|| node.series.rows(span, back_to, now));
             (node.feed.id.clone(), peer_columns(&rows, width, from))
         };
         let nodes = found.iter().map(columns).collect();

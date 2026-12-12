@@ -953,12 +953,15 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   stood for it while it was open, and replaces its points from there.
 - **Peer history.** `RecorderHandle::peer_history(nodes, range, since)`, for the app's
   `get_peer_history` command (the network's Running nodes, at most 8), sends
-  `RecMsg::PeerHistory` and is answered as series are. It reads each node's rows once
-  (`Series::rows`), from the newest back to 3 columns before the first it returns: the
-  minute tier for a range in seconds (15 min, 1 h, 4 h), and the 10-minute tier without one
-  (All). All's span starts at the oldest row of any of the nodes, the first row of its
-  oldest 10-minute file (`store::oldest_row`, which reads at most 8 KiB of it), so a refresh
-  with `since` reads a few columns of rows and only a first load reads them all. `peer_columns`
+  `RecMsg::PeerHistory` and is answered as series are. It reads each node's rows
+  (`Series::rows`) from the newest back: the minute tier for a range in seconds (15 min,
+  1 h, 4 h), and the 10-minute tier without one (All). A first load reads back to 3 columns
+  before the first it returns. A refresh with `since` reads back to one tier step before its
+  first column, where the row that column's churn starts from is, and again to 3 columns
+  before only when a gap left no row there; so on All, whose columns span days, it reads
+  about one column of rows. All's span starts at the oldest row of any of the nodes, the
+  first row of its oldest 10-minute file (`store::oldest_row`, which reads at most 8 KiB of
+  it), so only a first load reads every row. `peer_columns`
   (`launcher-types/src/peers.rs`) groups them into at most 60 columns lined up on multiples
   of their width: a range's 60th rounded up to a minute (1, 1 and 4 minutes), or the stored
   span's 60th rounded up to 10 minutes. A column has the newest `ab` of its rows and, as

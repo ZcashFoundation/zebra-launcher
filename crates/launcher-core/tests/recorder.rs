@@ -1595,6 +1595,15 @@ fn peer_history_reads_a_coarse_tier_in_columns_of_its_range() {
     assert_eq!((history.since, history.width), (Some(since), 43_200));
     assert_eq!((columns.len(), columns[0].t), (3, T0 - 2 * 43_200));
     assert_eq!(columns[0].churn, Some([720; 4]));
+    // With a gap just before the first column, the refresh reads back further for that row:
+    // 10 minutes older, so 10 more of each kind.
+    let dir = &node.files.dir;
+    fs::remove_file(dir.join(Tier::TenMinutes.file_name(T0))).expect("the 10-minute file");
+    let mut gap = counted(Tier::TenMinutes, 4_320);
+    gap.retain(|row| row.t != T0 - 2 * 43_200 - 600);
+    store_rows(dir, Tier::TenMinutes, &gap);
+    let history = recorder.peer_history(std::slice::from_ref(&id), None, Some(since));
+    assert_eq!(history.nodes[0].1[0].churn, Some([730; 4]));
 }
 
 /// How far [`stepped_back`]'s clock steps back.
