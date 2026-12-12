@@ -83,6 +83,8 @@ struct PeersPage {
     wanted_history: Memo<Option<(Network, Range, Vec<Run>)>>,
     report: RwSignal<Option<PeersReport>>,
     history: RwSignal<Option<PeerHistory>>,
+    /// The wanted history that the one held was asked for: only it is followed with `since`.
+    history_of: StoredValue<Option<(Network, Range, Vec<Run>)>>,
     /// The runs a book report found without `getnodeaddresses`.
     no_book: RwSignal<Vec<Run>>,
     /// The wanted query's number, which each new query counts up, and the quick asks made for
@@ -128,6 +130,7 @@ impl PeersPage {
             wanted_history,
             report: RwSignal::new(None),
             history: RwSignal::new(None),
+            history_of: StoredValue::new(None),
             no_book: RwSignal::new(Vec::new()),
             quick: StoredValue::new((0, 0)),
             failing: StoredValue::new([false; 2]),
@@ -173,16 +176,17 @@ impl PeersPage {
         (again.then_some(RETRY_EVERY), None)
     }
 
-    /// Asks for the wanted history with `call`, as [`PeersPage::ask`] does the report. With
-    /// `follow` it asks only for the columns since the newest row it holds and lays them over
-    /// them ([`merge`]), and for all of them again when they do not line up.
+    /// Asks for the wanted history with `call`, as [`PeersPage::ask`] does the report. When the
+    /// history held was asked for the same wanted, it asks only for the columns since the newest
+    /// row it holds and lays them over them ([`merge`]); otherwise, or when they do not line up,
+    /// it asks for all of them.
     async fn ask_history(
         self,
-        follow: bool,
         call: impl AsyncFn(Network, Option<u64>, Option<u64>) -> ApiResult<PeerHistory>,
     ) -> Option<String> {
         let wanted = self.wanted_history.try_get_untracked().flatten()?;
         let (network, range) = (wanted.0, wanted.1.span().map(|span| span.as_secs()));
+        let follow = self.history_of.try_get_value().flatten() == Some(wanted.clone());
         let old = follow.then(|| self.history.try_get_untracked().flatten());
         let old = old.flatten();
         let since = old.as_ref().map(|old| old.at);
@@ -190,9 +194,11 @@ impl PeersPage {
         if let Ok(None) = answer {
             answer = call(network, range, None).await.map(Some);
         }
+        let still = self.wanted_history.try_get_untracked().flatten() == Some(wanted.clone());
         match self.failed(1, answer) {
-            Ok(history) if self.wanted_history.try_get_untracked().flatten() == Some(wanted) => {
+            Ok(history) if still => {
                 self.history.set(history);
+                self.history_of.set_value(Some(wanted));
                 None
             }
             Ok(_) => None,
@@ -218,18 +224,17 @@ impl PeersPage {
         };
         let again = move |_: &_| self.ask_report(banner, self.quick.get_value().0);
         ask_while(self.wanted, PEERS_EVERY, first, again);
-        let history = move |follow| {
+        let history = move |_: &_| {
             spawn_local(async move {
                 let call = async |network, range, since| {
                     api::get_peer_history(network, range, since).await
                 };
-                if let Some(text) = self.ask_history(follow, call).await {
+                if let Some(text) = self.ask_history(call).await {
                     banner.set(Some(text));
                 }
             });
         };
-        let (first, again) = (move |_: &_| history(false), move |_: &_| history(true));
-        ask_while(self.wanted_history, PEERS_EVERY, first, again);
+        ask_while(self.wanted_history, PEERS_EVERY, history, history);
     }
 
     /// The report's set of the node `id`, if it has one.
@@ -826,7 +831,8 @@ mod tests {
 
     /// §4.3: the history is asked for whole at first, then once a minute only since the newest
     /// row the page holds: those columns replace the held ones from the column holding it, and
-    /// the columns that fell out of the range go. Columns of another width are asked for whole.
+    /// the columns that fell out of the range go. Columns of another width are asked for whole,
+    /// and so is a range whose whole ask failed, though its columns have the same width.
     #[test]
     fn the_history_follows_since_and_is_asked_whole_when_it_does_not_line_up() {
         Owner::new().with(|| {
@@ -844,15 +850,14 @@ mod tests {
                 nodes: vec![(id("zebra-a"), ts.iter().copied().map(column).collect())],
             };
             let (calls, answers) = (RefCell::new(Vec::new()), RefCell::new(VecDeque::new()));
-            let ask = |follow| {
-                ready(page.ask_history(follow, async |_, range, since| {
+            let ask = || {
+                ready(page.ask_history(async |_, range, since| {
                     calls.borrow_mut().push((range, since));
-                    Ok(answers
-                        .borrow_mut()
-                        .pop_front()
-                        .expect("an answer for each call"))
+                    let answer = answers.borrow_mut().pop_front();
+                    answer.expect("an answer for each call")
                 }))
             };
+            let answer = |history| answers.borrow_mut().push_back(Ok(history));
             let held = || {
                 let history = page.history.get_untracked().expect("a history");
                 history.nodes[0]
@@ -862,17 +867,15 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let whole: Vec<u64> = (1..=16).map(|minute| minute * 60).collect();
-            answers
-                .borrow_mut()
-                .push_back(history(1_000, None, 60, &whole));
-            assert_eq!(ask(false), None);
+            answer(history(1_000, None, 60, &whole));
+            assert_eq!(ask(), None);
             assert_eq!(held(), whole);
             // 1,100 s: the 15 min reach back to 200 s, so the columns from 180 s on stay, and
             // those from the one holding 1,000 s (960 s) are the answer's.
             let mut new = history(1_100, Some(1_000), 60, &[960, 1_020, 1_080]);
             new.nodes[0].1[0].book = Some([7, 0, 0, 0, 0]);
-            answers.borrow_mut().push_back(new);
-            assert_eq!(ask(true), None);
+            answer(new);
+            assert_eq!(ask(), None);
             let kept: Vec<u64> = (3..=18).map(|minute| minute * 60).collect();
             assert_eq!(held(), kept);
             let history_now = page.history.get_untracked().expect("a history");
@@ -881,20 +884,30 @@ mod tests {
                 Some([7, 0, 0, 0, 0]),
                 "960 s replaced"
             );
+            // 1 h has 60 s columns too, but the 15 min held are not followed: a failed whole
+            // ask keeps them, and the next ask is whole again.
+            page.range.set(Range::Hour1);
             answers
                 .borrow_mut()
-                .push_back(history(1_200, Some(1_100), 120, &[960]));
-            answers
-                .borrow_mut()
-                .push_back(history(1_200, None, 120, &[480, 600]));
-            assert_eq!(ask(true), None);
+                .push_back(Err(ApiError("no answer".into())));
+            assert!(ask().is_some_and(|text| text.ends_with("no answer")));
+            assert_eq!(held(), kept);
+            let hour: Vec<u64> = (0..20).map(|minute| minute * 60).collect();
+            answer(history(1_200, None, 60, &hour));
+            assert_eq!(ask(), None);
+            assert_eq!(held(), hour);
+            answer(history(1_300, Some(1_200), 120, &[960]));
+            answer(history(1_300, None, 120, &[480, 600]));
+            assert_eq!(ask(), None);
             assert_eq!(held(), [480, 600]);
-            let range = Some(900);
+            let (min15, hour) = (Some(900), Some(3_600));
             let asked = [
-                (range, None),
-                (range, Some(1_000)),
-                (range, Some(1_100)),
-                (range, None),
+                (min15, None),
+                (min15, Some(1_000)),
+                (hour, None),
+                (hour, None),
+                (hour, Some(1_200)),
+                (hour, None),
             ];
             assert_eq!(calls.take(), asked);
         });

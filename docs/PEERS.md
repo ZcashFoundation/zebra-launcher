@@ -143,10 +143,11 @@ nodes Zeal starts always use cookie authentication.
 While the Peers tab is on screen in a visible window it asks for a report and for the history
 once a minute. A change of set or state asks for the report alone, since the history is the
 same for every set, and a range change for the history alone. The first ask for the history
-reads every column of the range; each later one
-passes `since`, the time of the newest row the page holds, and the columns of the answer
-replace the page's from the column holding it. When the answer's column width or nodes differ
-from the page's (All's width grows with the history), the page asks for all of it again.
+reads every column of the range; each later one passes `since`, the time of the newest row the
+page holds, and the columns of the answer replace the page's from the column holding it. Only
+a history read whole for the same range and nodes is followed this way: after a change whose
+whole read failed, the page reads all of it again. When the answer's column width or nodes
+differ from the page's (All's width grows with the history), the page asks for all of it again.
 
 ### Makeup
 
