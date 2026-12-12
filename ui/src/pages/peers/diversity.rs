@@ -20,6 +20,7 @@ const CAPTION: &str = "Groups are an IPv4 address's /16 and an IPv6 address's /3
     canonical port is 8233, or 18233 on Testnet: an inbound entry has the remote's ephemeral \
     one. Inbound shares are lower bounds for a book. Implementations and user agents count each \
     IP with an agent once.";
+const NO_SET: &str = "No chosen node has a set to show here: see the notes above.";
 
 /// `part` of `whole` as a whole percentage, or a dash when `whole` is 0.
 fn of(part: u32, whole: u32) -> String {
@@ -138,6 +139,9 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
         let set = page.set.get();
         let listed = |(_, node): &(usize, &NodePeers)| has_figures(node.source, set);
         let nodes: Vec<_> = compared_sets(report, mask).filter(listed).collect();
+        if nodes.is_empty() {
+            return Some(view! { <p class="muted">{NO_SET}</p> }.into_any());
+        }
         let row = |&(_, node): &(usize, &NodePeers)| {
             let cells = figures(&node.counts, matches!(node.source, Book { .. }))
                 .map(|figure| view! { <td>{figure}</td> });
@@ -165,7 +169,8 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
                 <tbody>{nodes.iter().map(row).collect_view()}</tbody>
             </table></div>
             {nodes.iter().map(detail).collect_view()}
-        })
+        }
+        .into_any())
     };
     view! {
         <section class="card peers-card">

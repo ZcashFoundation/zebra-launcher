@@ -200,7 +200,9 @@ A concentration table with a row for each chosen node that has a set (a gossiped
 only, since it has no states): its entries, the IPv4 and IPv6 shares, the share on the
 network's own port among the entries that are not inbound, the inbound share (≥ for a book,
 whose inbound counts are lower bounds; a dash for a gossiped set, which does not tell), its
-distinct groups, the largest group's entries and share, and the 3 largest groups' share.
+distinct groups, the largest group's entries and share, and the 3 largest groups' share. When
+no chosen node has a set there, the card says "No chosen node has a set to show here: see the
+notes above."
 
 Then, per node, under its name, what Zeal left out of its list when it left anything out: the
 entries it dropped (`dropped N`: an unusable address, or a book's IP whose agent found no room)
