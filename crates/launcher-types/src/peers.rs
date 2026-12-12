@@ -188,7 +188,7 @@ pub struct PeerGauges {
     pub v2: Option<u32>,
 }
 
-/// The most columns a peer history has: as many as the log activity chart draws.
+/// The most columns a peer history has, and a column chart draws: the log activity chart's hour.
 pub const COLUMNS: usize = 60;
 
 /// One column of a node's peer history.

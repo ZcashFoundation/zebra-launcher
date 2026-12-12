@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use launcher_types::peers::COLUMNS;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -22,8 +23,6 @@ pub const PLOT_BOTTOM: f32 = 140.0;
 pub const GAP: f32 = 2.0;
 pub const MAX_COLUMN_WIDTH: f32 = 24.0;
 pub const CORNER: f32 = 4.0;
-/// The most columns a chart draws; the rest are left out.
-pub const COLUMNS: usize = 60;
 
 /// The mark that a layer of the `chart-pattern-dots` or `chart-pattern-hatch` pattern draws on
 /// a 4-unit tile of its colour; the other patterns are CSS alone (charts.css).
