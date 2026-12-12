@@ -3,8 +3,8 @@
 //! book it counts the entries in the state picked.
 
 use launcher_types::peers::{
-    NodePeers, PeerCounts,
-    SetSource::{Book, NoBook, Waiting},
+    NodePeers, PeerCounts, PeerSetKind,
+    SetSource::{self, Book, Gossiped, NoBook, Waiting},
 };
 use leptos::prelude::*;
 
@@ -47,6 +47,12 @@ fn figures(counts: &PeerCounts, book: bool) -> [String; 7] {
         format!("{} ({})", thousands(largest.into()), all(largest)),
         all(three),
     ]
+}
+
+/// Whether a set from `source` has figures under `set`: a gossiped set has no states (§4.6).
+fn has_figures(source: SetSource, set: PeerSetKind) -> bool {
+    let state = matches!(set, PeerSetKind::Book { state: Some(_) });
+    !matches!(source, Waiting | NoBook) && !(state && matches!(source, Gossiped { .. }))
 }
 
 /// A node's group bars: its 10 largest groups, named by prefix in `labels` on the desktop and by
@@ -120,7 +126,8 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
         let report = page.report.read();
         let report = report.as_ref()?;
         let (mask, shown) = (page.off.with(|off| chosen(report, off)), table.get());
-        let listed = |(_, node): &(usize, &NodePeers)| !matches!(node.source, Waiting | NoBook);
+        let set = page.set.get();
+        let listed = |(_, node): &(usize, &NodePeers)| has_figures(node.source, set);
         let nodes: Vec<_> = compared_sets(report, mask).filter(listed).collect();
         let row = |&(_, node): &(usize, &NodePeers)| {
             let cells = figures(&node.counts, matches!(node.source, Book { .. }))
@@ -164,7 +171,7 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use launcher_types::peers::Groups;
+    use launcher_types::peers::{BookState, Groups};
 
     use super::*;
 
@@ -210,6 +217,26 @@ mod tests {
         );
         let empty = figures(&counts(0, Some(0), vec![], 0), true);
         assert_eq!(empty, ["0", "— / —", "—", "—", "0", "0 (—)", "—"]);
+    }
+
+    /// A gossiped set is listed under All only, and a node without a set never.
+    #[test]
+    fn a_gossiped_set_has_figures_under_all_only() {
+        let gossiped = Gossiped {
+            at: 1,
+            refused: false,
+        };
+        let all = PeerSetKind::Book { state: None };
+        let live = PeerSetKind::Book {
+            state: Some(BookState::Live),
+        };
+        assert!(has_figures(gossiped, all) && !has_figures(gossiped, live));
+        assert!(has_figures(Book { at: 1 }, live));
+        assert!(has_figures(
+            SetSource::Connected { at: 1 },
+            PeerSetKind::Connected
+        ));
+        assert!(!has_figures(Waiting, all) && !has_figures(NoBook, all));
     }
 
     /// The groups are named by prefix where the report names them, by rank otherwise, and the
