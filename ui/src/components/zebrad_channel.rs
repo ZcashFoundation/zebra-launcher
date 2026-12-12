@@ -1,7 +1,8 @@
-//! Zebra's bundled release channels: the add-node choice and the compact channel labels used
-//! wherever a node is named. A node's channel is chosen once, before its database is created.
+//! Zebra's bundled release channels: the choice in the add-node dialog and Node settings, and
+//! the compact channel labels used wherever a node is named. A newer channel may upgrade a
+//! node's database to a format Stable cannot open, which the choice warns about.
 
-use launcher_types::{NodeProgram, ZebradChannel};
+use launcher_types::{NodeKind, NodeProgram, ZebradChannel};
 use leptos::prelude::*;
 
 /// Whether a channel is available under the version pins and the browser mock's optional Beta
@@ -59,10 +60,10 @@ pub fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Experimental preview. Its database may use a newer format that Stable cannot open. The channel cannot be changed after this node is created.",
+            "Experimental preview. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
         ),
         ZebradChannel::Nightly => Some(
-            "Experimental development build; expect breaking changes. Its database may use a newer format that Stable cannot open. The channel cannot be changed after this node is created.",
+            "Experimental development build; expect breaking changes. It may upgrade the node's database to a format that Stable cannot open: switched back to Stable, the node may fail to start.",
         ),
     }
 }
@@ -103,6 +104,32 @@ pub fn ZebradChannelChip(channel: ZebradChannel) -> impl IntoView {
     }
 }
 
+/// The few words for a node's program beside its name: its channel, a release's tag, or
+/// "unverified" for a picked file.
+pub fn program_tag(program: &NodeProgram) -> String {
+    match (program.channel(), program) {
+        (Some(channel), _) => channel.label().to_owned(),
+        (None, NodeProgram::Release { tag }) => tag.clone(),
+        (None, _) => "unverified".to_owned(),
+    }
+}
+
+/// A node's program beside its name: its channel's chip, or [`program_tag`] with the program's
+/// label as the tooltip ("zakurad (unverified, picked by you)").
+#[component]
+pub fn ProgramChip(kind: NodeKind, program: NodeProgram) -> impl IntoView {
+    if let Some(channel) = program.channel() {
+        return view! { <ZebradChannelChip channel /> }.into_any();
+    }
+    let picked = matches!(program, NodeProgram::File { .. });
+    view! {
+        <span class="chip channel-chip" class:program-file=picked title=program.label(kind)>
+            {program_tag(&program)}
+        </span>
+    }
+    .into_any()
+}
+
 /// Native radios provide the arrow-key behavior and disabled semantics of the channel group.
 #[component]
 pub fn ZebradChannelPicker(
@@ -111,7 +138,7 @@ pub fn ZebradChannelPicker(
 ) -> impl IntoView {
     view! {
         <div class="channel-picker">
-            <div class="channel-options" role="radiogroup" aria-labelledby="add-node-channel">
+            <div class="channel-options" role="radiogroup" aria-label="Zebra channel">
                 {ZebradChannel::ALL
                     .into_iter()
                     .map(|channel| {
@@ -159,15 +186,10 @@ pub fn ZebradChannelPicker(
                     .collect_view()}
             </div>
             <p class="muted form-note">
-                "The channel and its database stay with this node; use a separate node to try another channel."
+                "A newer zebrad may upgrade the node's database for good: try another channel on a separate node."
             </p>
         </div>
     }
-}
-
-/// The program stored in an add-node draft, kept here as a small pure mapping for UI tests.
-pub fn draft_program(channel: ZebradChannel) -> NodeProgram {
-    NodeProgram::from_channel(channel)
 }
 
 #[cfg(test)]
@@ -235,7 +257,20 @@ mod tests {
     }
 
     #[test]
-    fn prereleases_warn_about_experimental_databases_and_fixed_channels() {
+    fn a_picked_file_is_named_unverified_beside_its_node() {
+        let file = NodeProgram::File {
+            path: "/opt/zakurad".into(),
+        };
+        assert_eq!(program_tag(&file), "unverified");
+        let release = NodeProgram::Release {
+            tag: "v1.9.1".into(),
+        };
+        assert_eq!(program_tag(&release), "v1.9.1");
+        assert_eq!(program_tag(&NodeProgram::BundledBeta), "Beta");
+    }
+
+    #[test]
+    fn prereleases_warn_about_experimental_databases_and_switching_back() {
         assert_eq!(channel_warning(ZebradChannel::Stable), None);
         for channel in [ZebradChannel::Beta, ZebradChannel::Nightly] {
             let warning = channel_warning(channel)
@@ -244,19 +279,11 @@ mod tests {
             assert!(warning.contains("experimental"), "{warning}");
             assert!(warning.contains("database"), "{warning}");
             assert!(warning.contains("stable cannot open"), "{warning}");
-            assert!(warning.contains("cannot be changed"), "{warning}");
+            assert!(warning.contains("switched back to stable"), "{warning}");
             let build = channel_build(channel);
             assert!(build.contains(channel.version()), "{build}");
             assert!(build.contains(channel.short_commit()), "{build}");
             assert!(build.contains(channel.date()), "{build}");
-        }
-    }
-
-    #[test]
-    fn every_selection_survives_in_the_draft_program() {
-        assert_eq!(NodeProgram::default().channel(), ZebradChannel::Stable);
-        for channel in ZebradChannel::ALL {
-            assert_eq!(draft_program(channel).channel(), channel);
         }
     }
 }

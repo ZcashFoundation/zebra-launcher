@@ -93,18 +93,17 @@ impl Badge {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub const ALL: [Tab; 7] = [
         Tab::Dashboard,
         Tab::Logs,
         Tab::Grafana,
         Tab::Configure,
         Tab::Docs,
+        Tab::NodeSettings,
         Tab::Settings,
     ];
 
     /// The pages about the selected node, as opposed to the overview and the launcher's own.
-    /// Node settings has a tab in the node header of several nodes only: with one node,
-    /// Settings holds what it would.
     pub const NODE: [Tab; 5] = [
         Tab::Dashboard,
         Tab::Logs,
@@ -130,7 +129,7 @@ impl Tab {
         }
     }
 
-    /// The tab's position, 1 to 6: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
+    /// The tab's position, 1 to 7: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
     pub fn number(self) -> usize {
         Tab::ALL.iter().position(|tab| *tab == self).unwrap_or(0) + 1
     }
@@ -185,8 +184,8 @@ impl Tab {
         format!("page-{}", self.slug())
     }
 
-    /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `6`, or the
-    /// layout-independent `Digit1` to `Digit6`. The caller checks the modifier.
+    /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `7`, or the
+    /// layout-independent `Digit1` to `Digit7`. The caller checks the modifier.
     pub fn from_shortcut(key: &str, code: &str) -> Option<Tab> {
         let digit = if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             key
@@ -1195,7 +1194,7 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Ctrl (or Cmd) + 1..6 switch tabs. The modifier keeps the shortcut out of the way of typing,
+    // Ctrl (or Cmd) + 1..7 switch tabs. The modifier keeps the shortcut out of the way of typing,
     // so it works while an input has focus too; a handler that already claimed the key wins.
     let shortcuts = window_event_listener(ev::keydown, move |event| {
         if event.default_prevented() || !(event.ctrl_key() || event.meta_key()) || event.alt_key() {
@@ -1248,7 +1247,7 @@ pub fn App() -> impl IntoView {
     // bar's.
     Effect::new(move |_| {
         let tab = state.tab.get();
-        if !state.herd() && matches!(tab, Tab::Overview | Tab::NodeSettings) {
+        if !state.herd() && tab == Tab::Overview {
             state.tab.set(Tab::Dashboard);
         }
     });
@@ -1441,14 +1440,14 @@ pub fn App() -> impl IntoView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use launcher_types::NodeStats;
 
     use super::*;
 
     #[test]
     fn a_page_shown_again_keeps_its_clock_until_its_tick_lands() {
-        use launcher_types::{NodeKind, Phase, Status};
+        use launcher_types::{Phase, Status};
 
         use crate::node_summary::{Tone, summarize};
 
@@ -1479,8 +1478,7 @@ mod tests {
             let page = |hidden: bool, at: SystemTime| clock.page(hidden, at);
             // A syncing node's line in the sidebar, at the clock's time.
             let summary = |stats: &NodeStats| {
-                let summary =
-                    summarize(NodeKind::Zebrad, &running, Some(stats), now.get_untracked());
+                let summary = summarize(&running, Some(stats), now.get_untracked());
                 (summary.tone, summary.text)
             };
             let syncing = (Tone::Busy, "Syncing 50.0 %".to_owned());
@@ -1918,26 +1916,29 @@ mod tests {
         assert_eq!(Tab::Dashboard.number(), 1);
         assert_eq!(Tab::Grafana.number(), 3);
         assert_eq!(Tab::Docs.number(), 5);
-        assert_eq!(Tab::Settings.number(), 6);
+        assert_eq!(Tab::Settings.number(), 7);
     }
 
     #[test]
     fn steps_wrap_around_the_tab_bar() {
         assert_eq!(Tab::Dashboard.step(1), Tab::Logs);
         assert_eq!(Tab::Grafana.step(-1), Tab::Logs);
-        assert_eq!(Tab::Docs.step(1), Tab::Settings);
+        assert_eq!(Tab::Docs.step(1), Tab::NodeSettings);
         // Past either end, the bar wraps.
         assert_eq!(Tab::Settings.step(1), Tab::Dashboard);
         assert_eq!(Tab::Dashboard.step(-1), Tab::Settings);
         assert_eq!(Tab::Logs.step(0), Tab::Logs);
-        assert_eq!(Tab::Logs.step(6), Tab::Logs);
-        assert_eq!(Tab::Logs.step(-7), Tab::Dashboard);
+        assert_eq!(Tab::Logs.step(7), Tab::Logs);
+        assert_eq!(Tab::Logs.step(-8), Tab::Dashboard);
     }
 
     #[test]
     fn ids_link_each_tab_to_its_page() {
         for tab in Tab::ALL {
-            assert_eq!(tab.slug(), tab.label().to_ascii_lowercase());
+            assert_eq!(
+                tab.slug(),
+                tab.label().to_ascii_lowercase().replace(' ', "-")
+            );
             assert_eq!(tab.button_id(), format!("tab-{}", tab.slug()));
             assert_eq!(tab.page_id(), format!("page-{}", tab.slug()));
         }
@@ -1988,11 +1989,12 @@ mod tests {
         assert_eq!(Tab::from_shortcut("1", "Digit1"), Some(Tab::Dashboard));
         assert_eq!(Tab::from_shortcut("3", "Digit3"), Some(Tab::Grafana));
         assert_eq!(Tab::from_shortcut("5", "Digit5"), Some(Tab::Docs));
-        assert_eq!(Tab::from_shortcut("6", "Digit6"), Some(Tab::Settings));
+        assert_eq!(Tab::from_shortcut("6", "Digit6"), Some(Tab::NodeSettings));
+        assert_eq!(Tab::from_shortcut("7", "Digit7"), Some(Tab::Settings));
         // Layouts where Ctrl changes the key: the code still names the digit.
         assert_eq!(Tab::from_shortcut("&", "Digit1"), Some(Tab::Dashboard));
         assert_eq!(Tab::from_shortcut("0", "Digit0"), None);
-        assert_eq!(Tab::from_shortcut("7", "Digit7"), None);
+        assert_eq!(Tab::from_shortcut("8", "Digit8"), None);
         assert_eq!(Tab::from_shortcut("a", "KeyA"), None);
         assert_eq!(Tab::from_shortcut("Enter", "Enter"), None);
         assert_eq!(Tab::from_shortcut("1", "Numpad1"), Some(Tab::Dashboard));
@@ -2032,7 +2034,7 @@ mod tests {
     }
 
     /// Makes [`TestTasks`] the executor, and drops what an earlier test on this thread left.
-    fn test_tasks() {
+    pub(crate) fn test_tasks() {
         // `Err`: another test set it already, and every test sets this one.
         let _ = any_spawner::Executor::init_custom_executor(TestTasks);
         drop(TASKS.take());
@@ -2041,7 +2043,7 @@ mod tests {
     /// Polls each of this thread's tasks a few times (an effect runs on the poll after the
     /// change that woke it; its first run on its first poll) and returns how many are left:
     /// an effect's task ends once the effect is disposed of.
-    fn run_tasks() -> usize {
+    pub(crate) fn run_tasks() -> usize {
         use std::task::{Context, Waker};
 
         let mut context = Context::from_waker(Waker::noop());

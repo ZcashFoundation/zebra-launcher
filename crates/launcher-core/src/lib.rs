@@ -13,6 +13,7 @@ pub mod firstrun;
 mod fsutil;
 pub mod gates;
 pub mod herd;
+pub mod impls;
 pub mod instance;
 pub mod log_span;
 pub mod logfile;
@@ -27,6 +28,8 @@ pub mod policy;
 pub mod process;
 pub mod recorder;
 pub mod registry;
+#[cfg(target_os = "linux")]
+pub mod releases;
 pub mod resources;
 pub mod rpc;
 pub mod runtime;

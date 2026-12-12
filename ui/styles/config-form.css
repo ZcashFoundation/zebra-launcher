@@ -33,6 +33,11 @@
   align-items: start;
 }
 
+/* A Zakura node's file has no form: the file pane takes the whole width. */
+.cfg-panes.cfg-text-only {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .cfg-pane-form {
   min-width: 0;
   /* The sections' grid follows the pane's width, not the window's. */

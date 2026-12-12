@@ -1,0 +1,88 @@
+# Weekly: downloads the newest Zebra and Zakura releases in Zeal's window and
+# verifies them as Zeal does, with the Sigstore root built into Zeal and
+# Zakura's pinned minisign key (crates/launcher-core/tests/releases_live.rs).
+# Zeal fails closed when Sigstore rotates its root or Zakura its key, so a
+# failure here means a Zeal release with the new root or key is due, found
+# within a week rather than by users whose downloads are rejected. Linux only:
+# neither project publishes binaries for another system.
+#
+# A failed scheduled run opens an issue labelled release-blocker, or comments
+# on the open one, so the failure is not only an email to whoever last edited
+# this file. Run it by hand from the Actions tab (Releases verify → Run
+# workflow); a manual run reports only in its own log.
+#
+# GitHub disables scheduled workflows after 60 days without repository
+# activity; re-enable it from the Actions tab if that happens.
+name: Releases verify
+
+on:
+  schedule:
+    # Weekly, Wednesday 06:41 UTC, off the top of the hour when scheduled runs pile up.
+    - cron: "41 6 * * 3"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify the newest Zebra and Zakura releases (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          # The toolchain comes from rust-toolchain.toml.
+          cache: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The test is `#[ignore]` so plain `cargo test` needs no network; --ignored
+      # runs it alone here.
+      - name: Download and verify the newest releases
+        env:
+          # Only for the test's own listing of the releases: unauthenticated,
+          # GitHub allows 60 API requests an hour per address, shared by runners.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo test -p launcher-core --test releases_live --locked -- --ignored --nocapture
+
+  report:
+    name: Report a failed verification
+    needs: verify
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or comment on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Release verification failed"
+          label=release-blocker
+          if ! gh api "repos/${GH_REPO}/labels/${label}" --silent 2> /dev/null; then
+            gh label create "${label}" --color B60205 --description "Must be fixed before the next release"
+          fi
+          body="The weekly [release verification](${RUN_URL}) failed: Zeal cannot verify the newest Zebra or Zakura release. If the log shows a release \`Rejected\`, Sigstore's root or Zakura's minisign key may have changed, and Zeal needs a release that carries the new one (docs/DEVELOPMENT.md, Live release verification)."
+          # Lists by label (no search index), so a re-run right after the
+          # first one still finds the issue.
+          issue="$(gh issue list --label "${label}" --state open --limit 200 --json number,title \
+            --jq "map(select(.title == \"${title}\")) | .[0].number // empty")"
+          if [ -n "${issue}" ]; then
+            gh issue comment "${issue}" --body "${body}"
+          else
+            gh issue create --title "${title}" --label "${label}" --body "${body}"
+          fi

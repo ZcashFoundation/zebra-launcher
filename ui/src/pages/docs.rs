@@ -125,16 +125,16 @@ fn channel_summary(channel: ZebradChannel) -> String {
     }
 }
 
-/// Prerelease channels warn next to their documentation too: opening an older stable binary on a
-/// newer database is not safe, so a node's channel is fixed when it is created.
+/// Prerelease channels warn next to their documentation too: an older stable binary may not open
+/// a database a newer one upgraded, should the node be switched back to Stable.
 fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     match channel {
         ZebradChannel::Stable => None,
         ZebradChannel::Beta => Some(
-            "Beta software: expect changes before the stable release. This node's channel cannot be changed because stable Zebra may be unable to reopen its database.",
+            "Beta software: expect changes before the stable release. Stable Zebra may be unable to reopen this node's database if the node is switched back to it.",
         ),
         ZebradChannel::Nightly => Some(
-            "Nightly software: experimental and not recommended for a primary node. This node's channel cannot be changed because stable Zebra may be unable to reopen its database.",
+            "Nightly software: experimental and not recommended for a primary node. Stable Zebra may be unable to reopen this node's database if the node is switched back to it.",
         ),
     }
 }
@@ -159,12 +159,17 @@ pub fn Docs() -> impl IntoView {
 
     Effect::new(move |_| {
         reloads.get();
-        let id = state.node().info.with(|info| info.id.clone());
+        let (id, bundled) =
+            (state.node().info).with(|info| (info.id.clone(), info.program.channel().is_some()));
         let mine = request.get_untracked().saturating_add(1);
         request.set(mine);
         docs.set(None);
-        loading.set(true);
         load_error.set(None);
+        // Zeal has offline documentation for its bundled zebrad only: nothing to read.
+        loading.set(bundled);
+        if !bundled {
+            return;
+        }
         spawn_local(async move {
             let result = api::get_node_docs(&id).await;
             if !newest(request, mine) {
@@ -259,7 +264,11 @@ pub fn Docs() -> impl IntoView {
                         }
                         .into_any()
                     } else if docs.with(Option::is_none) {
-                        view! { <p class="docs-status muted">"Documentation is unavailable for this node."</p> }
+                        view! {
+                            <p class="docs-status muted">
+                                "Zeal has offline documentation for its bundled zebrad only."
+                            </p>
+                        }
                             .into_any()
                     } else {
                         ().into_any()
@@ -384,11 +393,7 @@ mod tests {
             assert!(summary.contains(channel.version()));
             assert!(summary.contains(channel.short_commit()));
             assert!(summary.contains(channel.date()));
-            assert!(
-                channel_warning(channel)
-                    .unwrap()
-                    .contains("cannot be changed")
-            );
+            assert!(channel_warning(channel).unwrap().contains("switched back"));
         }
     }
 }

@@ -323,7 +323,7 @@ After any channel bump:
    new exact commit; no released page should require an online source.
 4. Recheck configuration, CLI and log compatibility. For Stable, also follow
    the fixture and release checklist below. For Beta or Nightly, verify the
-   picker metadata and warning, the immutable channel on existing nodes, and
+   picker metadata and warning, also when Node settings switches a node, and
    the browser mock's available and unavailable states.
 
 The existing `zebrad-watch.yml` automation below watches Stable only. The new

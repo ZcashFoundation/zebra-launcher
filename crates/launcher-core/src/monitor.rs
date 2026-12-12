@@ -2,17 +2,23 @@
 //! [`NodeDetails`], the [`RpcProblem`] of its failing calls, and the run's [`RpcClient`] for
 //! the node's other callers. It polls while the supervisor's status is [`Phase::Starting`] or
 //! [`Phase::Running`] with an RPC address, publishes `None` on every output otherwise, and
-//! stops when the status sender or every receiver of every output is dropped.
+//! stops when the status sender or every receiver of every output is dropped. The first answer
+//! of a starting run's tip marks the run ready ([`MonitorConfig::supervisor`]); until then, for
+//! the first [`START_REPLY_WAIT`] of a start, a refused call or a cookie not written yet is no
+//! RPC problem: the node is not listening yet.
 //!
 //! Each [`Tier`] runs apart, on its own [`Cadence`] and time limit, and keeps what it last
 //! answered when it fails. Only the tip is asked until it answers; the statistics and details
 //! appear once `getinfo` and `getmempoolinfo` have then come back, and only the tip's answers
 //! refresh their `updated_at`. The first failed call of any tier sets the RPC problem, which
 //! the next answer of the tip clears. The end of support is dated by the node's lag
-//! (`end_of_support`); the peer list is no tier ([`peers`]).
+//! (`end_of_support`); the peer list is no tier ([`peers`]). A running node with a health
+//! address is asked its `/ready` ([`Tier::Ready`]), which is no RPC call: its failures are no
+//! RPC problem.
 
 use std::{
     future::Future,
+    net::SocketAddr,
     path::PathBuf,
     pin::Pin,
     sync::{Arc, atomic::AtomicU64},
@@ -22,8 +28,8 @@ use std::{
 
 use launcher_herd::herd::spacing;
 use launcher_types::{
-    EosInfo, Network, NodeDetails, NodeStats, PeerInfo, Phase, RpcProblem, Status, ValuePool,
-    herd::BlockRef,
+    EosInfo, Network, NodeDetails, NodeStats, PeerInfo, Phase, RpcProblem, RpcProblemKind, Status,
+    ValuePool, herd::BlockRef,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -34,13 +40,14 @@ use crate::{
         BlockchainInfo, DeprecationInfo, EndOfService, Info, MempoolInfo, RpcClient, RpcError,
         active_upgrade, zat_to_zec,
     },
+    supervisor::{START_REPLY_WAIT, SupervisorHandle},
 };
 
 /// The JSON-RPC error code for an unknown method.
 const METHOD_NOT_FOUND: i64 = -32601;
 
 /// How many tiers there are.
-const TIERS: usize = 4;
+const TIERS: usize = 5;
 /// How long a call of the tip may take.
 const TIP_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a call of any other tier may take.
@@ -59,11 +66,13 @@ pub enum Tier {
     /// dates its end of support from, then, once they show a tip, `getdeprecationinfo`, its date
     /// corrected by them ([`eos_from`]).
     Eos,
+    /// `GET /ready` on the health address of a [`Phase::Running`] node: [`NodeStats::ready`].
+    Ready,
 }
 
 impl Tier {
     /// Every tier.
-    pub const ALL: [Tier; TIERS] = [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Eos];
+    pub const ALL: [Tier; TIERS] = [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Eos, Tier::Ready];
 
     /// Its place in [`Tier::ALL`].
     fn index(self) -> usize {
@@ -72,6 +81,7 @@ impl Tier {
             Tier::Info => 1,
             Tier::Mempool => 2,
             Tier::Eos => 3,
+            Tier::Ready => 4,
         }
     }
 
@@ -79,7 +89,7 @@ impl Tier {
     pub fn timeout(self) -> Duration {
         match self {
             Tier::Tip => TIP_TIMEOUT,
-            Tier::Info | Tier::Mempool | Tier::Eos => CALL_TIMEOUT,
+            Tier::Info | Tier::Mempool | Tier::Eos | Tier::Ready => CALL_TIMEOUT,
         }
     }
 }
@@ -103,11 +113,13 @@ pub struct Cadence {
     /// Between two end-of-support checks, on Mainnet only. A check that failed in a way that
     /// may pass next time, or found no tip to date from, is due again after [`Cadence::tip`].
     pub eos: Duration,
+    /// Between two `/ready` calls.
+    pub ready: Duration,
 }
 
 impl Default for Cadence {
-    /// The tip every 10 s (every 2 s for the first 2 minutes of a start), `getinfo` and
-    /// `getmempoolinfo` every minute, end of support hourly.
+    /// The tip every 10 s (every 2 s for the first 2 minutes of a start), `getinfo`,
+    /// `getmempoolinfo` and `/ready` every minute, end of support hourly.
     fn default() -> Self {
         Cadence {
             tip: Duration::from_secs(10),
@@ -116,6 +128,7 @@ impl Default for Cadence {
             info: Duration::from_secs(60),
             mempool: Duration::from_secs(60),
             eos: Duration::from_secs(60 * 60),
+            ready: Duration::from_secs(60),
         }
     }
 }
@@ -129,6 +142,7 @@ impl Cadence {
             starting: every,
             info: every,
             mempool: every,
+            ready: every,
             ..Self::default()
         }
     }
@@ -143,6 +157,7 @@ impl Cadence {
             Tier::Mempool => self.mempool,
             Tier::Eos if polled.eos_retry => self.tip,
             Tier::Eos => self.eos,
+            Tier::Ready => self.ready,
         }
     }
 
@@ -197,6 +212,9 @@ pub struct MonitorConfig {
     /// Where the task logs: a node's runtime gives the node's spec, so the lines of a renamed
     /// node name its new id.
     pub span: LogSpan,
+    /// The node's supervisor, whose starting runs the first answer of their tip marks ready
+    /// ([`SupervisorHandle::mark_ready`]). A node's runtime gives it.
+    pub supervisor: Option<SupervisorHandle>,
 }
 
 impl MonitorConfig {
@@ -208,6 +226,7 @@ impl MonitorConfig {
             cadence,
             requests: Arc::default(),
             span: LogSpan::Current,
+            supervisor: None,
         }
     }
 }
@@ -316,6 +335,7 @@ enum Answer {
     Info(Result<Info, RpcError>),
     Mempool(Result<MempoolInfo, RpcError>),
     Eos(Result<EosCheck, RpcError>),
+    Ready(Result<bool, RpcError>),
 }
 
 /// What an end-of-support check found.
@@ -335,6 +355,7 @@ impl Answer {
             Answer::Info(_) => Tier::Info,
             Answer::Mempool(_) => Tier::Mempool,
             Answer::Eos(_) => Tier::Eos,
+            Answer::Ready(_) => Tier::Ready,
         }
     }
 }
@@ -342,6 +363,8 @@ impl Answer {
 /// The state of one zebrad run: its calls, and what each tier last answered, kept while it
 /// fails.
 struct Run {
+    /// The supervisor's run (`Status::run`).
+    id: u64,
     client: RpcClient,
     /// When the monitor first saw this run starting.
     starting_since: Option<Instant>,
@@ -357,11 +380,16 @@ struct Run {
     mempool: Option<MempoolInfo>,
     /// The end of support, dated by the node's lag when it was asked.
     eos: Option<EosInfo>,
+    /// The health address while the run is [`Phase::Running`].
+    health: Option<SocketAddr>,
+    /// Whether `/ready` last answered 200.
+    ready: Option<bool>,
 }
 
 impl Run {
-    fn new(client: RpcClient) -> Self {
+    fn new(client: RpcClient, id: u64) -> Self {
         Run {
+            id,
             client,
             starting_since: None,
             polled: Polled::default(),
@@ -371,22 +399,26 @@ impl Run {
             info: None,
             mempool: None,
             eos: None,
+            health: None,
+            ready: None,
         }
     }
 
     /// The tiers this run polls: only the tip until it has answered, so no other call fails
     /// while the node does not answer yet, and end of support only once the tip says Mainnet,
-    /// where it is enforced.
+    /// where it is enforced, and `/ready` only with a health address.
     fn tiers(&self) -> impl Iterator<Item = Tier> + use<> {
         let answered = self.tip.is_some();
         let mainnet = self
             .tip
             .as_ref()
             .is_some_and(|(chain, _)| chain.chain == "main");
+        let health = self.health.is_some();
         Tier::ALL.into_iter().filter(move |tier| match tier {
             Tier::Tip => true,
             Tier::Info | Tier::Mempool => answered,
             Tier::Eos => mainnet,
+            Tier::Ready => health,
         })
     }
 
@@ -435,6 +467,12 @@ impl Run {
             Tier::Eos => {
                 Box::pin(async move { Answer::Eos(end_of_support(&client, timeout).await) })
             }
+            Tier::Ready => {
+                let health = self
+                    .health
+                    .expect("Run::tiers polls /ready only with an address");
+                Box::pin(async move { Answer::Ready(client.ready(health, timeout).await) })
+            }
         }
     }
 
@@ -442,8 +480,15 @@ impl Run {
     ///
     /// The statistics and details are first published once `getinfo` and `getmempoolinfo`,
     /// asked once the tip answered, have come back: so they do not show 0 peers for the
-    /// moment before `getinfo` answers. End of support comes when it comes.
-    fn apply(&mut self, answer: Answer, problem: &mut Option<RpcProblem>, out: &Outputs) {
+    /// moment before `getinfo` answers. End of support comes when it comes. With `hold_back`, a
+    /// tip refused, or without a cookie yet, is no problem.
+    fn apply(
+        &mut self,
+        answer: Answer,
+        problem: &mut Option<RpcProblem>,
+        out: &Outputs,
+        hold_back: bool,
+    ) {
         self.heard[answer.tier().index()] = true;
         match answer {
             Answer::Tip(Ok(chain)) => {
@@ -454,6 +499,8 @@ impl Run {
             }
             Answer::Info(Ok(info)) => self.info = Some(info),
             Answer::Mempool(Ok(mempool)) => self.mempool = Some(mempool),
+            Answer::Ready(Ok(ready)) => self.ready = Some(ready),
+            Answer::Ready(Err(err)) => tracing::debug!(%err, "asking zebrad's /ready failed"),
             Answer::Eos(Ok(EosCheck::Dated(eos))) => {
                 self.polled.retry_eos(false);
                 self.eos = eos;
@@ -476,6 +523,12 @@ impl Run {
             Answer::Eos(Err(err)) => {
                 self.polled.retry_eos(true);
                 out.failed(Tier::Eos, &err, problem);
+            }
+            Answer::Tip(Err(err))
+                if hold_back
+                    && matches!(err.kind(), RpcProblemKind::Refused | RpcProblemKind::Cookie) =>
+            {
+                tracing::debug!(%err, "zebrad's RPC does not answer yet");
             }
             Answer::Tip(Err(err)) => out.failed(Tier::Tip, &err, problem),
             Answer::Info(Err(err)) => out.failed(Tier::Info, &err, problem),
@@ -509,7 +562,7 @@ impl Run {
             chain: chain.chain.clone(),
             zebrad_version: info.map(Info::release).unwrap_or_default(),
             warning: info.and_then(Info::last_error).map(str::to_string),
-            ready: None,
+            ready: self.ready,
             eos: self.eos.clone(),
             updated_at: *at,
         })
@@ -583,12 +636,12 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
     let mut current: Option<Run> = None;
     let mut problem: Option<RpcProblem> = None;
     loop {
-        let (rpc_addr, starting) = {
+        let (rpc_addr, starting, run_id, health) = {
             let status = status.borrow_and_update();
             match status.phase {
-                Phase::Starting => (status.rpc_addr, true),
-                Phase::Running => (status.rpc_addr, false),
-                _ => (None, false),
+                Phase::Starting => (status.rpc_addr, true, status.run, None),
+                Phase::Running => (status.rpc_addr, false, status.run, status.health_addr),
+                _ => (None, false, status.run, None),
             }
         };
         let Some(addr) = rpc_addr else {
@@ -602,28 +655,36 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
             continue;
         };
 
-        // Keep the run for the same address; a new address is a new run.
+        // Keep the run for the same address and supervisor run; anything else is a new run.
         let run = match current.take() {
-            Some(run) if run.client.addr() == addr => current.insert(run),
+            Some(run) if run.client.addr() == addr && run.id == run_id => current.insert(run),
             _ => {
                 let requests = Arc::clone(&config.requests);
                 let client = RpcClient::counted(addr, config.cookie_file.clone(), requests);
                 out.rpc.send_replace(Some(client.clone()));
-                current.insert(Run::new(client))
+                current.insert(Run::new(client, run_id))
             }
         };
+        run.health = health;
 
         let now = Instant::now();
-        // The tip is polled more often in the first moments of a start, from when the monitor
-        // first sees the run starting.
-        let starting = starting && {
-            let since = *run.starting_since.get_or_insert(now);
-            now.saturating_duration_since(since) < cadence.starting_for
-        };
-        run.start_due(&cadence, now, starting);
-        let wait = run.until_next(&cadence, now, starting);
+        // From when the monitor first sees the run starting: the tip is polled more often in
+        // its first moments, and a node not listening yet is no problem for a while.
+        let starting_for =
+            starting.then(|| now.saturating_duration_since(*run.starting_since.get_or_insert(now)));
+        let fast = starting_for.is_some_and(|age| age < cadence.starting_for);
+        let hold_back = starting_for.is_some_and(|age| age < START_REPLY_WAIT);
+        run.start_due(&cadence, now, fast);
+        let wait = run.until_next(&cadence, now, fast);
         tokio::select! {
-            answer = next_answer(&mut run.calls) => run.apply(answer, &mut problem, &out),
+            answer = next_answer(&mut run.calls) => {
+                let ready = starting && matches!(answer, Answer::Tip(Ok(_)));
+                run.apply(answer, &mut problem, &out, hold_back);
+                if ready && let Some(supervisor) = &config.supervisor {
+                    // Fails only once the supervisor has ended, and this task with it.
+                    let _ = supervisor.mark_ready(run_id).await;
+                }
+            }
             () = tokio::time::sleep(wait) => {}
             changed = status.changed() => if changed.is_err() { return },
             () = out.closed() => return,
@@ -903,7 +964,7 @@ mod tests {
             rpc_error: watch::channel(None).0,
             rpc: watch::channel(None).0,
         };
-        (Run::new(client), outputs, stats_rx)
+        (Run::new(client, 1), outputs, stats_rx)
     }
 
     /// The call in flight of `answer`'s tier comes back with it, as from `next_answer`.
@@ -911,7 +972,7 @@ mod tests {
         let tier = answer.tier();
         let call = run.calls[tier.index()].take();
         assert!(call.is_some(), "{tier:?} has a call in flight");
-        run.apply(answer, problem, out);
+        run.apply(answer, problem, out, false);
     }
 
     fn tip() -> Answer {
@@ -972,6 +1033,27 @@ mod tests {
         assert_eq!(first.peers, 8);
         assert_eq!(first.zebrad_version, "7.0.0");
         assert_eq!(first.mempool_transactions, 0, "the mempool failed");
+    }
+
+    /// Early in a start, a tip without a cookie yet (or refused) is no RPC problem: zebrad is not
+    /// listening yet. Later, or for any other failure, it is.
+    #[test]
+    fn a_node_not_listening_early_in_a_start_is_no_problem() {
+        let (mut run, out, _stats) = run_and_outputs();
+        let p = &mut None;
+        let no_cookie = || {
+            Answer::Tip(Err(RpcError::Cookie {
+                path: PathBuf::from("/nonexistent/.cookie"),
+                source: std::io::ErrorKind::NotFound.into(),
+            }))
+        };
+        run.apply(no_cookie(), p, &out, true);
+        assert!(p.is_none(), "held back: {p:?}");
+        run.apply(Answer::Tip(Err(RpcError::EmptyResponse)), p, &out, true);
+        assert_eq!(p.as_ref().map(|p| p.kind), Some(RpcProblemKind::Empty));
+        *p = None;
+        run.apply(no_cookie(), p, &out, false);
+        assert_eq!(p.as_ref().map(|p| p.kind), Some(RpcProblemKind::Cookie));
     }
 
     /// A tip on Mainnet, where end of support is checked.

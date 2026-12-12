@@ -22,7 +22,7 @@ use crate::{
         icons::{check_icon, clock_icon, cross_icon, warning_icon},
         rows::{Rows, text_rows},
     },
-    format::{percent, relative, thousands},
+    format::{named, percent, relative, thousands},
     insights::{
         ACTIVITY_MINUTES, Problem, ProblemLevel, Run, RunEvent, SyncSnapshot, Tone, elapsed_text,
         order_problems, pick_filter,
@@ -584,7 +584,9 @@ pub fn ThisRun(
             .insights
             .with(|insights| insights.current_run().cloned())
     });
-    let head = Memo::new(move |_| run.with(|run| run.as_ref().map(run_head)));
+    let kind = move || state.node().info.with(|info| info.kind);
+    let head =
+        Memo::new(move |_| run.with(|run| run.as_ref().map(|run| named(&run_head(run), kind()))));
     let started = Memo::new(move |_| run.with(|run| run.as_ref().map(|run| run.started_at)));
 
     let row = move |event: RunEvent| {
@@ -705,7 +707,7 @@ pub fn StartupTimeline() -> impl IntoView {
         let shutdown = run.clone();
         view! {
             <p class="insight-run-head">
-                <strong>{run_head(&run)}</strong>
+                <strong>{named(&run_head(&run), state.node().info.with(|info| info.kind))}</strong>
                 ", started "
                 {move || relative(started, state.now.get())}
             </p>

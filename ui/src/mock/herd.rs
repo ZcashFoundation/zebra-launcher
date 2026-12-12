@@ -1,19 +1,17 @@
-//! `?herd`: five more nodes beside the mock's zebrad, for the overview and the node pages of a
+//! `?herd`: three more nodes beside the mock's zebrad, for the overview and the node pages of a
 //! launcher that runs several nodes (docs/MULTI-NODE.md), and the nodes the add-node dialog
 //! adds. [`super::nodes`] routes the node-scoped API here for every node but the main one.
 //!
 //! The nodes are light simulations, not the zebrad mock: a status, statistics that move
 //! every 5 s while running, resource samples every 5 s while they have a pid
-//! ([`NodeSamples`]), a log line now and then, and for a zebrad node a
-//! `zebrad.toml` of its own.
+//! ([`NodeSamples`]), a log line now and then, and a `zebrad.toml` or `zakura.toml` of its
+//! own.
 //!
 //! | Node | State |
 //! | --- | --- |
 //! | Zebra · Testnet (Nightly) | running for hours, at the tip |
 //! | Zakura · Testnet | running, pruned, at the tip |
 //! | Zakura · Mainnet | running, catching up from a pruned snapshot |
-//! | Zaino · Mainnet | running, indexing the mock's Zebra · Mainnet |
-//! | zcashd · Mainnet | the compatibility build following Zebra · Mainnet, stopped two days ago |
 //!
 //! With `&agree=…` ([`super::agreement`]) Zebra · Mainnet 2 joins them (and for `channels`
 //! Zebra · Mainnet 3 on Beta), and the scenario places the Mainnet nodes' tips.
@@ -43,6 +41,9 @@ use super::{
 };
 use crate::{clock, format};
 
+/// The release the herd's Zakura nodes run, one the mock lists.
+const HERD_ZAKURA: &str = "v1.9.1";
+
 /// The block interval after NU7, for the nodes at the tip.
 const BLOCK_INTERVAL: Duration = Duration::from_secs(25);
 
@@ -64,7 +65,7 @@ const ZAKURA_BLOCKS_PER_TICK: u64 = 60;
 #[derive(Clone)]
 struct HerdNode {
     info: ArcRwSignal<NodeInfo>,
-    /// A zebrad node's `zebrad.toml`, written the first time it is read.
+    /// The node's `zebrad.toml` or `zakura.toml`, written the first time it is read.
     config: ArcRwSignal<Option<ConfigDocument>>,
     status: ArcRwSignal<Status>,
     stats: ArcRwSignal<Option<NodeStats>>,
@@ -104,29 +105,28 @@ fn ports(list: &[(PortRole, u16)]) -> Vec<NodePort> {
         .collect()
 }
 
-fn info(
-    slug: &str,
-    kind: NodeKind,
-    network: Network,
-    depends_on: Option<&str>,
-    port_list: &[(PortRole, u16)],
-) -> NodeInfo {
+fn info(slug: &str, kind: NodeKind, network: Network, port_list: &[(PortRole, u16)]) -> NodeInfo {
     NodeInfo {
         id: id(slug),
         name: NodeInfo::default_name(kind, network),
         kind,
         network,
-        depends_on: depends_on.map(id),
         data_dir: format!("/mnt/zcash/{slug}"),
         own_folder: Some(format!("{DEFAULT_DATA_DIR}/nodes/{slug}")),
         ports: ports(port_list),
-        program: NodeProgram::Bundled,
+        // Zeal bundles zebrad only: a Zakura node runs a release.
+        program: match kind {
+            NodeKind::Zebrad => NodeProgram::Bundled,
+            NodeKind::Zakura => NodeProgram::Release {
+                tag: HERD_ZAKURA.into(),
+            },
+        },
         autostart: true,
         stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
     }
 }
 
-/// The five nodes and their starting states, and the nodes a scenario of the herd's agreement
+/// The three nodes and their starting states, and the nodes a scenario of the herd's agreement
 /// adds.
 fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
     let now = clock::now();
@@ -137,11 +137,11 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
             "zebrad-testnet",
             NodeKind::Zebrad,
             Network::Testnet,
-            None,
             &[
                 (PortRole::P2p, 18233),
                 (PortRole::Rpc, 18232),
                 (PortRole::Metrics, 10_000),
+                (PortRole::Health, 18_080),
             ],
         )
     };
@@ -157,11 +157,12 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                 "zakura-testnet",
                 NodeKind::Zakura,
                 Network::Testnet,
-                None,
                 &[
                     (PortRole::P2p, 48233),
                     (PortRole::Rpc, 48232),
                     (PortRole::Metrics, 10_002),
+                    (PortRole::Health, 48_080),
+                    (PortRole::Quic, 48_234),
                 ],
             ),
             TESTNET_TIP,
@@ -173,36 +174,18 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                 "zakura-mainnet",
                 NodeKind::Zakura,
                 Network::Mainnet,
-                None,
                 &[
                     (PortRole::P2p, 28233),
                     (PortRole::Rpc, 28232),
                     (PortRole::Metrics, 10_001),
+                    (PortRole::Health, 28_080),
+                    (PortRole::Quic, 28_234),
                 ],
             ),
             ZAKURA_SNAPSHOT_HEIGHT,
             now - Duration::from_secs(19 * 60),
             4310,
         ),
-        HerdNode::running(
-            info(
-                "zaino-mainnet",
-                NodeKind::Zaino,
-                Network::Mainnet,
-                Some("zebrad-mainnet"),
-                &[(PortRole::Grpc, 8137), (PortRole::Rpc, 8237)],
-            ),
-            0,
-            hours(3) - Duration::from_secs(10 * 60),
-            4320,
-        ),
-        HerdNode::stopped(info(
-            "zcashd-mainnet",
-            NodeKind::Zcashd,
-            Network::Mainnet,
-            Some("zebrad-mainnet"),
-            &[(PortRole::Rpc, 38232)],
-        )),
     ];
     if let Some(agree) = agree.filter(|agree| agree.second_zebrad()) {
         let second = NodeInfo {
@@ -211,11 +194,11 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                 "zebrad-mainnet-2",
                 NodeKind::Zebrad,
                 Network::Mainnet,
-                None,
                 &[
                     (PortRole::P2p, 38233),
                     (PortRole::Rpc, 58232),
                     (PortRole::Metrics, 10_003),
+                    (PortRole::Health, 38_080),
                 ],
             )
         };
@@ -243,17 +226,19 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
                     "zebrad-mainnet-3",
                     NodeKind::Zebrad,
                     Network::Mainnet,
-                    None,
                     &[
                         (PortRole::P2p, 58233),
                         (PortRole::Rpc, 58234),
                         (PortRole::Metrics, 10_004),
+                        (PortRole::Health, 58_080),
                     ],
                 )
             };
             nodes.push(HerdNode::running(third, AT_TIP, started, 4360));
         }
     }
+    // The herd's Zakura nodes run a release kept as the page loads.
+    nodes::mark_fetched(NodeKind::Zakura, HERD_ZAKURA);
     for node in &nodes {
         node.clone().simulate();
     }
@@ -262,8 +247,14 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
 
 impl HerdNode {
     fn new(info: NodeInfo, height: u64, status: Status, pid: u32) -> Self {
-        // A node that runs as the page loads is on its first run.
+        // A node that runs as the page loads is on its first run, with its program.
         let run = u64::from(status.pid.is_some());
+        let status = Status {
+            run,
+            program: status.pid.map(|_| info.program.clone()),
+            kind: info.kind,
+            ..status
+        };
         HerdNode {
             info: ArcRwSignal::new(info),
             config: ArcRwSignal::new(None),
@@ -287,22 +278,6 @@ impl HerdNode {
             ..Status::default()
         };
         HerdNode::new(info, height, status, pid + 1)
-    }
-
-    fn stopped(info: NodeInfo) -> Self {
-        let exited_at = clock::now() - Duration::from_secs(2 * 24 * 3600 + 5 * 3600);
-        let status = Status {
-            phase: Phase::Stopped,
-            last_exit: Some(ExitInfo {
-                code: Some(0),
-                class: ExitClass::Clean,
-                detail: None,
-                requested: true,
-                at: exited_at,
-            }),
-            ..Status::default()
-        };
-        HerdNode::new(info, FIRST_TIP - 40_000, status, 4330)
     }
 
     fn phase(&self) -> Phase {
@@ -400,21 +375,13 @@ impl HerdNode {
                 let next = self.height.load(Ordering::Relaxed) + ZAKURA_BLOCKS_PER_TICK;
                 next.min(tip)
             }
-            // An indexer follows the node it reads, a block or two behind.
-            NodeKind::Zaino => mock()
-                .stats
-                .with_untracked(|stats| stats.as_ref().map(|stats| stats.height))
-                .map_or(0, |height| height.saturating_sub(1)),
             _ => tip.saturating_sub(u64::from(random_below(2))),
         };
         self.height.store(height, Ordering::Relaxed);
-        let indexer = self.kind() == NodeKind::Zaino;
         // A node a block ahead of the main one sees that far.
         let tip = tip.max(height);
         let stats = NodeStats {
-            best: (!indexer)
-                .then(|| agreement::best(&self.id(), self.network(), height))
-                .flatten(),
+            best: agreement::best(&self.id(), self.network(), height),
             height,
             estimated_height: tip,
             verification_progress: if tip == 0 {
@@ -422,12 +389,8 @@ impl HerdNode {
             } else {
                 height as f64 / tip as f64
             },
-            peers: if indexer { 0 } else { 6 + random_below(5) },
-            mempool_transactions: if indexer {
-                0
-            } else {
-                u64::from(random_below(6))
-            },
+            peers: 6 + random_below(5),
+            mempool_transactions: u64::from(random_below(6)),
             chain: match self.network() {
                 Network::Mainnet => "main".into(),
                 Network::Testnet => "test".into(),
@@ -446,9 +409,6 @@ impl HerdNode {
 
     fn sample_message(&self, height: u64) -> String {
         match self.kind() {
-            NodeKind::Zaino => format!(
-                "indexed block height={height} · serving lightwalletd gRPC on 127.0.0.1:8137"
-            ),
             NodeKind::Zakura => format!(
                 "estimated progress to chain tip sync_percent={:.3}% current_height=Height({height})",
                 self.stats
@@ -456,7 +416,9 @@ impl HerdNode {
                     .unwrap_or(0.0)
                     * 100.0
             ),
-            _ => format!("committed block to the non-finalized state height=Height({height})"),
+            NodeKind::Zebrad => {
+                format!("committed block to the non-finalized state height=Height({height})")
+            }
         }
     }
 
@@ -498,28 +460,43 @@ impl HerdNode {
         self.log.push(line);
     }
 
-    async fn start(self) {
-        if !matches!(self.phase(), Phase::Stopped | Phase::Failed { .. }) {
-            return;
+    async fn start(self) -> Result<(), String> {
+        let downloading = self.status.with_untracked(|s| s.downloading.is_some());
+        if !matches!(self.phase(), Phase::Stopped | Phase::Failed { .. }) || downloading {
+            return Ok(());
         }
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let program = self.info.with_untracked(|info| info.program.clone());
+        let current = || self.generation.load(Ordering::Relaxed) == generation;
+        if !nodes::fetch_for_start(self.kind(), program.clone(), &self.status, current).await? {
+            return Ok(());
+        }
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         self.status.update(|status| {
             status.phase = Phase::Starting;
+            status.run = status.run.saturating_add(1);
+            status.program = Some(program);
             status.pid = Some(pid);
             status.started_at = Some(clock::now());
         });
         self.log_counts
             .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
-        self.note(&format!("{} started (pid {pid})", program(self.kind())));
+        self.note(&format!("{} started (pid {pid})", self.kind().program()));
         super::sleep(1500).await;
         if self.generation.load(Ordering::Relaxed) == generation {
             self.status.update(|status| status.phase = Phase::Running);
             self.tick();
         }
+        Ok(())
     }
 
     async fn stop(self) {
+        // A stop ends a start that downloads its release.
+        if self.status.with_untracked(|s| s.downloading.is_some()) {
+            self.generation.fetch_add(1, Ordering::Relaxed);
+            self.status.update(|status| status.downloading = None);
+            return;
+        }
         if !matches!(self.phase(), Phase::Starting | Phase::Running) {
             return;
         }
@@ -541,36 +518,30 @@ impl HerdNode {
                     detail: None,
                     requested: true,
                     at: clock::now(),
+                    spawned: true,
                 });
             });
             self.stats.set(None);
             self.note(&format!(
                 "{} exited (exit code 0, Clean, stop requested)",
-                program(self.kind())
+                self.kind().program()
             ));
         }
     }
 }
 
-fn program(kind: NodeKind) -> &'static str {
-    kind.program().unwrap_or("program")
-}
-
 fn target(kind: NodeKind) -> &'static str {
     match kind {
-        NodeKind::Zaino => "zainod::indexer",
+        NodeKind::Zebrad => "zebra_state::service::non_finalized_state",
         NodeKind::Zakura => "zakurad::components::sync::progress",
-        _ => "zebra_state::service::non_finalized_state",
     }
 }
 
 fn version(info: &NodeInfo) -> &'static str {
     match info.kind {
-        NodeKind::Zebrad => info.program.channel().version(),
-        NodeKind::Zakura => "1.8.0",
-        NodeKind::Zcashd => "zebra-compat 1.3.0",
-        NodeKind::Zaino => "0.10.2",
-        _ => "0.1.0",
+        // The mock's zebrad nodes run bundled channels.
+        NodeKind::Zebrad => info.program.channel().unwrap_or_default().version(),
+        NodeKind::Zakura => HERD_ZAKURA.trim_start_matches('v'),
     }
 }
 
@@ -649,9 +620,8 @@ pub(super) fn log_ring(node: &NodeId) -> Option<nodes::LogRing> {
     find(node).map(|node| node.log)
 }
 
-pub async fn start_node(node: &NodeId) -> Option<()> {
-    find(node)?.start().await;
-    Some(())
+pub async fn start_node(node: &NodeId) -> Option<Result<(), String>> {
+    Some(find(node)?.start().await)
 }
 
 pub async fn stop_node(node: &NodeId) -> Option<()> {
@@ -662,18 +632,15 @@ pub async fn stop_node(node: &NodeId) -> Option<()> {
 pub async fn restart_node(node: &NodeId) -> Option<()> {
     let node = find(node)?;
     node.clone().stop().await;
-    node.start().await;
+    let _ = node.start().await;
     Some(())
 }
 
-/// A zebrad node's `zebrad.toml`: the minimal managed file for its network, ports and folder
-/// until it is saved.
+/// A node's `zebrad.toml` or `zakura.toml`: the minimal managed file for its network, ports and
+/// folder until it is saved.
 pub fn read_config(node: &NodeId) -> Result<ConfigDocument, String> {
     let found = find(node).ok_or_else(|| format!("there is no node {node}"))?;
     let info = found.info.get_untracked();
-    if info.kind != NodeKind::Zebrad {
-        return Err(format!("(mock) {} has no zebrad.toml", info.name));
-    }
     if found.config.with_untracked(Option::is_none) {
         found.config.set(Some(fresh_config(&info)));
     }
@@ -687,11 +654,11 @@ fn fresh_config(info: &NodeInfo) -> ConfigDocument {
     ConfigDocument {
         text: minimal_config(info, &format!("{}/rpc", info.data_dir)),
         token: format!("mock-{}-{}", info.id, js_sys::Date::now()),
-        path: format!("{}/zebrad.toml", info.data_dir),
+        path: format!("{}/{}", info.data_dir, info.kind.config_file()),
     }
 }
 
-/// Saves a zebrad node's `zebrad.toml` and restarts the node if it runs. A herd node accepts
+/// Saves a node's configuration file and restarts the node if it runs. A herd node accepts
 /// any text; only the main node simulates a rollback.
 pub async fn apply_config(
     node: &NodeId,
@@ -714,12 +681,12 @@ pub async fn apply_config(
     let restarted = matches!(found.phase(), Phase::Starting | Phase::Running);
     if restarted {
         found.clone().stop().await;
-        found.start().await;
+        let _ = found.start().await;
     }
     Ok(ApplyOutcome::Applied { restarted })
 }
 
-/// Replaces a zebrad node's `zebrad.toml` with the minimal file, while it is stopped.
+/// Replaces a node's configuration file with the minimal file, while it is stopped.
 pub fn reset_config(node: &NodeId) -> Result<ConfigDocument, String> {
     let found = find(node).ok_or_else(|| format!("there is no node {node}"))?;
     if !format::data_change_allowed(&found.phase()) {
@@ -751,15 +718,9 @@ mod tests {
             NodeProgram::BundledBeta,
             NodeProgram::BundledNightly,
         ] {
-            let mut node = info(
-                "zebrad-testnet",
-                NodeKind::Zebrad,
-                Network::Testnet,
-                None,
-                &[],
-            );
-            node.program = program;
-            assert_eq!(version(&node), program.channel().version());
+            let mut node = info("zebrad-testnet", NodeKind::Zebrad, Network::Testnet, &[]);
+            node.program = program.clone();
+            assert_eq!(Some(version(&node)), program.channel().map(|c| c.version()));
         }
     }
 }

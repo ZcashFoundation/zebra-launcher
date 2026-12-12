@@ -16,7 +16,7 @@ pub struct NodeGates {
     /// apply and a settings change never interleave.
     ///
     /// The rule: only `apply_config` holds it for long (across a zebrad
-    /// restart, up to about a minute). Every other writer takes it with
+    /// restart: its stop, then up to 30 s for its start). Every other writer takes it with
     /// [`NodeGates::try_config_permit`] and fails fast with "try again"
     /// instead of waiting, so no IPC call hangs behind an apply, and takes it
     /// before changing anything, so a refusal leaves everything as it was.
@@ -31,10 +31,13 @@ pub struct NodeGates {
 }
 
 impl NodeGates {
-    /// Open gates for the zebrad whose supervisor publishes `status`.
-    pub fn new(status: watch::Receiver<Status>) -> Self {
+    /// Open gates for the zebrad whose supervisor publishes `status`, with
+    /// `config_writer`, a semaphore of one permit, as [`Self::config_writer`]:
+    /// the node's runtime takes it too, before it writes the managed keys at
+    /// a spawn.
+    pub fn new(status: watch::Receiver<Status>, config_writer: Arc<Semaphore>) -> Self {
         Self {
-            config_writer: Arc::new(Semaphore::new(1)),
+            config_writer,
             data_gate: Arc::new(Semaphore::new(DATA_GATE_PERMITS as usize)),
             status,
         }
@@ -49,10 +52,11 @@ impl NodeGates {
         })
     }
 
-    /// A start holds a permit until zebrad accepted its configuration, and a
-    /// restart or a config apply holds one across its stop and its start: so
-    /// while one is held, zebrad runs again without the user. A data change
-    /// or a removal, which holds every permit, is not a start.
+    /// A start holds a permit until zebrad's RPC answered or a stop ended the
+    /// start (at most 30 s), and a restart or a config apply holds one across
+    /// its stop and its start: so while one is held, zebrad runs again without
+    /// the user. A data change or a removal, which holds every permit, is not
+    /// a start.
     pub fn start_in_flight(&self) -> bool {
         let free = self.data_gate.available_permits();
         free > 0 && free < DATA_GATE_PERMITS as usize
@@ -80,9 +84,9 @@ impl NodeGates {
     }
 
     /// Held while `zebrad.toml` is written by a command that does not wait
-    /// for a running config change (a reset, a data directory change, a
-    /// settings save that changes a managed key); see
-    /// [`NodeGates::config_writer`].
+    /// for a running config change (a reset, a data directory change, a node
+    /// change written at once); a start only checks that it is free, so the
+    /// write before its spawn is not skipped. See [`NodeGates::config_writer`].
     pub fn try_config_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         self.config_writer
             .clone()

@@ -17,7 +17,7 @@ use crate::{
         node_commands::NodeCommands, reset_config::ResetConfigButton, transient::Transient,
         updates::CheckForUpdate,
     },
-    format::thousands,
+    format::{named, thousands},
     health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
     stats_history::{HERO_RATE_WINDOW, StatsHistory},
@@ -69,6 +69,7 @@ pub fn action_verb(action: &Action) -> &'static str {
         Action::OpenDataFolder => "open the data folder",
         Action::ShowInLogs(_)
         | Action::OpenConfigure
+        | Action::OpenNodeSettings
         | Action::ResetConfig
         | Action::CheckForUpdates => "do that",
     }
@@ -179,6 +180,10 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
             state.tab.set(Tab::Configure);
             return;
         }
+        Action::OpenNodeSettings => {
+            state.tab.set(Tab::NodeSettings);
+            return;
+        }
         _ => {}
     }
     let node = state.node_untracked();
@@ -196,6 +201,7 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
             Action::OpenDataFolder => api::open_path(OpenTarget::DataDir, Some(&id)).await,
             Action::ShowInLogs(_)
             | Action::OpenConfigure
+            | Action::OpenNodeSettings
             | Action::ResetConfig
             | Action::CheckForUpdates => Ok(()),
         };
@@ -283,9 +289,11 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
             .with(|history| hero_pace(history, started, now))
     });
     let hero = Memo::new(move |_| {
-        let note = state.node().status.with(|status| phase_note(&status.phase));
+        let (note, kind) = (state.node().status).with(|s| (phase_note(&s.phase), s.kind));
         let (rate, eta) = pace.get();
-        sync_summary(dash.latest.get().as_ref(), rate, eta, note)
+        let mut summary = sync_summary(dash.latest.get().as_ref(), rate, eta, note);
+        summary.line = named(&summary.line, kind);
+        summary
     });
     let last_block = Memo::new(move |_| {
         let now = state.now.get();

@@ -10,6 +10,9 @@
 //!
 //! "Reset to managed defaults" (only while zebrad is stopped or failed) replaces the file with
 //! the launcher's minimal one, keeping the old file as `zebrad.toml.before-reset`.
+//!
+//! A Zakura node's `zakura.toml` is edited as text only, in a pane as wide as the page: the
+//! form's schema is zebrad's (`ConfigEditor::form`).
 
 use std::time::Duration;
 
@@ -59,6 +62,8 @@ pub fn Configure() -> impl IntoView {
     let state = AppState::get();
     let editor = ConfigEditor::new();
     let has_document = move || editor.document.with(Option::is_some);
+    let form_offered = move || editor.form.get();
+    let program = move || editor.program();
     // Ctrl (or Cmd) + S saves, from anywhere on the page.
     let on_key = move |event: web_sys::KeyboardEvent| {
         if (event.ctrl_key() || event.meta_key())
@@ -72,7 +77,7 @@ pub fn Configure() -> impl IntoView {
 
     let load_view = move || {
         match editor.load.get() {
-        Load::Loading => view! { <p class="muted">"Loading zebrad.toml…"</p> }.into_any(),
+        Load::Loading => view! { <p class="muted">"Loading the configuration file…"</p> }.into_any(),
         Load::Failed(message) => view! {
             <div class="banner banner-error" role="alert">
                 <span>{message}</span>
@@ -98,7 +103,7 @@ pub fn Configure() -> impl IntoView {
             Notice::NotStarted(error) => Some(
                 view! {
                     <div class="banner banner-warn" role="alert">
-                        {not_started_message(&error)}
+                        {not_started_message(&error, program())}
                     </div>
                 }
                 .into_any(),
@@ -107,9 +112,12 @@ pub fn Configure() -> impl IntoView {
                 view! {
                     <div class="banner banner-error error-panel" role="alert">
                         <strong>
-                            "zebrad rejected the new configuration and was restarted with the previous one."
+                            {format!(
+                                "{} rejected the new configuration and was restarted with the previous one.",
+                                program(),
+                            )}
                         </strong>
-                        <p>"Your draft is kept. zebrad said:"</p>
+                        <p>{format!("Your draft is kept. {} said:", program())}</p>
                         <pre>{error}</pre>
                     </div>
                 }
@@ -135,7 +143,7 @@ pub fn Configure() -> impl IntoView {
     };
     let saved_view = move || {
         editor.notice.get().and_then(|notice| match notice {
-            Notice::Saved { restarted } => Some(saved_message(restarted)),
+            Notice::Saved { restarted } => Some(saved_message(restarted, program())),
             _ => None,
         })
     };
@@ -159,7 +167,7 @@ pub fn Configure() -> impl IntoView {
         {
             return error;
         }
-        text_only_note(change_count(), dirty)
+        text_only_note(change_count(), dirty, form_offered())
             .map(str::to_owned)
             .unwrap_or_else(|| {
                 editor.changes.with(|changes| {
@@ -217,14 +225,25 @@ pub fn Configure() -> impl IntoView {
         <div class="configure cfg-page" on:keydown=on_key>
             <div class="page-head">
                 <div>
-                    <h2>"zebrad configuration"</h2>
+                    <h2>{move || format!("{} configuration", program())}</h2>
                     <p class="muted path">
                         {move || editor.path().map(|path| view! { <code>{path}</code> })}
                     </p>
                     <p class="muted cfg-lead">
-                        "Change a setting in the form and zebrad.toml follows, with the changed lines marked. The file can also be edited as text."
+                        {move || {
+                            let file = file_name(editor.path());
+                            if form_offered() {
+                                format!(
+                                    "Change a setting in the form and {file} follows, with the changed lines marked. The file can also be edited as text.",
+                                )
+                            } else {
+                                format!(
+                                    "Edit {file} as text: the form covers zebrad's settings only.",
+                                )
+                            }
+                        }}
                     </p>
-                    <p class="muted cfg-docs-link">
+                    <p class="muted cfg-docs-link" hidden=move || !form_offered()>
                         "Need the details of a setting? "
                         <button
                             type="button"
@@ -239,7 +258,7 @@ pub fn Configure() -> impl IntoView {
                 // The first control on the page, so the text editor is a Tab away and not
                 // behind every form control. One label with the pressed state, like the other
                 // toggles in the UI.
-                <div class="buttons" hidden=move || !has_document()>
+                <div class="buttons" hidden=move || !has_document() || !form_offered()>
                     <button
                         type="button"
                         class="cfg-text-toggle"
@@ -254,13 +273,14 @@ pub fn Configure() -> impl IntoView {
             {load_view}
             <div
                 class="cfg-panes"
+                class:cfg-text-only=move || !form_offered()
                 hidden=move || !has_document()
                 style=(
                     "--cfg-room",
                     move || pane_room.get().map_or(String::new(), |px| format!("{px}px")),
                 )
             >
-                <div class="cfg-pane-form">
+                <div class="cfg-pane-form" hidden=move || !form_offered()>
                     <ZebradConfigForm editor />
                 </div>
                 <FilePane editor />
@@ -278,7 +298,15 @@ pub fn Configure() -> impl IntoView {
                             }
                             .into_any(),
                             None => view! {
-                                <span>{move || changes_text(change_count(), editor.dirty.get())}</span>
+                                <span>
+                                    {move || {
+                                        changes_text(
+                                            change_count(),
+                                            editor.dirty.get(),
+                                            form_offered(),
+                                        )
+                                    }}
+                                </span>
                                 <span class="muted cfg-changed-list">{changes_detail}</span>
                             }
                             .into_any(),
@@ -304,9 +332,9 @@ pub fn Configure() -> impl IntoView {
                         >
                             {move || {
                                 if editor.saving() {
-                                    "Saving…"
+                                    "Saving…".to_owned()
                                 } else {
-                                    save_label(editor.restarts())
+                                    save_label(editor.restarts(), program())
                                 }
                             }}
                         </button>
@@ -347,7 +375,7 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
         let Some((section, key)) = editor.last_edited.get() else {
             return;
         };
-        if editor.text_mode.get_untracked() {
+        if editor.shows_text_untracked() {
             return;
         }
         let Some(number) = editor
@@ -373,12 +401,12 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
     });
 
     let body_view = move || {
-        if editor.text_mode.get() {
+        if editor.shows_text() {
             view! {
                 <textarea
                     class="config-edit cfg-text"
                     spellcheck="false"
-                    aria-label="zebrad.toml"
+                    aria-label=move || file_name(editor.path())
                     aria-invalid=move || editor.parsed.with(Result::is_err).then_some("true")
                     // The parse error below is the field's description while it shows, so
                     // the reason is read with the field and not only as an alert elsewhere.
@@ -427,7 +455,7 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
         <aside class="cfg-pane-file" aria-labelledby="cfg-file-title">
             <div class="cfg-file-head">
                 <span class="cfg-file-title" id="cfg-file-title" title=move || editor.path()>
-                    "zebrad.toml"
+                    {move || file_name(editor.path())}
                 </span>
                 <span class="muted cfg-file-summary">{summary}</span>
             </div>
@@ -436,6 +464,15 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
             </div>
         </aside>
     }
+}
+
+/// The file's name, the last part of its `path` (`zakura.toml`), or "the configuration file"
+/// before it is read.
+fn file_name(path: Option<String>) -> String {
+    path.as_deref()
+        .and_then(|path| path.rsplit(['/', '\\']).next())
+        .unwrap_or("the configuration file")
+        .to_owned()
 }
 
 /// The element id of a line of the file view.

@@ -10,16 +10,15 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, STALE_AFTER,
-    SYNCED_PROGRESS,
+    ExitClass, Level, Network, NodeId, NodeKind, NodeStats, Phase, STALE_AFTER, SYNCED_PROGRESS,
     herd::{
-        BlockRef, Branch, ExcludedWhy, Family, HerdState, HerdView, NodeInHerd, Relation, Side,
-        Vote,
+        BlockRef, Branch, BuildTag, ExcludedWhy, Family, HerdState, HerdView, NodeInHerd, Relation,
+        Side,
     },
 };
 
 use super::{
-    roles::{family, vote},
+    roles::family,
     search::{Answers, Fork, Outcome, Placement, Probe, ProbeResult, fork_search, place},
     spacing::{
         DEBOUNCE, MAX_REORG, PROBATION, SHORT_PROBATION, SpacingMeter, Thresholds, target_spacing,
@@ -55,7 +54,10 @@ pub struct MemberFacts {
     pub id: NodeId,
     pub name: String,
     pub kind: NodeKind,
-    pub program: NodeProgram,
+    /// Its program for people ([`launcher_types::NodeProgram::label`]).
+    pub program: String,
+    /// The build its current run executes ([`launcher_types::BuildId::tag`]), once hashed.
+    pub build: Option<BuildTag>,
     pub phase: Phase,
     /// When its current run was spawned ([`launcher_types::Status::started_at`]): another
     /// time is another run, also one whose start and end no round saw.
@@ -145,8 +147,8 @@ enum Lane {
 struct Member {
     id: NodeId,
     name: String,
-    vote: Vote,
     family: Family,
+    program: String,
     lane: Lane,
     tip: Option<BlockRef>,
     /// Its tip differs from the one it had when last seen: a block new to it.
@@ -222,7 +224,6 @@ impl Engine {
         let network = self.network;
         let mut members: Vec<Member> = facts
             .into_iter()
-            .filter(|fact| vote(fact.kind) != Vote::None)
             .map(|fact| {
                 let memory = self.memory.entry(fact.id.clone()).or_default();
                 // Another run than the last round saw: the one before ended with no round to
@@ -265,7 +266,7 @@ impl Engine {
                     Lane::Out(why) => {
                         // A run that ended starts its probation, and its count of failed
                         // probes, again.
-                        if !matches!(why, ExcludedWhy::NoStats | ExcludedWhy::NotCounted) {
+                        if !matches!(why, ExcludedWhy::NoStats) {
                             memory.in_run = false;
                             memory.failed_rounds = 0;
                             memory.aside_until = None;
@@ -281,8 +282,8 @@ impl Engine {
                 Member {
                     id: fact.id,
                     name: fact.name,
-                    vote: vote(fact.kind),
-                    family: family(fact.kind, fact.program),
+                    family: family(fact.kind, fact.build),
+                    program: fact.program,
                     lane,
                     tip,
                     new_tip,
@@ -548,9 +549,7 @@ impl Engine {
             .members
             .iter()
             .filter(|member| {
-                member.vote == Vote::Witness
-                    && matches!(member.lane, Lane::Near(..))
-                    && self.memory[&member.id].through
+                matches!(member.lane, Lane::Near(..)) && self.memory[&member.id].through
             })
             .count();
         let mut splits: Vec<Option<Split>> = vec![None; branches.len()];
@@ -729,8 +728,8 @@ impl Engine {
             nodes.push(NodeInHerd {
                 id: member.id.clone(),
                 name: member.name.clone(),
-                vote: member.vote,
                 family: member.family,
+                program: member.program.clone(),
                 tip: member.tip.clone(),
                 relation: shown,
                 level,
@@ -753,10 +752,7 @@ impl Engine {
         }
 
         // The herd.
-        let witnesses: Vec<&NodeInHerd> = nodes
-            .iter()
-            .filter(|node| node.vote == Vote::Witness)
-            .collect();
+        let witnesses: Vec<&NodeInHerd> = nodes.iter().collect();
         let at_tip_nodes: Vec<&NodeInHerd> = witnesses
             .iter()
             .copied()
@@ -933,9 +929,6 @@ fn chain_name(network: Network) -> &'static str {
 
 /// Where a node goes this round, from its facts, in `network`'s herd.
 fn lane_of(fact: &MemberFacts, memory: &Memory, network: Network, now: Now) -> Lane {
-    if vote(fact.kind) != Vote::Witness {
-        return Lane::Out(ExcludedWhy::NotCounted);
-    }
     let start = if memory.ran {
         ExcludedWhy::Restarting
     } else {

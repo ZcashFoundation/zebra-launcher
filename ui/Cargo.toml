@@ -21,6 +21,7 @@ web-sys = { version = "0.3", features = [
     "DomTokenList",
     "Element",
     "HtmlElement",
+    "HtmlInputElement",
     "Location",
     "MediaQueryList",
     "MediaQueryListEvent",

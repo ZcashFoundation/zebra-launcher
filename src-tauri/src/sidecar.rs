@@ -11,6 +11,10 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use launcher_core::paths::Paths;
@@ -20,8 +24,23 @@ use launcher_types::ZebradChannel;
 pub const SIDECAR_NAME: &str = "zeal-zebrad";
 
 /// The zebrad binary to run for `channel`. Never fails: when something is
-/// wrong the supervisor reports the spawn failure to the user.
+/// wrong the supervisor reports the spawn failure to the user. Found, and in
+/// an AppImage copied out, once per channel while Zeal runs: the bundled files
+/// do not change meanwhile and the app has one data directory, so a start
+/// does not compare the sidecar with its copy again. Callers that ask at once
+/// wait for the first one's answer.
 pub fn resolve(paths: &Paths, channel: ZebradChannel) -> PathBuf {
+    static RESOLVED: [OnceLock<PathBuf>; ZebradChannel::ALL.len()] =
+        [const { OnceLock::new() }; ZebradChannel::ALL.len()];
+    let index = ZebradChannel::ALL
+        .iter()
+        .position(|listed| *listed == channel)
+        .expect("ZebradChannel::ALL lists every channel");
+    RESOLVED[index].get_or_init(|| find(paths, channel)).clone()
+}
+
+/// What [`resolve`] answers for `channel`, found now.
+fn find(paths: &Paths, channel: ZebradChannel) -> PathBuf {
     let bundled = match bundled_path(&channel) {
         Ok(path) => path,
         Err(err) => {
@@ -72,9 +91,12 @@ fn appimage_dir(paths: &Paths, channel: &ZebradChannel) -> PathBuf {
 }
 
 /// Copies `source` into `dir` unless an identical copy is already there, and
-/// returns the copy's path. The copy is written to a temporary name and
-/// renamed, so a crash never leaves a truncated binary behind.
+/// returns the copy's path. Each call writes a temporary file of its own and
+/// renames it over the copy, so a crash never leaves a truncated binary
+/// behind, and two nodes starting at once never write the same file: the last
+/// rename wins, with a complete binary either way.
 pub fn copy_out(source: &Path, dir: &Path) -> io::Result<PathBuf> {
+    static COPIES: AtomicU64 = AtomicU64::new(0);
     let name = source
         .file_name()
         .ok_or_else(|| io::Error::other("the sidecar path has no file name"))?;
@@ -83,14 +105,24 @@ pub fn copy_out(source: &Path, dir: &Path) -> io::Result<PathBuf> {
         return Ok(target);
     }
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-    fs::copy(source, &tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    let n = COPIES.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.{}.{n}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let copied = fs::copy(source, &tmp).and_then(|_| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        }
+        fs::rename(&tmp, &target)
+    });
+    if let Err(err) = copied {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, &target)?;
     tracing::info!(from = %source.display(), to = %target.display(), "copied the zebrad sidecar");
     Ok(target)
 }
@@ -148,7 +180,48 @@ mod tests {
         assert!(!same_contents(&source, &copy).expect("compare"));
         copy_out(&source, &dir).expect("second copy");
         assert_eq!(fs::read(&copy).expect("read copy"), b"zebrad v2");
-        assert!(!dir.join(format!(".{SIDECAR_NAME}.tmp")).exists());
+        assert_eq!(
+            fs::read_dir(&dir).expect("list").count(),
+            1,
+            "no temporary file is left"
+        );
+    }
+
+    /// Two nodes on one channel start at once and both copy the sidecar out:
+    /// with one temporary name, one copy failed (its file was renamed away
+    /// under it) and its node ran from the mount, or a node ran a binary the
+    /// other was still writing.
+    #[test]
+    fn copies_made_at_once_are_each_complete() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = root.path().join(SIDECAR_NAME);
+        // Large enough that the two copies overlap.
+        let binary = vec![0x7f_u8; 32 << 20];
+        fs::write(&source, &binary).expect("write source");
+        let dir = root.path().join("copy");
+
+        let copies = std::thread::scope(|s| {
+            let copy = || copy_out(&source, &dir);
+            [s.spawn(copy), s.spawn(copy)].map(|copy| copy.join().expect("no panic"))
+        });
+        for copy in copies {
+            let copy = copy.expect("each copy succeeds");
+            assert!(
+                fs::read(&copy).expect("read copy") == binary,
+                "a complete copy"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&copy).expect("metadata").permissions().mode();
+                assert_eq!(mode & 0o111, 0o111, "executable");
+            }
+        }
+        assert_eq!(
+            fs::read_dir(&dir).expect("list").count(),
+            1,
+            "no temporary file is left"
+        );
     }
 
     #[test]

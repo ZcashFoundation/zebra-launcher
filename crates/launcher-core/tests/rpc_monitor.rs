@@ -20,13 +20,13 @@ use launcher_core::{
     runtime::{self, NodeActors},
 };
 use launcher_herd::herd::ProbeResult;
-use launcher_types::{Network, NodePort, Phase, PortRole, RpcProblemKind, Status};
+use launcher_types::{Network, NodePort, NodeProgram, Phase, PortRole, RpcProblemKind, Status};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     runtime::Handle,
-    sync::watch,
+    sync::{Semaphore, watch},
     time::timeout,
 };
 
@@ -61,10 +61,11 @@ fn dated_from(date: SystemTime, before: SystemTime, secs: u64) -> bool {
     (whole(before) + secs..=whole(SystemTime::now()) + secs).contains(&whole(date))
 }
 
-/// A running fake-zebrad with its RPC server.
+/// A running fake-zebrad with its RPC server, and its health endpoint if it has one.
 struct Fake {
     child: Child,
     addr: SocketAddr,
+    health: Option<SocketAddr>,
     cookie_file: PathBuf,
     dir: tempfile::TempDir,
 }
@@ -75,26 +76,46 @@ async fn spawn_fake() -> Fake {
 
 /// Like [`spawn_fake`], with extra environment variables for the fake.
 async fn spawn_fake_with(env: &[(&str, &str)]) -> Fake {
+    spawn_fake_on(None, env).await
+}
+
+/// Like [`spawn_fake_with`], with zebrad's health endpoint on a port free a moment ago.
+async fn spawn_fake_with_health(env: &[(&str, &str)]) -> Fake {
+    let health = SocketAddr::from(([127, 0, 0, 1], support::free_ports(1)[0]));
+    spawn_fake_on(Some(health), env).await
+}
+
+async fn spawn_fake_on(health: Option<SocketAddr>, env: &[(&str, &str)]) -> Fake {
     let dir = tempfile::tempdir().expect("tempdir");
     let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
-    let (child, addr) = start_fake(dir.path(), any_port, env).await;
+    let (child, addr) = start_fake(dir.path(), any_port, health, env).await;
     Fake {
         child,
         addr,
+        health,
         cookie_file: dir.path().join("rpc").join(".cookie"),
         dir,
     }
 }
 
-/// Starts fake-zebrad with its configuration and its cookie folder (`rpc`) in `dir` and its RPC
-/// server on `rpc_addr`. Returns it and the address it opened.
-async fn start_fake(dir: &Path, rpc_addr: SocketAddr, env: &[(&str, &str)]) -> (Child, SocketAddr) {
+/// Starts fake-zebrad with its configuration and its cookie folder (`rpc`) in `dir`, its RPC
+/// server on `rpc_addr` and its health endpoint on `health`, if any. Returns it and the RPC
+/// address it opened.
+async fn start_fake(
+    dir: &Path,
+    rpc_addr: SocketAddr,
+    health: Option<SocketAddr>,
+    env: &[(&str, &str)],
+) -> (Child, SocketAddr) {
     let cookie_dir = dir.join("rpc");
     let config = dir.join("zebrad.toml");
     let cookie_dir_toml = toml_edit::Value::from(cookie_dir.to_str().expect("utf-8 tempdir"));
+    let health = health.map_or_else(String::new, |addr| {
+        format!("[health]\nlisten_addr = \"{addr}\"\n")
+    });
     std::fs::write(
         &config,
-        format!("[rpc]\nlisten_addr = \"{rpc_addr}\"\ncookie_dir = {cookie_dir_toml}\n"),
+        format!("[rpc]\nlisten_addr = \"{rpc_addr}\"\ncookie_dir = {cookie_dir_toml}\n{health}"),
     )
     .expect("write config");
 
@@ -352,7 +373,11 @@ async fn the_request_counter_matches_what_the_fake_received() {
     let paths = Paths::under(dir.path().join("app"));
     paths.ensure_dirs().expect("the launcher's folders");
     let mut config = RegistryConfig::new(paths.clone(), env!("CARGO_BIN_EXE_fake-zebrad"));
-    config.monitor_cadence = Cadence::uniform(Duration::from_secs(3600));
+    // The tip is asked every 50 ms only until the run is ready.
+    config.monitor_cadence = Cadence {
+        starting: Duration::from_millis(50),
+        ..Cadence::uniform(Duration::from_secs(3600))
+    };
     config.metrics_interval = Duration::from_secs(3600);
     config.customize = Some(Arc::new(|_, supervisor| {
         supervisor.command.env = vec![("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into())];
@@ -366,7 +391,6 @@ async fn the_request_counter_matches_what_the_fake_received() {
     let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
     let spawner = Spawner::new(Handle::current()).expect("a spawner");
     let (_spec_tx, spec_rx) = watch::channel(spec.clone());
-    let (_listeners_tx, listeners) = watch::channel(Vec::new());
     let NodeActors {
         supervisor,
         mut stats,
@@ -374,7 +398,14 @@ async fn the_request_counter_matches_what_the_fake_received() {
         rpc,
         requests,
         ..
-    } = runtime::spawn(&config, &hub, &spawner, spec_rx, listeners).expect("the node's actors");
+    } = runtime::spawn(
+        &config,
+        &hub,
+        &spawner,
+        spec_rx,
+        Arc::new(Semaphore::new(1)),
+    )
+    .expect("the node's actors");
     let status = supervisor.watch_status();
     let ask = || async {
         timeout(T, monitor::peers(&status, &rpc))
@@ -383,11 +414,20 @@ async fn the_request_counter_matches_what_the_fake_received() {
     };
     assert_eq!(ask().await.expect("nothing to call"), None, "not running");
 
+    // Started on the supervisor, not through a node: the program a node would resolve.
+    let fake = PathBuf::from(env!("CARGO_BIN_EXE_fake-zebrad"));
+    timeout(T, supervisor.set_command(Ok((fake, NodeProgram::Bundled))))
+        .await
+        .expect("in time")
+        .expect("the program is set");
     timeout(T, supervisor.start())
         .await
         .expect("in time")
         .expect("fake-zebrad starts");
-    wait_for(&mut stats, "stats", Option::is_some).await;
+    wait_for(&mut stats, "/ready", |s| {
+        s.as_ref().is_some_and(|s| s.ready.is_some())
+    })
+    .await;
     wait_for(&mut metrics, "metrics", Option::is_some).await;
     let counted = requests.load(Ordering::Relaxed);
     let peers = ask()
@@ -462,6 +502,7 @@ async fn the_request_counter_matches_what_the_fake_received() {
         "getmempoolinfo",
         "getdeprecationinfo",
         "metrics",
+        "ready",
     ] {
         assert!(
             counts[key].as_u64().expect("a count") >= 1,
@@ -477,13 +518,18 @@ async fn the_request_counter_matches_what_the_fake_received() {
     assert_eq!(ask().await.expect("nothing to call"), None, "stopped");
 }
 
-/// A node's P2P, RPC and metrics ports, free a moment ago.
+/// A node's P2P, RPC, metrics and health ports, free a moment ago.
 fn free_ports() -> Vec<NodePort> {
-    [PortRole::P2p, PortRole::Rpc, PortRole::Metrics]
-        .into_iter()
-        .zip(support::free_ports(3))
-        .map(|(role, port)| NodePort { role, port })
-        .collect()
+    [
+        PortRole::P2p,
+        PortRole::Rpc,
+        PortRole::Metrics,
+        PortRole::Health,
+    ]
+    .into_iter()
+    .zip(support::free_ports(4))
+    .map(|(role, port)| NodePort { role, port })
+    .collect()
 }
 
 async fn wait_for<T: Clone>(
@@ -538,7 +584,7 @@ async fn monitor_follows_the_supervisor_status() {
     assert_eq!(first.chain, "main");
     assert_eq!(first.zebrad_version, "7.0.0");
     assert_eq!(first.warning, None, "zebrad reports `no errors`");
-    assert_eq!(first.ready, None, "the monitor does not ask `/ready`");
+    assert_eq!(first.ready, None, "a node without a health port");
     // zebrad dates it from its own tip; the monitor moves it earlier by the node's lag, from
     // the first answer on.
     let eos = first.eos.clone().expect("end of service on Mainnet");
@@ -624,6 +670,99 @@ async fn monitor_follows_the_supervisor_status() {
     drop(status_tx);
     let closed = timeout(T, stats.changed()).await.expect("in time");
     assert!(closed.is_err(), "the monitor task ended");
+}
+
+/// A running node's `ready` is whether its `/ready` answered 200: 503 is not ready.
+#[tokio::test]
+async fn ready_is_whether_the_ready_endpoint_answers_200() {
+    for (ready_at_ms, ready) in [("0", true), ("3600000", false)] {
+        let fake = spawn_fake_with_health(&[("FAKE_ZEBRAD_READY_AT_MS", ready_at_ms)]).await;
+        let (status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
+        status_tx.send_modify(|s| s.health_addr = fake.health);
+        let answered = wait_for(&mut stats, "an answer of /ready", |s| {
+            s.as_ref().is_some_and(|s| s.ready.is_some())
+        })
+        .await
+        .expect("some");
+        assert_eq!(answered.ready, Some(ready), "ready {ready_at_ms} ms in");
+    }
+}
+
+/// `/ready` is asked only of a running node with a health address: without one, or while it
+/// starts, its `ready` stays `None` and it gets no request.
+#[tokio::test]
+async fn only_a_running_node_with_a_health_port_is_asked_ready() {
+    let fake = spawn_fake_with_health(&[]).await;
+    let (status_tx, MonitorOutput { mut stats, .. }) = monitor_for(&fake);
+    for (phase, health_addr) in [(Phase::Running, None), (Phase::Starting, fake.health)] {
+        status_tx.send_modify(|s| {
+            s.phase = phase.clone();
+            s.health_addr = health_addr;
+        });
+        for _ in 0..3 {
+            let seen = stats.borrow().as_ref().map(|s| s.updated_at);
+            let next = wait_for(&mut stats, "a newer poll", |s| {
+                s.as_ref().is_some_and(|s| Some(s.updated_at) > seen)
+            })
+            .await
+            .expect("some");
+            assert_eq!(next.ready, None, "{phase:?} with {health_addr:?}");
+        }
+        assert_eq!(call_counts(&fake).await["ready"], 0, "{phase:?}");
+    }
+    // Running with it, the same node is asked.
+    status_tx.send_modify(|s| s.phase = Phase::Running);
+    wait_for(&mut stats, "an answer of /ready", |s| {
+        s.as_ref().is_some_and(|s| s.ready == Some(true))
+    })
+    .await;
+    assert!(call_counts(&fake).await["ready"].as_u64() >= Some(1));
+}
+
+/// A failed `/ready` keeps the last answer and is no RPC problem: only the tip clears one, so a
+/// node whose health listener is gone would show a problem until its next tip.
+#[tokio::test]
+async fn a_failed_ready_keeps_the_last_answer_and_is_no_rpc_problem() {
+    let fake = spawn_fake_with_health(&[]).await;
+    let (
+        status_tx,
+        MonitorOutput {
+            mut stats,
+            mut rpc_error,
+            ..
+        },
+    ) = monitor_for(&fake);
+    status_tx.send_modify(|s| s.health_addr = fake.health);
+    wait_for(&mut stats, "an answer of /ready", |s| {
+        s.as_ref().is_some_and(|s| s.ready == Some(true))
+    })
+    .await;
+    rpc_error.mark_unchanged();
+    // A health address that closes each connection unanswered; the run picks it up.
+    let broken = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind");
+    status_tx.send_modify(|s| s.health_addr = Some(broken.local_addr().expect("its address")));
+    // The second `/ready` is asked only once the first one's failure has been applied.
+    for _ in 0..2 {
+        let (connection, _) = timeout(T, broken.accept())
+            .await
+            .expect("a /ready in time")
+            .expect("accept");
+        drop(connection);
+    }
+    let seen = stats.borrow().as_ref().map(|s| s.updated_at);
+    let next = wait_for(&mut stats, "a newer poll", |s| {
+        s.as_ref().is_some_and(|s| Some(s.updated_at) > seen)
+    })
+    .await
+    .expect("some");
+    assert_eq!(next.ready, Some(true), "the last answer is kept");
+    assert!(
+        !rpc_error.has_changed().expect("the monitor runs"),
+        "no RPC problem: {:?}",
+        *rpc_error.borrow()
+    );
 }
 
 /// What the fake counted so far (`fakegetcallcounts`).
@@ -1001,7 +1140,7 @@ async fn each_tier_keeps_its_last_values_on_failure() {
 async fn restart(fake: &mut Fake, failing: &str) {
     fake.child.kill().await.expect("kill fake-zebrad");
     let env = [("FAKE_ZEBRAD_FAIL_METHOD", failing)];
-    let (child, addr) = start_fake(fake.dir.path(), fake.addr, &env).await;
+    let (child, addr) = start_fake(fake.dir.path(), fake.addr, fake.health, &env).await;
     fake.child = child;
     assert_eq!(addr, fake.addr, "the fake restarts on the same address");
 }

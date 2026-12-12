@@ -8,15 +8,16 @@
 
 use std::{
     fs,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
 };
 
 use launcher_core::{
-    config,
+    config, impls,
     monitor::Cadence,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
@@ -31,7 +32,7 @@ use launcher_core::{
     resources,
     settings::{SettingsHandle, SettingsStore},
     stream::pump_logs,
-    supervisor::{Note, StartOptions, SupervisorError},
+    supervisor::{BeforeSpawn, Note, Refusal, StartOptions, SupervisorError},
     updates::EosStats,
 };
 use launcher_types::{
@@ -44,54 +45,18 @@ use tracing_subscriber::layer::SubscriberExt;
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{LIMIT, Line, Lines, contains, fake_zebrad, messages, within};
+use support::{LIMIT, Line, Lines, contains, fake_zebrad, free_ports, messages, within};
 
-/// The ports [`free_ports`] has handed out in this test binary, a bit each: a
-/// port one test freed again is never another test's, as the system may hand
-/// it out again.
-static HANDED_OUT: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
-
-/// Claims `port` for a test; false when it was handed out before.
-fn claim(port: u16) -> bool {
-    let bit = 1u64 << (port % 64);
-    HANDED_OUT[usize::from(port / 64)].fetch_or(bit, Ordering::SeqCst) & bit == 0
-}
-
-/// `n` ports that were free a moment ago and that no other test of this
-/// binary got.
-fn free_ports(n: usize) -> Vec<u16> {
-    // Every port bound here stays bound until the end, so the system hands
-    // out a new one each time.
-    let mut held = Vec::new();
-    let mut ports = Vec::new();
-    while ports.len() < n {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
-        let port = listener.local_addr().expect("address").port();
-        if claim(port) {
-            ports.push(port);
-        }
-        held.push(listener);
-    }
-    ports
-}
-
-/// A zebrad node's three ports, free a moment ago.
+/// A zebrad node's four ports, free a moment ago.
 fn zebrad_ports() -> Vec<NodePort> {
-    let ports = free_ports(3);
-    vec![
-        NodePort {
-            role: PortRole::P2p,
-            port: ports[0],
-        },
-        NodePort {
-            role: PortRole::Rpc,
-            port: ports[1],
-        },
-        NodePort {
-            role: PortRole::Metrics,
-            port: ports[2],
-        },
-    ]
+    let roles = [
+        PortRole::P2p,
+        PortRole::Rpc,
+        PortRole::Metrics,
+        PortRole::Health,
+    ];
+    let ports = roles.into_iter().zip(free_ports(roles.len()));
+    ports.map(|(role, port)| NodePort { role, port }).collect()
 }
 
 struct Fixture {
@@ -130,6 +95,7 @@ fn configure_fake(
         supervisor.command.env = vec![
             ("FAKE_ZEBRAD_MODE".into(), mode(spec).into()),
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "50".into()),
+            ("FAKE_ZEBRAD_IMPL".into(), spec.kind.slug().into()),
         ];
         supervisor.stop_grace = Duration::from_secs(3);
         supervisor.exit_drain = Duration::from_millis(500);
@@ -142,7 +108,7 @@ fn configure_fake(
     }));
     config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
     config.metrics_interval = Duration::from_millis(200);
-    config.port_in_use = Arc::new(in_use);
+    config.port_in_use = Arc::new(move |role, port| in_use(role, port).then_some(Refusal::InUse));
     config
 }
 
@@ -197,6 +163,7 @@ fn draft(network: Network, name: &str) -> NodeDraft {
         data_dir: None,
         program: NodeProgram::Bundled,
         autostart: true,
+        prune: false,
     }
 }
 
@@ -240,22 +207,20 @@ async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
                 (channel, binary)
             })
             .collect();
-        let resolved = binaries.clone();
-        let config = RegistryConfig::with_resolver(paths.clone(), move |channel| {
-            resolved
-                .iter()
-                .find(|(candidate, _)| *candidate == channel)
-                .map(|(_, binary)| binary.clone())
-                .expect("every channel has a fake-zebrad")
+        let config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+            registry::resolve_program(spec, |channel| {
+                binaries
+                    .iter()
+                    .find(|(candidate, _)| *candidate == channel)
+                    .map(|(_, binary)| binary.clone())
+                    .expect("every channel has a fake-zebrad")
+            })
         });
         let mut config = configure_fake(config, nothing_in_use, |_| "ok");
         let fast = config.customize.take().expect("fake-zebrad customization");
         config.customize = Some(Arc::new(move |spec, supervisor| {
             fast(spec, supervisor);
-            let (channel, _) = binaries
-                .iter()
-                .find(|(_, binary)| binary == &supervisor.command.binary)
-                .expect("the supervisor uses a resolved channel binary");
+            let channel = spec.program.channel().expect("a bundled channel");
             let version = format!("{}+{}", channel.version(), channel.as_str());
             supervisor
                 .command
@@ -302,6 +267,13 @@ async fn each_bundled_channel_resolves_and_starts_its_own_zebrad() {
         assert_eq!(stats.zebrad_version, reported);
         assert!(channel.version_matches(&stats.zebrad_version));
         assert_eq!(node.spec().program, NodeProgram::from_channel(channel));
+        // The pid file names the binary that runs: the channel's own.
+        let pid_file = fs::read_to_string(node.paths.pidfile()).expect("the pid file");
+        let binary = fx.paths.config_dir().join("bundled").join(channel.as_str());
+        assert!(
+            pid_file.contains(&binary.display().to_string()),
+            "{pid_file}"
+        );
     }
     within(fx.registry.shutdown()).await;
 }
@@ -344,6 +316,10 @@ async fn two_nodes_run_side_by_side_on_their_own_ports_folders_and_cookies() {
     assert_eq!(
         b.metrics_addr.unwrap().port(),
         port(&second.spec(), PortRole::Metrics)
+    );
+    assert_eq!(
+        b.health_addr.map(|addr| addr.port()),
+        Some(port(&second.spec(), PortRole::Health))
     );
     assert_ne!(a.pid, b.pid);
 
@@ -461,6 +437,85 @@ async fn the_registrys_nodes_spawn_through_one_thread() {
     assert_eq!(first.supervisor.status().phase, Phase::Running);
     assert_eq!(fx.registry.spawner().spawned(), 3);
 
+    within(fx.registry.shutdown()).await;
+}
+
+/// Bugs-deferred row 1: a start waited, with no time limit, for zebrad's `Starting zebrad`
+/// line, holding the node's start permit, so a zebrad that logs no INFO line and whose RPC
+/// does not answer yet held the start IPC and the permit for good. The start now returns
+/// after its wait with the node still Starting, and the permit is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_whose_rpc_never_answers_returns_and_frees_the_permit() {
+    let fx = fixture_from(true, |paths| {
+        let mut config = config_with_modes(paths, nothing_in_use, |_| "filter-warn");
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            // The fake opens its RPC endpoint only after this delay.
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "600000".into()));
+            supervisor.start_reply_wait = Duration::from_secs(1);
+        }));
+        config
+    })
+    .await;
+    let node = fx.registry.first().expect("the first node");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("the start returns");
+    assert_eq!(node.supervisor.status().phase, Phase::Starting);
+    assert!(!node.gates.start_in_flight(), "the start permit is free");
+    within(fx.registry.shutdown()).await;
+}
+
+/// S04 review: a stop sent while a start waits for zebrad's RPC ends that start at once, and
+/// not as a failure: the stop is the last command, and the status shows it. Before, the start
+/// waited out the whole stop (here zebrad ignores it until the 3 s grace ends in a kill), then
+/// failed as "zebrad exited while starting (Clean)", which the UI showed as an error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_a_start_ends_the_start_without_an_error() {
+    let fx = fixture_from(true, |paths| {
+        let mut config = config_with_modes(paths, nothing_in_use, |_| "hang-on-signal");
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            // The fake opens its RPC endpoint only after this delay.
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "600000".into()));
+        }));
+        config
+    })
+    .await;
+    let node = fx.registry.first().expect("the first node");
+    let start = tokio::spawn({
+        let node = node.clone();
+        async move { node.start(&done(), StartOptions::default()).await }
+    });
+    wait_for(&fx.registry, &node.id, "starting", |s| {
+        s.phase == Phase::Starting
+    })
+    .await;
+    let stop = tokio::spawn({
+        let node = node.clone();
+        async move { node.supervisor.stop().await }
+    });
+
+    let started = within(start).await.expect("the start task");
+    assert!(started.is_ok(), "{started:?}");
+    assert_eq!(
+        node.supervisor.status().phase,
+        Phase::Stopping,
+        "the start returned before the stop ended"
+    );
+    assert!(!node.gates.start_in_flight(), "the start permit is free");
+    within(stop)
+        .await
+        .expect("the stop task")
+        .expect("the stop");
     within(fx.registry.shutdown()).await;
 }
 
@@ -582,7 +637,7 @@ async fn adding_refuses_a_draft_that_breaks_a_rule_and_leaves_nothing_behind() {
             ..draft(Network::Mainnet, "Zakura")
         })
         .await,
-        NodeError::KindNotAddable(NodeKind::Zakura)
+        NodeError::NotBundled(NodeKind::Zakura)
     );
     assert_eq!(
         refused(draft(Network::Testnet, &first.name)).await,
@@ -661,32 +716,8 @@ async fn adding_refuses_a_draft_that_breaks_a_rule_and_leaves_nothing_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_add_whose_node_cannot_run_leaves_the_list_as_it_was() {
-    // This registry knows only a stable zebrad, so a nightly node's runtime cannot be
-    // created.
+async fn an_add_whose_list_cannot_be_saved_leaves_the_list_as_it_was() {
     let fx = fixture().await;
-    let before = fs::read(fx.paths.settings_file()).expect("launcher.json");
-    let err = within(fx.registry.add(NodeDraft {
-        program: NodeProgram::from_channel(ZebradChannel::Nightly),
-        ..draft(Network::Testnet, "Nightly")
-    }))
-    .await
-    .expect_err("no nightly zebrad");
-    assert!(matches!(err, NodeError::Failed(_)), "{err}");
-    assert_eq!(fx.registry.infos().len(), 1);
-    assert_eq!(fx.settings.nodes().len(), 1, "launcher.json agrees");
-    assert_eq!(
-        fs::read(fx.paths.settings_file()).expect("launcher.json"),
-        before
-    );
-    assert!(
-        !fx.paths
-            .node_folder(&id("zebrad-testnet"))
-            .data_dir()
-            .exists(),
-        "its folder is gone again, so its id is free"
-    );
-    // Nor does one whose list cannot be saved.
     let settings_file = fx.paths.settings_file();
     fs::remove_file(&settings_file).expect("remove launcher.json");
     fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
@@ -1261,6 +1292,566 @@ async fn a_port_another_program_holds_fails_the_start_as_port_in_use() {
     within(fx.registry.shutdown()).await;
 }
 
+/// bugs-deferred row 2 / seed 1: a fresh install's first node took 8233, 8232, 9999 and 8080
+/// without asking the OS, so with another program on 8233 every start failed as `PortInUse`,
+/// for good. While the first run is not done, the registry gives the first node probed ports
+/// as it opens, and saves them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_installs_first_node_moves_off_a_taken_port_and_starts() {
+    // Another program holds Mainnet's P2P port, unless one on this computer does already.
+    let _holder = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 8233)).ok();
+    let in_use = |role, port| registry::port_refusal(role, port).is_some();
+    assert!(in_use(PortRole::P2p, 8233));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("a fresh install");
+    assert!(!settings.current().first_run_done);
+    let registry = registry::spawn(config(&paths, in_use), settings.clone()).expect("registry");
+    let first = registry.first().expect("the first node");
+    let ports = first.spec().ports;
+    assert_ne!(first.spec().port(PortRole::P2p), Some(8233), "{ports:?}");
+    within(async {
+        while settings.nodes()[0].ports != ports {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("the first node starts");
+    within(registry.shutdown()).await;
+}
+
+/// bugs-deferred row 20: the probe bound a P2P port on 0.0.0.0 only, so a program listening on
+/// `[::]` alone (IPv6 only, as Windows sockets are by default) left the port reading free,
+/// while zebrad listens for peers on `[::]`.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ipv6_only_listener_holds_a_p2p_port() {
+    use socket2::{Domain, Socket, Type};
+    let any = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
+    let listener = Socket::new(Domain::IPV6, Type::STREAM, None).and_then(|socket| {
+        socket.set_only_v6(true)?;
+        socket.bind(&any.into())?;
+        socket.listen(1)?;
+        Ok(socket)
+    });
+    let Ok(listener) = listener else {
+        eprintln!("skipped: this host has no IPv6");
+        return;
+    };
+    let port = listener
+        .local_addr()
+        .expect("its address")
+        .as_socket()
+        .expect("an IP address")
+        .port();
+    assert!(registry::port_refusal(PortRole::P2p, port).is_some());
+}
+
+/// Seed 1: a node's ports were fixed once it was added. An edit is checked as an add is, with
+/// the real probe: a port another program holds is refused, while the ports the running node
+/// holds are not probed, nor, when an edit is undone before a restart, the one its zebrad still
+/// listens on, which was refused as in use. The run and its zebrad.toml keep the port it started
+/// with: the next spawn writes the new one and records it from the same reading of the node. The
+/// edit wrote the file at once and the spec only after the save, so a spawn meanwhile (a crash
+/// restart) ran the new file and recorded the old port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_next_start() {
+    let fx = fixture_from(true, |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.port_in_use = Arc::new(registry::port_refusal);
+        config
+    })
+    .await;
+    let node = fx.registry.first().expect("the first node");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    let running = wait_for(&fx.registry, &node.id, "running", |s| {
+        s.phase == Phase::Running
+    })
+    .await;
+    let with_rpc = |rpc: u16| {
+        let mut ports = node.spec().ports;
+        for port in ports.iter_mut().filter(|port| port.role == PortRole::Rpc) {
+            port.port = rpc;
+        }
+        NodeUpdate {
+            ports: Some(ports),
+            ..NodeUpdate::default()
+        }
+    };
+    let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("a port another program holds");
+    let held = holder.local_addr().expect("its address").port();
+    let err = within(fx.registry.update(&node.id, with_rpc(held)))
+        .await
+        .expect_err("the port is in use");
+    assert_eq!(
+        err,
+        NodeError::PortInUse {
+            role: PortRole::Rpc,
+            port: held
+        }
+    );
+    // M4 review: a port below 1024, which a user may not bind on Unix, was said to be in use
+    // by another program. Root may bind it, so the check runs only where the bind is refused.
+    #[cfg(unix)]
+    if std::net::TcpListener::bind("127.0.0.1:1").is_err() {
+        let err = within(fx.registry.update(&node.id, with_rpc(1)))
+            .await
+            .expect_err("the system keeps port 1");
+        let denied = NodeError::PortDenied {
+            role: PortRole::Rpc,
+            port: 1,
+        };
+        assert_eq!(err, denied);
+    }
+
+    let rpc = free_ports(1)[0];
+    let info = within(fx.registry.update(&node.id, with_rpc(rpc)))
+        .await
+        .expect("a free port, beside the ones the node holds");
+    assert_eq!(info.port(PortRole::Rpc), Some(rpc));
+    assert_eq!(fx.settings.nodes()[0].port(PortRole::Rpc), Some(rpc));
+    let rpc_key = |addr: String| format!("listen_addr = \"{addr}\"");
+    let toml = || fs::read_to_string(node.paths.zebrad_config()).expect("zebrad.toml");
+    let old = running.rpc_addr.expect("the run's RPC address").to_string();
+    assert!(toml().contains(&rpc_key(old)), "{}", toml());
+    assert_eq!(node.supervisor.status().rpc_addr, running.rpc_addr);
+    let own = running.rpc_addr.expect("the run's RPC address").port();
+    within(fx.registry.update(&node.id, with_rpc(own)))
+        .await
+        .expect("the port the run holds, undoing the edit");
+    within(fx.registry.update(&node.id, with_rpc(rpc)))
+        .await
+        .expect("and the free one again");
+
+    within(node.supervisor.stop()).await.expect("stop");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start again");
+    let again = wait_for(&fx.registry, &node.id, "running again", |s| {
+        s.run > running.run && s.phase == Phase::Running
+    })
+    .await;
+    assert_eq!(again.rpc_addr.map(|addr| addr.port()), Some(rpc));
+    let new = format!("127.0.0.1:{rpc}");
+    assert!(toml().contains(&rpc_key(new)), "{}", toml());
+    drop(holder);
+    within(fx.registry.shutdown()).await;
+}
+
+/// Seed 5: the managed keys were written only when Zeal opened or a node changed, so an edit on
+/// disk to one (here the RPC address) ran with every start, beside a port check of the spec's.
+/// Every spawn writes them again: a start, and a crash restart after an edit made while zebrad
+/// ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_managed_key_edited_on_disk_is_rewritten_at_the_next_start() {
+    let fx = fixture().await;
+    let node = fx.registry.first().expect("the first node");
+    let rpc = format!("127.0.0.1:{}", node.spec().port(PortRole::Rpc).unwrap());
+    let file = node.paths.zebrad_config();
+    let text = fs::read_to_string(&file).expect("zebrad.toml");
+    assert!(text.contains(&rpc), "{text}");
+    let edited = format!("127.0.0.1:{}", free_ports(1)[0]);
+    fs::write(&file, text.replace(&rpc, &edited)).expect("edit zebrad.toml");
+
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    let status = wait_for(&fx.registry, &node.id, "the RPC address", |s| {
+        s.rpc_addr.is_some()
+    })
+    .await;
+    assert_eq!(
+        status.rpc_addr.map(|addr| addr.to_string()),
+        Some(rpc.clone())
+    );
+    assert_eq!(fs::read_to_string(&file).expect("zebrad.toml"), text);
+
+    // Edited again while zebrad runs, then zebrad dies: the crash restart runs the managed
+    // address, so its RPC answers where the monitor asks and the run gets to Running.
+    #[cfg(unix)]
+    {
+        let first = wait_for(&fx.registry, &node.id, "running", |s| {
+            s.phase == Phase::Running
+        })
+        .await;
+        fs::write(&file, text.replace(&rpc, &edited)).expect("edit zebrad.toml again");
+        let pid = first.pid.expect("zebrad runs");
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zebrad");
+        wait_for(&fx.registry, &node.id, "the crash restart", |s| {
+            s.run > first.run
+        })
+        .await;
+        assert_eq!(fs::read_to_string(&file).expect("zebrad.toml"), text);
+        wait_for(&fx.registry, &node.id, "the restart running", |s| {
+            s.run > first.run && s.phase == Phase::Running
+        })
+        .await;
+    }
+    within(fx.registry.shutdown()).await;
+}
+
+/// A node whose program is a release Zeal has not downloaded: Zeal opens, as the program is
+/// resolved at each start, not when the node's runtime is made, and the start fails before
+/// anything runs, saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_release_not_downloaded_fails_its_start_before_anything_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let release = NodeSpec {
+        program: NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        },
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![release]))
+        .await
+        .expect("the node list");
+    let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
+        registry::resolve_program(spec, |_| fake_zebrad())
+    });
+    let config = configure_fake(config, nothing_in_use, |_| "ok");
+    let registry = registry::spawn(config, settings).expect("Zeal opens");
+    let node = registry.first().expect("the node");
+
+    let err = within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect_err("nothing to run");
+    assert!(
+        matches!(err, StartError::Supervisor(SupervisorError::Spawn(_))),
+        "{err}"
+    );
+    let status = node.supervisor.status();
+    assert_eq!(
+        status.phase,
+        Phase::Failed {
+            class: ExitClass::SpawnFailed
+        }
+    );
+    let exit = status.last_exit.expect("the refusal");
+    assert!(!exit.spawned);
+    assert_eq!(
+        exit.detail.as_deref(),
+        Some("release not downloaded: Zebra and Zakura publish Linux binaries only")
+    );
+    within(registry.shutdown()).await;
+}
+
+/// fake-zebrad under the file name `name`, linked into a folder of its own next to it: named
+/// `zakurad` it plays Zakura, and named `…-hangs` it never answers `--version`.
+fn fake_named(name: &str) -> (tempfile::TempDir, PathBuf) {
+    let fake = fake_zebrad();
+    let dir = tempfile::tempdir_in(fake.parent().expect("the fake is in a folder")).expect("dir");
+    let path = dir
+        .path()
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    fs::hard_link(&fake, &path)
+        .or_else(|_| fs::copy(&fake, &path).map(drop))
+        .expect("the fake under another name");
+    (dir, path)
+}
+
+/// §3.6: a picked file runs with `--version` before a node takes it. The right kind gives its
+/// version; the wrong kind, a folder, a file that may not run, a script, another computer's
+/// binary and an answer that never comes are each refused with their sentence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_program_is_checked_before_it_is_accepted() {
+    let check = async |kind, path: &Path| {
+        within(impls::check_program(
+            kind,
+            path.to_path_buf(),
+            impls::VERSION_LIMIT,
+        ))
+        .await
+    };
+    let (_link, zakurad) = fake_named("zakurad");
+    assert_eq!(check(NodeKind::Zakura, &zakurad).await, Ok("1.9.1".into()));
+    let stable = ZebradChannel::Stable.version().trim();
+    assert_eq!(
+        check(NodeKind::Zebrad, &fake_zebrad()).await,
+        Ok(stable.into())
+    );
+    let refused = |why: &str| Err::<String, String>(why.into());
+    assert_eq!(
+        check(NodeKind::Zakura, &fake_zebrad()).await,
+        refused("this is zebrad, not zakurad")
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert_eq!(
+        check(NodeKind::Zebrad, dir.path()).await,
+        refused("this is a folder, not a program")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = |name: &str, text: &[u8], mode: u32| {
+            let path = dir.path().join(name);
+            fs::write(&path, text).expect("write the file");
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("its mode");
+            path
+        };
+        let elf = b"\x7fELF\x02\x01\x01";
+        let unrunnable = file("zebrad", elf, 0o644);
+        assert_eq!(
+            check(NodeKind::Zebrad, &unrunnable).await,
+            refused("this file is not executable")
+        );
+        let script = file("script", b"#!/bin/sh\necho zebrad 7.0.0\n", 0o755);
+        assert_eq!(
+            check(NodeKind::Zebrad, &script).await,
+            refused("this is a script, not a binary")
+        );
+        let (foreign, sentence) = if cfg!(target_os = "macos") {
+            (&elf[..], "this is a Linux binary")
+        } else {
+            (
+                &[0xcf, 0xfa, 0xed, 0xfe, 0x07][..],
+                "this is a macOS binary",
+            )
+        };
+        let foreign = file("foreign", foreign, 0o755);
+        assert_eq!(check(NodeKind::Zebrad, &foreign).await, refused(sentence));
+    }
+    // An answer that never comes: refused once the limit passes.
+    let (_link, hangs) = fake_named("zebrad-hangs");
+    let limit = Duration::from_millis(500);
+    let refusal = within(impls::check_program(NodeKind::Zebrad, hangs, limit))
+        .await
+        .expect_err("no answer");
+    assert_eq!(refusal, "it did not answer --version within 500ms");
+}
+
+/// §3.6: a Zakura node added with a zakurad the user picked runs it; the bundled zebrad Zeal
+/// finds does not exist. A picked zebrad is refused for it, added or as an update, and leaves
+/// nothing behind. Row 3 / seed 6: the node's kind is honoured, so it runs with
+/// `-c <node>/zakura.toml`, where every node ran with `zebrad.toml` as zebrad.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zakura_node_added_with_a_picked_zakurad_runs_it() {
+    let fx = fixture_from(true, |paths| {
+        let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
+            registry::resolve_program(spec, |_| "/nonexistent/bundled-zebrad".into())
+        });
+        configure_fake(config, nothing_in_use, |_| "ok")
+    })
+    .await;
+    let picked = |path: &Path| NodeProgram::File {
+        path: path.display().to_string(),
+    };
+    let mut ports = zebrad_ports();
+    ports.push(NodePort {
+        role: PortRole::Quic,
+        port: free_ports(1)[0],
+    });
+    let zakura = |program| NodeDraft {
+        kind: NodeKind::Zakura,
+        ports: Some(ports.clone()),
+        program,
+        ..draft(Network::Mainnet, "Zakura")
+    };
+    let err = within(fx.registry.add(zakura(picked(&fake_zebrad()))))
+        .await
+        .expect_err("a zebrad is no zakurad");
+    assert_eq!(
+        err,
+        NodeError::ProgramRefused("this is zebrad, not zakurad".into())
+    );
+    assert_eq!(fx.settings.nodes().len(), 1, "nothing added");
+
+    let (_link, zakurad) = fake_named("zakurad");
+    let info = within(fx.registry.add(zakura(picked(&zakurad))))
+        .await
+        .expect("the picked zakurad is accepted");
+    assert_eq!(info.program, picked(&zakurad));
+    let update = NodeUpdate {
+        program: Some(picked(&fake_zebrad())),
+        ..NodeUpdate::default()
+    };
+    let err = within(fx.registry.update(&info.id, update))
+        .await
+        .expect_err("a zebrad is no zakurad");
+    assert_eq!(
+        err,
+        NodeError::ProgramRefused("this is zebrad, not zakurad".into())
+    );
+    let node = fx.registry.node(&info.id).expect("the node");
+    assert_eq!(node.spec().program, picked(&zakurad), "the program stays");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("the picked zakurad runs");
+    assert_eq!(node.supervisor.status().phase, Phase::Running);
+    let config_file = fx
+        .paths
+        .node_folder(&info.id)
+        .data_dir()
+        .join("zakura.toml");
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("history");
+    let used = format!(
+        "Using config file at: {:?}",
+        config_file.display().to_string()
+    );
+    assert!(contains(&history, &used), "{:#?}", messages(&history));
+    within(fx.registry.shutdown()).await;
+}
+
+/// A new program is given to the node's supervisor as it is saved, so a crash restart of the
+/// running node runs it: here a picked zebrad that reports the Beta version. Until then the
+/// run's status names the program it was spawned with, which the herd and `runs.jsonl` read.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_program_runs_from_the_next_spawn_a_crash_restart_too() {
+    let fx = fixture_from(true, |paths| {
+        let config = RegistryConfig::with_resolver(paths.clone(), |spec| {
+            registry::resolve_program(spec, |_| fake_zebrad())
+        });
+        configure_fake(config, nothing_in_use, |_| "ok")
+    })
+    .await;
+    let node = fx.registry.first().expect("the node");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    let first = node.supervisor.status();
+    // The fake reports the Beta pin under a Beta sidecar's name.
+    let (_link, beta) = fake_named("zeal-zebrad-beta-build");
+    let program = NodeProgram::File {
+        path: beta.display().to_string(),
+    };
+    let update = NodeUpdate {
+        program: Some(program.clone()),
+        ..NodeUpdate::default()
+    };
+    let info = within(fx.registry.update(&node.id, update))
+        .await
+        .expect("the picked zebrad is accepted");
+    assert_eq!(info.program, program);
+    assert_eq!(first.program, Some(NodeProgram::Bundled));
+    assert_eq!(
+        node.supervisor.status().program,
+        first.program,
+        "the running zebrad is the bundled one until it spawns again"
+    );
+    let pid = first.pid.expect("zebrad runs");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zebrad");
+    let restarted = wait_for(&fx.registry, &node.id, "the crash restart running", |s| {
+        s.run > first.run && s.phase == Phase::Running
+    })
+    .await;
+    assert_eq!(restarted.program, Some(program));
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("history");
+    let beta = format!("version: {}+fake", ZebradChannel::Beta.version().trim());
+    assert!(contains(&history, &beta), "{:#?}", messages(&history));
+    within(fx.registry.shutdown()).await;
+}
+
+/// A start resolves the node's program on the blocking pool. A new program saved while that
+/// resolve is under way is the one the start runs, although the start sends the program it
+/// resolved last: the bundled zebrad there would run until the next start of the user's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_program_saved_while_a_start_resolves_the_old_one_is_the_one_it_runs() {
+    let hold = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(AtomicBool::new(false));
+    let fx = fixture_from(true, |paths| {
+        let (hold, held) = (Arc::clone(&hold), Arc::clone(&held));
+        let config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+            registry::resolve_program(spec, |_| {
+                while hold.load(Ordering::SeqCst) {
+                    held.store(true, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                fake_zebrad()
+            })
+        });
+        configure_fake(config, nothing_in_use, |_| "ok")
+    })
+    .await;
+    let node = fx.registry.first().expect("the node");
+    hold.store(true, Ordering::SeqCst);
+    let start = tokio::spawn({
+        let node = node.clone();
+        async move { node.start(&done(), StartOptions::default()).await }
+    });
+    within(async {
+        while !held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // The fake reports the Beta pin under a Beta sidecar's name.
+    let (_link, beta) = fake_named("zeal-zebrad-beta-build");
+    let update = NodeUpdate {
+        program: Some(NodeProgram::File {
+            path: beta.display().to_string(),
+        }),
+        ..NodeUpdate::default()
+    };
+    within(fx.registry.update(&node.id, update))
+        .await
+        .expect("the picked zebrad is accepted");
+    hold.store(false, Ordering::SeqCst);
+    within(start).await.expect("the start task").expect("start");
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("history");
+    let beta = format!("version: {}+fake", ZebradChannel::Beta.version().trim());
+    assert!(contains(&history, &beta), "{:#?}", messages(&history));
+    within(fx.registry.shutdown()).await;
+}
+
+/// Zakura renames a zebrad database it finds in its chain state (`state/v27` to `v29`) into its
+/// own format, so a Zakura node is kept off a folder that holds one: added there or, as here,
+/// moved there. A folder with Zakura 1.9's own database (`v32`) is accepted. M4 review: a zebrad
+/// 8 database (`v30`) was taken for Zakura 1.8's and accepted, so Zakura would convert it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zakura_node_is_kept_off_a_folder_with_a_zebrad_database() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let zakura = NodeSpec {
+        id: id("zakura-mainnet"),
+        name: "Zakura · Mainnet".into(),
+        kind: NodeKind::Zakura,
+        program: NodeProgram::File {
+            path: fake_zebrad().display().to_string(),
+        },
+        ports: zebrad_ports(),
+        layout: NodeLayout::Folder,
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![zakura.clone()]))
+        .await
+        .expect("the node list");
+    let registry = registry::spawn(config(&paths, nothing_in_use), settings).expect("registry");
+    let own = dir.path().join("zakura-1.9");
+    fs::create_dir_all(own.join("state/state/v32/mainnet")).expect("a Zakura 1.9 database");
+    within(registry.choose_data_dir(&zakura.id, &own.display().to_string()))
+        .await
+        .expect("Zakura's own database");
+    for (folder, version) in [("chain-7", "v29"), ("chain-8", "v30")] {
+        let chain = dir.path().join(folder);
+        let zebrads = chain.join("state").join("state").join(version);
+        fs::create_dir_all(zebrads.join("mainnet")).expect("a zebrad database");
+        let err = within(registry.choose_data_dir(&zakura.id, &chain.display().to_string()))
+            .await
+            .expect_err("Zakura would take it over");
+        assert_eq!(err, NodeError::ZebradState(zebrads.display().to_string()));
+    }
+    within(registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_stops_the_node_and_keeps_or_deletes_its_data() {
     let fx = fixture().await;
@@ -1414,6 +2005,7 @@ fn earlier_history(files: SeriesFiles) {
             h1: Some(10),
             totals,
             exact: true,
+            build: store::RunBuild::default(),
         })
         .expect("runs.jsonl");
     let mut row = launcher_types::history::Row {
@@ -2048,9 +2640,15 @@ async fn another_nodes_zebrad_on_a_recorded_pid_is_not_a_leftover() {
         .expect("stop the second node");
 
     recorded();
-    within(second.start(&done(), StartOptions { kill_stale: true }))
-        .await
-        .expect("the second node starts");
+    within(second.start(
+        &done(),
+        StartOptions {
+            kill_stale: true,
+            ..StartOptions::default()
+        },
+    ))
+    .await
+    .expect("the second node starts");
     first_still_runs("after a start that terminates a leftover");
     within(second.supervisor.stop())
         .await
@@ -2210,7 +2808,11 @@ async fn a_renamed_first_nodes_warnings_name_its_new_id() {
                 .command
                 .env
                 .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "60000".into()));
-            supervisor.listeners = watch::channel(Vec::new()).1;
+            let step = supervisor.before_spawn.take().expect("the node's step");
+            supervisor.before_spawn = Some(BeforeSpawn(Arc::new(move |options| {
+                (step.0)(options);
+                Vec::new()
+            })));
             supervisor.pidfile = Some(pidfile.clone());
         }));
         config
@@ -2241,6 +2843,13 @@ async fn a_renamed_first_nodes_warnings_name_its_new_id() {
     // callsite while this subscriber is being set can leave it out of the callsite's interest:
     // the line is lost. So the cache is rebuilt, and up to 3 runs are tried.
     let mut seen = Vec::new();
+    // Started on the supervisor, not through the node: the program the node would resolve.
+    within(
+        node.supervisor
+            .set_command(Ok((fake_zebrad(), NodeProgram::Bundled))),
+    )
+    .await
+    .expect("the program is set");
     for _ in 0..3 {
         tracing::callsite::rebuild_interest_cache();
         // The fake waits, so the run never reaches Running: the start is sent, not awaited.
@@ -2451,6 +3060,77 @@ async fn the_node_list_and_its_changes_survive_a_restart() {
     within(registry.shutdown()).await;
 }
 
+/// A node saved before Zeal gave nodes a health port gets one at the registry's start, probed
+/// and out of every other node's way, and the list is saved with it once: the next start
+/// finds nothing to give and leaves launcher.json as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_saved_without_a_health_port_gets_a_probed_one_saved_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let without_health = || {
+        let mut ports = zebrad_ports();
+        ports.retain(|port| port.role != PortRole::Health);
+        ports
+    };
+    let second = NodeSpec {
+        id: id("zebrad-mainnet-2"),
+        name: "Zebra · Mainnet 2".into(),
+        layout: NodeLayout::Folder,
+        ports: without_health(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    let first = NodeSpec {
+        ports: without_health(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    within(settings.save_nodes(vec![first, second]))
+        .await
+        .expect("two nodes without a health port");
+    // Another program holds the default, 8080.
+    let in_use: fn(PortRole, u16) -> bool = |role, port| role == PortRole::Health && port == 8080;
+    let registry = registry::spawn(config(&paths, in_use), settings.clone()).expect("registry");
+    let specs: Vec<NodeSpec> = registry.nodes().iter().map(|node| node.spec()).collect();
+    let health: Vec<u16> = specs
+        .iter()
+        .map(|spec| spec.port(PortRole::Health).expect("a health port"))
+        .collect();
+    assert!(!health.contains(&8080), "probed: {health:?}");
+    let all: Vec<u16> = specs
+        .iter()
+        .flat_map(|spec| spec.ports.iter().map(|port| port.port))
+        .collect();
+    for port in &health {
+        assert_eq!(all.iter().filter(|&p| p == port).count(), 1, "{all:?}");
+    }
+    within(async {
+        while settings.nodes() != specs {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    within(registry.shutdown()).await;
+    drop((registry, settings));
+
+    let saved = || {
+        let file = paths.settings_file();
+        let modified = fs::metadata(&file).and_then(|meta| meta.modified());
+        (
+            fs::read(&file).expect("launcher.json"),
+            modified.expect("a time"),
+        )
+    };
+    let settings = SettingsStore::open(&paths).expect("reopen");
+    let before = saved();
+    let registry = registry::spawn(config(&paths, in_use), settings.clone()).expect("registry");
+    assert_eq!(settings.nodes(), specs, "the ports stay");
+    // Anything the start sent the actor is done once it answers this.
+    within(registry.take_stopped_for_update()).await;
+    within(registry.shutdown()).await;
+    assert!(saved() == before, "the second start saved nothing");
+}
+
 /// A node stopping on its way to a start (a restart, a config apply) runs
 /// again without the user: an update that stops it must bring it back. A
 /// node the user stops is left stopped.
@@ -2491,7 +3171,12 @@ async fn an_update_brings_back_a_node_it_stops_halfway_through_a_restart() {
     within(restart)
         .await
         .expect("the restart task")
-        .expect("restarted");
+        .expect("a stop ends a restart, which did not fail");
+    // The update's stop came last, so the restart did not start zebrad during the install.
+    assert_eq!(node.supervisor.status().phase, Phase::Stopped);
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
 
     // Stopped by the user: not brought back.
     let stop = tokio::spawn({

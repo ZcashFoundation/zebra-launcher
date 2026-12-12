@@ -71,7 +71,7 @@ impl NodeChoices {
             network: (self.network != stored.network).then_some(self.network),
             stop_grace_secs: (self.stop_grace_secs != stored.stop_grace_secs)
                 .then_some(self.stop_grace_secs),
-            name: None,
+            ..NodeUpdate::default()
         };
         (update != NodeUpdate::default()).then_some(update)
     }
@@ -101,7 +101,7 @@ fn node_update_to_send(
         autostart: edits.autostart.and(changes.autostart),
         network: edits.network.and(changes.network),
         stop_grace_secs: edits.stop_grace_secs.and(changes.stop_grace_secs),
-        name: None,
+        ..NodeUpdate::default()
     };
     (update != NodeUpdate::default()).then_some(update)
 }

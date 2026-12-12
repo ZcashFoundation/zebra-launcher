@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-/// A zebrad build bundled with Zeal. Channels are fixed when a node is created so a newer
-/// Zebra database is never reopened by an older channel.
+/// A zebrad build bundled with Zeal, which a node runs from a bundled
+/// [`NodeProgram`](crate::NodeProgram).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ZebradChannel {
@@ -411,16 +411,53 @@ mod tests {
                 ZebradChannel::Nightly,
             ),
         ] {
-            assert_eq!(program.channel(), channel);
+            assert_eq!(program.channel(), Some(channel));
             assert_eq!(NodeProgram::from_channel(channel), program);
             let wire = json!({"from": name});
-            assert_eq!(serde_json::to_value(program).unwrap(), wire);
+            assert_eq!(serde_json::to_value(&program).unwrap(), wire);
             assert_eq!(
                 serde_json::from_value::<NodeProgram>(wire).unwrap(),
                 program
             );
         }
         assert_eq!(NodeProgram::default(), NodeProgram::Bundled);
+        let release = NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        };
+        let file = NodeProgram::File {
+            path: r"C:\nodes\zakurad".into(),
+        };
+        for (program, wire, label) in [
+            (
+                &release,
+                json!({"from": "release", "tag": "v7.3.0"}),
+                "v7.3.0 (verified release)",
+            ),
+            (
+                &file,
+                json!({"from": "file", "path": r"C:\nodes\zakurad"}),
+                "zakurad (unverified, picked by you)",
+            ),
+        ] {
+            assert_eq!(program.channel(), None, "{program:?}");
+            assert_eq!(serde_json::to_value(program).unwrap(), wire);
+            assert_eq!(
+                &serde_json::from_value::<NodeProgram>(wire).unwrap(),
+                program
+            );
+            assert_eq!(program.label(NodeKind::Zakura), label);
+        }
+        assert_eq!(
+            NodeProgram::Bundled.label(NodeKind::Zebrad),
+            format!("Zebra {} (bundled)", ZebradChannel::Stable.version())
+        );
+        assert_eq!(
+            NodeProgram::BundledNightly.label(NodeKind::Zebrad),
+            format!(
+                "Zebra {} (bundled nightly)",
+                ZebradChannel::Nightly.version()
+            )
+        );
 
         let draft: NodeDraft = serde_json::from_value(json!({
             "kind": "zebrad",

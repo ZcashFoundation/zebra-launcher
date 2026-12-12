@@ -13,7 +13,7 @@ use std::{
 
 use launcher_herd::herd::{Probe, ProbeResult, sim::SimChain};
 use launcher_types::{
-    Network, NodeId, NodeStats, Phase, Status,
+    Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, Status,
     herd::{HerdState, HerdView, Relation},
 };
 use tokio::sync::{mpsc, watch};
@@ -383,6 +383,30 @@ async fn a_node_that_does_not_answer_holds_up_no_one() {
     assert_eq!(
         view.headline,
         "3 of your 4 Mainnet nodes agree on block 3,551,204; Zebra 3 is not answering"
+    );
+}
+
+/// A node is named by the program its run executes, which names its build in a split: a
+/// program saved since runs from its next spawn only.
+#[tokio::test(start_paused = true)]
+async fn a_node_is_named_by_the_program_its_run_executes() {
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    fixture.nodes[0]
+        .status
+        .send_modify(|status| status.program = Some(NodeProgram::Bundled));
+    fixture.nodes[0].spec.send_modify(|spec| {
+        spec.program = NodeProgram::File {
+            path: "/home/me/zebrad".into(),
+        }
+    });
+    let mut view = herd.watch(Network::Mainnet);
+    let view = until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    assert_eq!(
+        view.node(&id(0)).map(|node| node.program.clone()),
+        Some(NodeProgram::Bundled.label(NodeKind::Zebrad))
     );
 }
 

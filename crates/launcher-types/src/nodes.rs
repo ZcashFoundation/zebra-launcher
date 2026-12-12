@@ -1,7 +1,7 @@
 //! Nodes: the processes Zeal runs. Each is one implementation ([`NodeKind`]) of a Zcash full
-//! node or of a service that works with one, on one [`Network`]. See docs/MULTI-NODE.md.
+//! node, on one [`Network`]. See docs/MULTI-NODE.md.
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,63 +79,28 @@ impl From<NodeId> for String {
     }
 }
 
-/// What a node is for: a full node keeps the chain, a service works with one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeRole {
-    /// Downloads and verifies the chain and serves it over RPC.
-    FullNode,
-    /// Indexes a full node's chain and serves light wallets.
-    Indexer,
-    /// Keeps keys and builds transactions on top of a node or an indexer.
-    Wallet,
-    /// Anything else: whatever the user's command is.
-    Custom,
-}
-
-/// The implementation a node runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The implementation a node runs: Zeal runs zebrad and Zakura (docs/MULTI-NODE.md).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     /// The Zcash Foundation's node, bundled with Zeal.
+    #[default]
     Zebrad,
     /// Valar Group and Project Tachyon's Zebra fork, with pruning and snapshots.
     Zakura,
-    /// The Zcash Foundation's compatibility build of zcashd, following a zebrad or Zakura
-    /// node: stock zcashd stopped at its end of support.
-    Zcashd,
-    /// An independent node written in Bend.
-    Zebend,
-    /// An indexer serving light wallets from a full node.
-    Zaino,
-    /// The Z3 wallet.
-    Zallet,
-    /// Any program, described by its command line.
-    Generic,
 }
 
 impl NodeKind {
     /// Every kind, in the order the add-node dialog offers them.
-    pub const ALL: [NodeKind; 7] = [
-        NodeKind::Zebrad,
-        NodeKind::Zakura,
-        NodeKind::Zcashd,
-        NodeKind::Zebend,
-        NodeKind::Zaino,
-        NodeKind::Zallet,
-        NodeKind::Generic,
-    ];
+    pub const ALL: [NodeKind; 2] = [NodeKind::Zebrad, NodeKind::Zakura];
 
     /// The kind's name in ids and folder names.
     pub fn slug(self) -> &'static str {
         match self {
             NodeKind::Zebrad => "zebrad",
             NodeKind::Zakura => "zakura",
-            NodeKind::Zcashd => "zcashd",
-            NodeKind::Zebend => "zebend",
-            NodeKind::Zaino => "zaino",
-            NodeKind::Zallet => "zallet",
-            NodeKind::Generic => "custom",
         }
     }
 
@@ -144,58 +109,27 @@ impl NodeKind {
         match self {
             NodeKind::Zebrad => "Zebra",
             NodeKind::Zakura => "Zakura",
-            NodeKind::Zcashd => "zcashd",
-            NodeKind::Zebend => "Zebend",
-            NodeKind::Zaino => "Zaino",
-            NodeKind::Zallet => "Zallet",
-            NodeKind::Generic => "Custom",
         }
     }
 
-    pub fn role(self) -> NodeRole {
+    /// The kind's program, as its version is reported ("zakurad 1.8.0").
+    pub fn program(self) -> &'static str {
         match self {
-            NodeKind::Zebrad | NodeKind::Zakura | NodeKind::Zcashd | NodeKind::Zebend => {
-                NodeRole::FullNode
-            }
-            NodeKind::Zaino => NodeRole::Indexer,
-            NodeKind::Zallet => NodeRole::Wallet,
-            NodeKind::Generic => NodeRole::Custom,
+            NodeKind::Zebrad => "zebrad",
+            NodeKind::Zakura => "zakurad",
         }
     }
 
-    /// The kinds a node of this kind needs one of: Zaino and Zallet read a zebrad, and the
-    /// zcashd compatibility build follows a zebrad or Zakura node. Empty for kinds that stand
-    /// alone.
-    pub fn uses(self) -> &'static [NodeKind] {
+    /// The configuration file a node of the kind has in its folder.
+    pub const fn config_file(self) -> &'static str {
         match self {
-            NodeKind::Zaino | NodeKind::Zallet => &[NodeKind::Zebrad],
-            NodeKind::Zcashd => &[NodeKind::Zebrad, NodeKind::Zakura],
-            _ => &[],
-        }
-    }
-
-    /// The kind's program, as its version is reported ("zakurad 1.8.0"); `None` for a
-    /// generic node, whose program is whatever the user named.
-    pub fn program(self) -> Option<&'static str> {
-        match self {
-            NodeKind::Zebrad => Some("zebrad"),
-            NodeKind::Zakura => Some("zakurad"),
-            NodeKind::Zcashd => Some("zcashd"),
-            NodeKind::Zebend => Some("zebend"),
-            NodeKind::Zaino => Some("zainod"),
-            NodeKind::Zallet => Some("zallet"),
-            NodeKind::Generic => None,
+            NodeKind::Zebrad => "zebrad.toml",
+            NodeKind::Zakura => "zakura.toml",
         }
     }
 
     /// Whether Zeal ships the kind's binary. Every other kind runs a program the user has.
     pub fn bundled(self) -> bool {
-        self == NodeKind::Zebrad
-    }
-
-    /// Whether this Zeal can add a node of the kind: zebrad only, for now. The other kinds
-    /// come in later releases (docs/MULTI-NODE.md).
-    pub fn addable(self) -> bool {
         self == NodeKind::Zebrad
     }
 
@@ -206,40 +140,27 @@ impl NodeKind {
             NodeKind::Zakura => {
                 "A Zebra fork built for scale, with block pruning and snapshots for a fast start."
             }
-            NodeKind::Zcashd => {
-                "zcashd's compatibility build, following one of your Zebra or Zakura nodes."
-            }
-            NodeKind::Zebend => {
-                "An independent node written in Bend. Young and unaudited: not for funds."
-            }
-            NodeKind::Zaino => "An indexer that serves light wallets from a Zebra node.",
-            NodeKind::Zallet => "The Z3 wallet, replacing zcashd's. Beta.",
-            NodeKind::Generic => "Any other program: you give its command line.",
         }
     }
 }
 
 impl NodeKind {
     /// The ports a node of this kind listens on by default, before any clash is resolved:
-    /// what its own documentation uses. Services Zeal knows less about get the ports their
-    /// projects document; a generic node declares its own.
+    /// what its own documentation uses.
     pub fn default_ports(self, network: Network) -> Vec<NodePort> {
         let testnet = network == Network::Testnet;
         let pick = |mainnet: u16, testnet_port: u16| if testnet { testnet_port } else { mainnet };
         let port = |role, port| NodePort { role, port };
-        match self {
-            NodeKind::Zebrad | NodeKind::Zakura => vec![
-                port(PortRole::P2p, pick(8233, 18233)),
-                port(PortRole::Rpc, pick(8232, 18232)),
-                port(PortRole::Metrics, 9999),
-            ],
-            // The compatibility build opens no P2P listener: it connects to its node.
-            NodeKind::Zcashd => vec![port(PortRole::Rpc, pick(8232, 18232))],
-            NodeKind::Zebend => vec![port(PortRole::Rpc, 18233)],
-            NodeKind::Zaino => vec![port(PortRole::Grpc, 8137)],
-            NodeKind::Zallet => vec![port(PortRole::Rpc, 28232)],
-            NodeKind::Generic => Vec::new(),
+        let mut ports = vec![
+            port(PortRole::P2p, pick(8233, 18233)),
+            port(PortRole::Rpc, pick(8232, 18232)),
+            port(PortRole::Metrics, 9999),
+            port(PortRole::Health, pick(8080, 18080)),
+        ];
+        if self == NodeKind::Zakura {
+            ports.push(port(PortRole::Quic, pick(8234, 18234)));
         }
+        ports
     }
 }
 
@@ -314,6 +235,51 @@ pub fn assign_ports(wanted: &[NodePort], taken: &[u16]) -> Vec<NodePort> {
         .collect()
 }
 
+/// How an implementation names itself in its logs: the words Zeal's log detectors key on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogDialect {
+    /// Its binary, the first part of its own targets: `zebrad::signal`.
+    pub bin: &'static str,
+    /// The prefix of its libraries' targets: `zebra_state::service`.
+    pub crates: &'static str,
+    /// Its name in messages: "Zebra could not load the provided configuration".
+    pub product: &'static str,
+    /// Its name in the fatal error line: "error: zebrad fatal error: ".
+    pub fatal: &'static str,
+}
+
+impl LogDialect {
+    pub const ZEBRAD: LogDialect = LogDialect {
+        bin: "zebrad",
+        crates: "zebra",
+        product: "Zebra",
+        fatal: "zebrad",
+    };
+    pub const ZAKURA: LogDialect = LogDialect {
+        bin: "zakurad",
+        crates: "zakura",
+        product: "Zakura",
+        fatal: "zakura",
+    };
+}
+
+/// `target` as zebrad names it, so one rule reads both implementations' lines: Zakura's
+/// `zakurad::` becomes `zebrad::` and `zakura_` becomes `zebra_`. For reading lines only:
+/// they are shown as written.
+pub fn canonical_target(target: &str) -> Cow<'_, str> {
+    let (zakura, zebrad) = (LogDialect::ZAKURA, LogDialect::ZEBRAD);
+    if let Some(rest) = target
+        .strip_prefix(zakura.bin)
+        .filter(|r| r.starts_with("::"))
+    {
+        return Cow::Owned(format!("{}{rest}", zebrad.bin));
+    }
+    match target.strip_prefix(zakura.crates) {
+        Some(rest) if rest.starts_with('_') => Cow::Owned(format!("{}{rest}", zebrad.crates)),
+        _ => Cow::Borrowed(target),
+    }
+}
+
 impl fmt::Display for NodeKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
@@ -330,8 +296,10 @@ pub enum PortRole {
     Rpc,
     /// The Prometheus metrics page.
     Metrics,
-    /// A gRPC interface, such as an indexer's lightwalletd-compatible one.
-    Grpc,
+    /// The health endpoint, whose `/ready` says whether the node is near the network's tip.
+    Health,
+    /// Zakura's QUIC listener for other Zakura nodes, on UDP.
+    Quic,
 }
 
 impl PortRole {
@@ -340,7 +308,8 @@ impl PortRole {
             PortRole::P2p => "P2P",
             PortRole::Rpc => "RPC",
             PortRole::Metrics => "metrics",
-            PortRole::Grpc => "gRPC",
+            PortRole::Health => "health",
+            PortRole::Quic => "QUIC",
         }
     }
 }
@@ -353,8 +322,10 @@ pub struct NodePort {
 }
 
 /// Where a node's program comes from. On the wire it is tagged by `from`:
-/// `{"from": "bundled"}`, `{"from": "bundled_beta"}` or `{"from": "bundled_nightly"}`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// `{"from": "bundled"}`, `{"from": "bundled_beta"}`, `{"from": "bundled_nightly"}`,
+/// `{"from": "release", "tag": "v7.3.0"}` or `{"from": "file", "path": "/opt/zakurad"}`.
+/// Zeal resolves it to a binary at every start.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "from", rename_all = "snake_case")]
 pub enum NodeProgram {
     /// The stable zebrad bundled with Zeal.
@@ -364,16 +335,40 @@ pub enum NodeProgram {
     BundledBeta,
     /// The nightly zebrad bundled with Zeal.
     BundledNightly,
+    /// A release of the node's kind, downloaded and verified by Zeal; the repository follows
+    /// from the kind.
+    Release { tag: String },
+    /// A binary the user picked: unverified.
+    File { path: String },
 }
 
 impl NodeProgram {
-    /// The Zebra channel this program runs.
-    pub fn channel(self) -> ZebradChannel {
+    /// The bundled Zebra channel this program runs, `None` for a release or a picked file.
+    pub fn channel(&self) -> Option<ZebradChannel> {
         match self {
-            NodeProgram::Bundled => ZebradChannel::Stable,
-            NodeProgram::BundledBeta => ZebradChannel::Beta,
-            NodeProgram::BundledNightly => ZebradChannel::Nightly,
+            NodeProgram::Bundled => Some(ZebradChannel::Stable),
+            NodeProgram::BundledBeta => Some(ZebradChannel::Beta),
+            NodeProgram::BundledNightly => Some(ZebradChannel::Nightly),
+            NodeProgram::Release { .. } | NodeProgram::File { .. } => None,
         }
+    }
+
+    /// The program for people, on a node of `kind`: "Zebra 7.0.0 (bundled)",
+    /// "v7.3.0 (verified release)" or "zakurad (unverified, picked by you)".
+    pub fn label(&self, kind: NodeKind) -> String {
+        let (channel, which) = match self {
+            NodeProgram::Bundled => (ZebradChannel::Stable, "bundled"),
+            NodeProgram::BundledBeta => (ZebradChannel::Beta, "bundled beta"),
+            NodeProgram::BundledNightly => (ZebradChannel::Nightly, "bundled nightly"),
+            NodeProgram::Release { tag } => return format!("{tag} (verified release)"),
+            NodeProgram::File { path } => {
+                // The file name, from a path of the backend's computer, whose separator the
+                // UI's platform need not share.
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                return format!("{name} (unverified, picked by you)");
+            }
+        };
+        format!("{} {} ({which})", kind.label(), channel.version())
     }
 
     /// The bundled program for `channel`.
@@ -386,6 +381,42 @@ impl NodeProgram {
     }
 }
 
+/// A release of a kind that Zeal lists, downloads or keeps (Linux only; docs/MULTI-NODE.md,
+/// Releases).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseInfo {
+    pub kind: NodeKind,
+    /// Its tag, `v7.3.0`.
+    pub tag: String,
+    /// When it was published, in seconds since the Unix epoch; 0 when Zeal's list lacks it.
+    pub published_at: u64,
+    /// Whether it is one of the newest stable releases Zeal offers.
+    pub in_window: bool,
+    pub state: ReleaseState,
+}
+
+/// Where a release is on its way to a program Zeal runs. On the wire it is tagged by `state`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ReleaseState {
+    /// Listed, not downloaded.
+    Listed,
+    /// Being downloaded: `done` bytes of the archive, of `total` when the server said.
+    Downloading { done: u64, total: Option<u64> },
+    /// Downloaded, verified and kept: the program's sha256, and the commit it was built from
+    /// when its signature names one.
+    Verified {
+        sha256: String,
+        commit: Option<String>,
+    },
+    /// The download failed; it is tried again at `retry_at` (seconds since the Unix epoch).
+    Failed { why: String, retry_at: Option<u64> },
+    /// It failed verification: never run, and not downloaded again by this version of Zeal.
+    Rejected { why: String },
+    /// There is no build of it for this computer, or its build does not run here.
+    Unsupported { why: String },
+}
+
 /// What everyone lists about a node: who it is and where it lives, not how it is doing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeInfo {
@@ -394,8 +425,6 @@ pub struct NodeInfo {
     pub name: String,
     pub kind: NodeKind,
     pub network: Network,
-    /// For a service, the node it uses.
-    pub depends_on: Option<NodeId>,
     /// The node's data folder: its chain state is in the `state` folder inside it.
     pub data_dir: String,
     /// The node's own folder, `<app data>/nodes/<id>`, with its configuration, log and
@@ -503,6 +532,10 @@ pub struct NodeDraft {
     pub program: NodeProgram,
     #[serde(default = "autostart_default")]
     pub autostart: bool,
+    /// Keep only the recent blocks' transactions: Zakura only, chosen when the node is added,
+    /// for good (a pruned database cannot become an archive again).
+    #[serde(default)]
+    pub prune: bool,
 }
 
 /// A change to a node (`update_node`): each field that is set replaces the node's.
@@ -518,9 +551,18 @@ pub struct NodeUpdate {
     #[serde(default)]
     pub stop_grace_secs: Option<u64>,
     /// A new network: the ports move to the network's defaults, out of the way of the other
-    /// nodes, and a default name follows. The change takes effect on the node's next start.
+    /// nodes and of ports in use on this computer, and a default name follows. The change
+    /// takes effect on the node's next start.
     #[serde(default)]
     pub network: Option<Network>,
+    /// A new program, resolved at the node's next start.
+    #[serde(default)]
+    pub program: Option<NodeProgram>,
+    /// New ports, checked as a new node's are: one for each role, none 0, none twice, none
+    /// another node's and none in use on this computer, though a port the node holds already
+    /// is not probed. They take effect on the node's next start.
+    #[serde(default)]
+    pub ports: Option<Vec<NodePort>>,
 }
 
 /// An event about one node: which node, and what changed. Every node-scoped event (`status`,
@@ -580,8 +622,8 @@ mod tests {
             "zebrad-mainnet-3"
         );
         assert_eq!(
-            NodeId::suggest(NodeKind::Generic, Network::Testnet, &taken).as_str(),
-            "custom-testnet"
+            NodeId::suggest(NodeKind::Zakura, Network::Testnet, &taken).as_str(),
+            "zakura-testnet"
         );
     }
 
@@ -594,21 +636,21 @@ mod tests {
         let numbers: Vec<u16> = second.iter().map(|port| port.port).collect();
         // The P2P port skips Testnet's default, 18233, which a Testnet primary listener may
         // still want; the RPC port may take 18232.
-        assert_eq!(numbers, [28233, 18232, 19999]);
+        assert_eq!(numbers, [28233, 18232, 19999, 18080, 8234]);
         // A Testnet zebrad already holds 18233 and 18232: the next step is 28233.
         let third = assign_ports(
             &NodeKind::Zakura.default_ports(Network::Mainnet),
             &[8233, 8232, 18233, 18232],
         );
         let numbers: Vec<u16> = third.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [28233, 28232, 9999]);
+        assert_eq!(numbers, [28233, 28232, 9999, 8080, 8234]);
         // A fourth Mainnet node goes on to 38233.
         let fourth = assign_ports(
             &NodeKind::Zebrad.default_ports(Network::Mainnet),
             &[8233, 8232, 9999, 28233, 28232, 19999],
         );
         let numbers: Vec<u16> = fourth.iter().map(|port| port.port).collect();
-        assert_eq!(numbers, [38233, 18232, 29999]);
+        assert_eq!(numbers, [38233, 18232, 29999, 8080]);
         // Near the top of the range the step is one.
         let high = assign_ports(
             &[NodePort {
@@ -631,9 +673,12 @@ mod tests {
             let zebrad = NodeKind::Zebrad.default_ports(network);
             assert_eq!(assign_ports(&zebrad, &[]), zebrad);
         }
-        // No other role gets a reserved port, even one that asks for it: Zebend's RPC.
-        let zebend = assign_ports(&NodeKind::Zebend.default_ports(Network::Mainnet), &[]);
-        assert_eq!(zebend[0].port, 28233);
+        // No other role gets a reserved port, even one that asks for it.
+        let rpc = NodePort {
+            role: PortRole::Rpc,
+            port: 18233,
+        };
+        assert_eq!(assign_ports(&[rpc], &[])[0].port, 28233);
         // A P2P port never lands where zebra-network refuses to dial, nor on a reserved port.
         for refused in REFUSED_P2P_PORTS {
             let port = assign_ports(&[p2p(refused)], &[])[0].port;
@@ -658,24 +703,24 @@ mod tests {
         let zebrad = NodeKind::Zebrad;
         // Beside the first Mainnet node, a Testnet node keeps Testnet's defaults but the
         // metrics port both share...
-        let first = [8233, 8232, 9999];
+        let first = [8233, 8232, 9999, 8080];
         assert_eq!(
             numbers(node_ports(zebrad, Network::Testnet, &first)),
-            [18233, 18232, 19999]
+            [18233, 18232, 19999, 18080]
         );
         // ...and a second Mainnet node skips Testnet's.
         assert_eq!(
             numbers(node_ports(zebrad, Network::Mainnet, &first)),
-            [28233, 28232, 19999]
+            [28233, 28232, 19999, 28080]
         );
         // A Testnet node after that still gets Testnet's own.
         assert_eq!(
             numbers(node_ports(
                 zebrad,
                 Network::Testnet,
-                &[8233, 8232, 9999, 28233, 28232, 19999]
+                &[8233, 8232, 9999, 8080, 28233, 28232, 19999, 28080]
             )),
-            [18233, 18232, 29999]
+            [18233, 18232, 29999, 18080]
         );
         // With nothing else, the defaults.
         assert_eq!(
@@ -692,7 +737,6 @@ mod tests {
             "name": "Zebra · Testnet",
             "kind": "zebrad",
             "network": "testnet",
-            "depends_on": null,
             "data_dir": "/data/nodes/zebrad-testnet",
             "ports": [{"role": "p2p", "port": 18233}, {"role": "rpc", "port": 18232}],
         }))
@@ -732,24 +776,17 @@ mod tests {
     }
 
     #[test]
-    fn kinds_know_their_role_and_what_they_use() {
+    fn kinds_have_slugs_and_default_names() {
         for kind in NodeKind::ALL {
             assert!(NodeId::new(kind.slug()).is_some(), "{kind:?}");
-            for used in kind.uses() {
-                assert_ne!(*used, kind, "{kind:?} uses itself");
-                assert!(used.uses().is_empty() || *used == NodeKind::Zaino);
-            }
         }
+        // A kind Zeal does not run fails to parse, as any unknown kind does.
+        assert!(serde_json::from_str::<NodeKind>("\"zcashd\"").is_err());
         assert!(NodeKind::Zebrad.bundled());
         assert_eq!(
             NodeKind::ALL.iter().filter(|kind| kind.bundled()).count(),
             1
         );
-        // Only the bundled kind can be added so far.
-        for kind in NodeKind::ALL {
-            assert_eq!(kind.addable(), kind.bundled(), "{kind:?}");
-        }
-        assert_eq!(NodeKind::Zaino.role(), NodeRole::Indexer);
         assert_eq!(
             NodeInfo::default_name(NodeKind::Zebrad, Network::Testnet),
             "Zebra · Testnet"

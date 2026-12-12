@@ -190,7 +190,10 @@ mod tests {
         assert_eq!(tab_for_key(Tab::Grafana, "Home"), Some(Tab::Dashboard));
         assert_eq!(tab_for_key(Tab::Grafana, "End"), Some(Tab::Settings));
         assert_eq!(tab_for_key(Tab::Configure, "ArrowRight"), Some(Tab::Docs));
-        assert_eq!(tab_for_key(Tab::Docs, "ArrowRight"), Some(Tab::Settings));
+        assert_eq!(
+            tab_for_key(Tab::Docs, "ArrowRight"),
+            Some(Tab::NodeSettings)
+        );
         // Other keys are left to the browser (Enter and Space activate the button).
         assert_eq!(tab_for_key(Tab::Grafana, "ArrowDown"), None);
         assert_eq!(tab_for_key(Tab::Grafana, "Enter"), None);

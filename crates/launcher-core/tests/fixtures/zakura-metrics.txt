@@ -1,0 +1,32 @@
+# TYPE zcash_chain_verified_block_total counter
+zcash_chain_verified_block_total 1
+
+# TYPE pool_num_ready gauge
+pool_num_ready{network="regtest"} 2
+
+# TYPE zakura_state_rocksdb_total_disk_size_bytes gauge
+zakura_state_rocksdb_total_disk_size_bytes 1048576
+
+# TYPE zakura_state_rocksdb_live_data_size_bytes gauge
+zakura_state_rocksdb_live_data_size_bytes 524288
+
+# TYPE zakura_state_rocksdb_total_memory_size_bytes gauge
+zakura_state_rocksdb_total_memory_size_bytes 61440
+
+# TYPE zakura_state_rocksdb_block_cache_usage_bytes gauge
+zakura_state_rocksdb_block_cache_usage_bytes 87
+
+# TYPE zcash_net_in_bytes_total counter
+zcash_net_in_bytes_total 1000
+
+# TYPE zcash_net_out_bytes_total counter
+zcash_net_out_bytes_total 400
+
+# TYPE zakura_quic_bytes_received counter
+zakura_quic_bytes_received 5000
+
+# TYPE zakura_quic_bytes_sent counter
+zakura_quic_bytes_sent 2000
+
+# TYPE zakura_quic_packets_lost counter
+zakura_quic_packets_lost 3

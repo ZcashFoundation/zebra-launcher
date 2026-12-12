@@ -17,6 +17,7 @@ reqwest = { workspace = true }
 base64 = { workspace = true }
 dirs = { workspace = true }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true, features = [
     "rt-multi-thread",
     "macros",
@@ -35,6 +36,17 @@ tracing = { workspace = true }
 # "resource": getrusage(RUSAGE_CHILDREN), so Zeal's own row leaves out its reaped nodes' I/O.
 # "time": the thread's CPU clock, so fake-zebrad's spins use the CPU time they are asked for.
 nix = { workspace = true, features = ["signal", "process", "fs", "feature", "resource", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Release downloads and verification (src/releases): Zebra and Zakura publish Linux binaries only.
+sigstore-verify = { workspace = true }
+minisign-verify = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+reqwest-tls = { workspace = true }
+rustls = { workspace = true }
+# A download's temporary folder, removed whatever fails. Already in the tree through Tauri.
+tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already in the tree through tokio; used for `proc_pidpath`.
@@ -61,6 +73,8 @@ launcher-herd = { workspace = true, features = ["sim"] }
 tokio = { workspace = true, features = ["test-util"] }
 # Span lookups, to check that a node's actors log in the node's span.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+# An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
+socket2 = "0.6"
 
 [[bin]]
 name = "fake-zebrad"

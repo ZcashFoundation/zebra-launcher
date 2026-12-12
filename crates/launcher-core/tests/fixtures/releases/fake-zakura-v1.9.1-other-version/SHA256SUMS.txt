@@ -1,0 +1,2 @@
+031baa0e700d8ae032fe370988ed919e66db6727a33c78c6970ed9d750bf3bba  ./zakurad-v1.9.1-linux-aarch64.tar.gz
+031baa0e700d8ae032fe370988ed919e66db6727a33c78c6970ed9d750bf3bba  ./zakurad-v1.9.1-linux-x86_64.tar.gz

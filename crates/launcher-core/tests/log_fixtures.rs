@@ -2,7 +2,7 @@
 //! See `tests/fixtures/README.md` for how the files were produced.
 
 use launcher_core::logs::{Detector, classify_event, classify_exit, parse_line};
-use launcher_types::{ExitClass, LogEvent, LogLine, LogStream};
+use launcher_types::{ExitClass, LogDialect, LogEvent, LogLine, LogStream};
 
 fn parse_all(stream: LogStream, text: &str) -> Vec<LogLine> {
     text.lines()
@@ -12,7 +12,7 @@ fn parse_all(stream: LogStream, text: &str) -> Vec<LogLine> {
 }
 
 fn detect_all(lines: &[LogLine]) -> Vec<LogEvent> {
-    let mut detector = Detector::new();
+    let mut detector = Detector::new(LogDialect::ZEBRAD);
     lines
         .iter()
         .filter_map(|line| detector.detect(line))
@@ -48,25 +48,9 @@ fn regtest_start_and_graceful_shutdown() {
     let events = detect_all(&lines);
     assert_eq!(
         events,
-        vec![
-            LogEvent::TracingStarted,
-            LogEvent::MetricsOpened {
-                addr: "127.0.0.1:19999".parse().unwrap()
-            },
-            LogEvent::StartingZebrad,
-            LogEvent::P2pOpened {
-                addr: "127.0.0.1:46417".parse().unwrap()
-            },
-            LogEvent::RpcCookieWritten,
-            LogEvent::RpcOpened {
-                addr: "127.0.0.1:45221".parse().unwrap()
-            },
-            LogEvent::ShutdownRequested {
-                reason: "SIGTERM".into()
-            },
-            LogEvent::ShuttingDown,
-            LogEvent::Stopped,
-        ]
+        vec![LogEvent::ShutdownRequested {
+            reason: "SIGTERM".into()
+        }]
     );
     assert_eq!(classify_exit(Some(0), cause(&events)), ExitClass::Clean);
 }

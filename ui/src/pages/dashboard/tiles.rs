@@ -17,7 +17,9 @@ use crate::{
         widgets::{RangeControl, StatTile, Tone},
     },
     clock,
-    format::{bytes, exit_class_text, exit_code_text, local_datetime_short, relative, thousands},
+    format::{
+        bytes, exit_class_text, exit_code_note, local_datetime_short, named, relative, thousands,
+    },
     health::STALE_AFTER,
     machine_history::volume_fresh,
     series::{self, Change, DashSeries},
@@ -204,10 +206,10 @@ pub fn uptime_detail(since: &str, restarts: usize) -> String {
 pub fn stopped_detail(exit: Option<&ExitInfo>, now: SystemTime) -> String {
     match exit {
         Some(exit) => format!(
-            "{} {} ({})",
+            "{} {}{}",
             exit_class_text(exit.class),
             relative(exit.at, now),
-            exit_code_text(exit)
+            exit_code_note(exit)
         ),
         None => "not started in this session".to_owned(),
     }
@@ -229,10 +231,11 @@ pub(super) fn RangeRow(dash: Dash) -> impl IntoView {
             .filter(|at| started.is_none_or(|started| *at >= started));
         let metrics_at = dash.metrics.get().map(|facts| facts.at);
         let log_at = state.node().insights.with(|insights| insights.last_at());
-        state
-            .node()
-            .status
-            .with(|status| freshness(&status.phase, rpc_at, metrics_at, log_at, now))
+        state.node().status.with(|status| {
+            let mut fresh = freshness(&status.phase, rpc_at, metrics_at, log_at, now);
+            fresh.text = named(&fresh.text, status.kind);
+            fresh
+        })
     });
     view! {
         <div class="dash-range-row">
@@ -516,7 +519,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
             state
                 .node()
                 .status
-                .with(|status| stopped_detail(status.last_exit.as_ref(), now))
+                .with(|s| named(&stopped_detail(s.last_exit.as_ref(), now), s.kind))
         }
     });
 
@@ -826,6 +829,7 @@ mod tests {
             detail: None,
             at: at(280),
             requested: true,
+            spawned: true,
         };
         assert_eq!(
             stopped_detail(Some(&exit), now),
@@ -844,11 +848,12 @@ mod tests {
         let not_spawned = ExitInfo {
             code: None,
             class: ExitClass::SpawnFailed,
+            spawned: false,
             ..killed.clone()
         };
         assert_eq!(
             stopped_detail(Some(&not_spawned), now),
-            "zebrad could not be started 12 min ago (no exit code)"
+            "zebrad could not be started 12 min ago"
         );
         assert_eq!(stopped_detail(None, now), "not started in this session");
     }

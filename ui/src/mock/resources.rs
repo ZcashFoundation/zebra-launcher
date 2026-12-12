@@ -34,8 +34,6 @@
 //! | Zebra · Testnet, at the tip | 0.15 cores, 1.9 GiB |
 //! | Zakura · Testnet, pruned, at the tip | 0.1 cores, 1.2 GiB |
 //! | Zakura · Mainnet, catching up | 3.2 cores, 4.4 GiB; once at the tip, as zebrad there |
-//! | Zaino · Mainnet | 0.3 cores, 650 MiB |
-//! | zcashd · Mainnet | stopped, so no sample; started, 0.2 cores and 2.4 GiB |
 //! | A zebrad the dialog added, at the tip | as the main zebrad at the tip on Mainnet, as Zebra · Testnet on Testnet |
 //!
 //! With `?herd` the computer has 16 logical CPUs and 32 GiB, so the herd fits without a memory
@@ -257,19 +255,14 @@ const ZEBRAD: Root = Root {
 
 /// The first process of a `kind` node's tree.
 pub(super) fn root_of(kind: NodeKind) -> Root {
-    let program = kind.program().unwrap_or("program");
-    let (threads, files, handles) = match kind {
-        NodeKind::Zebrad => return ZEBRAD,
-        NodeKind::Zakura => (64, 380, 1100),
-        NodeKind::Zcashd => (40, 210, 620),
-        NodeKind::Zaino => (24, 96, 260),
-        NodeKind::Zebend | NodeKind::Zallet | NodeKind::Generic => (12, 48, 180),
-    };
-    Root {
-        name: program,
-        threads,
-        files,
-        handles,
+    match kind {
+        NodeKind::Zebrad => ZEBRAD,
+        NodeKind::Zakura => Root {
+            name: kind.program(),
+            threads: 64,
+            files: 380,
+            handles: 1100,
+        },
     }
 }
 
@@ -596,9 +589,6 @@ pub(super) fn herd_load(kind: NodeKind, network: Network, catching_up: bool, cou
         (NodeKind::Zebrad, Network::Testnet) => (0.15, 1.9, 0.05, 0.2),
         // At the tip on Mainnet, like the main zebrad there.
         (NodeKind::Zebrad | NodeKind::Zakura, Network::Mainnet) => (0.25, 3.2, 0.1, 0.4),
-        (NodeKind::Zaino, _) => (0.3, 650.0 / 1024.0, 1.0, 0.5),
-        (NodeKind::Zcashd, _) => (0.2, 2.4, 0.1, 0.3),
-        (NodeKind::Zebend | NodeKind::Zallet | NodeKind::Generic, _) => (0.1, 0.5, 0.05, 0.1),
     };
     Load {
         cores: (cores * (1.0 + 0.1 * j(2))).max(0.0),
@@ -1617,10 +1607,6 @@ mod tests {
                 (4.3..4.5).contains(&gib_of(&catching_up)),
                 "{catching_up:?}"
             );
-            let indexer = herd_load(NodeKind::Zaino, Network::Mainnet, false, count);
-            assert!((0.27..0.33).contains(&indexer.cores), "{indexer:?}");
-            let mib = indexer.memory as f64 / MIB;
-            assert!((640.0..660.0).contains(&mib), "{indexer:?}");
         }
         // Caught up, Zakura uses what zebrad does at the tip.
         let caught_up = herd_load(NodeKind::Zakura, Network::Mainnet, false, 0);
@@ -1650,7 +1636,6 @@ mod tests {
         assert_eq!(windows.members[0].name, "zakurad.exe");
         assert_eq!(windows.descriptors, Some(1100));
         assert_eq!(root_of(NodeKind::Zebrad), ZEBRAD);
-        assert_eq!(root_of(NodeKind::Zaino).name, "zainod");
     }
 
     #[test]
@@ -1668,7 +1653,6 @@ mod tests {
             (NodeKind::Zebrad, Network::Testnet, false),
             (NodeKind::Zakura, Network::Testnet, false),
             (NodeKind::Zakura, Network::Mainnet, true),
-            (NodeKind::Zaino, Network::Mainnet, false),
         ]
         .into_iter()
         .enumerate()

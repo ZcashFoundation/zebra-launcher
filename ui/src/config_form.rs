@@ -891,6 +891,8 @@ mod tests {
                 ("rpc", "enable_cookie_auth"),
                 ("rpc", "cookie_dir"),
                 ("metrics", "endpoint_addr"),
+                ("health", "listen_addr"),
+                ("health", "enforce_on_test_networks"),
                 ("state", "cache_dir"),
             ])
         );
@@ -1607,7 +1609,10 @@ enabled = false
         let mut form = FormState::default();
         form.set(("state", "ephemeral"), Some("true".to_owned()));
         form.set(("mempool", "eviction_memory_time"), Some("30m".to_owned()));
-        form.set(("health", "listen_addr"), Some("[::1]:8080".to_owned()));
+        form.set(
+            ("rpc", "indexer_listen_addr"),
+            Some("[::1]:8230".to_owned()),
+        );
         let rendered = render_config("", &form).expect("renders");
         assert!(
             rendered.contains("[state]\nephemeral = true\n"),
@@ -1618,7 +1623,7 @@ enabled = false
             "{rendered}"
         );
         assert!(
-            rendered.contains("[health]\nlisten_addr = \"[::1]:8080\"\n"),
+            rendered.contains("[rpc]\nindexer_listen_addr = \"[::1]:8230\"\n"),
             "{rendered}"
         );
         let parsed = parse_config(&rendered).expect("parses");

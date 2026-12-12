@@ -19,8 +19,8 @@ pub(crate) mod tiles;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, PeerInfo, Phase, at_tip_behind,
-    eos_within,
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, NodeInfo, PeerInfo, Phase,
+    at_tip_behind, eos_within,
     history::{SeriesKind, SeriesReply, Span},
     metrics::names,
 };
@@ -36,7 +36,9 @@ use crate::{
         updates::CheckForUpdate,
     },
     format::{local_date_short, relative, thousands},
-    health::{HealthInput, ResourceInput, Verdict, checkpoint_at_work, health_verdict},
+    health::{
+        Action, HealthInput, ResourceInput, Verdict, checkpoint_at_work, eos_advice, health_verdict,
+    },
     metrics_history::MetricsHistory,
     node_state::NodeState,
     series::{self, DashSeries, Line, Of, SERIES_INTERVAL, span_of},
@@ -495,14 +497,38 @@ fn with_resource_input<R>(state: AppState, f: impl FnOnce(ResourceInput<'_>) -> 
     })
 }
 
-/// The end-of-support warning: `End of support in 12 days. zebrad 7.0.0 stops working at block
-/// 3,160,000 (about 3 Dec 2026). Update the launcher before then.`
-pub(crate) fn eos_banner_text(version: &str, eos: &EosInfo, date: &str, now: SystemTime) -> String {
+/// The end-of-support warning of a node on `info`'s program: `End of support in 12 days.
+/// zebrad 7.0.0 stops working at block 3,160,000 (about 3 Dec 2026). Update the launcher before
+/// then.` ([`eos_advice`]).
+pub(crate) fn eos_banner_text(
+    info: &NodeInfo,
+    version: &str,
+    eos: &EosInfo,
+    date: &str,
+    now: SystemTime,
+) -> String {
+    let (program, advice, _) = eos_advice(info);
     format!(
-        "End of support {}. zebrad {version} stops working at block {} (about {date}). Update the launcher before then.",
+        "End of support {}. {program} {version} stops working at block {} (about {date}). {advice}",
         relative(eos.estimated_time, now),
         thousands(eos.block_height)
     )
+}
+
+/// What moves the selected node past its end of support: a Zeal update for a bundled zebrad,
+/// Node settings for any other program ([`eos_advice`]).
+#[component]
+fn EosFix() -> impl IntoView {
+    let state = AppState::get();
+    move || match state.node().info.with(|info| eos_advice(info).2) {
+        Action::CheckForUpdates => view! { <CheckForUpdate /> }.into_any(),
+        _ => view! {
+            <button type="button" on:click=move |_| state.tab.set(Tab::NodeSettings)>
+                "Open Node settings"
+            </button>
+        }
+        .into_any(),
+    }
 }
 
 /// The Blocks behind the tip chart's line.
@@ -666,7 +692,13 @@ pub fn Dashboard() -> impl IntoView {
     let eos_text = move || {
         eos.get().map(|(version, eos)| {
             let date = local_date_short(eos.estimated_time);
-            move || eos_banner_text(&version, &eos, &date, state.now.get())
+            move || {
+                let now = state.now.get();
+                state
+                    .node()
+                    .info
+                    .with(|info| eos_banner_text(info, &version, &eos, &date, now))
+            }
         })
     };
     let halted = Memo::new(move |_| {
@@ -682,18 +714,28 @@ pub fn Dashboard() -> impl IntoView {
             <div class="banner banner-warn eos-banner" role="status">
                 <span>{eos_text}</span>
                 <div class="buttons">
-                    <CheckForUpdate />
+                    <EosFix />
                 </div>
             </div>
         </Show>
         <Show when=move || halted.get()>
             <div class="banner banner-error eos-banner" role="alert">
                 <span>
-                    <strong>"This zebrad release is past its end of support. "</strong>
-                    "It refuses to run, and restarting cannot help. A launcher update brings a newer zebrad."
+                    <strong>
+                        {move || {
+                            let program = state.node().info.with(|info| eos_advice(info).0);
+                            format!("This {program} release is past its end of support. ")
+                        }}
+                    </strong>
+                    {move || {
+                        state.node().info.with(|info| match info.program.channel() {
+                            Some(_) => "It refuses to run, and restarting cannot help. A launcher update brings a newer zebrad.",
+                            None => "It refuses to run, and restarting cannot help. Pick a newer release or file in Node settings.",
+                        })
+                    }}
                 </span>
                 <div class="buttons">
-                    <CheckForUpdate />
+                    <EosFix />
                 </div>
             </div>
         </Show>
@@ -827,7 +869,8 @@ mod tests {
     };
 
     use launcher_types::{
-        MetricFamily, MetricKind, MetricSample, MetricsSnapshot, NodeInfo, NodeStats, Status,
+        MetricFamily, MetricKind, MetricSample, MetricsSnapshot, NodeKind, NodeProgram, NodeStats,
+        Status,
     };
 
     use super::*;
@@ -887,9 +930,22 @@ mod tests {
             block_height: 3_160_000,
             estimated_time: now + Duration::from_secs(12 * 86_400 + 3600),
         };
+        let bundled = crate::node_state::placeholder();
         assert_eq!(
-            eos_banner_text("7.0.0", &eos, "3 Dec 2026", now),
+            eos_banner_text(&bundled, "7.0.0", &eos, "3 Dec 2026", now),
             "End of support in 12 days. zebrad 7.0.0 stops working at block 3,160,000 (about 3 Dec 2026). Update the launcher before then."
+        );
+        // M4 review: a Zeal update does not move a release or a picked file on.
+        let zakura = NodeInfo {
+            kind: NodeKind::Zakura,
+            program: NodeProgram::Release {
+                tag: "v1.9.0".into(),
+            },
+            ..bundled
+        };
+        assert_eq!(
+            eos_banner_text(&zakura, "1.9.0", &eos, "3 Dec 2026", now),
+            "End of support in 12 days. zakurad 1.9.0 stops working at block 3,160,000 (about 3 Dec 2026). Pick a newer release or file in Node settings before then."
         );
     }
 

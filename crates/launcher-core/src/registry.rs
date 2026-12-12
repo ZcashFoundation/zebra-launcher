@@ -36,12 +36,12 @@ use std::{
 };
 
 use launcher_types::{
-    ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo,
-    NodeProgram, NodeResources, NodeStats, NodeUpdate, PeerInfo, Phase, PortRole, RpcProblem,
-    Settings, ZebradChannel,
+    ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeKind,
+    NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, PeerInfo, Phase, PortRole,
+    RpcProblem, Settings, ZebradChannel,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinSet,
 };
 use tracing::Instrument;
@@ -50,6 +50,7 @@ use crate::{
     config,
     firstrun::{self, SizeCache},
     gates::NodeGates,
+    impls,
     monitor::{self, Cadence},
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
@@ -60,15 +61,22 @@ use crate::{
     rpc::{RpcClient, RpcError},
     runtime::{self, NodeActors},
     settings::SettingsHandle,
-    supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
+    supervisor::{self, Listener, Note, Refusal, StartOptions, SupervisorConfig, SupervisorError},
     updates::EosStats,
 };
+#[cfg(target_os = "linux")]
+use {
+    crate::releases::{InUse, ReleasesHandle},
+    launcher_types::ExitClass::EosHalt,
+};
 
-/// Whether another program holds a node's port: `(role, port)`.
-pub type PortProbe = Arc<dyn Fn(PortRole, u16) -> bool + Send + Sync>;
+/// Why a node cannot have a port, `(role, port)`, if it cannot: another program holds it, or the
+/// system refuses it.
+pub type PortProbe = Arc<dyn Fn(PortRole, u16) -> Option<Refusal> + Send + Sync>;
 
-/// The bundled zebrad to run for a channel.
-pub type ZebradResolver = Arc<dyn Fn(ZebradChannel) -> PathBuf + Send + Sync>;
+/// The binary a node's program runs, resolved at every start ([`NodeHandle::start`]), or why
+/// there is none.
+pub type ProgramResolver = Arc<dyn Fn(&NodeSpec) -> io::Result<PathBuf> + Send + Sync>;
 
 /// A last word on each node's supervisor configuration before it starts: the
 /// app sets the stdin-close mode, tests a fake zebrad's mode and fast timings.
@@ -88,10 +96,8 @@ pub const FOLDER_READ_LIMIT: Duration = Duration::from_secs(10);
 pub struct RegistryConfig {
     /// The launcher's directories.
     pub paths: Paths,
-    /// The stable bundled zebrad, for callers using [`RegistryConfig::new`].
-    pub zebrad: PathBuf,
-    /// The bundled zebrad for each channel, when the caller resolves them all.
-    resolver: Option<ZebradResolver>,
+    /// The binary each node runs, resolved at every start.
+    resolver: ProgramResolver,
     /// Applied to every node's supervisor configuration.
     pub customize: Option<Customize>,
     /// How often each node's RPC monitor polls each of its tiers.
@@ -106,7 +112,8 @@ pub struct RegistryConfig {
     /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
     /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
     pub recorder: Option<RecorderSender>,
-    /// Whether another program holds a port, for a new node's ports.
+    /// Whether another program holds a port, or the system refuses it, for the ports a node is
+    /// given or changed to.
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
     pub sizes: Arc<SizeCache>,
@@ -114,82 +121,101 @@ pub struct RegistryConfig {
     pub resolve_links: LinkResolver,
     /// How long the data folder checks wait for the folders they resolve.
     pub folder_read_limit: Duration,
+    /// Downloads and verifies the releases the nodes run; with none, a release does not start
+    /// (tests). Linux only.
+    #[cfg(target_os = "linux")]
+    pub releases: Option<ReleasesHandle>,
 }
 
 impl RegistryConfig {
-    /// The single-stable-path configuration: zebrad's polling intervals, a
-    /// hub of its own that reads this platform's trees every
+    /// Every node runs `zebrad`, whatever its program, with zebrad's polling
+    /// intervals, a hub of its own that reads this platform's trees every
     /// [`resources::INTERVAL`], a port counts as in use when binding it fails
-    /// ([`port_in_use`]), and folders are resolved with [`firstrun::resolve`]
-    /// within [`FOLDER_READ_LIMIT`]. Use [`Self::with_resolver`] to run beta
-    /// or nightly nodes.
+    /// ([`port_refusal`]), and folders are resolved with [`firstrun::resolve`]
+    /// within [`FOLDER_READ_LIMIT`]. [`Self::with_resolver`] resolves each
+    /// node's program.
     pub fn new(paths: Paths, zebrad: impl Into<PathBuf>) -> Self {
+        let zebrad = zebrad.into();
+        Self::with_resolver(paths, move |_| Ok(zebrad.clone()))
+    }
+
+    /// The defaults of [`Self::new`], with each node's binary resolved from
+    /// its spec by `resolver` at every start ([`resolve_program`] for the
+    /// app's rules).
+    pub fn with_resolver(
+        paths: Paths,
+        resolver: impl Fn(&NodeSpec) -> io::Result<PathBuf> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             paths,
-            zebrad: zebrad.into(),
-            resolver: None,
+            resolver: Arc::new(resolver),
             customize: None,
             monitor_cadence: Cadence::default(),
             metrics_interval: launcher_types::metrics::METRICS_INTERVAL,
             resource_interval: resources::INTERVAL,
             reader: resources::platform_reader(),
             recorder: None,
-            port_in_use: Arc::new(port_in_use),
+            port_in_use: Arc::new(port_refusal),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
             folder_read_limit: FOLDER_READ_LIMIT,
+            #[cfg(target_os = "linux")]
+            releases: None,
         }
-    }
-
-    /// The defaults of [`Self::new`], with the bundled zebrad for each channel
-    /// selected by `resolver` when a node's supervisor is configured.
-    pub fn with_resolver(
-        paths: Paths,
-        resolver: impl Fn(ZebradChannel) -> PathBuf + Send + Sync + 'static,
-    ) -> Self {
-        let mut config = Self::new(paths, PathBuf::new());
-        config.resolver = Some(Arc::new(resolver));
-        config
-    }
-
-    /// The zebrad binary for `program`. The legacy constructor has only a
-    /// stable binary and refuses to substitute it for another channel.
-    pub fn zebrad_for(&self, program: &NodeProgram) -> io::Result<PathBuf> {
-        let channel = program.channel();
-        if let Some(resolver) = &self.resolver {
-            return Ok(resolver(channel));
-        }
-        if channel == ZebradChannel::Stable {
-            return Ok(self.zebrad.clone());
-        }
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "no bundled zebrad path was configured for the {} channel",
-                channel.as_str()
-            ),
-        ))
     }
 }
 
+/// The binary `spec`'s program runs: the bundled zebrad of its channel, which
+/// `bundled` finds, or a picked file as it is. A release comes from
+/// [`RegistryConfig::releases`] (Linux only), so here it fails the start with the reason.
+pub fn resolve_program(
+    spec: &NodeSpec,
+    bundled: impl Fn(ZebradChannel) -> PathBuf,
+) -> io::Result<PathBuf> {
+    match (&spec.program, spec.program.channel()) {
+        (_, Some(channel)) => Ok(bundled(channel)),
+        (NodeProgram::File { path }, None) => Ok(PathBuf::from(path)),
+        (_, None) => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("release not downloaded: {}", NodeError::ProgramNotOffered),
+        )),
+    }
+}
+
+/// Refuses a picked file that [`impls::check_program`] does not accept for a node of `kind`,
+/// with its sentence. It runs before the add or update reaches the registry actor, which goes
+/// on meanwhile.
+async fn check_picked(kind: NodeKind, program: &NodeProgram) -> Result<(), NodeError> {
+    let NodeProgram::File { path } = program else {
+        return Ok(());
+    };
+    impls::check_program(kind, PathBuf::from(path), impls::VERSION_LIMIT)
+        .await
+        .map(drop)
+        .map_err(NodeError::ProgramRefused)
+}
+
 /// Where zebrad listens on `port` for `role`, for a check that binds it:
-/// every address for P2P, loopback for the rest.
+/// every address for P2P and QUIC, loopback for the rest.
 pub fn listen_addr(role: PortRole, port: u16) -> SocketAddr {
     let ip = match role {
-        PortRole::P2p => Ipv4Addr::UNSPECIFIED,
+        PortRole::P2p | PortRole::Quic => Ipv4Addr::UNSPECIFIED,
         _ => Ipv4Addr::LOCALHOST,
     };
     SocketAddr::from((ip, port))
 }
 
-/// Whether another program holds `port`: binding [`listen_addr`] fails with
-/// `AddrInUse` ([`supervisor::addr_in_use`], which never listens).
-pub fn port_in_use(role: PortRole, port: u16) -> bool {
-    supervisor::addr_in_use(listen_addr(role, port))
+/// Whether another program holds `port`, or the system keeps it from the
+/// node: binding [`listen_addr`] fails as the node's own would
+/// ([`supervisor::refusal`], which never listens and probes P2P on `[::]` too).
+pub fn port_refusal(role: PortRole, port: u16) -> Option<Refusal> {
+    let addr = listen_addr(role, port);
+    supervisor::refusal(&Listener { role, addr })
 }
 
-/// The addresses a node's supervisor checks before every start.
-fn listeners(spec: &NodeSpec) -> Vec<Listener> {
+/// The addresses zebrad listens on with `spec`'s ports: those a spawn checks and its run
+/// records ([`runtime`]).
+pub(crate) fn listeners(spec: &NodeSpec) -> Vec<Listener> {
     spec.ports
         .iter()
         .map(|port| Listener {
@@ -206,10 +232,10 @@ pub struct NodeSummary {
     pub phase: Phase,
 }
 
-/// The nodes' phases as one, for the updater, which stops and restarts them
-/// together: `Failed { EosHalt }` when a node halted at its end of support
-/// (they all run the bundled zebrad), else `Running` while any node runs or
-/// will without the user ([`Phase::is_active`]), else `Stopped`.
+/// The phases of the nodes that run a bundled zebrad as one, for the updater,
+/// which replaces that zebrad: `Failed { EosHalt }` when a node halted at its
+/// end of support, else `Running` while any node runs or will without the user
+/// ([`Phase::is_active`]), else `Stopped`.
 pub fn herd_phase<'a>(phases: impl IntoIterator<Item = &'a Phase>) -> Phase {
     let mut active = false;
     for phase in phases {
@@ -304,6 +330,21 @@ pub struct NodeHandle {
     pub log_counts: watch::Receiver<LogCounts>,
     /// Keeps the node's starts, data changes and config writes apart.
     pub gates: NodeGates,
+    /// Resolves the node's program at every start.
+    resolver: Resolver,
+    /// [`RegistryConfig::releases`].
+    #[cfg(target_os = "linux")]
+    releases: Option<ReleasesHandle>,
+}
+
+/// [`RegistryConfig`]'s program resolver, as a node's handle keeps it.
+#[derive(Clone)]
+struct Resolver(ProgramResolver);
+
+impl std::fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Resolver")
+    }
 }
 
 /// Why a node did not start.
@@ -358,8 +399,10 @@ impl NodeHandle {
 
     /// Starts the node the way every start does: not before the first run is
     /// done ([`firstrun::start_allowed`]) and not while its data is being
-    /// changed, holding a start permit until zebrad accepted its
-    /// configuration.
+    /// changed, holding a start permit until zebrad's RPC answered, or at most
+    /// [`supervisor::START_REPLY_WAIT`], after [`Self::prepare`]. A stop sent meanwhile ends
+    /// the start, which then returns `Ok` ([`unless_cancelled`]), also while its release is
+    /// still downloading: the permit goes with it.
     pub async fn start(
         &self,
         settings: &Settings,
@@ -367,8 +410,133 @@ impl NodeHandle {
     ) -> Result<(), StartError> {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
-        self.supervisor.start_with(options).await?;
-        Ok(())
+        let seen = *self.supervisor.stops().borrow();
+        if !self.prepare(seen, false).await? {
+            return Ok(());
+        }
+        let options = StartOptions {
+            stops_seen: Some(seen),
+            ..options
+        };
+        unless_cancelled(self.supervisor.start_with(options).await)
+    }
+
+    /// What every start does first, refused while a config apply holds the node's config
+    /// permit: it resolves the node's program, which its supervisor runs from its next spawn
+    /// on, crash restarts included ([`Self::set_program`], `keep` as there). False when a stop
+    /// was sent first, after the `seen` ones ([`supervisor::SupervisorHandle::stops`]): the
+    /// start ends, and a download goes on without it. The managed keys of `zebrad.toml` are
+    /// written again right before each spawn ([`runtime::spawn`]), which skips them while the
+    /// permit is held, so it is not held here.
+    /// The status names a release it downloads first ([`Status::downloading`]).
+    async fn prepare(&self, seen: u64, keep: bool) -> Result<bool, StartError> {
+        drop(
+            self.gates
+                .try_config_permit()
+                .map_err(StartError::Refused)?,
+        );
+        let downloading = self.downloading();
+        if downloading.is_some() {
+            self.supervisor.set_downloading(downloading.clone()).await?;
+        }
+        let mut stops = self.supervisor.stops();
+        let prepared = tokio::select! {
+            set = self.set_program(keep) => set.map(|()| true),
+            Ok(_) = stops.wait_for(|stops| *stops != seen) => Ok(false),
+        };
+        if downloading.is_some() {
+            self.supervisor.set_downloading(None).await?;
+        }
+        prepared
+    }
+
+    /// The node's release, when it is not kept yet: a start downloads it first.
+    #[cfg(target_os = "linux")]
+    fn downloading(&self) -> Option<String> {
+        let spec = self.spec.borrow();
+        let (NodeProgram::Release { tag }, Some(releases)) = (&spec.program, &self.releases) else {
+            return None;
+        };
+        releases
+            .cached(spec.kind, tag)
+            .is_none()
+            .then(|| tag.clone())
+    }
+
+    /// Off Linux no release is downloaded.
+    #[cfg(not(target_os = "linux"))]
+    fn downloading(&self) -> Option<String> {
+        None
+    }
+
+    /// Resolves the node's program and gives it to its supervisor, which runs it from its next
+    /// spawn on, crash restarts included: a release is downloaded first unless it is kept
+    /// ([`Self::release`]). A program that does not resolve is given as its reason, which fails
+    /// the next spawn as `SpawnFailed`, unless `keep`: then the supervisor keeps the program it
+    /// has and the reason is the error, so a restart or an update does not cost a running node
+    /// its program. A start's call and an update's may run at once, so one that resolved an
+    /// older spec can send after the other: it then resolves and sends again, until the spec it
+    /// sent for is still the node's.
+    async fn set_program(&self, keep: bool) -> Result<(), StartError> {
+        loop {
+            let spec = self.spec();
+            let binary = match self.release(&spec).await {
+                Some(binary) => binary,
+                None => {
+                    let resolver = self.resolver.0.clone();
+                    let resolved = spec.clone();
+                    blocking(move || Ok(resolver(&resolved).map_err(|err| err.to_string())))
+                        .await
+                        .map_err(SupervisorError::Spawn)?
+                }
+            };
+            let unresolved = match binary.map(|binary| (binary, spec.program.clone())) {
+                Err(why) if keep => Some(why),
+                program => {
+                    self.supervisor.set_command(program).await?;
+                    None
+                }
+            };
+            if *self.spec.borrow() == spec {
+                return match unresolved {
+                    None => Ok(()),
+                    Some(why) => {
+                        let why = io::Error::new(io::ErrorKind::NotFound, why);
+                        Err(SupervisorError::Spawn(why).into())
+                    }
+                };
+            }
+        }
+    }
+
+    /// The program of `spec`'s release, downloaded and verified first unless it is kept, or why
+    /// it does not run. The supervisor checks it against its `verified.json` before each spawn.
+    /// `None` for another program, or without [`RegistryConfig::releases`]: the resolver's.
+    #[cfg(target_os = "linux")]
+    async fn release(&self, spec: &NodeSpec) -> Option<Result<PathBuf, String>> {
+        let (NodeProgram::Release { tag }, Some(releases)) = (&spec.program, &self.releases) else {
+            return None;
+        };
+        let fetched = releases.fetch(spec.kind, tag).await;
+        Some(fetched.map_err(|err| format!("release not downloaded: {err}")))
+    }
+
+    /// Off Linux no release runs: [`resolve_program`] says why.
+    #[cfg(not(target_os = "linux"))]
+    async fn release(&self, _: &NodeSpec) -> Option<Result<PathBuf, String>> {
+        None
+    }
+
+    /// Before a config apply restarts the node, which goes through its supervisor and not
+    /// [`Self::start`]: while it runs, gives the supervisor the node's program, so the restart
+    /// runs the one saved since it started, a release downloaded first. One that cannot be had
+    /// is the error, and the supervisor keeps the program it runs. The caller holds the node's
+    /// start permit.
+    pub async fn program_for_restart(&self) -> Result<(), StartError> {
+        if !self.supervisor.status().phase.is_active() {
+            return Ok(());
+        }
+        self.set_program(true).await
     }
 
     /// zebrad runs or will without the user: its phase is active
@@ -390,12 +558,30 @@ impl NodeHandle {
     }
 
     /// Stops the node, then starts it again, under the same rules as
-    /// [`NodeHandle::start`].
+    /// [`NodeHandle::start`]: a stop sent meanwhile, also while the restart stops the node,
+    /// ends it there.
     pub async fn restart(&self, settings: &Settings) -> Result<(), StartError> {
         firstrun::start_allowed(settings).map_err(StartError::Refused)?;
         let _permit = self.gates.start_permit().map_err(StartError::Refused)?;
-        self.supervisor.restart().await?;
-        Ok(())
+        // A program that does not resolve fails the restart before it stops the node.
+        let seen = *self.supervisor.stops().borrow();
+        if !self.prepare(seen, true).await? {
+            return Ok(());
+        }
+        let options = StartOptions {
+            stops_seen: Some(seen),
+            ..StartOptions::default()
+        };
+        unless_cancelled(self.supervisor.restart_with(options).await)
+    }
+}
+
+/// A start that a later stop cancelled ([`SupervisorError::Cancelled`]) did not fail: the stop
+/// is the last command, and the status shows it.
+fn unless_cancelled(started: Result<(), SupervisorError>) -> Result<(), StartError> {
+    match started {
+        Err(SupervisorError::Cancelled) => Ok(()),
+        started => Ok(started?),
     }
 }
 
@@ -470,7 +656,8 @@ enum Event {
 struct Runtime {
     handle: NodeHandle,
     spec: watch::Sender<NodeSpec>,
-    listeners: watch::Sender<Vec<Listener>>,
+    /// The ports of the node's newest spawn ([`NodeActors::launched`]).
+    launched: watch::Receiver<Vec<NodePort>>,
     /// A removal is under way.
     removing: bool,
 }
@@ -549,7 +736,8 @@ impl LinkCheck {
         }
     }
 
-    /// Checks `node` against `others` with every folder resolved, in a
+    /// Checks `node` against `others` with every folder resolved, and a Zakura
+    /// node's chain state ([`nodes::check_zakura_state`]), in a
     /// blocking task. A folder that does not answer within the limit (another
     /// node's, on a network mount that dropped) refuses the chosen folder,
     /// naming the one that did not answer: the caller's permits and
@@ -568,7 +756,11 @@ impl LinkCheck {
                 reading_tx.send_replace(path.to_path_buf());
                 resolve(path)
             };
-            Ok(nodes::check_data_dir_with(&node, &others, &paths, &read))
+            let checked = nodes::check_data_dir_with(&node, &others, &paths, &read);
+            Ok(checked.and_then(|()| {
+                reading_tx.send_replace(node.state_dir(&paths));
+                nodes::check_zakura_state(&node, &paths)
+            }))
         });
         match tokio::time::timeout(self.limit, check).await {
             Ok(checked) => checked.map_err(|err| NodeError::Failed(err.to_string()))?,
@@ -588,8 +780,13 @@ impl LinkCheck {
 /// started here ([`RegistryHandle::hub`]), and spawns its zebrad from the one spawner
 /// thread started here ([`RegistryHandle::spawner`]).
 ///
-/// Before a node's runtime starts, a configuration change that a launcher
-/// exit interrupted is rolled back ([`config::recover`]) and the managed keys
+/// A node saved without a port its kind listens on gets a free one first
+/// ([`nodes::add_missing_ports`], probed with [`RegistryConfig::port_in_use`]),
+/// and while the first run is not done, the first node whose ports another
+/// program holds gets free ones ([`nodes::free_first_ports`]); the list is
+/// saved once with them. Before a node's runtime starts, a
+/// configuration change that a launcher exit interrupted is rolled back
+/// ([`config::recover`]) and the managed keys
 /// of its `zebrad.toml` are brought up to date ([`config::ensure`]); a
 /// failure of either is logged, not fatal, as zebrad reports a broken file
 /// and the editor can fix it. No node is started. What cut-short deletions
@@ -621,12 +818,29 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes_tx: watch::channel(Arc::new(Vec::new())).0,
         summaries_tx: watch::channel(Vec::new()).0,
     };
-    for spec in actor.settings.nodes() {
+    let mut specs = actor.settings.nodes();
+    let refusal = actor.config.port_in_use.clone();
+    let probe = |role, port| refusal(role, port).is_some();
+    let mut added = nodes::add_missing_ports(&mut specs, &probe);
+    if !actor.settings.current().first_run_done {
+        added |= nodes::free_first_ports(&mut specs, &probe);
+    }
+    for spec in specs {
         runtime::prepare_files(&actor.config.paths, &spec);
         let runtime = actor.new_runtime(spec)?;
         actor.nodes.push(runtime);
     }
     actor.publish();
+    // Every release in use is fetched in the background, so a start does not wait for it.
+    #[cfg(target_os = "linux")]
+    if let Some(releases) = actor.config.releases.clone() {
+        let in_use = actor.in_use();
+        tokio::spawn(async move {
+            for (kind, tag) in in_use {
+                let _ = releases.fetch(kind, &tag).await;
+            }
+        });
+    }
     sweep_trash(&actor.config.paths, &actor.nodes);
     let handle = RegistryHandle {
         cmd: cmd_tx,
@@ -639,7 +853,7 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         recorder: actor.config.recorder.clone(),
         log_generation: Arc::new(watch::Sender::new(0)),
     };
-    tokio::spawn(actor.run());
+    tokio::spawn(actor.run(added));
     Ok(handle)
 }
 
@@ -806,18 +1020,31 @@ impl RegistryHandle {
     /// choosing, that Zeal can write there ([`firstrun::check_chosen_dir`]):
     /// its folder is created with a minimal `zebrad.toml`, and it is saved to
     /// the node list. The chosen folder is checked in a task, so one on a
-    /// mount that hangs holds up only this add.
+    /// mount that hangs holds up only this add, and a picked program is run
+    /// first ([`check_picked`]).
     pub async fn add(&self, draft: NodeDraft) -> Result<NodeInfo, NodeError> {
+        check_picked(draft.kind, &draft.program).await?;
         self.ask(|reply| Cmd::Add { draft, reply }).await
     }
 
-    /// Changes a node ([`nodes::plan_update`]). A new network moves its ports
-    /// and rewrites the managed keys of its `zebrad.toml` right away, only
-    /// while the node is stopped or failed and no configuration change is
-    /// being applied; it takes effect on the node's next start, a new stop
-    /// grace period on the next launch. While the first run is not done, a
+    /// Changes a node ([`nodes::plan_update`], probed with
+    /// [`RegistryConfig::port_in_use`], but for the ports its zebrad holds while it runs, its
+    /// newest spawn's, so an edit can be undone before the restart). A new network moves its ports and
+    /// rewrites the managed keys of its `zebrad.toml` right away, only while
+    /// the node is stopped or failed and nothing starts it; new ports rewrite them
+    /// right away then too, and otherwise at the node's next spawn, a crash restart's
+    /// included, which checks and records the ports it writes. Both take effect on
+    /// the node's next start, a new stop grace period on the next launch. A new
+    /// program, a picked one run first ([`check_picked`]), is the supervisor's
+    /// at once and runs from the next spawn, a crash restart too; a release from
+    /// the next start, which downloads it.
+    /// While the first run is not done, a
     /// node in the launcher's directories also takes its new network's id.
     pub async fn update(&self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
+        let spec = self.node(id)?.spec();
+        if let Some(program) = update.program.as_ref().filter(|p| **p != spec.program) {
+            check_picked(spec.kind, program).await?;
+        }
         let id = id.clone();
         self.ask(|reply| Cmd::Update { id, update, reply }).await
     }
@@ -1010,12 +1237,17 @@ impl RegistryHandle {
         }
     }
 
-    /// The nodes' status as the updater follows it: [`herd_phase`] of their
-    /// phases, kept up to date by a task until the receiver or the registry
-    /// is gone.
+    /// The nodes' status as the updater follows it: [`herd_phase`] of the
+    /// phases of the nodes on a bundled program, kept up to date by a task
+    /// until the receiver or the registry is gone.
     pub fn watch_herd(&self) -> watch::Receiver<launcher_types::Status> {
         let fold = |summaries: &[NodeSummary]| launcher_types::Status {
-            phase: herd_phase(summaries.iter().map(|summary| &summary.phase)),
+            phase: herd_phase(
+                summaries
+                    .iter()
+                    .filter(|summary| summary.info.program.channel().is_some())
+                    .map(|summary| &summary.phase),
+            ),
             ..launcher_types::Status::default()
         };
         let mut summaries = self.summaries.clone();
@@ -1040,13 +1272,14 @@ impl RegistryHandle {
     }
 
     /// The statistics the updater reads the end of support from: those of
-    /// the zebrad node on Mainnet, the only network with one, whose end of
-    /// support comes first, among the nodes that report statistics (a node
-    /// reports none while it is not running); `Mainnet(None)` while no such
-    /// node does, and [`EosStats::NoMainnetNode`] while no zebrad node is on
-    /// Mainnet. Kept up to date by a task, which follows the node list too,
-    /// until the receiver or the registry is gone; the receiver hears of a
-    /// change of the value only.
+    /// the nodes on Mainnet, the only network with one, that run a bundled
+    /// zebrad, which an update replaces, whose end of support comes first,
+    /// among the nodes that report statistics (a node reports none while it
+    /// is not running); `Mainnet(None)` while no such node does, and
+    /// [`EosStats::NoMainnetNode`] while no such node is on Mainnet. Kept up
+    /// to date by a task, which follows the node list too, until the receiver
+    /// or the registry is gone; the receiver hears of a change of the value
+    /// only.
     pub fn eos_stats(&self) -> watch::Receiver<EosStats> {
         let registry = self.clone();
         // Until the task looked: nothing heard, which clears nothing.
@@ -1067,7 +1300,7 @@ impl RegistryHandle {
                     .iter()
                     .filter(|node| {
                         let spec = node.spec();
-                        spec.kind == launcher_types::NodeKind::Zebrad
+                        spec.program.channel().is_some()
                             && spec.network == launcher_types::Network::Mainnet
                     })
                     .map(|node| node.stats.clone())
@@ -1195,7 +1428,14 @@ struct Actor {
 }
 
 impl Actor {
-    async fn run(mut self) {
+    /// The actor's loop, after saving the list first when `ports_added` ([`spawn`]).
+    async fn run(mut self, ports_added: bool) {
+        if ports_added {
+            match self.save(self.specs()).await {
+                Ok(()) => tracing::info!("saved the ports given to the nodes as Zeal opened"),
+                Err(err) => tracing::warn!(%err, "could not save the ports given to the nodes"),
+            }
+        }
         loop {
             tokio::select! {
                 cmd = self.cmd_rx.recv() => match cmd {
@@ -1215,9 +1455,10 @@ impl Actor {
     /// spawner), monitor and poller, its track on the hub, and its gates.
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
         let paths = spec.paths(&self.config.paths);
-        let (listeners_tx, listeners_rx) = watch::channel(listeners(&spec));
         // Made first: the hub names the node from it, so a rename reaches its lines.
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
+        // Shared by the gates and the runtime's rewrite of the managed keys at each spawn.
+        let config_writer = Arc::new(Semaphore::new(1));
         let NodeActors {
             supervisor,
             stats,
@@ -1228,21 +1469,33 @@ impl Actor {
             metrics,
             resources,
             ended,
+            launched,
         } = runtime::spawn(
             &self.config,
             &self.hub,
             &self.spawner,
             spec_rx.clone(),
-            listeners_rx,
+            config_writer.clone(),
         )?;
-        // Phase changes reach the summaries through the actor.
+        // Phase changes reach the summaries through the actor. A run of a release that halts
+        // at its end of support retires the release.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();
+        #[cfg(target_os = "linux")]
+        let (releases, kind) = (self.config.releases.clone(), spec.kind);
         tokio::spawn(async move {
             let mut last = status.borrow_and_update().phase.clone();
             while status.changed().await.is_ok() {
                 let phase = status.borrow_and_update().phase.clone();
                 if phase != last {
+                    #[cfg(target_os = "linux")]
+                    if let (Some(releases), Phase::Failed { class: EosHalt }) = (&releases, &phase)
+                    {
+                        let program = status.borrow().program.clone();
+                        if let Some(NodeProgram::Release { tag }) = program {
+                            releases.retire(kind, &tag).await;
+                        }
+                    }
                     last = phase;
                     if events.send(Event::Phase).await.is_err() {
                         return;
@@ -1258,7 +1511,10 @@ impl Actor {
                 serial,
                 spec: spec_rx,
                 launcher: self.config.paths.clone(),
-                gates: NodeGates::new(supervisor.watch_status()),
+                gates: NodeGates::new(supervisor.watch_status(), config_writer),
+                resolver: Resolver(self.config.resolver.clone()),
+                #[cfg(target_os = "linux")]
+                releases: self.config.releases.clone(),
                 log_counts: supervisor.watch_log_counts(),
                 paths,
                 supervisor,
@@ -1272,7 +1528,7 @@ impl Actor {
                 ended,
             },
             spec: spec_tx,
-            listeners: listeners_tx,
+            launched,
             removing: false,
         })
     }
@@ -1332,6 +1588,40 @@ impl Actor {
             }
             changed
         });
+        #[cfg(target_os = "linux")]
+        if let Some(releases) = &self.config.releases {
+            releases.set_in_use(self.in_use());
+        }
+    }
+
+    /// The releases the nodes run or are to run: each node's program, and its run's until the
+    /// run ended.
+    #[cfg(target_os = "linux")]
+    fn in_use(&self) -> InUse {
+        let mut in_use = InUse::new();
+        for runtime in &self.nodes {
+            let (spec, status) = (runtime.spec.borrow(), runtime.handle.supervisor.status());
+            let running = (!status.phase.is_settled()).then_some(status.program);
+            for program in [Some(spec.program.clone()), running.flatten()] {
+                if let Some(NodeProgram::Release { tag }) = program {
+                    in_use.insert((spec.kind, tag));
+                }
+            }
+        }
+        in_use
+    }
+
+    /// `err`, a refused port named for what keeps the node from it: the system, rather than
+    /// another program.
+    fn port_cause(&self, err: NodeError) -> NodeError {
+        match err {
+            NodeError::PortInUse { role, port }
+                if (self.config.port_in_use)(role, port) == Some(Refusal::Denied) =>
+            {
+                NodeError::PortDenied { role, port }
+            }
+            err => err,
+        }
     }
 
     async fn save(&self, specs: Vec<NodeSpec>) -> Result<(), NodeError> {
@@ -1425,8 +1715,9 @@ impl Actor {
         let in_use = self.config.port_in_use.clone();
         let others = self.planned();
         let planned = nodes::plan_new_node(&draft, &others, &self.config.paths, &|role, port| {
-            in_use(role, port)
-        });
+            in_use(role, port).is_some()
+        })
+        .map_err(|err| self.port_cause(err));
         let spec = match planned.and_then(|spec| self.check_not_deleting(&spec).map(|()| spec)) {
             Ok(spec) => spec,
             Err(err) => {
@@ -1537,43 +1828,56 @@ impl Actor {
             .filter(|spec| &spec.id != id)
             .collect();
         let rename = !self.settings.current().first_run_done;
-        let next = nodes::plan_update(&current, &update, &others, rename)?;
+        // The ports the node's own zebrad may hold, which an earlier edit took out of its spec:
+        // its newest spawn's, until it is stopped or failed.
+        let own: Vec<u16> = if runtime.handle.supervisor.status().phase.is_settled() {
+            Vec::new()
+        } else {
+            runtime
+                .launched
+                .borrow()
+                .iter()
+                .map(|port| port.port)
+                .collect()
+        };
+        let in_use = &*self.config.port_in_use;
+        let probe =
+            |role: PortRole, port: u16| !own.contains(&port) && in_use(role, port).is_some();
+        let next = nodes::plan_update(&current, &update, &others, rename, &probe)
+            .map_err(|err| self.port_cause(err))?;
         if next == current {
             return Ok(runtime.handle.info());
         }
-        // A running zebrad keeps the network it started on, so the node moves
-        // only while it is stopped or failed, as for a new data folder, and
-        // no start begins until the move is saved.
-        let _data = if next.network != current.network {
-            let permit = runtime
-                .handle
-                .gates
-                .data_change_permit()
-                .map_err(NodeError::Failed)?;
+        let new_keys =
+            next.managed_keys(&self.config.paths) != current.managed_keys(&self.config.paths);
+        // The managed keys are written now only while no spawn can begin: zebrad stopped or
+        // failed, with every start permit held until the change is saved, as for a new data
+        // folder. A running zebrad keeps the network it started on, so a new network waits for
+        // that. New ports on a node that runs or starts are written by its next spawn, which
+        // checks and records the ports it writes: a spawn meanwhile cannot pair this file with
+        // the ports of the spec before it ([`runtime::spawn`]).
+        let gates = &runtime.handle.gates;
+        let data = if next.network != current.network {
+            Some(gates.data_change_permit().map_err(NodeError::Failed)?)
+        } else if new_keys {
+            gates.data_change_permit().ok()
+        } else {
+            None
+        };
+        // Under the node's config permit, so no apply interleaves.
+        let config_permit = if new_keys && data.is_some() {
+            let permit = gates.try_config_permit().map_err(NodeError::Failed)?;
+            let files = next.paths(&self.config.paths);
+            let keys = next.managed_keys(&self.config.paths);
+            blocking(move || config::ensure(&files, &keys).map_err(io::Error::other))
+                .await
+                .map_err(|err| {
+                    NodeError::Failed(format!("zebrad.toml could not be updated: {err}"))
+                })?;
             Some(permit)
         } else {
             None
         };
-        // A new network changes the managed keys: written now, under the
-        // node's config permit, so no apply interleaves.
-        let config_permit =
-            if next.managed_keys(&self.config.paths) != current.managed_keys(&self.config.paths) {
-                let permit = runtime
-                    .handle
-                    .gates
-                    .try_config_permit()
-                    .map_err(NodeError::Failed)?;
-                let files = next.paths(&self.config.paths);
-                let keys = next.managed_keys(&self.config.paths);
-                blocking(move || config::ensure(&files, &keys).map_err(io::Error::other))
-                    .await
-                    .map_err(|err| {
-                        NodeError::Failed(format!("zebrad.toml could not be updated: {err}"))
-                    })?;
-                Some(permit)
-            } else {
-                None
-            };
         let mut specs = self.specs();
         specs[index] = next.clone();
         if let Err(err) = self.save(specs).await {
@@ -1583,7 +1887,6 @@ impl Actor {
             return Err(err);
         }
         let runtime = &mut self.nodes[index];
-        runtime.listeners.send_replace(listeners(&next));
         runtime.spec.send_replace(next.clone());
         if next.id != current.id {
             // The first run gave the node its network's id: a new handle.
@@ -1592,6 +1895,13 @@ impl Actor {
             self.next_serial += 1;
             // About the node, under the id its log is found by now.
             tracing::info!(node = %next.id, from = %current.id, "the first node takes its network's id");
+        }
+        // A release is downloaded and given to the supervisor by the node's next start.
+        if next.program != current.program
+            && !matches!(next.program, NodeProgram::Release { .. })
+            && let Err(err) = self.nodes[index].handle.set_program(true).await
+        {
+            tracing::warn!(node = %next.id, %err, "the new program waits for the next start");
         }
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, "changed a node");

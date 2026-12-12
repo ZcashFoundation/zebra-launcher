@@ -16,8 +16,8 @@ kept as the historical design record; where the two differ, this file describes 
 +-------------------------------- Zeal (one process) --------------------------------+
 |                                                                                    |
 |  ui/  Leptos CSR (wasm) --- invoke / Channel<Vec<LogLine>> ---> src-tauri/         |
-|   |   Dashboard, Logs, Grafana, Configure, Docs, Settings            commands,     |
-|   |                                                              tray, updater,    |
+|   |   Dashboard, Logs, Grafana, Configure, Docs, Node settings,      commands,     |
+|   |   Settings                                                   tray, updater,    |
 |   +-- <iframe> Grafana or local Docs assets (sandboxed, no IPC)      exit          |
 |                                                                      v             |
 |  crates/launcher-core  (no Tauri)                                                  |
@@ -115,8 +115,9 @@ files are brought up to date and its actors started in
   log directory). Every node added later has a folder of its own, `<data>/nodes/<id>`
   (`NodeLayout::Folder`), with its `zebrad.toml` (and its `.bak` and `.pending`), pid file,
   `rpc/` cookie, `zebrad.log` and, unless another data folder is chosen, `state/`.
-- **Adding** (`plan_new_node`): at most eight nodes (`MAX_NODES`); zebrad only for now
-  (`NodeKind::addable`), running the bundled zebrad; a name no other node has; an id no
+- **Adding** (`plan_new_node`): at most eight nodes (`MAX_NODES`); zebrad or Zakura,
+  running a program of its kind (a bundled zebrad channel, or a picked file that
+  `RegistryHandle::add` checks first); a name no other node has; an id no
   other node has and that no removed node's kept folder uses (the backend picks the first
   free one, `zebrad-testnet`, `zebrad-mainnet-2`, when the draft leaves it out); ports no
   other node has and no other program holds (assigned from the kind's defaults with
@@ -178,14 +179,15 @@ files are brought up to date and its actors started in
   the runtime restores the backup. `reset_config` gives a `kept` node its own folder: the
   new file has no value of the user's, and the spec is saved as `own`.
 - **Ports at every start.** The supervisor tries binding each of the node's addresses
-  (P2P on `0.0.0.0`, RPC and metrics on loopback) before it spawns zebrad: one that
-  another program holds fails the start as `PortInUse`, naming the port, before zebrad
-  runs; zebrad's own report of a port in use stays the backstop. The probe
-  (`supervisor::addr_in_use`, also behind the ports a new node gets) binds a socket
-  without listening on it, so Zeal itself never listens on a non-loopback address and
-  the firewall prompt stays zebrad's. The addresses come from a watch, so a network
-  change needs no new supervisor (a new one would restart the log's sequence numbers,
-  which the UI merges by).
+  (P2P on `0.0.0.0` and `[::]`, QUIC over UDP, RPC, metrics and health on loopback)
+  before it spawns zebrad: one that another program holds fails the start as
+  `PortInUse`, naming the port, before zebrad runs; zebrad's own report of a port in use
+  stays the backstop. The probe (`supervisor::refusal`, also behind the ports a node is
+  given or changed to) binds a socket without listening on it, so Zeal itself never
+  listens on a non-loopback address and the firewall prompt stays zebrad's. The addresses
+  are read from the node's spec before each spawn, so a network or port change needs no
+  new supervisor (a new one would restart the log's sequence numbers, which the UI merges
+  by).
 - **Launcher lines** go to the node they are about: an event with a `node` field, or
   inside a tracing span that has one (each node command that changes something runs in
   one, blocking work and a removal's task included), goes to that node's log; any other
@@ -225,19 +227,59 @@ in the add-node flow and node details.
 
 `NodeProgram::Bundled` retains Stable's existing `{"from":"bundled"}` wire
 shape; `BundledBeta` and `BundledNightly` serialize as `bundled_beta` and
-`bundled_nightly`. `channel()` and `from_channel()` map between program and
-channel. The choice is persisted in `NodeSpec` and fixed after creation: a
-newer Zebra database format cannot safely be reopened by Stable. Changing
-channels means creating another node with a separate data folder, never
-rewriting an existing node's program.
+`bundled_nightly`, and are zebrad's only (`NodeError::NotBundled`). `Release { tag }`
+(`{"from":"release","tag":"v7.3.0"}`, a release Zeal downloads and verifies) is taken on
+Linux by any tag that can name a folder, and refused elsewhere
+(`NodeError::ProgramNotOffered`, "Zebra and Zakura publish Linux binaries only"). `File {
+path }` is a binary the user picked, unverified: `RegistryHandle::add` and `update` run
+`impls::check_program` on it first, off the registry actor, and refuse it with its sentence
+(`NodeError::ProgramRefused`). The check wants a full path to a regular, executable file
+whose first bytes make it a program for this computer (ELF, Mach-O or PE), which answers
+`--version` within 5 s, in the environment the kind's nodes get, with the kind's program as
+its first word; its output is read up to 64 KiB, and a failed `--version` is refused with
+what the program wrote to stderr. A Zakura node takes a picked file or a release.
+`channel()` gives the bundled channel, `None`
+for the other two, and `from_channel()` maps back; `label(kind)` names the
+program for people ("Zebra 7.0.0 (bundled)", "v7.3.0 (verified release)",
+"zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
+`update_node` may move a node to another bundled channel or a picked file, which its next
+spawn runs, a crash restart too: the registry gives the supervisor the new program as it is
+saved. A release instead waits for the node's next start, which downloads it. Zeal does not check that it reads the database the node has. The updater's
+views count only the nodes on a bundled program, which an update replaces:
+`watch_herd` (an end-of-support halt) and `eos_stats`.
 
-`RegistryConfig::new(paths, stable_path)` preserves the old stable-only
-constructor. `RegistryConfig::with_resolver` additionally accepts a
-`Fn(ZebradChannel) -> PathBuf + Send + Sync + 'static`, stores it in an `Arc`,
-and resolves each runtime from its `NodeSpec.program`; no mutex is involved.
-Tauri installs this resolver with `sidecar::resolve(&paths, channel)`, selecting
-`zeal-zebrad`, `zeal-zebrad-beta` or `zeal-zebrad-nightly` for the host target.
-All three are bundled for offline use despite the installer-size cost.
+`RegistryConfig::with_resolver` takes a `Fn(&NodeSpec) -> io::Result<PathBuf>`,
+stored in an `Arc`, which resolves a node's program at every start (below);
+`RegistryConfig::new(paths, binary)` runs `binary` for every node, for tests.
+Tauri installs `registry::resolve_program` with `sidecar::resolve(&paths,
+channel)`, selecting `zeal-zebrad`, `zeal-zebrad-beta` or `zeal-zebrad-nightly`
+for the host target; a picked file resolves to itself. A release does not go through the
+resolver: on Linux `RegistryConfig::releases` (the `releases` task, which Tauri's `start()`
+spawns and `AppState` holds) gives it, and without one (tests, other systems) it fails with
+"release not downloaded: Zebra and Zakura publish Linux binaries only".
+
+**Start with a download.** `NodeHandle::start` (and `restart`) resolves the program before the
+supervisor's start: for a `Release` it awaits `ReleasesHandle::fetch`, which downloads and
+verifies the release unless it is kept and still matches its `verified.json` (checked on a
+blocking thread, by the handle and again by the task before it answers; a kept release changed
+or gone since is downloaded again), holding the start permit meanwhile. A stop sent meanwhile
+ends the start at once and frees its permit, though the supervisor has nothing to stop yet:
+every `SupervisorHandle::stop` is counted as it is sent (`stops`), the start watches the
+count, and the supervisor refuses a start whose count moved (`StartOptions::stops_seen`). The
+download goes on. A failure is sent to the supervisor as the program's reason, so the spawn
+fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). A restart, and
+an update that changes the program, resolve it before anything else and do not send a failure
+(`set_program(keep)`): the restart fails with the reason before it stops the node, which runs
+on with its program, crash restarts included. Before every spawn of a release's program, crash
+restarts and the config editor's restarts included, the supervisor checks its size and sha256
+against `verified.json` on the blocking thread of its spawn step (`check_release`): a program
+changed or gone since fails the spawn the same way ("<tag> does not match its verification").
+The registry tells the task which releases are in use (each node's program, and the program of
+a run that has not ended) whenever its summaries change, so a removal deletes an unused
+release outside the window at once; it fetches every release in use in the background when it
+starts, and retires a release whose run halted with `EosHalt` (`ReleasesHandle::retire`, kept
+in `releases.json`). All three channels are bundled for offline use despite the installer-size
+cost.
 
 The Docs tab's Book, Config and Changes sections call
 `get_node_docs(node) -> Result<NodeDocs, String>`. `NodeDocs` carries the
@@ -262,14 +304,28 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 
 | Channel | Direction | Carries |
 | --- | --- | --- |
-| `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
-| `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`) |
-| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `pid`, `started_at`, the `rpc_addr` and `metrics_addr` zebrad logged as opened, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
+| `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`), `Ready{run}` (the RPC monitor's: that run's RPC answered) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; every other `SupervisorHandle::stop` is counted as it is sent (`stops`), and a `Start` with `StartOptions::stops_seen` is cancelled if a stop came since, so a stop while a node's start is prepared or its restart stops it ends that start too; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
+| `BeforeSpawn` | in | the step run before every spawn (`SupervisorConfig::before_spawn`), given the start's `StartOptions`: a node's runtime writes its managed keys there and returns the addresses zebrad will listen on, from one reading of the node, which the spawn tries; the RPC, metrics and health ones are the run's `Status.rpc_addr`, `metrics_addr` and `health_addr` |
+| `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `run` (the current or last run's id), `pid`, `started_at`, the run's `rpc_addr`, `metrics_addr` and `health_addr`, set from the addresses the spawn's step gave, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session), `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop), `build` (`BuildId{sha256}` of the binary the run executed, hashed off the actor loop after the spawn: on Linux through `/proc/<pid>/exe`), `program` (the node's program the run was spawned with) and `commit` (a release's commit, from the `verified.json` the spawn checked it against) (`crates/launcher-types/src/lib.rs`) |
 | `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
 | `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (a `FinalReadings` whose requests the hub takes): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
 | `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream, with the WARN and ERROR lines of every run (`LogCounts{run, warn, error, stderr, problems_total}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, the run's counts started again from 0 under the new run's id in `install_run` while `problems_total` carries on, and published as they move; the tick carries them at most every 5 s. The UI badges every node from them (**Log analysis** under [Status and metrics](#status-and-metrics)) |
 | `oneshot` | reply | each command's answer; `History{since}` returns lines from the 2,000-line `VecDeque` ring (`SupervisorConfig::history_capacity`), for late subscribers; a `Subscribe` replays the whole ring, so the replay is at most 2,000 lines too; `LogSubscription::from_seq` keeps of it the lines a subscriber does not hold yet |
+
+**Readiness.** A run is `Starting` from its spawn until the node's RPC monitor gets its
+first answer to `getblockchaininfo` at the node's RPC address and sends `Ready{run}`
+(`SupervisorHandle::mark_ready`); then it is `Running`. A `Ready` for any other run, sent
+before a restart, is ignored. No log line gates this, so a zebrad with
+`[tracing] filter = "warn"`, a coloured log, or another implementation's targets gets there
+too: the log events only classify how a run ends. A start is answered once its run is ready,
+or after `START_REPLY_WAIT` (30 s, `SupervisorConfig::start_reply_wait`) with `Ok` and the
+node still `Starting`, so the start IPC returns and its start permit drops. A `Stop` ends
+the starts waiting on its run at once (`SupervisorError::Cancelled`, the last command wins),
+and `NodeHandle::start` and `restart` return `Ok` for a start so cancelled. For the first
+30 s of a start the monitor counts a refused call or a cookie not written yet as no RPC
+problem, since zebrad is not listening yet; after that, `rpc_error` says why it does not
+answer.
 
 The actor also writes a rotating `zebrad.log` for post-crash support
 (`crates/launcher-core/src/logfile.rs`), on a thread of its own (`zebrad-log-writer`)
@@ -430,7 +486,8 @@ the UI's error banner (the first one per event or channel), not only logged.
 stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `LogLine`s with `stream: launcher`: the supervisor's notes
 (`zebrad started (pid N)`, `stop requested (stdin closed)`, `restarting zebrad in 4s`,
-`not restarting zebrad (ConfigError)`) and every `tracing` event at INFO or louder from
+`not restarting zebrad (ConfigError)`; a Zakura node's name `zakurad`, the program of the
+`Status::kind` its supervisor reports) and every `tracing` event at INFO or louder from
 the rest of the launcher about the node (a configuration applied or rolled back, a
 stale process handled, its post-update check), which the layer in `src-tauri/src/logging.rs` forwards
 through `RegistryHandle::note` to the node's `SupervisorHandle::note`. An event about no
@@ -471,19 +528,26 @@ counts the processes the thread spawned.
 
 **Exit classification.** Reader tasks drain stdout and stderr to EOF before an exit is
 classified (`logs::classify_exit`, then `finalize` in `supervisor/actor.rs`). The
-deterministic causes are detected from zebrad's own lines and win over the exit code
-(zebrad exits 1 for a config error and aborts with 134 for the panics, which alone say
+deterministic causes are detected from the node's own lines, read in its implementation's
+`LogDialect` (`logs::Detector`), and win over the exit code (zebrad exits 1 for a config
+error and aborts with 134 for the panics, Zakura's panics unwind with 101, which alone say
 little). `ExitClass` has these variants:
 
 | Class | Set when | Then |
 | --- | --- | --- |
-| `ConfigError` | stderr `Zebra could not load the provided configuration` | `Failed`, not retried |
-| `EosHalt` | panic `Zebra refuses to run` | `Failed`, not retried |
-| `DbLocked` | panic `Database likely already open` | `Failed`, not retried |
-| `PortInUse` | panic `... already in use` (on Windows `os error 10048` or `kind: AddrInUse`, since the OS text is localized) while opening a listener, or the check before the spawn found one of the node's ports held | `Failed`, not retried |
-| `SpawnFailed` | the process could not be started, for example because the sidecar is missing | `Failed`, not retried |
+| `ConfigError` | stderr `Zebra could not load the provided configuration` (Zakura: `Zakura could not …`) | `Failed`, not retried |
+| `EosHalt` | panic `Zebra refuses to run` (Zakura: `Zakura refuses to run`) | `Failed`, not retried |
+| `DbLocked` | panic `Database likely already open` (zebrad 7.0) or `is locked by another process` (7.1 on) | `Failed`, not retried |
+| `DbOpenFailed` | Zakura's `shutting down Zakura due to an error` line saying `cannot open state database at`: Zakura gives that error for anything RocksDB refuses (a lock another process holds, a folder it cannot write, a broken database) and drops RocksDB's reason, so Zeal does not call it a lock | `Failed`, not retried |
+| `PortInUse` | panic `... already in use` (on Windows `os error 10048` or `kind: AddrInUse`, since the OS text is localized) while opening a listener, or the `shutting down … due to an error` line saying so (ERROR from zebrad's light wallet listener, WARN from Zakura, whose QUIC listener ends this way), or the check before the spawn found one of the node's ports held (`spawned: false`; Zakura's QUIC port is probed over UDP) | `Failed`, not retried |
+| `SpawnFailed` | the process could not be started, for example because the sidecar is missing (`spawned: false`) | `Failed`, not retried |
 | `Crash` | any other exit the launcher did not ask for: non-zero code, signal or panic | `Backoff`: 1 s doubling to 60 s; `Failed{Crash}` after 5 crashes in 10 min |
 | `Clean` | exit code 0, a kill by the launcher after the grace period (`detail: "killed by the launcher"`), or a stop's `SIGTERM` that ended zebrad before it handles signals (it does from just after `Starting zebrad`); a non-zero exit or panic during a requested stop keeps its own class and is still not restarted | `Stopped` |
+
+`ExitInfo.spawned` is false for the two starts refused before anything ran, so the UI
+reads them as "did not start": the class and the missing code alone would read like
+zebrad's own port panic, which aborts it ("killed by a signal"). `SpawnFailed` drops that
+note, since its class text, "zebrad could not be started", already says it.
 
 The end-of-support warning (`Your Zebra release is too old`) is a log event
 (`LogEvent::EosWarn`), not an exit class: zebrad keeps running and the UI shows a banner.
@@ -492,11 +556,13 @@ normally `Crash`. The log lines these depend on are pinned by fixtures captured 
 zebrad; see
 [`crates/launcher-core/tests/fixtures/README.md`](../crates/launcher-core/tests/fixtures/README.md).
 
-**Spawn environment.** `zebrad -c <the node's zebrad.toml> start`. Every inherited
-`ZEBRA_*` variable is removed with `env_remove` (never `env_clear`, which would drop
-`PATH`, `HOME`, `SystemRoot` and `LOCALAPPDATA`). `ZEBRA_TRACING__USE_COLOR=false` and
-`ZEBRA_TRACING__FORCE_USE_COLOR=false` are forced; `ZEBRA_TRACING__PROGRESS_BAR` and
-`ZEBRA_TRACING__LOG_FILE` are unset.
+**Spawn environment.** `zebrad -c <the node's zebrad.toml> start`, or `zakurad -c <the
+node's zakura.toml> start` (`impls::Impl`). Every inherited `ZEBRA_*`, `ZAKURA_*` and
+`ZEAL_*` variable, in any case, is removed with `env_remove` (never `env_clear`, which
+would drop `PATH`, `HOME`, `SystemRoot` and `LOCALAPPDATA`): Zakura reads both prefixes
+and fails on a key it does not know. `ZEBRA_TRACING__USE_COLOR=false` and
+`ZEBRA_TRACING__FORCE_USE_COLOR=false` are forced (`ZAKURA_…` for Zakura);
+`ZEBRA_TRACING__PROGRESS_BAR` and `ZEBRA_TRACING__LOG_FILE` are unset.
 
 ## Process control per OS
 
@@ -531,8 +597,11 @@ zebrad; see
   exits, also when it outlived the 5 s wait after "kill".
 - **AppImage:** a node's selected channel sidecar is copied out of the FUSE mount into a
   channel- and launcher-version-specific app data directory and run from there, so zebrad
-  survives the mount going away. An identical existing copy is reused after a content
-  comparison, and cleanup for one channel leaves the other channels' copies intact.
+  survives the mount going away. A channel is found and copied once while Zeal runs, at
+  its first start or diagnostics copy. An identical existing copy is reused after a
+  content comparison, and cleanup for one channel leaves the other channels' copies
+  intact. Each copy is written to a temporary file of its own and renamed into place, so
+  nodes on one channel that start at once never write the same file.
 
 ### Measured shutdown times
 
@@ -568,8 +637,13 @@ never share a port, a folder, a cookie or a peer cache (`NodeSpec::managed_keys`
 | `rpc.enable_cookie_auth` | `true` |
 | `rpc.cookie_dir` | the node's `rpc` folder: `<app_local_data_dir>/rpc` for the first node |
 | `metrics.endpoint_addr` | `127.0.0.1:<the node's metrics port>`: `9999` for a single node |
+| `health.listen_addr` | `127.0.0.1:<the node's health port>`: `8080` (`18080` on Testnet) for a single node; the monitor reads `/ready` there |
+| `health.enforce_on_test_networks` | `true`, so `/ready` on Testnet says whether the node is synced too |
 | `state.cache_dir` | `<the node's data folder>/state` |
 | `zcashd_compat` | forced off (unsupported) |
+| `network.identity_dir` | Zakura only: `<the node's folder>/identity`, so nodes do not share an iroh key |
+| `network.zakura.listen_addr` | Zakura only: `0.0.0.0:<the node's QUIC port>` |
+| `state.storage_mode` | Zakura only, for a node pruned when it was added: `"pruned"`; otherwise as written |
 
 **Configuration form.** The Configure page shows every key of the bundled zebrad's
 `zebrad.toml` as a form beside the file itself (`ui/src/config_form.rs`, schema in
@@ -583,11 +657,15 @@ keys and the keys the launcher forces through environment variables are read-onl
 and the text view edit one draft; saving goes through `apply_config`, with conflict
 detection and rollback. A unit test pins the schema to the `zebrad generate`
 fixture, so a zebrad bump that adds, removes or re-defaults a key fails `cargo test -p ui`
-until the schema is updated.
+until the schema is updated. A Zakura node's `zakura.toml` is edited as text only, in a pane as
+wide as the page, under its own name and Zakura's program: the form's zebrad fields neither
+check, count nor rewrite it, its changes are counted by its text, and `apply_config` checks
+it on save.
 
 The managed keys are launcher-owned: the supervisor and the RPC monitor rely on them.
-`config::ensure` brings them up to date for every node at launch (and when the node's
-network, ports or data folder change), and `config::begin_apply_with_managed` overrides
+`config::ensure` brings them up to date for every node at launch, before every spawn
+of zebrad (below), and when the node's network or data folder changes, or its ports while it
+is stopped, and `config::begin_apply_with_managed` overrides
 any edit to them before saving, so the editor cannot change them; they change only
 through the launcher (the network and the data folder chosen at first run or in
 Settings, the ports given to a node when it is added).
@@ -602,11 +680,15 @@ Applying an edit:
 3. If zebrad is not running (stopped, or failed and waiting for the user), the new file
    is committed and read on the next start. While zebrad is stopping the save is refused
    (`busy`), since a restart, or a start asked for meanwhile, would run the new file with
-   no rollback. Otherwise zebrad restarts gracefully and is watched for 20 s. On
+   no rollback. Otherwise zebrad restarts gracefully, and the save waits as long as the
+   start does: until its RPC answers, or 30 s with zebrad still starting (both `applied`). On
    `ConfigError` the `.bak` is restored, zebrad is restarted, and the UI shows zebrad's
-   stderr plus "rolled back". A launcher exit during the restart restores the `.bak` too,
-   since zebrad never loaded the new file. A crash mid-apply rolls back on the next
-   launch via the marker. Both ways the interrupted file is kept as
+   stderr plus "rolled back". A start refused before anything ran (a port taken, a stale
+   zebrad, a spawn that failed) restores the `.bak` without a restart: the save fails with
+   `not_started` and the refusal, and the editor keeps the draft. Any other failed start
+   keeps the new file, which zebrad got past loading (outcome `not_started`). A launcher
+   exit during the restart restores the `.bak` too, since zebrad never loaded the new
+   file. A crash mid-apply rolls back on the next launch via the marker. Both ways the interrupted file is kept as
    `zebrad.toml.abandoned`, and a line in the node's log names it (the first node's
    rollback runs before the node list is read, and is logged once the list says which
    node uses the launcher's own files: `runtime::recover_launcher_node`).
@@ -628,14 +710,24 @@ file against the new zebrad, and a key the new version rejects fails that start 
 the start fails, the launcher does not retry, and a node's ports cannot be moved in the
 launcher yet (except with its network), so the user frees the port
 ([TROUBLESHOOTING.md](TROUBLESHOOTING.md#a-port-is-already-in-use)). The RPC monitor polls
-the address zebrad logged as opened (`Status.rpc_addr`), which is the managed one.
+the node's RPC address (`Status.rpc_addr`, from its port), which is the managed one.
 
-Launcher settings live in `launcher.json` (schema version 3), owned by a settings actor
+Launcher settings live in `launcher.json` (schema version 5), owned by a settings actor
 that is the file's only writer: the launcher's own settings (updates, close to tray,
 Grafana, appearance, the first-run marker) at the top level and the nodes in a `nodes`
 list, which the registry saves through it (`SettingsHandle::save_nodes`; a list that
 breaks the rules of `nodes::check_list`, such as a repeated id, is refused, and a file
-with one counts as corrupt). Unknown top-level keys are ignored, so the `public` section
+with one counts as corrupt; a port a file gives twice is dropped from the later node instead,
+and the registry gives that role a free one, as is a second port of one role or one of a role
+the node's kind does not listen on). A file from a newer Zeal, with a `schema_version` above this
+one's, is not read at all: `SettingsStore::open` fails with `SettingsError::Newer`, the startup
+dialog says so, and the file stays as it is, so going back to an older Zeal never resets the
+node list. This build writes its own version whatever it loaded, so the version rises whenever
+a save may hold a value an older Zeal cannot parse: 4 for the release and picked-file programs,
+5 for the health port every node gets. Before that first save, `SettingsStore::open` keeps a
+file of an older version as it was, as `launcher.json.v<version>` (replacing a copy from an
+earlier upgrade from that version), for going back to a Zeal that cannot read the new one
+([TROUBLESHOOTING.md](TROUBLESHOOTING.md#going-back-to-an-older-zeal)). Unknown top-level keys are ignored, so the `public` section
 of a development build's file still loads and is dropped by the next save. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the
@@ -658,6 +750,11 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 | --- | --- | --- |
 | `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor); alpha.4 leftovers with the state size from a walk capped at 50k entries (then a lower bound; 0 as a lower bound when the state folder cannot be read), done once per session |
 | `pick_data_dir` | `Option<String>` | the native folder picker |
+| `pick_program` | `Option<String>` | the native file picker, for a node's program |
+| `check_program(kind, path)` | `String` (the version) | `impls::check_program`: runs a picked file with `--version` as `add_node` and `update_node` do, and gives its version or why a node of `kind` cannot take it |
+| `list_releases(kind)` | `Vec<ReleaseInfo>` | the kind's window and every release with a state (Listed, Downloading, Verified, Failed, Rejected, Unsupported), newest first; empty off Linux |
+| `fetch_release(kind, tag)` | `()` | downloads and verifies a release unless it is kept (any tag that verifies, a Zebra beta too); off Linux "Zebra and Zakura publish Linux binaries only" |
+| `refresh_releases` | `()` | fetches the release lists from GitHub now, then cleans up |
 | `choose_data_dir(node, path)` | `NodeDataDirChoice` | checks `path` is absolute and writable and not another node's, saves it as the node's data folder (its default restores the default), rewrites its `state.cache_dir`; returns the node and the free space, the UI decides whether to warn |
 | `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier |
 | `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |
@@ -669,7 +766,25 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 No node is started before the first run is complete: `firstrun::start_allowed` is the
 one rule, checked at launch, by the tray (whose Start item stays disabled until then) and
 by every start (`NodeHandle::start`: `start_node`, `start_node_killing_stale`,
-`restart_node`). The data commands run only while their node is `Stopped` or `Failed`.
+`restart_node`). A start then takes a start permit, is refused while a config apply holds
+the config permit ("try again"), and resolves the node's program with
+the registry's resolver. The result goes to the supervisor
+(`SupervisorHandle::set_command`) with the program it came from, which each run's status
+names from its spawn (`Status.program`). The supervisor runs it from the next spawn on,
+crash restarts and the restart of `apply_config` included; a program that does not
+resolve fails the spawn as `SpawnFailed`, marked as never run, with the reason. A program saved meanwhile
+sends its own; a start that resolved the spec before it then resolves and sends again, so
+the last program the supervisor gets is the saved one's. Right before every spawn,
+crash restarts included, the supervisor runs the step its runtime gave it
+(`SupervisorConfig::before_spawn`). It reads the node's spec once, writes its managed keys
+into `zebrad.toml` again (`config::ensure`), so a key edited on disk, even while zebrad ran,
+does not reach zebrad, and returns the addresses zebrad will listen on: the supervisor checks
+them and the run records them, so a run never pairs a file with another reading's ports. It
+takes the config permit for the write and skips it while another writer holds it (a config
+apply writing the file), except in the apply's own starts (`StartOptions::holds_config`),
+which write nothing meanwhile. A node's runtime is
+made without resolving anything, so a release not downloaded yet does not keep Zeal from
+opening. The data commands run only while their node is `Stopped` or `Failed`.
 Each node's gates (`launcher_core::gates::NodeGates`) keep them apart from starts: each
 start (UI, tray, launch, the restart inside `apply_config`) holds one permit until it
 finishes, and a data change holds all of them, so zebrad cannot start while its state is
@@ -730,17 +845,24 @@ Each node has its own RPC monitor and metrics poller, which follow its superviso
 status. The monitor makes one `RpcClient` for each run and publishes it as
 `NodeHandle.rpc` (`watch<Option<RpcClient>>`, `None` while the node is not running); the
 herd's probes use its clones. Every request Zeal sends a node, the metrics poller's reads
-included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's runs.
+and `/ready` included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's
+runs.
 `monitor.rs` polls zebrad's RPC in tiers, each on its own `Cadence` and time limit and apart
 from the others, so a slow or failing call holds up no other tier (`Cadence::default`: the
-tip every 10 s, every 2 s early in a start; `getinfo` and `getmempoolinfo` every minute;
-`getdeprecationinfo` hourly, on Mainnet only). zebrad dates its end of support from its own
+tip every 10 s, every 2 s early in a start; `getinfo`, `getmempoolinfo` and `/ready` every
+minute; `getdeprecationinfo` hourly, on Mainnet only). zebrad dates its end of support from its own
 tip, so `eos_from` moves the date earlier by the node's lag, and a node with no tip yet gets
 no date (`end_of_support`); the dashboard's countdown, the health verdict and the updater's
 `eos_within` read the corrected date. The monitor publishes `watch<Option<NodeStats>>`
 (`best`, the best block's height and hash from one state read, which the herd compares;
-`warning`, zebrad's own `getinfo.errors`; `ready`, `None` until Zeal asks zebrad's `/ready`)
-and `watch<Option<NodeDetails>>`. Only the tip is asked until it answers; both appear once
+`warning`, zebrad's own `getinfo.errors`; `ready`, whether `/ready` last answered 200)
+and `watch<Option<NodeDetails>>`. `/ready` is asked only while the node is `Running` with a
+health address (`Status.health_addr`, from its health port), through the run's client
+(`RpcClient::ready`), which reads the status and never the body; `ready` is `None` for a node
+without a health port and until the first answer. A failed `/ready` keeps the last answer and
+is no RPC problem. Only the tip is asked until it answers, and its first
+answer in a `Starting` run makes the run `Running` (**Readiness** under
+[Supervisor](#supervisor)); both appear once
 `getinfo` and `getmempoolinfo`, asked then, have come back. A tier that fails keeps the
 values it last answered, and only the tip's answers refresh `updated_at`. The first failed
 call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's
@@ -898,8 +1020,10 @@ so a minute after a step is still one minute.
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a
 level (healthy, neutral, attention, urgent, problem), the rule that fired, a headline, a
 reason sentence and the actions that fix it (Start, Stop it and start, Start now, Restart,
-Show in logs with a filter, Open Configure, Reset the configuration, Check for updates,
-Install, Cancel, Open data folder, and the recovery actions of a failed launcher update).
+Show in logs with a filter, Open Configure, Open Node settings (a port in use, and the end of
+support of a release or a picked file, which a Zeal update does not replace), Reset the
+configuration, Check for updates, Install, Cancel, Open data folder, and the recovery actions
+of a failed launcher update).
 The 21 rules are tried in order and the first match wins, cause before symptom: a failed
 launcher update (1: on every node when the update did not complete, and only on a node
 that did not come back until it runs with RPC and its channel's zebrad); every phase but
@@ -1008,7 +1132,10 @@ milestones (those within 2 s of each other on one row), the first appearance of 
 and stderr problem, one line per earlier run, and the launcher's own notes since the
 previous run stopped: `launcher_event` reads the supervisor's `zebrad started (pid N)`,
 `stop requested`, `zebrad exited (...)`, `restarting zebrad in` and `not restarting zebrad`
-lines and its reports of a stale zebrad terminated or a start, stop or kill that failed.
+lines and its reports of a stale zebrad terminated or a start, stop or kill that failed,
+a Zakura node's naming `zakurad`. The texts about a node's runs (its verdict, its exit, its
+timeline, its run's header) are written for zebrad and name a Zakura node's program and file
+through `format::named`, with the status's `kind`.
 The session gives what the UI observed itself, recorded with
 `Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale
 zebrad found; `status_events`), the updater's steps (`update_events`) and the configuration
@@ -1078,22 +1205,23 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   walks three heights down, gallops by 4, 8, 16 and so on to 1,000 blocks below, then bisects,
   trying the pair's last fork first, and reports a split past zebrad's rollback window as
   deep. A node's relation is excluded (stopped, starting, restarting, stopping, halted, no
-  statistics, not counted), catching up (syncing, or in its probation of 2 minutes, 10 s for
+  statistics), catching up (syncing, or in its probation of 2 minutes, 10 s for
   one already at the tip), in agreement (within 2 blocks), racing, lagging, stalled, forked
   or unknown (probes failed twice; it is set aside for 30 s so it holds up no one), with a
-  10 s debounce across two rounds. The herd is off (fewer than two witnesses, or fewer than
-  two running nodes with a vote, when the actor runs no rounds at all), checking,
+  10 s debounce across two rounds. The herd is off (fewer than two nodes, or fewer than
+  two running nodes, when the actor runs no rounds at all), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
   NU7, 25 s from it, from zebrad 7.0.0's activation heights in `herd/upgrades.rs`),
   measured as S_eff between S and 3 S once 30 blocks arrived; Testnet races up to 6 blocks
   and stalls only at attention.
-  zebrad on every channel and Zakura are witnesses; a split that lines up with families
+  zebrad on every channel and Zakura are witnesses, so every node counts and the code has no
+  vote (HERD.md's other votes name kinds Zeal does not run); a split that lines up with families
   (zebrad's channels count as families) reads as implementations that disagree. A round asks
   at most 64 probes; answers more than 1,000 blocks below a tip outlive it.
 - **The actors** (`crates/launcher-core/src/herd/agreement.rs`), one per network, own their
   engine. A small task per node says when its tip, phase or spec changed. While two or more of
-  the network's nodes with a vote are Running, a round runs then (changes within 250 ms make
+  the network's nodes are Running, a round runs then (changes within 250 ms make
   one) and every 10 s, and once more if the tips moved while it ran. With fewer, the actor
   runs one last round, unpublished, so the engine sees the node that left, publishes Off,
   drops its sources, and waits with no timer until a member or a phase changes; the engine
@@ -1315,7 +1443,7 @@ one every 10 s:
 | Backend CPU, quiet nodes | 0.32 % of a core | 0.07 % | ≤0.3 %: met |
 | Backend CPU, busy nodes | 0.93 % | 0.63 % (0.65 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
 | Backend RSS, busy nodes | 28.6 MB | 13.6 MB, the launcher core alone: a test process without Tauri, GTK or the webview | ≤60 MB: not measured here |
-| Requests to each node | 53.7 a minute | 10.0; the node on screen 14.0 while its Dashboard is shown (its peer list, 4 a minute); the main branch's top node one `getblockhash` per syncing node every 5 minutes, for the herd (not in the harness, whose fakes share one tip); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: the node on screen, at 14, would miss it while shown |
+| Requests to each node | 53.7 a minute | 11.0 with M4's `/ready` once a minute (10.0 before it, in M3); the node on screen 4 more while its Dashboard is shown (its peer list); the main branch's top node one `getblockhash` per syncing node every 5 minutes, for the herd (not in the harness, whose fakes share one tip); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: met, but the node on screen, at 15, misses it while shown |
 | `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
 | Events and replies to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.4 ticks, 3.9 peer lists and 13.8 series replies a minute, 0.08 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
 | Anything to the UI while hidden | as when shown | nothing | nothing |
@@ -1336,7 +1464,11 @@ that load, so the target is likely missed there too.
 The Dashboard asks for the node it shows: its peer list every 15 s and its stored history
 every 30 s. The peer list takes that node from Zeal's 10 requests a minute to 14 while the
 page is shown, above the ≤11 a synced node is allowed: the target's arithmetic counts only
-the polls. The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while
+the polls. M4's `/ready`, once a minute, makes it 11 a minute for every node not on screen,
+syncing or synced (the ≤16 for a syncing node had allowed `/ready` every 10 s until its first
+200), and 15 for the node on screen while shown; the footprint test checks both. A 180 s run
+on 2026-12-11 measured 11.0 a minute to each of the three fakes not on screen (`/ready` 1.0)
+and 13.0 to the node on screen. The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while
 its page is shown. The fakes share one tip, so the herd's block hash probes of nodes at
 different heights are not in these figures. The history's rows came out larger than the
 170 B its target assumed ([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)).
@@ -1371,7 +1503,7 @@ For the three-channel work on 2026-11-03: bundle Stable, Beta and Nightly on eve
 despite the installer growth, so channel selection and documentation are fully offline;
 keep Stable as the default, offer Beta only while semver-newer, and warn with the pin
 metadata on prereleases. A node's channel is immutable because newer Zebra databases
-cannot safely be reopened by Stable. Package each exact commit's mdBook, default config
+cannot safely be reopened by Stable (since M4, Node settings switches it with that warning). Package each exact commit's mdBook, default config
 and changes as local resources in a sandboxed, themed asset iframe. Keep the existing
 launcher-version update gate and add per-channel RPC zebrad-version checks. Beta and
 Nightly have manual bump scripts, not a new automatic bumping bot.

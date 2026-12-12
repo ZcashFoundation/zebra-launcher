@@ -27,6 +27,14 @@ What the launcher protects:
   with minisign before zebrad is stopped. CI checks every packaged sidecar's version and
   commit, and the post-update health gate checks each running node's base version and any
   reported commit hash against its own channel pin.
+- **Programs the user picks.** A node may run a file the user picked (a Zebra build, a
+  zakurad). Such a file is **unverified** (the add-node dialog, the "unverified" chip beside
+  the node's name and the diagnostics report name it so) and runs with
+  the user's rights: Zeal checks only that it is a regular executable for this computer that names
+  itself as the node's kind when run with `--version` (within 5 s, its output read up to
+  64 KiB, with `ZEBRA_*`, `ZAKURA_*` and `ZEAL_*` removed from its environment), so a wrong
+  pick fails early. Picking a file trusts it; the check runs it once, as it is picked, and a
+  file replaced at that path later runs unchecked ([MULTI-NODE.md](MULTI-NODE.md#picked-programs)).
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.
@@ -178,6 +186,54 @@ untrusted text: it shows a plain-text excerpt (no HTML, no links), and the only 
 opens about an update is the fixed releases page (`open_path("releases_page")`), never
 a URL from the manifest.
 
+## Releases Zeal downloads
+
+Zeal downloads Zebra and Zakura releases on Linux, the only system both publish binaries
+for, and a node runs one only once it passed these checks
+([`releases.rs`](../crates/launcher-core/src/releases.rs),
+[`releases/verify.rs`](../crates/launcher-core/src/releases/verify.rs)). Every check fails
+closed: a release that does not verify, or that a check cannot decide on, is refused, and
+there is no switch to skip one.
+
+1. **The signature over the checksums.**
+   - Zebra: `SHA256SUMS` against `SHA256SUMS.sigstore.json` (keyless Sigstore, through
+     `sigstore-verify` 0.18). The certificate must name exactly
+     `https://github.com/ZcashFoundation/zebra/.github/workflows/zfnd-release-binaries.yml@refs/tags/<tag>`,
+     issued by `https://token.actions.githubusercontent.com`, and chain to Sigstore's
+     production root embedded in Zeal (no TUF: nothing about the root is fetched). Its SCT
+     and its transparency-log entry must verify too. The commit the certificate names is
+     kept. If Sigstore rotates its root or log keys, verification fails until a newer Zeal
+     carries them.
+   - Zakura: `SHA256SUMS.txt` against `SHA256SUMS.txt.minisig`, with Zakura's minisign key
+     `RWTZkHOmfhxdQf43RZJyOawUNvMSlbPH539O9Y2Sir/ZHTihqnSO1RZn`, pinned in Zeal. The signed
+     trusted comment must be exactly `zakura <tag> SHA256SUMS.txt`, so an older release's
+     signed checksums cannot pass for another release.
+2. **One checksum line.** Exactly one line of the checksums names the archive (Zakura's
+   `./` before the name is dropped); none or two are refused.
+3. **One file out of the archive.** Only the regular file `zebrad` (Zebra) or `bin/zakurad`
+   (Zakura) is written, with mode 0755, into a new temporary folder. An archive that holds a
+   symbolic or hard link, a device, an absolute path or `..`, the program twice or not as a
+   regular file, that unpacks to more than 512 MiB or lacks the program is refused, and
+   nothing it held is left behind.
+
+Before step 3, the archive is downloaded into a temporary folder, up to 200 MB, and its
+sha256 must equal the signed one. After it, the program must answer `--version` with the
+tag's version, run with the environment its nodes get. Only then is the folder moved to
+`<app data>/programs/<kind>/<tag>/`, with a `verified.json` recording what was checked. A
+program that answers as another program or version is rejected. One that does not run on
+this computer (a newer C library, a CPU it was not built for) is marked unsupported, in its
+own words, not rejected: its archive's checksum was the signed one, so it is authentic.
+Anything that fails removes the temporary folder. A release that fails verification is never
+run, and this version of Zeal does not download it again, after a restart either
+(`releases.json` keeps it); a newer Zeal, which may know a newer Sigstore root, tries once
+more. Before every spawn of the program, crash restarts and the config editor's restarts
+included, its size and sha256 are checked against `verified.json` again: a program changed on
+disk since is not run (the spawn fails before anything runs, "does not match its
+verification"). The next start, or a download asked for in the UI, checks it the same way and
+downloads and verifies the release again.
+
+The checksums, signatures and bundles are read up to 64 KiB each.
+
 ## Rollback policy
 
 Roll forward only. The updater never installs an older version (`allowDowngrades =
@@ -187,9 +243,10 @@ release ([RELEASING.md](RELEASING.md#bad-release-runbook)). A user who wants to 
 back reinstalls a previous installer from the releases page by hand, which the
 post-update recovery screen links to.
 
-Launcher rollback does not make a Zebra database downgrade safe. Stable, Beta and Nightly
-are immutable per node because newer Zebra state cannot safely be reopened by Stable; do
-not rename sidecars or reuse a prerelease node's state to bypass that rule. The
+Launcher rollback does not make a Zebra database downgrade safe. Newer Zebra state cannot
+safely be reopened by Stable, so Node settings warns before a Beta or Nightly node is
+switched back to Stable, and a separate node is the safe way to try another channel; do
+not rename sidecars or reuse a prerelease node's state to get around it. The
 post-update health gate also rejects a running sidecar whose RPC-reported base version
 does not match its node's channel pin. Build metadata does not relax the base-version
 check: when it reports a commit hash, the hash must also match the pinned commit. A

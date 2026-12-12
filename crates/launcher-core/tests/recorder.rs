@@ -28,13 +28,13 @@ use launcher_core::{
     recorder::{
         self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
         RecorderSender, SIZE_TICKS, SeriesQuery, Sources, Whose, ZEAL,
-        store::{self, RunRecord, SeriesFiles, SeriesStore, Tier},
+        store::{self, RunBuild, RunRecord, SeriesFiles, SeriesStore, Tier},
     },
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
 };
 use launcher_types::{
-    ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
-    NodeDetails, NodeId, NodeResources, NodeStats, Platform, Status,
+    BuildId, ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
+    NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform, Status,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
 };
@@ -286,6 +286,7 @@ fn exited(at_secs: u64, class: ExitClass, code: i32) -> Status {
             detail: None,
             at: at(at_secs),
             requested: true,
+            spawned: true,
         }),
         ..Status::default()
     }
@@ -457,8 +458,20 @@ fn lifetime_counters_never_fall_across_runs() {
     let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
     let mut rows: Vec<Row> = Vec::new();
 
-    // Run 1: three samples, its metrics and requests.
+    // Run 1: three samples, its metrics and requests, on a picked file hashed after its spawn.
     node.probe.send_replace(Some(probe(1, T0)));
+    let sha256 = "ab".repeat(32);
+    node.status.send_replace(Status {
+        run: 1,
+        build: Some(BuildId {
+            sha256: sha256.clone(),
+        }),
+        program: Some(NodeProgram::File {
+            path: "/home/me/zebrad".into(),
+        }),
+        ..Status::default()
+    });
+    node.stats.send_replace(Some(stats(100, 8)));
     for i in 1..=3u32 {
         let secs = u64::from(i) * 10;
         node.sample(sample(
@@ -511,6 +524,15 @@ fn lifetime_counters_never_fall_across_runs() {
             lines[0].exact
         ),
         (35.0, 3_500, Some(ExitClass::Clean), Some(0), true)
+    );
+    assert_eq!(
+        lines[0].build,
+        RunBuild {
+            sha256: Some(sha256),
+            version: Some("7.3.0".into()),
+            verification: Some("picked".into()),
+        },
+        "the line names what the run executed"
     );
 
     // Run 2 counts from 0 on top of run 1.
@@ -568,6 +590,68 @@ fn lifetime_counters_never_fall_across_runs() {
             .collect::<Vec<_>>(),
         [(35.0, true), (9.0, false), (2.0, true), (0.5, true)]
     );
+}
+
+/// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a
+/// version stays out of `runs.jsonl`, which keeps a line per run for 2 years and is read
+/// whole at every start.
+#[test]
+fn a_version_too_long_to_be_one_is_not_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = FakeNode::new(&Paths::under(dir.path()));
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.stats.send_replace(Some(NodeStats {
+        zebrad_version: "7".repeat(100_000),
+        ..stats(100, 8)
+    }));
+    for secs in [10, 20] {
+        node.sample(sample(1, T0, T0 + secs, 1.0, 10, GIB));
+        tick(&mut recorder, &mut rows);
+    }
+    tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+    node.stop();
+    tick(&mut recorder, &mut rows);
+    let lines = runs(&node.files);
+    assert_eq!(lines.len(), 1);
+    let version = lines[0].build.version.as_ref().map(String::len);
+    assert_eq!(version, None, "a version of this many bytes was kept");
+}
+
+/// S12 review: a release's run had no `verification` in `runs.jsonl`. It names the commit the
+/// run's spawn read in the release's `verified.json`.
+#[test]
+fn a_release_run_records_the_commit_it_was_verified_with() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = FakeNode::new(&Paths::under(dir.path()));
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.status.send_replace(Status {
+        run: 1,
+        program: Some(NodeProgram::Release {
+            tag: "v7.3.0".into(),
+        }),
+        commit: Some("9dbdddd6".into()),
+        ..Status::default()
+    });
+    for secs in [10, 20] {
+        node.sample(sample(1, T0, T0 + secs, 1.0, 10, GIB));
+        tick(&mut recorder, &mut rows);
+    }
+    tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+    node.stop();
+    tick(&mut recorder, &mut rows);
+    let lines = runs(&node.files);
+    let verification = lines[0].build.verification.as_deref();
+    assert_eq!(verification, Some("release:9dbdddd6"));
 }
 
 /// While `runs.jsonl` cannot be written (a full disk, or a file another program holds for a

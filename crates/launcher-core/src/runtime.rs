@@ -9,22 +9,25 @@ use std::{
     time::Duration,
 };
 
-use launcher_types::{MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, RpcProblem};
-use tokio::sync::watch;
+use launcher_types::{
+    MetricsSnapshot, NodeDetails, NodeId, NodePort, NodeResources, NodeStats, RpcProblem,
+};
+use tokio::sync::{Semaphore, watch};
 
 use crate::{
     config::{self, ConfigError, Recovered},
+    impls,
     log_span::{self, LogSpan},
     logfile::RotatingLogConfig,
     metrics::poller,
     monitor::{self, MonitorConfig, MonitorOutput},
     nodes::{NodeLayout, NodeSpec},
-    paths::Paths,
+    paths::{NodePaths, Paths},
     process::{Spawner, ZebradCommand},
-    registry::RegistryConfig,
+    registry::{self, RegistryConfig},
     resources::{FinalReadings, HubHandle},
     rpc::RpcClient,
-    supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
+    supervisor::{self, BeforeSpawn, Listener, StartOptions, SupervisorConfig, SupervisorHandle},
 };
 
 /// What [`spawn`] starts for a node.
@@ -54,6 +57,9 @@ pub struct NodeActors {
     /// The last sample of the node's newest run whose sample the hub
     /// withdrew (`ended`, [`HubHandle::track`]).
     pub ended: watch::Receiver<Option<NodeResources>>,
+    /// The ports of the node's newest spawn ([`prepare_spawn`]): those its zebrad listens on
+    /// while it runs, which an edit of the node's ports since may have left out of its spec.
+    pub launched: watch::Receiver<Vec<NodePort>>,
 }
 
 /// Logs what [`config::recover`] found for `node`'s files: the rollback,
@@ -118,10 +124,47 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
     }
 }
 
+/// Before a spawn for a start with `options`: one reading of the node's spec gives the managed
+/// keys of its `zebrad.toml` (`files`), written again, and the addresses zebrad will listen on
+/// ([`registry::listeners`]), which the spawn checks and its run records, so the file and the
+/// run never come from two readings while the node's ports change. The keys are written again
+/// so an edit on disk to one, made while zebrad ran, does not reach a crash restart. The write
+/// is skipped while another writer holds `config_writer` (a config apply writing the file),
+/// except in the apply's own starts ([`StartOptions::holds_config`]), which write nothing
+/// meanwhile. What fails is logged, and zebrad starts all the same: it reports a broken file,
+/// and the editor can fix it. The reading's ports go to `launched`.
+fn prepare_spawn(
+    launcher: &Paths,
+    files: &NodePaths,
+    spec: &watch::Receiver<NodeSpec>,
+    config_writer: &Semaphore,
+    launched: &watch::Sender<Vec<NodePort>>,
+    options: StartOptions,
+) -> Vec<Listener> {
+    let (id, keys, listeners) = {
+        let spec = spec.borrow();
+        launched.send_replace(spec.ports.clone());
+        let listeners = registry::listeners(&spec);
+        (spec.id.clone(), spec.managed_keys(launcher), listeners)
+    };
+    let permit = config_writer.try_acquire();
+    if permit.is_ok() || options.holds_config {
+        let _span = log_span::node_span(&id).entered();
+        if let Err(err) = config::ensure(files, &keys) {
+            tracing::error!(%err, "could not update the managed keys in zebrad.toml");
+        }
+    }
+    listeners
+}
+
 /// Starts the actors of the node whose spec `spec` follows, as `config` says:
-/// its supervisor, which runs the zebrad in `config` from `spawner`'s thread,
-/// checks `listeners` before every start and kills zebrad when a stop takes
-/// longer than the node's stop grace, its RPC monitor and its metrics poller,
+/// its supervisor, which runs zebrad from `spawner`'s thread once the node's
+/// handle set its program (it resolves it at every start, so a program that
+/// does not resolve now does not keep Zeal from opening), writes the managed keys of
+/// `zebrad.toml` again and checks the ports from one reading of `spec` before every spawn
+/// ([`prepare_spawn`]), and kills zebrad when a stop takes
+/// longer than the node's stop grace, its RPC monitor, which marks each run
+/// ready once its RPC answers, and its metrics poller,
 /// which count their requests on one counter for the node; and tracks the
 /// node on `hub`, which reads the process tree of each of the supervisor's
 /// runs. The node is registered on the hub before its supervisor exists, so
@@ -137,20 +180,35 @@ pub fn spawn(
     hub: &HubHandle,
     spawner: &Spawner,
     spec: watch::Receiver<NodeSpec>,
-    listeners: watch::Receiver<Vec<Listener>>,
+    config_writer: Arc<Semaphore>,
 ) -> io::Result<NodeActors> {
     let current = spec.borrow().clone();
     // What is logged before this returns is about the node as it is now.
     let _entered = log_span::node_span(&current.id).entered();
     let log_span = LogSpan::Node(spec.clone());
     let node = current.paths(&config.paths);
-    let zebrad = config.zebrad_for(&current.program)?;
-    let command = ZebradCommand::new(zebrad, node.zebrad_config());
+    let imp = impls::of(current.kind);
+    let command = ZebradCommand {
+        imp,
+        ..ZebradCommand::new(current.kind.program(), node.zebrad_config())
+    };
     let mut supervisor_config = SupervisorConfig::new(command);
+    supervisor_config.unresolved = Some("the node's program is resolved when it starts".into());
+    let (launcher, files, keys_of) = (config.paths.clone(), node.clone(), spec.clone());
+    let (launched_tx, launched) = watch::channel(Vec::new());
+    supervisor_config.before_spawn = Some(BeforeSpawn(Arc::new(move |options| {
+        prepare_spawn(
+            &launcher,
+            &files,
+            &keys_of,
+            &config_writer,
+            &launched_tx,
+            options,
+        )
+    })));
     supervisor_config.stop_grace = Duration::from_secs(current.stop_grace_secs);
     supervisor_config.pidfile = Some(node.pidfile());
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));
-    supervisor_config.listeners = listeners;
     supervisor_config.log_span = log_span.clone();
     let (finals, final_requests) = FinalReadings::channel();
     supervisor_config.final_readings = Some(finals);
@@ -171,6 +229,7 @@ pub fn spawn(
         MonitorConfig {
             requests: Arc::clone(&requests),
             span: log_span.clone(),
+            supervisor: Some(supervisor.clone()),
             ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_cadence)
         },
     );
@@ -179,6 +238,7 @@ pub fn spawn(
         config.metrics_interval,
         log_span,
         Arc::clone(&requests),
+        imp,
     );
     let (resources, ended) = hub.track(spec, supervisor.watch_probe(), Some(final_requests));
     Ok(NodeActors {
@@ -191,6 +251,7 @@ pub fn spawn(
         metrics,
         resources,
         ended,
+        launched,
     })
 }
 
@@ -334,11 +395,11 @@ mod tests {
         let (tx, mut events) = mpsc::unbounded_channel();
         let _default =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
-        let (_listeners, listeners) = watch::channel(Vec::new());
         let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
         let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
         let (spec_tx, spec_rx) = watch::channel(spec.clone());
-        let actors = spawn(&config, &hub, &spawner, spec_rx, listeners).expect("spawn");
+        let writer = Arc::new(Semaphore::new(1));
+        let actors = spawn(&config, &hub, &spawner, spec_rx, writer).expect("spawn");
         spec_tx.send_replace(NodeSpec {
             id: NodeId::new("zebrad-testnet").expect("a valid id"),
             ..spec
@@ -382,8 +443,15 @@ mod tests {
                 MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval)),
             )
         });
-        let _metrics =
-            span.in_scope(|| poller::spawn(status, interval, LogSpan::Current, Arc::default()));
+        let _metrics = span.in_scope(|| {
+            poller::spawn(
+                status,
+                interval,
+                LogSpan::Current,
+                Arc::default(),
+                &impls::ZEBRAD,
+            )
+        });
 
         for seen in wait_for(
             &mut events,
@@ -421,7 +489,13 @@ mod tests {
                 ..MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval))
             },
         );
-        let _metrics = poller::spawn(status, interval, LogSpan::Node(spec), Arc::default());
+        let _metrics = poller::spawn(
+            status,
+            interval,
+            LogSpan::Node(spec),
+            Arc::default(),
+            &impls::ZEBRAD,
+        );
         let needles = ["polling zebrad failed", "reading zebrad's metrics failed"];
         for seen in wait_for(&mut events, &needles).await {
             assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");

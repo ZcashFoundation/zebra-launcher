@@ -5,9 +5,9 @@ use std::{cell::Cell, fmt};
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeUpdate, OpenTarget,
-    PeerInfo, Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo,
-    UpdateState, events,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodeUpdate,
+    OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
+    UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -133,7 +133,8 @@ struct UpdateNodeArgs<'a> {
     update: &'a NodeUpdate,
 }
 
-/// Changes a node's name, start at launch, stop grace period or network, and returns it.
+/// Changes a node's name, start at launch, stop grace period, network, ports or program, and
+/// returns it. New ports and a new program take effect at the node's next start.
 pub async fn update_node(node: &NodeId, update: NodeUpdate) -> ApiResult<NodeInfo> {
     if !is_tauri() {
         return Ok(wire(
@@ -393,7 +394,9 @@ struct ApplyConfigArgs<'a> {
     token: &'a str,
 }
 
-/// Writes a node's config and restarts it. `Err` means nothing was written.
+/// Writes a node's config and restarts it. `Err` means the file is as it was: nothing was
+/// written, or (`not_started`) the restart was refused before zebrad ran, the previous file
+/// was put back, and zebrad is left stopped.
 pub async fn apply_config(
     node: &NodeId,
     text: String,
@@ -521,6 +524,83 @@ pub async fn pick_data_dir() -> ApiResult<Option<String>> {
         return Ok(wire(mock::pick_data_dir().await)?);
     }
     Ok(tauri::invoke0("pick_data_dir").await?)
+}
+
+/// Whether this computer can run the releases Zeal downloads: Linux only, where Zebra and Zakura
+/// publish binaries (the backend refuses them elsewhere too). The webview runs on the backend's
+/// computer, so its platform is the backend's; the mock plays Linux unless `?os=` says otherwise.
+pub fn releases_offered() -> bool {
+    if !is_tauri() {
+        return mock::nodes::releases_offered();
+    }
+    web_sys::window()
+        .and_then(|window| window.navigator().platform().ok())
+        .is_some_and(|platform| platform.contains("Linux"))
+}
+
+/// Opens the system's file picker for a node's program. `None` when the user cancelled.
+pub async fn pick_program() -> ApiResult<Option<String>> {
+    if !is_tauri() {
+        return Ok(wire(mock::nodes::pick_program().await)?);
+    }
+    Ok(tauri::invoke0("pick_program").await?)
+}
+
+#[derive(Serialize)]
+struct CheckProgramArgs<'a> {
+    kind: NodeKind,
+    path: &'a str,
+}
+
+/// Runs a picked file with `--version`, as the backend does before a node of `kind` takes it:
+/// the version it gives, or why it is refused ("this is zebrad, not zakurad").
+pub async fn check_program(kind: NodeKind, path: String) -> ApiResult<String> {
+    if !is_tauri() {
+        return Ok(wire(
+            mock::nodes::check_program(kind, path)
+                .await
+                .map_err(ApiError)?,
+        )?);
+    }
+    Ok(tauri::invoke("check_program", &CheckProgramArgs { kind, path: &path }).await?)
+}
+
+#[derive(Serialize)]
+struct ReleaseArgs<'a> {
+    kind: NodeKind,
+    tag: Option<&'a str>,
+}
+
+/// The releases of `kind` Zeal offers or keeps, each with its state, newest first (none off
+/// Linux).
+pub async fn list_releases(kind: NodeKind) -> ApiResult<Vec<ReleaseInfo>> {
+    if !is_tauri() {
+        return Ok(wire(mock::nodes::list_releases(kind))?);
+    }
+    Ok(tauri::invoke("list_releases", &ReleaseArgs { kind, tag: None }).await?)
+}
+
+/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it unchanged.
+pub async fn fetch_release(kind: NodeKind, tag: String) -> ApiResult<()> {
+    if !is_tauri() {
+        return mock::nodes::fetch_release(kind, tag)
+            .await
+            .map_err(ApiError);
+    }
+    let args = ReleaseArgs {
+        kind,
+        tag: Some(&tag),
+    };
+    Ok(tauri::invoke("fetch_release", &args).await?)
+}
+
+/// Fetches the release lists from GitHub now.
+pub async fn refresh_releases() -> ApiResult<()> {
+    if !is_tauri() {
+        mock::nodes::refresh_releases().await;
+        return Ok(());
+    }
+    Ok(tauri::invoke0("refresh_releases").await?)
 }
 
 #[derive(Serialize)]

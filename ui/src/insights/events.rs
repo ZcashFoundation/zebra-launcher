@@ -11,11 +11,11 @@ use std::{
 };
 
 use launcher_types::{
-    ApplyError, ApplyOutcome, ExitClass, ExitInfo, Phase, Status, UpdateInfo, UpdateState,
+    ApplyError, ApplyOutcome, ExitClass, ExitInfo, NodeKind, Phase, Status, UpdateInfo, UpdateState,
 };
 
 use crate::{
-    format::{exit_class_text, exit_code_words, rough_duration},
+    format::{exit_class_text, exit_code_words, named, rough_duration},
     update_text::update_failure_title,
 };
 
@@ -57,7 +57,13 @@ pub struct ExitNote {
 
 /// Reads an exit note; `None` for any other text.
 pub fn parse_exit_note(message: &str) -> Option<ExitNote> {
-    let rest = message.strip_prefix("zebrad exited")?.trim();
+    let rest = (NodeKind::ALL.iter())
+        .find_map(|kind| {
+            message
+                .strip_prefix(kind.program())?
+                .strip_prefix(" exited")
+        })?
+        .trim();
     if let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
         let mut parts = inner.split(", ");
         let code = match parts.next()? {
@@ -87,6 +93,7 @@ fn exit_class_named(name: &str) -> Option<ExitClass> {
         "ConfigError" => ExitClass::ConfigError,
         "EosHalt" => ExitClass::EosHalt,
         "DbLocked" => ExitClass::DbLocked,
+        "DbOpenFailed" => ExitClass::DbOpenFailed,
         "PortInUse" => ExitClass::PortInUse,
         "SpawnFailed" => ExitClass::SpawnFailed,
         "Crash" => ExitClass::Crash,
@@ -101,6 +108,7 @@ pub fn exit_words(class: ExitClass) -> &'static str {
         ExitClass::ConfigError => "configuration rejected",
         ExitClass::EosHalt => "end of support reached",
         ExitClass::DbLocked => "state database locked",
+        ExitClass::DbOpenFailed => "state database not opened",
         ExitClass::PortInUse => "port in use",
         ExitClass::SpawnFailed => "could not start",
         ExitClass::Crash => "crash",
@@ -126,15 +134,24 @@ fn exit_tone(class: Option<ExitClass>, code: Option<i32>, requested: bool) -> To
     }
 }
 
-/// The row for how the last run ended, from the status.
+/// The row for how the last run ended, from the status: `zebrad exited: crash (code 101)`, or
+/// `zebrad did not start: port in use` for a start refused before the spawn
+/// (`zebrad could not be started` when the program could not be started).
 pub fn exit_event(exit: &ExitInfo) -> RunEvent {
-    event(
-        exit.at,
-        EventKind::Exited,
+    let text = if exit.spawned {
         format!(
             "zebrad exited: {}",
             ending_words(Some(exit.class), exit.code)
-        ),
+        )
+    } else if exit.class == ExitClass::SpawnFailed {
+        exit_class_text(exit.class).to_owned()
+    } else {
+        format!("zebrad did not start: {}", exit_words(exit.class))
+    };
+    event(
+        exit.at,
+        EventKind::Exited,
+        text,
         exit_tone(Some(exit.class), exit.code, exit.requested),
     )
 }
@@ -201,6 +218,18 @@ fn stop_requested_event(graceful: bool, at: SystemTime) -> RunEvent {
 /// The typed event of a launcher note, the lines the supervisor adds to the log stream
 /// (`LogStream::Launcher`) for its own decisions. `None` for a note the timeline does not show.
 pub fn launcher_event(message: &str, at: SystemTime) -> Option<RunEvent> {
+    // A Zakura node's notes name zakurad: read as zebrad's, and told with its name.
+    let zakura = NodeKind::Zakura;
+    if message.contains(zakura.program()) {
+        let mut event = zebrad_event(&message.replace(zakura.program(), "zebrad"), at)?;
+        event.text = named(&event.text, zakura);
+        return Some(event);
+    }
+    zebrad_event(message, at)
+}
+
+/// [`launcher_event`] for a note that names zebrad.
+fn zebrad_event(message: &str, at: SystemTime) -> Option<RunEvent> {
     let message = message.trim();
     if let Some(rest) = message.strip_prefix("zebrad started") {
         let pid = rest
@@ -322,6 +351,15 @@ pub fn launcher_event(message: &str, at: SystemTime) -> Option<RunEvent> {
 /// The events of a status change the UI observed: a new phase, a new last exit, a stale zebrad
 /// found. `now` dates them, except the exit, which the backend dated itself.
 pub fn status_events(previous: &Status, next: &Status, now: SystemTime) -> Vec<RunEvent> {
+    let mut events = zebrad_status_events(previous, next, now);
+    for event in &mut events {
+        event.text = named(&event.text, next.kind);
+    }
+    events
+}
+
+/// [`status_events`], told of zebrad.
+fn zebrad_status_events(previous: &Status, next: &Status, now: SystemTime) -> Vec<RunEvent> {
     let mut events = Vec::new();
     if let Some(exit) = &next.last_exit
         && previous.last_exit.as_ref() != Some(exit)
@@ -809,13 +847,10 @@ mod tests {
             phase: Phase::Running,
             pid: Some(pid),
             started_at: Some(at(10)),
+            run: 1,
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: None,
-            last_exit: None,
-            stale: None,
-            stop_is_graceful: true,
-            restarts: 0,
-            last_stop: None,
+            ..Status::default()
         }
     }
 
@@ -826,6 +861,7 @@ mod tests {
             detail: Some("thread 'main' panicked".into()),
             at: at(at_secs),
             requested: false,
+            spawned: true,
         }
     }
 
@@ -915,6 +951,7 @@ mod tests {
                 detail: None,
                 at: at(99),
                 requested: false,
+                spawned: true,
             }),
             ..Status::default()
         };
@@ -930,6 +967,35 @@ mod tests {
             "Not restarting: zebrad rejected its configuration"
         );
         assert_eq!(events[1].tone, Tone::Critical);
+        // A start refused before the spawn: nothing ran, so nothing exited.
+        let refused = Status {
+            phase: Phase::Failed {
+                class: ExitClass::PortInUse,
+            },
+            last_exit: Some(ExitInfo {
+                code: None,
+                class: ExitClass::PortInUse,
+                spawned: false,
+                ..crashed(99)
+            }),
+            ..Status::default()
+        };
+        let events = status_events(&stopped, &refused, now);
+        assert_eq!(events[0].text, "zebrad did not start: port in use");
+        let not_spawned = Status {
+            phase: Phase::Failed {
+                class: ExitClass::SpawnFailed,
+            },
+            last_exit: Some(ExitInfo {
+                code: None,
+                class: ExitClass::SpawnFailed,
+                spawned: false,
+                ..crashed(99)
+            }),
+            ..Status::default()
+        };
+        let events = status_events(&stopped, &not_spawned, now);
+        assert_eq!(events[0].text, "zebrad could not be started");
         // A clean, requested stop.
         let clean = Status {
             last_exit: Some(ExitInfo {
@@ -938,6 +1004,7 @@ mod tests {
                 detail: None,
                 at: at(99),
                 requested: true,
+                spawned: true,
             }),
             ..Status::default()
         };

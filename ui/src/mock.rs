@@ -28,7 +28,7 @@
 //! | `?nopeers` | zebrad finds no peers: 0 peers in every sample and gauge, an empty peer list, the initial connections fail and the log waits for ready peers (the verdict's "No peers" once two minutes of samples agree). |
 //! | `?rpcfail` | Zeal cannot read zebrad's RPC cookie: every poll of the tip fails, 10 s apart, so no statistics, details or metrics come, and the RPC problem counts up from the first failure ("Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC not answering" after a minute). |
 //! | `?crashloop` | zebrad panics about 15 s after every start and the launcher restarts it after a backoff that doubles (5, 10, 20 s): "zebrad crashed", then "Crash loop" from the third crash, with the exits and restarts in the log and on the timeline. |
-//! | `?os=macos`, `?os=windows` | The resource samples report that platform's figures: memory pressure on macOS; commit, handles, and no thread counts or parent links on Windows ([`resources`]). Linux is the default. |
+//! | `?os=macos`, `?os=windows` | The resource samples report that platform's figures: memory pressure on macOS; commit, handles, and no thread counts or parent links on Windows ([`resources`]). Linux is the default. Off Linux no release is listed or fetched, so the add-node dialog offers no Release. |
 //! | `?children` | zebrad runs a `block_notify_command` in cycles of three resource samples: an `sh` with `notify-block` under it, then also 40 `curl`s, more than a sample lists ("and 11 more"), then `notify-block` alone, orphaned ([`resources::block_notify`]). |
 //! | `?unreadable` | The resource samples report CPU and I/O as refused by the OS: the CPU tile reads "not available" and the Disk tile "the system does not report them". |
 //! | `?readerpanic` | The resource reader panics 30 s into the first run: the samples stop while zebrad keeps running, so the Resources card says it is not measured until zebrad's next run, which Restart starts ([`resources::reader_panicked`]). |
@@ -41,7 +41,7 @@
 //! | `?lowmem=restart` | As `?lowmem`, on an 8 GiB computer whose syncing zebrad holds most of it, as in zebra#9699: the verdict offers Restart. |
 //! | `?nofit` | The volume with the main node's data has 40 GB free beside its 248.3 GB of state while it syncs Mainnet: "The chain may not fit" after a minute, at once with `?backfill`. |
 //! | `?leftover` | Removing a node with its chain state deleted takes it off the list but leaves its folder behind, as when the backend cannot delete a file: the error banner names the folder. |
-//! | `?herd` | Five more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura, Zaino and the zcashd compatibility build on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). |
+//! | `?herd` | Three more nodes run beside zebrad (Zebra and a pruned Zakura on Testnet, Zakura on Mainnet), so the shell shows the sidebar, the overview and node pages of several nodes, and the add-node dialog adds more ([`herd`], docs/MULTI-NODE.md). Each node's process tree has samples of its own, and the computer has 16 CPUs and 32 GiB ([`resources`]). |
 //! | `?beta=unavailable` | Beta is disabled in the add-node picker and mock `add_node` rejects a Beta draft, even when its pin is newer than Stable. Without this mock-only override, channel availability follows the actual pins. |
 //! | `?attip` | zebrad is at the tip near 3,551,000 (past NU7) and mines a block every 25 s. The end of support keeps its distance above the tip. |
 //! | `?tip=<h>` | Like `?attip`, at height `h`, a block per the era's target spacing. |
@@ -648,8 +648,11 @@ impl Mock {
     fn start_at(&self, started_at: SystemTime) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let program = self.info.with_untracked(|info| info.program.clone());
         self.status.update(|status| {
             status.phase = Phase::Starting;
+            status.run = status.run.saturating_add(1);
+            status.program = Some(program);
             status.pid = Some(pid);
             status.started_at = Some(started_at);
             status.rpc_addr = None;
@@ -682,6 +685,7 @@ impl Mock {
                         ),
                         at: clock::now(),
                         requested: false,
+                        spawned: true,
                     });
                 });
             });
@@ -735,6 +739,11 @@ impl Mock {
 
     fn stop(&self, then_start: bool) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        // A stop ends a start that downloads its release.
+        if self.status.with_untracked(|s| s.downloading.is_some()) {
+            self.status.update(|status| status.downloading = None);
+            return;
+        }
         self.status.update(|status| status.phase = Phase::Stopping);
         self.note("stop requested (stdin closed)");
         self.after(Duration::from_millis(1500), move |mock| {
@@ -754,6 +763,7 @@ impl Mock {
                     detail: None,
                     at: clock::now(),
                     requested: true,
+                    spawned: true,
                 });
             });
             mock.clear_run();
@@ -797,6 +807,7 @@ impl Mock {
                     detail: Some("killed by signal 9".into()),
                     at: clock::now(),
                     requested: false,
+                    spawned: true,
                 }
             } else {
                 ExitInfo {
@@ -805,6 +816,7 @@ impl Mock {
                     detail: Some(format!("{PANIC_LINE} {PANIC_DETAIL}")),
                     at: clock::now(),
                     requested: false,
+                    spawned: true,
                 }
             });
         });
@@ -1006,7 +1018,15 @@ async fn start_zebrad() -> Result<(), String> {
     if mock.flags.running && matches!(mock.phase(), Phase::Starting | Phase::Running) {
         return Err("(mock) another start is in progress".into());
     }
-    if mock.start_allowed() {
+    if !mock.start_allowed() || mock.status.with_untracked(|s| s.downloading.is_some()) {
+        return Ok(());
+    }
+    let generation = mock.generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let (kind, program) = mock
+        .info
+        .with_untracked(|info| (info.kind, info.program.clone()));
+    let current = || mock.generation.load(Ordering::Relaxed) == generation;
+    if nodes::fetch_for_start(kind, program, &mock.status, current).await? {
         mock.start();
     }
     Ok(())

@@ -40,6 +40,15 @@ pub enum SettingsError {
     /// The node list breaks a rule every saved list keeps.
     #[error("the node list cannot be saved: {0}")]
     Nodes(#[from] NodeListError),
+    /// `launcher.json` was written by a newer Zeal, whose nodes this one may not know how to
+    /// run: the file is left as it is.
+    #[error(
+        "{} was written by a newer Zeal (schema version {found}; this one reads up to {}), \
+         and was left as it is: open it with the newer Zeal, or move it aside to start afresh",
+        .path.display(),
+        Settings::SCHEMA_VERSION
+    )]
+    Newer { path: PathBuf, found: u64 },
     /// The settings task has stopped.
     #[error("the settings store has stopped")]
     Closed,
@@ -158,11 +167,14 @@ impl SettingsStore {
     /// Loads `launcher.json` and starts the actor task. Must be called inside a
     /// Tokio runtime.
     ///
-    /// A missing file gives the defaults and the first node, on Mainnet. A
-    /// corrupt file (one that does not parse, or whose node list breaks the
-    /// rules of [`nodes::check_list`]) is logged, moved to
-    /// `launcher.json.corrupt` (replacing an older backup) and replaced by the
-    /// defaults on the next update.
+    /// A missing file gives the defaults and the first node, on Mainnet. A file
+    /// from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
+    /// refused with [`SettingsError::Newer`] and left as it is. A corrupt file
+    /// (one that does not parse, or whose node list breaks the rules of
+    /// [`nodes::check_list`] once a port given twice is dropped for the registry
+    /// to replace) is logged, moved to `launcher.json.corrupt`
+    /// (replacing an older backup) and replaced by the defaults on the next
+    /// update.
     ///
     /// A file older than schema version 2 (or without a `schema_version`) was
     /// written by a launcher that had no first-run flow: it is migrated by
@@ -171,7 +183,9 @@ impl SettingsStore {
     /// network, data directory, start at launch and stop grace become the
     /// first node ([`NodeSpec::first`]), whose files stay where they are.
     /// A migrated file is written back; if the write fails the migrated
-    /// settings are still used and saved on the next update.
+    /// settings are still used and saved on the next update. Every file of an
+    /// older schema version is first kept as it was, as `launcher.json.v<version>`,
+    /// for going back to the Zeal that wrote it.
     ///
     /// A node saved before Zeal set its `network.cache_dir` gets a peer cache
     /// of its own, or keeps the value its `zebrad.toml` gives
@@ -379,6 +393,7 @@ fn parse(
             migrated = true;
         }
     }
+    drop_bad_ports(&mut nodes);
     nodes::check_list(&nodes)?;
     for node in &mut nodes {
         let decided = herd::peers::adopt(node, paths, zebra_cache_dir);
@@ -387,9 +402,9 @@ fn parse(
             migrated = true;
         }
     }
-    if migrated {
-        settings.schema_version = Settings::SCHEMA_VERSION;
-    }
+    // The next save is this build's, which may hold a program an older Zeal does not know:
+    // marked with this build's version, such a Zeal refuses it rather than reset it.
+    settings.schema_version = Settings::SCHEMA_VERSION;
     Ok((settings, nodes, migrated))
 }
 
@@ -407,8 +422,17 @@ fn load(
         }
         Err(err) => return Err(err.into()),
     };
+    let found = stored_schema_version(&bytes);
+    if found > u64::from(Settings::SCHEMA_VERSION) {
+        return Err(SettingsError::Newer { path, found });
+    }
     match parse(&bytes, paths, zebra_cache_dir) {
-        Ok(loaded) => Ok(loaded),
+        Ok(loaded) => {
+            if found < u64::from(Settings::SCHEMA_VERSION) {
+                keep_older(&path, found, &bytes);
+            }
+            Ok(loaded)
+        }
         Err(err) => {
             let backup = corrupt_path(&path);
             tracing::warn!(
@@ -452,6 +476,35 @@ fn sanitize_node(node: &mut NodeSpec) {
     }
 }
 
+/// Drops every port of a loaded node that an earlier node, or an earlier role of its own,
+/// already gives, so a list with a port given twice still loads: a hand edit, or a migrated
+/// node whose `zebrad.toml` puts P2P on another role's default (8080, the health port's). The
+/// registry gives each role left without a port a free one ([`nodes::add_missing_ports`]) and
+/// saves the list; a save of a list with a port given twice is still refused. A port of a
+/// role the node's kind does not listen on, or of a role it has a port for already, goes too.
+fn drop_bad_ports(nodes: &mut [NodeSpec]) {
+    let mut seen = Vec::new();
+    for node in nodes {
+        let mut kept = Vec::new();
+        for port in std::mem::take(&mut node.ports) {
+            let bad = nodes::role_problem(node.kind, &kept, port.role)
+                .or(seen.contains(&port.port).then_some("it is given twice"));
+            if let Some(why) = bad {
+                tracing::warn!(
+                    node = %node.id,
+                    role = ?port.role,
+                    port = port.port,
+                    "launcher.json gives a port that cannot be used ({why}); dropping it"
+                );
+            } else {
+                seen.push(port.port);
+                kept.push(port);
+            }
+        }
+        node.ports = kept;
+    }
+}
+
 /// Replaces the values of a loaded file that [`validate`] would refuse with
 /// their defaults, so a hand-edited or older `launcher.json` still loads.
 fn sanitize(settings: &mut Settings) {
@@ -474,11 +527,30 @@ fn corrupt_path(path: &std::path::Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Keeps `bytes`, a file of the older schema version `found`, as `launcher.json.v<found>`
+/// before this build writes its own version over it: an older Zeal reads values this build
+/// adds as corrupt (and one from before [`SettingsError::Newer`] resets the node list), so
+/// going back to one needs the file as it was. A copy from an earlier upgrade from the same
+/// version is replaced. A copy that cannot be written is logged and the load goes on.
+fn keep_older(path: &Path, found: u64, bytes: &[u8]) {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".v{found}"));
+    let copy = PathBuf::from(name);
+    match fsutil::write_atomic(&copy, bytes) {
+        Ok(()) => tracing::info!(copy = %copy.display(), "kept the older launcher.json"),
+        Err(err) => tracing::warn!(
+            %err,
+            copy = %copy.display(),
+            "could not keep a copy of the older launcher.json"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use launcher_types::{NodeKind, UpdateMode};
+    use launcher_types::{NodeKind, UpdateMode, node_ports};
     use tokio::time::timeout;
 
     use super::*;
@@ -577,7 +649,10 @@ mod tests {
             let written = fs::read(paths.settings_file()).expect("read");
             let on_disk: Settings = serde_json::from_slice(&written).expect("json");
             assert_eq!(on_disk, current, "the migration is written back");
-            assert_eq!(stored_schema_version(&written), 3);
+            assert_eq!(
+                stored_schema_version(&written),
+                u64::from(Settings::SCHEMA_VERSION)
+            );
             assert_eq!(store.nodes().len(), 1);
             assert_eq!(store.nodes()[0].id.as_str(), "zebrad-testnet");
         }
@@ -604,7 +679,7 @@ mod tests {
         let written = fs::read(paths.settings_file()).expect("read");
         assert_eq!(
             stored_schema_version(&written),
-            3,
+            u64::from(Settings::SCHEMA_VERSION),
             "but the file has the node list"
         );
     }
@@ -688,7 +763,7 @@ mod tests {
 
         let store = SettingsStore::open(&paths).expect("open");
         let settings = store.current();
-        assert_eq!(settings.schema_version, 3);
+        assert_eq!(settings.schema_version, Settings::SCHEMA_VERSION);
         assert_eq!(settings.update_mode, UpdateMode::Notify);
         assert!(!settings.close_to_tray);
         assert!(settings.first_run_done);
@@ -729,16 +804,19 @@ mod tests {
             .expect("table")
             .remove("cache_dir");
         assert_eq!(doc.to_string(), zebrad_toml, "nothing else changes");
-        // The migration is written back once, as version 3.
+        // The migration is written back once, as this build's version.
         let written = fs::read(paths.settings_file()).expect("read");
-        assert_eq!(stored_schema_version(&written), 3);
+        assert_eq!(
+            stored_schema_version(&written),
+            u64::from(Settings::SCHEMA_VERSION)
+        );
         drop(store);
         let reopened = SettingsStore::open(&paths).expect("reopen");
         assert_eq!(reopened.nodes(), [node]);
         assert_eq!(
             fs::read(paths.settings_file()).expect("read"),
             written,
-            "a version 3 file is read as it is"
+            "a file of this version is read as it is"
         );
     }
 
@@ -760,6 +838,29 @@ mod tests {
             node.autostart,
             "a version 2 file without the key started the node"
         );
+    }
+
+    /// A version 2 `zebrad.toml` with P2P on 8080, the health port's default, migrated into a
+    /// node with 8080 twice, which broke the list's rules: the whole file was reset, the first
+    /// run included. The health port is dropped instead, and the registry gives it another.
+    #[tokio::test]
+    async fn a_port_given_twice_at_load_is_given_again_not_a_reset() {
+        let (_dir, paths) = paths();
+        version_2_install(
+            &paths,
+            r#"{ "schema_version": 2, "first_run_done": true, "update_mode": "notify" }"#,
+            Some("[network]\nnetwork = \"Mainnet\"\nlisten_addr = \"0.0.0.0:8080\"\n"),
+        );
+        let store = SettingsStore::open(&paths).expect("open");
+        assert!(store.current().first_run_done, "not reset");
+        assert_eq!(store.current().update_mode, UpdateMode::Notify);
+        assert!(!corrupt_path(&paths.settings_file()).exists());
+        let mut nodes = store.nodes();
+        assert_eq!(nodes[0].port(PortRole::P2p), Some(8080));
+        assert_eq!(nodes[0].port(PortRole::Health), None);
+        assert!(nodes::add_missing_ports(&mut nodes, &|_, _| false));
+        assert_eq!(nodes[0].port(PortRole::Health), Some(28080));
+        assert_eq!(nodes::check_list(&nodes), Ok(()));
     }
 
     #[tokio::test]
@@ -794,6 +895,11 @@ mod tests {
             id: launcher_types::NodeId::new("zebrad-mainnet-2").expect("id"),
             name: "Zebra · Mainnet 2".into(),
             layout: NodeLayout::Folder,
+            ports: node_ports(
+                NodeKind::Zebrad,
+                Network::Mainnet,
+                &[8233, 8232, 9999, 8080],
+            ),
             ..NodeSpec::first(Network::Mainnet)
         };
         let mut json: serde_json::Value =
@@ -829,6 +935,7 @@ mod tests {
         nodes.push(NodeSpec {
             id: launcher_types::NodeId::new("zebrad-testnet").expect("id"),
             layout: NodeLayout::Folder,
+            ports: node_ports(NodeKind::Zebrad, Network::Testnet, &[9999]),
             ..NodeSpec::first(Network::Testnet)
         });
         timeout(T, store.save_nodes(nodes.clone()))
@@ -901,6 +1008,99 @@ mod tests {
             Network::Testnet,
             "the rest is kept"
         );
+        drop(store);
+
+        // M4 review: a port of a role the node's kind does not listen on, or a second port of
+        // a role, is dropped: the registry probed it before each start and kept it from others.
+        let mut extra = NodeSpec::first(Network::Testnet);
+        let ports = extra.ports.clone();
+        (extra.ports).extend(
+            [(PortRole::Quic, 18234), (PortRole::P2p, 30000)]
+                .map(|(role, port)| launcher_types::NodePort { role, port }),
+        );
+        let nodes = [serde_json::to_value(extra).expect("json")];
+        let edited = serde_json::json!({ "schema_version": 3, "nodes": nodes }).to_string();
+        version_2_install(&paths, &edited, None);
+        let store = SettingsStore::open(&paths).expect("open");
+        assert_eq!(store.nodes()[0].network, Network::Testnet, "not reset");
+        assert_eq!(store.nodes()[0].ports, ports);
+    }
+
+    /// Row 3 / seed 6: a Zakura node whose program is the bundled zebrad loaded, and ran
+    /// zebrad under Zakura's name. It breaks a rule, so the file counts as corrupt.
+    #[tokio::test]
+    async fn a_zakura_node_with_a_bundled_program_is_refused_at_load() {
+        let (_dir, paths) = paths();
+        let mut node = serde_json::to_value(NodeSpec::first(Network::Mainnet)).expect("json");
+        node["kind"] = serde_json::json!("zakura");
+        node["id"] = serde_json::json!("zakura-mainnet");
+        let zakura = serde_json::json!({ "schema_version": 3, "nodes": [node] }).to_string();
+        version_2_install(&paths, &zakura, None);
+        let store = SettingsStore::open(&paths).expect("open");
+        assert_eq!(store.nodes(), [NodeSpec::first(Network::Mainnet)]);
+        assert_eq!(
+            fs::read_to_string(corrupt_path(&paths.settings_file())).expect("backup"),
+            zakura
+        );
+    }
+
+    /// Seed 2: a file from a newer Zeal, with a program this build does not know, did not
+    /// parse, so it went to `launcher.json.corrupt` and the node list was reset. It is refused
+    /// and left where it is, and the error says why.
+    #[tokio::test]
+    async fn a_launcher_json_from_a_newer_zeal_is_refused_and_kept() {
+        let (_dir, paths) = paths();
+        let mut node = serde_json::to_value(NodeSpec::first(Network::Mainnet)).expect("json");
+        node["program"] = serde_json::json!({"from": "a_later_kind"});
+        let newer = serde_json::json!({
+            "schema_version": Settings::SCHEMA_VERSION + 1,
+            "first_run_done": true,
+            "nodes": [node]
+        })
+        .to_string();
+        version_2_install(&paths, &newer, None);
+        let err = SettingsStore::open(&paths).expect_err("a newer file");
+        assert!(
+            matches!(&err, SettingsError::Newer { found, .. }
+                if *found == u64::from(Settings::SCHEMA_VERSION) + 1),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("newer Zeal"), "{err}");
+        assert_eq!(
+            fs::read_to_string(paths.settings_file()).expect("kept"),
+            newer
+        );
+        assert!(!corrupt_path(&paths.settings_file()).exists());
+    }
+
+    /// A file of version 4, the last without the health port every node now gets: an older
+    /// Zeal cannot read the file once this build has saved its nodes, so it is kept as it was,
+    /// as `launcher.json.v4`. A file of this build's version gets no copy.
+    #[tokio::test]
+    async fn a_launcher_json_from_an_older_zeal_is_kept_before_it_is_written_over() {
+        let (_dir, paths) = paths();
+        let mut node = NodeSpec::first(Network::Mainnet);
+        node.ports.retain(|port| port.role != PortRole::Health);
+        let older =
+            serde_json::json!({ "schema_version": 4, "first_run_done": true, "nodes": [node] })
+                .to_string();
+        version_2_install(&paths, &older, None);
+        let store = SettingsStore::open(&paths).expect("open");
+        let copy = paths.config_dir().join("launcher.json.v4");
+        assert_eq!(fs::read_to_string(&copy).expect("the copy"), older);
+        timeout(T, store.save_nodes(vec![NodeSpec::first(Network::Mainnet)]))
+            .await
+            .expect("in time")
+            .expect("save");
+        drop(store);
+        SettingsStore::open(&paths).expect("reopen");
+        let copies = fs::read_dir(paths.config_dir())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy().starts_with("launcher.json.v"))
+            .count();
+        assert_eq!(copies, 1, "only the older file is kept");
+        assert_eq!(fs::read_to_string(&copy).expect("the copy"), older);
     }
 
     #[tokio::test]

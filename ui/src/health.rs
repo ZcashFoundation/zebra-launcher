@@ -11,9 +11,9 @@ pub(crate) mod resources;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeStats, Phase, RecoveryAction,
-    RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateState, eos_within,
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeInfo, NodeStats, Phase,
+    RecoveryAction, RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure,
+    UpdateInfo, UpdateState, eos_within,
     metrics::{KEPT_FAMILIES, names},
 };
 pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
@@ -22,8 +22,8 @@ pub use resources::{ResourceInput, machine_history, memory_carrier};
 use crate::{
     charts::{eta_text, percent_1},
     format::{
-        bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, relative,
-        rough_duration, thousands,
+        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
+        relative, rough_duration, thousands,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
@@ -34,7 +34,7 @@ use crate::{
 pub const RPC_FIRST_ANSWER: Duration = Duration::from_secs(60);
 /// A silent RPC this long is a problem, not a warning.
 pub const RPC_SILENT_PROBLEM: Duration = Duration::from_secs(5 * 60);
-/// A start without an RPC endpoint this long is slow.
+/// A start whose RPC has not answered this long is slow.
 pub const SLOW_START: Duration = Duration::from_secs(5 * 60);
 /// Fewer peers than this for [`FEW_PEERS_FOR`] wants a look.
 pub const FEW_PEERS: u32 = 3;
@@ -96,6 +96,8 @@ pub enum Action {
     /// Switch to the Logs page with this text filter (empty: no filter).
     ShowInLogs(String),
     OpenConfigure,
+    /// Node settings, where a node's ports and program change.
+    OpenNodeSettings,
     ResetConfig,
     CheckForUpdates,
     Install,
@@ -116,6 +118,7 @@ impl Action {
             Action::Restart => "Restart",
             Action::ShowInLogs(_) => "Show in logs",
             Action::OpenConfigure => "Open Configure",
+            Action::OpenNodeSettings => "Open Node settings",
             Action::ResetConfig => "Reset the configuration",
             Action::CheckForUpdates => "Check for updates",
             Action::Install => "Install",
@@ -206,6 +209,24 @@ pub struct HealthInput<'a> {
     pub phase_since: SystemTime,
 }
 
+/// What a node's end of support asks of the user: its program's name, the advice and the
+/// action. A Zeal update moves only a bundled zebrad on; a release or a picked file, of either
+/// kind, is replaced in Node settings.
+pub fn eos_advice(info: &NodeInfo) -> (&'static str, &'static str, Action) {
+    match info.program.channel() {
+        Some(_) => (
+            "zebrad",
+            "Update the launcher before then.",
+            Action::CheckForUpdates,
+        ),
+        None => (
+            info.kind.program(),
+            "Pick a newer release or file in Node settings before then.",
+            Action::OpenNodeSettings,
+        ),
+    }
+}
+
 /// Whether the post-update `failure` is the verdict of `input`'s node. An update that did not
 /// complete concerns every node. A node that did not come back concerns only itself, until it
 /// runs with RPC and its channel's zebrad, which is what the post-update check waited for.
@@ -220,15 +241,30 @@ fn update_failure_applies(failure: &UpdateHealthFailure, input: &HealthInput<'_>
     let back = input.status.phase == Phase::Running
         && input.status.rpc_addr.is_some()
         && input.stats.is_some_and(|stats| {
+            // A release or a picked file is not the update's: no version to wait for.
             info.program
                 .channel()
-                .version_matches(&stats.zebrad_version)
+                .is_none_or(|channel| channel.version_matches(&stats.zebrad_version))
         });
     !back
 }
 
-/// The verdict for `input`: the first rule that matches, in the specification's order.
+/// The verdict for `input`, about its node's program ([`named`]).
 pub fn health_verdict(input: &HealthInput<'_>) -> Verdict {
+    let mut verdict = first_rule(input);
+    let kind = input.status.kind;
+    verdict.headline = named(&verdict.headline, kind);
+    verdict.reason = named(&verdict.reason, kind);
+    for action in &mut verdict.actions {
+        if let Action::ShowInLogs(filter) = action {
+            *filter = named(filter, kind);
+        }
+    }
+    verdict
+}
+
+/// The verdict for `input`: the first rule that matches, in the specification's order.
+fn first_rule(input: &HealthInput<'_>) -> Verdict {
     let facts = Facts::new(input);
     // 1: the launcher itself, or this node, did not come back healthy from an update.
     if let Some(failure) = input
@@ -485,17 +521,18 @@ impl<'a> Facts<'a> {
         )
     }
 
-    /// The running release's end of support and the sentence about it.
-    fn eos(&self) -> Option<(&'a EosInfo, String)> {
+    /// The running release's end of support, the sentence about it and what to do.
+    fn eos(&self) -> Option<(&'a EosInfo, String, Action)> {
         let stats = self.input.stats?;
         let eos = stats.eos.as_ref()?;
+        let (program, advice, action) = eos_advice(self.input.resources.info);
         let sentence = format!(
-            "zebrad {} stops working at block {} (about {}). Update the launcher before then.",
+            "{program} {} stops working at block {} (about {}). {advice}",
             stats.zebrad_version,
             thousands(eos.block_height),
             local_date_short(eos.estimated_time)
         );
-        Some((eos, sentence))
+        Some((eos, sentence, action))
     }
 
     fn eos_headline(&self, eos: &EosInfo) -> String {
@@ -516,7 +553,11 @@ impl<'a> Facts<'a> {
         let detail = exit.and_then(|exit| exit.detail.as_deref());
         let mut parts = Vec::new();
         match (class, &status.stale) {
-            (ExitClass::DbLocked, Some(stale)) => parts.push(stale_text(stale)),
+            // A node from an earlier run that still holds the folder is the likely cause of
+            // a database Zakura could not open too.
+            (ExitClass::DbLocked | ExitClass::DbOpenFailed, Some(stale)) => {
+                parts.push(stale_text(stale))
+            }
             _ => {
                 if let Some(detail) = detail {
                     parts.push(first_line(detail).to_owned());
@@ -525,9 +566,10 @@ impl<'a> Facts<'a> {
         }
         parts.push(match exit {
             Some(exit) => format!(
-                "exited {} ({})",
+                "{} {}{}",
+                if exit.spawned { "exited" } else { "tried" },
                 relative(exit.at, self.now()),
-                exit_code_text(exit)
+                exit_code_note(exit)
             ),
             None => for_text(self.phase_for()),
         });
@@ -535,10 +577,17 @@ impl<'a> Facts<'a> {
         let actions = match class {
             ExitClass::ConfigError => vec![Action::OpenConfigure, Action::ResetConfig],
             ExitClass::EosHalt => Vec::new(),
-            ExitClass::DbLocked if status.stale.is_some() => vec![Action::StartKillingStale],
+            ExitClass::DbLocked | ExitClass::DbOpenFailed if status.stale.is_some() => {
+                vec![Action::StartKillingStale]
+            }
             ExitClass::DbLocked | ExitClass::Clean => vec![Action::Start],
+            ExitClass::DbOpenFailed => vec![
+                Action::Start,
+                Action::ShowInLogs(log_filter(detail, "state database")),
+            ],
+            // The ports change in Node settings: Configure shows them read-only.
             ExitClass::PortInUse => vec![
-                Action::OpenConfigure,
+                Action::OpenNodeSettings,
                 Action::ShowInLogs(log_filter(detail, "already in use")),
             ],
             ExitClass::SpawnFailed => {
@@ -627,9 +676,9 @@ impl<'a> Facts<'a> {
         }
         let reason = match &status.last_exit {
             Some(exit) => format!(
-                "{} ({}), {}",
+                "{}{}, {}",
                 sentence(exit_class_text(exit.class)),
-                exit_code_text(exit),
+                exit_code_note(exit),
                 relative(exit.at, self.now())
             ),
             None => "Not started yet".to_owned(),
@@ -640,7 +689,7 @@ impl<'a> Facts<'a> {
     // Rule 6.
     fn starting(&self) -> Verdict {
         let elapsed = self.run_for();
-        let slow = self.status().rpc_addr.is_none() && elapsed >= SLOW_START;
+        let slow = elapsed >= SLOW_START;
         let step = self
             .run()
             .and_then(|run| run.milestones.last())
@@ -804,7 +853,7 @@ impl<'a> Facts<'a> {
 
     // Rule 11.
     fn urgent(&self) -> Option<Verdict> {
-        if let Some((eos, sentence)) = self.eos()
+        if let Some((eos, sentence, action)) = self.eos()
             && eos_within(eos.estimated_time, self.now(), EOS_URGENT)
         {
             return Some(Verdict::new(
@@ -812,7 +861,7 @@ impl<'a> Facts<'a> {
                 11,
                 self.eos_headline(eos),
                 sentence,
-                vec![Action::CheckForUpdates],
+                vec![action],
             ));
         }
         if let Some(UpdateState::ReadyToInstall {
@@ -937,14 +986,14 @@ impl<'a> Facts<'a> {
 
     // Rule 16.
     fn eos_warning(&self) -> Option<Verdict> {
-        let (eos, sentence) = self.eos()?;
+        let (eos, sentence, action) = self.eos()?;
         eos_within(eos.estimated_time, self.now(), EOS_WARNING_WINDOW).then(|| {
             Verdict::new(
                 Level::Attention,
                 16,
                 self.eos_headline(eos),
                 sentence,
-                vec![Action::CheckForUpdates],
+                vec![action],
             )
         })
     }
@@ -1203,9 +1252,9 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
     lines.push(format!("Phase: {phase}"));
     if let Some(exit) = &status.last_exit {
         let mut text = format!(
-            "{} ({}), {}",
+            "{}{}, {}",
             exit_class_text(exit.class),
-            exit_code_text(exit),
+            exit_code_note(exit),
             local_datetime_short(exit.at)
         );
         if let Some(detail) = &exit.detail {
@@ -1293,7 +1342,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
     if !ports.is_empty() {
         lines.push(format!("Ports: {}", ports.join(" · ")));
     }
-    if let Some((eos, _)) = facts.eos() {
+    if let Some((eos, ..)) = facts.eos() {
         lines.push(format!(
             "End of support: block {}, about {} ({})",
             thousands(eos.block_height),
@@ -1358,7 +1407,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
         }
     }
 
-    let mut text = lines.join("\n");
+    let mut text = named(&lines.join("\n"), status.kind);
     text.push('\n');
     text
 }
@@ -1400,13 +1449,10 @@ mod tests {
             phase: Phase::Running,
             pid: Some(4242),
             started_at: Some(t(0)),
+            run: 1,
             rpc_addr: "127.0.0.1:8232".parse().ok(),
             metrics_addr: "127.0.0.1:9999".parse().ok(),
-            last_exit: None,
-            stale: None,
-            stop_is_graceful: true,
-            restarts: 0,
-            last_stop: None,
+            ..Status::default()
         }
     }
 
@@ -1787,6 +1833,7 @@ mod tests {
             ),
             at: t(secs),
             requested,
+            spawned: true,
         }
     }
 
@@ -1926,8 +1973,9 @@ mod tests {
             (
                 ExitClass::PortInUse,
                 "A port zebrad needs is already in use",
+                // M4 review: Configure shows the ports read-only; Node settings changes them.
                 vec![
-                    Action::OpenConfigure,
+                    Action::OpenNodeSettings,
                     Action::ShowInLogs(
                         "thread 'tokio-rt-worker' panicked at zebrad/src/x.rs:38:27:".into(),
                     ),
@@ -1960,6 +2008,11 @@ mod tests {
             );
             assert_eq!(verdict.actions, actions, "{class:?}");
         }
+        // M4 review: a Zakura node's verdicts named zebrad.
+        scene.status.kind = launcher_types::NodeKind::Zakura;
+        let verdict = scene.verdict();
+        assert_eq!(verdict.headline, "zakurad crashed");
+        scene.status.kind = launcher_types::NodeKind::Zebrad;
         // A spawn failure has no detail: the fallback filter.
         scene.status.phase = Phase::Failed {
             class: ExitClass::SpawnFailed,
@@ -1967,11 +2020,12 @@ mod tests {
         scene.status.last_exit = Some(ExitInfo {
             detail: None,
             code: None,
+            spawned: false,
             ..exit(ExitClass::SpawnFailed, None, 590, false)
         });
         let verdict = scene.verdict();
         assert_eq!(verdict.headline, "zebrad could not be started");
-        assert_eq!(verdict.reason, "exited 10 s ago (no exit code)");
+        assert_eq!(verdict.reason, "tried 10 s ago");
         assert_eq!(
             verdict.actions,
             vec![Action::Start, Action::ShowInLogs("zebrad".into())]
@@ -2108,16 +2162,14 @@ mod tests {
         assert_eq!(verdict.title(), "Starting");
         assert_eq!(verdict.reason, "State database opened · for 20 s");
         assert!(verdict.actions.is_empty());
-        // Five minutes without an RPC endpoint is slow.
+        // Five minutes without an answer from its RPC is slow.
         scene.now = t(5 * 60);
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (6, Level::Attention));
         assert_eq!(verdict.headline, "Slow start");
         assert_eq!(verdict.reason, "State database opened · for 5 min");
         assert_eq!(verdict.actions, vec![Action::ShowInLogs(String::new())]);
-        // With the RPC open it is a long start, not a slow one; a run from before this start
-        // lends no milestone.
-        scene.status.rpc_addr = "127.0.0.1:8232".parse().ok();
+        // Four minutes is not slow; a run from before this start lends no milestone.
         scene.insights = insights(&[tracing_started(0, 0)]);
         scene.status.started_at = Some(t(10));
         let verdict = scene.verdict();
@@ -2683,6 +2735,17 @@ mod tests {
             "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Update the launcher before then."
         );
         assert_eq!(verdict.actions, vec![Action::CheckForUpdates]);
+        // M4 review: a Zeal update does not move a node on a release or a picked file on.
+        scene.info.program = launcher_types::NodeProgram::Release {
+            tag: "v7.0.0".into(),
+        };
+        let verdict = scene.verdict();
+        assert_eq!(
+            verdict.reason,
+            "zebrad 7.0.0 stops working at block 3,160,000 (about 4 Nov 2026). Pick a newer release or file in Node settings before then."
+        );
+        assert_eq!(verdict.actions, vec![Action::OpenNodeSettings]);
+        scene.info.program = launcher_types::NodeProgram::Bundled;
         // Outside the window the date is a detail row, not a verdict.
         scene.stats.as_mut().unwrap().eos = Some(EosInfo {
             block_height: 3_160_000,

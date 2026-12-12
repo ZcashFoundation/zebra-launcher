@@ -2,22 +2,26 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{NodeKind, NodeStats, Phase, RpcProblem, Status};
+use launcher_types::{NodeStats, Phase, RpcProblem, Status};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     app::AppState,
     components::node_commands::NodeCommands,
     format::{
-        self, controls, exit_class_text, is_synced, percent, phase_class, phase_label,
-        sync_percent, thousands,
+        self, Controls, controls, exit_class_text, is_synced, named, percent, phase_class,
+        phase_label, sync_percent, thousands,
     },
     health::rpc_problem_text,
     pages::docs::DocsSection,
 };
 
-/// Extra words for the badge: the restart countdown or the failure reason.
+/// Extra words for the badge: the release a start downloads, the restart countdown or the
+/// failure reason.
 pub fn phase_detail(status: &Status, now: SystemTime) -> Option<String> {
+    if let Some(tag) = &status.downloading {
+        return Some(format!("downloading {tag}…"));
+    }
     match &status.phase {
         Phase::Backoff { until, crashes } => Some(format!(
             "{} (crash {crashes})",
@@ -26,7 +30,7 @@ pub fn phase_detail(status: &Status, now: SystemTime) -> Option<String> {
                 Err(_) => "now".to_owned(),
             }
         )),
-        Phase::Failed { class } => Some(exit_class_text(*class).to_owned()),
+        Phase::Failed { class } => Some(named(exit_class_text(*class), status.kind)),
         _ => None,
     }
 }
@@ -49,6 +53,19 @@ pub fn strip_error(
         .or_else(|| rpc_error.map(|problem| ("RPC error", rpc_problem_text(problem))))
 }
 
+/// Which of Start, Stop and Restart the strip offers: what the status allows (`can`), less what
+/// a command under way rules out. A start or a restart under way (`starting`) may download a
+/// release, then waits for zebrad's RPC, up to 30 s, so it offers Stop whatever the phase; a
+/// stop under way (`stopping`) blocks all three.
+fn usable(can: Controls, starting: bool, stopping: bool) -> Controls {
+    let free = !starting && !stopping;
+    Controls {
+        start: can.start && free,
+        stop: (can.stop || starting) && !stopping,
+        restart: can.restart && free,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Command {
     Start,
@@ -69,14 +86,23 @@ impl Command {
 #[component]
 pub fn StatusStrip() -> impl IntoView {
     let state = AppState::get();
-    // Per node: the strip stays mounted while the user picks another node.
-    let commands = RwSignal::new(NodeCommands::<String>::default());
-    let busy = move || commands.with(|commands| commands.is_busy(&state.node().id()));
+    // Per node: the strip stays mounted while the user picks another node. The starts and
+    // restarts are kept apart from the stops, so one under way leaves Stop free ([`usable`]).
+    let starts = RwSignal::new(NodeCommands::<String>::default());
+    let stops = RwSignal::new(NodeCommands::<String>::default());
+    let under_way = move |kept: RwSignal<NodeCommands<String>>| {
+        kept.with(|kept| kept.is_busy(&state.node().id()))
+    };
 
     let run = move |command: Command| {
         let node = state.node_untracked();
         let id = node.id();
-        commands.update(|commands| commands.begin(&id));
+        let (kept, other) = match command {
+            Command::Start | Command::Restart => (starts, stops),
+            Command::Stop => (stops, starts),
+        };
+        other.update(|other| other.clear(&id));
+        kept.update(|kept| kept.begin(&id));
         spawn_local(async move {
             let result = match command {
                 Command::Start => node.start().await,
@@ -84,13 +110,19 @@ pub fn StatusStrip() -> impl IntoView {
                 Command::Restart => node.restart().await,
             };
             let failure = result.err().map(|error| {
-                let verb = command.verb();
-                format!("Could not {verb} zebrad: {error}")
+                let (verb, program) = (
+                    command.verb(),
+                    node.info.with_untracked(|i| i.kind.program()),
+                );
+                format!("Could not {verb} {program}: {error}")
             });
-            commands.update(|commands| commands.end(&id, failure));
+            kept.update(|kept| kept.end(&id, failure));
         });
     };
-    let can = move || state.node().status.with(|status| controls(&status.phase));
+    let can = move || {
+        let can = state.node().status.with(controls);
+        usable(can, under_way(starts), under_way(stops))
+    };
     let stat = move |pick: fn(&NodeStats) -> String| {
         move || {
             state
@@ -152,18 +184,19 @@ pub fn StatusStrip() -> impl IntoView {
                             state
                                 .node()
                                 .info
-                                .with(|info| info.kind.program().unwrap_or("version"))
+                                .with(|info| info.kind.program())
                         }}
                     </dt>
                     <dd>
                         {move || {
                             let node = state.node();
-                            let zebra = node.info.with(|info| info.kind == NodeKind::Zebrad);
+                            // Zeal has release notes offline for its bundled zebrad only.
+                            let bundled = node.info.with(|info| info.program.channel().is_some());
                             let version = node.stats.with(|stats| {
                                 stats.as_ref().map(|stats| stats.zebrad_version.clone())
                             });
                             match version {
-                                Some(version) if zebra => {
+                                Some(version) if bundled => {
                                     let label = format!("Read zebrad {version} release notes");
                                     view! {
                                         <button
@@ -186,22 +219,13 @@ pub fn StatusStrip() -> impl IntoView {
                 </div>
             </dl>
             <div class="controls">
-                <button
-                    disabled=move || busy() || !can().start
-                    on:click=move |_| run(Command::Start)
-                >
+                <button disabled=move || !can().start on:click=move |_| run(Command::Start)>
                     "Start"
                 </button>
-                <button
-                    disabled=move || busy() || !can().stop
-                    on:click=move |_| run(Command::Stop)
-                >
+                <button disabled=move || !can().stop on:click=move |_| run(Command::Stop)>
                     "Stop"
                 </button>
-                <button
-                    disabled=move || busy() || !can().restart
-                    on:click=move |_| run(Command::Restart)
-                >
+                <button disabled=move || !can().restart on:click=move |_| run(Command::Restart)>
                     "Restart"
                 </button>
             </div>
@@ -233,8 +257,10 @@ pub fn StatusStrip() -> impl IntoView {
         </div>
         {move || {
             let node = state.node();
-            commands
-                .with(|commands| commands.outcome(&node.id()).cloned())
+            let id = node.id();
+            stops
+                .with(|stops| stops.outcome(&id).cloned())
+                .or_else(|| starts.with(|starts| starts.outcome(&id).cloned()))
                 .map(|outcome| ("Last error", outcome))
                 .or_else(|| {
                     node.status.with(|status| {
@@ -251,5 +277,38 @@ pub fn StatusStrip() -> impl IntoView {
                     }
                 })
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use launcher_types::Phase;
+
+    use super::*;
+
+    /// S04 review: a start, and the start that ends a restart, waits for zebrad's RPC, up to
+    /// 30 s, and Stop stayed greyed out meanwhile, while any command for the node was under
+    /// way. A stop under way still blocks all three.
+    #[test]
+    fn a_start_under_way_leaves_stop_usable() {
+        let none = Controls {
+            start: false,
+            stop: false,
+            restart: false,
+        };
+        let at = |phase| Status {
+            phase,
+            ..Status::default()
+        };
+        assert_eq!(
+            usable(controls(&at(Phase::Starting)), true, false),
+            Controls { stop: true, ..none }
+        );
+        assert_eq!(usable(controls(&at(Phase::Running)), false, true), none);
+        // M4 review: one that waits for its release to download, the phase still Stopped.
+        assert_eq!(
+            usable(controls(&at(Phase::Stopped)), true, false),
+            Controls { stop: true, ..none }
+        );
     }
 }

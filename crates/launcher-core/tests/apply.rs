@@ -6,44 +6,57 @@
 //!
 //! Every await is bounded by [`within`], so a hang fails fast.
 
-use std::fs;
+use std::{fs, net::SocketAddr, time::Duration};
 
 use launcher_core::{
     apply,
     config::{self, ManagedKeys},
     paths::{NodePaths, Paths},
-    supervisor::{self, SupervisorError, SupervisorHandle},
+    supervisor::{Listener, SupervisorConfig, SupervisorError},
 };
-use launcher_types::{ApplyOutcome, ConfigDocument, ExitClass, Network, Phase};
+use launcher_types::{ApplyOutcome, ConfigDocument, ExitClass, Network, Phase, PortRole};
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{LIMIT, fake_zebrad_command, fast_supervisor_config, within};
+use support::{
+    Monitored, fake_zebrad_command, fast_supervisor_config, free_ports, spawn_monitored, within,
+};
 
 struct Fixture {
     _dir: tempfile::TempDir,
     paths: NodePaths,
     keys: ManagedKeys,
     original: ConfigDocument,
-    handle: SupervisorHandle,
+    handle: Monitored,
 }
 
 /// A managed `zebrad.toml` in a temporary layout and a supervisor running
-/// fake-zebrad in `mode` on it. The RPC listener takes any free port, so
-/// tests do not collide.
+/// fake-zebrad in `mode` on it. The RPC listener is on a port free a moment
+/// ago, so tests do not collide.
 fn fixture(mode: &str) -> Fixture {
+    fixture_with(mode, |_| {})
+}
+
+/// [`fixture`], with the supervisor's configuration changed by `customize`.
+fn fixture_with(mode: &str, customize: impl FnOnce(&mut SupervisorConfig)) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let launcher = Paths::under(dir.path());
     launcher.ensure_dirs().expect("dirs");
     let paths = launcher.launcher_node();
     let mut keys = ManagedKeys::defaults(Network::Mainnet, &paths, paths.default_state_dir());
-    keys.rpc_addr = "127.0.0.1:0".parse().expect("socket address");
+    keys.rpc_addr = SocketAddr::from(([127, 0, 0, 1], free_ports(1)[0]));
     config::ensure(&paths, &keys).expect("ensure");
     let original = config::read(&paths).expect("read");
 
     let mut config = fast_supervisor_config(fake_zebrad_command(mode, &paths.zebrad_config()));
     config.pidfile = Some(paths.pidfile());
-    let handle = supervisor::spawn(config).expect("spawn supervisor");
+    let rpc = Listener {
+        role: PortRole::Rpc,
+        addr: keys.rpc_addr,
+    };
+    config.before_spawn = support::listening(vec![rpc]);
+    customize(&mut config);
+    let handle = spawn_monitored(config, paths.rpc_cookie_file());
     Fixture {
         _dir: dir,
         paths,
@@ -60,11 +73,10 @@ fn new_text(original: &ConfigDocument) -> String {
 async fn apply(fx: &Fixture) -> Result<ApplyOutcome, launcher_types::ApplyError> {
     within(apply::apply_and_restart(
         &fx.paths,
-        &fx.handle,
+        &fx.handle.handle,
         new_text(&fx.original),
         fx.original.token.clone(),
         &fx.keys,
-        LIMIT,
     ))
     .await
 }
@@ -148,5 +160,32 @@ async fn a_failed_zebrad_gets_the_file_for_its_next_start() {
     );
     assert_new_file_kept(&fx);
     assert_eq!(fx.handle.status().phase, failed);
+    within(fx.handle.shutdown()).await.expect("shutdown");
+}
+
+/// S04 review: a save waits for the restart as long as the supervisor does (until zebrad's RPC
+/// answers, or `start_reply_wait`), so a zebrad still opening its state when that wait ends is
+/// reported restarted with the new file. Before, the app's own wait (20 s) ran out before the
+/// supervisor's (30 s), and the save said "zebrad is still starting" (work/logs/
+/// s04r-apply-wait-before.log, with 1 s and 2 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_whose_rpc_is_slow_to_answer_is_applied() {
+    let fx = fixture_with("ok", |config| {
+        // The fake opens its RPC endpoint only after this delay.
+        config
+            .command
+            .env
+            .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "600000".into()));
+        config.start_reply_wait = Duration::from_secs(2);
+    });
+    within(fx.handle.start()).await.expect("start");
+    assert_eq!(fx.handle.status().phase, Phase::Starting);
+
+    assert_eq!(
+        apply(&fx).await,
+        Ok(ApplyOutcome::Applied { restarted: true })
+    );
+    assert_new_file_kept(&fx);
+    assert_eq!(fx.handle.status().phase, Phase::Starting);
     within(fx.handle.shutdown()).await.expect("shutdown");
 }

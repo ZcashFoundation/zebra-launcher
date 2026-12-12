@@ -147,6 +147,7 @@ mod tests {
             ExitClass::ConfigError,
             ExitClass::EosHalt,
             ExitClass::DbLocked,
+            ExitClass::DbOpenFailed,
             ExitClass::PortInUse,
         ] {
             assert_eq!(

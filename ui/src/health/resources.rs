@@ -21,7 +21,7 @@ use crate::{
         Episode, FreeBelow, MachineHistory, MemoryCondition, VOLUME_GAP, available_share,
         commit_share, volume_fresh,
     },
-    pages::dashboard::resources::{idle_line, machine_text, root_name},
+    pages::dashboard::resources::{idle_line, machine_text},
     resource_history::{RATE_WINDOW, ResourceHistory},
 };
 
@@ -184,9 +184,8 @@ impl ResourceInput<'_> {
             Some(sample) => lines.push(format!("Resources: {}", self.node_text(sample, now))),
             None => {
                 let latest = self.history.latest();
-                let root = root_name(self.info, latest);
-                if let Some(line) = idle_line(pid, latest, self.history.last_run().as_ref(), &root)
-                {
+                let root = self.info.kind.program();
+                if let Some(line) = idle_line(pid, latest, self.history.last_run().as_ref(), root) {
                     lines.push(format!("Resources: {line}"));
                 }
             }

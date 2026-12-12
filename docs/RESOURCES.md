@@ -772,7 +772,15 @@ rows.
   ends.
 - **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
   class and code, CPU-seconds, bytes read and written, heights at the start and the end,
-  and `exact`. Runs leave it 2 years after their end.
+  and `exact`. Runs leave it 2 years after their end. A node's line also says what the run
+  ran, each key only when known: `sha256`, of the binary it executed (`Status.build`);
+  `version`, the one it reported (`getinfo`'s `build`, left out when longer than 64 bytes,
+  since the node's answer is not trusted to be short); and `verification`, how Zeal came by
+  the binary: `bundled`, `picked`, or `release:<commit>` for a verified release (`release`
+  when its signature names no commit, as Zakura's), from the program the run was spawned
+  with (`Status.program`), not one saved since, and the commit in the `verified.json` its
+  spawn checked it against (`Status.commit`). They are
+  taken while the run is live, so a run Zeal did not see end has none.
 - **A run's start and end** (`start_run`, `end_run`) change the store's base and open run
   first, whatever the writes of `node.json` and `runs.jsonl` do, so the rows (the base plus
   the open run) never fall and the line keeps the run's start and `h0`. A line that could
@@ -1520,8 +1528,6 @@ line per process.
   - Zebra · Testnet, at the tip: 0.15 cores, 1.9 GiB.
   - Zakura · Testnet, pruned, at the tip: 0.1 cores, 1.2 GiB.
   - Zakura · Mainnet, catching up: 3.2 cores, 4.4 GiB.
-  - Zaino · Mainnet: 0.3 cores, 650 MiB.
-  - zcashd · Mainnet, stopped: `None`.
 
 New flags. Each goes into `Flags`, the module's flag table, `ui/README.md` and
 `flags_are_read_from_the_query`.
@@ -2378,9 +2384,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      (phase 6) is not built.
    - The mock: every node of `?herd`, and every node the add-node dialog adds, has samples of
      its own with the `?herd` figures of [Mock data](#mock-data-uisrcmockresourcesrs), and
-     `?herd`'s computer has 16 CPUs and 32 GiB. zcashd, stopped, has none; where the design
-     gives no figures the mock picks some (zcashd once started, 0.2 cores and 2.4 GiB; a
-     zebrad the dialog adds, what the main zebrad uses at the tip). The herd's nodes come
+     `?herd`'s computer has 16 CPUs and 32 GiB. A zebrad the dialog adds, for which the
+     design gives no figures, uses what the main zebrad uses at the tip. The herd's nodes come
      through the mock's node-scoped API, as the real backend's do, so `subscribe_extra` and
      `on_extra_node_resources` are not needed: phase 2a removed `subscribe_extra`.
    - A registry test runs two nodes on fake zebrads, one of them holding 128 MiB, and checks

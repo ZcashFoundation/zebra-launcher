@@ -142,7 +142,7 @@ Windows Zebra builds can dominate it. Record timings from the first three-channe
 - [ ] **Every OS**: create and start a node on each available channel. Beta is selectable
       only when semver-newer than Stable; otherwise it remains visible as unavailable and
       disabled without blocking the other channels. Beta and Nightly show their full
-      channel metadata and warnings, and an existing node's channel cannot be changed. With
+      channel metadata and warnings, also when Node settings switches a node's channel. With
       networking disabled, open Book, Config and Changes for each channel and confirm that
       their content matches the release's pinned Zebra commits. Every page must retain its
       per-document CSP, and no document should fetch an online replacement.

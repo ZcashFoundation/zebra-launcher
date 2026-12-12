@@ -17,14 +17,17 @@ use launcher_core::{
     firstrun,
     nodes::NodeSpec,
     resources::{self, platform_reader},
-    supervisor::{self, SupervisorHandle},
+    supervisor,
 };
 use launcher_types::{Network, NodeResources, Platform, ProcessUsage};
 use tokio::sync::watch;
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{LIMIT, fake_zebrad_command, fast_supervisor_config, within, within_limit};
+use support::{
+    LIMIT, Monitored, fake_zebrad_command, fast_supervisor_config, rpc_endpoint, spawn_monitored,
+    within, within_limit,
+};
 
 /// The hub's interval in these tests.
 const INTERVAL: Duration = Duration::from_millis(200);
@@ -45,7 +48,7 @@ const FAKE_NAME: &str = if cfg!(windows) {
 
 struct Live {
     _dir: tempfile::TempDir,
-    handle: SupervisorHandle,
+    handle: Monitored,
     samples: watch::Receiver<Option<NodeResources>>,
     /// The last sample of each run whose sample the hub withdrew.
     #[cfg(target_os = "linux")]
@@ -68,7 +71,10 @@ impl Live {
     ) -> Live {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
         let config = dir.path().join("zebrad.toml");
-        std::fs::write(&config, "[network]\nnetwork = \"Regtest\"\n").expect("write config");
+        let cookie_dir = dir.path().join("rpc");
+        let (rpc_table, rpc) = rpc_endpoint(&cookie_dir);
+        let toml = format!("[network]\nnetwork = \"Regtest\"\n{rpc_table}");
+        std::fs::write(&config, toml).expect("write config");
         let mut command = fake_zebrad_command("ok", &config);
         command
             .env
@@ -78,8 +84,9 @@ impl Live {
         let (finals, requests) = resources::FinalReadings::channel();
         let mut config = fast_supervisor_config(command);
         config.final_readings = Some(finals);
+        config.before_spawn = support::listening(vec![rpc]);
         configure(&mut config);
-        let handle = supervisor::spawn(config).expect("supervisor");
+        let handle = spawn_monitored(config, cookie_dir.join(".cookie"));
         let (samples, ended) = hub.track(spec, handle.watch_probe(), Some(requests));
         #[cfg(not(target_os = "linux"))]
         drop(ended);

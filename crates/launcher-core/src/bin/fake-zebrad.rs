@@ -25,6 +25,20 @@
 //! | `stderr-flood` | writes 20 000 lines to stderr after start-up, then behaves like `ok` |
 //! | `non-utf8` | writes a line of invalid UTF-8 to stdout, then behaves like `ok` |
 //! | `close-on-wrong-cookie` | like `ok`, but closes an RPC connection with a wrong or missing cookie without an answer, as zebrad 7.0.0 does, where `ok` answers `401` |
+//! | `filter-warn` | like `ok`, but prints no INFO line, as zebrad with `[tracing] filter = "warn"`: no `Starting zebrad` and no `Opened` lines, while it still serves RPC and metrics |
+//!
+//! | `panic` | panics after start-up, before its RPC opens: an abort (134) as zebrad, exit 101 as Zakura |
+//! | `quic-in-use` | as Zakura, logs that its QUIC listener's address is in use and exits 1, before its RPC opens |
+//!
+//! `FAKE_ZEBRAD_IMPL=zakura` plays Zakura: `zakurad 1.9.1 --version`, `zakurad::` and
+//! `zakura_` targets, "Zakura" and "zakura" in its configuration and fatal errors, a locked
+//! database ended by a WARN `shutting down Zakura due to an error` line and exit 1 (Zakura's
+//! line says only that the database could not be opened, as for any RocksDB error), panics
+//! that unwind (exit 101), and the page `tests/fixtures/zakura-metrics.txt`. It refuses, as a
+//! configuration error, a `ZEBRA_*` or `ZAKURA_*` variable other than the tracing colour ones,
+//! as Zakura's loader fails on a key it does not know. A fake whose file name starts with
+//! `zakurad` plays Zakura too, so a link to it named so answers `--version` as a picked
+//! Zakura program would; one whose file name ends in `-hangs` never answers `--version`.
 //!
 //! `FAKE_ZEBRAD_STARTUP_DELAY_MS` delays the lines after `Starting zebrad`, and
 //! `FAKE_ZEBRAD_HEARTBEAT_MS` sets the heartbeat interval (default 500 ms).
@@ -48,7 +62,7 @@
 //! | `FAKE_ZEBRAD_ALLOC_MB=128` | allocates that much, touches every page, and holds it until exit |
 //! | `FAKE_ZEBRAD_WRITE_MB=32` | writes that much to a file next to the `-c` config, then `sync_all`, then removes the file |
 //! | `FAKE_ZEBRAD_CHILD=busy` | starts a `fake-zebrad child` that spins 500 ms of CPU time and lives 10 s, and waits for it |
-//! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like Zebend's services |
+//! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like a daemon's helper |
 //! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms of CPU time and exits, waited for at once |
 //! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms of CPU time and exits; the fake reaps it 15 s later |
 //! | `FAKE_ZEBRAD_EXIT_AFTER_MS=300` | exits 0 that long after `Starting zebrad`, once the burn and the write are done |
@@ -94,6 +108,11 @@
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
 //!
+//! When the config sets `health.listen_addr`, the fake binds it as zebrad's
+//! health endpoint, the same way, and answers `GET /healthy` with 200 and
+//! `GET /ready` with 503 until `FAKE_ZEBRAD_READY_AT_MS` (default 0) have
+//! passed since `Starting zebrad`, then with 200.
+//!
 //! `fakegetcallcounts` answers an object with one count per key, since the
 //! start; its own calls are not counted:
 //!
@@ -101,6 +120,7 @@
 //! |---|---|
 //! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash` | the calls of that method |
 //! | `metrics` | `GET /metrics` requests on the metrics endpoint |
+//! | `ready` | `GET /ready` requests on the health endpoint |
 //! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
 //! | `unknown` | calls of any other method, answered `-32601` |
 //!
@@ -116,7 +136,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{ExitCode, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -134,9 +157,26 @@ use tokio::{
 mod chain;
 
 const RPC_ADDR: &str = "127.0.0.1:8232";
+/// Set in `filter-warn` mode: [`log`] prints no INFO line.
+static NO_INFO: AtomicBool = AtomicBool::new(false);
 const METRICS_ADDR: &str = "127.0.0.1:9999";
 /// The page the metrics endpoint serves: a real zebrad's, see the fixtures README.
 const METRICS_PAGE: &str = include_str!("../../tests/fixtures/zebrad-7.0.0-metrics.txt");
+/// The page it serves as Zakura.
+const ZAKURA_METRICS_PAGE: &str = include_str!("../../tests/fixtures/zakura-metrics.txt");
+/// Set by `FAKE_ZEBRAD_IMPL=zakura`: the fake plays Zakura.
+static ZAKURA: AtomicBool = AtomicBool::new(false);
+
+fn zakura() -> bool {
+    ZAKURA.load(Ordering::Relaxed)
+}
+
+/// The product's name in its messages.
+fn product() -> &'static str {
+    if zakura() { "Zakura" } else { "Zebra" }
+}
+/// When the fake printed `Starting zebrad`, which `/ready` counts from.
+static STARTED: OnceLock<Instant> = OnceLock::new();
 
 fn version_for_file_name(file_name: &str) -> &'static str {
     let channel = if file_name.starts_with("zeal-zebrad-beta-") {
@@ -161,7 +201,8 @@ fn pinned_version() -> &'static str {
 }
 
 fn reported_version() -> String {
-    std::env::var("FAKE_ZEBRAD_VERSION").unwrap_or_else(|_| pinned_version().to_owned())
+    let pinned = if zakura() { "1.9.1" } else { pinned_version() };
+    std::env::var("FAKE_ZEBRAD_VERSION").unwrap_or_else(|_| pinned.to_owned())
 }
 
 /// Why the fake is shutting down, worded like zebrad's `zebrad::signal` lines.
@@ -171,6 +212,23 @@ enum Shutdown {
 }
 
 fn main() -> ExitCode {
+    // The name it was run by, as a link: `zakurad` or `zebrad-hangs`.
+    let name = std::env::args_os()
+        .next()
+        .and_then(|path| {
+            Some(
+                PathBuf::from(path)
+                    .file_stem()?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .unwrap_or_default();
+    ZAKURA.store(
+        std::env::var("FAKE_ZEBRAD_IMPL").is_ok_and(|name| name == "zakura")
+            || name.starts_with("zakurad"),
+        Ordering::Relaxed,
+    );
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config: Option<PathBuf> = None;
     let mut rest: Vec<String> = Vec::new();
@@ -178,7 +236,11 @@ fn main() -> ExitCode {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--version" | "-V" => {
-                println!("zebrad {}", reported_version());
+                if name.ends_with("-hangs") {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+                let program = if zakura() { "zakurad" } else { "zebrad" };
+                println!("{program} {}", reported_version());
                 return ExitCode::SUCCESS;
             }
             "-c" | "--config" => config = iter.next().map(PathBuf::from),
@@ -223,13 +285,25 @@ fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
     let mode = std::env::var("FAKE_ZEBRAD_MODE").unwrap_or_else(|_| "ok".to_string());
     let startup_delay = env_millis("FAKE_ZEBRAD_STARTUP_DELAY_MS", 0);
     let heartbeat = env_millis("FAKE_ZEBRAD_HEARTBEAT_MS", 500);
+    NO_INFO.store(mode == "filter-warn", Ordering::Relaxed);
 
-    if mode == "config-error" {
+    // Zakura reads both prefixes, and a key it does not know fails its configuration.
+    let stray = std::env::vars_os().map(|(key, _)| key.to_string_lossy().to_ascii_uppercase());
+    let stray = stray
+        .filter(|key| key.starts_with("ZEBRA_") || key.starts_with("ZAKURA_"))
+        .find(|key| {
+            !key.ends_with("_TRACING__USE_COLOR") && !key.ends_with("_TRACING__FORCE_USE_COLOR")
+        })
+        .filter(|_| zakura());
+    if mode == "config-error" || stray.is_some() {
+        let field = stray.unwrap_or_else(|| "bogus".into());
         eprintln!(
-            "error: Zebra could not load the provided configuration file and/or environment variables.This might mean you are using a deprecated format of the file, or are attempting to\n                     configure deprecated or unknown fields via environment variables.You can generate a valid config by running \"zebrad generate\", and diff it against yours to examine any format inconsistencies."
+            "error: {} could not load the provided configuration file and/or environment variables.This might mean you are using a deprecated format of the file, or are attempting to\n                     configure deprecated or unknown fields via environment variables.You can generate a valid config by running \"zebrad generate\", and diff it against yours to examine any format inconsistencies.",
+            product()
         );
+        let fatal = if zakura() { "zakura" } else { "zebrad" };
         eprintln!(
-            "error: zebrad fatal error: I/O operation failed: Configuration error: unknown field `bogus`, expected one of `listen_addr`, `indexer_listen_addr`, `lightwalletd_listen_addr`, `parallel_cpu_threads`, `debug_force_finished_sync`, `cookie_dir`, `enable_cookie_auth`, `max_response_body_size` for key `rpc`"
+            "error: {fatal} fatal error: I/O operation failed: Configuration error: unknown field `{field}`, expected one of `listen_addr`, `indexer_listen_addr`, `lightwalletd_listen_addr`, `parallel_cpu_threads`, `debug_force_finished_sync`, `cookie_dir`, `enable_cookie_auth`, `max_response_body_size` for key `rpc`"
         );
         return ExitCode::from(1);
     }
@@ -289,9 +363,12 @@ async fn run(
         "started tracing component filter=\"info\" TRACING_STATIC_MAX_LEVEL=LevelFilter::INFO LOG_STATIC_MAX_LEVEL=Info",
     );
     log("INFO", None, "zebrad::application", "Diagnostic metadata:");
-    println!("version: {}+fake", reported_version());
-    println!("Zcash network: Regtest");
-    println!("features: fake");
+    // The rest of that INFO message.
+    if !NO_INFO.load(Ordering::Relaxed) {
+        println!("version: {}+fake", reported_version());
+        println!("Zcash network: Regtest");
+        println!("features: fake");
+    }
     match &config {
         Some(path) => log(
             "INFO",
@@ -309,8 +386,11 @@ async fn run(
     let global = Some("{zebrad=\"fake\" net=\"Regtest\"}");
     // With a configured endpoint the listener is real; otherwise only the
     // lines the log detectors key on are printed.
-    let metrics_addr = match config.as_deref().and_then(metrics_config) {
-        Some(addr) => match start_metrics_server(addr).await {
+    let metrics_addr = match config
+        .as_deref()
+        .and_then(|path| addr_config(path, "metrics", "endpoint_addr"))
+    {
+        Some(addr) => match start_page_server(addr, metrics_page).await {
             Ok(bound) => bound.to_string(),
             // Unlike zebrad (see the `port-in-use` mode), carry on without
             // the listener: the tests run many fakes on the launcher's
@@ -350,7 +430,7 @@ async fn run(
         &format!("Opened metrics endpoint at {metrics_addr}"),
     );
     log("INFO", None, "zebrad::commands::start", "Starting zebrad");
-    let started = Instant::now();
+    let started = *STARTED.get_or_init(Instant::now);
     // The memory is held until the fake exits.
     let Load {
         memory: _memory,
@@ -373,10 +453,26 @@ async fn run(
     if sleep_unless_shutdown(startup_delay, &mut shutdown, &mode).await {
         return shutdown_exit_code(&mode);
     }
+    if mode == "db-locked" && zakura() {
+        return shut_down_on_error(
+            "state initialization failed: cannot open state database at \"<DATA_DIR>/state/state/v31/regtest\". Hint: check whether another process holds the database lock and whether cache_dir is readable and writable",
+        );
+    }
     if mode == "db-locked" {
         panic_and_abort(
             "zebra-state/src/service/finalized_state/disk_db.rs:1089:83",
             "Database likely already open \"<DATA_DIR>/state/state/v29/regtest\" Hint: Check if another zebrad process is running.",
+        );
+    }
+    if mode == "panic" {
+        panic_and_abort(
+            "zebrad/src/commands/start.rs:1:1",
+            "fake-zebrad: simulated panic",
+        );
+    }
+    if mode == "quic-in-use" {
+        return shut_down_on_error(
+            "failed to bind 0.0.0.0:18234: Address already in use (os error 98)",
         );
     }
     log(
@@ -411,7 +507,37 @@ async fn run(
         "zebra_rpc::server",
         &format!("Opened RPC endpoint at {rpc_addr}"),
     );
-    if let Some(addr) = config.as_deref().and_then(lightwalletd_config) {
+    if let Some(addr) = config
+        .as_deref()
+        .and_then(|path| addr_config(path, "health", "listen_addr"))
+    {
+        let target = "zebrad::components::health";
+        log(
+            "INFO",
+            None,
+            target,
+            &format!("opening health endpoint at {addr}..."),
+        );
+        match start_page_server(addr, health_page).await {
+            Ok(bound) => log(
+                "INFO",
+                None,
+                target,
+                &format!("opened health endpoint at {bound}"),
+            ),
+            // As for the metrics: carry on without it.
+            Err(err) => log(
+                "WARN",
+                global,
+                "fake_zebrad",
+                &format!("could not bind the health endpoint at {addr}: {err}"),
+            ),
+        }
+    }
+    if let Some(addr) = config
+        .as_deref()
+        .and_then(|path| addr_config(path, "rpc", "lightwalletd_listen_addr"))
+    {
         log(
             "INFO",
             None,
@@ -472,7 +598,8 @@ async fn run(
         "eos-halt" => panic_and_abort(
             "zebrad/src/components/sync/end_of_support.rs:91:9",
             &format!(
-                "Zebra refuses to run if the release date is older than 56 days. \nRelease name: {}, Estimated release height: 3526000 \nHint: Download and install the latest Zebra release from: https://github.com/ZcashFoundation/zebra/releases/latest",
+                "{} refuses to run if the release date is older than 56 days. \nRelease name: {}, Estimated release height: 3526000 \nHint: Download and install the latest Zebra release from: https://github.com/ZcashFoundation/zebra/releases/latest",
+                product(),
                 reported_version()
             ),
         ),
@@ -809,13 +936,13 @@ fn rpc_config(path: &Path) -> Option<RpcConfig> {
     })
 }
 
-/// Reads `rpc.lightwalletd_listen_addr`. Returns `None` when the file is
-/// unreadable or sets no endpoint.
-fn lightwalletd_config(path: &Path) -> Option<SocketAddr> {
+/// Reads the address `section.key`, such as `rpc.lightwalletd_listen_addr`.
+/// Returns `None` when the file is unreadable or sets no address there.
+fn addr_config(path: &Path, section: &str, key: &str) -> Option<SocketAddr> {
     let doc: toml_edit::DocumentMut = std::fs::read_to_string(path).ok()?.parse().ok()?;
-    doc.get("rpc")?
+    doc.get(section)?
         .as_table_like()?
-        .get("lightwalletd_listen_addr")?
+        .get(key)?
         .as_str()?
         .parse()
         .ok()
@@ -834,21 +961,45 @@ async fn start_lightwalletd_server(addr: SocketAddr) -> std::io::Result<SocketAd
     Ok(bound)
 }
 
-/// Reads `metrics.endpoint_addr`. Returns `None` when the file is unreadable
-/// or sets no endpoint.
-fn metrics_config(path: &Path) -> Option<SocketAddr> {
-    let doc: toml_edit::DocumentMut = std::fs::read_to_string(path).ok()?.parse().ok()?;
-    doc.get("metrics")?
-        .as_table_like()?
-        .get("endpoint_addr")?
-        .as_str()?
-        .parse()
-        .ok()
+/// What a page server answers a `GET` of a path with: the status, and the body.
+type Page = fn(&str) -> (&'static str, &'static str);
+
+/// The metrics endpoint: [`METRICS_PAGE`] at `/metrics`, counted.
+fn metrics_page(path: &str) -> (&'static str, &'static str) {
+    if path != "/metrics" {
+        return ("404 Not Found", "");
+    }
+    METRICS_PAGES.fetch_add(1, Ordering::Relaxed);
+    (
+        "200 OK",
+        if zakura() {
+            ZAKURA_METRICS_PAGE
+        } else {
+            METRICS_PAGE
+        },
+    )
 }
 
-/// Binds the metrics listener and serves [`METRICS_PAGE`] in the background.
+/// zebrad's health endpoint: `/healthy` always, and `/ready`, counted, once
+/// `FAKE_ZEBRAD_READY_AT_MS` have passed since `Starting zebrad`.
+fn health_page(path: &str) -> (&'static str, &'static str) {
+    match path {
+        "/healthy" => ("200 OK", "ok"),
+        "/ready" => {
+            READY_ASKS.fetch_add(1, Ordering::Relaxed);
+            let ready_at = env_millis("FAKE_ZEBRAD_READY_AT_MS", 0);
+            match STARTED.get() {
+                Some(started) if started.elapsed() >= ready_at => ("200 OK", "ok"),
+                _ => ("503 Service Unavailable", "syncing"),
+            }
+        }
+        _ => ("404 Not Found", ""),
+    }
+}
+
+/// Binds `addr` and answers every request with `page` in the background.
 /// Returns the bound address.
-async fn start_metrics_server(addr: SocketAddr) -> std::io::Result<SocketAddr> {
+async fn start_page_server(addr: SocketAddr, page: Page) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
@@ -857,7 +1008,7 @@ async fn start_metrics_server(addr: SocketAddr) -> std::io::Result<SocketAddr> {
                 Ok((stream, _)) => {
                     tokio::spawn(async move {
                         let _ =
-                            tokio::time::timeout(Duration::from_secs(10), serve_metrics(stream))
+                            tokio::time::timeout(Duration::from_secs(10), serve_page(stream, page))
                                 .await;
                     });
                 }
@@ -868,9 +1019,9 @@ async fn start_metrics_server(addr: SocketAddr) -> std::io::Result<SocketAddr> {
     Ok(addr)
 }
 
-/// Serves one HTTP/1.1 request: the page for `GET /metrics`, 404 for anything
+/// Serves one HTTP/1.1 request: `page`'s answer to a `GET`, 404 for anything
 /// else, then closes the connection.
-async fn serve_metrics(stream: TcpStream) -> std::io::Result<()> {
+async fn serve_page(stream: TcpStream, page: Page) -> std::io::Result<()> {
     const MAX_HEADER_LINES: usize = 100;
 
     let (read, mut write) = stream.into_split();
@@ -879,19 +1030,16 @@ async fn serve_metrics(stream: TcpStream) -> std::io::Result<()> {
     if reader.read_line(&mut line).await? == 0 {
         return Ok(());
     }
-    let is_metrics = line.split_whitespace().take(2).collect::<Vec<_>>() == ["GET", "/metrics"];
+    let (status, body) = match line.split_whitespace().take(2).collect::<Vec<_>>()[..] {
+        ["GET", path] => page(path),
+        _ => ("404 Not Found", ""),
+    };
     for _ in 0..MAX_HEADER_LINES {
         line.clear();
         if reader.read_line(&mut line).await? == 0 || line.trim_end().is_empty() {
             break;
         }
     }
-    let (status, body) = if is_metrics {
-        METRICS_PAGES.fetch_add(1, Ordering::Relaxed);
-        ("200 OK", METRICS_PAGE)
-    } else {
-        ("404 Not Found", "")
-    };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -1031,6 +1179,8 @@ const METHODS: [&str; 6] = [
 static CALL_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// `GET /metrics` requests on the metrics endpoint.
 static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
+/// `GET /ready` requests on the health endpoint.
+static READY_ASKS: AtomicU64 = AtomicU64::new(0);
 /// Requests refused for a wrong or missing cookie, by a `401` or by closing the connection.
 static UNAUTHORIZED: AtomicU64 = AtomicU64::new(0);
 /// Calls of a method the fake does not answer.
@@ -1046,6 +1196,7 @@ async fn handle_rpc(body: &[u8]) -> Value {
     if method == "fakegetcallcounts" {
         let others = [
             ("metrics", &METRICS_PAGES),
+            ("ready", &READY_ASKS),
             ("unauthorized", &UNAUTHORIZED),
             ("unknown", &UNKNOWN),
         ];
@@ -1363,8 +1514,22 @@ fn wait_for_signal() -> impl std::future::Future<Output = Shutdown> + 'static {
     }
 }
 
-/// Prints a line in zebrad's `tracing` Full format.
+/// Prints a line in zebrad's `tracing` Full format, unless it is an INFO line in `filter-warn`
+/// mode.
 fn log(level: &str, spans: Option<&str>, target: &str, message: &str) {
+    if level == "INFO" && NO_INFO.load(Ordering::Relaxed) {
+        return;
+    }
+    // Zakura's own targets, and its libraries'.
+    let target = match (
+        zakura(),
+        target.strip_prefix("zebrad::"),
+        target.strip_prefix("zebra_"),
+    ) {
+        (true, Some(rest), _) => format!("zakurad::{rest}"),
+        (true, _, Some(rest)) => format!("zakura_{rest}"),
+        _ => target.to_owned(),
+    };
     let spans = spans.map(|s| format!("{s}: ")).unwrap_or_default();
     println!(
         "{} {level:>5} {spans}{target}: {message}",
@@ -1373,7 +1538,8 @@ fn log(level: &str, spans: Option<&str>, target: &str, message: &str) {
 }
 
 /// Mimics a release-build panic: Rust's panic header on stderr, the message on
-/// the next line, then an abort (release zebrad uses `panic = "abort"`).
+/// the next line, then an abort (release zebrad uses `panic = "abort"`), or
+/// as Zakura, whose panics unwind, exit code 101.
 fn panic_and_abort(location: &str, message: &str) -> ! {
     eprintln!(
         "\nthread 'main' ({}) panicked at {location}:",
@@ -1381,7 +1547,21 @@ fn panic_and_abort(location: &str, message: &str) -> ! {
     );
     eprintln!("{message}");
     eprintln!("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace");
+    if zakura() {
+        std::process::exit(101);
+    }
     std::process::abort()
+}
+
+/// Ends the run as Zakura ends one with an error, `error` and all: a WARN line, exit code 1.
+fn shut_down_on_error(error: &str) -> ExitCode {
+    log(
+        "WARN",
+        None,
+        "zebrad::components::tokio",
+        &format!("shutting down {} due to an error error={error}", product()),
+    );
+    ExitCode::from(1)
 }
 
 fn env_millis(name: &str, default: u64) -> Duration {

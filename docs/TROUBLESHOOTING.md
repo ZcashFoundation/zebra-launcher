@@ -43,23 +43,48 @@ not moved, so delete it afterwards if you no longer need it (see
 Before it starts zebrad, the launcher checks the node's ports; zebrad also stops with
 "already in use" when another program holds one of them. Either way the launcher shows
 the node as failed ("a port zebrad needs is already in use", with the port in the log)
-and does not retry. It cannot move the port for you: the RPC and metrics addresses are
-managed by the launcher and are read-only in Configure, and the launcher keeps the P2P
-port it gave the node (Configure changes only its address). Free the port, then press
-Start.
+and does not retry. Free the port, or give the node another one in **Node settings →
+Ports**, which refuses a port another node or program holds, then press Start. Configure
+shows the ports read-only: the launcher manages the RPC, metrics and health addresses and
+keeps the P2P port it gave the node (Configure changes only its address). If the port
+was found taken when a save in Configure restarted zebrad, that edit was not saved: free
+the port, save it again, then press Start (see
+[Config change rolled back](#config-change-rolled-back)).
 
 | Port | Used for |
 | --- | --- |
 | 8233 (18233 Testnet) | P2P |
 | 8232 (18232 Testnet) | RPC, loopback |
 | 9999 | metrics, loopback |
+| 8080 (18080 Testnet) | health (`/ready`), loopback |
 
 These are a single node's ports. A node added later gets ports no other node has, moved
 up by 10,000 from the defaults and kept off the other network's defaults (28233 and 28232
-for a second Mainnet node, 19999 for a second node's metrics), shown in its Node settings.
+for a second Mainnet node, 19999 for a second node's metrics, 28080 for its health port),
+shown in its Node settings.
 
 The usual cause is a second zebrad, for example one started from a terminal. Find it with
-`lsof -i :8233` (Linux, macOS) or `Get-NetTCPConnection -LocalPort 8233` (Windows).
+`lsof -i :8233` (Linux, macOS) or `Get-NetTCPConnection -LocalPort 8233` (Windows). The
+health port is often the one taken: 8080 is a common port for web development servers,
+proxies and containers, and 18080 is Monero's P2P port.
+
+## A node stays Starting
+
+A node is Starting from the moment the launcher starts zebrad until zebrad's RPC answers on
+the node's RPC port; then it is Running. No log line decides it, so a
+`[tracing] filter = "warn"` set in Configure does not keep a node Starting. A start waits
+at most 30 s for the RPC: then the start returns with the node still Starting, so the node
+can be removed (a start under way refuses that). Stop works meanwhile, and ends the start
+without an error. For those first 30 s the launcher shows no RPC problem while
+zebrad is not listening yet; after that the node's RPC problem says why its calls fail:
+
+- refused: zebrad has not opened its RPC port yet. Opening the state, or upgrading its
+  database, can take minutes; zebrad's log shows what it is doing. After 5 minutes the
+  node shows "Slow start".
+- the cookie cannot be read: zebrad has not written it yet.
+- a timeout: zebrad listens but is too busy to answer.
+
+If zebrad exits meanwhile, the node shows how it ended, as for any run.
 
 ## Database likely already open
 
@@ -78,20 +103,30 @@ again once the node is stopped, so the removal never leaves it running unseen.
 The launcher never reuses a terminal zebrad's state directory, so otherwise this means two
 launchers or a manual zebrad pointed at the launcher's data dir.
 
+## The state database could not be opened (Zakura)
+
+Zakura ends with `cannot open state database at "<folder>"` for anything that stops RocksDB
+opening its database, and does not say which: another zakurad using the folder, a folder it
+cannot write, a full or failing disk, or a broken database. Zeal does not retry. Check that
+no other zakurad runs on the node's data folder (one Zeal started earlier shows the banner
+above), that you can write to the folder the line names, and that the disk has room. If all
+three hold, the database may be broken: remove the node with "Delete its chain state" in
+Node settings and add it again.
+
 ## Channel or database version is incompatible
 
-A node's Stable, Beta or Nightly channel is fixed when it is created. This is
-intentional: a newer Zebra can upgrade the database, after which Stable cannot
-safely reopen it. Node settings shows the channel but does not offer a switch.
-Do not work around this by renaming sidecars or pointing a Stable node at a
-Beta or Nightly node's data folder.
+A newer Zebra can upgrade a node's database, after which Stable cannot safely
+reopen it. Node settings can switch a node's Stable, Beta or Nightly channel, and
+warns about this: a Beta or Nightly node switched back to Stable may fail to
+start. Switch it back to the channel it had to reopen its existing state. Do not
+work around this by renaming sidecars or pointing a Stable node at a Beta or
+Nightly node's data folder.
 
-To try another channel, add a separate Zebra node with its own empty data
-folder and ports. Keep the original node on its original channel to reopen its
-existing state. Stable is the recommended channel. Beta is selectable only when
-its semantic version is newer than Stable; otherwise it appears unavailable and
-disabled without blocking the other channels. Both prerelease channels carry a
-warning with their version, short commit and pin date.
+To try another channel without that risk, add a separate Zebra node with its own
+empty data folder and ports. Stable is the recommended channel. Beta is selectable
+only when its semantic version is newer than Stable; otherwise it appears
+unavailable and disabled without blocking the other channels. Both prerelease
+channels carry a warning with their version, short commit and pin date.
 
 After a launcher update, each previously running node must also report its own
 channel's expected zebrad base version through RPC. When the build metadata
@@ -108,6 +143,16 @@ needs. If one of these local pages is missing or blank, capture diagnostics and
 report the channel and launcher version rather than looking for a proxy or
 connectivity fix. Development builds use small fallback resources until the
 `zebra-docs` artifact is generated.
+
+## Going back to an older Zeal
+
+A Zeal refuses a `launcher.json` written by a newer one and leaves it as it is; the error
+names the file. A Zeal from before that check moves a file it cannot read to
+`launcher.json.corrupt` instead and starts again with one node. Before a newer Zeal first writes over the file, it
+keeps it as it was next to it, as `launcher.json.v<version>` (`launcher.json.v4` for the
+last Zeal without health ports). To go back: quit Zeal, move `launcher.json` aside, rename the
+copy to `launcher.json`, and open the older Zeal. Nodes added after the upgrade are not in the
+copy; their data folders stay where they are.
 
 ## Blank window on Linux
 
@@ -165,6 +210,12 @@ from its disk image (copy it to Applications first) or an AppImage in a folder s
 
 If zebrad rejects an edited config, the launcher restores the previous file, restarts
 zebrad, and shows zebrad's error. Fix the key named in the error and save again.
+
+If the restart after a save is refused before zebrad runs (a port in use, a zebrad from an
+earlier launcher run, a program that cannot be started), the launcher puts the previous
+file back and leaves zebrad stopped; Configure says so and keeps your edit as an unsaved
+draft. Free the port or end the old zebrad, save again (with zebrad stopped, the save only
+writes the file), then press Start. Pressing Start first runs zebrad with the old file.
 
 If you quit Zeal while a save restarted zebrad, Zeal restores the previous file before it
 exits; if Zeal was killed or the computer shut down then, the next launch restores it.

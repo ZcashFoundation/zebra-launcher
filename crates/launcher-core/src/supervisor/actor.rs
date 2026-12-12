@@ -2,15 +2,18 @@
 
 use std::{
     collections::VecDeque,
+    fs::File,
     io,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
 use launcher_types::{
-    ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase,
-    StaleProcessInfo, Status, StopReport,
+    BuildId, ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, NodeProgram,
+    Phase, PortRole, StaleProcessInfo, Status, StopReport,
 };
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader},
     process::Child,
@@ -20,7 +23,8 @@ use tokio::{
 };
 
 use super::{
-    Cmd, Listener, LogSubscription, Note, StartOptions, SupervisorConfig, SupervisorError,
+    BeforeSpawn, Cmd, Listener, LogSubscription, Note, Refusal, StartOptions, SupervisorConfig,
+    SupervisorError,
 };
 use crate::{
     clock,
@@ -31,6 +35,36 @@ use crate::{
     process::{ChildHandle, SpawnedChild, Spawner, StopMethod, TreeProbe},
     resources::FinalReadings,
 };
+
+/// Whether `binary`, the program of release `tag`, is still the file Zeal verified
+/// ([`crate::releases::verified`]), on a blocking thread before each of its spawns, crash
+/// restarts and the config editor's restarts included: a program changed or gone since never
+/// runs. Gives the commit its verification recorded.
+#[cfg(target_os = "linux")]
+fn check_release(binary: &Path, tag: &str) -> io::Result<Option<String>> {
+    match crate::releases::verified(binary) {
+        Ok(Some(verified)) => Ok(verified.commit),
+        Ok(None) => Err(io::Error::other(format!(
+            "{tag} does not match its verification"
+        ))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("release not downloaded: {tag}'s program is missing"),
+        )),
+        Err(err) => Err(io::Error::other(format!(
+            "{tag} could not be checked: {err}"
+        ))),
+    }
+}
+
+/// No release runs off Linux: a node's never resolves
+/// ([`crate::registry::resolve_program`]).
+#[cfg(not(target_os = "linux"))]
+fn check_release(_: &Path, _: &str) -> io::Result<Option<String>> {
+    Err(io::Error::other(
+        "Zebra and Zakura publish Linux binaries only",
+    ))
+}
 
 /// Longer lines are truncated; zebrad's are a few hundred bytes.
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -71,12 +105,18 @@ enum ChildEvent {
     StaleGone {
         pid: u32,
     },
+    /// The binary run `run` executed, hashed after its spawn ([`build_of`]).
+    Built {
+        run: u64,
+        build: io::Result<BuildId>,
+    },
 }
 
 /// A start waiting for a stale zebrad to exit after it was terminated; see
 /// [`Actor::terminate_stale`].
 struct PendingStale {
     stale: StaleProcess,
+    options: StartOptions,
     start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
 }
 
@@ -119,9 +159,9 @@ impl Exited {
 /// Where a run is in its life. Every handler matches on this, so a command
 /// that arrives after the child exited cannot act on a reaped pid.
 enum RunState {
-    /// Spawned; waiting for `Starting zebrad`.
+    /// Spawned; waiting for its RPC to answer (`Cmd::Ready`).
     Starting,
-    /// zebrad accepted its configuration.
+    /// Its RPC answered.
     Running,
     /// A stop was requested; waiting for the child to exit.
     Stopping(StopState),
@@ -184,7 +224,8 @@ struct Run {
     /// ([`ChildEvent::ExitSeen`]); its `Exited` has not come yet. A stop under way then has
     /// nothing left to stop, so its deadline is not armed and it is never escalated.
     exit_seen: bool,
-    /// Callers waiting for this run to reach `Running`.
+    /// Callers waiting for this run to reach `Running`, for at most
+    /// [`SupervisorConfig::start_reply_wait`] from its spawn.
     start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     started_at: Instant,
     tasks: Vec<JoinHandle<()>>,
@@ -222,6 +263,12 @@ pub(super) struct Actor {
     pending_start: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     /// `Some` once a shutdown was requested; the actor exits when zebrad is gone.
     shutdown_replies: Option<Vec<oneshot::Sender<()>>>,
+    /// The node's program the binary of `config.command` was resolved from
+    /// ([`Cmd::SetCommand`]), which each run's status names from its spawn on.
+    program: Option<NodeProgram>,
+    /// Every stop sent, counted by the handles as they send it
+    /// ([`super::SupervisorHandle::stops`]).
+    stops: watch::Receiver<u64>,
 }
 
 impl Actor {
@@ -231,6 +278,7 @@ impl Actor {
         status: watch::Sender<Status>,
         probe: watch::Sender<Option<TreeProbe>>,
         log_counts_tx: watch::Sender<LogCounts>,
+        stops: watch::Receiver<u64>,
     ) -> io::Result<Self> {
         // The caller's thread, or one of the supervisor's own; held by the field alone.
         let spawner = match config.spawner.take() {
@@ -279,6 +327,8 @@ impl Actor {
             stale_watch: None,
             pending_start: Vec::new(),
             shutdown_replies: None,
+            program: None,
+            stops,
         };
         if let Some(message) = unopened {
             actor.push_note(Note {
@@ -328,6 +378,9 @@ impl Actor {
         let mut deadline = self.backoff_until;
         if let Some(run) = &self.run {
             let run_deadline = match &run.state {
+                RunState::Starting if !run.start_replies.is_empty() => {
+                    run.started_at.checked_add(self.config.start_reply_wait)
+                }
                 RunState::Stopping(stop) if !stop.escalated && !run.exit_seen => {
                     Some(stop.deadline)
                 }
@@ -362,6 +415,16 @@ impl Actor {
                 );
             }
             Cmd::Note(note) => self.push_note(note),
+            Cmd::SetCommand(program) => match program {
+                Ok((binary, program)) => {
+                    self.config.command.binary = binary;
+                    self.config.unresolved = None;
+                    self.program = Some(program);
+                }
+                Err(why) => self.config.unresolved = Some(why),
+            },
+            Cmd::Downloading(tag) => self.status.send_modify(|s| s.downloading = tag),
+            Cmd::Ready { run } => self.on_ready(run),
         }
     }
 
@@ -372,6 +435,13 @@ impl Actor {
     ) {
         if self.shutdown_replies.is_some() {
             let _ = reply.send(Err(SupervisorError::Closed));
+            return;
+        }
+        // The last command wins: a stop sent while the start was prepared, when there was
+        // nothing to stop yet.
+        if (options.stops_seen).is_some_and(|seen| seen != *self.stops.borrow()) {
+            let _ = reply.send(Err(SupervisorError::Cancelled));
+            self.note("a start was cancelled by a stop sent while it was prepared".to_string());
             return;
         }
         if let Some(run) = self.run.as_mut() {
@@ -413,7 +483,7 @@ impl Actor {
             match pidfile::check(path) {
                 Ok(Some(stale)) => {
                     if options.kill_stale {
-                        self.terminate_stale(stale, start_replies);
+                        self.terminate_stale(stale, options, start_replies);
                     } else {
                         self.report_stale(&stale, start_replies);
                     }
@@ -423,7 +493,7 @@ impl Actor {
                 Err(err) => tracing::warn!(?err, "could not read the zebrad pid file"),
             }
         }
-        self.launch(start_replies).await;
+        self.launch(options, start_replies).await;
     }
 
     /// Fails `start_replies` with the stale zebrad and shows it in the status
@@ -504,6 +574,7 @@ impl Actor {
     fn terminate_stale(
         &mut self,
         stale: StaleProcess,
+        options: StartOptions,
         start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     ) {
         let pid = stale.pid;
@@ -521,6 +592,7 @@ impl Actor {
         });
         self.pending_stale = Some(PendingStale {
             stale,
+            options,
             start_replies,
         });
     }
@@ -539,74 +611,135 @@ impl Actor {
         self.note(format!(
             "terminated a zebrad left behind by an earlier run (pid {pid})"
         ));
-        self.launch(pending.start_replies).await;
+        self.launch(pending.options, pending.start_replies).await;
     }
 
-    /// Spawns zebrad; the stale check has passed. A listener address that
-    /// another program holds fails the start first.
-    async fn launch(&mut self, start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>) {
+    /// Spawns zebrad for a start with `options`; the stale check has passed.
+    /// [`SupervisorConfig::before_spawn`] runs first and gives the addresses zebrad will listen
+    /// on: one that another program holds fails the start, and the run records them, so the
+    /// check, the file the step wrote and the run come from one reading of the node. A program
+    /// that did not resolve ([`SupervisorConfig::unresolved`]) fails the start as a spawn would,
+    /// and so does a release's program that is no longer the file Zeal verified
+    /// ([`check_release`]).
+    async fn launch(
+        &mut self,
+        options: StartOptions,
+        start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
+    ) {
         self.status.send_modify(|s| s.stale = None);
         if let Some((_, task)) = self.stale_watch.take() {
             task.abort();
         }
 
-        let taken = first_taken(&self.config.listeners.borrow());
-        if let Some(taken) = taken {
-            let detail = format!(
-                "the {} port {} is already in use by another program",
-                taken.role.label(),
-                taken.addr
-            );
-            self.note(format!("not starting zebrad: {detail}"));
-            let info = ExitInfo {
-                code: None,
-                class: ExitClass::PortInUse,
-                detail: Some(detail.clone()),
-                at: SystemTime::now(),
-                requested: false,
-            };
-            self.status.send_modify(|s| {
-                s.phase = Phase::Failed {
-                    class: ExitClass::PortInUse,
-                };
-                s.last_exit = Some(info);
-            });
-            for reply in start_replies {
-                let _ = reply.send(Err(SupervisorError::PortInUse(detail.clone())));
+        let release = match (&self.program, &self.config.unresolved) {
+            (Some(NodeProgram::Release { tag }), None) => {
+                Some((self.config.command.binary.clone(), tag.clone()))
             }
-            return;
+            _ => None,
+        };
+        let step = self.config.before_spawn.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            let commit = match release {
+                Some((binary, tag)) => check_release(&binary, &tag)?,
+                None => None,
+            };
+            // The step logs what fails in it; zebrad starts all the same.
+            let listeners = step.map_or_else(Vec::new, |BeforeSpawn(step)| step(options));
+            Ok((listeners, commit))
+        })
+        .await
+        .unwrap_or_else(|err| {
+            Err(io::Error::other(format!(
+                "the start could not be prepared: {err}"
+            )))
+        });
+        let taken = (prepared.as_ref().ok()).and_then(|(listeners, _)| first_taken(listeners));
+        if let Some((taken, refusal)) = taken {
+            let (role, addr) = (taken.role.label(), taken.addr);
+            let detail = match refusal {
+                Refusal::InUse => {
+                    format!("the {role} port {addr} is already in use by another program")
+                }
+                Refusal::Denied => {
+                    format!("the system does not let Zeal's nodes use the {role} port {addr}")
+                }
+            };
+            let refused = || SupervisorError::PortInUse(detail.clone());
+            let class = ExitClass::PortInUse;
+            return self.refuse(
+                class,
+                "not starting",
+                detail.clone(),
+                start_replies,
+                refused,
+            );
         }
 
-        match self.spawner.spawn(self.config.command.clone()).await {
-            Ok(spawned) => self.install_run(spawned, start_replies),
+        let spawned = match (prepared, &self.config.unresolved) {
+            (Err(err), _) => Err(err),
+            (Ok(_), Some(why)) => Err(io::Error::new(io::ErrorKind::NotFound, why.clone())),
+            (Ok(prepared), None) => self
+                .spawner
+                .spawn(self.config.command.clone())
+                .await
+                .map(|spawned| (spawned, prepared)),
+        };
+        match spawned {
+            Ok((spawned, (listeners, commit))) => {
+                self.install_run(spawned, &listeners, commit, start_replies)
+            }
             Err(err) => {
-                self.note(format!("could not start zebrad: {err}"));
-                let info = ExitInfo {
-                    code: None,
-                    class: ExitClass::SpawnFailed,
-                    detail: Some(err.to_string()),
-                    at: SystemTime::now(),
-                    requested: false,
-                };
-                self.status.send_modify(|s| {
-                    s.phase = Phase::Failed {
-                        class: ExitClass::SpawnFailed,
-                    };
-                    s.last_exit = Some(info);
-                });
-                for reply in start_replies {
-                    let _ = reply.send(Err(SupervisorError::Spawn(io::Error::new(
-                        err.kind(),
-                        err.to_string(),
-                    ))));
-                }
+                let refused =
+                    || SupervisorError::Spawn(io::Error::new(err.kind(), err.to_string()));
+                let class = ExitClass::SpawnFailed;
+                self.refuse(
+                    class,
+                    "could not start",
+                    err.to_string(),
+                    start_replies,
+                    refused,
+                );
             }
         }
     }
 
+    /// Fails a start refused before anything ran as `class`, with `detail`, noted after `what`
+    /// ("not starting zebrad: …"): its run never spawned ([`ExitInfo::spawned`]), and each of
+    /// `start_replies` gets `refused`'s error.
+    fn refuse(
+        &mut self,
+        class: ExitClass,
+        what: &str,
+        detail: String,
+        start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
+        refused: impl Fn() -> SupervisorError,
+    ) {
+        let program = self.program();
+        self.note(format!("{what} {program}: {detail}"));
+        let info = ExitInfo {
+            code: None,
+            class,
+            detail: Some(detail),
+            at: SystemTime::now(),
+            requested: false,
+            spawned: false,
+        };
+        self.status.send_modify(|s| {
+            s.phase = Phase::Failed { class };
+            s.last_exit = Some(info);
+        });
+        for reply in start_replies {
+            let _ = reply.send(Err(refused()));
+        }
+    }
+
+    /// Makes `spawned` the current run, listening on `listeners`, of a release built from
+    /// `commit` if its verification named one.
     fn install_run(
         &mut self,
         spawned: SpawnedChild,
+        listeners: &[Listener],
+        commit: Option<String>,
         start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     ) {
         let SpawnedChild {
@@ -622,6 +755,12 @@ impl Actor {
         let spawned_at = SystemTime::now();
         let spawned = Instant::now();
         let probe = handle.probe(id, spawned_at, spawned);
+        let addr = |role: PortRole| listeners.iter().find(|l| l.role == role).map(|l| l.addr);
+        let (rpc_addr, metrics_addr, health_addr) = (
+            addr(PortRole::Rpc),
+            addr(PortRole::Metrics),
+            addr(PortRole::Health),
+        );
 
         // A spawned task does not inherit the actor's span: the exit waiter, which logs, runs in
         // the node's own. The pumps log nothing, so they are not entered into it on every line.
@@ -647,11 +786,17 @@ impl Actor {
         {
             tracing::warn!(?err, "could not write the zebrad pid file");
         }
+        // Off the actor loop: a binary of 100 MB takes a few hundred milliseconds.
+        let (tx, binary) = (self.child_tx.clone(), self.config.command.binary.clone());
+        tokio::task::spawn_blocking(move || {
+            let build = build_of(pid, &binary);
+            let _ = tx.blocking_send(ChildEvent::Built { run: id, build });
+        });
 
         self.run = Some(Run {
             id,
             handle,
-            detector: Detector::new(),
+            detector: Detector::new(self.config.command.imp.dialect),
             deterministic_cause: None,
             detail: None,
             stdout_eof: false,
@@ -667,12 +812,18 @@ impl Actor {
         self.probe.send_replace(Some(probe));
         self.status.send_modify(|s| {
             s.phase = Phase::Starting;
+            s.run = id;
             s.pid = Some(pid);
             s.started_at = Some(spawned_at);
-            s.rpc_addr = None;
-            s.metrics_addr = None;
+            s.rpc_addr = rpc_addr;
+            s.metrics_addr = metrics_addr;
+            s.health_addr = health_addr;
+            s.build = None;
+            s.program.clone_from(&self.program);
+            s.commit = commit;
         });
-        self.note(format!("zebrad started (pid {pid})"));
+        let program = self.program();
+        self.note(format!("{program} started (pid {pid})"));
     }
 
     fn on_stop(&mut self, replies: Vec<oneshot::Sender<()>>) {
@@ -687,6 +838,11 @@ impl Actor {
         if let Some(run) = self.run.as_mut() {
             match &mut run.state {
                 RunState::Starting | RunState::Running => {
+                    // The last command wins here too: the starts waiting for this run's RPC
+                    // end now, not once the stop is done.
+                    for reply in run.start_replies.drain(..) {
+                        let _ = reply.send(Err(SupervisorError::Cancelled));
+                    }
                     let mut forced = false;
                     let mut sigterm = false;
                     let note = match run.handle.request_stop() {
@@ -771,15 +927,28 @@ impl Actor {
         if let Some(run) = self.run.as_mut() {
             // zebrad has exited, held for its final reading: the stop is done.
             let exited = run.exit_seen;
+            let wait = self.config.start_reply_wait;
+            let answer_starts = run.started_at.checked_add(wait).is_some_and(|at| now >= at);
             match &mut run.state {
+                // The run's RPC has not answered in time: the starts return, and the status
+                // shows it still starting.
+                RunState::Starting if answer_starts && !run.start_replies.is_empty() => {
+                    for reply in run.start_replies.drain(..) {
+                        let _ = reply.send(Ok(()));
+                    }
+                    let program = self.program();
+                    self.note(format!(
+                        "{program}'s RPC did not answer within {wait:?}; it is still starting"
+                    ));
+                }
                 RunState::Stopping(stop) if !stop.escalated && !exited && now >= stop.deadline => {
                     stop.escalated = true;
                     stop.forced = true;
                     let killed = run.handle.kill();
-                    let grace = self.config.stop_grace;
+                    let (grace, program) = (self.config.stop_grace, self.program());
                     self.note(match killed {
-                        Ok(()) => format!("zebrad did not stop within {grace:?}; killed it"),
-                        Err(err) => format!("could not kill zebrad: {err}"),
+                        Ok(()) => format!("{program} did not stop within {grace:?}; killed it"),
+                        Err(err) => format!("could not kill {program}: {err}"),
                     });
                 }
                 RunState::Exited(exited) if now >= exited.drain_deadline => {
@@ -841,6 +1010,19 @@ impl Actor {
                 self.on_stale_terminated(pid, alive).await
             }
             ChildEvent::StaleGone { pid } => self.on_stale_gone(pid),
+            // The status names run `run` until the next spawn, also once it has exited.
+            ChildEvent::Built { run, build } => match build {
+                Ok(build) => {
+                    self.status.send_if_modified(|s| {
+                        let current = s.run == run;
+                        if current {
+                            s.build = Some(build);
+                        }
+                        current
+                    });
+                }
+                Err(err) => tracing::warn!(%err, run, "could not hash the binary zebrad runs"),
+            },
             // Events from a previous run that are still draining.
             _ => {}
         }
@@ -905,6 +1087,7 @@ impl Actor {
             detail,
             at: SystemTime::now(),
             requested,
+            spawned: true,
         };
         // A stop issued before the exit is reported; one issued after it did
         // not end the run, so there is nothing to time.
@@ -922,6 +1105,7 @@ impl Actor {
             s.started_at = None;
             s.rpc_addr = None;
             s.metrics_addr = None;
+            s.health_addr = None;
             s.last_exit = Some(info.clone());
             if let Some(report) = last_stop {
                 s.last_stop = Some(report);
@@ -943,8 +1127,9 @@ impl Actor {
         let code = exit
             .code
             .map_or_else(|| "no exit code".to_string(), |c| format!("exit code {c}"));
+        let program = self.program();
         self.note(format!(
-            "zebrad exited ({code}, {class:?}{})",
+            "{program} exited ({code}, {class:?}{})",
             if requested { ", stop requested" } else { "" }
         ));
 
@@ -980,7 +1165,8 @@ impl Actor {
             Decision::GiveUp => {
                 self.status
                     .send_modify(|s| s.phase = Phase::Failed { class });
-                self.note(format!("not restarting zebrad ({class:?})"));
+                let program = self.program();
+                self.note(format!("not restarting {program} ({class:?})"));
             }
             Decision::RestartAfter(delay) => {
                 let crashes = self.restarts.recent_crashes(now);
@@ -991,7 +1177,8 @@ impl Actor {
                         crashes,
                     }
                 });
-                self.note(format!("restarting zebrad in {delay:?}"));
+                let program = self.program();
+                self.note(format!("restarting {program} in {delay:?}"));
             }
         }
         replies.send();
@@ -1071,50 +1258,51 @@ impl Actor {
             if run.deterministic_cause.is_none() {
                 run.deterministic_cause = classify_event(&event);
             }
-            self.apply_event(event);
+            if let LogEvent::FatalError { message }
+            | LogEvent::Panic { message }
+            | LogEvent::DbLocked { message }
+            | LogEvent::DbOpenFailed { message }
+            | LogEvent::PortInUse { message }
+            | LogEvent::EosHalt { message } = event
+            {
+                run.detail.get_or_insert(message);
+            }
         }
     }
 
-    fn apply_event(&mut self, event: LogEvent) {
-        let Some(run) = self.run.as_mut() else {
+    /// Run `id`'s RPC answered: a run still starting is Running, and the starts waiting on it
+    /// learn that it came up. Another run's Ready, sent before a restart, changes nothing.
+    fn on_ready(&mut self, id: u64) {
+        let Some(run) = self.run.as_mut().filter(|run| run.id == id) else {
             return;
         };
-        match event {
-            LogEvent::StartingZebrad => match run.state {
-                RunState::Starting => {
-                    run.state = RunState::Running;
-                    self.status.send_modify(|s| s.phase = Phase::Running);
-                    for reply in run.start_replies.drain(..) {
-                        let _ = reply.send(Ok(()));
-                    }
+        match run.state {
+            RunState::Starting => {
+                run.state = RunState::Running;
+                self.status.send_modify(|s| s.phase = Phase::Running);
+                for reply in run.start_replies.drain(..) {
+                    let _ = reply.send(Ok(()));
                 }
-                // A stop is under way: the callers learn zebrad came up, the
-                // phase stays Stopping.
-                RunState::Stopping(_) => {
-                    for reply in run.start_replies.drain(..) {
-                        let _ = reply.send(Ok(()));
-                    }
+            }
+            // A stop is under way: the callers learn zebrad came up, the
+            // phase stays Stopping.
+            RunState::Stopping(_) => {
+                for reply in run.start_replies.drain(..) {
+                    let _ = reply.send(Ok(()));
                 }
-                // Already running, or the child exited before this line was
-                // processed: an exited run never becomes Running.
-                RunState::Running | RunState::Exited(_) => {}
-            },
-            LogEvent::RpcOpened { addr } => self.status.send_modify(|s| s.rpc_addr = Some(addr)),
-            LogEvent::MetricsOpened { addr } => {
-                self.status.send_modify(|s| s.metrics_addr = Some(addr));
             }
-            LogEvent::FatalError { message }
-            | LogEvent::Panic { message }
-            | LogEvent::DbLocked { message }
-            | LogEvent::PortInUse { message }
-            | LogEvent::EosHalt { message } => {
-                run.detail.get_or_insert(message);
-            }
-            _ => {}
+            // Already running, or the child exited before this was handled:
+            // an exited run never becomes Running.
+            RunState::Running | RunState::Exited(_) => {}
         }
     }
 
     /// Adds the actor's own note to the log stream: what it did, at INFO.
+    /// The node's program, as the notes name it: `zebrad` or `zakurad`.
+    fn program(&self) -> &'static str {
+        self.config.command.imp.kind.program()
+    }
+
     fn note(&mut self, text: String) {
         self.push_note(Note {
             at: SystemTime::now(),
@@ -1125,13 +1313,10 @@ impl Actor {
     }
 }
 
-/// The first of `listeners` whose address another program holds
-/// ([`super::addr_in_use`]).
-fn first_taken(listeners: &[Listener]) -> Option<Listener> {
-    listeners
-        .iter()
-        .copied()
-        .find(|listener| super::addr_in_use(listener.addr))
+/// The first of `listeners` whose address another program holds or the system refuses
+/// ([`super::refusal`]), and why.
+fn first_taken(listeners: &[Listener]) -> Option<(Listener, Refusal)> {
+    (listeners.iter()).find_map(|listener| Some((*listener, super::refusal(listener)?)))
 }
 
 async fn sleep_until_or_never(deadline: Option<Instant>) {
@@ -1294,5 +1479,61 @@ async fn read_line_bounded<R: AsyncBufRead + Unpin>(
         if newline.is_some() {
             return Ok(true);
         }
+    }
+}
+
+/// The binary process `pid` executes, by its sha256. On Linux that is the file the process
+/// executed, through `/proc/<pid>/exe`, even after `path` was replaced, as `cargo build` does;
+/// elsewhere, and on Linux once the process is gone, it is the file at `path`.
+fn build_of(pid: u32, path: &Path) -> io::Result<BuildId> {
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = File::open(format!("/proc/{pid}/exe")) {
+        return sha256_of(exe);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    sha256_of(File::open(path)?)
+}
+
+fn sha256_of(mut file: File) -> io::Result<BuildId> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher)?;
+    let sha256 = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(BuildId { sha256 })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Linux: the hash is of the file the process executed, so replacing the file at its path
+    /// after the spawn changes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_binary_replaced_after_the_spawn_keeps_the_runs_hash() {
+        use std::process::Command;
+
+        use super::*;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zebrad");
+        std::fs::copy("/bin/sleep", &path).expect("copy sleep");
+        let executed = sha256_of(File::open(&path).expect("open")).expect("hash");
+        let mut child = Command::new(&path).arg("30").spawn().expect("spawn");
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"a newer build").expect("write");
+        std::fs::rename(&other, &path).expect("replace");
+
+        let build = build_of(child.id(), &path);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(build.expect("hashed").sha256, executed.sha256);
+        assert_ne!(
+            sha256_of(File::open(&path).expect("open")).expect("hash"),
+            executed,
+            "the path names another file now"
+        );
     }
 }

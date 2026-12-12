@@ -44,6 +44,8 @@ mod components {
     pub mod nav;
     pub mod node_commands;
     pub mod outcome_note;
+    pub mod ports_editor;
+    pub mod program_picker;
     pub mod radio_choice;
     pub mod reset_config;
     pub mod rows;

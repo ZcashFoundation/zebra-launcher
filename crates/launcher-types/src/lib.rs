@@ -26,8 +26,9 @@ mod zebrad;
 
 pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
 pub use nodes::{
-    MAX_NODES, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram, NodeRole,
-    NodeUpdate, PortRole, REFUSED_P2P_PORTS, RESERVED_PORTS, assign_ports, node_ports,
+    LogDialect, MAX_NODES, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
+    NodeUpdate, PortRole, REFUSED_P2P_PORTS, RESERVED_PORTS, ReleaseInfo, ReleaseState,
+    assign_ports, canonical_target, node_ports,
 };
 pub use resources::{
     MAX_MEMBERS, MachineResources, MemoryPressure, NodeResources, Platform, ProcessUsage,
@@ -284,28 +285,13 @@ impl LogCounts {
     }
 }
 
-/// A notable event detected in zebrad's output.
+/// A notable event detected in zebrad's output: what classifies how a run ends, and the
+/// end-of-support warning. No log line gates readiness: a run is Running once its RPC answers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LogEvent {
-    /// zebrad's tracing component is up: the first line of every run.
-    TracingStarted,
-    /// The Prometheus metrics listener is bound.
-    MetricsOpened { addr: SocketAddr },
-    /// The Zcash P2P listener is bound.
-    P2pOpened { addr: SocketAddr },
-    /// The RPC auth cookie file has been written.
-    RpcCookieWritten,
-    /// The JSON-RPC listener is bound.
-    RpcOpened { addr: SocketAddr },
-    /// `Starting zebrad`: the configuration loaded and the components initialised.
-    StartingZebrad,
     /// A shutdown was requested; `reason` is `SIGTERM`, `SIGINT`, `Ctrl-C`, or similar.
     ShutdownRequested { reason: String },
-    /// Tasks are being shut down.
-    ShuttingDown,
-    /// `stopping zebrad`: the last line of a graceful shutdown.
-    Stopped,
     /// End-of-support warning: this release halts soon.
     EosWarn { message: String },
     /// End-of-support halt: this release is too old and refuses to run.
@@ -316,6 +302,10 @@ pub enum LogEvent {
     FatalError { message: String },
     /// Another process holds the state database lock.
     DbLocked { message: String },
+    /// The state database could not be opened, and the node does not say why: Zakura's error
+    /// is the same for a lock another process holds, a folder it cannot write and a broken
+    /// database.
+    DbOpenFailed { message: String },
     /// A listener address is already in use.
     PortInUse { message: String },
     /// Any other panic.
@@ -335,6 +325,9 @@ pub enum ExitClass {
     EosHalt,
     /// Another process holds the state database lock.
     DbLocked,
+    /// The state database could not be opened, for a reason the node does not tell
+    /// ([`LogEvent::DbOpenFailed`]).
+    DbOpenFailed,
     /// A listener address is already in use.
     PortInUse,
     /// The process could not be started at all, for example because the binary is missing.
@@ -351,6 +344,7 @@ impl ExitClass {
             ExitClass::ConfigError
                 | ExitClass::EosHalt
                 | ExitClass::DbLocked
+                | ExitClass::DbOpenFailed
                 | ExitClass::PortInUse
                 | ExitClass::SpawnFailed
         )
@@ -364,9 +358,9 @@ pub enum Phase {
     /// No zebrad is running and none is scheduled.
     #[default]
     Stopped,
-    /// zebrad was spawned and is loading its configuration.
+    /// zebrad was spawned, and its RPC has not answered yet.
     Starting,
-    /// zebrad accepted its configuration and is running.
+    /// zebrad's RPC answered in this run.
     Running,
     /// A stop was requested; waiting for zebrad to exit.
     Stopping,
@@ -386,7 +380,7 @@ pub enum Phase {
 
 impl Phase {
     /// zebrad runs, or will without the user doing anything: it was spawned
-    /// ([`Phase::Starting`]), accepted its configuration ([`Phase::Running`])
+    /// ([`Phase::Starting`]), its RPC answered ([`Phase::Running`])
     /// or crashed and is scheduled to restart ([`Phase::Backoff`]). Such a
     /// node is restarted by a configuration change and brought back after a
     /// launcher update; a [`Phase::Stopping`] node is left stopped, unless a
@@ -409,7 +403,8 @@ impl Phase {
 /// How the last zebrad run ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitInfo {
-    /// The exit code, or `None` when zebrad was killed by a signal.
+    /// The exit code, or `None` when zebrad was killed by a signal or never ran
+    /// ([`Self::spawned`]).
     pub code: Option<i32>,
     /// The classification derived from the exit code and the logged events.
     pub class: ExitClass,
@@ -419,6 +414,11 @@ pub struct ExitInfo {
     pub at: SystemTime,
     /// Whether the launcher asked zebrad to stop.
     pub requested: bool,
+    /// False when the launcher refused the start before spawning anything (a port was taken,
+    /// or the program could not be started): nothing ran, so no signal ended it. A status from
+    /// a backend without the field reads as spawned.
+    #[serde(default = "default_true")]
+    pub spawned: bool,
 }
 
 /// A zebrad process left behind by an earlier launcher run.
@@ -439,10 +439,18 @@ pub struct Status {
     pub pid: Option<u32>,
     /// When the current run was spawned.
     pub started_at: Option<SystemTime>,
-    /// The RPC address zebrad reported as opened in this run.
+    /// The id of the current run, or of the last one: 1 for the first spawn, 0 before it. A
+    /// status from a backend without the field reads as 0.
+    #[serde(default)]
+    pub run: u64,
+    /// The current run's RPC address: the node's own, set at the spawn.
     pub rpc_addr: Option<SocketAddr>,
-    /// The metrics address zebrad reported as opened in this run.
+    /// The current run's metrics address: the node's own, set at the spawn.
     pub metrics_addr: Option<SocketAddr>,
+    /// The current run's health address, where `/ready` answers: the node's own, set at the
+    /// spawn. A status from a backend without the field reads as none.
+    #[serde(default)]
+    pub health_addr: Option<SocketAddr>,
     /// How the previous run ended.
     pub last_exit: Option<ExitInfo>,
     /// A zebrad from an earlier launcher run that is still alive, if detected.
@@ -454,7 +462,7 @@ pub struct Status {
     /// stdin-close flag: a hard stop, with no `stopping zebrad` lines. Fixed
     /// for the supervisor's lifetime, set from its configuration. A status
     /// from a backend without the field reads as graceful.
-    #[serde(default = "stop_is_graceful_default")]
+    #[serde(default = "default_true")]
     pub stop_is_graceful: bool,
     /// Automatic restarts after a crash since the launcher started: every
     /// scheduled restart that was carried out. Starts the user asked for and
@@ -467,9 +475,48 @@ pub struct Status {
     /// requested after zebrad had already exited is not one.
     #[serde(default)]
     pub last_stop: Option<StopReport>,
+    /// The binary run `run` executed, once hashed after its spawn; `None` before. A status
+    /// from a backend without the field reads as none.
+    #[serde(default)]
+    pub build: Option<BuildId>,
+    /// The program run `run` executes, as its node named it when the supervisor took it for
+    /// the spawn: a program saved while the run lives names only later runs. `None` before
+    /// the first spawn. A status from a backend without the field reads as none.
+    #[serde(default)]
+    pub program: Option<NodeProgram>,
+    /// The commit run `run`'s release was built from, as the `verified.json` its program was
+    /// checked against at the spawn records it (Zebra's releases name one); `None` for any
+    /// other program, and before the first spawn. A status from a backend without the field
+    /// reads as none.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// The release a start waits for while it downloads, the phase still stopped or failed: a
+    /// stop ends that start. A status from a backend without the field reads as none.
+    #[serde(default)]
+    pub downloading: Option<String>,
+    /// The node's kind, whose program the texts about its runs name: fixed for the
+    /// supervisor's lifetime. A status from a backend without the field reads as zebrad.
+    #[serde(default)]
+    pub kind: NodeKind,
 }
 
-fn stop_is_graceful_default() -> bool {
+/// The binary a run executed: on Linux the file the process runs, even if its path was
+/// replaced after the spawn; elsewhere the file at its path right after the spawn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildId {
+    /// Its sha256, 64 lowercase hex digits.
+    pub sha256: String,
+}
+
+impl BuildId {
+    /// Its family's tag ([`herd::Family`]); `None` for a digest that is not hex.
+    pub fn tag(&self) -> Option<herd::BuildTag> {
+        let prefix = self.sha256.get(..16)?;
+        u64::from_str_radix(prefix, 16).ok().map(herd::BuildTag)
+    }
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -493,13 +540,20 @@ impl Default for Status {
             phase: Phase::Stopped,
             pid: None,
             started_at: None,
+            run: 0,
             rpc_addr: None,
             metrics_addr: None,
+            health_addr: None,
             last_exit: None,
             stale: None,
             stop_is_graceful: true,
             restarts: 0,
             last_stop: None,
+            build: None,
+            program: None,
+            commit: None,
+            downloading: None,
+            kind: NodeKind::Zebrad,
         }
     }
 }
@@ -580,7 +634,10 @@ pub struct Settings {
     /// The file format version. Files older than version 2 predate
     /// `first_run_done` and are migrated when loaded (see
     /// [`Settings::first_run_done`]); files older than version 3 ran a single
-    /// node, whose settings become the first node of the node list.
+    /// node, whose settings become the first node of the node list. Version 4
+    /// added the release and picked-file programs ([`NodeProgram`]), version 5
+    /// the health port ([`PortRole::Health`]), which every node gets. A file
+    /// newer than this build's version is not read.
     pub schema_version: u32,
     /// How launcher updates are handled.
     pub update_mode: UpdateMode,
@@ -603,7 +660,7 @@ pub struct Settings {
 
 impl Settings {
     /// The current [`Settings::schema_version`].
-    pub const SCHEMA_VERSION: u32 = 3;
+    pub const SCHEMA_VERSION: u32 = 5;
 }
 
 /// The stop grace period a node gets unless the user sets another, in seconds.
@@ -693,8 +750,9 @@ pub struct NodeStats {
     /// node's [`RpcProblem`]; a failed poll keeps it.
     #[serde(default)]
     pub warning: Option<String>,
-    /// Whether zebrad's `/ready` endpoint answered 200. `None` while Zeal
-    /// does not ask it, which it does not yet.
+    /// Whether zebrad's `/ready` endpoint last answered 200, asked every
+    /// minute while the node runs. `None` for a node without a health port,
+    /// and until its first answer.
     #[serde(default)]
     pub ready: Option<bool>,
     /// When this release stops running, on Mainnet.
@@ -1052,8 +1110,8 @@ pub enum ApplyOutcome {
         restarted: bool,
     },
     /// The new file is kept, and zebrad was restarted with it, but has not
-    /// started: it stopped after loading the file, or it was still starting
-    /// when the wait ran out. The node's status shows what it does next.
+    /// started: it stopped after loading the file, or a stop sent meanwhile
+    /// ended the start. The node's status shows what it does next.
     NotStarted {
         /// What happened to the start.
         error: String,
@@ -1087,6 +1145,11 @@ pub enum ApplyErrorKind {
     Busy,
     /// The launcher is shutting down, so zebrad could not be restarted.
     Closed,
+    /// zebrad was stopped for the restart, but its start was refused before
+    /// anything ran (a port taken, a zebrad from an earlier run still alive,
+    /// or a program that could not be started): it never tried the new file,
+    /// so the previous one was restored, and zebrad is left stopped.
+    NotStarted,
     /// The launcher could not finish the change for a reason that is neither
     /// the file's nor zebrad's (a task of its own failed); the launcher log
     /// has the detail.
@@ -1365,6 +1428,7 @@ mod tests {
             (ApplyErrorKind::Io, "io"),
             (ApplyErrorKind::Busy, "busy"),
             (ApplyErrorKind::Closed, "closed"),
+            (ApplyErrorKind::NotStarted, "not_started"),
             (ApplyErrorKind::Internal, "internal"),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), name);

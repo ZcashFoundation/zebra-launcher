@@ -406,7 +406,9 @@ pub trait NodeControl: Clone + Send + Sync + 'static {
     /// Stops zebrad gracefully (then by force after the grace period) and
     /// waits until it exited.
     fn stop(&self) -> impl Future<Output = Result<(), String>> + Send;
-    /// Starts zebrad and waits until it accepted its configuration.
+    /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
+    /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT) with
+    /// zebrad still `Starting`.
     fn start(&self) -> impl Future<Output = Result<(), String>> + Send;
     /// The nodes that run now, or will without the user, for
     /// [`PendingUpdate::running_nodes`]; asked right before [`Self::stop`].
@@ -834,7 +836,8 @@ pub async fn run_health_gate<N: NodeControl>(
                     .instrument(span.clone()),
                 );
             }
-            let zebrad = node.watch_stats().map(|stats| (program.channel(), stats));
+            // A release or a picked file is not this update's: no version to expect.
+            let zebrad = program.channel().zip(node.watch_stats());
             let (pending, version, url) = (
                 pending.clone(),
                 current_version.to_string(),
@@ -1264,6 +1267,7 @@ mod tests {
                 detail: None,
                 at,
                 requested: true,
+                spawned: true,
             }),
             last_stop: Some(launcher_types::StopReport {
                 requested_at: at,
@@ -1421,6 +1425,7 @@ mod tests {
                 detail: None,
                 at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_060),
                 requested: false,
+                spawned: true,
             }),
             ..restarted
         });
@@ -1464,6 +1469,7 @@ mod tests {
                 detail: None,
                 at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
                 requested: false,
+                spawned: true,
             }),
             ..Status::default()
         });
@@ -1672,6 +1678,7 @@ mod tests {
                 detail: Some("unknown field".into()),
                 at: SystemTime::UNIX_EPOCH,
                 requested: false,
+                spawned: true,
             }),
             ..Status::default()
         });

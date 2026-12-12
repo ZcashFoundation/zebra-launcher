@@ -5,44 +5,84 @@
 
 use std::{
     io::{BufRead, BufReader},
+    path::PathBuf,
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use launcher_core::{
-    clock,
+    clock, impls,
     logfile::RotatingLogConfig,
     logs::Detector,
     pidfile,
+    process::ZebradCommand,
     supervisor::{
-        self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError, SupervisorHandle,
+        self, BeforeSpawn, Listener, Note, StartOptions, SupervisorConfig, SupervisorError,
+        SupervisorHandle,
     },
 };
-use launcher_types::{ExitClass, LogCounts, LogEvent, LogLevel, LogStream, Phase, PortRole};
+use launcher_types::{
+    ExitClass, LogCounts, LogDialect, LogEvent, LogLevel, LogStream, Phase, PortRole,
+};
+use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
 #[path = "support/helpers.rs"]
 mod support;
 use support::{
-    LIMIT, contains, fake_zebrad, fake_zebrad_command, fast_supervisor_config, messages,
-    wait_status, within, within_limit,
+    LIMIT, Monitored, contains, fake_zebrad, fake_zebrad_command, fast_supervisor_config, messages,
+    rpc_endpoint, spawn_monitored, wait_status, within, within_limit,
 };
 
 struct Fixture {
     _dir: tempfile::TempDir,
     config: SupervisorConfig,
+    /// The fake's RPC endpoint, which the status reports and the monitor polls.
+    rpc: Listener,
+    cookie_file: PathBuf,
+}
+
+impl Fixture {
+    /// The supervisor, with the RPC monitor that makes each of its runs Running.
+    fn spawn(&self) -> Monitored {
+        spawn_monitored(self.config.clone(), self.cookie_file.clone())
+    }
 }
 
 /// fake-zebrad in `mode` on a Regtest config in a temporary directory, with a
 /// pid file and a log file next to it.
 fn fixture(mode: &str) -> Fixture {
+    fixture_with(mode, "")
+}
+
+/// [`fixture`], with `rpc_keys` added to the config's `[rpc]` table.
+fn fixture_with(mode: &str, rpc_keys: &str) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("zebrad.toml");
-    std::fs::write(&config_path, "[network]\nnetwork = \"Regtest\"\n").expect("write config");
+    let cookie_dir = dir.path().join("rpc");
+    let (rpc_table, rpc) = rpc_endpoint(&cookie_dir);
+    let toml = format!("[network]\nnetwork = \"Regtest\"\n{rpc_table}{rpc_keys}");
+    std::fs::write(&config_path, toml).expect("write config");
     let mut config = fast_supervisor_config(fake_zebrad_command(mode, &config_path));
     config.pidfile = Some(dir.path().join("zebrad.pid"));
     config.log_file = Some(RotatingLogConfig::new(dir.path().join("zebrad.log")));
-    Fixture { _dir: dir, config }
+    config.before_spawn = support::listening(vec![rpc]);
+    Fixture {
+        _dir: dir,
+        config,
+        rpc,
+        cookie_file: cookie_dir.join(".cookie"),
+    }
+}
+
+/// [`fixture`] as Zakura: fake-zebrad plays it, and the supervisor runs it as Zakura.
+fn zakura_fixture(mode: &str) -> Fixture {
+    let mut fx = fixture(mode);
+    fx.config.command.imp = &impls::ZAKURA;
+    let zakura = ("FAKE_ZEBRAD_IMPL".into(), "zakura".into());
+    fx.config.command.env.push(zakura);
+    fx
 }
 
 async fn wait_phase(
@@ -56,21 +96,21 @@ async fn wait_phase(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starts_streams_logs_and_stops_cleanly() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
     assert!(sub.history.is_empty());
     // SIGTERM is graceful; without the stdin mode Windows terminates.
     assert_eq!(handle.status().stop_is_graceful, cfg!(unix));
 
     within(handle.start()).await.expect("start");
-    assert_eq!(handle.status().phase, Phase::Running);
-    // `start` resolves when zebrad accepts its config; the listeners open a little later.
-    let status = within(handle.wait_until(|s| s.rpc_addr.is_some() && s.metrics_addr.is_some()))
-        .await
-        .expect("listeners open");
+    // `start` resolves once the monitor found zebrad's RPC answering.
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Running);
     assert!(status.pid.is_some());
-    assert_eq!(status.rpc_addr, Some("127.0.0.1:8232".parse().unwrap()));
-    assert_eq!(status.metrics_addr, Some("127.0.0.1:9999".parse().unwrap()));
+    assert_eq!(status.run, 1);
+    // The node's own addresses, from its listeners.
+    assert_eq!(status.rpc_addr, Some(fx.rpc.addr));
+    assert_eq!(status.metrics_addr, None, "no metrics listener");
     assert!(fx.config.pidfile.as_ref().unwrap().exists());
 
     // Live lines arrive with contiguous sequence numbers.
@@ -140,10 +180,142 @@ async fn starts_streams_logs_and_stops_cleanly() {
     assert!(log.contains("zebrad exited"), "log file: {log:?}");
 }
 
+/// Seeds 0 and 7 (bugs-deferred row 1): zebrad with `[tracing] filter = "warn"` logs no INFO
+/// line, so neither `Starting zebrad` nor `Opened RPC endpoint`, which were all that made a
+/// node Running: it stayed Starting forever. Its RPC answering makes it Running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_logging_only_warnings_reaches_running() {
+    let fx = fixture("filter-warn");
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Running);
+    assert_eq!(status.rpc_addr, Some(fx.rpc.addr));
+    let history = within(handle.history_since(0)).await.expect("history");
+    assert!(
+        history
+            .iter()
+            .all(|l| l.stream == LogStream::Launcher || l.level != Some(LogLevel::Info)),
+        "zebrad logged no INFO line: {:#?}",
+        messages(&history)
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// Each run publishes the sha256 of the binary it executed (DESIGN-M3-M6 3.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_publishes_the_build_it_executed() {
+    let fx = fixture("ok");
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    let status = wait_status(&handle, LIMIT, "the build", |s| s.build.is_some()).await;
+    let binary = std::fs::read(support::fake_zebrad()).expect("the fake reads");
+    let sha256: String = Sha256::digest(&binary)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(status.build.map(|build| build.sha256), Some(sha256));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// Seed 8: Zakura logs under `zakurad::` and `zakura_` targets and says "Zakura" where zebrad
+/// says "Zebra"; it ends a locked database or a QUIC port in use with a WARN line where zebrad
+/// panics, and its panics exit 101. A Zakura node reaches Running through its RPC, stops
+/// cleanly, and each failure is classified, a stray `ZAKURA_*` variable its loader refuses
+/// included. Its line for a locked database is the one for any database RocksDB cannot open,
+/// a folder it cannot write or a broken one, so it is not taken for a lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zakura_node_runs_stops_and_is_classified() {
+    let fx = zakura_fixture("ok");
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    assert_eq!(handle.status().phase, Phase::Running);
+    within(handle.stop()).await.expect("stop");
+    let exit = handle.status().last_exit.expect("exit recorded");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    within(handle.shutdown()).await.expect("shutdown");
+
+    let cases = [
+        (
+            "db-locked",
+            None,
+            ExitClass::DbOpenFailed,
+            1,
+            "cannot open state database",
+        ),
+        (
+            "quic-in-use",
+            None,
+            ExitClass::PortInUse,
+            1,
+            "Address already in use",
+        ),
+        ("panic", None, ExitClass::Crash, 101, "simulated panic"),
+        (
+            "ok",
+            Some("zakura_x"),
+            ExitClass::ConfigError,
+            1,
+            "`ZAKURA_X`",
+        ),
+    ];
+    for (mode, stray, class, code, detail) in cases {
+        let mut fx = zakura_fixture(mode);
+        if let Some(stray) = stray {
+            // Set by the command itself, so not removed as an inherited one would be.
+            fx.config.command.env.push((stray.into(), "1".into()));
+        }
+        let handle = fx.spawn();
+        let err = within(handle.start())
+            .await
+            .expect_err("it exits before its RPC opens");
+        let SupervisorError::ExitedDuringStart(info) = err else {
+            panic!("{mode}: {err}");
+        };
+        assert_eq!(
+            (info.class, info.code),
+            (class, Some(code)),
+            "{mode}: {info:?}"
+        );
+        let text = info.detail.as_deref().unwrap_or_default();
+        assert!(text.contains(detail), "{mode}: {info:?}");
+        within(handle.shutdown()).await.expect("shutdown");
+    }
+}
+
+/// Only the current run's Ready makes it Running: one from an earlier run, sent before a
+/// restart, leaves the next run Starting and its start waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ready_from_an_earlier_run_leaves_the_current_run_starting() {
+    let fx = fixture("ok");
+    // No monitor: only the Readies sent here mark a run ready.
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let first = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    wait_phase(&handle, |p| *p == Phase::Starting).await;
+    within(handle.stop()).await.expect("stop");
+    let _ = within(first).await;
+    let second = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    let status = wait_status(&handle, LIMIT, "run 2", |s| s.run == 2).await;
+    assert_eq!(status.phase, Phase::Starting);
+
+    within(handle.mark_ready(1)).await.expect("sent");
+    // Commands are handled in order: once this answers, the Ready was.
+    within(handle.history_since(0)).await.expect("history");
+    assert_eq!(handle.status().phase, Phase::Starting);
+    within(handle.mark_ready(2)).await.expect("sent");
+    within(second).await.expect("the start is answered");
+    assert_eq!(handle.status().phase, Phase::Running);
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_probe_names_each_run_until_it_is_finalized() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let mut probe = handle.watch_probe();
     assert!(probe.borrow().is_none(), "no run yet");
 
@@ -188,7 +360,7 @@ async fn the_probe_names_each_run_until_it_is_finalized() {
 async fn stdin_close_mode_stops_gracefully_on_every_platform() {
     let mut fx = fixture("ok");
     fx.config.command.shutdown_on_stdin_close = true;
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     assert!(handle.status().stop_is_graceful);
     within(handle.start()).await.expect("start");
     within(handle.stop()).await.expect("stop");
@@ -219,10 +391,16 @@ async fn hanging_child_is_killed_after_the_grace_period() {
         .command
         .env
         .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "5000".into()));
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    within(handle.start()).await.expect("start");
+    let handle = fx.spawn();
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    let answer = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    // Its signal handlers are up before its first line.
+    while within(sub.live.recv()).await.expect("live line").stream == LogStream::Launcher {}
     let started = std::time::Instant::now();
     within(handle.stop()).await.expect("stop");
+    let _ = within(answer).await;
     // Measured on the monotonic clock: the report's times are wall-clock times, which can
     // step back between the request and the exit.
     let took = started.elapsed();
@@ -264,7 +442,7 @@ async fn a_crash_during_a_graceful_stop_is_not_clean() {
     let mut fx = fixture("crash-on-stop");
     // The graceful path on every platform, so the stop is never forced.
     fx.config.command.shutdown_on_stdin_close = true;
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     within(handle.stop()).await.expect("stop");
 
@@ -298,7 +476,7 @@ async fn a_crash_during_a_graceful_stop_is_not_clean() {
 
 /// A crashing fake whose output pipes stay open for `linger` after it exits
 /// (a grandchild holds them, as a zebrad subprocess could), so the supervisor
-/// sits in its exit drain with the phase still `Running`.
+/// sits in its exit drain with the phase still `Starting` or `Running`.
 fn draining_crash_fixture(linger: Duration) -> Fixture {
     let mut fx = fixture("crash");
     fx.config.exit_drain = Duration::from_millis(1500);
@@ -313,7 +491,10 @@ fn draining_crash_fixture(linger: Duration) -> Fixture {
 /// has had time to record the exit, while its pipes are still open.
 async fn start_and_wait_for_the_crash(handle: &SupervisorHandle) {
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
-    start_a_crashing_fake(handle).await;
+    // Not waited for: a start the crash comes before is answered only once the drain ends.
+    let _start = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
     loop {
         let line = within(sub.live.recv()).await.expect("live line");
         if line.message.contains("simulated crash") {
@@ -323,17 +504,17 @@ async fn start_and_wait_for_the_crash(handle: &SupervisorHandle) {
     // The exit event follows the last line within microseconds; the actor
     // processes child events before commands.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        handle.status().phase,
-        Phase::Running,
-        "the exit is not classified while the pipes are open"
+    let phase = handle.status().phase;
+    assert!(
+        matches!(phase, Phase::Starting | Phase::Running),
+        "the exit is not classified while the pipes are open: {phase:?}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_after_the_exit_does_not_signal_or_relabel_the_crash() {
     let fx = draining_crash_fixture(Duration::from_secs(4));
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     start_and_wait_for_the_crash(&handle).await;
 
     // Answered when the drain ends, not after the stop grace.
@@ -367,7 +548,7 @@ async fn stop_after_the_exit_does_not_signal_or_relabel_the_crash() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_during_the_exit_drain_learns_that_zebrad_exited() {
     let fx = draining_crash_fixture(Duration::from_secs(4));
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     start_and_wait_for_the_crash(&handle).await;
 
     let err = within(handle.start()).await.expect_err("the child is gone");
@@ -388,7 +569,7 @@ async fn start_during_the_exit_drain_learns_that_zebrad_exited() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_error_fails_without_restarting() {
     let fx = fixture("config-error");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let err = within(handle.start()).await.expect_err("start fails");
     let SupervisorError::ExitedDuringStart(info) = err else {
         panic!("unexpected error: {err}");
@@ -421,22 +602,15 @@ async fn config_error_fails_without_restarting() {
 
 /// fake-zebrad in `ok` mode with its light wallet endpoint, a key the user may set, at `addr`.
 fn light_fixture(addr: std::net::SocketAddr) -> Fixture {
-    let fx = fixture("ok");
-    let config_path = fx._dir.path().join("zebrad.toml");
-    std::fs::write(
-        &config_path,
-        format!("[network]\nnetwork = \"Regtest\"\n[rpc]\nlightwalletd_listen_addr = \"{addr}\"\n"),
-    )
-    .expect("write config");
-    fx
+    fixture_with("ok", &format!("lightwalletd_listen_addr = \"{addr}\"\n"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_taken_light_wallet_port_fails_without_restarting() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let fx = light_fixture(taken.local_addr().expect("addr"));
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    // The endpoint opens after `Starting zebrad`, so the start itself may succeed.
+    let handle = fx.spawn();
+    // The endpoint opens after the RPC, so the start itself may succeed.
     match within(handle.start()).await {
         Ok(()) | Err(SupervisorError::ExitedDuringStart(_)) => {}
         Err(err) => panic!("start: {err}"),
@@ -459,10 +633,10 @@ async fn a_taken_light_wallet_port_fails_without_restarting() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
-/// Starts a fake in `crash` mode. It exits right after it reports `Starting
-/// zebrad`, and that line and the exit reach the actor from different tasks,
-/// so `start` either succeeds or learns of the exit; the crash is handled the
-/// same way afterwards, which is what these tests check.
+/// Starts a fake in `crash` mode. It exits right after its RPC opens, so the
+/// monitor may find the run ready before the exit reaches the actor: `start`
+/// either succeeds or learns of the exit; the crash is handled the same way
+/// afterwards, which is what these tests check.
 async fn start_a_crashing_fake(handle: &SupervisorHandle) {
     match within(handle.start()).await {
         Ok(()) | Err(SupervisorError::ExitedDuringStart(_)) => {}
@@ -473,7 +647,7 @@ async fn start_a_crashing_fake(handle: &SupervisorHandle) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crashes_restart_with_backoff_then_give_up() {
     let fx = fixture("crash");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     start_a_crashing_fake(&handle).await;
     let status = wait_phase(&handle, |p| matches!(p, Phase::Failed { .. })).await;
     assert_eq!(
@@ -530,7 +704,7 @@ async fn assert_stopped_by_itself(handle: &SupervisorHandle) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zebrad_stopping_at_its_configured_height_leaves_the_node_stopped() {
     let fx = fixture("stop-at-height");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     start_a_crashing_fake(&handle).await;
     assert_stopped_by_itself(&handle).await;
     within(handle.shutdown()).await.expect("shutdown");
@@ -576,7 +750,7 @@ async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
     fx.config.final_readings = Some(finals);
     let (_spec, spec) = tokio::sync::watch::channel(NodeSpec::first(Network::Mainnet));
     fx.config.log_span = LogSpan::Node(spec);
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     let pid = handle.status().pid.expect("zebrad runs");
     let run = handle
@@ -655,7 +829,7 @@ async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
         fx.config.stop_grace = grace;
         let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
         fx.config.final_readings = Some(finals);
-        let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+        let handle = fx.spawn();
         within(handle.start()).await.expect("start");
 
         let asked = std::time::Instant::now();
@@ -703,7 +877,7 @@ async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sigterm_from_outside_the_launcher_leaves_the_node_stopped() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     // zebrad handles SIGTERM only from just after `Starting zebrad`: signal it once it runs.
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
@@ -721,8 +895,8 @@ async fn a_sigterm_from_outside_the_launcher_leaves_the_node_stopped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn database_lock_and_port_conflicts_are_deterministic_failures() {
     let fx = fixture("db-locked");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    // The fake prints `Starting zebrad` before it panics, so the start resolves first.
+    let handle = fx.spawn();
+    // The fake panics before its RPC opens: the start learns of the exit.
     let _ = within(handle.start()).await;
     let status = wait_phase(&handle, |p| matches!(p, Phase::Failed { .. })).await;
     assert_eq!(
@@ -742,14 +916,15 @@ async fn database_lock_and_port_conflicts_are_deterministic_failures() {
     within(handle.shutdown()).await.expect("shutdown");
 
     let fx = fixture("port-in-use");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let err = within(handle.start())
         .await
-        .expect_err("start fails before Starting zebrad");
+        .expect_err("start fails before the RPC opens");
     let SupervisorError::ExitedDuringStart(info) = err else {
         panic!("unexpected error: {err}");
     };
     assert_eq!(info.class, ExitClass::PortInUse);
+    assert!(info.spawned, "zebrad ran and panicked");
     assert_eq!(
         handle.status().phase,
         Phase::Failed {
@@ -763,15 +938,17 @@ async fn database_lock_and_port_conflicts_are_deterministic_failures() {
 fn the_port_probe_sees_a_socket_that_holds_the_address() {
     let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
     let taken = holder.local_addr().expect("bound address");
-    assert!(supervisor::addr_in_use(taken));
+    let refusal = |addr| {
+        let role = PortRole::Rpc;
+        supervisor::refusal(&Listener { role, addr })
+    };
+    assert_eq!(refusal(taken), Some(supervisor::Refusal::InUse));
     // A UDP socket on a port does not hold it for zebrad's TCP listeners.
     let bound = std::net::UdpSocket::bind("127.0.0.1:0").expect("a UDP socket");
     let udp = bound.local_addr().expect("bound address");
-    assert!(!supervisor::addr_in_use(udp), "only TCP counts");
+    assert_eq!(refusal(udp), None, "only TCP counts");
     // Port 0 always binds: nothing holds it.
-    assert!(!supervisor::addr_in_use(
-        "127.0.0.1:0".parse().expect("an address")
-    ));
+    assert_eq!(refusal("127.0.0.1:0".parse().expect("an address")), None);
     drop(holder);
 }
 
@@ -784,8 +961,8 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
         role: PortRole::Rpc,
         addr: taken,
     }]);
-    fx.config.listeners = receiver;
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    fx.config.before_spawn = Some(BeforeSpawn(Arc::new(move |_| receiver.borrow().clone())));
+    let handle = fx.spawn();
 
     let err = within(handle.start()).await.expect_err("the port is taken");
     assert!(
@@ -802,6 +979,7 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
     assert_eq!(status.pid, None, "zebrad never ran");
     let exit = status.last_exit.expect("the failure is recorded");
     assert_eq!(exit.class, ExitClass::PortInUse);
+    assert!(!exit.spawned, "the start was refused before the spawn");
     assert!(
         exit.detail.as_deref().unwrap_or_default().contains("RPC"),
         "{exit:?}"
@@ -814,13 +992,9 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
     );
     assert!(!contains(&history, "zebrad started"));
 
-    // The ports follow the watch: with a port nobody holds the start goes
-    // ahead. (Port 0 always binds; the port just freed could already be
-    // another test's.)
-    listeners.send_replace(vec![Listener {
-        role: PortRole::Metrics,
-        addr: "127.0.0.1:0".parse().expect("an address"),
-    }]);
+    // The ports are the step's at each spawn: with a port nobody holds the start goes
+    // ahead. (The port just freed could already be another test's.)
+    listeners.send_replace(vec![fx.rpc]);
     within(handle.start())
         .await
         .expect("start once the port is free");
@@ -830,10 +1004,22 @@ async fn a_port_another_program_holds_fails_the_start_before_zebrad_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_cannot_be_started_never_ran() {
+    let mut fx = fixture("ok");
+    fx.config.command = ZebradCommand::new("/nonexistent/zebrad", "zebrad.toml");
+    let handle = fx.spawn();
+    let err = within(handle.start()).await.expect_err("no such program");
+    assert!(matches!(err, SupervisorError::Spawn(_)), "{err}");
+    let exit = handle.status().last_exit.expect("the failure is recorded");
+    assert_eq!((exit.class, exit.spawned), (ExitClass::SpawnFailed, false));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_of_support_halt_is_a_deterministic_failure() {
     let fx = fixture("eos-halt");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
-    // The fake prints `Starting zebrad` before it panics, so the start can resolve first.
+    let handle = fx.spawn();
+    // The fake opens its RPC before it panics, so the start can resolve first.
     let _ = within(handle.start()).await;
     let status = wait_phase(&handle, |p| matches!(p, Phase::Failed { .. })).await;
     assert_eq!(
@@ -866,11 +1052,11 @@ async fn an_end_of_support_halt_is_a_deterministic_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_of_support_warning_keeps_zebrad_running() {
     let fx = fixture("eos-warn");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
     within(handle.start()).await.expect("start");
     // The warning is detected as `EosWarn` from the heartbeat lines.
-    let mut detector = Detector::new();
+    let mut detector = Detector::new(LogDialect::ZEBRAD);
     loop {
         let line = within(sub.live.recv()).await.expect("live line");
         if let Some(LogEvent::EosWarn { message }) = detector.detect(&line) {
@@ -894,7 +1080,7 @@ async fn an_end_of_support_warning_keeps_zebrad_running() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_subscriber_gets_history_then_contiguous_live_lines() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
@@ -909,7 +1095,7 @@ async fn late_subscriber_gets_history_then_contiguous_live_lines() {
 async fn stderr_flood_does_not_block_and_history_is_bounded() {
     let mut fx = fixture("stderr-flood");
     fx.config.history_capacity = 500;
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let mut counts = handle.watch_log_counts();
     let started = std::time::Instant::now();
     within(handle.start()).await.expect("start");
@@ -959,7 +1145,7 @@ async fn wait_counts(
 async fn log_counts_follow_a_run() {
     // eos-warn: zebrad's end-of-support WARN on every 50 ms heartbeat, nothing on stderr.
     let fx = fixture("eos-warn");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let mut counts = handle.watch_log_counts();
     assert_eq!(
         *counts.borrow(),
@@ -988,9 +1174,13 @@ async fn a_restarted_run_counts_from_0_and_keeps_the_crashed_runs_total() {
         "1500".to_string().into(),
     ));
     fx.config.restart.max_crashes = 2;
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let counts = handle.watch_log_counts();
-    within(handle.start()).await.expect("start");
+    // Run 1 crashes once its RPC opens, so the start may learn of the exit.
+    let _start = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    wait_phase(&handle, |p| *p == Phase::Starting).await;
     assert!(
         handle.note(LogLevel::Warn, "zeal::test", "a warning of run 1"),
         "queued"
@@ -1013,7 +1203,7 @@ async fn a_restarted_run_counts_from_0_and_keeps_the_crashed_runs_total() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_utf8_is_replaced_not_fatal() {
     let fx = fixture("non-utf8");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
     loop {
@@ -1039,7 +1229,7 @@ async fn stays_running_while_idle() {
     // Guards the Linux parent-death-signal thread semantics: the spawning
     // thread must outlive the idle period, or zebrad would receive SIGTERM.
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     tokio::time::sleep(Duration::from_secs(12)).await;
     assert_eq!(handle.status().phase, Phase::Running);
@@ -1065,7 +1255,7 @@ async fn stale_pidfile_blocks_start_unless_killed() {
     let orphan_pid = orphan.id();
     pidfile::write(&pidfile_path, orphan_pid, &fake_zebrad()).expect("write pidfile");
 
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let err = within(handle.start())
         .await
         .expect_err("stale process blocks start");
@@ -1082,9 +1272,12 @@ async fn stale_pidfile_blocks_start_unless_killed() {
     // parent, so reap it in the background or it would linger as a zombie that
     // `is_alive` still reports.
     let reaper = tokio::task::spawn_blocking(move || orphan.wait());
-    within(handle.start_with(StartOptions { kill_stale: true }))
-        .await
-        .expect("start after kill");
+    within(handle.start_with(StartOptions {
+        kill_stale: true,
+        ..StartOptions::default()
+    }))
+    .await
+    .expect("start after kill");
     assert_eq!(handle.status().phase, Phase::Running);
     assert_eq!(handle.status().stale, None);
     // The orphan either shut down gracefully on SIGTERM (exit 0) or was killed
@@ -1121,7 +1314,7 @@ async fn a_stale_zebrad_that_exits_is_no_longer_reported() {
     )
     .expect("write pidfile");
 
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let err = within(handle.start())
         .await
         .expect_err("stale process blocks start");
@@ -1170,7 +1363,7 @@ async fn a_pid_file_naming_another_users_process_does_not_block_start() {
     }
     let fx = fixture("ok");
     pidfile::write(fx.config.pidfile.as_ref().unwrap(), 1, &fake_zebrad()).expect("write pidfile");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start())
         .await
         .expect("the node starts despite the pid file");
@@ -1269,10 +1462,17 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     )
     .expect("write pidfile");
 
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let starter = {
         let handle = handle.clone();
-        tokio::spawn(async move { handle.start_with(StartOptions { kill_stale: true }).await })
+        tokio::spawn(async move {
+            handle
+                .start_with(StartOptions {
+                    kill_stale: true,
+                    ..StartOptions::default()
+                })
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
     // The actor is not blocked on the stale zebrad: on Unix it is still waiting for the
@@ -1333,12 +1533,12 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_after_send_start_stops_what_it_launched() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let answer = within(handle.send_start(StartOptions::default()))
         .await
         .expect("the start is sent");
     within(handle.stop()).await.expect("stop");
-    // Whether zebrad logged `Starting zebrad` before the stop reached it or not.
+    // Whether zebrad's RPC answered before the stop reached it or not.
     let _ = within(answer).await;
     let status = handle.status();
     assert_eq!(status.phase, Phase::Stopped);
@@ -1360,7 +1560,7 @@ async fn a_stop_cancels_a_start_waiting_for_an_earlier_stop() {
     // a stop on Windows ends zebrad's job at once.
     let mut fx = fixture("hang-on-signal");
     fx.config.command.shutdown_on_stdin_close = true;
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     let first_stop = {
         let handle = handle.clone();
@@ -1395,7 +1595,7 @@ async fn a_stop_cancels_a_start_waiting_for_an_earlier_stop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_stops_zebrad_and_closes_the_actor() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     within(handle.start()).await.expect("start");
     let pid = handle.status().pid.unwrap();
     within(handle.shutdown()).await.expect("shutdown");
@@ -1418,7 +1618,7 @@ async fn stop_during_startup_and_restart() {
         .command
         .env
         .push(("FAKE_ZEBRAD_STARTUP_DELAY_MS".into(), "1500".into()));
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let starter = {
         let handle = handle.clone();
         tokio::spawn(async move { handle.start().await })
@@ -1426,12 +1626,10 @@ async fn stop_during_startup_and_restart() {
     wait_phase(&handle, |p| matches!(p, Phase::Starting | Phase::Running)).await;
     within(handle.stop()).await.expect("stop");
     assert_eq!(handle.status().phase, Phase::Stopped);
+    // The stop cancels a start still waiting for the RPC.
     let start_result = within(starter).await.expect("task");
     assert!(
-        matches!(
-            start_result,
-            Err(SupervisorError::ExitedDuringStart(_)) | Ok(())
-        ),
+        matches!(start_result, Err(SupervisorError::Cancelled) | Ok(())),
         "{start_result:?}"
     );
 
@@ -1452,7 +1650,7 @@ async fn a_stop_before_zebrad_handles_signals_is_not_a_crash() {
         .command
         .env
         .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "5000".into()));
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let answer = within(handle.send_start(StartOptions::default()))
         .await
         .expect("the start is sent");
@@ -1471,7 +1669,7 @@ async fn a_stop_before_zebrad_handles_signals_is_not_a_crash() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_notes_join_the_log_stream_with_their_fields() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
 
     // A note from a caller, such as the launcher's tracing layer. It never waits.
@@ -1550,7 +1748,7 @@ async fn launcher_notes_join_the_log_stream_with_their_fields() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_multi_line_note_continues_like_a_multi_line_zebrad_message() {
     let fx = fixture("ok");
-    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let handle = fx.spawn();
     let mut sub = within(handle.subscribe()).await.expect("subscribe");
 
     // A field whose Display spans lines, such as a TOML parse error; the

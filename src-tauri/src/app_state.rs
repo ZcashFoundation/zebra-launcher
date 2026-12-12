@@ -9,6 +9,8 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+#[cfg(target_os = "linux")]
+use launcher_core::releases::ReleasesHandle;
 use launcher_core::{
     exit::ExitGuard,
     firstrun::{LegacyLocations, SizeCache},
@@ -56,6 +58,9 @@ pub struct AppState {
     /// Held for as long as Zeal runs, so a second Zeal refuses to start;
     /// `None` when the lock file could not be used.
     pub instance: Option<InstanceLock>,
+    /// Zebra's and Zakura's releases, which nodes run once downloaded and verified.
+    #[cfg(target_os = "linux")]
+    pub releases: ReleasesHandle,
 }
 
 impl AppState {
@@ -71,6 +76,7 @@ impl AppState {
         herd: HerdHandle,
         recorder: RecorderHandle,
         instance: Option<InstanceLock>,
+        #[cfg(target_os = "linux")] releases: ReleasesHandle,
     ) -> Self {
         let zeal = registry.hub().zeal();
         Self {
@@ -85,6 +91,8 @@ impl AppState {
             tray_ready: Arc::new(AtomicBool::new(false)),
             sizes,
             instance,
+            #[cfg(target_os = "linux")]
+            releases,
         }
     }
 

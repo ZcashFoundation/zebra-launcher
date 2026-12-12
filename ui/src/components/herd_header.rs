@@ -2,46 +2,49 @@
 //! pages, the node (its status, name, kind, channel and network) and its tabs; on the overview
 //! and the launcher's own pages, the page's name.
 
-use launcher_types::NodeKind;
 use leptos::prelude::*;
 
 use crate::{
     app::{AppState, Tab},
     components::{
         nav::{focus_tab, network_class, tab_for_key_in},
-        zebrad_channel::ZebradChannelChip,
+        zebrad_channel::ProgramChip,
     },
     format::version_tag,
     node_summary::summarize,
 };
 
-/// The tabs a node offers: Configure and Docs belong to a zebrad node's own release, so other
-/// kinds have neither.
-fn node_tabs(kind: NodeKind) -> Vec<Tab> {
+/// The tabs a node offers: Docs only with offline documentation, which Zeal has for its bundled
+/// zebrad (`bundled`, the node's program has a channel).
+fn node_tabs(bundled: bool) -> Vec<Tab> {
     Tab::NODE
         .into_iter()
-        .filter(|tab| kind == NodeKind::Zebrad || !matches!(*tab, Tab::Configure | Tab::Docs))
+        .filter(|tab| bundled || *tab != Tab::Docs)
         .collect()
+}
+
+/// Whether the node runs a bundled zebrad, which has offline documentation.
+fn bundled(node: &crate::node_state::NodeState) -> bool {
+    node.info.with(|info| info.program.channel().is_some())
 }
 
 #[component]
 pub fn HerdHeader() -> impl IntoView {
     let state = AppState::get();
     let node = move || state.node();
-    // A node without a Configure or Docs tab shows its dashboard when picked from it.
+    // A node without a Docs tab shows its dashboard when picked from it.
     Effect::new(move |_| {
-        let kind = state.node().info.with(|info| info.kind);
-        if !node_tabs(kind).contains(&state.tab.get()) && state.tab.get().is_node_tab() {
+        let tabs = node_tabs(bundled(&state.node()));
+        if !tabs.contains(&state.tab.get()) && state.tab.get().is_node_tab() {
             state.tab.set(Tab::Dashboard);
         }
     });
     let summary = Memo::new(move |_| {
         let now = state.now.get();
         let node = state.node();
-        let kind = node.info.with(|info| info.kind);
         node.status.with(|status| {
             node.stats
-                .with(|stats| summarize(kind, status, stats.as_ref(), now))
+                .with(|stats| summarize(status, stats.as_ref(), now))
         })
     });
     let version = move || {
@@ -63,10 +66,7 @@ pub fn HerdHeader() -> impl IntoView {
                     <span class="chip">{move || node.info.with(|info| info.kind.label())}</span>
                     {move || {
                         node.info.with(|info| {
-                            (info.kind == NodeKind::Zebrad).then(|| {
-                                let channel = info.program.channel();
-                                view! { <ZebradChannelChip channel /> }
-                            })
+                            view! { <ProgramChip kind=info.kind program=info.program.clone() /> }
                         })
                     }}
                     <span class=move || node.info.with(|info| network_class(info.network))>
@@ -74,12 +74,12 @@ pub fn HerdHeader() -> impl IntoView {
                     </span>
                 </div>
                 <nav class="tabs" role="tablist" aria-label="Node pages">
-                    {node_tabs(node.info.with_untracked(|info| info.kind))
+                    {node_tabs(bundled(&node))
                         .into_iter()
                         .map(|tab| {
                             let selected = move || state.tab.get() == tab;
                             let keydown = move |event: web_sys::KeyboardEvent| {
-                                let tabs = node_tabs(node.info.with_untracked(|info| info.kind));
+                                let tabs = node_tabs(bundled(&node));
                                 let Some(next) = tab_for_key_in(&tabs, tab, &event.key()) else {
                                     return;
                                 };
@@ -137,10 +137,12 @@ pub fn HerdHeader() -> impl IntoView {
 mod tests {
     use super::*;
 
+    /// M4 review: a Zakura node had no Configure tab, though Configure edits its zakura.toml,
+    /// and a zebrad node on a release or a picked file had a Docs tab Zeal has nothing for.
     #[test]
-    fn only_zebra_nodes_have_config_and_offline_docs_tabs() {
+    fn every_node_has_configure_and_only_a_bundled_zebrad_offline_docs() {
         assert_eq!(
-            node_tabs(NodeKind::Zebrad),
+            node_tabs(true),
             [
                 Tab::Dashboard,
                 Tab::Logs,
@@ -150,18 +152,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            node_tabs(NodeKind::Zakura),
-            [Tab::Dashboard, Tab::Logs, Tab::NodeSettings]
-        );
-        assert_eq!(
-            node_tabs(NodeKind::Zaino),
-            [Tab::Dashboard, Tab::Logs, Tab::NodeSettings]
+            node_tabs(false),
+            [Tab::Dashboard, Tab::Logs, Tab::Configure, Tab::NodeSettings]
         );
     }
 
     #[test]
     fn node_tabs_keep_the_arrow_key_order() {
-        let tabs = node_tabs(NodeKind::Zebrad);
+        let tabs = node_tabs(true);
         assert_eq!(
             tab_for_key_in(&tabs, Tab::Configure, "ArrowRight"),
             Some(Tab::Docs)

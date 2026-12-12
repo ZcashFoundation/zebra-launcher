@@ -16,9 +16,9 @@
 //! The exact wording matched here is pinned by the fixtures in `tests/fixtures`;
 //! re-capture them when the bundled zebrad changes.
 
-use std::net::SocketAddr;
-
-use launcher_types::{ExitClass, LogEvent, LogLevel, LogLine, LogStream};
+use launcher_types::{
+    ExitClass, LogDialect, LogEvent, LogLevel, LogLine, LogStream, canonical_target,
+};
 
 /// Parses one line of zebrad output.
 ///
@@ -208,12 +208,15 @@ fn is_path_like(s: &str) -> bool {
         })
 }
 
-/// Detects notable events in a stream of parsed lines.
+/// Detects notable events in a stream of parsed lines, in one implementation's
+/// [`LogDialect`]: its own words in the configuration and fatal errors, and its
+/// targets read as zebrad's ([`canonical_target`]).
 ///
 /// Panics span two stderr lines, so detection keeps a little state. Use one
 /// detector per zebrad run.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Detector {
+    dialect: LogDialect,
     /// The previous stderr line was `thread '...' panicked at ...`, so the next
     /// non-empty line is the panic message.
     pending_panic: bool,
@@ -223,9 +226,13 @@ pub struct Detector {
 }
 
 impl Detector {
-    /// Creates a detector for a new zebrad run.
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a detector for a new run of an implementation that logs in `dialect`.
+    pub fn new(dialect: LogDialect) -> Self {
+        Self {
+            dialect,
+            pending_panic: false,
+            opening: None,
+        }
     }
 
     /// Feeds one line and returns the event it carries, if any.
@@ -250,10 +257,14 @@ impl Detector {
             self.pending_panic = true;
             return None;
         }
-        if message.starts_with("error: Zebra could not load the provided configuration") {
+        let product = self.dialect.product;
+        if message.starts_with(&format!(
+            "error: {product} could not load the provided configuration"
+        )) {
             return Some(LogEvent::ConfigError);
         }
-        if let Some(detail) = message.strip_prefix("error: zebrad fatal error: ") {
+        let fatal = format!("error: {} fatal error: ", self.dialect.fatal);
+        if let Some(detail) = message.strip_prefix(&fatal) {
             return Some(LogEvent::FatalError {
                 message: detail.to_string(),
             });
@@ -267,6 +278,7 @@ impl Detector {
         let (Some(target), Some(level)) = (line.target.as_deref(), line.level) else {
             return None;
         };
+        let target = &*canonical_target(target);
         let message = line.message.as_str();
         if target == LIGHTWALLETD_TARGET
             && let Some(addr) = message
@@ -278,11 +290,18 @@ impl Detector {
         }
         // A listener that cannot bind ends zebrad's start with an error, not a
         // panic: `shutting down Zebra due to an error error=Address already in use
-        // (os error 98) report=`.
+        // (os error 98) report=`, at ERROR. Zakura logs it at WARN, says Zakura,
+        // and ends this way when it cannot open its database too.
+        let shutting_down = |product| {
+            message
+                .strip_prefix("shutting down ")
+                .and_then(|rest| rest.strip_prefix(product))
+                .is_some_and(|rest| rest.starts_with(" due to an error"))
+        };
         if target == "zebrad::components::tokio"
-            && level == LogLevel::Error
-            && message.starts_with("shutting down Zebra due to an error")
-            && is_address_in_use(message)
+            && matches!(level, LogLevel::Error | LogLevel::Warn)
+            && (shutting_down(LogDialect::ZEBRAD.product)
+                || shutting_down(LogDialect::ZAKURA.product))
         {
             let error = message
                 .split_once(" error=")
@@ -290,11 +309,21 @@ impl Detector {
                 .split(" report=")
                 .next()
                 .unwrap_or(message);
-            let message = match self.opening.take() {
-                Some(listener) => format!("{listener}: {error}"),
-                None => error.to_string(),
-            };
-            return Some(LogEvent::PortInUse { message });
+            if is_db_locked(error) {
+                let message = error.to_string();
+                return Some(LogEvent::DbLocked { message });
+            }
+            if error.contains(ZAKURA_DB_OPEN) {
+                let message = error.to_string();
+                return Some(LogEvent::DbOpenFailed { message });
+            }
+            if is_address_in_use(error) {
+                let message = match self.opening.take() {
+                    Some(listener) => format!("{listener}: {error}"),
+                    None => error.to_string(),
+                };
+                return Some(LogEvent::PortInUse { message });
+            }
         }
         detect_stdout(target, level, message)
     }
@@ -302,6 +331,19 @@ impl Detector {
 
 /// The target of zebrad's light wallet server lines.
 const LIGHTWALLETD_TARGET: &str = "zebra_rpc::lightwalletd::server";
+
+/// Whether an error message says another process holds the state database:
+/// zebrad 7.0's panic and zebrad 7.1's.
+fn is_db_locked(message: &str) -> bool {
+    ["Database likely already open", "locked by another process"]
+        .iter()
+        .any(|text| message.contains(text))
+}
+
+/// Zakura's error for any database RocksDB refuses to open. Its hint names a held lock and a
+/// folder it cannot write, but the error leaves out RocksDB's own, which says which: the
+/// message cannot tell a lock from a folder it cannot write or a broken database.
+const ZAKURA_DB_OPEN: &str = "cannot open state database at ";
 
 /// Whether an error message is the OS's "address in use": `os error 98` on
 /// Linux, 48 on macOS and 10048 on Windows. An io::Error's `Debug` text names
@@ -315,34 +357,16 @@ fn is_address_in_use(message: &str) -> bool {
 
 fn detect_stdout(target: &str, level: LogLevel, message: &str) -> Option<LogEvent> {
     let event = match target {
-        "zebrad::components::tracing::component"
-            if message.starts_with("started tracing component") =>
-        {
-            LogEvent::TracingStarted
-        }
-        "zebrad::components::metrics" => LogEvent::MetricsOpened {
-            addr: addr_after(message, "Opened metrics endpoint at ")?,
-        },
-        "zebra_network::peer_set::initialize" => LogEvent::P2pOpened {
-            addr: addr_after(message, "Opened Zcash protocol endpoint at ")?,
-        },
-        "zebra_rpc::server::cookie" if message == "RPC auth cookie written to disk" => {
-            LogEvent::RpcCookieWritten
-        }
-        "zebra_rpc::server" => LogEvent::RpcOpened {
-            addr: addr_after(message, "Opened RPC endpoint at ")?,
-        },
-        "zebrad::commands::start" if message == "Starting zebrad" => LogEvent::StartingZebrad,
-        "zebrad::commands::start" if message == "stopping zebrad" => LogEvent::Stopped,
         "zebrad::signal" => LogEvent::ShutdownRequested {
             reason: message
                 .strip_prefix("received ")?
                 .strip_suffix(", starting shutdown")?
                 .to_string(),
         },
-        "zebrad::components::tokio" if message == "shutting down Zebra" => LogEvent::ShuttingDown,
         "zebrad::components::sync::end_of_support"
-            if level == LogLevel::Warn && message.starts_with("Your Zebra release is too old") =>
+            if level == LogLevel::Warn
+                && message.starts_with("Your ")
+                && message.contains(" release is too old") =>
         {
             LogEvent::EosWarn {
                 message: message.to_string(),
@@ -353,23 +377,13 @@ fn detect_stdout(target: &str, level: LogLevel, message: &str) -> Option<LogEven
     Some(event)
 }
 
-/// Parses the socket address that follows `prefix` in `message`.
-fn addr_after(message: &str, prefix: &str) -> Option<SocketAddr> {
-    message
-        .strip_prefix(prefix)?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
 fn classify_panic(message: &str) -> LogEvent {
     let message = message.to_string();
-    if message.contains("Database likely already open") {
+    if is_db_locked(&message) {
         LogEvent::DbLocked { message }
     } else if is_address_in_use(&message) {
         LogEvent::PortInUse { message }
-    } else if message.contains("Zebra refuses to run") {
+    } else if message.contains("refuses to run") {
         LogEvent::EosHalt { message }
     } else {
         LogEvent::Panic { message }
@@ -384,6 +398,7 @@ pub fn classify_event(event: &LogEvent) -> Option<ExitClass> {
         LogEvent::ConfigError => ExitClass::ConfigError,
         LogEvent::EosHalt { .. } => ExitClass::EosHalt,
         LogEvent::DbLocked { .. } => ExitClass::DbLocked,
+        LogEvent::DbOpenFailed { .. } => ExitClass::DbOpenFailed,
         LogEvent::PortInUse { .. } => ExitClass::PortInUse,
         _ => return None,
     })
@@ -591,14 +606,8 @@ mod tests {
 
     #[test]
     fn detects_stdout_events() {
-        let mut detector = Detector::new();
+        let mut detector = Detector::new(LogDialect::ZEBRAD);
         let cases = [
-            (
-                "2026-01-01T00:00:00Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:45221",
-                LogEvent::RpcOpened {
-                    addr: "127.0.0.1:45221".parse().unwrap(),
-                },
-            ),
             (
                 "2026-01-01T00:00:00Z  INFO sig{kind=SignalKind(2) name=\"SIGINT\"}: zebrad::signal: received SIGINT, starting shutdown",
                 LogEvent::ShutdownRequested {
@@ -616,17 +625,18 @@ mod tests {
         for (raw, expected) in cases {
             assert_eq!(detector.detect(&stdout(raw)), Some(expected), "{raw}");
         }
-        assert_eq!(
-            detector.detect(&stdout(
-                "2026-01-01T00:00:00Z  INFO zebra_rpc::server: something else"
-            )),
-            None
-        );
+        // No line gates readiness.
+        for raw in [
+            "2026-01-01T00:00:00Z  INFO zebrad::commands::start: Starting zebrad",
+            "2026-01-01T00:00:00Z  INFO zebra_rpc::server: Opened RPC endpoint at 127.0.0.1:45221",
+        ] {
+            assert_eq!(detector.detect(&stdout(raw)), None, "{raw}");
+        }
     }
 
     #[test]
     fn a_panic_message_is_on_the_line_after_the_header() {
-        let mut detector = Detector::new();
+        let mut detector = Detector::new(LogDialect::ZEBRAD);
         let header = parse_line(
             1,
             LogStream::Stderr,
@@ -659,7 +669,7 @@ mod tests {
             "Opening health endpoint listener 127.0.0.1:8080 failed: Os { code: 10048, kind: AddrInUse, message: \"Normalerweise darf jede Socketadresse (Protokoll, Netzwerkadresse oder Anschluss) nur jeweils einmal verwendet werden.\" }. Hint: Check if another zebrad is running, or change the health listen_addr in the config.",
         ];
         for text in messages {
-            let mut detector = Detector::new();
+            let mut detector = Detector::new(LogDialect::ZEBRAD);
             let header = parse_line(
                 1,
                 LogStream::Stderr,
@@ -680,6 +690,24 @@ mod tests {
         }
     }
 
+    /// zebrad 7.1 says "is locked by another process" where 7.0 said "Database likely already
+    /// open": that panic read as a crash, so the node was restarted into the same lock.
+    #[test]
+    fn zebrad_7_1_db_lock_text_is_db_locked() {
+        let mut detector = Detector::new(LogDialect::ZEBRAD);
+        let header = "thread 'main' (4242) panicked at zebra-state/src/service/finalized_state/disk_db.rs:1118:65:";
+        assert_eq!(
+            detector.detect(&parse_line(1, LogStream::Stderr, header)),
+            None
+        );
+        let message = "Database \"/data/state/v27/mainnet\" is locked by another process. Hint: Check if another zebrad process is running. Error: IO error: While lock file: /data/state/v27/mainnet/LOCK: Resource temporarily unavailable";
+        let event = detector.detect(&parse_line(2, LogStream::Stderr, message));
+        assert!(
+            matches!(event, Some(LogEvent::DbLocked { .. })),
+            "{event:?}"
+        );
+    }
+
     #[test]
     fn only_deterministic_causes_classify_an_event() {
         let deterministic = [
@@ -695,6 +723,12 @@ mod tests {
                     message: "x".into(),
                 },
                 ExitClass::DbLocked,
+            ),
+            (
+                LogEvent::DbOpenFailed {
+                    message: "x".into(),
+                },
+                ExitClass::DbOpenFailed,
             ),
             (
                 LogEvent::PortInUse {
@@ -717,8 +751,9 @@ mod tests {
             LogEvent::EosWarn {
                 message: "x".into(),
             },
-            LogEvent::StartingZebrad,
-            LogEvent::Stopped,
+            LogEvent::ShutdownRequested {
+                reason: "SIGTERM".into(),
+            },
         ] {
             assert_eq!(classify_event(&event), None, "{event:?}");
         }

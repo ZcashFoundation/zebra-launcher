@@ -12,7 +12,6 @@ use std::{
     fmt::Display,
     future::Future,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use launcher_core::{
@@ -20,13 +19,14 @@ use launcher_core::{
     config::{self, ConfigEditError},
     diagnostics,
     firstrun::{self, LegacyLocations},
+    impls,
     supervisor::StartOptions,
     tick::Visibility,
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeUpdate, OpenTarget, PeerInfo,
-    Settings, Status, ZebradChannel,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate, OpenTarget,
+    PeerInfo, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
 };
@@ -40,11 +40,6 @@ use crate::{
     app_state::{AppState, legacy_cache_dir},
     bridge, docs, logging, sidecar,
 };
-
-/// How long `apply_config` waits for zebrad to accept a configuration.
-/// zebrad reports a bad file within a second; a start still pending after
-/// this has accepted it.
-const APPLY_START_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The page `open_path` opens for [`OpenTarget::ReleasesPage`].
 pub const RELEASES_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher/releases";
@@ -75,9 +70,10 @@ pub fn list_nodes(state: State<'_, AppState>) -> Vec<NodeInfo> {
 }
 
 /// Adds the node `draft` describes, stopped, and returns it: at most eight
-/// nodes, zebrad only for now, a name and id no other node has, ports no
-/// other node has and no other program holds, and a data folder that is not
-/// another node's ([`launcher_core::nodes::plan_new_node`]).
+/// nodes, a program of its kind (a picked one is run first), a name and id no
+/// other node has, ports no other node has and no other program holds, and a
+/// data folder that is not another node's
+/// ([`launcher_core::registry::RegistryHandle::add`]).
 #[tauri::command]
 pub async fn add_node(state: State<'_, AppState>, draft: NodeDraft) -> Result<NodeInfo, String> {
     state.registry.add(draft).await.map_err(message)
@@ -167,7 +163,9 @@ pub async fn log_history(
     Ok(lines.iter().map(|line| LogLine::clone(line)).collect())
 }
 
-/// Starts the node and waits until zebrad accepted its configuration. Fails
+/// Starts the node and waits until zebrad's RPC answers (phase `Running`), or
+/// at most `START_REPLY_WAIT` (30 s) with zebrad still `Starting`; a stop sent
+/// meanwhile ends the wait, and the start returns `Ok`. Fails
 /// when a zebrad from an earlier launcher run is still alive (see
 /// `status.stale`); `start_node_killing_stale` handles that case. Fails
 /// before the first run is done ([`firstrun::start_allowed`]).
@@ -192,7 +190,13 @@ pub async fn start_node_killing_stale(
     let settings = state.settings.current();
     on_node(
         &node,
-        handle.start(&settings, StartOptions { kill_stale: true }),
+        handle.start(
+            &settings,
+            StartOptions {
+                kill_stale: true,
+                ..StartOptions::default()
+            },
+        ),
     )
     .await
     .map_err(message)
@@ -266,9 +270,16 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 /// restored, zebrad is started with it, and the outcome is `rolled_back` with
 /// zebrad's message. A launcher exit during the restart restores the previous
 /// file too, keeping the new one as `zebrad.toml.abandoned` (error `closed`).
-/// Any other start failure, or a start still under way after the wait, keeps
-/// the new file (zebrad got past loading it): the outcome is `not_started`,
-/// and the status shows the rest. Rejections leave the file unchanged.
+/// A start refused before anything ran (a port taken, a stale zebrad, a spawn
+/// that failed) restores the previous file and leaves zebrad stopped (error
+/// `not_started`). The save waits for the restart until zebrad's RPC
+/// answers, or at most `START_REPLY_WAIT` (30 s) with zebrad still starting:
+/// both are `applied`. Any other start failure keeps the new file (zebrad got
+/// past loading it): the outcome is `not_started`, and the status shows the
+/// rest. Rejections leave the file unchanged. A running node's program saved since it started
+/// is given to its supervisor first ([`launcher_core::registry::NodeHandle::program_for_restart`]), so the restart runs
+/// it: one that cannot be had (a release that does not download) refuses the save (error
+/// `busy`).
 #[tauri::command]
 pub async fn apply_config(
     state: State<'_, AppState>,
@@ -300,17 +311,17 @@ pub async fn apply_config(
         )
     })?;
 
+    // The restart runs a program saved while the node ran, or nothing is written.
+    on_node(&node, handle.program_for_restart())
+        .await
+        .map_err(|err| {
+            let why = format!("the node's program is not ready, so nothing was saved: {err}");
+            apply_error(ApplyErrorKind::Busy, why)
+        })?;
     let keys = handle.managed_keys();
     on_node(
         &node,
-        apply::apply_and_restart(
-            &handle.paths,
-            &handle.supervisor,
-            text,
-            token,
-            &keys,
-            APPLY_START_TIMEOUT,
-        ),
+        apply::apply_and_restart(&handle.paths, &handle.supervisor, text, token, &keys),
     )
     .await
 }
@@ -349,15 +360,21 @@ pub async fn get_node_peers(
     on_node(&node, handle.peers()).await.map_err(message)
 }
 
-/// The offline book, configuration and changes pages for the node's fixed
-/// zebrad channel, as absolute paths for the sandboxed docs iframe.
+/// The offline book, configuration and changes pages for the node's bundled
+/// zebrad channel, as absolute paths for the sandboxed docs iframe. A node on
+/// a release or a picked file has none.
 #[tauri::command]
 pub async fn get_node_docs<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, AppState>,
     node: NodeId,
 ) -> Result<NodeDocs, String> {
-    let channel = state.node(&node)?.spec().program.channel();
+    let channel = state
+        .node(&node)?
+        .spec()
+        .program
+        .channel()
+        .ok_or("Zeal has offline documentation for its bundled zebrad only")?;
     on_node(&node, blocking(move || docs::load(&app, channel))).await?
 }
 
@@ -508,6 +525,84 @@ pub async fn pick_data_dir<R: Runtime>(app: AppHandle<R>) -> Result<Option<Strin
         .transpose()
 }
 
+/// Opens the system's file picker for a node's program. `None` when the user cancelled.
+#[tauri::command]
+pub async fn pick_program<R: Runtime>(app: AppHandle<R>) -> Result<Option<String>, String> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Choose the program the node runs")
+        .pick_file(move |file| {
+            let _ = tx.send(file);
+        });
+    let file = rx.await.map_err(message)?;
+    file.map(|file| {
+        file.into_path()
+            .map(|path| path.display().to_string())
+            .map_err(message)
+    })
+    .transpose()
+}
+
+/// Checks a file picked as the program of a node of `kind` by running it with `--version`
+/// ([`impls::check_program`]): the version it gives, or why a node cannot take it.
+#[tauri::command]
+pub async fn check_program(kind: NodeKind, path: String) -> Result<String, String> {
+    impls::check_program(kind, PathBuf::from(path), impls::VERSION_LIMIT).await
+}
+
+/// The releases of `kind` Zeal offers (its window) or keeps, each with its state, newest first.
+/// None off Linux, where neither project publishes binaries.
+#[tauri::command]
+pub fn list_releases(state: State<'_, AppState>, kind: NodeKind) -> Vec<ReleaseInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        (state.releases.watch().borrow().iter())
+            .filter(|release| release.kind == kind)
+            .cloned()
+            .collect()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, kind);
+        Vec::new()
+    }
+}
+
+/// Downloads and verifies `kind`'s release `tag` unless Zeal keeps it unchanged; its progress
+/// shows in `list_releases`. Any tag that verifies is fetched, a Zebra beta too.
+#[tauri::command]
+pub async fn fetch_release(
+    state: State<'_, AppState>,
+    kind: NodeKind,
+    tag: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        state
+            .releases
+            .fetch(kind, &tag)
+            .await
+            .map(drop)
+            .map_err(message)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (state, kind, tag);
+        Err(launcher_core::nodes::NodeError::ProgramNotOffered.to_string())
+    }
+}
+
+/// Fetches the release lists from GitHub now.
+#[tauri::command]
+pub async fn refresh_releases(state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    state.releases.refresh().await;
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+    Ok(())
+}
+
 /// Makes `path` the node's data folder: its chain state then lives in
 /// `<path>/state`. The folder is created if needed and must be writable,
 /// and may not be another node's; choosing the node's default folder
@@ -618,7 +713,10 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                     diagnostics::NodeReport {
                         info,
                         paths: files,
-                        sidecar: Some(sidecar::resolve(&paths, info.program.channel())),
+                        sidecar: info
+                            .program
+                            .channel()
+                            .map(|channel| sidecar::resolve(&paths, channel)),
                         status,
                         stats: stats.as_ref(),
                         rpc_error: rpc_error.as_ref(),

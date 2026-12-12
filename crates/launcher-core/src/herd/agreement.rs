@@ -9,7 +9,7 @@
 //!                                               │ (a Semaphore per node, a timeout each)
 //! ```
 //!
-//! Rounds run only while two or more of the network's nodes with a vote are Running: then a
+//! Rounds run only while two or more of the network's nodes are Running: then a
 //! round runs when a node's tip or phase changes (changes within 250 ms make one round) and
 //! every 10 s for the engine's timers. With fewer, there is nothing to compare: after one last
 //! round, unpublished, so the engine sees the node that left, the actor publishes
@@ -30,10 +30,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
+use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult};
 use launcher_types::{
-    Network, NodeId, NodeStats, Phase, Status,
-    herd::{BlockRef, HerdView, Vote},
+    BuildId, Network, NodeId, NodeStats, Phase, Status,
+    herd::{BlockRef, HerdView},
 };
 use tokio::{
     sync::{Semaphore, mpsc, watch},
@@ -106,9 +106,9 @@ impl MemberInput {
         self.spec.borrow().network
     }
 
-    /// Whether it is Running and holds a chain the herd compares: not a service with no vote.
+    /// Whether it is Running, with a chain the herd compares.
     fn runs(&self) -> bool {
-        self.status.borrow().phase == Phase::Running && vote(self.spec.borrow().kind) != Vote::None
+        self.status.borrow().phase == Phase::Running
     }
 
     fn tip(&self) -> Option<BlockRef> {
@@ -118,17 +118,23 @@ impl MemberInput {
             .and_then(|stats| stats.best.clone())
     }
 
+    /// Its facts. The program is the one its run executes: a program saved since names only
+    /// later runs. A node that never ran is named by its spec's.
     fn facts(&self) -> MemberFacts {
         let spec = self.spec.borrow().clone();
-        let (phase, started_at) = {
+        let (phase, started_at, build, program) = {
             let status = self.status.borrow();
-            (status.phase.clone(), status.started_at)
+            let build = status.build.as_ref().and_then(BuildId::tag);
+            let program = status.program.as_ref().unwrap_or(&spec.program);
+            let program = program.label(spec.kind);
+            (status.phase.clone(), status.started_at, build, program)
         };
         MemberFacts {
             id: self.id.clone(),
             name: spec.name,
             kind: spec.kind,
-            program: spec.program,
+            program,
+            build,
             phase,
             started_at,
             stats: self.stats.borrow().clone(),
@@ -311,7 +317,7 @@ where
         }
     }
 
-    /// Whether two or more of the network's members with a vote run: only then is there
+    /// Whether two or more of the network's members run: only then is there
     /// something to compare.
     fn comparing(&self) -> bool {
         self.members

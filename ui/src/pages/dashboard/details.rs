@@ -19,8 +19,8 @@ use crate::{
         transient::Transient,
     },
     format::{
-        bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, pools_text,
-        relative, rough_duration, short_hash, thousands, zec_text,
+        bytes, exit_class_text, exit_code_note, local_date_short, local_datetime_short, named,
+        pools_text, relative, rough_duration, short_hash, thousands, zec_text,
     },
     health::warning_text,
     stats_history::{Sample, StatsHistory},
@@ -54,7 +54,9 @@ pub fn phase_text(status: &Status, now: SystemTime, since: Option<&str>) -> Stri
             };
             format!("Restarting {when} (crash {crashes})")
         }
-        Phase::Failed { class } => format!("Failed · {}", exit_class_text(*class)),
+        Phase::Failed { class } => {
+            format!("Failed · {}", named(exit_class_text(*class), status.kind))
+        }
     }
 }
 
@@ -67,12 +69,12 @@ pub fn eos_text(eos: &EosInfo, date: &str, now: SystemTime) -> String {
     )
 }
 
-/// The Last exit row: `zebrad crashed (code 101), 2 h ago`.
+/// The Last exit row (Last start when nothing ran): `zebrad crashed (code 101), 2 h ago`.
 pub fn exit_text(exit: &ExitInfo, now: SystemTime) -> String {
     format!(
-        "{} ({}), {}",
+        "{}{}, {}",
         exit_class_text(exit.class),
-        exit_code_text(exit),
+        exit_code_note(exit),
         relative(exit.at, now)
     )
 }
@@ -416,8 +418,12 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
         if let Some(exit) = status.last_exit {
             let detail = exit.detail.clone();
             rows.push((
-                "Last exit",
-                (move || exit_text(&exit, state.now.get())).into_any(),
+                if exit.spawned {
+                    "Last exit"
+                } else {
+                    "Last start"
+                },
+                (move || named(&exit_text(&exit, state.now.get()), status.kind)).into_any(),
             ));
             if let Some(detail) = detail {
                 rows.push(("Exit detail", text_cell(detail)));
@@ -699,6 +705,7 @@ mod tests {
             detail: None,
             at: now - Duration::from_secs(7200),
             requested: false,
+            spawned: true,
         };
         assert_eq!(exit_text(&exit, now), "zebrad crashed (code 101), 2 h ago");
         let killed = ExitInfo { code: None, ..exit };
@@ -710,11 +717,12 @@ mod tests {
         let not_spawned = ExitInfo {
             code: None,
             class: ExitClass::SpawnFailed,
+            spawned: false,
             ..killed.clone()
         };
         assert_eq!(
             exit_text(&not_spawned, now),
-            "zebrad could not be started (no exit code), 2 h ago"
+            "zebrad could not be started, 2 h ago"
         );
         assert_eq!(restarts_text(0), None);
         assert_eq!(restarts_text(2), Some("2 this session".into()));

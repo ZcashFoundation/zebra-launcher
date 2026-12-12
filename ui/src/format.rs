@@ -7,7 +7,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use launcher_types::SYNCED_PROGRESS;
-use launcher_types::{ExitClass, ExitInfo, Phase, ValuePool};
+use launcher_types::{ExitClass, ExitInfo, NodeKind, Phase, Status, ValuePool};
 
 use crate::charts::compact;
 
@@ -34,6 +34,15 @@ pub fn phase_class(phase: &Phase) -> &'static str {
     }
 }
 
+/// `text`, written of zebrad, about a node of `kind`: its program and its config file named
+/// (`zakurad`, `zakura.toml`). The texts about a node's runs are written once, for zebrad.
+pub fn named(text: &str, kind: NodeKind) -> String {
+    match kind {
+        NodeKind::Zebrad => text.to_owned(),
+        _ => (text.replace("zebrad.toml", kind.config_file())).replace("zebrad", kind.program()),
+    }
+}
+
 /// Why zebrad stopped, in words.
 pub fn exit_class_text(class: ExitClass) -> &'static str {
     match class {
@@ -41,15 +50,29 @@ pub fn exit_class_text(class: ExitClass) -> &'static str {
         ExitClass::ConfigError => "zebrad rejected its configuration",
         ExitClass::EosHalt => "this zebrad release is past its end of support",
         ExitClass::DbLocked => "another zebrad is using the state database",
+        ExitClass::DbOpenFailed => "the state database could not be opened",
         ExitClass::PortInUse => "a port zebrad needs is already in use",
         ExitClass::SpawnFailed => "zebrad could not be started",
         ExitClass::Crash => "zebrad crashed",
     }
 }
 
-/// `code 101`, `killed by a signal`, or `no exit code` when zebrad never ran.
+/// `code 101`, `killed by a signal`, or `did not start` when the launcher refused the start
+/// before spawning (a port taken, a program that could not be started): nothing ran.
 pub fn exit_code_text(exit: &ExitInfo) -> String {
+    if !exit.spawned {
+        return "did not start".to_owned();
+    }
     exit_code_words(exit.code, Some(exit.class))
+}
+
+/// [`exit_code_text`] in brackets, to follow the class text: ` (code 101)`, ` (did not start)`.
+/// Empty for a program that could not be started, whose class text already says it did not.
+pub fn exit_code_note(exit: &ExitInfo) -> String {
+    if !exit.spawned && exit.class == ExitClass::SpawnFailed {
+        return String::new();
+    }
+    format!(" ({})", exit_code_text(exit))
 }
 
 /// [`exit_code_text`] from what a log note gives: the code and, when the note named it, the
@@ -57,12 +80,12 @@ pub fn exit_code_text(exit: &ExitInfo) -> String {
 pub fn exit_code_words(code: Option<i32>, class: Option<ExitClass>) -> String {
     match (code, class) {
         (Some(code), _) => format!("code {code}"),
-        (None, Some(ExitClass::SpawnFailed) | None) => "no exit code".to_owned(),
+        (None, None) => "no exit code".to_owned(),
         (None, Some(_)) => "killed by a signal".to_owned(),
     }
 }
 
-/// Which of Start, Stop and Restart make sense in a phase.
+/// Which of Start, Stop and Restart make sense in a status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controls {
     pub start: bool,
@@ -70,8 +93,13 @@ pub struct Controls {
     pub restart: bool,
 }
 
-pub fn controls(phase: &Phase) -> Controls {
-    let (start, stop, restart) = match phase {
+/// What the phase allows, and only Stop while a start waits for its release to download: the
+/// stop ends that start.
+pub fn controls(status: &Status) -> Controls {
+    let (start, stop, restart) = match &status.phase {
+        Phase::Stopped | Phase::Failed { .. } if status.downloading.is_some() => {
+            (false, true, false)
+        }
         Phase::Stopped | Phase::Failed { .. } => (true, false, false),
         Phase::Starting => (false, true, false),
         Phase::Running => (false, true, true),
@@ -419,8 +447,12 @@ mod tests {
             ),
         ];
         for (phase, (start, stop, restart)) in all {
+            let status = Status {
+                phase: phase.clone(),
+                ..Status::default()
+            };
             assert_eq!(
-                controls(&phase),
+                controls(&status),
                 Controls {
                     start,
                     stop,
@@ -429,6 +461,18 @@ mod tests {
                 "{phase:?}"
             );
         }
+        // M4 review: while a start waited for its release to download, the phase was Stopped
+        // or Failed, so no Stop was offered, and nothing could end the start.
+        let downloading = Status {
+            downloading: Some("v1.9.1".into()),
+            ..Status::default()
+        };
+        let stop_only = Controls {
+            start: false,
+            stop: true,
+            restart: false,
+        };
+        assert_eq!(controls(&downloading), stop_only);
     }
 
     #[test]
@@ -439,6 +483,7 @@ mod tests {
             detail: None,
             at: SystemTime::UNIX_EPOCH,
             requested: false,
+            spawned: true,
         };
         assert_eq!(
             exit_code_text(&exit(Some(101), ExitClass::Crash)),
@@ -448,17 +493,32 @@ mod tests {
             exit_code_text(&exit(None, ExitClass::Crash)),
             "killed by a signal"
         );
-        // zebrad never ran: nothing was killed.
-        assert_eq!(
-            exit_code_text(&exit(None, ExitClass::SpawnFailed)),
-            "no exit code"
-        );
         assert_eq!(exit_code_words(Some(0), None), "code 0");
         assert_eq!(exit_code_words(None, None), "no exit code");
         assert_eq!(
             exit_code_words(None, Some(ExitClass::Clean)),
             "killed by a signal"
         );
+    }
+
+    /// The check before the spawn found a port taken: the class and the missing code are those
+    /// of zebrad's own port panic, which aborts it, but nothing ran, so no signal ended it.
+    #[test]
+    fn a_port_refused_before_spawn_reads_did_not_start() {
+        let refused = ExitInfo {
+            code: None,
+            class: ExitClass::PortInUse,
+            detail: Some("the RPC port 127.0.0.1:8232 is already in use by another program".into()),
+            at: SystemTime::UNIX_EPOCH,
+            requested: false,
+            spawned: false,
+        };
+        assert_eq!(exit_code_text(&refused), "did not start");
+        let aborted = ExitInfo {
+            spawned: true,
+            ..refused
+        };
+        assert_eq!(exit_code_text(&aborted), "killed by a signal");
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub mod updater;
 
 use std::{sync::Arc, time::Duration};
 
+#[cfg(target_os = "linux")]
+use launcher_core::releases::ReleasesConfig;
 use launcher_core::{
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
@@ -119,6 +121,11 @@ pub fn run() {
             commands::get_first_run_info,
             commands::pick_data_dir,
             commands::choose_data_dir,
+            commands::pick_program,
+            commands::check_program,
+            commands::list_releases,
+            commands::fetch_release,
+            commands::refresh_releases,
             commands::free_space,
             commands::import_legacy_state,
             commands::delete_node_data,
@@ -321,13 +328,20 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let sizes = Arc::new(SizeCache::default());
     let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");
     let sidecar_paths = paths.clone();
-    let mut config = RegistryConfig::with_resolver(paths.clone(), move |channel| {
-        sidecar::resolve(&sidecar_paths, channel)
+    let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+        registry::resolve_program(spec, |channel| sidecar::resolve(&sidecar_paths, channel))
     });
     config.customize = Some(Arc::new(move |_node, supervisor| {
         supervisor.command.shutdown_on_stdin_close = stdin_close;
     }));
     config.sizes = sizes.clone();
+    // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
+    #[cfg(target_os = "linux")]
+    let releases = {
+        let releases = launcher_core::releases::spawn(ReleasesConfig::new(&paths));
+        config.releases = Some(releases.clone());
+        releases
+    };
     // Made first, so the registry's hub can tell the recorder of each run's end.
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
@@ -350,7 +364,16 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
     Ok(AppState::new(
-        paths, registry, settings, sizes, machine, herd, recorder, instance,
+        paths,
+        registry,
+        settings,
+        sizes,
+        machine,
+        herd,
+        recorder,
+        instance,
+        #[cfg(target_os = "linux")]
+        releases,
     ))
 }
 

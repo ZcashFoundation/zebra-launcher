@@ -47,7 +47,7 @@ use launcher_core::{
 };
 use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
-    NodeProgram, NodeResources, Phase, PortRole, Status, at_tip, events,
+    NodeProgram, NodeResources, Phase, PortRole, Status, events,
     history::{SeriesKind, Span},
 };
 use nix::sys::{
@@ -96,7 +96,7 @@ const COMM_LEN: usize = 15;
 /// fills goes to disk by itself, on top of the one write a second.
 const LOG_BUFFER: u64 = 64 * 1024;
 /// The keys of `fakegetcallcounts`, in the report's order.
-const REQUEST_KEYS: [&str; 9] = [
+const REQUEST_KEYS: [&str; 10] = [
     "getblockchaininfo",
     "getinfo",
     "getmempoolinfo",
@@ -104,17 +104,19 @@ const REQUEST_KEYS: [&str; 9] = [
     "getdeprecationinfo",
     "getblockhash",
     "metrics",
+    "ready",
     "unauthorized",
     "unknown",
 ];
-/// The most requests a minute Zeal may send a node that syncs, and one at the tip.
-const SYNCING_REQUESTS: f64 = 16.0;
-const SYNCED_REQUESTS: f64 = 11.0;
+/// The most requests a minute Zeal may send a node not on screen, syncing or synced: the tip 6,
+/// `/metrics` 2, `getinfo`, `getmempoolinfo` and `/ready` 1 each. The node on screen gets its
+/// peer list on top while shown ([`PEERS_INTERVAL`]).
+const NODE_REQUESTS: f64 = 11.0;
 /// The kinds of request a node gets on a schedule (the tip, `getinfo`, `getmempoolinfo`, end of
-/// support and `/metrics`): one of each may fall on either edge of a window, so a window may
-/// hold one more of each than its length allows. The node on screen gets one kind more while
-/// shown, its peer list.
-const REQUEST_KINDS: f64 = 5.0;
+/// support, `/metrics` and `/ready`): one of each may fall on either edge of a window, so a
+/// window may hold one more of each than its length allows. The node on screen gets one kind
+/// more while shown, its peer list.
+const REQUEST_KINDS: f64 = 6.0;
 /// How often the Dashboard asks for the shown node's peer list (`PEERS_INTERVAL` in
 /// `ui/src/pages/dashboard.rs`), and for its series of the stored history (`SERIES_INTERVAL` in
 /// `ui/src/series.rs`).
@@ -191,15 +193,20 @@ async fn measure(reads: TreeReads) {
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("the launcher's folders");
     let settings = SettingsStore::open(&paths).expect("settings");
-    let mut ports = free_ports(3 * (fakes + usize::from(real.is_some()))).into_iter();
+    let mut ports = free_ports(4 * (fakes + usize::from(real.is_some()))).into_iter();
     let mut node_ports = || {
-        [PortRole::P2p, PortRole::Rpc, PortRole::Metrics]
-            .into_iter()
-            .map(|role| NodePort {
-                role,
-                port: ports.next().expect("three ports for each node"),
-            })
-            .collect::<Vec<_>>()
+        [
+            PortRole::P2p,
+            PortRole::Rpc,
+            PortRole::Metrics,
+            PortRole::Health,
+        ]
+        .into_iter()
+        .map(|role| NodePort {
+            role,
+            port: ports.next().expect("four ports for each node"),
+        })
+        .collect::<Vec<_>>()
     };
     within_limit(
         CALL_LIMIT,
@@ -219,13 +226,15 @@ async fn measure(reads: TreeReads) {
     .await
     .expect("first run done");
 
-    let mut config = RegistryConfig::new(paths.clone(), fake_zebrad());
     let real_binary = real.clone();
+    let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| {
+        Ok(match &real_binary {
+            Some(binary) if spec.id.as_str() == REAL_ID => binary.clone(),
+            _ => fake_zebrad(),
+        })
+    });
     config.customize = Some(Arc::new(move |spec, supervisor| {
         if spec.id.as_str() == REAL_ID {
-            if let Some(binary) = &real_binary {
-                supervisor.command.binary = binary.clone();
-            }
             return;
         }
         supervisor.command.env.extend(fake_env.iter().cloned());
@@ -466,6 +475,7 @@ async fn add(
         data_dir: None,
         program: NodeProgram::Bundled,
         autostart: false,
+        prune: false,
     };
     within_limit(CALL_LIMIT, "adding a node", registry.add(draft))
         .await
@@ -1113,8 +1123,6 @@ struct Requests {
     id: NodeId,
     /// Its `fakegetcallcounts`: what it received, by key.
     counts: BTreeMap<String, u64>,
-    /// Its statistics say it is at the tip, where the synced limit holds.
-    synced: bool,
 }
 
 impl Requests {
@@ -1196,13 +1204,6 @@ impl Meters {
                 .status()
                 .rpc_addr
                 .expect("a running fake has its RPC address");
-            let synced = node.stats.borrow().as_ref().is_some_and(|stats| {
-                at_tip(
-                    stats.height,
-                    stats.estimated_height,
-                    stats.verification_progress,
-                )
-            });
             // A client of its own: its calls count on no node's counter.
             let client = RpcClient::new(addr, node.paths.rpc_cookie_file());
             let counts = within_limit(
@@ -1215,7 +1216,6 @@ impl Meters {
             requests.push(Requests {
                 id: node.id.clone(),
                 counts,
-                synced,
             });
         }
         Snapshot {
@@ -1279,20 +1279,22 @@ struct Target {
     met: bool,
 }
 
-/// The requests a fake got from `a` to `b`, `secs` apart, a minute, the limit and the state it
-/// holds for (from `b`), and whether they kept to it; `on_screen` for the node on screen while
-/// shown, which gets its peer list too.
+/// The requests a fake got from `a` to `b`, `secs` apart, a minute, the limit, and whether
+/// they kept to it; `on_screen` for the node on screen while shown, which gets its peer list
+/// too.
 fn requests_in(a: &Requests, b: &Requests, secs: f64, on_screen: bool) -> (f64, String, bool) {
     let count = b.total().saturating_sub(a.total());
-    let (limit, state) = if b.synced {
-        (SYNCED_REQUESTS, "synced")
+    let (limit, edge) = if on_screen {
+        (
+            NODE_REQUESTS + 60.0 / PEERS_INTERVAL.as_secs_f64(),
+            REQUEST_KINDS + 1.0,
+        )
     } else {
-        (SYNCING_REQUESTS, "syncing")
+        (NODE_REQUESTS, REQUEST_KINDS)
     };
-    let edge = REQUEST_KINDS + if on_screen { 1.0 } else { 0.0 };
     (
         float(count) / secs * 60.0,
-        format!("≤{limit:.0}/min ({state})"),
+        format!("≤{limit:.0}/min"),
         within_rate(count, secs, limit, edge),
     )
 }
@@ -1784,7 +1786,6 @@ fn counted(at: Instant, requests: &[(&str, u64)]) -> Snapshot {
                 .iter()
                 .map(|(key, count)| (key.to_string(), *count))
                 .collect(),
-            synced: false,
         }],
         writers: BTreeMap::from([(1, WriterIo::default())]),
         recorder: BTreeMap::from([(2, WriterIo::default())]),
@@ -2008,29 +2009,32 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
         t1.requests[0].counts.insert("getinfo".into(), 90);
     });
     assert_eq!(more, ["Requests to `zebrad-mainnet`"]);
-    // 16 a minute is too many at the tip, not while syncing.
-    let at_tip = |synced: bool| {
+    // A node not on screen, syncing or synced, gets eleven a minute: the eight of the tip and
+    // `/metrics`, and `getinfo`, `getmempoolinfo` and `/ready` once a minute. More is a miss.
+    let hidden = |getinfo: u64| {
         missed(move |_, _, t1| {
-            t1.requests[0].counts.insert("getinfo".into(), 40);
-            t1.requests[0].synced = synced;
+            for (key, count) in [("getinfo", getinfo), ("getmempoolinfo", 5), ("ready", 5)] {
+                t1.requests[0].counts.insert(key.into(), count);
+            }
         })
     };
-    assert!(at_tip(false).is_empty());
-    assert_eq!(at_tip(true), ["Requests to `zebrad-mainnet`"]);
-    // The node on screen: Zeal's ten polls a minute and its peer list four times make 14,
-    // under the syncing limit, over the synced one; the hidden half's 10 do not dilute them.
-    let on_screen = |synced: bool| {
+    assert!(hidden(5).is_empty());
+    assert_eq!(hidden(12), ["Requests to `zebrad-mainnet`"]);
+    // The node on screen gets its peer list four times a minute on top while shown: 15. The
+    // hidden half's 11 do not dilute it.
+    let on_screen = |getinfo: u64| {
         missed(move |_, tm, t1| {
-            for (snapshot, each) in [(&mut *tm, 5), (&mut *t1, 10)] {
-                for key in ["getinfo", "getmempoolinfo"] {
-                    snapshot.requests[0].counts.insert(key.into(), each);
+            for (snapshot, later) in [(&mut *tm, 0), (&mut *t1, 5)] {
+                for (key, count) in [("getinfo", getinfo), ("getmempoolinfo", 5), ("ready", 5)] {
+                    snapshot.requests[0]
+                        .counts
+                        .insert(key.into(), count + later);
                 }
             }
-            tm.requests[0].synced = synced;
         })
     };
-    assert!(on_screen(false).is_empty());
-    assert_eq!(on_screen(true), ["Requests to `zebrad-mainnet`"]);
+    assert!(on_screen(5).is_empty());
+    assert_eq!(on_screen(13), ["Requests to `zebrad-mainnet`"]);
 
     // The peer list: four a minute and one more, while shown, and none while hidden.
     let peers = "`getpeerinfo`: the peer list of the node on screen, while shown";

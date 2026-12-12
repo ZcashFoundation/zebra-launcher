@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use launcher_types::{NodeId, ZebradChannel};
+use launcher_types::{NodeId, NodeKind, ZebradChannel};
 
 /// A directory of the launcher's layout could not be created.
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +75,7 @@ impl Paths {
             config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.clone(),
             log_dir: self.log_dir.clone(),
+            config_file: NodeKind::Zebrad.config_file(),
         }
     }
 
@@ -92,6 +93,7 @@ impl Paths {
             config_dir: dir.clone(),
             data_dir: dir.clone(),
             log_dir: dir,
+            config_file: NodeKind::Zebrad.config_file(),
         }
     }
 
@@ -109,6 +111,17 @@ impl Paths {
     /// The computer's history, kept like Zeal's.
     pub fn machine_history_dir(&self) -> PathBuf {
         self.data_dir.join("zeal").join("machine")
+    }
+
+    /// The releases Zeal downloaded and verified, in `<kind>/<tag>/` (Linux only; see
+    /// `crate::releases`).
+    pub fn programs_dir(&self) -> PathBuf {
+        self.data_dir.join("programs")
+    }
+
+    /// The release lists Zeal fetched last (Linux only; see `crate::releases`).
+    pub fn releases_file(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("releases.json")
     }
 
     /// The lock a running Zeal holds, so a second one on the same
@@ -243,9 +256,19 @@ pub struct NodePaths {
     config_dir: PathBuf,
     data_dir: PathBuf,
     log_dir: PathBuf,
+    /// The name of the node's config file: `zebrad.toml`, or `zakura.toml` for Zakura.
+    config_file: &'static str,
 }
 
 impl NodePaths {
+    /// The same files with the config file `name` ([`NodeKind::config_file`]).
+    pub fn with_config_file(self, name: &'static str) -> Self {
+        Self {
+            config_file: name,
+            ..self
+        }
+    }
+
     /// The directory of the node's `zebrad.toml`.
     pub fn config_dir(&self) -> &Path {
         &self.config_dir
@@ -257,33 +280,39 @@ impl NodePaths {
         &self.data_dir
     }
 
-    /// The `zebrad.toml` the launcher manages and passes with `-c`.
+    /// The `zebrad.toml` (`zakura.toml` for Zakura) the launcher manages and passes with `-c`.
     pub fn zebrad_config(&self) -> PathBuf {
-        self.config_dir.join("zebrad.toml")
+        self.config_dir.join(self.config_file)
+    }
+
+    /// The config file with `suffix` after its name, beside it.
+    fn config_with(&self, suffix: &str) -> PathBuf {
+        self.config_dir
+            .join(format!("{}{suffix}", self.config_file))
     }
 
     /// The previous `zebrad.toml`, kept so a failed apply can be rolled back.
     pub fn zebrad_config_backup(&self) -> PathBuf {
-        self.config_dir.join("zebrad.toml.bak")
+        self.config_with(".bak")
     }
 
     /// The `zebrad.toml` a reset to the managed defaults replaced, kept so
     /// the user can take settings back from it; saves leave it alone.
     pub fn zebrad_config_before_reset(&self) -> PathBuf {
-        self.config_dir.join("zebrad.toml.before-reset")
+        self.config_with(".before-reset")
     }
 
     /// The `zebrad.toml` a config change was writing when the launcher
     /// stopped, kept when the next launch restores the previous one so the
     /// edit is not lost.
     pub fn zebrad_config_abandoned(&self) -> PathBuf {
-        self.config_dir.join("zebrad.toml.abandoned")
+        self.config_with(".abandoned")
     }
 
     /// A marker written while a config change is being applied, so a crash
     /// mid-apply is rolled back on the next launch.
     pub fn pending_apply_marker(&self) -> PathBuf {
-        self.config_dir.join("zebrad.toml.pending")
+        self.config_with(".pending")
     }
 
     /// The pid of the zebrad the launcher started, for stale-process detection.
