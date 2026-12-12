@@ -36,38 +36,50 @@ pub fn resolve(paths: &Paths, channel: ZebradChannel) -> PathBuf {
         .iter()
         .position(|listed| *listed == channel)
         .expect("ZebradChannel::ALL lists every channel");
-    RESOLVED[index].get_or_init(|| find(paths, channel)).clone()
+    if let Some(cached) = RESOLVED[index].get() {
+        return cached.clone();
+    }
+    let (found, cacheable) = find(paths, channel);
+    if cacheable {
+        let _ = RESOLVED[index].set(found.clone());
+    }
+    found
 }
 
-/// What [`resolve`] answers for `channel`, found now.
-fn find(paths: &Paths, channel: ZebradChannel) -> PathBuf {
+/// What [`resolve`] answers for `channel`, found now, and whether it should be
+/// cached for the rest of the session (a transient AppImage copy-out failure is
+/// retried on the next start rather than pinning the FUSE mount forever).
+fn find(paths: &Paths, channel: ZebradChannel) -> (PathBuf, bool) {
     let bundled = match bundled_path(&channel) {
         Ok(path) => path,
         Err(err) => {
             tracing::error!(%err, channel = channel.as_str(), "could not locate the launcher executable");
-            PathBuf::from(sidecar_file_name(&channel))
+            return (PathBuf::from(sidecar_file_name(&channel)), false);
         }
     };
     if !bundled.is_file() {
         tracing::error!(path = %bundled.display(), channel = channel.as_str(), "the bundled zebrad is missing");
-        return bundled;
+        return (bundled, false);
     }
     if cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some() {
         let dir = appimage_dir(paths, &channel);
         match copy_out(&bundled, &dir) {
             Ok(copy) => {
                 paths.remove_old_sidecar_copies(&dir);
-                return copy;
+                return (copy, true);
             }
-            Err(err) => tracing::error!(
-                %err,
-                channel = channel.as_str(),
-                dir = %dir.display(),
-                "could not copy zebrad out of the AppImage; running it from the mount"
-            ),
+            Err(err) => {
+                tracing::error!(
+                    %err,
+                    channel = channel.as_str(),
+                    dir = %dir.display(),
+                    "could not copy zebrad out of the AppImage; running it from the mount"
+                );
+                return (bundled, false);
+            }
         }
     }
-    bundled
+    (bundled, true)
 }
 
 fn sidecar_file_name(channel: &ZebradChannel) -> String {
@@ -102,6 +114,14 @@ pub fn copy_out(source: &Path, dir: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("the sidecar path has no file name"))?;
     let target = dir.join(name);
     if target.is_file() && same_contents(source, &target)? {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target)?.permissions().mode();
+            if mode & 0o111 != 0o111 {
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+            }
+        }
         return Ok(target);
     }
     fs::create_dir_all(dir)?;
@@ -117,6 +137,10 @@ pub fn copy_out(source: &Path, dir: &Path) -> io::Result<PathBuf> {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
         }
+        // Opened for writing, without a truncation, since Windows syncs a file only through a
+        // handle that may write it (`FlushFileBuffers` refuses a read-only one with
+        // `ERROR_ACCESS_DENIED`). Nothing is written.
+        fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
         fs::rename(&tmp, &target)
     });
     if let Err(err) = copied {

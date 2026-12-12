@@ -487,7 +487,9 @@ fn drop_bad_ports(nodes: &mut [NodeSpec]) {
     for node in nodes {
         let mut kept = Vec::new();
         for port in std::mem::take(&mut node.ports) {
-            let bad = nodes::role_problem(node.kind, &kept, port.role)
+            let bad = (port.port == 0)
+                .then_some("it is 0")
+                .or_else(|| nodes::role_problem(node.kind, &kept, port.role))
                 .or(seen.contains(&port.port).then_some("it is given twice"));
             if let Some(why) = bad {
                 tracing::warn!(

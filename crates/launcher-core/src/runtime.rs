@@ -141,7 +141,7 @@ fn prepare_spawn(
     launched: &watch::Sender<Vec<NodePort>>,
     options: StartOptions,
 ) -> Vec<Listener> {
-    let (id, keys, listeners) = {
+    let (id, keys, mut listeners) = {
         let spec = spec.borrow();
         launched.send_replace(spec.ports.clone());
         let listeners = registry::listeners(&spec);
@@ -150,8 +150,17 @@ fn prepare_spawn(
     let permit = config_writer.try_acquire();
     if permit.is_ok() || options.holds_config {
         let _span = log_span::node_span(&id).entered();
+        // Remove any `.cookie` left behind by an earlier crashed run before zebrad spawns.
+        let _ = crate::fsutil::remove_if_exists(&files.rpc_cookie_file());
         if let Err(err) = config::ensure(files, &keys) {
             tracing::error!(%err, "could not update the managed keys in zebrad.toml");
+        }
+    }
+    if let Some(ip) = config::read_p2p_listen_ip(files) {
+        for listener in &mut listeners {
+            if listener.role == launcher_types::PortRole::P2p {
+                listener.addr = std::net::SocketAddr::from((ip, listener.addr.port()));
+            }
         }
     }
     listeners

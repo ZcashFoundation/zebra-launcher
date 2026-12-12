@@ -137,6 +137,9 @@ pub enum RecMsg {
     /// Zeal is exiting: take a last row, close what ended, write every file and sync those of
     /// the last flush interval, answer, and stop.
     Flush(oneshot::Sender<()>),
+    /// A self-update installer is about to run: take a row, write and sync buffered files, and
+    /// answer while keeping the Recorder alive if the install does not exit.
+    Checkpoint(oneshot::Sender<()>),
     /// Chart series asked for ([`RecorderHandle::series`]), answered as soon as it comes.
     Series(SeriesQuery),
     /// Peer history asked for ([`RecorderHandle::peer_history`]), answered as soon as it comes.
@@ -370,6 +373,18 @@ impl RecorderHandle {
         self.flushed.load(Ordering::Acquire)
     }
 
+    /// Writes and syncs buffered rows and closed runs without stopping the Recorder thread
+    /// (for self-update installers that may exit the process immediately on Windows).
+    pub async fn checkpoint(&self) -> bool {
+        let (done, answered) = oneshot::channel();
+        if self.tx.send(RecMsg::Checkpoint(done)).is_ok()
+            && matches!(tokio::time::timeout(FLUSH_WAIT, answered).await, Ok(Ok(())))
+        {
+            return true;
+        }
+        self.flushed.load(Ordering::Acquire)
+    }
+
     /// The chart series of `nodes` from the stored history, as [`Recorder::series`] builds
     /// them, answered by the Recorder's thread over a oneshot as soon as the message comes.
     /// `None` when it does not answer within [`SERIES_WAIT`]: it ended, or its disk stalls.
@@ -446,6 +461,8 @@ pub struct Recorder {
     pending: Vec<RecMsg>,
     /// Flushes asked for: answered once the files are written.
     flushes: Vec<oneshot::Sender<()>>,
+    /// Non-terminating checkpoints asked for before a self-update installer runs.
+    checkpoints: Vec<oneshot::Sender<()>>,
     /// Set once the flush at exit is done, before the flushes are answered: a flush that
     /// comes after finds it ([`RecorderHandle::flush`]).
     flushed: Arc<AtomicBool>,
@@ -483,6 +500,7 @@ impl Recorder {
             nodes: Vec::new(),
             pending: Vec::new(),
             flushes: Vec::new(),
+            checkpoints: Vec::new(),
             flushed: Arc::new(AtomicBool::new(false)),
             latest: watch::Sender::new(Arc::new(Latest::default())),
             ticks: 0,
@@ -505,6 +523,9 @@ impl Recorder {
             if !self.flushes.is_empty() {
                 self.finish(SystemTime::now());
                 return;
+            }
+            if !self.checkpoints.is_empty() {
+                self.checkpoint(SystemTime::now());
             }
             match self
                 .rx
@@ -582,6 +603,7 @@ impl Recorder {
                     }
                 }
                 RecMsg::Flush(done) => self.flushes.push(done),
+                RecMsg::Checkpoint(done) => self.checkpoints.push(done),
                 RecMsg::Forget { files, done } => {
                     let _ = done.send(self.forget(&files, true));
                 }
@@ -631,6 +653,16 @@ impl Recorder {
         self.latest.send_replace(Arc::new(latest));
     }
 
+    /// Writes and syncs all buffered history without closing the Recorder.
+    pub fn checkpoint(&mut self, now: SystemTime) {
+        self.tick_at(now);
+        let t = unix(now);
+        self.for_each_series(|series| series.flush_and_sync(t));
+        for done in self.checkpoints.drain(..) {
+            let _ = done.send(());
+        }
+    }
+
     /// The flush at a clean exit: a last tick, then the runs that ended and Zeal's own are
     /// closed, and every file is written, those of the last flush interval synced. The flushes asked
     /// for are answered.
@@ -643,6 +675,9 @@ impl Recorder {
         self.zeal.finish(t);
         self.for_each_series(|series| series.close(t));
         self.flushed.store(true, Ordering::Release);
+        for done in self.checkpoints.drain(..) {
+            let _ = done.send(());
+        }
         for done in self.flushes.drain(..) {
             let _ = done.send(());
         }
@@ -742,6 +777,7 @@ impl Recorder {
     fn receive(&mut self, message: RecMsg, borrowed: bool) {
         match message {
             RecMsg::Flush(done) => self.flushes.push(done),
+            RecMsg::Checkpoint(done) => self.checkpoints.push(done),
             RecMsg::Forget { files, done } => {
                 let _ = done.send(self.forget(&files, borrowed));
             }
@@ -881,13 +917,25 @@ impl Recorder {
     /// folder with it. Between ticks none is needed: a node removed has left the list
     /// already, which the next tick follows, and a node still listed gets its row.
     fn forget(&mut self, files: &SeriesFiles, borrowed: bool) -> Result<(), (PathBuf, io::Error)> {
+        let mut forgotten_id: Option<NodeId> = None;
         if let Some(node) = self
             .nodes
             .iter_mut()
             .find(|node| node.series.files.dir == files.dir)
         {
+            forgotten_id = Some(node.feed.id.clone());
             node.forget();
             node.forgotten |= borrowed;
+        }
+        if let Some(id) = &forgotten_id {
+            self.pending.retain_mut(|msg| match msg {
+                RecMsg::RunClosed { node, .. } => node != id,
+                RecMsg::Memory(readings) => {
+                    readings.retain(|r| r.whose != Whose::Node(id.clone()));
+                    !readings.is_empty()
+                }
+                _ => true,
+            });
         }
         let forgotten = store::forget(files);
         match &forgotten {

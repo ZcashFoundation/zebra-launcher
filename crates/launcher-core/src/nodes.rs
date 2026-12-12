@@ -10,6 +10,7 @@ use std::{
 use launcher_types::{
     DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeDraft, NodeId, NodeInfo, NodeKind, NodePort,
     NodeProgram, NodeUpdate, PortRole, STOP_GRACE_SECS, ZebradChannel, node_ports,
+    port_role_problem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -255,7 +256,10 @@ pub fn check_list(nodes: &[NodeSpec]) -> Result<(), NodeListError> {
         }
         let earlier = nodes[..index].iter().flat_map(|other| &other.ports);
         for (at, port) in node.ports.iter().enumerate() {
-            if let Some(why) = role_problem(node.kind, &node.ports[..at], port.role) {
+            let why = (port.port == 0)
+                .then_some("pick a port above 0")
+                .or_else(|| role_problem(node.kind, &node.ports[..at], port.role));
+            if let Some(why) = why {
                 let (id, role, port) = (node.id.clone(), port.role, port.port);
                 return Err(NodeListError::BadRole {
                     id,
@@ -549,6 +553,9 @@ fn check_ports(
         if let Some(why) = role_problem(kind, &ports[..index], port.role) {
             return Err(bad(why));
         }
+        if let Some(why) = port_role_problem(port.role, port.port) {
+            return Err(bad(why));
+        }
         if ports[..index].iter().any(|other| other.port == port.port) {
             return Err(bad("it is given twice"));
         }
@@ -742,8 +749,28 @@ pub fn plan_update(
     rename: bool,
     in_use: &dyn Fn(PortRole, u16) -> bool,
 ) -> Result<NodeSpec, NodeError> {
-    let in_use =
-        |role, port| !node.ports.iter().any(|held| held.port == port) && in_use(role, port);
+    plan_update_holding(node, update, others, rename, &node.ports, in_use)
+}
+
+/// Like [`plan_update`], exempting from `in_use` only the ports in `held` that share the same
+/// protocol (UDP for [`PortRole::Quic`], TCP for the others). Pass `&[]` when the node is
+/// stopped so every port is probed against the OS, or the running process's launched ports when
+/// active.
+pub fn plan_update_holding(
+    node: &NodeSpec,
+    update: &NodeUpdate,
+    others: &[NodeSpec],
+    rename: bool,
+    held: &[NodePort],
+    in_use: &dyn Fn(PortRole, u16) -> bool,
+) -> Result<NodeSpec, NodeError> {
+    let same_proto = |a: PortRole, b: PortRole| (a == PortRole::Quic) == (b == PortRole::Quic);
+    let in_use = |role, port| {
+        !held
+            .iter()
+            .any(|own| own.port == port && same_proto(own.role, role))
+            && in_use(role, port)
+    };
     let mut next = node.clone();
     if let Some(name) = &update.name {
         next.name = check_name(name, others)?;
@@ -1620,6 +1647,92 @@ mod tests {
         assert!(
             (200..1_800).contains(&accepted),
             "{accepted} of 2,000 accepted"
+        );
+    }
+
+    #[test]
+    fn port_edits_reject_refused_p2p_and_probe_across_udp_tcp_or_when_stopped() {
+        let mut zakura = NodeSpec {
+            id: NodeId::new("zakura-mainnet").unwrap(),
+            name: "Zakura".into(),
+            kind: NodeKind::Zakura,
+            network: Network::Mainnet,
+            ports: NodeKind::Zakura.default_ports(Network::Mainnet),
+            ..NodeSpec::first(Network::Mainnet)
+        };
+        // Setting P2P to an RPC port zebra-network refuses to dial is rejected.
+        let mut bad_p2p = zakura.ports.clone();
+        bad_p2p[0].port = 8232;
+        bad_p2p[1].port = 28232;
+        let err = plan_update_holding(
+            &zakura,
+            &NodeUpdate {
+                ports: Some(bad_p2p),
+                ..NodeUpdate::default()
+            },
+            &[],
+            false,
+            &[],
+            &|_, _| false,
+        )
+        .expect_err("refused P2P port");
+        assert!(
+            matches!(
+                err,
+                NodeError::BadPort {
+                    role: PortRole::P2p,
+                    port: 8232,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // Holding UDP QUIC 8234 does not skip probing TCP RPC 8234 when another app holds TCP 8234.
+        let mut swap_quic_to_rpc = zakura.ports.clone();
+        swap_quic_to_rpc[1].port = 8234; // Rpc -> 8234 (TCP)
+        swap_quic_to_rpc[4].port = 28234; // Quic -> 28234 (UDP)
+        let tcp_8234_busy = |role: PortRole, port: u16| role != PortRole::Quic && port == 8234;
+        let err = plan_update_holding(
+            &zakura,
+            &NodeUpdate {
+                ports: Some(swap_quic_to_rpc),
+                ..NodeUpdate::default()
+            },
+            &[],
+            false,
+            &zakura.ports,
+            &tcp_8234_busy,
+        )
+        .expect_err("TCP 8234 probed despite UDP 8234 held");
+        assert_eq!(
+            err,
+            NodeError::PortInUse {
+                role: PortRole::Rpc,
+                port: 8234
+            }
+        );
+
+        // When stopped (`held = &[]`), even a port already in `spec.ports` is probed.
+        zakura.ports[1].port = 28232;
+        let err = plan_update_holding(
+            &zakura,
+            &NodeUpdate {
+                ports: Some(zakura.ports.clone()),
+                ..NodeUpdate::default()
+            },
+            &[],
+            false,
+            &[],
+            &|role, port| role == PortRole::Rpc && port == 28232,
+        )
+        .expect_err("stopped node probes its configured ports");
+        assert_eq!(
+            err,
+            NodeError::PortInUse {
+                role: PortRole::Rpc,
+                port: 28232
+            }
         );
     }
 }

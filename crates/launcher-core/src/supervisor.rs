@@ -209,19 +209,56 @@ fn refused<T>(bound: io::Result<T>) -> Option<Refusal> {
 }
 
 /// Why a node cannot listen on `listener`'s address, if it cannot: [`tcp_refusal`] for a TCP
-/// listener, a UDP bind for Zakura's QUIC one. A P2P port is probed on `[::]`
-/// too, where zebrad listens: a program that listens there for IPv6 only
-/// holds it as well. A host without IPv6 fails that bind otherwise, and the
-/// port counts as free.
+/// listener, a UDP bind for Zakura's QUIC one (IPv4 and `[::]`). A P2P port is probed on `[::]`
+/// too when unspecified, where zebrad listens: a program that listens there for IPv6 only
+/// holds it as well. On macOS and Windows, `SO_REUSEADDR` / non-exclusive binds allow wildcard
+/// and loopback listeners to coexist on `bind`, so wildcard listeners are also checked against
+/// loopback and loopback listeners against wildcard (`Refusal::InUse` only). A host without IPv6
+/// fails that bind otherwise, and the port counts as free.
 pub fn refusal(listener: &Listener) -> Option<Refusal> {
+    let port = listener.addr.port();
     match listener.role {
-        PortRole::Quic => refused(std::net::UdpSocket::bind(listener.addr)),
-        PortRole::P2p => {
-            let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, listener.addr.port()));
-            tcp_refusal(listener.addr).or_else(|| tcp_refusal(v6))
+        PortRole::Quic => {
+            let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+            refused(std::net::UdpSocket::bind(listener.addr))
+                .or_else(|| refused(std::net::UdpSocket::bind(v6)))
         }
-        _ => tcp_refusal(listener.addr),
+        PortRole::P2p => {
+            let primary = if listener.addr.ip().is_unspecified() {
+                let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+                tcp_refusal(listener.addr).or_else(|| tcp_refusal(v6))
+            } else {
+                tcp_refusal(listener.addr)
+            };
+            if primary.is_some() {
+                return primary;
+            }
+            #[cfg(not(target_os = "linux"))]
+            if listener.addr.ip().is_unspecified() {
+                let lo4 = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+                let lo6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+                return tcp_in_use(lo4).or_else(|| tcp_in_use(lo6));
+            }
+            None
+        }
+        _ => {
+            if let Some(refusal) = tcp_refusal(listener.addr) {
+                return Some(refusal);
+            }
+            #[cfg(not(target_os = "linux"))]
+            if listener.addr.ip().is_loopback() {
+                let any4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
+                let any6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+                return tcp_in_use(any4).or_else(|| tcp_in_use(any6));
+            }
+            None
+        }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tcp_in_use(addr: SocketAddr) -> Option<Refusal> {
+    tcp_refusal(addr).filter(|&r| r == Refusal::InUse)
 }
 
 impl SupervisorConfig {
@@ -325,6 +362,13 @@ impl LogSubscription {
             .map_or(0, |line| line.seq.saturating_add(1));
         if since <= next {
             self.history.retain(|line| line.seq >= since);
+            if since > 0
+                && let Some(first) = self.history.first().map(|line| line.seq)
+                && first > since
+            {
+                self.history
+                    .insert(0, Arc::new(LogLine::gap_marker(first - since, first - 1)));
+            }
         }
         self
     }
@@ -365,7 +409,10 @@ enum Cmd {
     /// A launcher line for the log stream. No reply: see [`SupervisorHandle::note`].
     Note(Note),
     /// The program of the next spawn: see [`SupervisorHandle::set_command`].
-    SetCommand(ProgramCommand),
+    SetCommand {
+        program: ProgramCommand,
+        lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    },
     /// See [`SupervisorHandle::set_downloading`].
     Downloading(Option<String>),
     /// Run `run` is ready: see [`SupervisorHandle::mark_ready`].
@@ -464,6 +511,11 @@ impl SupervisorHandle {
         self.stops.subscribe()
     }
 
+    /// The current stop count, for a restart-like operation such as config apply.
+    pub(crate) fn stops_count(&self) -> u64 {
+        *self.stops.borrow()
+    }
+
     /// Waits until `predicate` holds for the status, checking the current
     /// value first. Fails with [`SupervisorError::Closed`] once the actor is gone.
     pub async fn wait_until(
@@ -511,7 +563,17 @@ impl SupervisorHandle {
     /// Sets the program every spawn from the next one on runs, crash restarts included: a binary,
     /// or why there is none ([`ProgramCommand`]). Sent before a start, it is in place for it.
     pub async fn set_command(&self, program: ProgramCommand) -> Result<(), SupervisorError> {
-        self.send(Cmd::SetCommand(program)).await
+        self.set_command_leased(program, None).await
+    }
+
+    /// Like [`Self::set_command`], keeping `lease` alive while the supervisor is armed with or
+    /// running `program`.
+    pub async fn set_command_leased(
+        &self,
+        program: ProgramCommand,
+        lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<(), SupervisorError> {
+        self.send(Cmd::SetCommand { program, lease }).await
     }
 
     /// Shows in the status the release a start waits for while it downloads, or none once it
@@ -542,6 +604,12 @@ impl SupervisorHandle {
         let (reply, response) = oneshot::channel();
         self.send(Cmd::Stop { reply }).await?;
         response.await.map_err(|_| SupervisorError::Closed)
+    }
+
+    /// Stops zebrad without incrementing [`Self::stops`], so a restart-like operation can tell
+    /// an external stop sent meanwhile apart from its own stop.
+    pub(crate) async fn stop_for_restart(&self) -> Result<(), SupervisorError> {
+        self.send_stop().await
     }
 
     /// Stops zebrad, then starts it again.
@@ -668,6 +736,15 @@ mod tests {
         assert_eq!(seqs(subscribe().await.from_seq(0)).len(), 100);
         // Numbers past the next line are another runtime's: the whole ring.
         assert_eq!(seqs(subscribe().await.from_seq(5_000)).len(), 100);
+
+        // When lines between `since` and the ring's oldest retained entry were evicted,
+        // `from_seq` prepends a gap marker so the subscriber sees the drop.
+        send_notes(&handle, 2_500).await;
+        let resumed = subscribe().await.from_seq(100);
+        let gap = resumed.history.first().expect("gap marker");
+        assert_eq!(gap.dropped, Some(500));
+        assert_eq!(gap.seq, 599);
+        assert_eq!(resumed.history.get(1).map(|l| l.seq), Some(600));
         handle.shutdown().await.expect("the actor shuts down");
     }
 }

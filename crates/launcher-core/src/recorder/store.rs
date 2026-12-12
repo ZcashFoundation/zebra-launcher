@@ -542,6 +542,12 @@ impl SeriesStore {
         self.write_out(false)
     }
 
+    /// Like [`flush`](Self::flush), also syncing the files written so far without closing the
+    /// open coarse rows (used before a self-update installer runs).
+    pub fn flush_and_sync(&mut self) -> io::Result<()> {
+        self.write_out(true)
+    }
+
     /// Writes the coarse rows still open, appends every buffered row, as
     /// [`flush`](Self::flush) does, and syncs the files it appends to and those the last flush
     /// appended to, for a clean shutdown. A file deleted since (pruned, or its history

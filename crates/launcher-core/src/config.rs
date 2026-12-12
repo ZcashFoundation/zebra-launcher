@@ -248,7 +248,8 @@ pub fn ensure(paths: &NodePaths, keys: &ManagedKeys) -> Result<bool, ConfigError
     let (text, changed) = match &existing {
         Some(text) => {
             let mut doc: DocumentMut = text.parse()?;
-            let changed = set_managed(&mut doc, keys)?;
+            let mut changed = strip_expression_keys(doc.as_table_mut());
+            changed |= set_managed(&mut doc, keys)?;
             (with_line_endings_of(text, &doc), changed)
         }
         None => (render_minimal(keys)?, true),
@@ -377,6 +378,15 @@ fn set_p2p_port(doc: &mut DocumentMut, network: Network, port: u16) -> Result<bo
         "listen_addr",
         Value::from(format!("{host}:{port}")),
     )
+}
+
+/// The explicit P2P host IP configured in `network.listen_addr`, if `zebrad.toml` sets one.
+pub fn read_p2p_listen_ip(paths: &NodePaths) -> Option<IpAddr> {
+    let text = fs::read_to_string(paths.zebrad_config()).ok()?;
+    let doc: DocumentMut = text.parse().ok()?;
+    let raw = lookup(&doc, "network", "listen_addr")?.as_str()?;
+    let (host, _) = split_listen_addr(raw);
+    host.trim_matches(['[', ']']).parse::<IpAddr>().ok()
 }
 
 /// The P2P port zebrad uses with the `zebrad.toml` in `paths`: the port of
@@ -513,13 +523,17 @@ const LOOPBACK_KEYS: [(&str, &str); 6] = [
 /// Checks an edited `zebrad.toml` before it is saved.
 ///
 /// The text must parse, and the security- and supervision-relevant keys must
-/// keep values the launcher supports: listeners on loopback, RPC cookie auth
-/// on, logs on stdout (no `tracing.progress_bar` or `tracing.log_file`), and
-/// `zcashd_compat` off. Everything else is left to zebrad.
+/// keep values the launcher supports: no quoted keys with `.`, `[` or `]`
+/// (which zebrad's `config` loader expands as nested paths), listeners on
+/// loopback, RPC cookie auth on without static HTTP Basic credentials, text
+/// logs on stdout (no `tracing.progress_bar`, `tracing.log_file`, or JSON
+/// `tracing.log_format`), and `zcashd_compat` off. Everything else is left to
+/// zebrad.
 pub fn validate(text: &str) -> Result<(), ConfigEditError> {
     let doc: DocumentMut = text
         .parse()
         .map_err(|err: toml_edit::TomlError| ConfigEditError::InvalidToml(err.to_string()))?;
+    reject_expression_keys(&doc)?;
     let forbidden = |section: &str, key: &str, reason: &str| ConfigEditError::Forbidden {
         key: format!("{section}.{key}"),
         reason: reason.to_string(),
@@ -550,6 +564,15 @@ pub fn validate(text: &str) -> Result<(), ConfigEditError> {
             "must be true: the launcher authenticates to zebrad with the RPC cookie",
         ));
     }
+    for key in ["rpc_user", "rpc_password", "rpc_password_file"] {
+        if lookup(&doc, "rpc", key).is_some() {
+            return Err(forbidden(
+                "rpc",
+                key,
+                "must not be set: static RPC credentials disable the RPC cookie the launcher authenticates with",
+            ));
+        }
+    }
     for key in ["progress_bar", "log_file"] {
         if lookup(&doc, "tracing", key).is_some() {
             return Err(forbidden(
@@ -558,6 +581,15 @@ pub fn validate(text: &str) -> Result<(), ConfigEditError> {
                 "must not be set: it moves zebrad's logs away from the launcher",
             ));
         }
+    }
+    if let Some(item) = lookup(&doc, "tracing", "log_format")
+        && item.as_str() != Some("text")
+    {
+        return Err(forbidden(
+            "tracing",
+            "log_format",
+            "must be \"text\" (or omitted): the launcher reads zebrad's text log lines",
+        ));
     }
     if let Some(item) = lookup(&doc, "zcashd_compat", "enabled")
         && item.as_bool() != Some(false)
@@ -569,6 +601,107 @@ pub fn validate(text: &str) -> Result<(), ConfigEditError> {
         ));
     }
     Ok(())
+}
+
+/// Whether `key` holds characters zebrad's `config` crate parses as a path expression (`.`, `[`
+/// or `]`): a quoted TOML key such as `"rpc.listen_addr"` is a flat key to TOML, but `config`
+/// splits it on `.` and merges it over `[rpc]`.
+fn is_expression_key(key: &str) -> bool {
+    key.contains(['.', '[', ']'])
+}
+
+/// Refuses `doc` when any TOML key contains `.`, `[` or `]`.
+fn reject_expression_keys(doc: &DocumentMut) -> Result<(), ConfigEditError> {
+    if let Some(key) = first_expression_key(doc.as_table(), "") {
+        return Err(ConfigEditError::Forbidden {
+            key,
+            reason: "quoted keys containing `.`, `[` or `]` are not allowed; write a `[section]` table instead".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn first_expression_key(table: &dyn TableLike, prefix: &str) -> Option<String> {
+    for (key, item) in table.iter() {
+        let full = if prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        if is_expression_key(key) {
+            return Some(full);
+        }
+        if let Some(found) = first_expression_in_item(item, &full) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn first_expression_in_item(item: &Item, prefix: &str) -> Option<String> {
+    match item {
+        Item::Table(sub) => first_expression_key(sub, prefix),
+        Item::ArrayOfTables(arr) => arr.iter().find_map(|sub| first_expression_key(sub, prefix)),
+        Item::Value(val) => first_expression_in_value(val, prefix),
+        Item::None => None,
+    }
+}
+
+fn first_expression_in_value(value: &Value, prefix: &str) -> Option<String> {
+    match value {
+        Value::InlineTable(sub) => first_expression_key(sub, prefix),
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|elem| first_expression_in_value(elem, prefix)),
+        _ => None,
+    }
+}
+
+/// Removes any quoted key containing `.`, `[` or `]` from `table` and its nested tables,
+/// returning whether anything was removed.
+fn strip_expression_keys(table: &mut dyn TableLike) -> bool {
+    let bad: Vec<String> = table
+        .iter()
+        .filter(|(key, _)| is_expression_key(key))
+        .map(|(key, _)| key.to_string())
+        .collect();
+    let mut changed = !bad.is_empty();
+    for key in bad {
+        table.remove(&key);
+    }
+    for (_, item) in table.iter_mut() {
+        changed |= strip_expression_in_item(item);
+    }
+    changed
+}
+
+fn strip_expression_in_item(item: &mut Item) -> bool {
+    match item {
+        Item::Table(sub) => strip_expression_keys(sub),
+        Item::ArrayOfTables(arr) => {
+            let mut changed = false;
+            for sub in arr.iter_mut() {
+                changed |= strip_expression_keys(sub);
+            }
+            changed
+        }
+        Item::Value(val) => strip_expression_in_value(val),
+        Item::None => false,
+    }
+}
+
+fn strip_expression_in_value(value: &mut Value) -> bool {
+    match value {
+        Value::InlineTable(sub) => strip_expression_keys(sub),
+        Value::Array(arr) => {
+            let mut changed = false;
+            for elem in arr.iter_mut() {
+                changed |= strip_expression_in_value(elem);
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 /// `section.key`, whether written as a `[section]` table, an inline table or a
@@ -638,7 +771,7 @@ pub fn begin_apply(
         return Err(ConfigEditError::ApplyInProgress);
     }
     fsutil::write_atomic(&paths.zebrad_config_backup(), &current)?;
-    fs::write(
+    fsutil::write_atomic(
         &marker,
         b"zebrad.toml is being replaced; zebrad.toml.bak is the previous version\n",
     )?;
@@ -668,6 +801,7 @@ pub fn begin_apply_with_managed(
     let mut doc: DocumentMut = new_text
         .parse()
         .map_err(|err: toml_edit::TomlError| ConfigEditError::InvalidToml(err.to_string()))?;
+    reject_expression_keys(&doc)?;
     set_managed(&mut doc, keys).map_err(|err| match err {
         ConfigError::NotATable(section) => ConfigEditError::Forbidden {
             key: section,
@@ -1124,6 +1258,67 @@ tx_cost_limit = 1000
         )
         .expect("loopback addresses are valid");
         validate("zcashd_compat = { enabled = false }\n").expect("compat off is valid");
+        validate("[tracing]\nlog_format = \"text\"\n").expect("text log_format is valid");
+    }
+
+    #[test]
+    fn quoted_dotted_or_bracketed_keys_are_rejected_and_stripped_by_ensure() {
+        for (text, expected_key) in [
+            (
+                "\"rpc.lightwalletd_listen_addr\" = \"0.0.0.0:9067\"\n",
+                "rpc.lightwalletd_listen_addr",
+            ),
+            (
+                "\"rpc.listen_addr\" = \"0.0.0.0:8232\"\n",
+                "rpc.listen_addr",
+            ),
+            (
+                "[network]\n\"zakura.listen_addr\" = \"0.0.0.0:9999\"\n",
+                "network.zakura.listen_addr",
+            ),
+            (
+                "[rpc]\n\"listen_addr[0]\" = \"0.0.0.0:8232\"\n",
+                "rpc.listen_addr[0]",
+            ),
+            (
+                "rpc = { \"enable_cookie_auth.x\" = false }\n",
+                "rpc.enable_cookie_auth.x",
+            ),
+        ] {
+            match validate(text) {
+                Err(ConfigEditError::Forbidden { key, reason }) => {
+                    assert_eq!(key, expected_key, "{text}");
+                    assert!(reason.contains("quoted keys"), "{reason}");
+                }
+                other => panic!("{text:?} gave {other:?}"),
+            }
+        }
+
+        let (_dir, paths, keys) = setup();
+        ensure(&paths, &keys).expect("ensure");
+        let original = read(&paths).expect("read");
+        assert!(matches!(
+            begin_apply_with_managed(
+                &paths,
+                "\"rpc.listen_addr\" = \"0.0.0.0:8232\"\n",
+                &original.token,
+                &keys,
+            ),
+            Err(ConfigEditError::Forbidden { key, .. }) if key == "rpc.listen_addr"
+        ));
+
+        // Hand-edited quoted keys on disk are removed before zebrad starts.
+        fs::write(
+            paths.zebrad_config(),
+            "\"rpc.listen_addr\" = \"0.0.0.0:8232\"\n\"rpc.enable_cookie_auth\" = false\n[mempool]\ntx_cost_limit = 500\n",
+        )
+        .expect("write");
+        assert!(ensure(&paths, &keys).expect("ensure strips quoted dotted keys"));
+        let cleaned = fs::read_to_string(paths.zebrad_config()).expect("read");
+        assert!(!cleaned.contains("\"rpc."), "{cleaned}");
+        assert!(!cleaned.contains("0.0.0.0:8232"), "{cleaned}");
+        assert!(cleaned.contains("tx_cost_limit = 500"), "{cleaned}");
+        validate(&cleaned).expect("cleaned file validates");
     }
 
     #[test]
@@ -1165,6 +1360,13 @@ tx_cost_limit = 1000
                 "tracing.progress_bar",
             ),
             ("[tracing]\nlog_file = \"/tmp/z.log\"\n", "tracing.log_file"),
+            ("[tracing]\nlog_format = \"json\"\n", "tracing.log_format"),
+            ("[rpc]\nrpc_user = \"alice\"\n", "rpc.rpc_user"),
+            ("[rpc]\nrpc_password = \"secret\"\n", "rpc.rpc_password"),
+            (
+                "[rpc]\nrpc_password_file = \"/tmp/pw\"\n",
+                "rpc.rpc_password_file",
+            ),
             ("[zcashd_compat]\nenabled = true\n", "zcashd_compat.enabled"),
         ] {
             match validate(text) {

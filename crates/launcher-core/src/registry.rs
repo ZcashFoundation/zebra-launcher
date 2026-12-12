@@ -391,10 +391,31 @@ impl NodeHandle {
         self.spec.borrow().managed_keys(&self.launcher)
     }
 
-    /// The folders a deletion of the node's state may happen in: the
-    /// launcher's data directory and the node's data folder.
+    /// The folders a deletion of the node's state may happen in: only this
+    /// node's own folder (`NodePaths::data_dir`) and its chosen data folder,
+    /// never another node's folder.
     pub fn data_roots(&self) -> Vec<PathBuf> {
-        vec![self.launcher.data_dir().to_path_buf(), self.data_dir()]
+        let own = self.paths.data_dir().to_path_buf();
+        let active = self.data_dir();
+        if active == own {
+            vec![own]
+        } else {
+            vec![own, active]
+        }
+    }
+
+    /// Directories inside `data_roots` that belong to other nodes, verified releases, or Zeal's
+    /// own state when this node uses `NodeLayout::Launcher`.
+    pub(crate) fn forbidden_data_roots(&self) -> Vec<PathBuf> {
+        if self.paths.data_dir() == self.launcher.data_dir() {
+            vec![
+                self.launcher.nodes_dir(),
+                self.launcher.programs_dir(),
+                self.launcher.data_dir().join("zeal"),
+            ]
+        } else {
+            Vec::new()
+        }
     }
 
     /// Starts the node the way every start does: not before the first run is
@@ -447,6 +468,14 @@ impl NodeHandle {
         if downloading.is_some() {
             self.supervisor.set_downloading(None).await?;
         }
+        if let Ok(true) = prepared {
+            // Re-check that no `apply_config` took `config_writer` while a release downloaded.
+            drop(
+                self.gates
+                    .try_config_permit()
+                    .map_err(StartError::Refused)?,
+            );
+        }
         prepared
     }
 
@@ -480,20 +509,23 @@ impl NodeHandle {
     async fn set_program(&self, keep: bool) -> Result<(), StartError> {
         loop {
             let spec = self.spec();
-            let binary = match self.release(&spec).await {
-                Some(binary) => binary,
+            let (binary, lease) = match self.release(&spec).await {
+                Some(Ok((binary, lease))) => (Ok(binary), Some(lease)),
+                Some(Err(why)) => (Err(why), None),
                 None => {
                     let resolver = self.resolver.0.clone();
                     let resolved = spec.clone();
-                    blocking(move || Ok(resolver(&resolved).map_err(|err| err.to_string())))
-                        .await
-                        .map_err(SupervisorError::Spawn)?
+                    let resolved =
+                        blocking(move || Ok(resolver(&resolved).map_err(|err| err.to_string())))
+                            .await
+                            .map_err(SupervisorError::Spawn)?;
+                    (resolved, None)
                 }
             };
             let unresolved = match binary.map(|binary| (binary, spec.program.clone())) {
                 Err(why) if keep => Some(why),
                 program => {
-                    self.supervisor.set_command(program).await?;
+                    self.supervisor.set_command_leased(program, lease).await?;
                     None
                 }
             };
@@ -513,17 +545,30 @@ impl NodeHandle {
     /// it does not run. The supervisor checks it against its `verified.json` before each spawn.
     /// `None` for another program, or without [`RegistryConfig::releases`]: the resolver's.
     #[cfg(target_os = "linux")]
-    async fn release(&self, spec: &NodeSpec) -> Option<Result<PathBuf, String>> {
+    async fn release(
+        &self,
+        spec: &NodeSpec,
+    ) -> Option<Result<(PathBuf, Arc<dyn std::any::Any + Send + Sync>), String>> {
         let (NodeProgram::Release { tag }, Some(releases)) = (&spec.program, &self.releases) else {
             return None;
         };
-        let fetched = releases.fetch(spec.kind, tag).await;
-        Some(fetched.map_err(|err| format!("release not downloaded: {err}")))
+        let fetched = releases.fetch_leased(spec.kind, tag).await;
+        Some(
+            fetched
+                .map(|(path, lease)| {
+                    let lease: Arc<dyn std::any::Any + Send + Sync> = Arc::new(lease);
+                    (path, lease)
+                })
+                .map_err(|err| format!("release not downloaded: {err}")),
+        )
     }
 
     /// Off Linux no release runs: [`resolve_program`] says why.
     #[cfg(not(target_os = "linux"))]
-    async fn release(&self, _: &NodeSpec) -> Option<Result<PathBuf, String>> {
+    async fn release(
+        &self,
+        _: &NodeSpec,
+    ) -> Option<Result<(PathBuf, Arc<dyn std::any::Any + Send + Sync>), String>> {
         None
     }
 
@@ -546,7 +591,7 @@ impl NodeHandle {
     /// is left stopped.
     pub fn will_run(&self) -> bool {
         let phase = self.supervisor.status().phase;
-        phase.is_active() || (phase == Phase::Stopping && self.gates.start_in_flight())
+        phase.is_active() || self.gates.start_in_flight()
     }
 
     /// Stops the node, then starts it again, under the same rules as
@@ -587,6 +632,7 @@ enum Cmd {
     Update {
         id: NodeId,
         update: NodeUpdate,
+        checked_for: Option<NodeKind>,
         reply: Reply<NodeInfo>,
     },
     SetDataDir {
@@ -1034,11 +1080,21 @@ impl RegistryHandle {
     /// node in the launcher's directories also takes its new network's id.
     pub async fn update(&self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
         let spec = self.node(id)?.spec();
-        if let Some(program) = update.program.as_ref().filter(|p| **p != spec.program) {
-            check_picked(spec.kind, program).await?;
-        }
+        let checked_for =
+            if let Some(program) = update.program.as_ref().filter(|p| **p != spec.program) {
+                check_picked(spec.kind, program).await?;
+                Some(spec.kind)
+            } else {
+                None
+            };
         let id = id.clone();
-        self.ask(|reply| Cmd::Update { id, update, reply }).await
+        self.ask(|reply| Cmd::Update {
+            id,
+            update,
+            checked_for,
+            reply,
+        })
+        .await
     }
 
     /// Makes `path` the node's data folder: its chain state then lives in
@@ -1059,12 +1115,22 @@ impl RegistryHandle {
         let _data = node.gates.data_change_permit().map_err(NodeError::Failed)?;
         let _config = node.gates.try_config_permit().map_err(NodeError::Failed)?;
         let dir = PathBuf::from(path.trim());
+        let check_dir = dir.clone();
         let default = node.paths.data_dir().to_path_buf();
-        let (free, is_default) = tokio::task::spawn_blocking(move || {
-            firstrun::check_chosen_dir(&dir, &default).map_err(NodeError::Failed)
-        })
-        .await
-        .map_err(|err| NodeError::Failed(err.to_string()))??;
+        let check = tokio::task::spawn_blocking(move || {
+            firstrun::check_chosen_dir(&check_dir, &default).map_err(NodeError::Failed)
+        });
+        let limit = self.links.limit;
+        let (free, is_default) = tokio::time::timeout(limit, check)
+            .await
+            .map_err(|_| {
+                NodeError::Failed(format!(
+                    "{} did not answer within {limit:?}; if it is on a network drive, check that \
+                     the drive is reachable, then try again",
+                    dir.display()
+                ))
+            })?
+            .map_err(|err| NodeError::Failed(err.to_string()))??;
         if !is_default {
             // With links resolved, the folder may be no other node's either.
             let next = NodeSpec {
@@ -1160,12 +1226,27 @@ impl RegistryHandle {
             .data_change_permit()
             .map_err(NodeError::Failed)?;
         let roots = handle.data_roots();
+        let forbidden = handle.forbidden_data_roots();
+        let other_states: Vec<PathBuf> = self
+            .nodes()
+            .iter()
+            .filter(|other| other.serial != handle.serial)
+            .flat_map(|other| {
+                let mut paths = vec![other.state_dir()];
+                if other.spec().layout == NodeLayout::Folder {
+                    paths.push(other.paths.data_dir().to_path_buf());
+                }
+                paths
+            })
+            .collect();
         let state = handle.state_dir();
         let dir = state.clone();
         let sizes = self.sizes.clone();
         let deleted = blocking(move || {
             let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-            firstrun::delete_node_data(&dir, &roots, &sizes)
+            let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+            let other_states: Vec<&Path> = other_states.iter().map(PathBuf::as_path).collect();
+            firstrun::delete_node_data_excluding(&dir, &roots, &forbidden, &other_states, &sizes)
         })
         .await;
         let freed = match deleted {
@@ -1373,11 +1454,11 @@ impl RegistryHandle {
     }
 }
 
-/// Stops each node that is not settled, side by side.
+/// Stops each node that is not settled or has an in-flight start, side by side.
 async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
     let mut stops = JoinSet::new();
     for node in nodes {
-        if !node.supervisor.status().phase.is_settled() {
+        if !node.supervisor.status().phase.is_settled() || node.gates.start_in_flight() {
             stops.spawn(async move { node.supervisor.stop().await });
         }
     }
@@ -1600,6 +1681,11 @@ impl Actor {
                 }
             }
         }
+        for spec in &self.adding {
+            if let NodeProgram::Release { tag } = &spec.program {
+                in_use.insert((spec.kind, tag.clone()));
+            }
+        }
         in_use
     }
 
@@ -1626,8 +1712,13 @@ impl Actor {
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Add { draft, reply } => self.begin_add(draft, reply).await,
-            Cmd::Update { id, update, reply } => {
-                let result = self.update(&id, update).await;
+            Cmd::Update {
+                id,
+                update,
+                checked_for,
+                reply,
+            } => {
+                let result = self.update(&id, update, checked_for).await;
                 let _ = reply.send(result);
             }
             Cmd::SetDataDir { id, dir, reply } => {
@@ -1684,7 +1775,10 @@ impl Actor {
                 self.adding.retain(|planned| planned.id != id);
                 let result = match result {
                     Ok(spec) => self.add(spec).await,
-                    Err(err) => Err(err),
+                    Err(err) => {
+                        self.publish_summaries();
+                        Err(err)
+                    }
                 };
                 let _ = reply.send(result);
             }
@@ -1723,17 +1817,27 @@ impl Actor {
             return;
         };
         self.adding.push(spec.clone());
+        self.publish_summaries();
         let id = spec.id.clone();
         let paths = self.config.paths.clone();
         let links = LinkCheck::new(&self.config);
         let events = self.events_tx.clone();
+        let limit = self.config.folder_read_limit;
         tokio::spawn(
             async move {
                 let own = spec.paths(&paths).data_dir().to_path_buf();
-                let chosen = blocking(move || {
-                    firstrun::check_chosen_dir(Path::new(&dir), &own).map_err(io::Error::other)
-                })
-                .await;
+                let target_dir = dir.clone();
+                let check = blocking(move || {
+                    firstrun::check_chosen_dir(Path::new(&target_dir), &own)
+                        .map_err(io::Error::other)
+                });
+                let chosen = match tokio::time::timeout(limit, check).await {
+                    Ok(res) => res,
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{dir} did not answer within {limit:?}"),
+                    )),
+                };
                 let result = match chosen {
                     Err(err) => Err(NodeError::Failed(err.to_string())),
                     Ok((_, true)) => Ok(NodeSpec {
@@ -1804,7 +1908,12 @@ impl Actor {
         Ok(info)
     }
 
-    async fn update(&mut self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
+    async fn update(
+        &mut self,
+        id: &NodeId,
+        update: NodeUpdate,
+        checked_for: Option<NodeKind>,
+    ) -> Result<NodeInfo, NodeError> {
         if self.closed {
             return Err(NodeError::Closed);
         }
@@ -1814,28 +1923,38 @@ impl Actor {
             return Err(NodeError::Failed("the node is being removed".into()));
         }
         let current = runtime.spec.borrow().clone();
+        if let Some(program) = update.program.as_ref().filter(|p| **p != current.program) {
+            if let Some(checked) = checked_for
+                && checked != current.kind
+            {
+                return Err(NodeError::ProgramRefused(format!(
+                    "this node runs {}, not {}",
+                    current.kind.program(),
+                    checked.program()
+                )));
+            }
+            if matches!(program, NodeProgram::File { .. }) && checked_for != Some(current.kind) {
+                return Err(NodeError::Failed(
+                    "the node changed while its program was being checked; try again".into(),
+                ));
+            }
+        }
         let others: Vec<NodeSpec> = self
             .planned()
             .into_iter()
             .filter(|spec| &spec.id != id)
             .collect();
         let rename = !self.settings.current().first_run_done;
-        // The ports the node's own zebrad may hold, which an earlier edit took out of its spec:
-        // its newest spawn's, until it is stopped or failed.
-        let own: Vec<u16> = if runtime.handle.supervisor.status().phase.is_settled() {
+        // Only the ports the node's own running zebrad actually bound at spawn are exempted,
+        // and only for matching protocol; when stopped or failed, every port is probed.
+        let held: Vec<NodePort> = if runtime.handle.supervisor.status().phase.is_settled() {
             Vec::new()
         } else {
-            runtime
-                .launched
-                .borrow()
-                .iter()
-                .map(|port| port.port)
-                .collect()
+            runtime.launched.borrow().clone()
         };
         let in_use = &*self.config.port_in_use;
-        let probe =
-            |role: PortRole, port: u16| !own.contains(&port) && in_use(role, port).is_some();
-        let next = nodes::plan_update(&current, &update, &others, rename, &probe)
+        let probe = |role: PortRole, port: u16| in_use(role, port).is_some();
+        let next = nodes::plan_update_holding(&current, &update, &others, rename, &held, &probe)
             .map_err(|err| self.port_cause(err))?;
         if next == current {
             return Ok(runtime.handle.info());
@@ -1849,6 +1968,13 @@ impl Actor {
         // checks and records the ports it writes: a spawn meanwhile cannot pair this file with
         // the ports of the spec before it ([`runtime::spawn`]).
         let gates = &runtime.handle.gates;
+        // Under the node's config permit whenever managed keys change, so an edit cannot
+        // race `apply_config` or leave `zebrad.toml` behind the saved spec.
+        let config_permit = if new_keys {
+            Some(gates.try_config_permit().map_err(NodeError::Failed)?)
+        } else {
+            None
+        };
         let data = if next.network != current.network {
             Some(gates.data_change_permit().map_err(NodeError::Failed)?)
         } else if new_keys {
@@ -1856,9 +1982,7 @@ impl Actor {
         } else {
             None
         };
-        // Under the node's config permit, so no apply interleaves.
-        let config_permit = if new_keys && data.is_some() {
-            let permit = gates.try_config_permit().map_err(NodeError::Failed)?;
+        let wrote_keys = if new_keys && data.is_some() {
             let files = next.paths(&self.config.paths);
             let keys = next.managed_keys(&self.config.paths);
             blocking(move || config::ensure(&files, &keys).map_err(io::Error::other))
@@ -1866,16 +1990,17 @@ impl Actor {
                 .map_err(|err| {
                     NodeError::Failed(format!("zebrad.toml could not be updated: {err}"))
                 })?;
-            Some(permit)
+            true
         } else {
-            None
+            false
         };
         let mut specs = self.specs();
         specs[index] = next.clone();
         if let Err(err) = self.save(specs).await {
-            if config_permit.is_some() {
+            if wrote_keys {
                 self.restore_keys(&current).await;
             }
+            drop(config_permit);
             return Err(err);
         }
         let runtime = &mut self.nodes[index];
@@ -1888,9 +2013,27 @@ impl Actor {
             // About the node, under the id its log is found by now.
             tracing::info!(node = %next.id, from = %current.id, "the first node takes its network's id");
         }
-        // A release is downloaded and given to the supervisor by the node's next start.
+        // A release already verified on disk is armed right away so a crash restart uses it too;
+        // an uncached release waits for the node's next start to download it.
+        let arm_now = match &next.program {
+            NodeProgram::Release { tag } => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.config
+                        .releases
+                        .as_ref()
+                        .is_some_and(|r| r.cached(next.kind, tag).is_some())
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = tag;
+                    false
+                }
+            }
+            _ => true,
+        };
         if next.program != current.program
-            && !matches!(next.program, NodeProgram::Release { .. })
+            && arm_now
             && let Err(err) = self.nodes[index].handle.set_program(true).await
         {
             tracing::warn!(node = %next.id, %err, "the new program waits for the next start");
@@ -2075,6 +2218,10 @@ impl Actor {
         permits: RemovalPermits,
         reply: Reply<u64>,
     ) {
+        if self.closed {
+            let _ = reply.send(Err(NodeError::Closed));
+            return;
+        }
         let Some(index) = self.nodes.iter().position(|r| r.handle.serial == serial) else {
             let _ = reply.send(Err(NodeError::Closed));
             return;
@@ -2101,6 +2248,17 @@ impl Actor {
         let sizes = self.config.sizes.clone();
         let recorder = self.config.recorder.clone();
         let nodes_dir = self.config.paths.nodes_dir();
+        let other_states: Vec<PathBuf> = self
+            .nodes
+            .iter()
+            .flat_map(|other| {
+                let mut paths = vec![other.handle.state_dir()];
+                if other.spec.borrow().layout == NodeLayout::Folder {
+                    paths.push(other.handle.paths.data_dir().to_path_buf());
+                }
+                paths
+            })
+            .collect();
         let events = self.events_tx.clone();
         let span = tracing::info_span!("node", node = %spec.id);
         tokio::spawn(
@@ -2114,6 +2272,7 @@ impl Actor {
                         &runtime.handle,
                         &spec,
                         &nodes_dir,
+                        &other_states,
                         &sizes,
                         recorder.as_ref(),
                     )
@@ -2194,6 +2353,7 @@ async fn delete_files(
     node: &NodeHandle,
     spec: &NodeSpec,
     nodes_dir: &Path,
+    other_states: &[PathBuf],
     sizes: &Arc<SizeCache>,
     recorder: Option<&RecorderSender>,
 ) -> Result<u64, NodeError> {
@@ -2207,11 +2367,15 @@ async fn delete_files(
     };
     let state = node.state_dir();
     let roots = node.data_roots();
+    let forbidden = node.forbidden_data_roots();
+    let other_states = other_states.to_vec();
     let sizes = sizes.clone();
     let target = state.clone();
     let deleted = blocking(move || {
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        firstrun::delete_node_data(&target, &roots, &sizes)
+        let forbidden: Vec<&Path> = forbidden.iter().map(PathBuf::as_path).collect();
+        let other_states: Vec<&Path> = other_states.iter().map(PathBuf::as_path).collect();
+        firstrun::delete_node_data_excluding(&target, &roots, &forbidden, &other_states, &sizes)
     })
     .await;
     let freed = match deleted {

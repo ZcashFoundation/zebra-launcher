@@ -2,15 +2,19 @@
 //! and a port given twice are pointed out here; the backend checks again, against the other
 //! nodes' ports and the ports in use on this computer.
 
-use launcher_types::{NodePort, PortRole};
+use launcher_types::{NodePort, PortRole, port_role_problem};
 use leptos::prelude::*;
 
-/// What is wrong with each of `ports` that the UI can tell alone: 0, or an earlier role's port.
+/// What is wrong with each of `ports` that the UI can tell alone: 0, reserved/refused for the
+/// role, or an earlier role's port.
 pub fn port_hints(ports: &[NodePort]) -> Vec<Option<String>> {
     (ports.iter().enumerate())
         .map(|(index, port)| {
             if port.port == 0 {
                 return Some("pick a port from 1 to 65535".to_owned());
+            }
+            if let Some(why) = port_role_problem(port.role, port.port) {
+                return Some(why.to_owned());
             }
             (ports[..index].iter())
                 .find(|earlier| earlier.port == port.port)

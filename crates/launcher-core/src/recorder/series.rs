@@ -255,6 +255,14 @@ impl Series {
         }
     }
 
+    /// Appends the buffered rows and syncs the files without closing the store.
+    pub fn flush_and_sync(&mut self, now: u64) {
+        if let Some(store) = &mut self.store {
+            let result = store.flush_and_sync();
+            self.wrote(result, now);
+        }
+    }
+
     /// Writes the rows still open and syncs the files of the last flush interval, for a clean
     /// exit.
     pub fn close(&mut self, now: u64) {
@@ -287,11 +295,16 @@ fn push_ring(ring: &mut VecDeque<Row>, row: Row) {
     }
 }
 
-/// Keeps the last row of each 10 minutes.
+/// Keeps the last row of each 10 minutes, preserving the peak RSS across the bucket.
 fn push_day(day: &mut VecDeque<Row>, row: Row) {
     let bucket = |row: &Row| row.t / Tier::TenMinutes.step_secs();
     match day.back_mut() {
-        Some(last) if bucket(last) == bucket(&row) => *last = row,
+        Some(last) if bucket(last) == bucket(&row) => {
+            *last = Row {
+                rss_max: last.rss_max.max(row.rss_max),
+                ..row
+            };
+        }
         _ => day.push_back(row),
     }
     while day.len() > DAY_ROWS {

@@ -35,14 +35,19 @@ use crate::{
 pub trait ApplyNode: Sync {
     /// The current phase.
     fn phase(&self) -> Phase;
+    /// External stops counted before the apply's own stop, passed to [`Self::start`].
+    fn stops(&self) -> u64 {
+        0
+    }
     /// Stops zebrad and waits until it exited. Does nothing when it is not
-    /// running.
+    /// running, and does not count as an external stop ([`Self::stops`]).
     fn stop(&self) -> impl Future<Output = Result<(), SupervisorError>> + Send;
-    /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
-    /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT), after
-    /// which it answers `Ok` with zebrad still `Starting`. The caller holds the
+    /// Starts zebrad (unless an external stop arrived since `stops_seen`) and
+    /// waits until its RPC answers (phase `Running`), or at most
+    /// [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT), after which
+    /// it answers `Ok` with zebrad still `Starting`. The caller holds the
     /// node's config permit ([`StartOptions::holds_config`]).
-    fn start(&self) -> impl Future<Output = Result<(), SupervisorError>> + Send;
+    fn start(&self, stops_seen: u64) -> impl Future<Output = Result<(), SupervisorError>> + Send;
 }
 
 impl ApplyNode for SupervisorHandle {
@@ -50,13 +55,18 @@ impl ApplyNode for SupervisorHandle {
         self.status().phase
     }
 
-    async fn stop(&self) -> Result<(), SupervisorError> {
-        SupervisorHandle::stop(self).await
+    fn stops(&self) -> u64 {
+        self.stops_count()
     }
 
-    async fn start(&self) -> Result<(), SupervisorError> {
+    async fn stop(&self) -> Result<(), SupervisorError> {
+        self.stop_for_restart().await
+    }
+
+    async fn start(&self, stops_seen: u64) -> Result<(), SupervisorError> {
         let options = StartOptions {
             holds_config: true,
+            stops_seen: Some(stops_seen),
             ..StartOptions::default()
         };
         self.start_with(options).await
@@ -191,6 +201,7 @@ pub async fn apply_and_restart<N: ApplyNode>(
     if node.phase() == Phase::Stopping {
         return Err(stopping_error());
     }
+    let stops_seen = node.stops();
     {
         let paths = paths.clone();
         blocking(move || config::recover_leftover(&paths))
@@ -239,7 +250,7 @@ pub async fn apply_and_restart<N: ApplyNode>(
         return Err(apply_error(ApplyErrorKind::Internal, err));
     }
 
-    match node.start().await {
+    match node.start(stops_seen).await {
         Err(SupervisorError::ExitedDuringStart(exit)) if exit.class == ExitClass::ConfigError => {
             let error = exit
                 .detail
@@ -252,7 +263,7 @@ pub async fn apply_and_restart<N: ApplyNode>(
                         "zebrad refused the new configuration ({error}), and the previous one could not be restored: {err}"
                     ))
                 })?;
-            if let Err(err) = node.start().await {
+            if let Err(err) = node.start(stops_seen).await {
                 tracing::warn!(%err, "zebrad did not start with the restored configuration")
             }
             Ok(ApplyOutcome::RolledBack { error })
@@ -260,12 +271,14 @@ pub async fn apply_and_restart<N: ApplyNode>(
         // The launcher is exiting: its shutdown answered the stop, then
         // refused the start, so zebrad never loaded the new file.
         Err(SupervisorError::Closed) => Err(abandon(pending).await),
-        // Refused before anything ran: zebrad never tried the new file, so
-        // it is not kept untried. The editor keeps the draft.
+        // Refused before anything ran, or cancelled by an external stop before
+        // zebrad finished starting: zebrad never confirmed the new file, so it
+        // is not kept untried. The editor keeps the draft.
         Err(
             err @ (SupervisorError::PortInUse(_)
             | SupervisorError::StaleProcess(_)
-            | SupervisorError::Spawn(_)),
+            | SupervisorError::Spawn(_)
+            | SupervisorError::Cancelled),
         ) => {
             tracing::warn!(%err, "zebrad did not start; restoring the previous configuration");
             blocking(move || pending.rollback())
@@ -332,10 +345,11 @@ mod tests {
         /// The supervisor shut down before it served the start: the
         /// launcher is exiting.
         Closed,
-        /// The start was refused before anything was spawned.
+        /// The start was refused before anything was spawned, or cancelled by a stop.
         PortInUse,
         StaleProcess,
         Spawn,
+        Cancelled,
     }
 
     /// A supervisor stand-in: the phase lives in a `watch` channel, the
@@ -407,7 +421,7 @@ mod tests {
             Ok(())
         }
 
-        async fn start(&self) -> Result<(), SupervisorError> {
+        async fn start(&self, _stops_seen: u64) -> Result<(), SupervisorError> {
             if let Some(hook) = &self.before_start {
                 hook();
             }
@@ -454,6 +468,7 @@ mod tests {
                 StartOutcome::Spawn => Err(SupervisorError::Spawn(std::io::Error::from(
                     std::io::ErrorKind::NotFound,
                 ))),
+                StartOutcome::Cancelled => Err(SupervisorError::Cancelled),
             }
         }
     }
@@ -735,6 +750,7 @@ mod tests {
             (StartOutcome::PortInUse, "already in use"),
             (StartOutcome::StaleProcess, "still running (pid 4242)"),
             (StartOutcome::Spawn, "could not start zebrad"),
+            (StartOutcome::Cancelled, "cancelled"),
         ] {
             let (_dir, paths, keys, original) = setup();
             let node = ScriptedNode::new(Phase::Running, vec![refusal]);

@@ -1397,9 +1397,12 @@ async fn a_port_edit_to_a_port_in_use_is_refused_and_a_free_one_applies_at_the_n
         }
     );
     // M4 review: a port below 1024, which a user may not bind on Unix, was said to be in use
-    // by another program. Root may bind it, so the check runs only where the bind is refused.
+    // by another program. Root may bind it, and a sandboxed user namespace may report it as in
+    // use, so the check runs where the bind is refused with PermissionDenied.
     #[cfg(unix)]
-    if std::net::TcpListener::bind("127.0.0.1:1").is_err() {
+    if std::net::TcpListener::bind("127.0.0.1:1")
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+    {
         let err = within(fx.registry.update(&node.id, with_rpc(1)))
             .await
             .expect_err("the system keeps port 1");
@@ -3664,4 +3667,89 @@ async fn resetting_the_config_of_a_node_that_kept_its_peer_cache_gives_it_its_ow
         Some(paths.data_dir().to_path_buf())
     );
     within(registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_all_cancels_a_start_whose_program_is_still_resolving() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(AtomicBool::new(false));
+    let entered_resolver = Arc::clone(&entered);
+    let release_resolver = Arc::clone(&release);
+    let fx = fixture_from(true, move |paths| {
+        let entered = Arc::clone(&entered_resolver);
+        let release = Arc::clone(&release_resolver);
+        let mut cfg = RegistryConfig::with_resolver(paths.clone(), move |_| {
+            entered.notify_one();
+            while !release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(fake_zebrad())
+        });
+        cfg = configure_fake(cfg, nothing_in_use, |_| "ok");
+        cfg
+    })
+    .await;
+    let node = fx.registry.first().expect("first");
+    let starting = tokio::spawn({
+        let node = node.clone();
+        async move { node.start(&done(), StartOptions::default()).await }
+    });
+    within(entered.notified()).await;
+
+    within(fx.registry.stop_all()).await.expect("stop_all");
+    release.store(true, Ordering::Release);
+    within(starting)
+        .await
+        .expect("start task")
+        .expect("a stop ends a start without an error");
+    let status = node.supervisor.status();
+    assert_eq!(status.phase, Phase::Stopped);
+    assert_eq!(status.run, 0, "zebrad never spawned after stop_all");
+    within(fx.registry.shutdown()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_data_refuses_a_state_link_into_another_nodes_state() {
+    let fx = fixture().await;
+    let custom_a = tempfile::tempdir().expect("custom a");
+    let custom_b = tempfile::tempdir().expect("custom b");
+
+    let mut draft_a = draft(Network::Mainnet, "Node A");
+    draft_a.data_dir = Some(custom_a.path().display().to_string());
+    let a = within(fx.registry.add(draft_a)).await.expect("add a");
+    let a = fx.registry.node(&a.id).expect("lookup a");
+
+    let mut draft_b = draft(Network::Testnet, "Node B");
+    draft_b.data_dir = Some(custom_b.path().display().to_string());
+    let b = within(fx.registry.add(draft_b)).await.expect("add b");
+    let b = fx.registry.node(&b.id).expect("lookup b");
+
+    // A state folder inside Node A's allowed root (`custom_a`), so `check_delete_target`
+    // alone would permit deleting it, while Node B's `state` link also resolves to it.
+    let shared_state = custom_a.path().join("shared").join("state");
+    fs::create_dir_all(&shared_state).expect("shared state");
+    let sentinel = shared_state.join("keep");
+    fs::write(&sentinel, "chain").expect("sentinel");
+
+    for state in [a.state_dir(), b.state_dir()] {
+        if state.exists() {
+            fs::remove_dir_all(&state).expect("clear initial state");
+        }
+        std::os::unix::fs::symlink(&shared_state, &state).expect("symlink state");
+    }
+
+    let err = within(fx.registry.delete_data(&a.id))
+        .await
+        .expect_err("refused cross-node symlink deletion");
+    assert!(
+        err.to_string().contains("belongs to another node"),
+        "unexpected error: {err}"
+    );
+    assert!(sentinel.exists(), "other node's state must survive");
+    for state in [a.state_dir(), b.state_dir()] {
+        fs::remove_file(&state).expect("clean symlink");
+    }
+    within(fx.registry.shutdown()).await;
 }

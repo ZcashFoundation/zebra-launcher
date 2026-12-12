@@ -29,7 +29,7 @@ pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
 pub use nodes::{
     LogDialect, MAX_NODES, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
     NodeUpdate, PortRole, REFUSED_P2P_PORTS, RESERVED_PORTS, ReleaseInfo, ReleaseState,
-    assign_ports, canonical_target, node_ports,
+    assign_ports, canonical_target, node_ports, port_role_problem,
 };
 pub use resources::{
     MAX_MEMBERS, MachineResources, MemoryPressure, NodeResources, Platform, ProcessUsage,
@@ -499,6 +499,10 @@ pub struct Status {
     /// supervisor's lifetime. A status from a backend without the field reads as zebrad.
     #[serde(default)]
     pub kind: NodeKind,
+    /// The ports run `run` listens on, recorded when it was spawned: an edit saved while it runs
+    /// changes `NodeInfo::ports` first, so comparing the two tells when a restart is still needed.
+    #[serde(default)]
+    pub ports: Vec<NodePort>,
 }
 
 /// The binary a run executed: on Linux the file the process runs, even if its path was
@@ -555,6 +559,7 @@ impl Default for Status {
             commit: None,
             downloading: None,
             kind: NodeKind::Zebrad,
+            ports: Vec::new(),
         }
     }
 }

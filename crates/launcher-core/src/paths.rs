@@ -234,17 +234,29 @@ fn remove_sidecar_copy(dir: &Path) {
 }
 
 /// Whether `name` is a bundled zebrad as the AppImage copies it out
-/// (`zeal-zebrad*`), or the temporary `.<name>.tmp` it is written to first.
+/// (`zeal-zebrad*`), or the temporary `.<name>[.<pid>.<n>].tmp` it is written to first.
 fn is_sidecar_file(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    let name = name
+    let tmp_inner = name
         .strip_prefix('.')
-        .and_then(|tmp| tmp.strip_suffix(".tmp"))
-        .unwrap_or(name);
+        .and_then(|tmp| tmp.strip_suffix(".tmp"));
     ZebradChannel::ALL.into_iter().any(|channel| {
-        name.strip_suffix(std::env::consts::EXE_SUFFIX) == Some(channel.sidecar_name())
+        let sidecar = format!("{}{}", channel.sidecar_name(), std::env::consts::EXE_SUFFIX);
+        match tmp_inner {
+            None => name == sidecar,
+            Some(inner) => {
+                inner == sidecar
+                    || inner
+                        .strip_prefix(&sidecar)
+                        .and_then(|rest| rest.strip_prefix('.'))
+                        .is_some_and(|rest| {
+                            !rest.is_empty()
+                                && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                        })
+            }
+        }
     })
 }
 
@@ -606,5 +618,24 @@ mod tests {
         paths
             .ensure_dirs()
             .expect("existing directories are accepted");
+    }
+
+    #[test]
+    fn sidecar_cleanup_recognizes_pid_suffixed_temp_files() {
+        let exe = std::env::consts::EXE_SUFFIX;
+        assert!(is_sidecar_file(OsStr::new(&format!("zeal-zebrad{exe}"))));
+        assert!(is_sidecar_file(OsStr::new(&format!(
+            ".zeal-zebrad{exe}.tmp"
+        ))));
+        assert!(is_sidecar_file(OsStr::new(&format!(
+            ".zeal-zebrad{exe}.4242.0.tmp"
+        ))));
+        assert!(is_sidecar_file(OsStr::new(&format!(
+            ".zeal-zebrad-nightly{exe}.99.12.tmp"
+        ))));
+        assert!(!is_sidecar_file(OsStr::new("zebrad.toml")));
+        assert!(!is_sidecar_file(OsStr::new(&format!(
+            ".zeal-zebrad{exe}.evil.tmp"
+        ))));
     }
 }
