@@ -114,7 +114,7 @@ fn booked<'a>(
         .map(|entry| Seen {
             addr: entry.addr,
             inbound: entry.inbound,
-            newest: u64::from(entry.times[0]),
+            newest: u64::from(entry.last_response),
             agent: (entry.agent)
                 .and_then(|slot| book.agents.get(usize::from(slot)))
                 .map(|agent| &**agent),

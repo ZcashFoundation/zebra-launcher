@@ -288,9 +288,10 @@ impl fmt::Debug for Peer {
 }
 
 /// One `getnodeaddresses` entry. Zeal reads the address and port of a default entry, and the
-/// rest of a verbose one; `time`, `services`, `network`, `source` and `version` are not read. zebrad leaves
-/// out the fields it does not know, and they decode as zero or empty. `Debug` prints neither the
-/// address nor the user agent.
+/// state, direction, last message and agent of a verbose one; its other fields are not read, so
+/// the times a peer claimed and the node's dialling history never reach Zeal's memory. zebrad
+/// leaves out the fields it does not know, and they decode as zero or empty. `Debug` prints
+/// neither the address nor the user agent.
 #[derive(Clone, Default, PartialEq, Deserialize)]
 pub struct NodeAddress {
     /// The IP address.
@@ -306,15 +307,6 @@ pub struct NodeAddress {
     /// The node's own time of the peer's last message, in seconds since the epoch; 0 for none.
     #[serde(default)]
     pub last_response: u32,
-    /// The last-seen time a peer claimed for the address, which can be crafted; 0 for none.
-    #[serde(default)]
-    pub untrusted_last_seen: u32,
-    /// The last outbound attempt; 0 for none.
-    #[serde(default)]
-    pub last_attempt: u32,
-    /// The last failed attempt or closed connection; 0 for none.
-    #[serde(default)]
-    pub last_failure: u32,
     /// The user agent of the peer's last handshake; empty when unknown.
     #[serde(default)]
     pub subver: String,
@@ -1183,8 +1175,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A verbose entry gives its state, direction, times and agent, and a default one
-    /// its address and port; the fields Zeal does not read are skipped.
+    /// A verbose entry gives its state, direction, last message and agent, and a default one
+    /// its address and port; the fields Zeal does not read, the other times among them, are
+    /// skipped.
     #[test]
     fn book_entries_decode_in_both_shapes() {
         let book: Bounded<NodeAddress, 5_001> = decode(
@@ -1205,9 +1198,6 @@ pub(crate) mod tests {
             connection_state: Some("failed".into()),
             inbound: true,
             last_response: 1_765_400_150,
-            untrusted_last_seen: 1_765_300_000,
-            last_attempt: 1_765_396_000,
-            last_failure: 1_765_400_190,
             subver: "/MagicBean:6.10.0/".into(),
         };
         let default = NodeAddress {

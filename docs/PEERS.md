@@ -108,11 +108,10 @@ groups' prefixes and each node's 5 most common agents; never an IP.
   the remote's ephemeral one, and port shares leave such entries out. zebrad also keeps an
   inbound peer's IP with the port it advertised, as an entry that is not inbound, so inbound
   counts and shares are lower bounds.
-- **Times.** `last_response` is zebrad's own clock. `untrusted_last_seen` is what a gossiping
-  peer claimed, which may be skewed or crafted, or zebrad's own time at an inbound handshake, so
-  the page labels it "untrusted: from gossip or a peer's handshake". `last_attempt` and
-  `last_failure` are zebrad's monotonic times as wall time, ±1 s. A time over 10 minutes after
-  Zeal's fetch is kept out of every age.
+- **Times.** Zeal keeps one time per entry, `last_response`, zebrad's own clock at the peer's
+  last message, which splits live from stale and picks an IP's agent. A `last_response` over 10
+  minutes after Zeal's fetch is kept out of both. The other times of a verbose entry, the
+  last-seen time a peer claimed and zebrad's attempt and failure times, are not read.
 - **The gossiped set**, listed by a node that refuses or ignores `verbose`, is what zebrad
   gossips: entries active in the last 3 hours, and its listener, without those inbound
   connections created, with rounded times and no states, so it takes part under All only.

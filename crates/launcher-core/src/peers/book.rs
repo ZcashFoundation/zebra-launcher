@@ -1,5 +1,5 @@
 //! A node's address book as `getnodeaddresses` lists it (docs/PEERS.md): with `verbose`, every
-//! entry with its state, direction, times and agent; without, the addresses it
+//! entry with its state, direction, last message and agent; without, the addresses it
 //! gossips. Read once per fetch into compact entries sorted by address, with one agent per IP,
 //! and kept in PeerWatch's memory only. `Debug` prints counts only.
 
@@ -18,16 +18,16 @@ const LIVE_WITHIN: u64 = 119;
 /// A time more than 10 min after the fetch, which no age or live/stale split uses.
 pub(super) const FUTURE: u32 = u32::MAX;
 
-/// One entry of a book, in 56 bytes.
+/// One entry of a book, in 44 bytes.
 #[derive(Clone, Copy)]
 pub(super) struct BookEntry {
     pub(super) addr: SocketAddr,
     pub(super) state: BookState,
     /// An inbound connection created it, so its port is the remote's.
     pub(super) inbound: bool,
-    /// `last_response`, `untrusted_last_seen`, `last_attempt` and `last_failure`, in Unix
-    /// seconds: 0 for none.
-    pub(super) times: [u32; 4],
+    /// The node's own time of the peer's last message, in Unix seconds: 0 for none, and
+    /// [`FUTURE`] more than 10 min after the fetch.
+    pub(super) last_response: u32,
     /// Its agent's implementation (`PeerCounts::implementations`), kept when the agent is not.
     pub(super) implementation: Option<u8>,
     /// Its IP's one agent in [`Book::agents`], on each of the IP's entries, so a state that
@@ -35,7 +35,7 @@ pub(super) struct BookEntry {
     pub(super) agent: Option<u16>,
 }
 
-const _: () = assert!(std::mem::size_of::<BookEntry>() <= 56);
+const _: () = assert!(std::mem::size_of::<BookEntry>() <= 44);
 
 impl fmt::Debug for BookEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -83,22 +83,16 @@ impl Book {
                 dropped = dropped.saturating_add(1);
                 continue;
             };
-            let late = |time: u32| u64::from(time) > at.saturating_add(600);
-            let times = [
-                entry.last_response,
-                entry.untrusted_last_seen,
-                entry.last_attempt,
-                entry.last_failure,
-            ]
-            .map(|time| if late(time) { FUTURE } else { time });
+            let late = u64::from(entry.last_response) > at.saturating_add(600);
+            let last_response = if late { FUTURE } else { entry.last_response };
             let agent = (!entry.subver.is_empty()).then(|| printable(&entry.subver));
             // One of the four implementations, so below 4.
             let implementation = agent.as_deref().map(|agent| implementation(agent) as u8);
             let book_entry = BookEntry {
                 addr,
-                state: state(entry.connection_state.as_deref(), times[0], at),
+                state: state(entry.connection_state.as_deref(), last_response, at),
                 inbound: entry.inbound,
-                times,
+                last_response,
                 implementation,
                 agent: None,
             };
@@ -110,7 +104,7 @@ impl Book {
         for same in read.chunk_by_mut(|(one, _), (other, _)| one.addr.ip() == other.addr.ip()) {
             let newest = (same.iter_mut())
                 .filter(|(_, agent)| agent.is_some())
-                .max_by_key(|(entry, _)| entry.times[0]);
+                .max_by_key(|(entry, _)| entry.last_response);
             let Some((_, Some(agent))) = newest else {
                 continue;
             };
@@ -191,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn a_verbose_answer_gives_states_directions_and_times() {
+    fn a_verbose_answer_gives_states_directions_and_last_messages() {
         let book = Book::read(
             answer(vec![
                 json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected",
@@ -236,9 +230,9 @@ mod tests {
         ];
         let want = want.map(|(addr, state, inbound)| (addr.to_owned(), state, inbound));
         assert_eq!(found, want);
-        let first = book.entries[0];
-        assert_eq!(first.times, [at(119), at(500), FUTURE, at(7)]);
-        assert_eq!(book.entries[6].times[0], at(-599));
+        assert_eq!(book.entries[0].last_response, at(119));
+        assert_eq!(book.entries[5].last_response, FUTURE);
+        assert_eq!(book.entries[6].last_response, at(-599));
 
         let counts = book.counts().expect("a full book");
         assert_eq!(counts.at, AT);

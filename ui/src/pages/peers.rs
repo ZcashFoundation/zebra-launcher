@@ -54,8 +54,6 @@ const STATES: [(Option<BookState>, &str); 7] = [
 const NO_NODE: &str = "Start a node to see its peers.";
 const FIRST_SAMPLE: &str = "Reading peers: asked once a minute.";
 const COLLECTING: &str = "Collecting: one point a minute.";
-const GOSSIPED_TIMES: &str =
-    "Last-seen times of gossiped entries are untrusted: from gossip or a peer's handshake";
 const AT_MOST: &str = "8 at most";
 
 /// A Running node and its run, which has `getnodeaddresses` or not.
@@ -567,7 +565,6 @@ pub fn Peers() -> impl IntoView {
             let set = page.peers(&node.id());
             notes.extend(set.map(|peers| source_text(&name, kind, version, &peers, now)));
         }
-        notes.extend(books().then(|| GOSSIPED_TIMES.to_owned()));
         notes
             .into_iter()
             .map(|note| view! { <li>{note}</li> })
@@ -1027,7 +1024,6 @@ mod tests {
     fn every_state_has_its_text() {
         assert_eq!(NO_NODE, "Start a node to see its peers.");
         assert_eq!(FIRST_SAMPLE, "Reading peers: asked once a minute.");
-        assert!(GOSSIPED_TIMES.starts_with("Last-seen times of gossiped entries are untrusted"));
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let text = |kind, version, source| {
             source_text("Zebra", kind, version, &node_peers("zebra-a", source), now)
