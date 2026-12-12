@@ -134,9 +134,8 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
     let table = RwSignal::new(false);
     let card = move || {
         let report = page.report.read();
-        let report = report.as_ref()?;
+        let &(set, ref report) = report.as_ref()?;
         let (mask, shown) = (page.off.with(|off| chosen(report, off)), table.get());
-        let set = page.set.get();
         let listed = |(_, node): &(usize, &NodePeers)| has_figures(node.source, set);
         let nodes: Vec<_> = compared_sets(report, mask).filter(listed).collect();
         if nodes.is_empty() {

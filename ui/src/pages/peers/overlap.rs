@@ -84,13 +84,12 @@ fn captions(set: PeerSetKind, sources: &[SetSource]) -> Vec<&'static str> {
 pub(super) fn Overlap(page: PeersPage, network: Signal<Network>) -> impl IntoView {
     let table = move || {
         let report = page.report.read();
-        let report = report.as_ref()?;
+        let &(set, ref report) = report.as_ref()?;
         let mask = page.off.with(|off| chosen(report, off));
         let (columns, rows, (others, other)) = match upset(report, mask, network.get()) {
             Ok(upset) => upset,
             Err(text) => return Some(view! { <p class="muted">{text}</p> }.into_any()),
         };
-        let set = page.set.get();
         let largest = f64::from(rows.iter().map(|row| row.1).fold(other, u32::max).max(1));
         let count = move |count: u32| {
             let width = f64::from(count) / largest * 100.0;

@@ -79,7 +79,8 @@ struct PeersPage {
     /// the report, the range only the history.
     wanted: Memo<Option<(PeersQuery, Vec<Run>)>>,
     wanted_history: Memo<Option<(Network, Range, Vec<Run>)>>,
-    report: RwSignal<Option<PeersReport>>,
+    /// The last report and the set it answered, which the cards label it by.
+    report: RwSignal<Option<(PeerSetKind, PeersReport)>>,
     history: RwSignal<Option<PeerHistory>>,
     /// The wanted history that the one held was asked for: only it is followed with `since`.
     history_of: StoredValue<Option<(Network, Range, Vec<Run>)>>,
@@ -168,7 +169,7 @@ impl PeersPage {
         }
         // A failed fetch is not tried again before BOOK_EVERY, so only a book still to come is.
         let waiting = book && report.nodes.iter().any(waits);
-        self.report.set(Some(report));
+        self.report.set(Some((wanted.0.set, report)));
         let quick = |(_, made): &mut (u32, u8)| (*made < RETRIES).then(|| *made += 1).is_some();
         let again = waiting && self.quick.try_update_value(quick) == Some(true);
         (again.then_some(RETRY_EVERY), None)
@@ -238,7 +239,7 @@ impl PeersPage {
     /// The report's set of the node `id`, if it has one.
     fn peers(self, id: &NodeId) -> Option<NodePeers> {
         let report = self.report.read();
-        let mut nodes = report.iter().flat_map(|report| &report.nodes);
+        let mut nodes = report.iter().flat_map(|(_, report)| &report.nodes);
         nodes.find(|node| node.node == *id).cloned()
     }
 
@@ -304,8 +305,8 @@ fn waits(peers: &NodePeers) -> bool {
 
 /// Whether the page shows [`FIRST_SAMPLE`]: before the first report, and while every node of
 /// the report waits ([`waits`]).
-fn first_sample(report: Option<&PeersReport>) -> bool {
-    report.is_none_or(|report| report.nodes.iter().all(waits))
+fn first_sample(report: Option<&(PeerSetKind, PeersReport)>) -> bool {
+    report.is_none_or(|(_, report)| report.nodes.iter().all(waits))
 }
 
 /// A node's set (§4.6): its source and age, or why it has none. `version` is its zebrad's.
@@ -547,7 +548,7 @@ pub fn Peers() -> impl IntoView {
         let set = page.set.get();
         let choices = page
             .report
-            .with(|report| state_choices(set, report.as_ref()));
+            .with(|report| state_choices(set, report.as_ref().map(|held| &held.1)));
         let choice = move |(state, label): (Option<BookState>, &'static str)| {
             let set = PeerSetKind::Book { state };
             view! { <button type="button" role="radio" aria-checked=checked(set) on:click=pick(set)>{label}</button> }
@@ -781,10 +782,14 @@ mod tests {
                 Some("Reading the peers: refused")
             );
             assert_eq!(fail("refused"), (None, None), "the same streak");
-            assert!(
-                page.report.get_untracked().is_some(),
-                "the last report stays"
-            );
+            // A state picked since, whose ask failed, does not label the report held.
+            page.set.set(PeerSetKind::Book {
+                state: Some(BookState::Live),
+            });
+            assert_eq!(fail("refused"), (None, None));
+            let held = page.report.get_untracked().map(|(set, _)| set);
+            let all = Some(PeerSetKind::Book { state: None });
+            assert_eq!(held, all, "the last report stays, with the set it answered");
         });
     }
 
@@ -1079,8 +1084,10 @@ mod tests {
             source_text("Zebra", zebrad, "", &failed, now),
             "Zebra: its peers cannot be read: no answer in time"
         );
-        assert!(first_sample(None) && first_sample(Some(&report(vec![waiting.clone()], vec![]))));
-        let one_failed = report(vec![waiting, failed], vec![]);
+        let book = PeerSetKind::Book { state: None };
+        let all_wait = (book, report(vec![waiting.clone()], vec![]));
+        assert!(first_sample(None) && first_sample(Some(&all_wait)));
+        let one_failed = (book, report(vec![waiting, failed], vec![]));
         assert!(!first_sample(Some(&one_failed)));
     }
 }
