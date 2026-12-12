@@ -208,7 +208,8 @@ async fn measure(reads: TreeReads) {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("a folder under the target's tmp");
     let mut fake_env = fake_env();
-    if !fake_env.iter().any(|(key, _)| key == "FAKE_ZEBRAD_PEERS") {
+    let own_peers = !fake_env.iter().any(|(key, _)| key == "FAKE_ZEBRAD_PEERS");
+    if own_peers {
         let file = peers_file(dir.path()).into_os_string();
         fake_env.push(("FAKE_ZEBRAD_PEERS".into(), file));
     }
@@ -385,6 +386,7 @@ async fn measure(reads: TreeReads) {
         &t1,
         &report.figures,
         ipc.failures.load(Ordering::Relaxed),
+        own_peers,
     );
     within_limit(STOP_LIMIT, "stopping the nodes", registry.shutdown()).await;
     // As the app's exit path.
@@ -409,12 +411,15 @@ async fn measure(reads: TreeReads) {
 /// is finite, every payload serialized (`failures` counts the ones that did not), and the same
 /// log-file writer threads ran at both ends. With one of each page's 60 s asks while shown, the
 /// edge the checks allow hides an extra `getpeerinfo` or `getnodeaddresses` that it brings.
+/// Only the harness's peers file (`own_peers`) gives every fake a whole book: with a supplied
+/// one, two `get_peers` replies of any source will do.
 fn problems(
     t0: &Snapshot,
     tm: &Snapshot,
     t1: &Snapshot,
     figures: &[f64],
     failures: u64,
+    own_peers: bool,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     for (before, after) in t0.requests.iter().zip(&t1.requests) {
@@ -431,11 +436,18 @@ fn problems(
     if shown(Kind::Series) == 0 {
         problems.push("the Dashboard got no get_series reply while shown".into());
     }
-    if tm.full_books.saturating_sub(t0.full_books) < 2 {
-        problems.push(
-            "the Peers page got fewer than two get_peers replies with every node's book while shown"
-                .into(),
-        );
+    let (books, which) = if own_peers {
+        (
+            tm.full_books.saturating_sub(t0.full_books),
+            " with every node's book",
+        )
+    } else {
+        (shown(Kind::Books), "")
+    };
+    if books < 2 {
+        problems.push(format!(
+            "the Peers page got fewer than two get_peers replies{which} while shown"
+        ));
     }
     let failed = t1.failed_asks.saturating_sub(t0.failed_asks);
     if failed > 0 {
@@ -1932,7 +1944,7 @@ fn a_run_that_fails_its_checks_appends_nothing() {
 
     // The metrics poll stopped, a figure came out NaN and a payload did not serialize.
     let stalled = counted(now, &[("getblockchaininfo", 5), ("metrics", 2)]);
-    let found = problems(&t0, &tm, &stalled, &[1.0, f64::NAN], 1);
+    let found = problems(&t0, &tm, &stalled, &[1.0, f64::NAN], 1, true);
     assert_eq!(
         found,
         [
@@ -1946,7 +1958,7 @@ fn a_run_that_fails_its_checks_appends_nothing() {
     assert!(!out.exists(), "nothing was written");
 
     let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
-    let found = problems(&t0, &tm, &polled, &[1.0, 2.5], 0);
+    let found = problems(&t0, &tm, &polled, &[1.0, 2.5], 0, true);
     assert!(found.is_empty(), "{found:?}");
     append_report("a table", &found, Some(&out)).expect("a valid run is appended");
     assert_eq!(
@@ -1965,7 +1977,7 @@ fn a_shown_half_without_the_pages_asks_is_not_fair() {
     let fewer_books =
         "the Peers page got fewer than two get_peers replies with every node's book while shown";
     assert_eq!(
-        problems(&t0, &silent, &polled, &[], 0),
+        problems(&t0, &silent, &polled, &[], 0, true),
         [
             "the Dashboard got fewer than two get_node_peers replies while shown",
             "the Dashboard got no get_series reply while shown",
@@ -1975,13 +1987,24 @@ fn a_shown_half_without_the_pages_asks_is_not_fair() {
     // A report while a book was still to come compares no book.
     let mut waiting = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]));
     waiting.full_books = 1;
-    assert_eq!(problems(&t0, &waiting, &polled, &[], 0), [fewer_books]);
+    assert_eq!(
+        problems(&t0, &waiting, &polled, &[], 0, true),
+        [fewer_books]
+    );
+    // A supplied peers file may give a fake no book (`verbose` set, or no `book`), so its run
+    // wants two `get_peers` replies of any source.
+    assert!(problems(&t0, &waiting, &polled, &[], 0, false).is_empty());
+    waiting.events[Kind::Books.index()] = 1;
+    assert_eq!(
+        problems(&t0, &waiting, &polled, &[], 0, false),
+        ["the Peers page got fewer than two get_peers replies while shown"],
+    );
     // One of each page's 60 s asks while shown, as in a window of 3 minutes: the edge the
     // checks allow would hide the extra `getpeerinfo` or `getnodeaddresses` of either page.
     let mut once = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]));
     (once.events[Kind::Peers.index()], once.full_books) = (1, 1);
     assert_eq!(
-        problems(&t0, &once, &polled, &[], 0),
+        problems(&t0, &once, &polled, &[], 0, true),
         [
             "the Dashboard got fewer than two get_node_peers replies while shown",
             fewer_books,
@@ -1991,7 +2014,7 @@ fn a_shown_half_without_the_pages_asks_is_not_fair() {
     let mut failed = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     failed.failed_asks = 1;
     assert_eq!(
-        problems(&t0, &asked(silent), &failed, &[], 0),
+        problems(&t0, &asked(silent), &failed, &[], 0, true),
         ["the pages' asks that failed: 1"],
     );
 }
@@ -2043,13 +2066,13 @@ fn the_log_files_write_syscalls_are_counted_apart() {
     let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     t1.writers = BTreeMap::from([(2, WriterIo::default())]);
     assert_eq!(
-        problems(&t0, &tm, &t1, &[], 0),
+        problems(&t0, &tm, &t1, &[], 0, true),
         ["a log-file writer thread started or ended in the window"],
     );
     let mut t0 = t0;
     t0.writers.clear();
     assert_eq!(
-        problems(&t0, &tm, &t1, &[], 0),
+        problems(&t0, &tm, &t1, &[], 0, true),
         ["no `zebrad-log-writer` thread was found, so the log files' writes are not counted"],
     );
     // The same for the Recorder's thread.
@@ -2057,7 +2080,7 @@ fn the_log_files_write_syscalls_are_counted_apart() {
     let mut t1 = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     t1.recorder.clear();
     assert_eq!(
-        problems(&t0, &tm, &t1, &[], 0),
+        problems(&t0, &tm, &t1, &[], 0, true),
         [
             "not one `zeal-recorder` thread through the window, so the history's storage is not counted"
         ],

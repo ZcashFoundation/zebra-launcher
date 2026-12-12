@@ -421,12 +421,13 @@ app, which on Linux counts the WebKitGTK helpers too.
 | `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file, once the run has passed its fairness checks (below), even when it misses a target. A relative path is taken from the workspace root. |
 | `ZEAL_FOOTPRINT_FAKES` | How many fake zebrads run (default 4, at least 1: the first is the node on screen). |
 | `ZEAL_FOOTPRINT_ZEBRAD` | Adds a real zebrad, the binary at this path, on Testnet; it syncs into the test's folder. Its requests are not counted. |
-| `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. `FAKE_ZEBRAD_PEERS` replaces the harness's peers file. |
+| `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. `FAKE_ZEBRAD_PEERS` replaces the harness's peers file (its keys are in fake-zebrad's doc). Such a file may give the fakes no whole book: with `verbose` set they gossip a set or have no method, and without `book` they stay waiting. So a run with one needs only two `get_peers` replies while shown, whatever they hold; for the book view's cost, give it a `book` and no `verbose`. |
 
 The run fails, and appends nothing, when the window is not a fair measurement: a fake got no
 `getblockchaininfo` or no `/metrics` request in it, the Dashboard got fewer than two
 `get_node_peers` replies or no `get_series` reply while shown, the Peers page got fewer than
-two reports with every fake's address book while shown, one of the pages' asks failed, a figure
+two reports with every fake's address book while shown (with a supplied `FAKE_ZEBRAD_PEERS`,
+fewer than two reports), one of the pages' asks failed, a figure
 is not finite, a payload did not serialize, or no `zebrad-log-writer` thread ran through the
 whole window. Its tables are printed but are not evidence. A fair run that misses a check is
 appended with the miss marked, then fails.
