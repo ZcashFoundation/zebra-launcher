@@ -1166,9 +1166,9 @@ below 2 columns, outline a column with no value, and name a column by its time, 
 by its day and time. `overlap.rs` heads each column with the node's set size and source,
 draws each pattern's bar as a share of the largest row's, and for connected peers captions a
 Zakura node's v2 count (`PeerGauges::v2`). `diversity.rs` lists a node only
-when it has a set in the view (a gossiped one under All only), says what Zeal left out of its
-list (`dropped N`, "listed more than Zeal keeps"), labels groups by prefix, or by rank without
-one, and shows an agent's first 64 characters.
+when it has a set in the view (a gossiped one under All only, marked "gossiped set"), says
+what Zeal left out of its list (`dropped N`, "listed more than Zeal keeps"), labels groups by
+prefix, or by rank without one, and shows an agent's first 64 characters.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
 summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing, near

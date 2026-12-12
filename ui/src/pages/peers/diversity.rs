@@ -21,6 +21,7 @@ const CAPTION: &str = "Groups are an IPv4 address's /16 and an IPv6 address's /3
     one. Inbound shares are lower bounds for a book. Implementations and user agents count each \
     IP with an agent once.";
 const NO_SET: &str = "No chosen node has a set to show here: see the notes above.";
+const GOSSIPED: &str = " · gossiped set";
 
 /// `part` of `whole` as a whole percentage, or a dash when `whole` is 0.
 fn of(part: u32, whole: u32) -> String {
@@ -149,7 +150,7 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
         let row = |&(_, node): &(usize, &NodePeers)| {
             let cells = figures(&node.counts, matches!(node.source, Book { .. }))
                 .map(|figure| view! { <td>{figure}</td> });
-            view! { <tr><th scope="row">{name(&node.node)}</th>{cells.into_iter().collect_view()}</tr> }
+            view! { <tr><th scope="row">{name(&node.node)}{matches!(node.source, Gossiped { .. }).then_some(GOSSIPED)}</th>{cells.into_iter().collect_view()}</tr> }
         };
         let detail = |&(bit, node): &(usize, &NodePeers)| {
             let (labels, agents) = (&report.detail.group_labels, &report.detail.agents);
@@ -157,7 +158,7 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
             let counts = &node.counts;
             let (ips, [kinds, agents]) = makeup(counts, agents.get(bit).map_or(&[], Vec::as_slice));
             view! {
-                <h3>{name(&node.node)}</h3>{left_out(node).map(|text| view! { <p class="muted">{text}</p> })}
+                <h3>{name(&node.node)}{matches!(node.source, Gossiped { .. }).then_some(GOSSIPED)}</h3>{left_out(node).map(|text| view! { <p class="muted">{text}</p> })}
                 <div class="peers-multiples">
                     <div><h4>"Largest groups"</h4>{list(groups(counts, labels), counts.total, shown, false)}</div>
                     <div><h4>"Implementations, by IP"</h4>{list(kinds, ips, shown, true)}
