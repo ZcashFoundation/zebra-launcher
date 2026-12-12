@@ -6,11 +6,8 @@ use std::time::SystemTime;
 use launcher_types::peers::{PeerColumn, PeerGauges, SetSource};
 use leptos::prelude::*;
 
-use super::{PeersPage, Style, chart, charts, gauges, held, share};
-use crate::{
-    charts::activity::Columns, components::log_insights::local_hhmm, format::thousands,
-    node_state::NodeState,
-};
+use super::{PeersPage, Style, chart, charts, gauges, history_charts, pick, share};
+use crate::{charts::activity::Columns, format::thousands, node_state::NodeState};
 
 /// A direction's layers: the peers that joined, above zero, and those that left, below it.
 const STYLES: [Style; 2] = [
@@ -22,8 +19,9 @@ const CAPTION: &str = "zebrad lists the peers that answered in the last 119 s, a
     once a minute: a departure shows up to 2 minutes late, and a reconnect inside that window \
     or a session shorter than a minute is not seen. The counts are lower bounds.";
 
-/// Each node's churn as two charts' columns, inbound then outbound, all on one scale.
-fn churn(nodes: &[&[PeerColumn]], name: fn(SystemTime) -> String) -> Vec<[Option<Columns>; 2]> {
+/// Each node's inbound churn as a chart's columns, in the nodes' order, then each one's
+/// outbound churn, all on one scale.
+fn churn(nodes: &[&[PeerColumn]], name: fn(SystemTime) -> String) -> Vec<Option<Columns>> {
     // PeerColumn::churn is joined in, joined out, left in, left out.
     let direction = |out: usize| {
         let values = |column: &PeerColumn| column.churn.map(|c| [c[out], c[2 + out]]);
@@ -31,9 +29,7 @@ fn churn(nodes: &[&[PeerColumn]], name: fn(SystemTime) -> String) -> Vec<[Option
     };
     let mut all = [direction(0), direction(1)].concat();
     share(&mut all);
-    let outbound = all.split_off(nodes.len());
-    let pairs = all.into_iter().zip(outbound);
-    pairs.map(|(inbound, out)| [inbound, out]).collect()
+    all
 }
 
 /// Zakura's caption for its P2P v2 connections, which `getpeerinfo` lists only when they were
@@ -61,31 +57,25 @@ pub(super) fn Churn(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl I
     };
     let caption =
         move |node| v2_caption(gauges(node)).map(|text| view! { <p class="muted">{text}</p> });
-    // Drawn again when the history changes, not with each tick's gauges.
-    let nodes = move || {
-        let nodes = compared.get();
-        page.history.with(|history| {
-            let data = churn(&held(history.as_ref(), &nodes), local_hhmm);
-            let node = |(node, [inbound, outbound]): (NodeState, [Option<Columns>; 2])| {
-                view! {
-                    <h3>{move || head(node)}</h3>
-                    {move || caption(node)}
-                    <div class="peers-multiples">
-                        <div><h4>"Inbound"</h4>
-                            {chart(inbound, "Inbound peers that joined and left", "No inbound peer came or went")}</div>
-                        <div><h4>"Outbound"</h4>
-                            {chart(outbound, "Outbound peers that joined and left", "No outbound peer came or went")}</div>
-                    </div>
-                }
-            };
-            nodes.into_iter().zip(data).map(node).collect_view()
-        })
+    let all = history_charts(page, compared, churn);
+    let node = move |node: NodeState| {
+        let id = node.id();
+        view! {
+            <h3>{move || head(node)}</h3>
+            {move || caption(node)}
+            <div class="peers-multiples">
+                <div><h4>"Inbound"</h4>
+                    {chart(pick(all, id.clone(), 0), "Inbound peers that joined and left", "No inbound peer came or went")}</div>
+                <div><h4>"Outbound"</h4>
+                    {chart(pick(all, id, 1), "Outbound peers that joined and left", "No outbound peer came or went")}</div>
+            </div>
+        }
     };
     view! {
         <section class="card peers-card">
             <h2>"Churn"</h2>
             <p class="muted">{CAPTION}</p>
-            {nodes}
+            <For each=move || compared.get() key=NodeState::id children=node />
         </section>
     }
 }
@@ -111,8 +101,9 @@ mod tests {
         ];
         let b = [column(0, Some([20, 0, 0, 0])), column(60, Some([0; 4]))];
         let data = churn(&[&a, &b], |_| String::new());
-        let [Some(inbound), Some(outbound)] = &data[0] else {
-            panic!("two charts for a: {data:?}");
+        // Inbound for a and b, then outbound for a and b.
+        let [Some(inbound), Some(_), Some(outbound), Some(_)] = data.as_slice() else {
+            panic!("two charts each for a and b: {data:?}");
         };
         let layers = |data: &Columns| {
             let layer = |layer: &Layer| (layer.label, layer.below, layer.values.clone());
@@ -134,12 +125,7 @@ mod tests {
         );
         assert_eq!(inbound.unknown, [true, false, false]);
         // b's 20 joined inbound and a's 5 left outbound set every chart's scale.
-        assert!(
-            data.iter()
-                .flatten()
-                .flatten()
-                .all(|data| data.reach == [20.0, 5.0])
-        );
+        assert!(data.iter().flatten().all(|data| data.reach == [20.0, 5.0]));
         let layout = geometry(outbound);
         assert!(layout.top >= 20 && layout.bottom <= -5, "{layout:?}");
     }

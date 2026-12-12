@@ -30,7 +30,7 @@ use crate::{
         activity::{ColumnChart, Columns, Layer},
         widgets::RangeControl,
     },
-    components::icons::warning_icon,
+    components::{icons::warning_icon, log_insights::local_hhmm},
     format::relative,
     health::rpc_kind_text,
     node_state::NodeState,
@@ -62,6 +62,10 @@ const AT_MOST: &str = "8 at most";
 type Run = (NodeId, u64);
 /// A chart layer's label, colour class, pattern class and whether it goes below zero.
 type Style = (&'static str, &'static str, &'static str, bool);
+/// The compared nodes, and their charts of the history ([`history_charts`]).
+type Charts = (Signal<Vec<NodeState>>, Memo<Vec<Option<Columns>>>);
+/// How a card draws its nodes' charts from their columns, each named by a function.
+type Draw = fn(&[&[PeerColumn]], fn(SystemTime) -> String) -> Vec<Option<Columns>>;
 
 /// The page apart from its view and timers, so a native test can drive it.
 #[derive(Clone, Copy)]
@@ -438,15 +442,38 @@ fn share(charts: &mut [Option<Columns>]) {
     }
 }
 
-/// A column chart of `data` titled `title`, or [`COLLECTING`] without it.
-fn chart(data: Option<Columns>, title: &'static str, empty: &'static str) -> AnyView {
-    let Some(data) = data else {
-        return view! { <p class="muted">{COLLECTING}</p> }.into_any();
-    };
+/// The `compared` nodes with their charts of the page's history, as `charts` draws them:
+/// computed once for all of their [`chart`]s, which [`pick`] theirs.
+fn history_charts(page: PeersPage, compared: Signal<Vec<NodeState>>, charts: Draw) -> Charts {
+    let all = Memo::new(move |_| {
+        let nodes = compared.get();
+        page.history
+            .with(|history| charts(&held(history.as_ref(), &nodes), local_hhmm))
+    });
+    (compared, all)
+}
+
+/// The compared node `id`'s chart in `all`, which holds each compared node's in their order,
+/// once per `side` (Churn: inbound, then outbound), as a memo of its own.
+fn pick((compared, all): Charts, id: NodeId, side: usize) -> Memo<Option<Columns>> {
+    Memo::new(move |_| {
+        let nodes = compared.get();
+        let at = nodes.iter().position(|node| node.id() == id)?;
+        all.with(|all| all.get(at + side * nodes.len())?.clone())
+    })
+}
+
+/// A column chart titled `title` of `data`, or [`COLLECTING`] without it. Built once for a
+/// node, it follows the node's data, so its table, its picked column and the focus stay as the
+/// history comes in.
+fn chart(data: Memo<Option<Columns>>, title: &'static str, empty: &'static str) -> impl IntoView {
+    let columns = Memo::new(move |_| data.get().unwrap_or_default());
+    let collecting = || view! { <p class="muted">{COLLECTING}</p> };
     view! {
-        <ColumnChart data=Signal::stored(data) title axis="Time" unknown="Not recorded" empty />
+        <Show when=move || data.with(Option::is_some) fallback=collecting>
+            <ColumnChart data=columns title axis="Time" unknown="Not recorded" empty />
+        </Show>
     }
-    .into_any()
 }
 
 #[component]
@@ -870,6 +897,34 @@ mod tests {
                 (range, None),
             ];
             assert_eq!(calls.take(), asked);
+        });
+    }
+
+    /// A node's chart is built once and follows it by id, on either side, across a chip change
+    /// that moves the other nodes' charts.
+    #[test]
+    fn a_nodes_chart_follows_it_by_id_across_a_chip_change() {
+        Owner::new().with(|| {
+            let nodes = [running_node("zebra-a", 1), running_node("zebra-b", 1)];
+            let named = |name: &str| {
+                let names = vec![name.to_owned()];
+                Some(Columns {
+                    names,
+                    ..Columns::default()
+                })
+            };
+            let compared = RwSignal::new(nodes.to_vec());
+            let charts = ["a in", "b in", "a out", "b out"].map(named).to_vec();
+            let charts = RwSignal::new(charts);
+            let all: Charts = (compared.into(), Memo::new(move |_| charts.get()));
+            let (a_in, b_out) = (pick(all, id("zebra-a"), 0), pick(all, id("zebra-b"), 1));
+            let names = |data: Memo<Option<Columns>>| data.get_untracked().map(|data| data.names);
+            assert_eq!(names(a_in), Some(vec!["a in".to_owned()]));
+            assert_eq!(names(b_out), Some(vec!["b out".to_owned()]));
+            compared.set(vec![nodes[1]]);
+            charts.set(["b in", "b out"].map(named).to_vec());
+            assert_eq!(names(b_out), Some(vec!["b out".to_owned()]));
+            assert_eq!(names(a_in), None, "its chip is off");
         });
     }
 

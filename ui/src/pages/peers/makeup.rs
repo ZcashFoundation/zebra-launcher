@@ -7,11 +7,8 @@ use std::time::SystemTime;
 use launcher_types::peers::PeerColumn;
 use leptos::prelude::*;
 
-use super::{PeersPage, Style, chart, charts, gauges, held};
-use crate::{
-    charts::activity::Columns, components::log_insights::local_hhmm, format::thousands,
-    node_state::NodeState,
-};
+use super::{PeersPage, Style, chart, charts, gauges, history_charts, pick};
+use crate::{charts::activity::Columns, format::thousands, node_state::NodeState};
 
 /// The most entries a book holds, in zebrad and Zakura alike: where every bar ends.
 const CAP: u16 = 5_000;
@@ -65,16 +62,11 @@ pub(super) fn Makeup(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl 
         };
         compared.get().into_iter().map(bar).collect_view()
     };
-    // Drawn again when the history changes, not with each tick's gauges.
-    let over_time = move || {
-        let nodes = compared.get();
-        page.history.with(|history| {
-            let data = over_time(&held(history.as_ref(), &nodes), local_hhmm);
-            let title = "Address book entries by state over time";
-            let chart = |data| chart(data, title, "No entries");
-            let node = |(node, data)| view! { <div><h4>{name(node)}</h4> {chart(data)}</div> };
-            nodes.into_iter().zip(data).map(node).collect_view()
-        })
+    let all = history_charts(page, compared, over_time);
+    let title = "Address book entries by state over time";
+    let node = move |node: NodeState| {
+        let chart = chart(pick(all, node.id(), 0), title, "No entries");
+        view! { <div><h4>{name(node)}</h4> {chart}</div> }
     };
     view! {
         <section class="card peers-card">
@@ -83,7 +75,9 @@ pub(super) fn Makeup(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl 
             <p class="muted">"Address book entries by state, out of the 5,000 a book holds at most"</p>
             {bars}
             <h3>"Over time"</h3>
-            <div class="peers-multiples">{over_time}</div>
+            <div class="peers-multiples">
+                <For each=move || compared.get() key=NodeState::id children=node />
+            </div>
         </section>
     }
 }
