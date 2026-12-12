@@ -55,6 +55,14 @@ fn has_figures(source: SetSource, set: PeerSetKind) -> bool {
     !matches!(source, Waiting | NoBook) && !(state && matches!(source, Gossiped { .. }))
 }
 
+/// What Zeal left out of a node's list (`dropped N`), and whether it listed more than Zeal keeps.
+fn left_out(node: &NodePeers) -> Option<String> {
+    let dropped = (node.dropped > 0).then(|| format!("dropped {}", thousands(node.dropped.into())));
+    let truncated = node.truncated.then(|| "listed more than Zeal keeps".into());
+    let parts: Vec<String> = dropped.into_iter().chain(truncated).collect();
+    Some(parts.join(" · ")).filter(|text| !text.is_empty())
+}
+
 /// A node's group bars: its 10 largest groups, named by prefix in `labels` on the desktop and by
 /// rank without them, then the rest.
 fn groups(counts: &PeerCounts, labels: &[String]) -> Vec<(String, u32)> {
@@ -141,7 +149,7 @@ pub(super) fn Diversity(page: PeersPage) -> impl IntoView {
             let counts = &node.counts;
             let (ips, [kinds, agents]) = makeup(counts, agents.get(bit).map_or(&[], Vec::as_slice));
             view! {
-                <h3>{name(&node.node)}</h3>
+                <h3>{name(&node.node)}</h3>{left_out(node).map(|text| view! { <p class="muted">{text}</p> })}
                 <div class="peers-multiples">
                     <div><h4>"Largest groups"</h4>{list(groups(counts, labels), counts.total, shown, false)}</div>
                     <div><h4>"Implementations, by IP"</h4>{list(kinds, ips, shown, true)}
@@ -238,6 +246,30 @@ mod tests {
             PeerSetKind::Connected
         ));
         assert!(!has_figures(Waiting, all) && !has_figures(NoBook, all));
+    }
+
+    /// A node's list says how many entries Zeal dropped and whether it listed more than Zeal
+    /// keeps, and nothing when Zeal left nothing out.
+    #[test]
+    fn a_list_says_what_zeal_left_out() {
+        let node = |dropped, truncated| NodePeers {
+            node: launcher_types::NodeId::new("a").expect("a is a lowercase slug"),
+            source: Book { at: 1 },
+            dropped,
+            truncated,
+            counts: PeerCounts::default(),
+            connected: None,
+            book: None,
+            problem: None,
+        };
+        assert_eq!(left_out(&node(0, false)), None);
+        assert_eq!(
+            left_out(&node(1200, false)).as_deref(),
+            Some("dropped 1,200")
+        );
+        let both = left_out(&node(3, true));
+        let both_wanted = "dropped 3 · listed more than Zeal keeps";
+        assert_eq!(both.as_deref(), Some(both_wanted));
     }
 
     /// The groups are named by prefix where the report names them, by rank otherwise, and the

@@ -202,12 +202,14 @@ network's own port among the entries that are not inbound, the inbound share (â‰
 whose inbound counts are lower bounds; a dash for a gossiped set, which does not tell), its
 distinct groups, the largest group's entries and share, and the 3 largest groups' share.
 
-Then, per node, a bar for each of its 10 largest groups and one for the rest, each a share of
-its entries, labelled by prefix (a view without prefixes names them by rank), and two 100 %
-bars of its IPs with a user agent: by implementation (Zebra, Zakura, zcashd, other) and by agent
-(the 5 most common, then other, each shown to its first 64 characters). Both count each IP
-once. For a book every figure counts the entries in the state picked. The Table button shows
-the bars as tables.
+Then, per node, under its name, what Zeal left out of its list when it left anything out: the
+entries it dropped (`dropped N`: an unusable address, or a book's IP whose agent found no room)
+and "listed more than Zeal keeps". Then a bar for each of its 10 largest groups and one for
+the rest, each a share of its entries, labelled by prefix (a view without prefixes names them
+by rank), and two 100 % bars of its IPs with a user agent: by implementation (Zebra, Zakura,
+zcashd, other) and by agent (the 5 most common, then other, each shown to its first 64
+characters). Both count each IP once. For a book every figure counts the entries in the state
+picked. The Table button shows the bars as tables.
 
 ## What Zeal keeps
 
