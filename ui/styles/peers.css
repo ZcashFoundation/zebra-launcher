@@ -124,10 +124,11 @@
 }
 
 /* Small multiples: the nodes' charts over time, and a node's inbound and outbound churn, side
-   by side while the page is wide enough. */
+   by side while the page is wide enough; in a card narrower than 400px, one column as wide as
+   the card. */
 .peers-multiples {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
   gap: 4px 24px;
 }
 
