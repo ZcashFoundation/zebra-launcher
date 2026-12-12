@@ -1146,9 +1146,11 @@ connected, failed, and unknown while an entry has a state Zeal does not know) pi
 and the range control (4 h by default) the history. The page asks for the report and the history
 (`get_peer_history`) at once and every 60 s (`PEERS_EVERY`) while it is the shown tab in a
 visible window and a node runs, and again when the set, the range or the Running nodes change,
-but not for a chip. While a book is `Waiting` it asks again every 5 s, 6 times at most for one
-query. Under the controls, one line per node says where its set comes from and how old it is,
-or why there is none.
+but not for a chip. While a book is `Waiting` with no failure (a failed fetch is not tried
+again for 5 minutes) it asks again every 5 s, 6 times at most for one query. Under the
+controls, one line per node says where its set comes from and how old it is, or why there is
+none: waiting for its first list, or the failure that left it without one. "Reading peers:
+asked once a minute." shows until a node has a list or a failure.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
 summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing, near

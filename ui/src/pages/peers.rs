@@ -145,8 +145,8 @@ impl PeersPage {
             let lacking: Vec<Run> = wanted.2.iter().filter(lacks).cloned().collect();
             self.no_book.set(lacking);
         }
-        let mut sources = report.nodes.iter().map(|node| node.source);
-        let waiting = book && sources.any(|source| source == SetSource::Waiting);
+        // A failed fetch is not tried again before BOOK_EVERY, so only a book still to come is.
+        let waiting = book && report.nodes.iter().any(waits);
         self.report.set(Some(report));
         let quick = |retries: &mut u8| (*retries < RETRIES).then(|| *retries += 1).is_some();
         let again = waiting && self.retries.try_update_value(quick) == Some(true);
@@ -267,6 +267,18 @@ fn state_choices(
     STATES.into_iter().filter(shown).collect()
 }
 
+/// Whether the node waits for its first list, or its first book, with nothing failed: only then
+/// can asking again soon bring one.
+fn waits(peers: &NodePeers) -> bool {
+    peers.source == SetSource::Waiting && peers.problem.is_none()
+}
+
+/// Whether the page shows [`FIRST_SAMPLE`]: before the first report, and while every node of
+/// the report waits ([`waits`]).
+fn first_sample(report: Option<&PeersReport>) -> bool {
+    report.is_none_or(|report| report.nodes.iter().all(waits))
+}
+
 /// A node's set (§4.6): its source and age, or why it has none. `version` is its zebrad's.
 fn source_text(
     name: &str,
@@ -287,7 +299,10 @@ fn source_text(
             format!("{name} refuses verbose because its RPC has no authentication: {gossips}")
         }
         SetSource::Gossiped { .. } => format!("{name} ignores verbose: {gossips}"),
-        SetSource::Waiting => format!("{name}: waiting for its first list"),
+        SetSource::Waiting => match peers.problem {
+            Some(kind) => format!("{name}: its peers cannot be read: {}", rpc_kind_text(kind)),
+            None => format!("{name}: waiting for its first list"),
+        },
         SetSource::NoBook if kind == NodeKind::Zakura => {
             format!("{name}: Zakura has no getnodeaddresses")
         }
@@ -510,7 +525,7 @@ pub fn Peers() -> impl IntoView {
             network.get(),
         ))
     };
-    let first = move || page.report.with(Option::is_none).then_some(FIRST_SAMPLE);
+    let first = move || page.report.with(|report| first_sample(report.as_ref()));
     // The nodes whose chips are on, of the first MAX_COMPARED.
     let compared = Signal::derive(move || {
         let off = page.off.get();
@@ -533,7 +548,7 @@ pub fn Peers() -> impl IntoView {
                     {state_row}
                     <RangeControl value=page.range />
                 </div>
-                {move || first().map(|text| view! { <p class="muted">{text}</p> })}
+                {move || first().then(|| view! { <p class="muted">{FIRST_SAMPLE}</p> })}
                 <ul class="peers-sources">{notes}</ul>
                 <makeup::Makeup page compared />
                 <churn::Churn page compared />
@@ -700,6 +715,11 @@ mod tests {
             assert_eq!(ask(SetSource::Waiting), (None, None), "6 at most");
             page.retries.set_value(0);
             assert_eq!(ask(SetSource::Book { at: 90 }), (None, None), "listed");
+            let mut failed = node_peers("zebra-a", SetSource::Waiting);
+            failed.problem = Some(RpcProblemKind::TooLarge);
+            let failed = Ok(report(vec![failed], vec![]));
+            let asked = ready(page.ask(async |_| failed));
+            assert_eq!(asked, (None, None), "fetched again only after BOOK_EVERY");
             assert_eq!(RETRY_EVERY, Duration::from_secs(5));
 
             let fail = |text: &str| ready(page.ask(async |_| Err(ApiError(text.into()))));
@@ -932,10 +952,17 @@ mod tests {
             "Pick a second node on Testnet to compare"
         );
         assert_eq!(COLLECTING, "Collecting: one point a minute.");
+
+        // A node waits for its first list until one fails: the page then says what failed.
+        let waiting = node_peers("zebra-a", SetSource::Waiting);
+        let mut failed = waiting.clone();
+        failed.problem = Some(RpcProblemKind::Timeout);
         assert_eq!(
-            rpc_kind_text(RpcProblemKind::Timeout),
-            "no answer in time",
-            "a failing chip's"
+            source_text("Zebra", zebrad, "", &failed, now),
+            "Zebra: its peers cannot be read: no answer in time"
         );
+        assert!(first_sample(None) && first_sample(Some(&report(vec![waiting.clone()], vec![]))));
+        let one_failed = report(vec![waiting, failed], vec![]);
+        assert!(!first_sample(Some(&one_failed)));
     }
 }
