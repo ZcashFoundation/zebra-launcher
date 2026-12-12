@@ -784,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn answers_keep_usable_addresses_and_printable_agents() {
+    fn answers_keep_usable_addresses_printable_agents_and_known_states() {
         let wide = format!("{}\u{1F600}tail", "a".repeat(254));
         let (list, dropped) = validate(vec![
             peer("[2001:db8::1]:8233", false, "/Zebra\u{202E}:7.3.0\u{200B}/"),
@@ -806,37 +806,26 @@ mod tests {
         // The 4-byte character across byte 256 is one `?`, and the cut keeps 256 bytes.
         let cut = format!("{}?t", "a".repeat(254));
         assert_eq!(agents, [Some(cut.as_str()), Some("/Zebra?:7.3.0?/")]);
-    }
 
-    #[test]
-    fn a_poll_keeps_what_it_left_out_and_how_it_failed() {
-        let (out, _samples) = watch::channel(Samples::default());
-        let (_cmds, mut cmds) = mpsc::channel(1);
-        let node = NodeId::new("a").expect("a valid id");
-        let mut actor = actor(&out, &mut cmds, &node);
-        let polled = |answer| Polled {
-            node: node.clone(),
-            run: (1, 1),
-            answer,
+        // A connection state is one Zeal knows, whatever its case, or `other`.
+        let stated = |host: u8, state: &str| -> Peer {
+            let addr = format!("192.0.2.{host}:8233");
+            serde_json::from_value(json!({ "addr": addr, "connection_state": state }))
+                .expect("a getpeerinfo entry")
         };
-        let items = vec![
-            peer("192.0.2.1:8233", true, ""),
-            peer("192.0.2.2:0", true, ""),
-        ];
-        let list = Bounded {
-            items,
-            truncated: true,
-        };
-        actor.take(polled(Some(Ok(list))));
-        actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
-        let found = |actor: &Actor| {
-            let peers = &actor.nodes[&node].2;
-            (peers.dropped, peers.truncated, peers.problem)
-        };
-        assert_eq!(found(&actor), (1, true, Some(RpcProblemKind::Timeout)));
-        // A poll that panicked counts as an answer Zeal could not read.
-        actor.take(polled(None));
-        assert_eq!(found(&actor).2, Some(RpcProblemKind::Invalid));
+        let long = "\u{202E}connected".repeat(100_000);
+        let (list, _) = validate(vec![
+            stated(1, "Responded"),
+            stated(2, "connecting"),
+            stated(3, &long),
+            stated(4, ""),
+        ]);
+        let states: Vec<Option<&str>> =
+            list.iter().map(|(_, peer)| peer.state.as_deref()).collect();
+        assert_eq!(
+            states,
+            [Some("responded"), Some("connecting"), Some("other"), None]
+        );
     }
 
     /// The address whose book entry makes the book read panic, quoting it and its agent.
@@ -855,6 +844,7 @@ mod tests {
     /// No peer address or agent reaches the log: a poll whose decode panics with one in its
     /// message, and a book read that panics so, are caught before the panic hook logs them,
     /// and a list, a book, failed calls and those panics are logged with fixed texts and kinds.
+    /// The run keeps what a poll left out and how one failed, a panic as an unreadable answer.
     #[tokio::test]
     async fn no_peer_address_or_agent_reaches_the_log() {
         panics::install_hook();
@@ -877,13 +867,19 @@ mod tests {
         ];
         actor.take(polled(Some(Ok(Bounded {
             items,
-            truncated: false,
+            truncated: true,
         }))));
-        actor.take(polled(Some(Err(RpcProblemKind::Invalid))));
+        actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
+        let kept = |actor: &Actor| {
+            let peers = &actor.nodes[&node].2;
+            (peers.dropped, peers.truncated, peers.problem)
+        };
+        assert_eq!(kept(&actor), (1, true, Some(RpcProblemKind::Timeout)));
         let decode = async { panic!("invalid type at 198.51.100.9:8233, agent {agent}") };
         let answer = expected(decode).await;
         assert!(answer.is_none(), "the panic is caught");
         actor.take(polled(answer));
+        assert_eq!(kept(&actor).2, Some(RpcProblemKind::Invalid));
 
         // A book; then the actor fetches a body whose decode error quotes an address and an
         // agent; then a book read that panics.
@@ -1061,28 +1057,6 @@ mod tests {
             run(&actor, "c"),
             (true, false),
             "not fetched for another network"
-        );
-    }
-
-    #[test]
-    fn a_connection_state_is_a_known_one_or_other() {
-        let peer = |host: u8, state: &str| -> Peer {
-            let addr = format!("192.0.2.{host}:8233");
-            serde_json::from_value(json!({ "addr": addr, "connection_state": state }))
-                .expect("a getpeerinfo entry")
-        };
-        let long = "\u{202E}connected".repeat(100_000);
-        let (list, _) = validate(vec![
-            peer(1, "Responded"),
-            peer(2, "connecting"),
-            peer(3, &long),
-            peer(4, ""),
-        ]);
-        let states: Vec<Option<&str>> =
-            list.iter().map(|(_, peer)| peer.state.as_deref()).collect();
-        assert_eq!(
-            states,
-            [Some("responded"), Some("connecting"), Some("other"), None]
         );
     }
 
