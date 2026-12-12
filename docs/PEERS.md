@@ -37,8 +37,8 @@ outline a column after a gap or a fallen counter rather than draw it as zero.
 | Address book: `getnodeaddresses`, while a book view asks | the full book by state, or the gossiped set | none | none |
 
 **The background poll.** PeerWatch asks every Running node for its connected peers with
-`getpeerinfo` once a minute (`PEERS_EVERY`), on the desktop and in headless, each node at its
-own second of the minute. With it the budget is ≤17 requests a minute while a node syncs and
+`getpeerinfo` once a minute (`PEERS_EVERY`), whether the Peers tab is shown or not, each node at
+its own second of the minute. With it the budget is ≤17 requests a minute while a node syncs and
 ≤12 once synced, for every node, the one on screen included
 ([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)): the Dashboard's peer table reads
 PeerWatch's latest list, so its ping and last-seen values can be a minute old. Makeup's gauges
@@ -54,8 +54,8 @@ or is removed counts no departures.
 ## Address books
 
 Only the desktop reads address books, while it shows a book view, with `getnodeaddresses`,
-which Zebra PR #12847 adds (no release has it yet). Headless never reads one, and the planned
-website will not either.
+which Zebra PR #12847 adds (no release has it yet). The planned headless mode and website will
+not read one.
 
 - **When.** Each book report starts a fetch for every compared node whose last one is 5 minutes
   old (`BOOK_EVERY`), one at a time, and answers at once with the books Zeal holds; a node with
