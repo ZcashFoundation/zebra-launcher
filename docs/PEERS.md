@@ -135,16 +135,24 @@ have cookie authentication, a managed key that config edits cannot turn off.
 
 ## What Zeal keeps
 
-- **Memory only.** Peer IPs and user agents stay in PeerWatch's memory: each node's latest list
-  until its run ends, and on the desktop its latest book, which also goes 10 minutes after a book
-  view last asked (`BOOK_KEEP`). A book never enters PeerWatch's published samples.
-- **No disk.** No IP or agent is written to disk. History rows store counts only: each node's
+These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `getnodeaddresses`.
+
+- **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends,
+  and on the desktop its latest book, which also goes 10 minutes after a book view last asked
+  (`BOOK_KEEP`). A book never enters PeerWatch's published samples.
+- **No disk.** Zeal writes none of them to disk. History rows store counts only: each node's
   joins and departures as lifetime counters, and its gauges by state, on the minute rows (kept
   31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).
 - **No logs.** Errors are logged by kind only, a panic in the code that reads an answer logs no
   message, and the types that hold an IP or an agent print neither in their `Debug` output.
 - **Counts only for the website.** PeerWatch publishes numbers to the rest of Zeal, and the
   planned website will serve those alone: no IP, group prefix, agent or book.
+
+A node's own output is another matter. zebrad logs peer addresses at its default level, for
+example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`
+and puts its last 200 lines in **Copy diagnostics**
+([TROUBLESHOOTING.md](TROUBLESHOOTING.md)); the node's peer cache file, in its data directory,
+lists addresses too. Read a diagnostics text before you post it in public.
 
 Answers are untrusted: bodies are capped (1 MiB, or 4 MiB for a book) and so are lists (1,000
 peers, 5,000 book entries); unusable addresses are dropped; agents are mapped to printable ASCII
