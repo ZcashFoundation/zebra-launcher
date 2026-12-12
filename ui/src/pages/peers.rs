@@ -76,8 +76,9 @@ struct PeersPage {
     history: RwSignal<Option<PeerHistory>>,
     /// The runs a book report found without `getnodeaddresses`.
     no_book: RwSignal<Vec<Run>>,
-    /// The quick asks made for the wanted query.
-    retries: StoredValue<u8>,
+    /// The wanted query's number, which each new query counts up, and the quick asks made for
+    /// it: those of an earlier query stop.
+    quick: StoredValue<(u32, u8)>,
     /// The last ask for the report, and for the history, failed: only the first failure of a
     /// streak goes to the banner.
     failing: StoredValue<[bool; 2]>,
@@ -114,26 +115,31 @@ impl PeersPage {
             report: RwSignal::new(None),
             history: RwSignal::new(None),
             no_book: RwSignal::new(Vec::new()),
-            retries: StoredValue::new(0),
+            quick: StoredValue::new((0, 0)),
             failing: StoredValue::new([false; 2]),
         }
     }
 
-    /// Asks for the wanted report with `call` and keeps it while still wanted. Returns when to
-    /// ask again early ([`RETRY_EVERY`] while a book is `Waiting`) and the banner's text.
+    /// Asks for the wanted report with `call` and keeps it while still wanted, if `query` is
+    /// still the wanted query's number. Returns when to ask again early ([`RETRY_EVERY`] while
+    /// a book is `Waiting`) and the banner's text.
     async fn ask(
         self,
+        query: u32,
         call: impl AsyncFnOnce(PeersQuery) -> ApiResult<PeersReport>,
     ) -> (Option<Duration>, Option<String>) {
-        // A page that went (it is mounted only while shown) asks nothing.
-        let Some(wanted) = self.wanted.try_get_untracked().flatten() else {
+        // An earlier query's quick ask, or one of a page that went (it is mounted only while
+        // shown), asks nothing.
+        let current = move || self.quick.try_with_value(|quick| quick.0) == Some(query);
+        let wanted = self.wanted.try_get_untracked().flatten();
+        let Some(wanted) = wanted.filter(|_| current()) else {
             return (None, None);
         };
         let report = match self.failed(0, call(wanted.0).await) {
             Ok(report) => report,
             Err(text) => return (None, text.map(|text| format!("Reading the peers: {text}"))),
         };
-        if self.wanted.try_get_untracked().flatten() != Some(wanted.clone()) {
+        if !current() || self.wanted.try_get_untracked().flatten() != Some(wanted.clone()) {
             return (None, None);
         }
         let book = wanted.0.set != PeerSetKind::Connected;
@@ -148,8 +154,8 @@ impl PeersPage {
         // A failed fetch is not tried again before BOOK_EVERY, so only a book still to come is.
         let waiting = book && report.nodes.iter().any(waits);
         self.report.set(Some(report));
-        let quick = |retries: &mut u8| (*retries < RETRIES).then(|| *retries += 1).is_some();
-        let again = waiting && self.retries.try_update_value(quick) == Some(true);
+        let quick = |(_, made): &mut (u32, u8)| (*made < RETRIES).then(|| *made += 1).is_some();
+        let again = waiting && self.quick.try_update_value(quick) == Some(true);
         (again.then_some(RETRY_EVERY), None)
     }
 
@@ -190,8 +196,8 @@ impl PeersPage {
 
     /// Asks at once and every [`PEERS_EVERY`] while wanted, and early while a book waits.
     fn ask_while_wanted(self, banner: RwSignal<Option<String>>) {
-        let both = move |follow| {
-            self.ask_report(banner);
+        let both = move |follow, query| {
+            self.ask_report(banner, query);
             spawn_local(async move {
                 let call = async |network, range, since| {
                     api::get_peer_history(network, range, since).await
@@ -202,10 +208,12 @@ impl PeersPage {
             });
         };
         let first = move |_: &_| {
-            self.retries.set_value(0);
-            both(false);
+            let next = |quick: &mut (u32, u8)| *quick = (quick.0.wrapping_add(1), 0);
+            self.quick.update_value(next);
+            both(false, self.quick.get_value().0);
         };
-        ask_while(self.wanted, PEERS_EVERY, first, move |_: &_| both(true));
+        let again = move |_: &_| both(true, self.quick.get_value().0);
+        ask_while(self.wanted, PEERS_EVERY, first, again);
     }
 
     /// The report's set of the node `id`, if it has one.
@@ -215,14 +223,16 @@ impl PeersPage {
         nodes.find(|node| node.node == *id).cloned()
     }
 
-    fn ask_report(self, banner: RwSignal<Option<String>>) {
+    /// Asks for the report of the query numbered `query`, and again early while it says to.
+    fn ask_report(self, banner: RwSignal<Option<String>>, query: u32) {
         spawn_local(async move {
-            let (again, text) = self.ask(async |query| api::get_peers(query).await).await;
+            let call = async |wanted| api::get_peers(wanted).await;
+            let (again, text) = self.ask(query, call).await;
             if text.is_some() {
                 banner.set(text);
             }
             if let Some(delay) = again {
-                set_timeout(move || self.ask_report(banner), delay);
+                set_timeout(move || self.ask_report(banner, query), delay);
             }
         });
     }
@@ -561,7 +571,7 @@ pub fn Peers() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::VecDeque,
         future::Future,
         pin::pin,
@@ -700,29 +710,37 @@ mod tests {
     }
 
     /// §4.6: after a book report with a node still `Waiting`, the page asks again in 5 s, 6
-    /// times at most for one query; a connected report or a listed book is not asked early.
+    /// times at most for one query; a connected report or a listed book is not asked early, and
+    /// a new query stops the quick asks of the one before.
     #[test]
     fn a_waiting_book_is_asked_again_6_times_5_s_apart() {
         Owner::new().with(|| {
             let (page, ..) = page(vec![running_node("zebra-a", 1)]);
             let answer = |source| Ok(report(vec![node_peers("zebra-a", source)], vec![]));
-            let ask = |source| ready(page.ask(async |_| answer(source)));
-            assert_eq!(ask(SetSource::Waiting), (None, None), "connected peers");
+            let ask = |query, source| ready(page.ask(query, async |_| answer(source)));
+            assert_eq!(ask(0, SetSource::Waiting), (None, None), "connected peers");
             page.set.set(PeerSetKind::Book { state: None });
             for _ in 0..6 {
-                assert_eq!(ask(SetSource::Waiting), (Some(RETRY_EVERY), None));
+                assert_eq!(ask(0, SetSource::Waiting), (Some(RETRY_EVERY), None));
             }
-            assert_eq!(ask(SetSource::Waiting), (None, None), "6 at most");
-            page.retries.set_value(0);
-            assert_eq!(ask(SetSource::Book { at: 90 }), (None, None), "listed");
+            assert_eq!(ask(0, SetSource::Waiting), (None, None), "6 at most");
+            page.quick.set_value((1, 0));
+            let asked = Cell::new(false);
+            let stale = ready(page.ask(0, async |_| {
+                asked.set(true);
+                answer(SetSource::Waiting)
+            }));
+            assert_eq!((stale, asked.get()), ((None, None), false), "query 0's");
+            assert_eq!(page.quick.get_value(), (1, 0), "query 1 keeps its 6");
+            assert_eq!(ask(1, SetSource::Book { at: 90 }), (None, None), "listed");
             let mut failed = node_peers("zebra-a", SetSource::Waiting);
             failed.problem = Some(RpcProblemKind::TooLarge);
             let failed = Ok(report(vec![failed], vec![]));
-            let asked = ready(page.ask(async |_| failed));
+            let asked = ready(page.ask(1, async |_| failed));
             assert_eq!(asked, (None, None), "fetched again only after BOOK_EVERY");
             assert_eq!(RETRY_EVERY, Duration::from_secs(5));
 
-            let fail = |text: &str| ready(page.ask(async |_| Err(ApiError(text.into()))));
+            let fail = |text: &str| ready(page.ask(1, async |_| Err(ApiError(text.into()))));
             assert_eq!(
                 fail("refused").1.as_deref(),
                 Some("Reading the peers: refused")
@@ -763,7 +781,7 @@ mod tests {
                 ],
                 vec![],
             );
-            ready(page.ask(async |_| Ok(found)));
+            ready(page.ask(0, async |_| Ok(found)));
             assert_eq!(page.no_book.get_untracked(), [(id("zakura-b"), 4)]);
             assert_eq!(refused(), None, "zebra-a has it");
             page.off.set(vec![id("zebra-a")]);
