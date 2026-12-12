@@ -564,12 +564,10 @@ pub fn Peers() -> impl IntoView {
             let stats = node.stats.read();
             let version = stats.as_ref().map_or("", |stats| &stats.zebrad_version);
             let set = page.peers(&node.id());
-            notes.extend(set.map(|peers| source_text(&name, kind, version, &peers, now)));
+            let note = set.map(|peers| source_text(&name, kind, version, &peers, now));
+            notes.extend(note.map(|note| view! { <li>{note}</li> }));
         }
         notes
-            .into_iter()
-            .map(|note| view! { <li>{note}</li> })
-            .collect_view()
     };
     let first = move || page.report.with(|report| first_sample(report.as_ref()));
     // The nodes whose chips are on, of the first MAX_COMPARED.
