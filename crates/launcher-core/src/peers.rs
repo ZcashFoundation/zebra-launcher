@@ -640,11 +640,12 @@ impl RunPeers {
         }
     }
 
-    /// Drops the book once no view asked for it during [`BOOK_KEEP`].
+    /// Drops the book, and a failure that came before, once no view asked for it during
+    /// [`BOOK_KEEP`].
     fn keep_book(&mut self, now: Instant) {
         let kept = |asked| now.saturating_duration_since(asked) < BOOK_KEEP;
         if !self.book_asked.is_some_and(kept) {
-            (self.book, self.book_asked) = (None, None);
+            (self.book, self.book_asked, self.book_problem) = (None, None, None);
         }
     }
 
@@ -1216,10 +1217,13 @@ mod tests {
 
         let entry = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "failed"});
         run.took_book(book_answer(&[entry]), 0);
+        run.took_book(Err(RpcProblemKind::Timeout), 0);
         let asked = start + BOOK_EVERY / 2;
         run.keep_book(asked + BOOK_KEEP - Duration::from_secs(1));
         assert!(run.book.is_some(), "asked within BOOK_KEEP");
+        // The failure goes with the book, so a view that comes back waits for a new fetch
+        // without an old warning.
         run.keep_book(asked + BOOK_KEEP);
-        assert!(run.book.is_none() && run.book_asked.is_none());
+        assert!(run.book.is_none() && run.book_asked.is_none() && run.book_problem.is_none());
     }
 }
