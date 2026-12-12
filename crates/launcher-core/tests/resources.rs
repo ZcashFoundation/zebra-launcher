@@ -3,7 +3,8 @@
 //!
 //! On Unix a reaped child's CPU reaches its parent's rollup; on Windows the job keeps the CPU of
 //! every process ever in it, and members have no parent links. Every wait is bounded, so a hang
-//! fails fast instead of stalling the test run.
+//! fails fast instead of stalling the test run. Also the volume read of a data folder whose
+//! chain is linked to another folder.
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
@@ -12,6 +13,7 @@ use std::time::Duration;
 #[cfg(windows)]
 use launcher_core::pidfile;
 use launcher_core::{
+    firstrun,
     resources::{self, ResourceSampler, platform_reader},
     supervisor::{self, SupervisorHandle},
 };
@@ -381,4 +383,33 @@ async fn the_job_closes_when_the_run_is_finalized() {
     .await;
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     live.stop().await;
+}
+
+/// A node whose `state` is a link to a folder on another disk: the volume read for its chain,
+/// `<data folder>/state/state` measured within the data folder as the machine sampler does,
+/// names the volume the link leads to and gives that volume's size, not the data folder's
+/// name with the other disk's numbers (on Windows, GetVolumePathNameW does not follow the link
+/// that GetDiskFreeSpaceExW follows). The link crosses volumes where the temp folder and the
+/// build folder are on different disks (a Windows runner's `C:` and `D:`, a tmpfs `/tmp`);
+/// elsewhere it stays on one.
+#[test]
+fn a_chain_linked_to_another_disk_is_read_on_that_disk() {
+    let data = tempfile::tempdir().expect("the data folder");
+    let other = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("the other disk");
+    let link = data.path().join("state");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(other.path(), &link).expect("the link");
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_dir(other.path(), &link) {
+        // A symbolic link needs Developer Mode or an administrator's rights.
+        eprintln!("skipped: cannot create a symbolic link: {err}");
+        return;
+    }
+    let read = firstrun::volume_within(&link.join("state"), data.path()).expect("the chain's");
+    let target = firstrun::volume(other.path()).expect("the other disk's volume");
+    assert_eq!(
+        (read.key.as_str(), read.label.as_str(), read.total),
+        (target.key.as_str(), target.label.as_str(), target.total),
+        "{read:?} {target:?}"
+    );
 }

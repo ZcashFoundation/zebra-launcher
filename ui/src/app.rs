@@ -4,8 +4,8 @@
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo, Settings, Theme,
-    UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
+    ApplyError, ApplyOutcome, LogLine, MAX_NODES, MachineResources, Network, NodeId, NodeInfo,
+    Settings, Theme, UpdateHealthFailure, UpdateInfo, UpdateState, herd::HerdView,
 };
 use leptos::{ev, prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
@@ -24,7 +24,9 @@ use crate::{
     health::{machine_history, memory_carrier},
     insights::{
         RunEvent,
-        events::{config_outcome_event, config_replaced_event, update_events},
+        events::{
+            config_failure_event, config_outcome_event, config_replaced_event, update_events,
+        },
     },
     machine_history::MachineHistory,
     node_state::{self, NodeState},
@@ -283,10 +285,12 @@ impl AppState {
         self.selected.get()
     }
 
-    /// The node with `id`, untracked.
+    /// The node with `id`, untracked ([`event_target`]).
     pub fn find(&self, id: &NodeId) -> Option<NodeState> {
-        self.nodes
-            .with_untracked(|nodes| nodes.iter().copied().find(|node| node.id() == *id))
+        let loaded = self.nodes_loaded.get_untracked();
+        self.nodes.with_untracked(|nodes| {
+            event_target(loaded, nodes.iter().map(NodeState::id), id).map(|index| nodes[index])
+        })
     }
 
     /// Whether the backend runs several nodes, tracked: the sidebar then replaces the tab bar.
@@ -392,6 +396,13 @@ impl AppState {
         node.record_event(config_outcome_event(outcome, clock::now()));
     }
 
+    /// A save of `node`'s config failed where the Configure page did not show it (another node
+    /// was shown when the failure arrived): the failure joins its timeline instead, so it is
+    /// not lost.
+    pub fn record_config_failure(&self, node: NodeState, error: &ApplyError) {
+        node.record_event(config_failure_event(error, clock::now()));
+    }
+
     /// Brings the node list in line with the backend's `list`. A node keeps its state (its
     /// histories, log and analysis) by id; a node whose id the first run changed keeps it by
     /// its place in the list; a new node gets a fresh state, its snapshots and its log; a node
@@ -479,6 +490,18 @@ impl AppState {
                 .with(|info| info.as_ref().and_then(|info| info.health_failure.clone()))
         })
     }
+}
+
+/// Which of the nodes with `ids` is the one with `id`: none before the backend's list arrived
+/// (`loaded`). Until then the only node is the placeholder, whose id is a guess
+/// (`zebrad-mainnet`) that another node may carry; the first list hands the placeholder to
+/// the first node whatever its id, so an event kept in it would show under another node. A
+/// node's snapshots are read after the list, so what is dropped here is covered.
+fn event_target(loaded: bool, mut ids: impl Iterator<Item = NodeId>, id: &NodeId) -> Option<usize> {
+    if !loaded {
+        return None;
+    }
+    ids.position(|known| known == *id)
 }
 
 /// For each node of the backend's list (`new`, its ids in order), the index in `current` of
@@ -1180,6 +1203,22 @@ mod tests {
             ),
             [Some(0)]
         );
+    }
+
+    #[test]
+    fn an_event_before_the_node_list_goes_nowhere() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let (main, test) = (id("zebrad-mainnet"), id("zebrad-testnet"));
+        // The placeholder carries the id `zebrad-mainnet`, but the first node may be
+        // `zebrad-testnet` and the Mainnet node another: its events must not fill the
+        // placeholder, which the first list hands to the first node.
+        assert_eq!(event_target(false, [main.clone()].into_iter(), &main), None);
+        // Once the list arrived, an event goes to the node with its id.
+        assert_eq!(
+            event_target(true, [test.clone(), main.clone()].into_iter(), &main),
+            Some(1)
+        );
+        assert_eq!(event_target(true, [test].into_iter(), &main), None);
     }
 
     #[test]

@@ -43,6 +43,19 @@ fn local_hhmmss(time: SystemTime) -> String {
     hhmmss(time, tz_offset_min_at(time))
 }
 
+/// What identifies a Recent problems row: its pattern, and everything the row reads once when
+/// it is built (the level, the target, the first time), so another node's problem with the
+/// same pattern, or a WARN pattern that came back as an ERROR, gets a row of its own. The
+/// rest (sample, count, last time) the row reads through its own copy as later lines arrive.
+pub fn problem_row_key(problem: &Problem) -> (String, ProblemLevel, Option<String>, SystemTime) {
+    (
+        problem.pattern.clone(),
+        problem.level,
+        problem.target.clone(),
+        problem.first,
+    )
+}
+
 /// The Recent problems head: `last hour: 3 WARN, 1 ERROR` (ERROR counts stderr lines too, as
 /// the minute buckets do), or `None` for a quiet hour.
 pub fn problem_counts_text(warn: u32, error: u32) -> Option<String> {
@@ -504,7 +517,7 @@ pub fn RecentProblems(
                 }
             >
                 <ul class="insight-problem-list insight-scroll">
-                    <For each=move || problems.get() key=|problem| problem.pattern.clone() children=row />
+                    <For each=move || problems.get() key=problem_row_key children=row />
                 </ul>
             </Show>
             {on_show_all.map(|on_show_all| view! {
@@ -621,7 +634,7 @@ pub fn StartupTimeline() -> impl IntoView {
         state
             .node()
             .insights
-            .with(|insights| insights.runs().len().saturating_sub(1))
+            .with(|insights| insights.earlier_runs())
     });
 
     let body = move |run: Run| {
@@ -715,6 +728,48 @@ mod tests {
             problem_counts_text(3, 1),
             Some("last hour: 3 WARN, 1 ERROR".into())
         );
+    }
+
+    #[test]
+    fn a_problem_row_is_built_afresh_for_another_nodes_problem_or_a_new_level() {
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let on_a = Problem {
+            level: ProblemLevel::Warn,
+            target: Some("zebra_network::peer_set".into()),
+            pattern: "peer connection failed: N".into(),
+            sample: "peer connection failed: 3".into(),
+            count: 40,
+            run_count: 40,
+            first: at(0),
+            run_first: at(0),
+            last: at(10_800),
+            last_seq: 900,
+        };
+        // Node B logged the same pattern for the first time 2 min ago: its row must not keep
+        // A's "First seen 3 h ago".
+        let on_b = Problem {
+            first: at(10_680),
+            run_first: at(10_680),
+            count: 2,
+            ..on_a.clone()
+        };
+        assert_ne!(problem_row_key(&on_a), problem_row_key(&on_b));
+        // The same pattern came back as an ERROR: the row must not keep its WARN label.
+        let as_error = Problem {
+            level: ProblemLevel::Error,
+            ..on_a.clone()
+        };
+        assert_ne!(problem_row_key(&on_a), problem_row_key(&as_error));
+        // A later line of the same problem keeps the row: it reads the count and the sample
+        // through its own copy.
+        let later = Problem {
+            count: 41,
+            sample: "peer connection failed: 4".into(),
+            last: at(10_805),
+            last_seq: 901,
+            ..on_a.clone()
+        };
+        assert_eq!(problem_row_key(&on_a), problem_row_key(&later));
     }
 
     #[test]

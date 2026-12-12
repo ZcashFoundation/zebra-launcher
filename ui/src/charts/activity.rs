@@ -3,7 +3,7 @@
 //! [`crate::components::log_insights::LogActivityChart`]. Pure Rust, tested natively.
 
 use crate::{
-    charts::{nice_ticks, tick_labels},
+    charts::{tick_labels, whole_ticks},
     insights::{ACTIVITY_MINUTES, MinuteBucket},
 };
 
@@ -122,7 +122,7 @@ impl Geometry {
 /// line charts would draw for it.
 pub fn geometry(buckets: &[MinuteBucket]) -> Geometry {
     let max = buckets.iter().map(MinuteBucket::total).max().unwrap_or(0);
-    let values = nice_ticks(0.0, f64::from(max), 3);
+    let values = whole_ticks(0.0, f64::from(max));
     let ticks: Vec<(u32, String)> = values
         .iter()
         .zip(tick_labels(&values))
@@ -293,6 +293,11 @@ mod tests {
             .map(|(_, label)| label.as_str())
             .collect();
         assert_eq!(labels, ["10K", "20K", "30K"]);
+        // One line in the busiest minute: one gridline at 1, not a 0.5 one that rounds to 1
+        // too.
+        let quiet = geometry(&[bucket(0, 1, 0, 0, 0)]);
+        assert_eq!(quiet.ticks, [(1, "1".to_owned())]);
+        assert_eq!(quiet.top, 1);
     }
 
     #[test]

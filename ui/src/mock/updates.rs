@@ -3,7 +3,9 @@
 
 use std::{sync::atomic::Ordering, time::Duration};
 
-use launcher_types::{RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState};
+use launcher_types::{
+    NodeId, RecoveryAction, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState, UpdateStep,
+};
 use leptos::prelude::*;
 
 use crate::clock;
@@ -99,6 +101,7 @@ fn available() -> UpdateState {
 
 fn check_error() -> UpdateState {
     UpdateState::Error {
+        step: UpdateStep::Check,
         message: "(mock) could not fetch latest.json: error sending request for url \
                   (https://github.com/ZcashFoundation/zebra-launcher/releases/latest/download/latest.json)"
             .into(),
@@ -118,6 +121,8 @@ pub(super) fn health_failure() -> UpdateHealthFailure {
             RecoveryAction::OpenReleasesPage,
         ],
         releases_url: MOCK_RELEASES_URL.into(),
+        // The mock's first node.
+        node: Some(NodeId::new("zebrad-mainnet").expect("a valid id")),
     }
 }
 

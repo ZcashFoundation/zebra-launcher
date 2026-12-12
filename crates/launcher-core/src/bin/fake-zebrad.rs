@@ -14,6 +14,7 @@
 //! |---|---|
 //! | `ok` (default) | starts, logs a heartbeat, shuts down cleanly on request |
 //! | `crash` | exits with code 2 right after start-up |
+//! | `stop-at-height` | exits with code 0 right after start-up, as zebrad does on its own at `state.debug_stop_at_height` |
 //! | `crash-on-stop` | like `ok`, but a shutdown request ends with exit code 3 |
 //! | `config-error` | prints zebrad's config error to stderr and exits 1 |
 //! | `eos-warn` | like `ok`, plus the end-of-support warning on every heartbeat |
@@ -27,6 +28,10 @@
 //!
 //! `FAKE_ZEBRAD_STARTUP_DELAY_MS` delays the lines after `Starting zebrad`, and
 //! `FAKE_ZEBRAD_HEARTBEAT_MS` sets the heartbeat interval (default 500 ms).
+//! `FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS` makes the fake wait that long before it
+//! prints anything or handles shutdown requests: zebrad handles signals only
+//! once its runtime runs, just after `Starting zebrad`, so a `SIGTERM` before
+//! that ends it with the signal's default action.
 //! `FAKE_ZEBRAD_LINGER_MS` makes the fake leave a grandchild behind when it
 //! exits (except by a panic) that inherits stdout and stderr and lives that
 //! long, the way a zebrad subprocess could keep the pipes open: the
@@ -203,6 +208,8 @@ fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    // No handler is installed yet: a SIGTERM now takes its default action.
+    std::thread::sleep(env_millis("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS", 0));
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -245,8 +252,10 @@ async fn run(
     heartbeat: Duration,
     shutdown_on_stdin_close: bool,
 ) -> ExitCode {
-    // Like zebrad, handle shutdown requests from the very start, so a stop
-    // during start-up takes the graceful `zebrad::signal` path.
+    // Handle shutdown requests from the very start, so a stop during start-up
+    // takes the graceful `zebrad::signal` path. zebrad itself handles them
+    // only from just after `Starting zebrad`; `FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS`
+    // plays the time before.
     let mut shutdown = shutdown_requests(shutdown_on_stdin_close);
     log(
         "INFO",
@@ -413,6 +422,21 @@ async fn run(
         "crash" => {
             eprintln!("fake-zebrad: simulated crash");
             return ExitCode::from(2);
+        }
+        "stop-at-height" => {
+            log(
+                "INFO",
+                None,
+                "zebra_state::service::finalized_state",
+                "stopping at configured height, flushing database to disk height=Height(1000)",
+            );
+            log(
+                "INFO",
+                None,
+                "zebra_state::service::finalized_state",
+                "exiting Zebra",
+            );
+            return ExitCode::SUCCESS;
         }
         "eos-halt" => panic_and_abort(
             "zebrad/src/components/sync/end_of_support.rs:91:9",

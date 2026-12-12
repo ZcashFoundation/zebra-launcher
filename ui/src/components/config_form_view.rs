@@ -11,8 +11,8 @@ use crate::{
     components::tooltip::Help,
     config_editor::ConfigEditor,
     config_form::{
-        Control, FIELDS, Field, FieldId, FormState, Kind, SECTIONS, Section, display_default,
-        fields_of, matches_filter, normalize,
+        Control, FIELDS, Field, FieldId, FormState, Kind, SECTIONS, Section, default_in,
+        display_default, display_default_value, fields_of, matches_filter, normalize,
     },
 };
 
@@ -58,9 +58,13 @@ fn custom_path(raw: Option<&str>) -> String {
         .to_owned()
 }
 
-/// The "Default:" line under a control; a list's entries go on one line, comma-separated.
-fn default_text(field: &Field) -> String {
-    format!("Default: {}", display_default(field).replace('\n', ", "))
+/// The "Default:" line under a control of `kind` whose default is `default`; a list's entries
+/// go on one line, comma-separated.
+fn default_text(kind: Kind, default: Option<&str>) -> String {
+    format!(
+        "Default: {}",
+        display_default_value(kind, default).replace('\n', ", ")
+    )
 }
 
 /// The rows of a list textarea: one per entry plus a spare one, between 3 and 6.
@@ -182,7 +186,7 @@ pub fn ZebradConfigForm(editor: ConfigEditor) -> impl IntoView {
                 }
             })
     };
-    let disabled = move || editor.saving.get() || editor.parsed.with(Result::is_err);
+    let disabled = move || editor.saving() || editor.parsed.with(Result::is_err);
     let sections = SECTIONS
         .iter()
         .map(|section| section_view(section, editor, shown, closed))
@@ -298,6 +302,9 @@ fn field_row(
             .with(|current| current.get(id).map(str::to_owned) != in_file.get()),
     });
     let error = Signal::derive(move || editor.errors.with(|errors| errors.get(&id).cloned()));
+    // The rows stay for the page's lifetime, through node switches: the default follows the
+    // draft's network.
+    let default = Signal::derive(move || editor.current.with(|current| default_in(field, current)));
     let set = move |text: Option<String>| editor.set_field(id, text);
     let user = matches!(field.control, Control::User);
     let control = match field.control {
@@ -305,7 +312,12 @@ fn field_row(
             field,
             input_id.clone(),
             hint_id,
-            Values { raw, value, error },
+            Values {
+                raw,
+                value,
+                error,
+                default,
+            },
             set,
         )
         .into_any(),
@@ -392,8 +404,9 @@ impl TextAttrs {
     };
 }
 
-/// The attributes of a text kind's input ([`TextAttrs::NONE`] for a kind with another control).
-fn text_attrs(field: &Field) -> TextAttrs {
+/// The attributes of a text kind's input ([`TextAttrs::NONE`] for a kind with another control),
+/// for a field whose default is `default`.
+fn text_attrs(field: &Field, default: Option<&'static str>) -> TextAttrs {
     match field.kind {
         Kind::Integer { .. } => TextAttrs {
             spellcheck_off: true,
@@ -404,7 +417,7 @@ fn text_attrs(field: &Field) -> TextAttrs {
         // The default where there is one; else the form of an address, not a working one:
         // 127.0.0.1:8232 here was zebrad's own RPC address, taken on every node.
         Kind::SocketAddr { loopback_only } => TextAttrs {
-            placeholder: Some(field.default.unwrap_or(if loopback_only {
+            placeholder: Some(default.unwrap_or(if loopback_only {
                 "127.0.0.1:port"
             } else {
                 "IP:port"
@@ -412,7 +425,7 @@ fn text_attrs(field: &Field) -> TextAttrs {
             ..TextAttrs::PATH
         },
         Kind::Duration => TextAttrs {
-            placeholder: Some(field.default.unwrap_or("30s")),
+            placeholder: Some(default.unwrap_or("30s")),
             ..TextAttrs::NONE
         },
         Kind::Text | Kind::Bool | Kind::Choice(_) | Kind::StringList | Kind::BoolOrPath => {
@@ -425,7 +438,7 @@ fn text_attrs(field: &Field) -> TextAttrs {
 struct TextInput {
     id: String,
     hint_id: String,
-    attrs: TextAttrs,
+    attrs: Signal<TextAttrs>,
     /// An `aria-label` for an input that is part of a control and has no `<label>` of its own.
     label: Option<String>,
     /// Hidden while it is not the control's chosen option.
@@ -453,10 +466,10 @@ fn text_input(
         <input
             type="text"
             id=id
-            class=attrs.class
-            placeholder=attrs.placeholder
-            spellcheck=attrs.spellcheck_off.then_some("false")
-            inputmode=attrs.inputmode
+            class=move || attrs.get().class
+            placeholder=move || attrs.get().placeholder
+            spellcheck=move || attrs.get().spellcheck_off.then_some("false")
+            inputmode=move || attrs.get().inputmode
             aria-label=label
             aria-describedby=hint_id
             hidden=move || hidden.is_some_and(|hidden| hidden.get())
@@ -476,6 +489,8 @@ struct Values {
     /// The edited text normalised: `None` when empty.
     value: Signal<Option<String>>,
     error: Signal<Option<String>>,
+    /// The field's default in the draft ([`default_in`]).
+    default: Signal<Option<&'static str>>,
 }
 
 /// The control of a user-editable field by its kind, with the default, reset and validation
@@ -487,9 +502,13 @@ fn user_control(
     values: Values,
     set: impl Fn(Option<String>) + Copy + 'static,
 ) -> impl IntoView {
-    let Values { raw, value, error } = values;
-    let default = field.default;
-    let shown = Signal::derive(move || shown_text(raw.get().as_deref(), default));
+    let Values {
+        raw,
+        value,
+        error,
+        default,
+    } = values;
+    let shown = Signal::derive(move || shown_text(raw.get().as_deref(), default.get()));
     let invalid = move || error.get().is_some();
     let on_text = move |event: web_sys::Event| set(Some(event_target_value(&event)));
     // A cleared (or blank) text control means "use the default": when it loses focus the value
@@ -529,7 +548,7 @@ fn user_control(
             TextInput {
                 id: input_id,
                 hint_id: hint_id.clone(),
-                attrs: text_attrs(field),
+                attrs: Signal::derive(move || text_attrs(field, default.get())),
                 label: None,
                 hidden: None,
             },
@@ -550,7 +569,11 @@ fn user_control(
                     set((!picked.is_empty()).then_some(picked));
                 }
             >
-                <option value="">{format!("Default ({})", display_default(field))}</option>
+                <option value="">
+                    {move || {
+                        format!("Default ({})", display_default_value(field.kind, default.get()))
+                    }}
+                </option>
                 {options
                     .iter()
                     .map(|option| view! { <option value=*option>{*option}</option> })
@@ -572,7 +595,8 @@ fn user_control(
         }
         .into_any(),
         Kind::BoolOrPath => {
-            let choice = Signal::derive(move || bool_or_path_choice(raw.get().as_deref(), default));
+            let choice =
+                Signal::derive(move || bool_or_path_choice(raw.get().as_deref(), default.get()));
             view! {
                 <select
                     id=input_id.clone()
@@ -594,7 +618,7 @@ fn user_control(
                     TextInput {
                         id: format!("{input_id}-path"),
                         hint_id: hint_id.clone(),
-                        attrs: TextAttrs::PATH,
+                        attrs: Signal::stored(TextAttrs::PATH),
                         label: Some(format!("{}: custom folder", field.label)),
                         hidden: Some(Signal::derive(move || choice.get() != "custom")),
                     },
@@ -610,7 +634,7 @@ fn user_control(
     view! {
         {control}
         <div class="cfg-meta" id=hint_id>
-            <span class="muted">{default_text(field)}</span>
+            <span class="muted">{move || default_text(field.kind, default.get())}</span>
             {(field.kind == Kind::Duration)
                 .then(|| view! { <span class="muted">"for example 30s, 5m, 1h"</span> })}
             <button
@@ -648,7 +672,7 @@ fn locked_control(
             <span class="cfg-badge">{badge}</span>
         </div>
         <div class="cfg-meta" id=hint_id>
-            <span class="muted">{default_text(field)}</span>
+            <span class="muted">{default_text(field.kind, field.default)}</span>
             {(!note.is_empty()).then(|| view! { <span class="muted">{note}</span> })}
         </div>
     }
@@ -701,7 +725,7 @@ mod tests {
     #[test]
     fn text_inputs_differ_by_their_attributes_only() {
         assert_eq!(
-            text_attrs(&PORT),
+            text_attrs(&PORT, PORT.default),
             TextAttrs {
                 spellcheck_off: true,
                 inputmode: Some("numeric"),
@@ -709,7 +733,7 @@ mod tests {
             }
         );
         assert_eq!(
-            text_attrs(&ADDR),
+            text_attrs(&ADDR, ADDR.default),
             TextAttrs {
                 class: Some("cfg-mono"),
                 spellcheck_off: true,
@@ -723,40 +747,55 @@ mod tests {
             },
             ..ADDR
         };
-        assert_eq!(text_attrs(&public).placeholder, Some("IP:port"));
+        assert_eq!(
+            text_attrs(&public, public.default).placeholder,
+            Some("IP:port")
+        );
         let listen = Field {
             default: Some("[::]:8233"),
             ..public
         };
-        assert_eq!(text_attrs(&listen).placeholder, Some("[::]:8233"));
+        assert_eq!(
+            text_attrs(&listen, listen.default).placeholder,
+            Some("[::]:8233")
+        );
         let duration = Field {
             kind: Kind::Duration,
             default: Some("5m"),
             ..PORT
         };
-        assert_eq!(text_attrs(&duration).placeholder, Some("5m"));
+        assert_eq!(
+            text_attrs(&duration, duration.default).placeholder,
+            Some("5m")
+        );
         let unset_duration = Field {
             default: None,
             ..duration
         };
-        assert_eq!(text_attrs(&unset_duration).placeholder, Some("30s"));
+        assert_eq!(
+            text_attrs(&unset_duration, unset_duration.default).placeholder,
+            Some("30s")
+        );
         let path = Field {
             kind: Kind::Path,
             ..PORT
         };
-        assert_eq!(text_attrs(&path), TextAttrs::PATH);
-        assert_eq!(text_attrs(&PEERS), TextAttrs::NONE);
+        assert_eq!(text_attrs(&path, path.default), TextAttrs::PATH);
+        assert_eq!(text_attrs(&PEERS, PEERS.default), TextAttrs::NONE);
     }
 
     #[test]
     fn default_line_puts_a_list_on_one_line() {
-        assert_eq!(default_text(&PORT), "Default: 0");
-        assert_eq!(default_text(&ADDR), "Default: not set");
+        assert_eq!(default_text(PORT.kind, PORT.default), "Default: 0");
+        assert_eq!(default_text(ADDR.kind, ADDR.default), "Default: not set");
         let list = Field {
             default: Some("a:8233\nb:8233"),
             ..PEERS
         };
-        assert_eq!(default_text(&list), "Default: a:8233, b:8233");
+        assert_eq!(
+            default_text(list.kind, list.default),
+            "Default: a:8233, b:8233"
+        );
     }
 
     #[test]

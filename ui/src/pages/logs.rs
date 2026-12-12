@@ -8,7 +8,7 @@ use crate::{
     app::{AppState, Tab},
     clipboard::copy_to_clipboard,
     components::{log_insights::LogInsightsPanel, outcome_note::OutcomeNote, transient::Transient},
-    log_view::{LogEntry, LogFilter, entries_text, split_matches, time_of_day},
+    log_view::{LogBuffer, LogEntry, LogFilter, entries_text, split_matches, time_of_day},
 };
 
 /// How close to the bottom, in pixels, still counts as "at the bottom".
@@ -38,6 +38,16 @@ fn level_key(level: Option<LogLevel>) -> &'static str {
 /// dropped; "Problems only" and wider filters stay.
 fn level_after_pick(min_level: Option<LogLevel>) -> Option<LogLevel> {
     min_level.filter(|level| *level <= LogLevel::Warn)
+}
+
+/// The count in a level option: the lines the list shows once that level is picked, the
+/// other filters as they are. Counted in the buffer, not over the session, which has logged
+/// more lines than the buffer keeps.
+fn level_count(logs: &LogBuffer, filter: &LogFilter, level: Option<LogLevel>) -> usize {
+    logs.count(&LogFilter {
+        min_level: level,
+        ..filter.clone()
+    })
 }
 
 fn level_class(level: LogLevel) -> &'static str {
@@ -146,11 +156,16 @@ pub fn Logs() -> impl IntoView {
         targets
     });
     let problems_only = Memo::new(move |_| min_level.get() == Some(LogLevel::Warn));
-    let level_count = move |level: Option<LogLevel>| {
-        state.node().insights.with(|insights| match level {
-            None => insights.lines_total(),
-            Some(level) => insights.totals().at_or_above(level),
-        })
+    let option_count = move |level: Option<LogLevel>| {
+        let filter = LogFilter {
+            min_level: None,
+            text: text.get(),
+            target: target.get(),
+        };
+        state
+            .node()
+            .logs
+            .with(|logs| level_count(logs, &filter, level))
     };
 
     let scroll_to_bottom = move || {
@@ -247,7 +262,7 @@ pub fn Logs() -> impl IntoView {
                         let level = *level;
                         view! {
                             <option value=*key>
-                                {move || format!("{label} ({})", level_count(level))}
+                                {move || format!("{label} ({})", option_count(level))}
                             </option>
                         }
                     })
@@ -367,5 +382,80 @@ mod tests {
         assert_eq!(level_after_pick(Some(LogLevel::Warn)), Some(LogLevel::Warn));
         assert_eq!(level_after_pick(Some(LogLevel::Info)), Some(LogLevel::Info));
         assert_eq!(level_after_pick(None), None);
+    }
+
+    #[test]
+    fn a_level_options_count_is_what_picking_it_shows() {
+        // 50 ERROR lines, then 1000 INFO lines and a stderr line: the buffer keeps the newest
+        // 1000 lines, so none of the errors.
+        let mut batch: Vec<LogLine> = (0..1050u64)
+            .map(|seq| LogLine {
+                seq,
+                stream: LogStream::Stdout,
+                timestamp: Some("2026-10-23T18:35:01Z".into()),
+                level: Some(if seq < 50 {
+                    LogLevel::Error
+                } else {
+                    LogLevel::Info
+                }),
+                spans: None,
+                target: Some(
+                    if seq % 2 == 0 {
+                        "zebrad::a"
+                    } else {
+                        "zebrad::b"
+                    }
+                    .into(),
+                ),
+                message: "m".into(),
+                dropped: None,
+            })
+            .collect();
+        batch.push(LogLine {
+            seq: 1050,
+            stream: LogStream::Stderr,
+            timestamp: None,
+            level: None,
+            spans: None,
+            target: None,
+            message: "thread 'main' panicked".into(),
+            dropped: None,
+        });
+        let mut logs = LogBuffer::default();
+        logs.merge(batch);
+        let shown = |filter: &LogFilter| {
+            logs.entries(filter)
+                .iter()
+                .filter(|entry| matches!(entry, LogEntry::Line(_)))
+                .count()
+        };
+        for filter in [
+            LogFilter::default(),
+            LogFilter {
+                target: Some("zebrad::a".into()),
+                ..LogFilter::default()
+            },
+            LogFilter {
+                text: "panicked".into(),
+                ..LogFilter::default()
+            },
+        ] {
+            for (_, label, level) in LEVEL_CHOICES {
+                let picked = LogFilter {
+                    min_level: level,
+                    ..filter.clone()
+                };
+                assert_eq!(
+                    level_count(&logs, &filter, level),
+                    shown(&picked),
+                    "{label} with {filter:?}"
+                );
+            }
+        }
+        assert_eq!(
+            level_count(&logs, &LogFilter::default(), Some(LogLevel::Error)),
+            1
+        );
+        assert_eq!(level_count(&logs, &LogFilter::default(), None), 1000);
     }
 }

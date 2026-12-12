@@ -18,6 +18,7 @@ use std::{
     io,
     path::PathBuf,
     process::Stdio,
+    sync::atomic::{AtomicU32, Ordering},
     time::{Instant, SystemTime},
 };
 
@@ -61,6 +62,66 @@ pub(crate) fn terminate_pid(pid: u32) -> io::Result<()> {
         windows::terminate_pid(pid)
     }
 }
+
+/// How many running zebrads [`launched_here`] knows at once: far more than a
+/// launcher runs, with room for the tests, which run many supervisors in one
+/// process. Beyond it a zebrad is not known, as before the table existed.
+const MAX_LAUNCHED: usize = 256;
+
+/// The pids of the zebrads this process spawned whose runs have not ended, a
+/// slot each; 0 marks a free slot. Atomics rather than a lock: a spawn takes
+/// a free slot ([`Launched::register`]), the end of its run frees it.
+static LAUNCHED: [AtomicU32; MAX_LAUNCHED] = [const { AtomicU32::new(0) }; MAX_LAUNCHED];
+
+/// Holds a zebrad's slot in [`LAUNCHED`] from its spawn until its
+/// [`ChildHandle`] is dropped, which the supervisor does once the run has
+/// ended (zebrad exited).
+#[derive(Debug)]
+struct Launched(Option<&'static AtomicU32>);
+
+impl Launched {
+    fn register(pid: u32) -> Self {
+        // 0 marks a free slot, and no child has it.
+        let slot = (pid != 0)
+            .then(|| {
+                LAUNCHED.iter().find(|slot| {
+                    slot.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                })
+            })
+            .flatten();
+        if slot.is_none() {
+            tracing::warn!(pid, "too many zebrads running to tell them from leftovers");
+        }
+        Self(slot)
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Whether `pid` is a zebrad this launcher spawned and whose run has not
+/// ended: never one an earlier launcher run left behind, although it can run
+/// the same binary (nodes on one channel share it) and have a pid the earlier
+/// run recorded.
+pub(crate) fn launched_here(pid: u32) -> bool {
+    pid != 0
+        && LAUNCHED
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == pid)
+}
+
+/// Whether [`executable_of`] can read the executable of every zebrad the
+/// launcher starts, so a live process whose executable it cannot read is not
+/// one of them. True on Linux: `/proc/<pid>/exe` of a process of the same
+/// user can be read unless the process made itself undumpable, and zebrad
+/// does not; another user's process and a kernel thread cannot be read.
+pub(crate) const READS_EVERY_ZEBRAD_EXECUTABLE: bool = cfg!(target_os = "linux");
 
 /// The executable of the running process `pid`, if the platform tells us: it
 /// reads `/proc/<pid>/exe` on Linux, calls `proc_pidpath` on macOS and
@@ -187,6 +248,8 @@ pub struct TreeProbe {
 #[derive(Debug)]
 pub struct ChildHandle {
     pid: u32,
+    /// Marks `pid` as this launcher's ([`launched_here`]) while the handle lives.
+    _launched: Launched,
     stdin: Option<ChildStdin>,
     /// The only stored strong reference to the job: a read holds another while it runs.
     #[cfg(windows)]
@@ -354,6 +417,9 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
     let pid = child
         .id()
         .ok_or_else(|| io::Error::other("the spawned zebrad has no pid"))?;
+    // At once, so another node's pid file check never takes it for a
+    // leftover; a failure below frees the slot again.
+    let launched = Launched::register(pid);
 
     #[cfg(windows)]
     let job = match windows::attach_job(&child, command.kill_on_launcher_exit) {
@@ -378,6 +444,7 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
     Ok(SpawnedChild {
         handle: ChildHandle {
             pid,
+            _launched: launched,
             stdin,
             #[cfg(windows)]
             job: Arc::new(job),
@@ -392,7 +459,19 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
 mod tests {
     use std::ffi::OsStr;
 
-    use super::{ZebradCommand, is_zebra_env_var};
+    use super::{Launched, ZebradCommand, is_zebra_env_var, launched_here};
+
+    #[test]
+    fn a_launched_pid_is_known_until_its_handle_goes() {
+        // No real process: the table only holds numbers.
+        let pid = u32::MAX - 7;
+        assert!(!launched_here(pid));
+        let launched = Launched::register(pid);
+        assert!(launched_here(pid));
+        drop(launched);
+        assert!(!launched_here(pid), "the slot is free again");
+        assert!(!launched_here(0), "0 marks a free slot, never a pid");
+    }
 
     #[test]
     fn zebrad_stays_stoppable_when_the_launcher_dies() {
@@ -455,6 +534,7 @@ mod tests {
                 .expect("ping joins the job");
             let handle = ChildHandle {
                 pid: ping.id(),
+                _launched: Launched::register(ping.id()),
                 stdin: None,
                 job: Arc::new(job),
             };

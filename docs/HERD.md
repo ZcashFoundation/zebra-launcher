@@ -60,16 +60,17 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
 - The types are in `launcher_types::herd`. `NodeStats.best` is a `BlockRef` from
   `getblockchaininfo`, as planned; no extra call. Heights are `u32`; a fork's or a race's
   height (`Relation::Forked.at`, `Branch.fork_at`) is the first block that differs, the one
-  the sentences name ("since block H"). For a deep fork it can be only a bound, since the
-  search stops 1,000 blocks below the lower top, so every sentence and word for one reads
+  the sentences name ("since block H"). A fork the search finds only 1,000 blocks below the
+  lower top can be only a bound (`Forked.bound`), so every sentence and word for one reads
   "since block H or earlier". The herd's sentence names the lowest fork, and reads "or
-  earlier" when any fork in the split is deep, since a deep one may start below it. A deep
+  earlier" when any fork in the split is a bound, since that one may start below it. A deep
   fork's bound stays while the pair still differs there and one block below, so it does not
   rise with every block; an engine started again finds a new one. `Family` has a variant per
   zebrad channel, so a split between channels reads as implementations that disagree.
-  `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`. `HerdView` carries the sentence
-  (`headline`) and the branches; no checks, diversity, census, validator line, alerts or
-  events yet.
+  `ExcludedWhy` adds `Starting`, `Stopping` and `NoStats`; `OtherNetwork` is a node whose
+  zebrad names another network (`NodeStats.chain`) than its spec, so its tips never set the
+  top or the 1,000-block rule. `HerdView` carries the sentence (`headline`) and the
+  branches; no checks, diversity, census, validator line, alerts or events yet.
 - The engine is the module `launcher_herd::herd` (`roles`, `spacing`, `search`, `engine`,
   `verdict`, `upgrades`, zebrad's network upgrade activation heights for the target spacing,
   and `sim`, a simulated chain behind the feature of that name for other crates' tests), not
@@ -443,8 +444,9 @@ loopback RPC to the user's own nodes, and asks no outside service:
   `zebra-rpc/src/methods.rs` at v7.0.0; Zakura 1.8.0's handler reads the same). The monitor
   publishes the two together as `NodeStats.best: Option<BlockRef>`, so the herd adds no tip
   polling and never pairs a new height with an old hash. When that read fails, zebrad answers
-  height 0 and the genesis hash; a node that was at the tip and suddenly reports genesis is
-  `Unknown` for the round, not a reorg.
+  height 0 and the genesis hash; a node that was at the tip and suddenly reports genesis in
+  the same run is `Unknown` for the round, not a reorg. A node started again from an empty
+  state reports genesis too, and is catching up.
 - **Static facts** from the spec: kind, family, vote, role, network, P2P port.
 - **From the runtime's watches**: the phase, whether the stats are fresh (younger than
   `STALE_AFTER`, 30 s), `verification_progress`, the peer count in `NodeStats.peers` every
@@ -556,8 +558,8 @@ current numbers. Excluded applies at once.
 
 | State | When | Shown as | Level |
 | --- | --- | --- | --- |
-| Excluded | stopped, starting, restarting (still counted in n), stats stale, halted at its end of support, on another network, a service or a seeder, or not counted | "not checking (stopped)" | none |
-| CatchingUp | not through probation yet: progress below 0.9999, or not yet within 2 blocks of the top for 2 min straight; or more than 1,000 blocks behind while its tip moves. A Stalled node stays Stalled however far behind it falls. A restart resets probation; a node already within 2 blocks when Zeal first sees it needs only 10 s | "catching up 34 % · same chain" | none; a problem if its placement read shows another chain ("another network or a damaged database") |
+| Excluded | stopped, starting, restarting or stats stale (both still counted in n), halted at its end of support, on another network, a service or a seeder, or not counted | "not checking (stopped)" | none |
+| CatchingUp | not through probation yet: progress below 0.9999, or not yet within 2 blocks of the top for 2 min straight; or more than 1,000 blocks behind while its tip moves (it changed within the last 5 S). A Stalled node stays Stalled however far behind it falls. A restart resets probation; a node already within 2 blocks when Zeal first sees it needs only 10 s | "catching up 34 % · same chain" | none; a problem if its placement read shows another chain ("another network or a damaged database") |
 | InAgreement | on the main branch, within 2 blocks of its top | "agrees", "1 block behind" | ok |
 | Racing | off the main branch, where the longer side is 1 block past the fork point at any age, or 2 blocks for less than 3 S | "agrees"; the event log says "competing block at H (normal)" | ok |
 | Lagging | past probation, on the main branch, more than 2 blocks behind for 4 S, and still advancing | "15 blocks behind" | attention; a problem at more than 12 behind for 12 S |
@@ -585,7 +587,9 @@ One per network:
 | Stalled | no witness at the tip saw a new block for 12 S (attention) or 24 S (a problem); never in the first 12 S after launch or a wake | "No new block for 6 min" |
 
 When several rows hold, the first of Off, Checking, Split, Stalled, Single, Degraded and Agreed
-applies.
+applies. Single and Degraded take the worst level of the running witnesses that do not agree,
+so a second node on another chain or not answering is a problem or wants a look in a herd of
+two as in a herd of three.
 
 A validator line rides along with every state: "zcashd accepts their blocks", "zcashd
 rejects block H+1", or nothing.
@@ -608,7 +612,9 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
   measured with its own clock over the last 100 of them; until then it reads the header times
   of the top block and of the block 100 below it (two `getblockheader` calls). It recomputes
   at every new top block, from finished gaps only, so a stall in progress never raises its
-  own threshold.
+  own threshold. A top that gains more than 2 blocks in one round is the herd catching up
+  (after a launch, a wake or Start all), not blocks the network just made: that gap is not
+  measured.
 - Why: ZIP 218 describes no rescaling of the difficulty at NU7. The spacing adjusts to the
   new target "at the normal rate", and the first adjustments are limited by
   `PoWMaxAdjustDown`, so blocks should come more slowly than every 25 s for a while after
@@ -629,24 +635,31 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 | Probation | 2 min within tolerance; 10 s for a node already within tolerance when first seen | | | ends the flapping at the end of a sync, without 2 min of "checking" after every launch |
 | Startup and wake grace | 12 S | 5 min | 15 min | when the last block came before Zeal looked is unknown |
 | Reorg events | depth 1 or 2 info, 3 to 9 attention, 10 or more a problem | | | 10 is Zallet's default confirmations for untrusted outputs |
-| Deep fork | the forked node's own branch longer than 1,000 blocks (its height minus the fork point), past its rollback window; always the case when the two nodes differ at `hi − 1000`. `Forked.deep` is `own > 1000` | | | `MAX_BLOCK_REORG_HEIGHT` |
+| Deep fork | the forked node's own branch longer than 1,000 blocks (its height minus the fork point), past its rollback window; always the case when the two nodes differ at `hi − 1000`. `Forked.deep` is `own > 1000`, and its sentence says it can't rejoin by itself; `Forked.bound` only when the nodes differ at `hi − 1000` | | | `MAX_BLOCK_REORG_HEIGHT` |
 | Testnet | races up to 6 blocks; stalls at attention only; no alerts by default | | | minimum-difficulty blocks make sibling forks common |
 
 Timing rules against false alarms:
 
 - A syncing node never raises herd lag or stall alarms; its own health rules cover it. Its
   one placement read still answers "same chain or not".
+- The top drops while the node holding it restarts or stops answering. When it comes back on
+  the block it had, that block is not new: the herd's quiet time and S_eff count only blocks
+  above the highest top seen, or a block a node at the top takes.
 - A node Zeal or the user is restarting is `Excluded { why: Restarting }` until its stats are
   fresh again: it is in no branch's support but still counts in n, so the herd shows Degraded
-  ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split.
-- A wake is a round that arrives more than 30 s late by the wall clock. Durations use the
-  monotonic clock, which stops during suspend on Linux and macOS (unconfirmed on Windows).
-  After a wake the nodes read "catching up after sleep" for the grace.
+  ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split. Its new run starts its
+  stall timer and its count of failed probes afresh, even back on the block it had.
+- A wake is a round that arrives more than 30 s late by the wall clock, or more than 60 s
+  after the last one by the monotonic clock. Durations use the monotonic clock, which stops
+  during suspend on Linux and macOS and keeps counting on Windows, where only the second rule
+  sees the sleep. After a wake the nodes read "catching up after sleep" for the grace.
 - A fork point within one block of an activation height gets the note "at NU7's activation:
   this node may not know NU7". An end-of-support halt (`Failed{EosHalt}`) excludes the node,
   which has its own banner.
 - A node the user stopped never alerts. After "Stop all" the panel reads "Not checking: your
-  nodes are stopped".
+  nodes are stopped". A running node whose RPC stopped answering (stats stale) still counts in
+  n, so the others read Degraded, never Agreed; when no node answers, the panel reads "Not
+  checking: your nodes are not answering their RPC".
 - The thresholds are starting values. From the first live phase the backend logs locally how
   often each attention and problem condition fired, and only that evidence moves them.
 

@@ -6,7 +6,10 @@ use std::time::SystemTime;
 
 use launcher_types::{NodeKind, NodeRole, NodeStats, Phase, Status};
 
-use crate::format::{exit_class_text, is_synced, relative, sync_percent};
+use crate::{
+    format::{exit_class_text, is_synced, relative, sync_percent},
+    health::{RPC_SILENT_PROBLEM, STALE_AFTER},
+};
 
 /// How a node is doing, as a colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +62,7 @@ pub fn summarize(
         progress: None,
     };
     match &status.phase {
-        Phase::Running => running(kind, stats),
+        Phase::Running => running(kind, stats, now),
         Phase::Starting => summary(Tone::Busy, "Starting".into(), "starting"),
         Phase::Stopping => summary(Tone::Busy, "Stopping".into(), "stopping"),
         Phase::Backoff { .. } => summary(
@@ -84,7 +87,7 @@ pub fn summarize(
     }
 }
 
-fn running(kind: NodeKind, stats: Option<&NodeStats>) -> Summary {
+fn running(kind: NodeKind, stats: Option<&NodeStats>, now: SystemTime) -> Summary {
     if kind.role() != NodeRole::FullNode {
         let (text, short) = match kind.role() {
             NodeRole::Indexer => ("Serving light wallets", "serving"),
@@ -105,6 +108,23 @@ fn running(kind: NodeKind, stats: Option<&NodeStats>) -> Summary {
             progress: None,
         };
     };
+    // The monitor keeps the last answer when a poll fails: an old one is the dashboard's
+    // rule 7, a warning after 30 s and a problem after 5 min, not the progress it froze at.
+    // A sample stamped ahead of the clock is fresh.
+    let age = now.duration_since(stats.updated_at).unwrap_or_default();
+    if age > STALE_AFTER {
+        let tone = if age >= RPC_SILENT_PROBLEM {
+            Tone::Problem
+        } else {
+            Tone::Busy
+        };
+        return Summary {
+            tone,
+            text: "RPC not answering".to_owned(),
+            short: "no answer".to_owned(),
+            progress: None,
+        };
+    }
     let percent = sync_percent(stats.verification_progress);
     // Rounded down to the tenth, like the dashboard's hero, so 99.97 % never reads 100.0 %
     // before the tip.
@@ -193,6 +213,39 @@ mod tests {
         let silent = summarize(NodeKind::Zebrad, &status(Phase::Running), None, NOW);
         assert_eq!(silent.tone, Tone::Busy);
         assert_eq!(silent.progress, None);
+    }
+
+    #[test]
+    fn a_running_full_node_whose_rpc_went_quiet_says_so() {
+        let running = status(Phase::Running);
+        let at = |progress, age: Duration| {
+            summarize(
+                NodeKind::Zebrad,
+                &running,
+                Some(&stats(progress)),
+                NOW + age,
+            )
+        };
+        let fresh = at(1.0, Duration::from_secs(20));
+        assert_eq!((fresh.tone, fresh.text.as_str()), (Tone::Ok, "At the tip"));
+        // Older than rule 7's 30 s: a warning, like the dashboard's verdict.
+        let quiet = at(0.451, STALE_AFTER + Duration::from_secs(1));
+        assert_eq!(
+            (quiet.tone, quiet.text.as_str(), quiet.progress),
+            (Tone::Busy, "RPC not answering", None)
+        );
+        // Five minutes and more: a problem, like the verdict.
+        let silent = at(1.0, RPC_SILENT_PROBLEM + Duration::from_secs(60));
+        assert_eq!(
+            (silent.tone, silent.text.as_str(), silent.progress),
+            (Tone::Problem, "RPC not answering", None)
+        );
+        assert_eq!(silent.short, "no answer");
+        // A sample stamped ahead of the clock is fresh, not silent.
+        let mut ahead = stats(1.0);
+        ahead.updated_at = NOW + Duration::from_secs(600);
+        let skewed = summarize(NodeKind::Zebrad, &running, Some(&ahead), NOW);
+        assert_eq!(skewed.tone, Tone::Ok);
     }
 
     #[test]

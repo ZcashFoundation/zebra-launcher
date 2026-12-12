@@ -16,6 +16,7 @@ use std::{
 
 use launcher_types::{MetricsSnapshot, Phase, Status};
 use tokio::sync::watch;
+use tracing::Instrument;
 
 use super::{ParseError, parse};
 
@@ -50,13 +51,14 @@ impl MetricsPoller {
         Self::spawn_with(status, DEFAULT_INTERVAL)
     }
 
-    /// Like [`MetricsPoller::spawn`], polling every `interval`.
+    /// Like [`MetricsPoller::spawn`], polling every `interval`. The task logs
+    /// inside the span that is current here.
     pub fn spawn_with(
         status: watch::Receiver<Status>,
         interval: Duration,
     ) -> watch::Receiver<Option<MetricsSnapshot>> {
         let (tx, rx) = watch::channel(None);
-        tokio::spawn(run(status, interval, tx));
+        tokio::spawn(run(status, interval, tx).in_current_span());
         rx
     }
 }

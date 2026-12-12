@@ -70,8 +70,9 @@ every node command and event carries a node's id, and the mock's zebrad below is
   - `ready`: downloaded and verified, waiting for Install;
   - `countdown`: Auto mode installs it after a 60 s countdown; Cancel stops it;
   - `error`: the last check failed, and every check fails;
-  - `health`: the last update did not come back healthy (`UpdateInfo.health_failure`, and an
-    `update_health_failed` event 1.5 s after load); a check finds nothing;
+  - `health`: the first node did not come back healthy from the last update
+    (`UpdateInfo.health_failure`, and an `update_health_failed` event 1.5 s after load); a
+    check finds nothing;
 
   add `&deb` for an installation that cannot update itself (the `.deb`: "Open releases page"
   instead of Install) and `&stalecheck` for the stale-check warning (no successful check for

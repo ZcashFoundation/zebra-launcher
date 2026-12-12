@@ -1,31 +1,70 @@
 //! Quitting stops every node first.
 //!
-//! On [`RunEvent::ExitRequested`] the exit is prevented, every node's
-//! supervisor is shut down side by side (graceful stop, then kill after that
-//! node's grace period) with an overall cap, and the app exits again with
-//! the requested code. The second request
+//! On [`RunEvent::ExitRequested`] the exit is prevented, an update install
+//! that is replacing the launcher's files is waited for (and none begins any
+//! more), every node's supervisor is shut down side by side (graceful stop,
+//! then kill after that node's grace period) with an overall cap, and the app
+//! exits again with the requested code. The second request
 //! passes through because the guard records that the shutdown finished.
-//! [`RunEvent::Exit`] is the last resort when the event loop ends without a
-//! request we could prevent: it blocks until the shutdown finishes or the cap
-//! expires.
+//! [`RunEvent::Exit`] is the last resort when the event loop ends before
+//! that (on macOS, Cmd+Q and the Dock's Quit always do): it blocks the main
+//! thread until the shutdown finishes or the caps expire, with a short wait
+//! for an install on macOS ([`LOOP_END_INSTALL_CAP`]).
+//!
+//! Tauri does not let a restart request be prevented, so a restart (the
+//! updater's after an install, or a second launch while quitting) goes
+//! through [`restart`]: the same flow, which asks Tauri for the restart once
+//! the nodes stopped.
 //!
 //! Closing the main window hides it instead when `close_to_tray` is on and
 //! the tray icon exists, so the nodes keep running; without a tray (Linux
 //! without libappindicator) closing the window quits as above. The tray's
-//! Show item, a second launch and the macOS dock icon show it again.
+//! Show item, a second launch and the macOS dock icon show it again. A
+//! second launch or a dock click while Zeal is quitting asks for a restart
+//! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{sync::atomic::Ordering, time::Duration};
 
+use launcher_core::{
+    exit::{Ending, OnExitRequest, OnLoopEnd, OnRestart, Relaunch},
+    updates::UpdaterHandle,
+};
 use tauri::{AppHandle, Manager, RunEvent, Runtime, WindowEvent};
 
 use crate::app_state::AppState;
 
-/// Records the progress of the exit flow. Atomics only: the flow runs on the
-/// event loop thread and in one task.
-#[derive(Debug, Default)]
-pub struct ExitGuard {
-    started: AtomicBool,
-    finished: AtomicBool,
+/// A second launch (the single-instance plugin's callback) or a click on
+/// the macOS dock icon. While Zeal is quitting, showing the window would be
+/// lost when the process exits, so this asks for a restart, which the exit
+/// flow carries out once the nodes stopped.
+pub fn on_relaunch<R: Runtime>(app: &AppHandle<R>) {
+    let relaunch = app
+        .try_state::<AppState>()
+        .map_or(Relaunch::ShowWindow, |state| state.exit.relaunch());
+    match relaunch {
+        Relaunch::ShowWindow => crate::show_main_window(app),
+        Relaunch::RestartAfterExit => {
+            tracing::info!(
+                "Zeal was launched again while quitting; it starts again once the nodes stopped"
+            );
+            restart(app);
+        }
+    }
+}
+
+/// Restarts Zeal once the nodes stopped. Asking Tauri directly would end
+/// the event loop at once, since its restart request cannot be prevented.
+pub fn restart<R: Runtime>(app: &AppHandle<R>) {
+    // Without state, startup failed and there is nothing to stop.
+    let Some(state) = app.try_state::<AppState>() else {
+        app.request_restart();
+        return;
+    };
+    match state.exit.request_restart() {
+        OnRestart::StartFlow => run_exit_flow(app, state.inner().clone(), 0),
+        OnRestart::AtTheEnd => {}
+        OnRestart::Now => app.request_restart(),
+    }
 }
 
 /// The `App::run` callback.
@@ -36,24 +75,20 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            if state.exit.finished.load(Ordering::SeqCst) {
-                return;
-            }
-            api.prevent_exit();
-            if state.exit.started.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            let state = state.inner().clone();
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                shutdown(&state).await;
-                state.exit.finished.store(true, Ordering::SeqCst);
-                if code == Some(tauri::RESTART_EXIT_CODE) {
-                    app.request_restart();
-                } else {
-                    app.exit(code.unwrap_or(0));
+            match state
+                .exit
+                .exit_requested(code == Some(tauri::RESTART_EXIT_CODE))
+            {
+                OnExitRequest::Allow => {}
+                OnExitRequest::Prevent => api.prevent_exit(),
+                OnExitRequest::PreventAndStart => {
+                    api.prevent_exit();
+                    run_exit_flow(app, state.inner().clone(), code.unwrap_or(0));
                 }
-            });
+                OnExitRequest::CannotPrevent => {
+                    tracing::info!("Zeal is restarting; the nodes stop first");
+                }
+            }
         }
         RunEvent::WindowEvent {
             label,
@@ -63,7 +98,7 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            let hide = !state.exit.started.load(Ordering::SeqCst)
+            let hide = !state.exit.started()
                 && state.tray_ready.load(Ordering::SeqCst)
                 && state.settings.current().close_to_tray;
             if hide && let Some(window) = app.get_webview_window(&label) {
@@ -75,29 +110,92 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
             }
         }
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => crate::show_main_window(app),
+        RunEvent::Reopen { .. } => on_relaunch(app),
         RunEvent::Exit => {
             let Some(state) = app.try_state::<AppState>() else {
                 return;
             };
-            if state.exit.finished.load(Ordering::SeqCst) {
-                return;
+            match state.exit.loop_ended() {
+                OnLoopEnd::Done => return,
+                OnLoopEnd::WaitForShutdown => {
+                    tracing::info!(
+                        "the event loop ended before the nodes stopped; waiting for them"
+                    );
+                }
+                OnLoopEnd::Unexpected => {
+                    tracing::warn!("exiting without a prior exit request; stopping the nodes");
+                }
             }
-            state.exit.started.store(true, Ordering::SeqCst);
-            tracing::warn!("exiting without a prior exit request; stopping the nodes");
             // If a shutdown is already running, this waits for the actor to end.
-            tauri::async_runtime::block_on(shutdown(state.inner()));
-            state.exit.finished.store(true, Ordering::SeqCst);
+            tauri::async_runtime::block_on(shutdown(
+                state.inner(),
+                updater(app).as_ref(),
+                LOOP_END_INSTALL_CAP,
+            ));
+            // Tauri restarts by itself if a restart was asked of it.
+            state.exit.finish();
         }
         _ => {}
     }
 }
 
-/// Stops every node and its supervisor, giving up after the cap.
+/// Stops the nodes in a task, then exits with `code`, or restarts if a
+/// restart was asked for meanwhile.
+fn run_exit_flow<R: Runtime>(app: &AppHandle<R>, state: AppState, code: i32) {
+    let updater = updater(app);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        shutdown(&state, updater.as_ref(), UPDATE_INSTALL_CAP).await;
+        match state.exit.finish() {
+            Ending::Restart => app.request_restart(),
+            Ending::Exit => app.exit(code),
+        }
+    });
+}
+
+/// How long a quit waits for an update install that is replacing the
+/// launcher's files: writing a few hundred MB, even to a slow disk.
+const UPDATE_INSTALL_CAP: Duration = Duration::from_secs(120);
+
+/// How long the shutdown at the end of the event loop waits for an update
+/// install. It blocks the main thread, which on macOS an install that needs
+/// admin rights to replace the app waits for (tauri-plugin-updater runs its
+/// AppleScript there): a longer wait would only freeze Zeal, and the end of
+/// the event loop is how Cmd+Q and the Dock's Quit end Zeal on macOS (tao
+/// handles `applicationWillTerminate` only, so they skip
+/// [`RunEvent::ExitRequested`]). A few seconds still let an install that
+/// needs no admin rights finish its renames, which swap the bundles in one
+/// step where the file system can. Elsewhere no part of an install needs the
+/// main thread.
+#[cfg(target_os = "macos")]
+const LOOP_END_INSTALL_CAP: Duration = Duration::from_secs(5);
+#[cfg(not(target_os = "macos"))]
+const LOOP_END_INSTALL_CAP: Duration = UPDATE_INSTALL_CAP;
+
+/// The updater, once startup started it.
+fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
+    app.try_state::<UpdaterHandle>()
+        .map(|updater| updater.inner().clone())
+}
+
+/// Waits for an update install under way, up to `install_cap`, and keeps any
+/// other from beginning, then stops every node and its supervisor, giving up
+/// after the nodes' cap.
 ///
-/// The cap is the longest of the supervisors' (they stop side by side):
-/// each grace is fixed at launch, while the settings may have changed since.
-async fn shutdown(state: &AppState) {
+/// The nodes' cap is the longest of the supervisors' (they stop side by
+/// side): each grace is fixed at launch, while the settings may have changed
+/// since.
+async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>, install_cap: Duration) {
+    if let Some(updater) = updater
+        && tokio::time::timeout(install_cap, updater.close_for_exit())
+            .await
+            .is_err()
+    {
+        tracing::error!(
+            cap_secs = install_cap.as_secs(),
+            "the update install did not finish in time; exiting anyway"
+        );
+    }
     let cap = state.registry.shutdown_cap();
     tracing::info!(cap_secs = cap.as_secs(), "stopping the nodes before exit");
     match tokio::time::timeout(cap, state.registry.shutdown()).await {

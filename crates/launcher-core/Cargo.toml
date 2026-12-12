@@ -39,6 +39,8 @@ nix = { workspace = true, features = ["signal", "process", "fs", "feature"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+# The volume read's resolved paths, without the `\\?\` prefix where they can drop it.
+dunce = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_JobObjects",
@@ -55,6 +57,8 @@ tempfile = { workspace = true }
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
 tokio = { workspace = true, features = ["test-util"] }
+# Span lookups, to check that a node's actors log in the node's span.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [[bin]]
 name = "fake-zebrad"

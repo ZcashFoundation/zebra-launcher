@@ -122,7 +122,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | macOS | `ri_diskio_bytesread` and `ri_diskio_byteswritten` from the same call. Reaped children are not rolled up: XNU's child rollup holds only times, wakeups and pageins. |
 | Windows | The job's `IoInfo.ReadTransferCount` and `WriteTransferCount`. They cover every process ever in the job, but they count all I/O (files, network and devices), so Zeal labels them "I/O", not "Disk". For each process: `GetProcessIoCounters`. |
 | Cost | Linux: one read per member. macOS and Windows: no extra call. |
-| Caveats | Linux allows the read only for the same user's dumpable processes (`PTRACE_MODE_READ_FSCREDS`); otherwise the field is absent. Linux counts a write when the page is dirtied, so a file written and then deleted still counts. On macOS an exiting member keeps the bytes last seen, so a child that lives less than one interval is missed. Windows figures cannot be compared with the other two. |
+| Caveats | Linux allows the read only for the same user's dumpable processes (`PTRACE_MODE_READ_FSCREDS`); otherwise the field is absent. A Linux kernel built without `CONFIG_TASK_IO_ACCOUNTING` has no `io` file: a member whose `stat` still reads with the same start time keeps its other fields, and the I/O is absent. Linux counts a write when the page is dirtied, so a file written and then deleted still counts. On macOS an exiting member keeps the bytes last seen, so a child that lives less than one interval is missed. Windows figures cannot be compared with the other two. |
 
 ### Processes, threads and open files
 
@@ -152,13 +152,13 @@ Gauges (memory, counts, free space) are the value at the sample.
 
 | | |
 | --- | --- |
-| Meaning | Space available to this user on each volume that holds a node's data folder, the volume's size, and which nodes are on it. |
+| Meaning | Space available to this user on each volume that holds a node's chain state (its data folder, unless a link or a mount puts the state on another disk), the volume's size, and which nodes are on it. |
 | Unit | Bytes, shown with `format::bytes` (decimal) as in the first run. |
 | Linux | `statvfs` through nix, as `firstrun::free_space` does today: `f_bavail × f_frsize` and `f_blocks × f_frsize`. Volumes are grouped by `MetadataExt::dev()`. A volume's label is the folder's topmost ancestor on the same device. |
 | macOS | The same as Linux. The label of the data volume can read `/Users`. |
-| Windows | `GetDiskFreeSpaceExW` with its total out-parameter, which `firstrun.rs` passes as null today. Volumes are grouped and labelled by `GetVolumePathNameW` (for example `D:\`). |
+| Windows | `GetDiskFreeSpaceExW` with its total out-parameter, which `firstrun.rs` passes as null today. Volumes are grouped and labelled by `GetVolumePathNameW` (for example `D:\`). Both are given the folder with its links resolved (`dunce::canonicalize`): `GetVolumePathNameW` does not follow a symbolic link or a junction that `GetDiskFreeSpaceExW` follows, so a `state` linked to another disk would get that disk's numbers under the data folder's name. A folder that cannot be resolved is read as written. |
 | Cost | One call per volume every 30 s, on its own blocking task, because `statvfs` on a dead network mount can hang. |
-| Caveats | As today, the nearest existing ancestor is measured, so a data folder that does not exist yet still works. |
+| Caveats | Before the chain exists, the nearest existing folder above it is measured, but never a folder above the data folder: a data folder that cannot be read (its disk unplugged, its mount point gone, a network mount that dropped), or a link in it to such a disk, gives no reading rather than the space of the disk the folder above it is on. The first run still measures the nearest existing ancestor of a folder that does not exist yet. |
 
 ### Chain data size
 
@@ -1714,11 +1714,17 @@ Each phase is one pull request that ships on its own, with screenshots from the 
 
    - `firstrun::Volume` is as designed. On Unix the label is the topmost of the folder and
      its ancestors on the folder's device, so a bind mount or a btrfs subvolume is a volume
-     of its own; on Windows the key is the volume path in lower case.
-   - `MachineReader::volume` has a default, `firstrun::volume`, which the platform readers
-     keep; tests script it. A `DataDir`'s path is the node's data folder, the folder Zeal
-     creates; the chain state inside it is on the same volume unless something is mounted
-     there.
+     of its own; on Windows the key is the volume path in lower case, read from the folder
+     with its links resolved, as its space is.
+   - `MachineReader::volume` has a default, `firstrun::volume_within`, which the platform
+     readers keep; tests script it. A `DataDir`'s path is the folder of the node's chain
+     database, `<data folder>/state/state` (`state` in zebrad's `state.cache_dir`, where a
+     legacy import also puts the old one), so a link or a mount that puts the chain on
+     another disk at either level is the volume measured. Before the chain exists,
+     `firstrun::volume_within` measures the nearest folder that does, up to the data folder
+     (`DataDir::data_dir`), which exists from the node's add. A data folder that cannot be
+     read, or a dangling link in it, is a failed read and no volume, not the volume of the
+     folder above it.
    - The data folders come from `RegistryHandle::watch_data_dirs` in launcher-core, which
      follows the registry's summaries (a node added, removed or given another folder), not
      from a `data_dirs` mapping of the settings in src-tauri, as several nodes have their own

@@ -182,8 +182,9 @@ shellcheck scripts/*.sh docs/observability/*.sh && actionlint   # CI pins their 
 Run `scripts/dev-sidecar.sh` first: the app crate's build script fails without the
 three channel sidecar files. On Linux the app also needs the WebKitGTK packages listed
 above; without them, check everything else with `--exclude zeal`, and the app with
-[`scripts/check-windows.sh`](../scripts/check-windows.sh), which type-checks it for
-Windows (`cargo clippy -p zeal --target x86_64-pc-windows-msvc --all-targets`).
+[`scripts/check-windows.sh`](../scripts/check-windows.sh), which type-checks it and
+all of `launcher-core`'s targets, tests included, for Windows
+(`cargo clippy -p zeal -p launcher-core --target x86_64-pc-windows-msvc --all-targets`).
 Tauri's Windows backend needs no system libraries to type-check; the script installs the
 target, creates the placeholder sidecar files the build script wants, and provides the
 stub C compiler and archiver that the `ring`, `embed-resource` and `vswhom-sys` build

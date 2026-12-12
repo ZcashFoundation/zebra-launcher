@@ -4,7 +4,7 @@
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use launcher_types::{
@@ -295,6 +295,13 @@ pub enum NodeError {
     /// The data folder, or its chain state, is another node's or overlaps it.
     #[error("{dir} is {holder}'s data folder, or overlaps it")]
     DataDirTaken { dir: String, holder: String },
+    /// The data folder, or its chain state, is a removed node's whose files
+    /// are still being deleted.
+    #[error(
+        "{dir} overlaps the data of {holder}, which was removed and is still being deleted: \
+         try again once that has finished"
+    )]
+    DataDirDeleting { dir: String, holder: String },
     /// The stop grace period is out of bounds.
     #[error("the stop grace period of {0} s must be between {min} and {max} s", min = STOP_GRACE_SECS.start(), max = STOP_GRACE_SECS.end())]
     StopGrace(u64),
@@ -378,9 +385,8 @@ pub fn assign_free_ports(
     node_ports(kind, network, &taken)
 }
 
-/// Whether two chain state folders are the same or one holds the other,
-/// compared as written.
-fn overlaps(a: &std::path::Path, b: &std::path::Path) -> bool {
+/// Whether two chain state folders are the same or one holds the other.
+fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
@@ -388,10 +394,9 @@ fn overlaps(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// [`MAX_NODES`], a kind this release adds, a free name and id (none of
 /// another node, and none whose folder a removed node left behind), ports no
 /// other node has and no other program holds (`in_use`), and a data folder
-/// that is not another node's and whose chain state does not overlap
-/// another's. What the draft leaves out is filled in: the first free id, the
-/// kind's default ports moved out of the way, and a folder of its own under
-/// [`Paths::nodes_dir`].
+/// that [`check_data_dir`] accepts. What the draft leaves out is filled in:
+/// the first free id, the kind's default ports moved out of the way, and a
+/// folder of its own under [`Paths::nodes_dir`].
 pub fn plan_new_node(
     draft: &NodeDraft,
     nodes: &[NodeSpec],
@@ -474,7 +479,7 @@ pub fn plan_new_node(
         }
     };
     if let Some(dir) = &draft.data_dir
-        && !std::path::Path::new(dir).is_absolute()
+        && !Path::new(dir).is_absolute()
     {
         return Err(NodeError::RelativeDataDir(dir.clone()));
     }
@@ -496,24 +501,65 @@ pub fn plan_new_node(
     Ok(node)
 }
 
-/// Refuses a data folder that is another node's, or whose chain state is
-/// another node's or holds it or lies inside it.
+/// Refuses a data folder that is another node's, whose chain state is
+/// another node's or holds it or lies inside it, or that lies in another
+/// node's own folder, which that node's removal deletes whole (and the other
+/// way round). The folders are compared as written; [`check_data_dir_with`]
+/// compares them with links resolved.
 pub fn check_data_dir(
     node: &NodeSpec,
     others: &[NodeSpec],
     paths: &Paths,
 ) -> Result<(), NodeError> {
-    let data = node.data_dir(paths);
-    let state = node.state_dir(paths);
-    for other in others.iter().filter(|other| other.id != node.id) {
-        if other.data_dir(paths) == data || overlaps(&other.state_dir(paths), &state) {
-            return Err(NodeError::DataDirTaken {
-                dir: data.display().to_string(),
-                holder: other.name.clone(),
-            });
-        }
+    check_data_dir_with(node, others, paths, &Path::to_path_buf)
+}
+
+/// [`check_data_dir`], with every folder mapped by `resolve` before it is
+/// compared: [`crate::firstrun::resolve`] tells two spellings of one folder
+/// (through a symbolic link, a junction or a substituted drive) apart from
+/// two folders, but reads the disk, which can hang on a dead network mount.
+pub fn check_data_dir_with(
+    node: &NodeSpec,
+    others: &[NodeSpec],
+    paths: &Paths,
+    resolve: &dyn Fn(&Path) -> PathBuf,
+) -> Result<(), NodeError> {
+    let others = others.iter().filter(|other| other.id != node.id);
+    match data_dir_clash(node, others, paths, resolve) {
+        Some(holder) => Err(NodeError::DataDirTaken {
+            dir: node.data_dir(paths).display().to_string(),
+            holder: holder.name.clone(),
+        }),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The first of `others` whose files `node`'s data folder reaches by the
+/// rules of [`check_data_dir`], with every folder mapped by `resolve`. Unlike
+/// the checks, it compares a node with the same id too: a removed node's id
+/// can be a new node's.
+pub fn data_dir_clash<'a>(
+    node: &NodeSpec,
+    others: impl IntoIterator<Item = &'a NodeSpec>,
+    paths: &Paths,
+    resolve: &dyn Fn(&Path) -> PathBuf,
+) -> Option<&'a NodeSpec> {
+    let data = resolve(&node.data_dir(paths));
+    let state = resolve(&node.state_dir(paths));
+    // What removing a node with its data deletes besides its chain state.
+    let own_folder = |spec: &NodeSpec| {
+        (spec.layout == NodeLayout::Folder).then(|| resolve(spec.paths(paths).data_dir()))
+    };
+    let own = own_folder(node);
+    others.into_iter().find(|other| {
+        let other_data = resolve(&other.data_dir(paths));
+        other_data == data
+            || overlaps(&resolve(&other.state_dir(paths)), &state)
+            || own_folder(other).is_some_and(|folder| data.starts_with(folder))
+            || own
+                .as_ref()
+                .is_some_and(|folder| other_data.starts_with(folder))
+    })
 }
 
 /// `node` with `update` applied, checked against the `others`: a free name,
@@ -939,6 +985,80 @@ mod tests {
     }
 
     #[test]
+    fn a_data_folder_in_another_nodes_own_folder_is_refused() {
+        let paths = Paths::under(if cfg!(windows) { r"C:\root" } else { "/root" });
+        let elsewhere = PathBuf::from(if cfg!(windows) { r"D:\big" } else { "/mnt/big" });
+        let first = NodeSpec::first(Network::Mainnet);
+        let testnet = plan_new_node(
+            &draft(Network::Testnet, "Zebra · Testnet"),
+            std::slice::from_ref(&first),
+            &paths,
+            &nothing_in_use,
+        )
+        .expect("a node in its own folder");
+        let own = paths.node_folder(&testnet.id).data_dir().to_path_buf();
+        let with_dir = |dir: &Path| NodeDraft {
+            data_dir: Some(dir.display().to_string()),
+            ..draft(Network::Testnet, "Another")
+        };
+        let taken_by = |result: Result<NodeSpec, NodeError>, holder: &str| {
+            assert!(
+                matches!(&result, Err(NodeError::DataDirTaken { holder: h, .. }) if h == holder),
+                "{result:?}"
+            );
+        };
+        // Removing the Testnet node with its data deletes its own folder whole, and a
+        // chain kept in it with it.
+        let nodes = vec![first.clone(), testnet.clone()];
+        taken_by(
+            plan_new_node(
+                &with_dir(&own.join("chain")),
+                &nodes,
+                &paths,
+                &nothing_in_use,
+            ),
+            &testnet.name,
+        );
+        // The same once the Testnet node keeps its chain elsewhere: the old chain left in
+        // its own folder cannot be reused from there.
+        let moved = NodeSpec {
+            data_dir: Some(elsewhere.join("testnet").display().to_string()),
+            ..testnet.clone()
+        };
+        let nodes = vec![first.clone(), moved.clone()];
+        taken_by(
+            plan_new_node(&with_dir(&own), &nodes, &paths, &nothing_in_use),
+            &moved.name,
+        );
+        // An existing node moving there is refused as well.
+        let first_there = NodeSpec {
+            data_dir: Some(own.join("chain").display().to_string()),
+            ..first.clone()
+        };
+        assert!(matches!(
+            check_data_dir(&first_there, &nodes, &paths),
+            Err(NodeError::DataDirTaken { holder, .. }) if holder == moved.name
+        ));
+        // And a node whose own folder would hold another node's chain.
+        let first_in_own = NodeSpec {
+            data_dir: Some(own.join("chain").display().to_string()),
+            ..first.clone()
+        };
+        assert!(matches!(
+            check_data_dir(&moved, std::slice::from_ref(&first_in_own), &paths),
+            Err(NodeError::DataDirTaken { holder, .. }) if holder == first.name
+        ));
+        // Next to it is fine.
+        plan_new_node(
+            &with_dir(&paths.nodes_dir().join("kept-chain")),
+            &nodes,
+            &paths,
+            &nothing_in_use,
+        )
+        .expect("a folder of the user's beside the nodes' own");
+    }
+
+    #[test]
     fn a_new_network_moves_the_ports_the_default_name_and_during_the_first_run_the_id() {
         let first = NodeSpec::first(Network::Mainnet);
         let to_testnet = NodeUpdate {
@@ -975,6 +1095,17 @@ mod tests {
         assert_eq!(numbers, [28233, 28232, 19999]);
         assert_eq!(moved.name, "Archive");
         assert_eq!(moved.id.as_str(), "zebrad-testnet-2");
+
+        // The default name follows the name rule, which ignores case: another node's
+        // "zebra · testnet" takes "Zebra · Testnet".
+        let lower = NodeSpec {
+            name: "zebra · testnet".into(),
+            ..other.clone()
+        };
+        let moved =
+            plan_update(&first, &to_testnet, std::slice::from_ref(&lower), false).expect("update");
+        assert_eq!(moved.name, "Zebra · Testnet 2");
+        assert_eq!(check_name(&moved.name, [&lower]), Ok(moved.name.clone()));
 
         // Names and stop grace periods keep their rules; autostart is a switch.
         assert_eq!(

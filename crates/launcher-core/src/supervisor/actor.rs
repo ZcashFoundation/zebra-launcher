@@ -35,6 +35,8 @@ use crate::{
 const MAX_LINE_BYTES: usize = 64 * 1024;
 /// How long to wait for a stale zebrad to exit after terminating it.
 const STALE_KILL_WAIT: Duration = Duration::from_secs(5);
+/// How often to check whether the stale zebrad the status shows is still alive.
+const STALE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// The `target` of the actor's own notes.
 const LAUNCHER_TARGET: &str = "launcher_core::supervisor";
 
@@ -58,6 +60,10 @@ enum ChildEvent {
         pid: u32,
         alive: bool,
     },
+    /// The stale zebrad `pid` the status shows has exited.
+    StaleGone {
+        pid: u32,
+    },
 }
 
 /// A start waiting for a stale zebrad to exit after it was terminated; see
@@ -78,6 +84,8 @@ struct StopState {
     deadline: Instant,
     escalated: bool,
     forced: bool,
+    /// The stop sent `SIGTERM` ([`StopMethod::Signal`]).
+    sigterm: bool,
     replies: Vec<oneshot::Sender<()>>,
 }
 
@@ -192,7 +200,10 @@ pub(super) struct Actor {
     backoff_until: Option<Instant>,
     /// A start waiting for a stale zebrad to exit; never set while `run` is.
     pending_stale: Option<PendingStale>,
-    /// Starts requested while a stop is in progress; served once zebrad has exited.
+    /// The task that reports when the stale zebrad the status shows exits, with its pid.
+    stale_watch: Option<(u32, JoinHandle<()>)>,
+    /// Starts requested while a stop is in progress; served once zebrad has exited, unless a
+    /// later stop cancels them.
     pending_start: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     /// `Some` once a shutdown was requested; the actor exits when zebrad is gone.
     shutdown_replies: Option<Vec<oneshot::Sender<()>>>,
@@ -206,14 +217,27 @@ impl Actor {
         probe: watch::Sender<Option<TreeProbe>>,
     ) -> io::Result<Self> {
         let spawner = Spawner::new(Handle::current())?;
-        let log_file = config
-            .log_file
-            .clone()
-            .map(LogFileWriter::spawn)
-            .transpose()?;
+        // A log file that cannot be opened (owned by another user, on a
+        // read-only folder) costs zebrad its copy on disk, not its runs: the
+        // lines stay in memory, and the first one says why.
+        let (log_file, unopened) = match &config.log_file {
+            None => (None, None),
+            Some(log) => match LogFileWriter::spawn(log.clone()) {
+                Ok(writer) => (Some(writer), None),
+                Err(err) => {
+                    tracing::warn!(%err, path = %log.path.display(), "could not open the zebrad log file");
+                    let message = format!(
+                        "could not open {}: {err}; zebrad's output is not written to disk until \
+                         Zeal opens again",
+                        log.path.display()
+                    );
+                    (None, Some(message))
+                }
+            },
+        };
         let (logs, _) = broadcast::channel(config.broadcast_capacity.max(1));
         let (child_tx, child_rx) = mpsc::channel(1024);
-        Ok(Self {
+        let mut actor = Self {
             restarts: RestartTracker::new(config.restart.clone()),
             history: VecDeque::with_capacity(config.history_capacity.min(10_000)),
             config,
@@ -231,9 +255,19 @@ impl Actor {
             next_run_id: 1,
             backoff_until: None,
             pending_stale: None,
+            stale_watch: None,
             pending_start: Vec::new(),
             shutdown_replies: None,
-        })
+        };
+        if let Some(message) = unopened {
+            actor.push_note(Note {
+                at: SystemTime::now(),
+                level: LogLevel::Warn,
+                target: LAUNCHER_TARGET.to_string(),
+                message,
+            });
+        }
+        Ok(actor)
     }
 
     pub(super) async fn run(mut self) {
@@ -364,7 +398,8 @@ impl Actor {
         self.launch(start_replies).await;
     }
 
-    /// Fails `start_replies` with the stale zebrad and shows it in the status.
+    /// Fails `start_replies` with the stale zebrad and shows it in the status
+    /// until it exits ([`Self::watch_stale`]) or a start goes ahead.
     fn report_stale(
         &mut self,
         stale: &StaleProcess,
@@ -372,8 +407,66 @@ impl Actor {
     ) {
         let info = StaleProcessInfo::from(stale);
         self.status.send_modify(|s| s.stale = Some(info));
+        self.watch_stale(stale.pid);
         for reply in start_replies {
             let _ = reply.send(Err(SupervisorError::StaleProcess(stale.clone())));
+        }
+    }
+
+    /// Checks off the actor loop, every [`STALE_WATCH_INTERVAL`], whether the
+    /// stale zebrad `pid` is still alive; once it is gone,
+    /// [`ChildEvent::StaleGone`] takes it off the status. It can exit by
+    /// itself, be ended outside the launcher, or outlive [`STALE_KILL_WAIT`].
+    fn watch_stale(&mut self, pid: u32) {
+        if let Some((watched, task)) = &self.stale_watch {
+            if *watched == pid && !task.is_finished() {
+                return;
+            }
+            task.abort();
+        }
+        let tx = self.child_tx.clone();
+        let task = tokio::spawn(async move {
+            while pidfile::is_alive(pid) {
+                // The actor is gone.
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(STALE_WATCH_INTERVAL).await;
+            }
+            let _ = tx.send(ChildEvent::StaleGone { pid }).await;
+        });
+        self.stale_watch = Some((pid, task));
+    }
+
+    /// The stale zebrad `pid` has exited: the status no longer shows it. A
+    /// start waiting for it to exit after terminating it
+    /// ([`Self::on_stale_terminated`]) goes ahead by itself.
+    fn on_stale_gone(&mut self, pid: u32) {
+        if self
+            .stale_watch
+            .as_ref()
+            .is_some_and(|(watched, _)| *watched == pid)
+        {
+            self.stale_watch = None;
+        }
+        if self
+            .pending_stale
+            .as_ref()
+            .is_some_and(|pending| pending.stale.pid == pid)
+        {
+            return;
+        }
+        let cleared = self.status.send_if_modified(|s| {
+            let shown = s.stale.as_ref().is_some_and(|stale| stale.pid == pid);
+            if shown {
+                s.stale = None;
+            }
+            shown
+        });
+        if cleared {
+            self.note(format!(
+                "the zebrad left behind by an earlier run (pid {pid}) has exited"
+            ));
         }
     }
 
@@ -425,6 +518,9 @@ impl Actor {
     /// another program holds fails the start first.
     async fn launch(&mut self, start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>) {
         self.status.send_modify(|s| s.stale = None);
+        if let Some((_, task)) = self.stale_watch.take() {
+            task.abort();
+        }
 
         let taken = first_taken(&self.config.listeners.borrow());
         if let Some(taken) = taken {
@@ -536,13 +632,25 @@ impl Actor {
     }
 
     fn on_stop(&mut self, replies: Vec<oneshot::Sender<()>>) {
+        // The last command wins: a start waiting for an earlier stop would launch zebrad right
+        // after this stop is answered.
+        if !self.pending_start.is_empty() {
+            for reply in self.pending_start.drain(..) {
+                let _ = reply.send(Err(SupervisorError::Cancelled));
+            }
+            self.note("a start waiting for the stop was cancelled by a later stop".to_string());
+        }
         if let Some(run) = self.run.as_mut() {
             match &mut run.state {
                 RunState::Starting | RunState::Running => {
                     let mut forced = false;
+                    let mut sigterm = false;
                     let note = match run.handle.request_stop() {
                         Ok(StopMethod::StdinClosed) => "stop requested (stdin closed)".to_string(),
-                        Ok(StopMethod::Signal) => "stop requested (SIGTERM)".to_string(),
+                        Ok(StopMethod::Signal) => {
+                            sigterm = true;
+                            "stop requested (SIGTERM)".to_string()
+                        }
                         Ok(StopMethod::Terminated) => {
                             forced = true;
                             "stop requested (terminated: this zebrad cannot stop gracefully on this platform)".to_string()
@@ -558,6 +666,7 @@ impl Actor {
                         deadline: Instant::now() + self.config.stop_grace,
                         escalated: false,
                         forced,
+                        sigterm,
                         replies,
                     });
                     self.status.send_modify(|s| s.phase = Phase::Stopping);
@@ -680,6 +789,7 @@ impl Actor {
             ChildEvent::StaleTerminated { pid, alive } => {
                 self.on_stale_terminated(pid, alive).await
             }
+            ChildEvent::StaleGone { pid } => self.on_stale_gone(pid),
             // Events from a previous run that are still draining.
             _ => {}
         }
@@ -720,17 +830,26 @@ impl Actor {
         let requested = stop.is_some();
         let forced = stop.as_ref().is_some_and(|stop| stop.forced);
         let stopped = requested || late_stop.is_some() || self.shutdown_replies.is_some();
+        // zebrad handles `SIGTERM` only once its runtime runs, just after
+        // `Starting zebrad`: before that, the stop's signal ends it with the
+        // signal's default action.
+        let sigterm_before_handler = stop.as_ref().is_some_and(|stop| stop.sigterm)
+            && exit.code.is_none()
+            && exit.signal.is_some_and(is_sigterm);
         let mut class = classify_exit(exit.code, run.deterministic_cause);
-        if forced && !class.is_deterministic() {
+        if (forced || sigterm_before_handler) && !class.is_deterministic() {
             // The launcher killed zebrad to finish the stop the user asked
-            // for; that is not a crash. (`classify_exit` already gives
-            // `Clean` for exit code 0.) A non-zero exit or a panic during a
-            // graceful stop stays a crash, with `requested` set.
+            // for, or its stop signal did; that is not a crash.
+            // (`classify_exit` already gives `Clean` for exit code 0.) A
+            // non-zero exit or a panic during a graceful stop stays a crash,
+            // with `requested` set.
             class = ExitClass::Clean;
         }
         let detail = run.detail.or_else(|| {
             if forced {
                 Some("killed by the launcher".to_string())
+            } else if sigterm_before_handler {
+                Some("stopped by SIGTERM before zebrad could shut down gracefully".to_string())
             } else {
                 exit.signal
                     .map(|signal| format!("killed by signal {signal}"))
@@ -786,7 +905,10 @@ impl Actor {
             }
         });
 
-        if stopped {
+        // zebrad also exits 0 by itself: at its `state.debug_stop_at_height`, which it exits
+        // at again on every start, or on a `SIGTERM` from outside the launcher. It chose to
+        // stop, so it is not restarted.
+        if stopped || class == ExitClass::Clean {
             self.status.send_modify(|s| s.phase = Phase::Stopped);
             replies.send();
             if self.shutdown_replies.is_none() && !self.pending_start.is_empty() {
@@ -972,6 +1094,17 @@ fn unix_signal(status: &std::process::ExitStatus) -> Option<i32> {
 #[cfg(not(unix))]
 fn unix_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
+}
+
+/// Whether `signal`, as [`unix_signal`] gives it, is `SIGTERM`.
+#[cfg(unix)]
+fn is_sigterm(signal: i32) -> bool {
+    signal == nix::libc::SIGTERM
+}
+
+#[cfg(not(unix))]
+fn is_sigterm(_signal: i32) -> bool {
+    false
 }
 
 async fn wait_for_exit(mut child: Child, run: u64, tx: mpsc::Sender<ChildEvent>) {

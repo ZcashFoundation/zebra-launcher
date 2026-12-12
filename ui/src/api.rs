@@ -419,7 +419,7 @@ fn apply_error(error: JsValue) -> ApplyError {
 }
 
 /// Replaces a node's `zebrad.toml` with the minimal managed file, keeping the old one as
-/// `zebrad.toml.bak`, and returns the new file. Only while the node is stopped or failed.
+/// `zebrad.toml.before-reset`, and returns the new file. Only while the node is stopped or failed.
 pub async fn reset_config(node: &NodeId) -> ApiResult<ConfigDocument> {
     if !is_tauri() {
         return Ok(wire(

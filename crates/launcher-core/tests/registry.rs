@@ -10,7 +10,7 @@ use std::{
     fs,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -25,6 +25,7 @@ use launcher_core::{
     resources,
     settings::{SettingsHandle, SettingsStore},
     supervisor::{Note, StartOptions, SupervisorError},
+    updates::EosStats,
 };
 use launcher_types::{
     ExitClass, LogLevel, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram,
@@ -617,6 +618,97 @@ async fn adding_refuses_a_draft_that_breaks_a_rule_and_leaves_nothing_behind() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_whose_node_cannot_run_leaves_the_list_as_it_was() {
+    // This registry knows only a stable zebrad, so a nightly node's runtime cannot be
+    // created.
+    let fx = fixture().await;
+    let before = fs::read(fx.paths.settings_file()).expect("launcher.json");
+    let err = within(fx.registry.add(NodeDraft {
+        program: NodeProgram::from_channel(ZebradChannel::Nightly),
+        ..draft(Network::Testnet, "Nightly")
+    }))
+    .await
+    .expect_err("no nightly zebrad");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(fx.registry.infos().len(), 1);
+    assert_eq!(fx.settings.nodes().len(), 1, "launcher.json agrees");
+    assert_eq!(
+        fs::read(fx.paths.settings_file()).expect("launcher.json"),
+        before
+    );
+    assert!(
+        !fx.paths
+            .node_folder(&id("zebrad-testnet"))
+            .data_dir()
+            .exists(),
+        "its folder is gone again, so its id is free"
+    );
+    // Nor does one whose list cannot be saved.
+    let settings_file = fx.paths.settings_file();
+    fs::remove_file(&settings_file).expect("remove launcher.json");
+    fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
+    let err = within(fx.registry.add(draft(Network::Testnet, "Unsaved")))
+        .await
+        .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(fx.registry.infos().len(), 1);
+    assert!(
+        !fx.paths
+            .node_folder(&id("zebrad-testnet"))
+            .data_dir()
+            .exists()
+    );
+    fs::remove_dir_all(&settings_file).expect("out of the way");
+    let added = within(fx.registry.add(draft(Network::Testnet, "Stable")))
+        .await
+        .expect("add");
+    assert_eq!(added.id.as_str(), "zebrad-testnet");
+    within(fx.registry.shutdown()).await;
+}
+
+// Linux only: macOS refuses to create a folder whose name is not UTF-8
+// (EILSEQ), so there a zebrad.toml can never fail this way.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_whose_zebrad_toml_cannot_be_written_leaves_no_folder_behind() {
+    use std::os::unix::ffi::OsStrExt;
+
+    // zebrad.toml holds its paths as text, so under a launcher folder whose
+    // name is not UTF-8 it cannot be written, after the node's folder is made.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path().join(std::ffi::OsStr::from_bytes(b"zeal-\xff")));
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    within(settings.save_nodes(vec![NodeSpec {
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    }]))
+    .await
+    .expect("the first node");
+    let registry =
+        registry::spawn(config(&paths, nothing_in_use), settings.clone()).expect("registry");
+    let testnet = draft(Network::Testnet, "Testnet");
+    let err = within(registry.add(testnet.clone()))
+        .await
+        .expect_err("zebrad.toml cannot be written");
+    assert!(
+        err.to_string()
+            .contains("could not create the node's files"),
+        "{err}"
+    );
+    assert_eq!(settings.nodes().len(), 1);
+    assert!(
+        !paths.node_folder(&id("zebrad-testnet")).data_dir().exists(),
+        "its folder is gone again"
+    );
+    let planned =
+        launcher_core::nodes::plan_new_node(&testnet, &settings.nodes(), &paths, &nothing_in_use)
+            .expect("plan");
+    assert_eq!(planned.id.as_str(), "zebrad-testnet", "so its id is free");
+    within(registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_node_can_keep_its_chain_in_a_folder_of_the_users_choosing() {
     let fx = fixture().await;
     let big = fx.dir.path().join("big-disk");
@@ -661,6 +753,286 @@ async fn a_new_node_can_keep_its_chain_in_a_folder_of_the_users_choosing() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A folder whose write probe blocks until [`HungFolder::release`], as a dead network
+/// mount does: the probe file Zeal writes there is a FIFO, whose opening for writing waits
+/// for a reader. Released on drop too, so a failed test does not leave a blocked thread.
+#[cfg(unix)]
+struct HungFolder {
+    dir: std::path::PathBuf,
+    probe: std::path::PathBuf,
+    released: bool,
+}
+
+#[cfg(unix)]
+impl HungFolder {
+    fn new(dir: std::path::PathBuf) -> Self {
+        fs::create_dir_all(&dir).expect("the folder");
+        let probe = dir.join(format!(".zeal-probe-{}", std::process::id()));
+        nix::unistd::mkfifo(&probe, nix::sys::stat::Mode::S_IRWXU).expect("a FIFO");
+        Self {
+            dir,
+            probe,
+            released: false,
+        }
+    }
+
+    /// Lets the probe write through: a reader takes what it writes.
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            let probe = self.probe.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                if let Ok(mut fifo) = fs::File::open(probe) {
+                    let _ = fifo.read_to_end(&mut Vec::new());
+                }
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HungFolder {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_that_hangs_holds_up_only_the_add_that_chose_it() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let soon = Duration::from_secs(3);
+    let mut hung = HungFolder::new(fx.dir.path().join("hung-mount"));
+    let registry = fx.registry.clone();
+    let chosen = hung.dir.display().to_string();
+    let add = tokio::spawn(async move {
+        registry
+            .add(NodeDraft {
+                data_dir: Some(chosen),
+                ..draft(Network::Testnet, "Hung")
+            })
+            .await
+    });
+    // The add is waiting on the folder.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!add.is_finished());
+
+    // Every other change goes on, and the node being added keeps its name.
+    let renamed = support::within_limit(
+        soon,
+        "a rename",
+        fx.registry.update(
+            &first.id,
+            NodeUpdate {
+                name: Some("Main".into()),
+                ..NodeUpdate::default()
+            },
+        ),
+    )
+    .await
+    .expect("a rename");
+    assert_eq!(renamed.name, "Main");
+    let err = support::within_limit(
+        soon,
+        "a second add",
+        fx.registry.add(draft(Network::Testnet, "hung")),
+    )
+    .await
+    .expect_err("the name is the one being added's");
+    assert_eq!(err, NodeError::NameTaken("hung".into()));
+
+    // Once the folder answers, the node is added.
+    hung.release();
+    let added = within(add).await.expect("the add task").expect("added");
+    assert_eq!(added.name, "Hung");
+    assert_eq!(added.data_dir, hung.dir.display().to_string());
+    assert_eq!(fx.registry.infos().len(), 2);
+    assert_eq!(fx.settings.nodes().len(), 2);
+
+    // At quit, an add waiting on its folder does not hold up the shutdown.
+    let mut hung = HungFolder::new(fx.dir.path().join("hung-again"));
+    let registry = fx.registry.clone();
+    let chosen = hung.dir.display().to_string();
+    let add = tokio::spawn(async move {
+        registry
+            .add(NodeDraft {
+                data_dir: Some(chosen),
+                ..draft(Network::Testnet, "Hung again")
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    support::within_limit(soon, "the shutdown", fx.registry.shutdown()).await;
+    hung.release();
+    assert_eq!(
+        within(add).await.expect("the add task"),
+        Err(NodeError::Closed)
+    );
+    assert_eq!(fx.settings.nodes().len(), 2, "nothing more was saved");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_reached_through_a_link_is_the_folder_it_leads_to() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    // `zcash` leads to `big`, as a folder picker hands back the path the user went
+    // through.
+    let big = fx.dir.path().join("big");
+    let zcash = fx.dir.path().join("zcash");
+    fs::create_dir_all(&big).expect("big");
+    std::os::unix::fs::symlink(&big, &zcash).expect("a link");
+    let b = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.join("zebra-b").display().to_string()),
+        ..draft(Network::Testnet, "B")
+    }))
+    .await
+    .expect("B on the big disk");
+    let refused = |dir: std::path::PathBuf, name: &'static str| {
+        let registry = fx.registry.clone();
+        async move {
+            within(registry.add(NodeDraft {
+                data_dir: Some(dir.display().to_string()),
+                ..draft(Network::Mainnet, name)
+            }))
+            .await
+            .expect_err("the folder is another node's")
+        }
+    };
+    // B's folder through the link, and a folder in B's chain state.
+    let err = refused(zcash.join("zebra-b"), "A").await;
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
+        "{err}"
+    );
+    let err = refused(zcash.join("zebra-b").join("state").join("x"), "A").await;
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
+        "{err}"
+    );
+    // The first node's folder, the launcher's data folder, through a link.
+    let launcher = fx.dir.path().join("launcher-link");
+    std::os::unix::fs::symlink(fx.dir.path(), &launcher).expect("a link");
+    let err = refused(launcher.join("data"), "A").await;
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == &first.info().name),
+        "{err}"
+    );
+    // Moving the first node there is refused as well.
+    let err = within(
+        fx.registry
+            .choose_data_dir(&first.id, &zcash.join("zebra-b").display().to_string()),
+    )
+    .await
+    .expect_err("B's folder");
+    assert!(
+        matches!(&err, NodeError::DataDirTaken { holder, .. } if holder == "B"),
+        "{err}"
+    );
+    assert_eq!(first.data_dir(), fx.paths.data_dir());
+    assert_eq!(fx.registry.infos().len(), 2);
+    // A folder of its own through the link is fine.
+    let a = within(fx.registry.add(NodeDraft {
+        data_dir: Some(zcash.join("zebra-a").display().to_string()),
+        ..draft(Network::Mainnet, "A")
+    }))
+    .await
+    .expect("A beside B");
+    assert_ne!(a.data_dir, b.data_dir);
+    within(fx.registry.shutdown()).await;
+}
+
+/// Makes every read of a folder under a `dropped-mount` folder, with links resolved, block
+/// while set, as a network mount that dropped does. Cleared on drop, so the blocked threads
+/// end with the test.
+struct DroppedMount(Arc<AtomicBool>);
+
+impl DroppedMount {
+    /// The registry's configuration for fake-zebrad, resolving folders through `self` and
+    /// giving up on one after 300 ms.
+    fn config(&self, paths: &Paths) -> RegistryConfig {
+        let dropped = self.0.clone();
+        let mut config = config(paths, nothing_in_use);
+        config.resolve_links = Arc::new(move |path| {
+            if path.iter().any(|part| part == "dropped-mount") {
+                while dropped.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            launcher_core::firstrun::resolve(path)
+        });
+        config.folder_read_limit = Duration::from_millis(300);
+        config
+    }
+}
+
+impl Drop for DroppedMount {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_nodes_folder_on_a_dropped_mount_holds_up_a_folder_choice_only_for_a_moment() {
+    let mount = DroppedMount(Arc::new(AtomicBool::new(false)));
+    let fx = fixture_from(true, |paths| mount.config(paths)).await;
+    let first = fx.registry.first().expect("first");
+    let soon = Duration::from_secs(3);
+    let b_dir = fx.dir.path().join("dropped-mount").join("zebra-b");
+    within(fx.registry.add(NodeDraft {
+        data_dir: Some(b_dir.display().to_string()),
+        ..draft(Network::Testnet, "B")
+    }))
+    .await
+    .expect("B on the mount while it answers");
+    mount.0.store(true, Ordering::SeqCst);
+    let healthy = fx.dir.path().join("healthy");
+    let b_named = b_dir.display().to_string();
+    let names_b = |err: &NodeError| matches!(err, NodeError::Failed(why) if why.contains(&b_named));
+
+    // Moving the first node to a healthy folder is refused, naming B's folder...
+    let err = support::within_limit(
+        soon,
+        "a data folder choice",
+        fx.registry
+            .choose_data_dir(&first.id, &healthy.join("first").display().to_string()),
+    )
+    .await
+    .expect_err("B's folder does not answer");
+    assert!(names_b(&err), "{err}");
+    assert_eq!(first.data_dir(), fx.paths.data_dir());
+    // ...and the first node's permits are free again.
+    support::within_limit(soon, "a reset", fx.registry.reset_config(&first.id))
+        .await
+        .expect("the node's data and config permits are free");
+
+    // An add on a healthy folder is refused the same way, and frees its name.
+    let err = support::within_limit(
+        soon,
+        "an add",
+        fx.registry.add(NodeDraft {
+            data_dir: Some(healthy.join("c").display().to_string()),
+            ..draft(Network::Mainnet, "C")
+        }),
+    )
+    .await
+    .expect_err("B's folder does not answer");
+    assert!(names_b(&err), "{err}");
+    support::within_limit(
+        soon,
+        "an add in the default folder",
+        fx.registry.add(draft(Network::Mainnet, "C")),
+    )
+    .await
+    .expect("the name is free again");
+    assert_eq!(fx.registry.infos().len(), 3);
+
+    drop(mount);
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_data_folders_follow_the_nodes() {
     let fx = fixture().await;
@@ -671,9 +1043,14 @@ async fn the_data_folders_follow_the_nodes() {
             .map(|dir| (dir.node.to_string(), dir.path.display().to_string()))
             .collect()
     };
+    // The folder a node's chain database is in: `state` in its state folder.
+    let chain = |data_dir: &std::path::Path| data_dir.join("state").join("state");
     assert_eq!(
         listed(&dirs.borrow_and_update()),
-        vec![(first.id.to_string(), first.data_dir.clone())]
+        vec![(
+            first.id.to_string(),
+            chain(first.data_dir.as_ref()).display().to_string()
+        )]
     );
     // A node added on a disk of its own comes next.
     let big = fx.dir.path().join("big-disk");
@@ -688,7 +1065,7 @@ async fn the_data_folders_follow_the_nodes() {
         .expect("the registry runs");
     assert_eq!(
         listed(&dirs.borrow_and_update())[1],
-        (added.id.to_string(), big.display().to_string())
+        (added.id.to_string(), chain(&big).display().to_string())
     );
     // Another folder for it, then its removal.
     let other = fx.dir.path().join("other-disk");
@@ -698,7 +1075,7 @@ async fn the_data_folders_follow_the_nodes() {
     )
     .await
     .expect("another folder");
-    within(dirs.wait_for(|dirs| dirs.get(1).is_some_and(|dir| dir.path == other)))
+    within(dirs.wait_for(|dirs| dirs.get(1).is_some_and(|dir| dir.path == chain(&other))))
         .await
         .expect("the registry runs");
     within(fx.registry.remove(&added.id, false))
@@ -707,6 +1084,114 @@ async fn the_data_folders_follow_the_nodes() {
     within(dirs.wait_for(|dirs| dirs.len() == 1))
         .await
         .expect("the registry runs");
+    within(fx.registry.shutdown()).await;
+}
+
+/// The folder whose volume `firstrun::volume_within` measures for `path`: the nearest of `path`
+/// and its ancestors that is a folder, with links resolved.
+#[cfg(unix)]
+fn measured(path: &std::path::Path) -> std::path::PathBuf {
+    path.ancestors()
+        .find(|dir| dir.is_dir())
+        .expect("the test's temp folder exists")
+        .canonicalize()
+        .expect("a folder that exists resolves")
+}
+
+/// A user who keeps the chain on another disk through a link at `<data folder>/state`, or
+/// whose legacy import moved a linked `state` to `<data folder>/state/state`: the machine
+/// sampler reads the volume the chain is on, not the data folder's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_volume_read_for_a_node_is_the_one_its_chain_state_is_on() {
+    use std::os::unix::fs::symlink;
+
+    let fx = fixture().await;
+    let mut dirs = fx.registry.watch_data_dirs();
+    let root = fx.dir.path();
+    let (linked, linked_disk) = (root.join("linked"), root.join("big-disk"));
+    fs::create_dir_all(&linked).expect("data folder");
+    fs::create_dir_all(&linked_disk).expect("other disk");
+    symlink(&linked_disk, linked.join("state")).expect("link the state folder");
+    let (imported, imported_disk) = (root.join("imported"), root.join("old-disk"));
+    fs::create_dir_all(imported.join("state")).expect("state folder");
+    fs::create_dir_all(&imported_disk).expect("other disk");
+    symlink(&imported_disk, imported.join("state/state")).expect("link the imported state");
+    let fresh = root.join("fresh");
+    for (name, dir) in [
+        ("Linked", &linked),
+        ("Imported", &imported),
+        ("Fresh", &fresh),
+    ] {
+        within(fx.registry.add(NodeDraft {
+            data_dir: Some(dir.display().to_string()),
+            ..draft(Network::Testnet, name)
+        }))
+        .await
+        .expect("add");
+    }
+    within(dirs.wait_for(|dirs| dirs.len() == 4))
+        .await
+        .expect("the registry runs");
+    let read = dirs.borrow_and_update().clone();
+    assert_eq!(measured(&read[1].path), measured(&linked_disk), "{read:?}");
+    assert_eq!(
+        measured(&read[2].path),
+        measured(&imported_disk),
+        "{read:?}"
+    );
+    // A node that has no chain state yet is measured at its data folder, and never above it.
+    assert_eq!(measured(&read[3].path), measured(&fresh), "{read:?}");
+    assert_eq!(read[3].data_dir, fresh, "{read:?}");
+    within(fx.registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_the_node_list_could_not_keep_leaves_zebrad_toml_as_it_was() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let before = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    let old_state = first.state_dir();
+    assert!(before.contains(&*old_state.to_string_lossy()), "{before}");
+    // launcher.json cannot be replaced: a folder that is not empty is in its place.
+    let settings_file = fx.paths.settings_file();
+    fs::remove_file(&settings_file).expect("remove launcher.json");
+    fs::create_dir_all(settings_file.join("in-the-way")).expect("a folder in its place");
+
+    let other = fx.dir.path().join("other-disk");
+    let err = within(
+        fx.registry
+            .choose_data_dir(&first.id, &other.display().to_string()),
+    )
+    .await
+    .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(first.state_dir(), old_state);
+    let after = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(after.contains(&*old_state.to_string_lossy()), "{after}");
+    assert!(
+        !after.contains(&*other.to_string_lossy()),
+        "zebrad would sync into the folder Zeal did not save: {after}"
+    );
+
+    let err = within(fx.registry.update(
+        &first.id,
+        NodeUpdate {
+            network: Some(Network::Testnet),
+            ..NodeUpdate::default()
+        },
+    ))
+    .await
+    .expect_err("the list cannot be saved");
+    assert!(matches!(err, NodeError::Failed(_)), "{err}");
+    assert_eq!(first.info().network, Network::Mainnet);
+    let after = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(after.contains("network = \"Mainnet\""), "{after}");
+    let rpc = first.spec().port(PortRole::Rpc).expect("an RPC port");
+    assert!(
+        after.contains(&format!("listen_addr = \"127.0.0.1:{rpc}\"")),
+        "{after}"
+    );
     within(fx.registry.shutdown()).await;
 }
 
@@ -797,6 +1282,8 @@ async fn removing_stops_the_node_and_keeps_or_deletes_its_data() {
 async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
     use std::os::unix::fs::PermissionsExt;
 
+    use launcher_core::firstrun;
+
     let fx = fixture().await;
     let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
         .await
@@ -817,15 +1304,22 @@ async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
     let err = within(fx.registry.remove(&added.id, true))
         .await
         .expect_err("the locked folder stays");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+    // The chain state was moved aside before it was deleted.
+    let trash = firstrun::trash_dir(&node.state_dir());
+    fs::set_permissions(
+        trash.join("v29").join("testnet"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("unlock");
     assert!(
         matches!(
             &err,
             NodeError::LeftBehind { name, path, .. }
-                if name == "Zebra · Testnet" && *path == node.state_dir().display().to_string()
+                if name == "Zebra · Testnet" && *path == trash.display().to_string()
         ),
         "{err}"
     );
+    assert!(!node.state_dir().exists());
     assert!(
         fx.registry.node(&added.id).is_err(),
         "the node left the list"
@@ -840,6 +1334,189 @@ async fn a_removal_leaves_the_list_first_and_names_what_it_could_not_delete() {
         "zebrad-testnet-2",
         "the folder keeps its id"
     );
+
+    // What an earlier deletion of the next node's state left cannot be
+    // removed either, and zebrad made a new state since: the deletion stops
+    // at the leftover, so the whole state stays, and the error names it.
+    let state = fx.registry.node(&next.id).expect("lookup").state_dir();
+    let leftover = firstrun::trash_dir(&state).join("v29").join("testnet");
+    fs::create_dir_all(&leftover).expect("a leftover");
+    fs::write(leftover.join("000001.sst"), b"blocks").expect("a block file");
+    fs::set_permissions(&leftover, fs::Permissions::from_mode(0o500)).expect("lock it");
+    fs::create_dir_all(state.join("v29")).expect("a new state");
+    let err = within(fx.registry.remove(&next.id, true))
+        .await
+        .expect_err("the leftover stays");
+    fs::set_permissions(&leftover, fs::Permissions::from_mode(0o700)).expect("unlock");
+    assert!(
+        matches!(
+            &err,
+            NodeError::LeftBehind { name, path, why }
+                if name == "Next"
+                    && *path == state.display().to_string()
+                    && why.contains("state.deleting")
+        ),
+        "{err}"
+    );
+    assert!(state.join("v29").is_dir(), "the new state stays");
+    within(fx.registry.shutdown()).await;
+}
+
+/// What deletions of chain states that a quit cut short left in
+/// `state.deleting` goes at the next launch, in the background: next to a
+/// listed node's state, next to the launcher's own (a removed first node's)
+/// and in a removed node's folder, which no listed node owns. The new state
+/// and the rest of the folders stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_deletes_what_a_cut_short_deletion_left() {
+    use launcher_core::firstrun;
+
+    let fx = fixture().await;
+    let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let first = fx.registry.first().expect("first");
+    within(fx.registry.shutdown()).await;
+    drop(fx.registry);
+    drop(fx.settings);
+
+    let removed = fx.paths.nodes_dir().join("zebrad-testnet-7");
+    let trashes: Vec<_> = [node.state_dir(), first.state_dir(), removed.join("state")]
+        .iter()
+        .map(|state| firstrun::trash_dir(state))
+        .collect();
+    for trash in &trashes {
+        let chain = trash.join("v27").join("testnet");
+        fs::create_dir_all(&chain).expect("a leftover");
+        fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+    }
+    // zebrad made a new state next to the leftover.
+    fs::create_dir_all(node.state_dir().join("v27")).expect("a new state");
+    fs::write(removed.join("zebrad.toml"), b"").expect("a removed node's config");
+
+    let settings = SettingsStore::open(&fx.paths).expect("reopen");
+    let registry =
+        registry::spawn(config(&fx.paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    within(async {
+        while trashes
+            .iter()
+            .any(|trash| fs::symlink_metadata(trash).is_ok())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(node.state_dir().join("v27").is_dir(), "the new state stays");
+    assert!(
+        removed.join("zebrad.toml").exists(),
+        "and the removed node's folder"
+    );
+    within(registry.shutdown()).await;
+}
+
+/// A `state` link whose folder was deleted by hand does not keep its node's
+/// folder, and so its id, from going with the node.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_deletes_a_state_link_that_leads_nowhere() {
+    let fx = fixture().await;
+    let added = within(fx.registry.add(draft(Network::Testnet, "Linked")))
+        .await
+        .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let state = node.state_dir();
+    let _ = fs::remove_dir_all(&state);
+    std::os::unix::fs::symlink(node.paths.data_dir().join("chains/testnet"), &state)
+        .expect("a link to a folder that is gone");
+
+    assert_eq!(within(fx.registry.remove(&added.id, true)).await, Ok(0));
+    assert!(
+        !node.paths.data_dir().exists(),
+        "the node's folder goes with the link"
+    );
+    let next = within(fx.registry.add(draft(Network::Testnet, "Next")))
+        .await
+        .expect("add");
+    assert_eq!(next.id, added.id, "and frees its id");
+    within(fx.registry.shutdown()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_folder_stays_out_of_reach_while_a_removal_deletes_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let big = fx.dir.path().join("big-disk");
+    let added = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "Old")
+    }))
+    .await
+    .expect("add");
+    let node = fx.registry.node(&added.id).expect("lookup");
+    let chain = big.join("state").join("v29").join("testnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+    // The deletion takes a while: the node's own folder holds a folder whose files
+    // cannot be removed, which the removal retries for a moment before it reports it.
+    let locked = node.paths.data_dir().join("locked");
+    fs::create_dir_all(&locked).expect("a folder");
+    fs::write(locked.join("file"), b"").expect("a file");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("lock it");
+    if fs::write(locked.join("probe"), b"").is_ok() {
+        // Permissions do not bind this user (root): nothing to test.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+        within(fx.registry.shutdown()).await;
+        return;
+    }
+
+    let mut nodes = fx.registry.watch_nodes();
+    let registry = fx.registry.clone();
+    let id = added.id.clone();
+    let removal = tokio::spawn(async move { registry.remove(&id, true).await });
+    within(nodes.wait_for(|nodes| nodes.len() == 1))
+        .await
+        .expect("the node left the list");
+    // Its files are being deleted: its data folder is no other node's yet.
+    let err = within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "New")
+    }))
+    .await
+    .expect_err("the old node's data is being deleted there");
+    assert!(!removal.is_finished(), "the deletion still runs");
+    assert!(
+        matches!(&err, NodeError::DataDirDeleting { holder, .. } if holder == "Old"),
+        "{err}"
+    );
+    let err = within(
+        fx.registry
+            .choose_data_dir(&first.id, &big.display().to_string()),
+    )
+    .await
+    .expect_err("the old node's data is being deleted there");
+    assert!(
+        matches!(&err, NodeError::DataDirDeleting { holder, .. } if holder == "Old"),
+        "{err}"
+    );
+
+    // Once the removal has ended, the folder is free.
+    let removed = within(removal).await.expect("the removal task");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("unlock");
+    assert!(
+        matches!(&removed, Err(NodeError::LeftBehind { .. })),
+        "{removed:?}"
+    );
+    assert!(!big.join("state").exists(), "the old chain is gone");
+    within(fx.registry.add(NodeDraft {
+        data_dir: Some(big.display().to_string()),
+        ..draft(Network::Testnet, "New")
+    }))
+    .await
+    .expect("the folder is free again");
     within(fx.registry.shutdown()).await;
 }
 
@@ -888,6 +1565,72 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_from_being_remo
         .await
         .expect("removed");
     assert!(!chain.exists());
+    within(fx.registry.shutdown()).await;
+}
+
+/// Pids are reused: the pid an earlier launcher run recorded for one node
+/// can belong to the zebrad this launcher now runs for another node, from
+/// the same binary (nodes on one channel share it). That zebrad is no
+/// leftover: the node starts and can be removed, and the other node's
+/// zebrad is never terminated for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_nodes_zebrad_on_a_recorded_pid_is_not_a_leftover() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("the first node");
+    let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let second = fx.registry.node(&added.id).expect("lookup");
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("start the first node");
+    let pid = first
+        .supervisor
+        .status()
+        .pid
+        .expect("the first node's zebrad");
+    // The second node's pid file, left by an earlier run an hour ago, names
+    // the first node's zebrad now.
+    let recorded = || {
+        let path = second.paths.pidfile();
+        pidfile::write(&path, pid, &fake_zebrad()).expect("pid file");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(3600)))
+            .expect("backdate the pid file");
+    };
+    let first_still_runs = |when: &str| {
+        let status = first.supervisor.status();
+        assert_eq!(status.phase, Phase::Running, "{when}");
+        assert_eq!(status.pid, Some(pid), "{when}");
+        assert!(pidfile::is_alive(pid), "{when}");
+    };
+
+    recorded();
+    within(second.start(&done(), StartOptions::default()))
+        .await
+        .expect("the second node starts");
+    assert_eq!(second.supervisor.status().stale, None);
+    first_still_runs("after a plain start");
+    within(second.supervisor.stop())
+        .await
+        .expect("stop the second node");
+
+    recorded();
+    within(second.start(&done(), StartOptions { kill_stale: true }))
+        .await
+        .expect("the second node starts");
+    first_still_runs("after a start that terminates a leftover");
+    within(second.supervisor.stop())
+        .await
+        .expect("stop the second node");
+
+    recorded();
+    within(fx.registry.remove(&added.id, true))
+        .await
+        .expect("the second node is removed");
+    first_still_runs("after the removal");
     within(fx.registry.shutdown()).await;
 }
 
@@ -993,6 +1736,107 @@ async fn the_first_run_gives_the_first_node_its_networks_id_and_ports() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_node_keeps_its_network_until_it_is_stopped() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let mut eos = fx.registry.eos_stats();
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    within(eos.wait_for(|eos| matches!(eos, EosStats::Mainnet(Some(_)))))
+        .await
+        .expect("the Mainnet node's statistics");
+    let to_testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    let err = within(fx.registry.update(&first.id, to_testnet.clone()))
+        .await
+        .expect_err("zebrad runs Mainnet");
+    assert!(err.to_string().contains("stop zebrad first"), "{err}");
+    // Nothing changed: the node, its zebrad.toml, its herd and the end of support it reports.
+    let info = first.info();
+    assert_eq!(info.network, Network::Mainnet);
+    assert_eq!(info.name, "Zebra · Mainnet");
+    assert_eq!(fx.settings.nodes()[0].network, Network::Mainnet);
+    let toml = fs::read_to_string(first.paths.zebrad_config()).expect("zebrad.toml");
+    assert!(toml.contains("network = \"Mainnet\""), "{toml}");
+    assert!(
+        matches!(*eos.borrow(), EosStats::Mainnet(Some(_))),
+        "the end of support stays known"
+    );
+    // Other changes do not wait for a stop.
+    let renamed = within(fx.registry.update(
+        &first.id,
+        NodeUpdate {
+            name: Some("Main".into()),
+            ..NodeUpdate::default()
+        },
+    ))
+    .await
+    .expect("a new name");
+    assert_eq!(renamed.name, "Main");
+
+    // Stopped, it moves.
+    within(first.supervisor.stop()).await.expect("stop");
+    let moved = within(fx.registry.update(&first.id, to_testnet))
+        .await
+        .expect("a stopped node moves");
+    assert_eq!(moved.network, Network::Testnet);
+    within(fx.registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_log_file_cannot_be_opened_does_not_keep_zeal_from_opening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let first = NodeSpec {
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    let second = NodeSpec {
+        id: id("zebrad-testnet"),
+        layout: NodeLayout::Folder,
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Testnet)
+    };
+    within(settings.save_nodes(vec![first.clone(), second.clone()]))
+        .await
+        .expect("two nodes");
+    within(settings.update(|s| s.first_run_done = true))
+        .await
+        .expect("first run");
+    // The second node's zebrad.log cannot be opened for appending (as when a run as
+    // root left it root's): here a folder is in its place.
+    let log = paths.node_folder(&second.id).zebrad_log();
+    fs::create_dir_all(&log).expect("a folder in its place");
+
+    let registry =
+        registry::spawn(config(&paths, nothing_in_use), settings.clone()).expect("Zeal opens");
+    assert_eq!(registry.infos().len(), 2);
+    // The node says why its output is not on disk, and runs.
+    let node = registry.node(&second.id).expect("the second node");
+    let history = within(node.supervisor.history_since(0))
+        .await
+        .expect("the supervisor runs");
+    assert!(
+        contains(&history, &log.display().to_string()),
+        "{:#?}",
+        messages(&history)
+    );
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("it starts");
+    let first = registry.node(&first.id).expect("the first node");
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("so does the first");
+    within(registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_node_list_and_its_changes_survive_a_restart() {
     let fx = fixture().await;
     let added = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
@@ -1022,6 +1866,70 @@ async fn the_node_list_and_its_changes_survive_a_restart() {
     assert_eq!(infos[1], renamed);
     assert_eq!(settings.nodes()[1].layout, NodeLayout::Folder);
     within(registry.shutdown()).await;
+}
+
+/// A node stopping on its way to a start (a restart, a config apply) runs
+/// again without the user: an update that stops it must bring it back. A
+/// node the user stops is left stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_brings_back_a_node_it_stops_halfway_through_a_restart() {
+    // zebrad ignores the stop request, so the node stays Stopping until the
+    // supervisor kills it after the grace period (3 s).
+    let fx = fixture_from(true, |paths| {
+        config_with_modes(paths, nothing_in_use, |_| "hang-on-signal")
+    })
+    .await;
+    let node = fx.registry.first().expect("first");
+    within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+
+    let restart = tokio::spawn({
+        let node = node.clone();
+        async move { node.restart(&done()).await }
+    });
+    wait_for(&fx.registry, &node.id, "stopping", |status| {
+        status.phase == Phase::Stopping
+    })
+    .await;
+    assert_eq!(
+        fx.registry.running_nodes(),
+        std::slice::from_ref(&node.id),
+        "what the marker lists: the restart starts it again"
+    );
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    assert_eq!(
+        within(fx.registry.take_stopped_for_update()).await,
+        std::slice::from_ref(&node.id),
+        "a failed install brings it back"
+    );
+    within(restart)
+        .await
+        .expect("the restart task")
+        .expect("restarted");
+
+    // Stopped by the user: not brought back.
+    let stop = tokio::spawn({
+        let node = node.clone();
+        async move { node.supervisor.stop().await }
+    });
+    wait_for(&fx.registry, &node.id, "stopping", |status| {
+        status.phase == Phase::Stopping
+    })
+    .await;
+    assert!(fx.registry.running_nodes().is_empty());
+    within(fx.registry.stop_for_update())
+        .await
+        .expect("stop for the update");
+    assert!(
+        within(fx.registry.take_stopped_for_update())
+            .await
+            .is_empty()
+    );
+    within(stop).await.expect("the stop task").expect("stopped");
+    within(fx.registry.shutdown()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1171,7 +2079,7 @@ async fn the_end_of_support_follower_waits_once_the_mainnet_nodes_runtime_ended(
         changes += 1;
     }
     assert!(changes <= 1, "{changes} changes while nothing changed");
-    assert_eq!(*eos.borrow(), None);
+    assert_eq!(*eos.borrow(), EosStats::Mainnet(None));
     within(shutdown).await.expect("join");
 }
 
@@ -1197,24 +2105,118 @@ async fn the_updater_follows_the_herd_and_the_mainnet_nodes_statistics() {
     within(testnet_stats.wait_for(Option::is_some))
         .await
         .expect("Testnet stats");
-    assert_eq!(*eos.borrow(), None, "not the Testnet node's statistics");
+    assert_eq!(
+        *eos.borrow(),
+        EosStats::Mainnet(None),
+        "not the Testnet node's statistics"
+    );
 
     // The Mainnet node's statistics are the ones.
     let first = fx.registry.first().expect("first");
     within(first.start(&done(), StartOptions::default()))
         .await
         .expect("start");
-    within(eos.wait_for(Option::is_some))
+    within(eos.wait_for(|eos| matches!(eos, EosStats::Mainnet(Some(_)))))
         .await
         .expect("the Mainnet node's statistics");
     within(fx.registry.stop_all()).await.expect("stop all");
     within(herd.wait_for(|status| status.phase == Phase::Stopped))
         .await
         .expect("the herd stops");
-    within(eos.wait_for(Option::is_none))
+    within(eos.wait_for(|eos| *eos == EosStats::Mainnet(None)))
         .await
         .expect("no statistics while it is stopped");
+
+    // Without a node on Mainnet, nothing has an end of support: the updater
+    // drops the estimate it kept while the node was stopped.
+    let network = |network| NodeUpdate {
+        network: Some(network),
+        ..NodeUpdate::default()
+    };
+    within(fx.registry.update(&first.id, network(Network::Testnet)))
+        .await
+        .expect("to Testnet");
+    within(eos.wait_for(|eos| *eos == EosStats::NoMainnetNode))
+        .await
+        .expect("no Mainnet node");
+    within(fx.registry.update(&first.id, network(Network::Mainnet)))
+        .await
+        .expect("back to Mainnet");
+    within(eos.wait_for(|eos| *eos == EosStats::Mainnet(None)))
+        .await
+        .expect("a Mainnet node again");
+    within(fx.registry.remove(&first.id, false))
+        .await
+        .expect("remove");
+    within(eos.wait_for(|eos| *eos == EosStats::NoMainnetNode))
+        .await
+        .expect("no Mainnet node");
     within(fx.registry.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_updater_reads_the_end_of_support_of_a_mainnet_node_that_is_not_the_first() {
+    let fx = fixture().await;
+    // The first Mainnet node stays stopped; a second Mainnet node runs.
+    let second = within(
+        fx.registry
+            .add(draft(Network::Mainnet, "Zebra · Mainnet 2")),
+    )
+    .await
+    .expect("add");
+    let second = fx.registry.node(&second.id).expect("lookup");
+    let mut eos = fx.registry.eos_stats();
+    within(second.start(&done(), StartOptions::default()))
+        .await
+        .expect("start");
+    within(
+        eos.wait_for(|eos| matches!(eos, EosStats::Mainnet(Some(stats)) if stats.eos.is_some())),
+    )
+    .await
+    .expect("the running Mainnet node's end of support");
+    within(fx.registry.shutdown()).await;
+}
+
+/// An apply whose rollback failed (a full disk, say) left the refused file
+/// and its marker. Reset to managed defaults, the fix the dashboard offers
+/// for the failed start, undoes that change first instead of being refused
+/// as "still being applied" until Zeal is relaunched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resetting_the_config_after_a_failed_rollback_undoes_that_change_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    paths.ensure_dirs().expect("dirs");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    within(settings.save_nodes(vec![NodeSpec {
+        ports: zebrad_ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    }]))
+    .await
+    .expect("the first node");
+    let registry =
+        registry::spawn(config(&paths, nothing_in_use), settings.clone()).expect("registry");
+    let first = registry.first().expect("first");
+    let files = paths.launcher_node();
+    let good = fs::read_to_string(files.zebrad_config()).expect("zebrad.toml");
+    let refused = format!("{good}\n[mempool]\nbogus = 1\n");
+    fs::write(files.zebrad_config_backup(), &good).expect("backup");
+    fs::write(files.pending_apply_marker(), "").expect("marker");
+    fs::write(files.zebrad_config(), &refused).expect("the refused file");
+
+    let document = within(registry.reset_config(&first.id))
+        .await
+        .expect("reset");
+    assert_eq!(document, config::read(&files).expect("read"));
+    assert!(!files.pending_apply_marker().exists());
+    assert_eq!(
+        fs::read_to_string(files.zebrad_config_before_reset()).expect("kept"),
+        good
+    );
+    assert_eq!(
+        fs::read_to_string(files.zebrad_config_abandoned()).expect("abandoned"),
+        refused
+    );
+    within(registry.shutdown()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1257,8 +2259,8 @@ async fn resetting_the_config_of_a_node_that_kept_its_peer_cache_gives_it_its_ow
     );
     assert!(document.text.contains("cache_dir"), "{}", document.text);
     assert!(
-        fs::read_to_string(files.zebrad_config_backup())
-            .expect("backup")
+        fs::read_to_string(files.zebrad_config_before_reset())
+            .expect("kept")
             .contains("/srv/peers")
     );
     assert_eq!(settings.nodes()[0].peer_cache, PeerCache::Own);

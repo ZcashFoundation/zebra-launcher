@@ -12,7 +12,8 @@ use std::{
     fs,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_types::{
@@ -21,6 +22,7 @@ use launcher_types::{
 
 use crate::{
     clock,
+    logfile::{self, RotatingLogConfig},
     paths::{NodePaths, Paths},
     updates,
 };
@@ -42,15 +44,23 @@ pub fn bundled_zebrad_version() -> &'static str {
 /// The last `n` lines of `path`, reading at most the last 1 MiB. Invalid
 /// UTF-8 is replaced.
 pub fn tail_lines(path: &Path, n: usize) -> io::Result<String> {
+    let (lines, _) = tail_within(path, n, TAIL_MAX_BYTES)?;
+    Ok(join_lines(lines))
+}
+
+/// The last `n` lines of `path`, reading at most its last `max_bytes`, and
+/// how many bytes were read. Invalid UTF-8 is replaced.
+fn tail_within(path: &Path, n: usize, max_bytes: u64) -> io::Result<(Vec<String>, u64)> {
     let mut file = fs::File::open(path)?;
     let len = file.metadata()?.len();
-    let start = len.saturating_sub(TAIL_MAX_BYTES);
+    let start = len.saturating_sub(max_bytes);
     // One byte before the window tells whether it starts at a line start.
     let before = start.min(1);
     file.seek(SeekFrom::Start(start - before))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     let mid_line = before == 1 && bytes.first().is_some_and(|&b| b != b'\n');
+    // `before` is 0 or 1, so it fits in a usize.
     let window = bytes.get(before as usize..).unwrap_or_default();
     let text = String::from_utf8_lossy(window);
     let mut lines: Vec<&str> = text.lines().collect();
@@ -59,46 +69,154 @@ pub fn tail_lines(path: &Path, n: usize) -> io::Result<String> {
         lines.remove(0);
     }
     let skip = lines.len().saturating_sub(n);
-    let mut tail = lines[skip..].join("\n");
-    if !tail.is_empty() {
-        tail.push('\n');
-    }
-    Ok(tail)
+    // The vector holds the bytes read, so its length fits in a u64.
+    let read = bytes.len() as u64;
+    Ok((
+        lines[skip..].iter().map(|&line| line.to_owned()).collect(),
+        read,
+    ))
 }
 
-/// The newest of the daily launcher logs that `tracing-appender` writes for
-/// `log_file` (`launcher.log` becomes `launcher.<date>.log`), or `log_file`
-/// itself if it exists and there are no dated files.
-pub fn latest_launcher_log(log_file: &Path) -> Option<PathBuf> {
-    let dir = log_file.parent()?;
-    let stem = log_file.file_stem()?.to_str()?;
-    let ext = log_file.extension()?.to_str()?;
+/// `lines`, each ended by a newline.
+fn join_lines(lines: Vec<String>) -> String {
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// The last `n` lines across `files`, newest file first: when the newest has
+/// fewer, the ones before it fill in (a log just rotated, or a daily log just
+/// started). At most 1 MiB is read in all. An older file that cannot be read
+/// ends the walk with a note in place of its lines.
+pub fn tail_files(files: &[PathBuf], n: usize) -> io::Result<String> {
+    let Some((newest, older)) = files.split_first() else {
+        return Ok(String::new());
+    };
+    let (mut lines, mut read) = tail_within(newest, n, TAIL_MAX_BYTES)?;
+    for path in older {
+        let missing = n.saturating_sub(lines.len());
+        let budget = TAIL_MAX_BYTES.saturating_sub(read);
+        if missing == 0 || budget == 0 {
+            break;
+        }
+        match tail_within(path, missing, budget) {
+            Ok((mut earlier, bytes)) => {
+                earlier.append(&mut lines);
+                lines = earlier;
+                read = read.saturating_add(bytes);
+            }
+            Err(err) => {
+                lines.insert(0, format!("(could not read {}: {err})", path.display()));
+                break;
+            }
+        }
+    }
+    Ok(join_lines(lines))
+}
+
+/// When a daily log, such as the launcher's, last wrote a line. Its appender
+/// rolls only forward, to the date of the newest write, so that date names
+/// the file it is writing even after the clock was set back. Each write
+/// records into it without a lock.
+#[derive(Debug, Default)]
+pub struct NewestWrite(AtomicU64);
+
+impl NewestWrite {
+    /// Nothing written yet.
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Records a write at `at`. A time before one already recorded, or before
+    /// the Unix epoch, changes nothing.
+    pub fn record(&self, at: SystemTime) {
+        if let Ok(since) = at.duration_since(UNIX_EPOCH) {
+            self.0.fetch_max(since.as_secs(), Ordering::Relaxed);
+        }
+    }
+
+    /// The newest write, to the second, or `None` before the first.
+    pub fn get(&self) -> Option<SystemTime> {
+        match self.0.load(Ordering::Relaxed) {
+            0 => None,
+            secs => UNIX_EPOCH.checked_add(Duration::from_secs(secs)),
+        }
+    }
+}
+
+/// The daily launcher logs that `tracing-appender` writes for `log_file`
+/// (`launcher.log` becomes `launcher.<date>.log`), newest first, or
+/// `log_file` itself if it exists and there are no dated files.
+///
+/// `newest_write` is when this run's launcher log last wrote a line (see
+/// [`NewestWrite`]). A file dated after it was left by an earlier run whose
+/// clock was ahead, and is left out: this run writes to an older date.
+pub fn launcher_logs(log_file: &Path, newest_write: Option<SystemTime>) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem), Some(ext)) = (
+        log_file.parent(),
+        log_file.file_stem().and_then(|stem| stem.to_str()),
+        log_file.extension().and_then(|ext| ext.to_str()),
+    ) else {
+        return Vec::new();
+    };
     let prefix = format!("{stem}.");
     let suffix = format!(".{ext}");
-    let newest = fs::read_dir(dir)
-        .ok()?
+    // `YYYY-MM-DD`, as the appender names its daily files (in UTC).
+    let newest_date = newest_write.map(|at| {
+        let mut stamp = clock::rfc3339(at);
+        stamp.truncate(stamp.find('T').unwrap_or(stamp.len()));
+        stamp
+    });
+    let mut dated: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with(&prefix) && name.ends_with(&suffix))
         .filter(|name| name.len() > prefix.len() + suffix.len())
-        // ISO dates sort lexicographically.
-        .max();
-    match newest {
-        Some(name) => Some(dir.join(name)),
-        None => log_file.is_file().then(|| log_file.to_path_buf()),
+        .filter(|name| {
+            name.strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .is_some_and(|date| newest_date.as_deref().is_none_or(|newest| date <= newest))
+        })
+        .collect();
+    if dated.is_empty() {
+        return if log_file.is_file() {
+            vec![log_file.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    }
+    // ISO dates sort lexicographically.
+    dated.sort_unstable_by(|a, b| b.cmp(a));
+    dated.into_iter().map(|name| dir.join(name)).collect()
+}
+
+/// The tail of the log in `files` (newest first) for the bundle: its last
+/// [`TAIL_LINES`] lines (see [`tail_files`]), or a note when there is no log
+/// file yet or the newest cannot be read.
+pub fn log_tail(files: &[PathBuf]) -> String {
+    let Some(newest) = files.first() else {
+        return "(no log file yet)\n".to_string();
+    };
+    match tail_files(files, TAIL_LINES) {
+        Ok(tail) => tail,
+        Err(err) => format!("(could not read {}: {err})\n", newest.display()),
     }
 }
 
-/// The tail of the log at `path` for the bundle: its last [`TAIL_LINES`]
-/// lines, or a note when there is no log file yet or it cannot be read.
-pub fn log_tail(path: Option<PathBuf>) -> String {
-    let Some(path) = path else {
-        return "(no log file yet)\n".to_string();
-    };
-    match tail_lines(&path, TAIL_LINES) {
-        Ok(tail) => tail,
-        Err(err) => format!("(could not read {}: {err})\n", path.display()),
-    }
+/// A node's zebrad log files, newest first: the current file, which may not
+/// exist yet, then the rotated ones that do.
+fn zebrad_logs(node: &NodePaths) -> Vec<PathBuf> {
+    let config = RotatingLogConfig::new(node.zebrad_log());
+    let mut files = vec![config.path.clone()];
+    files.extend(
+        logfile::existing_files(&config)
+            .into_iter()
+            .filter(|path| *path != config.path),
+    );
+    files
 }
 
 /// `url` with any `user:password@` removed from its authority.
@@ -136,17 +254,20 @@ pub struct NodeReport<'a> {
 
 /// Builds the diagnostics text, reading what it includes from `paths` (the
 /// updater record and the pending-update marker, see [`updates`], and the
-/// tail of the newest launcher log) and from each node's files (its managed
+/// tail of the launcher's daily logs) and from each node's files (its managed
 /// `zebrad.toml` and the tail of its log, see [`log_tail`]). The computer's
 /// part is [`machine_section`].
 ///
 /// `sidecar` is the stable zebrad binary the launcher resolved, if known. Each
 /// node report also carries the binary resolved for its own channel.
+/// `launcher_log_written` is when the launcher log last wrote a line, which
+/// dates the file it is writing (see [`launcher_logs`]).
 pub fn bundle(
     paths: &Paths,
     settings: &Settings,
     nodes: &[NodeReport<'_>],
     sidecar: Option<&Path>,
+    launcher_log_written: Option<SystemTime>,
 ) -> String {
     let mut out = String::new();
     let section = |out: &mut String, title: &str| {
@@ -214,7 +335,7 @@ pub fn bundle(
     section(&mut out, &format!("launcher log, last {TAIL_LINES} lines"));
     push_block(
         &mut out,
-        &log_tail(latest_launcher_log(&paths.launcher_log())),
+        &log_tail(&launcher_logs(&paths.launcher_log(), launcher_log_written)),
     );
 
     for node in nodes {
@@ -283,7 +404,7 @@ pub fn bundle(
             &mut out,
             &format!("{name}: zebrad log, last {TAIL_LINES} lines"),
         );
-        push_block(&mut out, &log_tail(Some(node.paths.zebrad_log())));
+        push_block(&mut out, &log_tail(&zebrad_logs(node.paths)));
     }
     out
 }
@@ -447,8 +568,6 @@ fn push_block(out: &mut String, text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
     use launcher_types::{
         EosInfo, Network, NodeId, NodeProgram, Platform, ProcessUsage, StaleProcessInfo,
     };
@@ -515,12 +634,12 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_newest_dated_launcher_log() {
+    fn lists_the_dated_launcher_logs_newest_first() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join("launcher.log");
-        assert_eq!(latest_launcher_log(&log), None);
+        assert_eq!(launcher_logs(&log, None), Vec::<PathBuf>::new());
         fs::write(&log, "plain").expect("write");
-        assert_eq!(latest_launcher_log(&log), Some(log.clone()));
+        assert_eq!(launcher_logs(&log, None), vec![log.clone()]);
         for name in [
             "launcher.2026-10-21.log",
             "launcher.2026-10-23.log",
@@ -530,24 +649,93 @@ mod tests {
             fs::write(dir.path().join(name), "x").expect("write");
         }
         assert_eq!(
-            latest_launcher_log(&log),
-            Some(dir.path().join("launcher.2026-10-23.log"))
+            launcher_logs(&log, None),
+            ["2026-10-23", "2026-10-22", "2026-10-21"]
+                .map(|date| dir.path().join(format!("launcher.{date}.log")))
         );
+    }
+
+    /// `2026-12-08T<hh>:00:00Z`.
+    fn on_dec_8(hour: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_688_000 + hour * 3600)
+    }
+
+    #[test]
+    fn leaves_out_a_launcher_log_dated_after_the_newest_write() {
+        // An earlier run wrote to the 9th while the clock was ahead. After the
+        // clock was set right, Zeal started again and writes to the 8th.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join("launcher.log");
+        for (date, text) in [
+            ("2026-12-09", "stale skewed session\n"),
+            ("2026-12-08", "current session\n"),
+            ("2026-12-07", "yesterday\n"),
+        ] {
+            fs::write(dir.path().join(format!("launcher.{date}.log")), text).expect("write");
+        }
+        let files = launcher_logs(&log, Some(on_dec_8(21)));
+        assert_eq!(
+            files,
+            ["2026-12-08", "2026-12-07"]
+                .map(|date| dir.path().join(format!("launcher.{date}.log")))
+        );
+        assert_eq!(log_tail(&files), "yesterday\ncurrent session\n");
+
+        // This run's clock went ahead to the 9th and back: the appender only
+        // rolls forward, so it still writes to the 9th, which stays newest.
+        assert_eq!(
+            launcher_logs(&log, Some(on_dec_8(24)))[0],
+            dir.path().join("launcher.2026-12-09.log")
+        );
+    }
+
+    #[test]
+    fn the_newest_write_only_moves_forward() {
+        let newest = NewestWrite::new();
+        assert_eq!(newest.get(), None);
+        newest.record(on_dec_8(25));
+        newest.record(on_dec_8(21));
+        assert_eq!(newest.get(), Some(on_dec_8(25)));
+        newest.record(on_dec_8(26));
+        assert_eq!(newest.get(), Some(on_dec_8(26)));
     }
 
     #[test]
     fn log_tail_notes_a_missing_or_unreadable_log() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(log_tail(None), "(no log file yet)\n");
+        assert_eq!(log_tail(&[]), "(no log file yet)\n");
         let missing = dir.path().join("missing.log");
-        let note = log_tail(Some(missing.clone()));
+        let note = log_tail(std::slice::from_ref(&missing));
         assert!(
             note.starts_with(&format!("(could not read {}: ", missing.display())),
             "{note:?}"
         );
         let log = dir.path().join("zebrad.log");
         fs::write(&log, "a\nb\n").expect("write");
-        assert_eq!(log_tail(Some(log)), "a\nb\n");
+        assert_eq!(log_tail(std::slice::from_ref(&log)), "a\nb\n");
+        // An older file that cannot be read is noted where its lines would be.
+        let err = fs::File::open(&missing).expect_err("the file is missing");
+        assert_eq!(
+            log_tail(&[log.clone(), missing.clone()]),
+            format!("(could not read {}: {err})\na\nb\n", missing.display())
+        );
+    }
+
+    #[test]
+    fn the_tail_reads_older_files_only_while_lines_are_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (newest, older, oldest) = (
+            dir.path().join("zebrad.log"),
+            dir.path().join("zebrad.log.1"),
+            dir.path().join("zebrad.log.2"),
+        );
+        fs::write(&newest, "c\n").expect("write");
+        fs::write(&older, "a\nb\n").expect("write");
+        fs::write(&oldest, "never\n").expect("write");
+        let files = [newest, older, oldest];
+        assert_eq!(tail_files(&files, 3).expect("tail"), "a\nb\nc\n");
+        assert_eq!(tail_files(&files, 1).expect("tail"), "c\n");
+        assert_eq!(tail_files(&files, 4).expect("tail"), "never\na\nb\nc\n");
     }
 
     #[test]
@@ -707,6 +895,7 @@ mod tests {
                 },
             ],
             Some(&sidecar),
+            None,
         );
         for needle in [
             &format!(
@@ -820,6 +1009,88 @@ mod tests {
         );
     }
 
+    /// The lines of the bundle section titled `title`.
+    fn section_lines<'a>(text: &'a str, title: &str) -> Vec<&'a str> {
+        let start = text
+            .find(&format!("== {title} ==\n"))
+            .unwrap_or_else(|| panic!("no section {title:?} in:\n{text}"))
+            + title.len()
+            + 7;
+        let body = &text[start..];
+        // Sections are separated by an empty line.
+        let end = body.find("\n== ").unwrap_or(body.len());
+        body[..end].lines().collect()
+    }
+
+    /// Just after a rotation, or just after midnight UTC for the launcher's
+    /// daily log, the newest file has only a few lines: the older file fills
+    /// the tail up to its promised length.
+    #[test]
+    fn the_tails_continue_into_the_previous_log_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        paths.ensure_dirs().expect("dirs");
+        let spec = NodeSpec::first(Network::Mainnet);
+        let (info, node) = (spec.info(&paths), spec.paths(&paths));
+        node.ensure_dirs().expect("node dirs");
+        let numbered = |name: &str, count: usize| -> String {
+            (0..count).map(|i| format!("{name} {i}\n")).collect()
+        };
+        let mut rotated = node.zebrad_log().into_os_string();
+        rotated.push(".1");
+        fs::write(&rotated, numbered("old", 300)).expect("rotated zebrad log");
+        fs::write(node.zebrad_log(), numbered("new", 5)).expect("zebrad log");
+        fs::write(
+            paths.log_dir().join("launcher.2026-12-07.log"),
+            numbered("yesterday", 300),
+        )
+        .expect("older launcher log");
+        fs::write(
+            paths.log_dir().join("launcher.2026-12-08.log"),
+            numbered("today", 3),
+        )
+        .expect("newer launcher log");
+        // Left by an earlier run whose clock was ahead; this one writes to the 8th.
+        fs::write(
+            paths.log_dir().join("launcher.2026-12-09.log"),
+            numbered("stale", 3),
+        )
+        .expect("stale launcher log");
+        let status = Status::default();
+        let text = bundle(
+            &paths,
+            &Settings::default(),
+            &[NodeReport {
+                info: &info,
+                paths: &node,
+                sidecar: None,
+                status: &status,
+                stats: None,
+                resources: None,
+                stop_grace: Duration::from_secs(60),
+            }],
+            None,
+            Some(on_dec_8(12)),
+        );
+
+        let zebrad = section_lines(
+            &text,
+            &format!(
+                "{} ({}): zebrad log, last {TAIL_LINES} lines",
+                info.name, info.id
+            ),
+        );
+        assert_eq!(zebrad.len(), TAIL_LINES, "{zebrad:?}");
+        assert_eq!(zebrad.first(), Some(&"old 105"));
+        assert_eq!(zebrad.last(), Some(&"new 4"));
+
+        let launcher = section_lines(&text, &format!("launcher log, last {TAIL_LINES} lines"));
+        assert_eq!(launcher.len(), TAIL_LINES, "{launcher:?}");
+        assert_eq!(launcher.first(), Some(&"yesterday 103"));
+        assert_eq!(launcher[196], "yesterday 299");
+        assert_eq!(launcher.last(), Some(&"today 2"));
+    }
+
     #[test]
     fn bundle_says_what_is_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -843,6 +1114,7 @@ mod tests {
             &Settings::default(),
             &[report(Some(missing_sidecar.clone()))],
             Some(&missing_sidecar),
+            None,
         );
         for needle in [
             &format!("\nzebrad binary: {} (missing)", missing_sidecar.display()),
@@ -879,7 +1151,7 @@ mod tests {
         );
         assert!(text.contains("(could not read it: "), "{text}");
 
-        let text = bundle(&paths, &Settings::default(), &[report(None)], None);
+        let text = bundle(&paths, &Settings::default(), &[report(None)], None, None);
         assert!(text.contains("\nzebrad binary: (unknown)"), "{text}");
         assert!(text.contains("Resolved zebrad binary: (unknown)"), "{text}");
     }

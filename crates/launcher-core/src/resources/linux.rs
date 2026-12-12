@@ -78,21 +78,22 @@ impl LinuxReader {
         })
     }
 
-    /// Reads one member. `None` when it is gone, or its pid names another process now.
+    /// Reads one member from `dir`, its `/proc/<pid>`. `None` when it is gone, or its pid names
+    /// another process now.
     fn read_member(
         &self,
+        dir: &Path,
         id: Identity,
         btime: u64,
         buf: &mut Vec<u8>,
         denied: &mut Denied,
     ) -> io::Result<Option<MemberReading>> {
-        let dir = PathBuf::from(format!("/proc/{}", id.pid));
         match read_into(&dir.join("stat"), buf) {
             Ok(()) => {}
             Err(err) if gone(&err) => return Ok(None),
             Err(err) => return Err(err),
         }
-        let stat = procfs::parse_stat(buf).ok_or_else(|| malformed(&dir, "stat"))?;
+        let stat = procfs::parse_stat(buf).ok_or_else(|| malformed(dir, "stat"))?;
         if stat.starttime != id.start {
             return Ok(None);
         }
@@ -112,12 +113,14 @@ impl LinuxReader {
         // Allowed only for the same user's dumpable processes. A process that is exiting, or a
         // zombie, has no memory map left, and the kernel then gives its `io` and `fd` to root:
         // that is no refusal of the field. It holds no files, and its last I/O counts stay in
-        // the fold.
+        // the fold. A kernel built without CONFIG_TASK_IO_ACCOUNTING has no `io` file at all: a
+        // process still there with the same start time keeps its other fields.
         let io = match read_into(&dir.join("io"), buf) {
-            Ok(()) => Some(procfs::parse_io(buf).ok_or_else(|| malformed(&dir, "io"))?),
-            Err(err) if gone(&err) => return Ok(None),
+            Ok(()) => Some(procfs::parse_io(buf).ok_or_else(|| malformed(dir, "io"))?),
+            Err(err) if gone(&err) && !still_there(dir, id, buf) => return Ok(None),
+            Err(err) if gone(&err) => None,
             Err(err) if refused(&err) => {
-                denied.io |= !exiting(&dir, buf);
+                denied.io |= !exiting(dir, buf);
                 None
             }
             Err(err) => return Err(err),
@@ -126,7 +129,7 @@ impl LinuxReader {
             Ok(entries) => Some(u32::try_from(entries.count()).unwrap_or(u32::MAX)),
             Err(err) if gone(&err) => return Ok(None),
             Err(err) if refused(&err) => {
-                if exiting(&dir, buf) {
+                if exiting(dir, buf) {
                     Some(0)
                 } else {
                     denied.descriptors = true;
@@ -169,6 +172,12 @@ fn gone(err: &io::Error) -> bool {
 /// EACCES or EPERM: the field is not ours to read.
 fn refused(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Whether `dir` still holds the process `id`: its `stat` reads, with the same start time.
+fn still_there(dir: &Path, id: Identity, buf: &mut Vec<u8>) -> bool {
+    read_into(&dir.join("stat"), buf).is_ok()
+        && procfs::parse_stat(buf).is_some_and(|stat| stat.starttime == id.start)
 }
 
 /// Whether the process in `dir` has lost its memory map: it is exiting, or a zombie. Its
@@ -236,7 +245,8 @@ impl Reader for LinuxReader {
         let mut denied = Denied::default();
         let mut members = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(member) = self.read_member(id, btime, &mut buf, &mut denied)? {
+            let dir = PathBuf::from(format!("/proc/{}", id.pid));
+            if let Some(member) = self.read_member(&dir, id, btime, &mut buf, &mut denied)? {
                 members.push(member);
             }
         }
@@ -341,6 +351,40 @@ mod tests {
             .expect("a CapEff line");
         // CAP_DAC_OVERRIDE is bit 1, CAP_DAC_READ_SEARCH bit 2.
         effective & 0b110 != 0
+    }
+
+    #[test]
+    fn a_kernel_without_io_accounting_keeps_the_member() {
+        // A kernel built without CONFIG_TASK_IO_ACCOUNTING has no `io` file for any process.
+        // The member is alive, so it stays, with its I/O absent; before, every member of every
+        // tree was dropped as gone, and the card showed 0 processes and 0 B.
+        let tmp = tempfile::tempdir().expect("temp folder");
+        let me = me();
+        let dir = tmp.path().join(me.pid.to_string());
+        fs::create_dir_all(dir.join("fd")).expect("fd folder");
+        fs::write(dir.join("fd/0"), b"").expect("one descriptor");
+        for file in ["stat", "status"] {
+            let copy = fs::read(Path::new("/proc/self").join(file)).expect("our own file");
+            fs::write(dir.join(file), copy).expect("copy");
+        }
+        let reader = LinuxReader::new();
+        let btime = btime(&mut Vec::new()).expect("btime");
+        let mut denied = Denied::default();
+        let member = reader
+            .read_member(&dir, me, btime, &mut Vec::new(), &mut denied)
+            .expect("a reading")
+            .expect("the member is alive");
+        assert_eq!((member.read, member.written), (None, None), "{member:?}");
+        assert!(member.memory.unwrap_or(0) > 0, "{member:?}");
+        assert_eq!(member.descriptors, Some(1), "{member:?}");
+        assert!(!member.name.is_empty(), "{member:?}");
+        assert_eq!(denied, Denied::default(), "the OS refused nothing");
+        // A process that has exited has no folder left: it is gone.
+        fs::remove_dir_all(&dir).expect("remove the folder");
+        let gone = reader
+            .read_member(&dir, me, btime, &mut Vec::new(), &mut Denied::default())
+            .expect("a reading");
+        assert_eq!(gone, None);
     }
 
     #[test]

@@ -11,7 +11,7 @@ The app identifier is `org.zfnd.zeal`.
 | --- | --- |
 | Chain state (default) | `<app_local_data_dir>/state`, or the data dir you chose at first run |
 | RPC cookie | `<app_local_data_dir>/rpc` |
-| `zebrad.toml`, `launcher.json` | `<app_config_dir>` |
+| `zebrad.toml`, `launcher.json`, `zeal.lock` (held while Zeal runs) | `<app_config_dir>` |
 | Logs (`launcher.<date>.log`, `zebrad.log`) | `<app_log_dir>` |
 | Each node added later: its `zebrad.toml`, cookie, `zebrad.log` and default chain state | `<app_local_data_dir>/nodes/<id>` |
 
@@ -57,8 +57,10 @@ Kept data stays where it is; delete it by hand if you no longer want it.
 - **AppImage:** delete the `.AppImage` file, and the copies of zebrad the launcher keeps
   outside the AppImage mount, one for each channel a node ran:
   `~/.local/share/org.zfnd.zeal/sidecar/<stable|beta|nightly>/<launcher version>/zeal-zebrad[-beta|-nightly]`
-  (in each channel's folder the launcher deletes other versions' copies, never the current
-  one). Deleting `~/.local/share/org.zfnd.zeal/sidecar/` removes them all.
+  (whenever it copies one, the launcher deletes the copies older launcher versions left in
+  every channel's folder, never the current version's, and leaves a folder that holds
+  anything else, such as a node's chain state). Deleting
+  `~/.local/share/org.zfnd.zeal/sidecar/` removes them all.
 - **deb:** `sudo apt remove zeal-app` (the package installs `/usr/bin/zeal-app`,
   `/usr/bin/zeal-zebrad`, `/usr/bin/zeal-zebrad-beta` and `/usr/bin/zeal-zebrad-nightly`).
 

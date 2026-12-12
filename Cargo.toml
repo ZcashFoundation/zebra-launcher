@@ -27,6 +27,8 @@ tracing = "0.1"
 tempfile = "3"
 nix = { version = "0.31", default-features = false }
 windows-sys = "0.61"
+# A resolved Windows path in its `C:\` form where it has one. Already in the tree through Tauri.
+dunce = "1"
 libc = "0.2"
 toml_edit = "0.25"
 # Loopback JSON-RPC only: plain HTTP, no TLS stack. Held at 0.12: tauri-plugin-updater uses

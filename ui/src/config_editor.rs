@@ -15,9 +15,9 @@
 //! counted against the saved file, so an edit made as text counts too. The outcomes of a save
 //! follow the backend's: a rollback or a conflict keeps the draft.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
-use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, Phase};
+use launcher_types::{ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, NodeId, Phase};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -46,10 +46,13 @@ pub enum Notice {
     Saved {
         restarted: bool,
     },
+    /// The file was saved and zebrad restarted with it, but zebrad has not started: what
+    /// happened, for [`not_started_message`].
+    NotStarted(String),
     RolledBack(String),
     /// The file was re-read because it changed on disk; `kept` says whether the draft was kept
-    /// as it was (it is edited as text, or holds more than form values) or its field edits were
-    /// put back on top of the fresh file.
+    /// as it was (it is edited as text, holds more than form values, or the fresh file is not
+    /// TOML) or its field edits were put back on top of the fresh file.
     Conflict {
         kept: bool,
     },
@@ -62,8 +65,9 @@ enum Reload {
     /// The fresh file replaces the draft.
     Replace,
     /// The draft stays as it is; only the saved file (and its token) is refreshed: after a
-    /// rollback, or when the draft holds anything a field edit cannot put back (it is edited as
-    /// text, or carries a comment, an unknown key or other text edit).
+    /// rollback, when the draft holds anything a field edit cannot put back (it is edited as
+    /// text, or carries a comment, an unknown key or other text edit), or when the fresh file is
+    /// not TOML ([`reload_on`]).
     KeepDraft,
     /// The changed fields are set again on top of the fresh file: after a conflict, or when the
     /// file is re-read while the draft is the saved file with the form's edits and nothing more.
@@ -235,9 +239,8 @@ pub fn text_only_note(count: usize, text_differs: bool) -> Option<&'static str> 
 }
 
 /// True while saving restarts zebrad: it is starting, running, or about to be restarted after a
-/// crash ([`Phase::is_active`]). Otherwise (stopped, stopping, failed) the backend only writes
-/// the file, and a stopping zebrad is left stopped; this mirrors `was_running` in the
-/// `apply_config` command.
+/// crash ([`Phase::is_active`]). Otherwise (stopped, failed) the backend only writes the file,
+/// and it refuses a save while zebrad is stopping; this mirrors the `apply_config` command.
 fn restarts_zebrad(phase: &Phase) -> bool {
     phase.is_active()
 }
@@ -256,6 +259,11 @@ pub fn saved_message(restarted: bool) -> &'static str {
     } else {
         "Saved."
     }
+}
+
+/// The message for [`Notice::NotStarted`].
+pub fn not_started_message(error: &str) -> String {
+    format!("Saved, but zebrad has not started with the new configuration: {error}.")
 }
 
 /// The values of a config text, [`normalised`]; empty when the text is not TOML.
@@ -338,18 +346,43 @@ fn reload_override(
     }
 }
 
-/// What a save's outcome means for the draft and the user. Applied: the fresh file replaces the
-/// draft. Rolled back: the draft stays, against the restored file. Conflict: the file is re-read
-/// around the draft as an edited draft's re-read is (`keeps_draft`, asked only then). Any other
-/// failure leaves the file and the draft as they are. `restarted` is whether the save was to
-/// restart zebrad.
+/// The reload `mode` asks for, done on a fresh file whose text is `fresh_text`. Field edits are
+/// put back on the fresh file's values, so on a file that is not TOML (saved broken from another
+/// editor) there is nothing to put them back on: the draft is kept as it is instead, and the
+/// next save replaces that file.
+fn reload_on(mode: Reload, fresh_text: &str) -> Reload {
+    if mode == Reload::ReapplyPending && parse_config(fresh_text).is_err() {
+        Reload::KeepDraft
+    } else {
+        mode
+    }
+}
+
+/// The notice planned before the file was read, once the reload has been done (`done`, `None`
+/// when the file was not read): a conflict whose draft was kept as it is says so.
+fn notice_after(notice: Notice, done: Option<Reload>) -> Notice {
+    match (notice, done) {
+        (Notice::Conflict { .. }, Some(Reload::KeepDraft)) => Notice::Conflict { kept: true },
+        (notice, _) => notice,
+    }
+}
+
+/// What a save's outcome means for the draft and the user. Applied, or kept with a zebrad that
+/// has not started with it: the fresh file replaces the draft. Rolled back: the draft stays,
+/// against the restored file. Conflict: the file is re-read around the draft as an edited
+/// draft's re-read is (`keeps_draft`, asked only then). Any other failure leaves the file and
+/// the draft as they are.
 fn after_apply(
     result: Result<ApplyOutcome, ApplyError>,
-    restarted: bool,
     keeps_draft: impl FnOnce() -> bool,
 ) -> (Option<Reload>, Notice) {
     match result {
-        Ok(ApplyOutcome::Applied) => (Some(Reload::Replace), Notice::Saved { restarted }),
+        Ok(ApplyOutcome::Applied { restarted }) => {
+            (Some(Reload::Replace), Notice::Saved { restarted })
+        }
+        Ok(ApplyOutcome::NotStarted { error }) => {
+            (Some(Reload::Replace), Notice::NotStarted(error))
+        }
         Ok(ApplyOutcome::RolledBack { error }) => {
             (Some(Reload::KeepDraft), Notice::RolledBack(error))
         }
@@ -358,6 +391,115 @@ fn after_apply(
             (Some(Reload::of_edited(kept)), Notice::Conflict { kept })
         }
         Err(error) => (None, Notice::Failed(error.message)),
+    }
+}
+
+/// What a save's outcome does on the page, which stays mounted while the user picks another
+/// node during the restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OnPage {
+    /// The page still shows the draft that was saved: [`after_apply`]'s reload and notice.
+    Draft(Option<Reload>, Notice),
+    /// The saved node is shown again, but its draft is its file as read when it was picked
+    /// again during the save, which may be the file the save then replaced (a rollback puts the
+    /// previous one back): the file is read again around that draft. The outcome is not this
+    /// draft's, so it is not shown.
+    Reread,
+    /// Another node is shown: its draft is left alone.
+    Elsewhere,
+}
+
+/// What a save's outcome does on the page, which now shows `now` (the selected node and its
+/// id) while the save was for `saved`. `same_draft` is false once another node's file replaced
+/// the draft ([`ShownFile::forget`]), even if the saved node is shown again. Only the
+/// draft that was saved gets [`after_apply`]: no other draft was kept, rolled back or put back
+/// on a fresh file. An outcome the page does not show is on the saved node's timeline
+/// ([`failure_for_timeline`]).
+fn outcome_on_page<N: PartialEq>(
+    saved: &(N, NodeId),
+    now: &(N, NodeId),
+    same_draft: bool,
+    result: Result<ApplyOutcome, ApplyError>,
+    keeps_draft: impl FnOnce() -> bool,
+) -> OnPage {
+    match node_change(saved, now) {
+        NodeChange::Same if same_draft => {
+            let (reload, notice) = after_apply(result, keeps_draft);
+            OnPage::Draft(reload, notice)
+        }
+        NodeChange::Same => OnPage::Reread,
+        NodeChange::Renamed | NodeChange::Other => OnPage::Elsewhere,
+    }
+}
+
+/// The failure a save's outcome leaves to the saved node's timeline: one the page did not show
+/// (`shown`), since another draft was shown when it arrived. Some failures arrive only after
+/// the stop and the start, by when the user may well have picked another node; nothing else
+/// would tell them the save did not go through. A success or a rollback is always on the
+/// timeline.
+fn failure_for_timeline(
+    result: &Result<ApplyOutcome, ApplyError>,
+    shown: bool,
+) -> Option<&ApplyError> {
+    result.as_ref().err().filter(|_| !shown)
+}
+
+/// What a change of the selected node means for the editor's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeChange {
+    /// The same node, under the same id: its file is the one shown.
+    Same,
+    /// The same node under another id: the first node list hands the placeholder's state
+    /// (`zebrad-mainnet`) to the first node whatever its id, and a network change renames a
+    /// node. Its file is read again around a pending draft, as after a reset elsewhere.
+    Renamed,
+    /// Another node: its file replaces the draft.
+    Other,
+}
+
+/// How the selected node changed from `before` to `now`, each its state and its id.
+fn node_change<N: PartialEq>(before: &(N, NodeId), now: &(N, NodeId)) -> NodeChange {
+    if before.0 != now.0 {
+        NodeChange::Other
+    } else if before.1 != now.1 {
+        NodeChange::Renamed
+    } else {
+        NodeChange::Same
+    }
+}
+
+/// The editor's signals that hold the file the page shows and its draft, without the app's
+/// state, so a native test can run what is done to them ([`ConfigEditor::shown_file`]).
+#[derive(Clone, Copy)]
+struct ShownFile {
+    document: RwSignal<Option<ConfigDocument>>,
+    load: RwSignal<Load>,
+    draft: RwSignal<String>,
+    edits: RwSignal<FormState>,
+    render_error: RwSignal<Option<String>>,
+    draft_epoch: StoredValue<u64>,
+}
+
+impl ShownFile {
+    /// Follows a change of the selected node. The same node's file and draft are kept (under
+    /// another id they are read again around a pending draft); another node's are dropped
+    /// before its own file is read, so a failed read cannot leave them on its page, nor a Retry
+    /// put the other node's draft on top of its file.
+    fn follow(self, change: NodeChange) {
+        if change == NodeChange::Other {
+            self.forget();
+        }
+    }
+
+    /// Drops the file and the draft, which were another node's, until the selected node's file
+    /// is read: the page shows it loading, and a failed read leaves nothing of the other file.
+    fn forget(self) {
+        self.draft_epoch.update_value(|epoch| *epoch += 1);
+        self.document.set(None);
+        self.load.set(Load::Loading);
+        self.edits.set(FormState::default());
+        self.draft.set(String::new());
+        self.render_error.set(None);
     }
 }
 
@@ -398,7 +540,11 @@ pub struct ConfigEditor {
     pub edited: Memo<bool>,
     /// Why the last form edit could not be written into the draft, if it could not.
     pub render_error: RwSignal<Option<String>>,
-    pub saving: RwSignal<bool>,
+    /// The nodes whose save is under way; read it for the selected node with [`Self::saving`].
+    saving_nodes: RwSignal<HashSet<NodeId>>,
+    /// How many times another node's file replaced the draft ([`ShownFile::forget`]): a save's
+    /// outcome is treated only while the draft it saved is shown ([`Self::shows_draft`]).
+    draft_epoch: StoredValue<u64>,
     /// The outcome of the last save or re-read: a "Saved" for a while, the rest until the next
     /// outcome or Discard.
     pub notice: Transient<Notice>,
@@ -411,9 +557,9 @@ pub struct ConfigEditor {
 
 impl ConfigEditor {
     /// Creates the editor for the selected node's file, reads it, and keeps it re-read: when
-    /// another node is picked (its file replaces the draft), when the file is replaced
-    /// elsewhere (a reset, which bumps `config_changed`) and when the Configure tab is opened
-    /// without pending changes.
+    /// another node is picked (its file replaces the draft), when the selected node gets another
+    /// id or the file is replaced elsewhere (a reset, which bumps `config_changed`), both around
+    /// a pending draft, and when the Configure tab is opened without pending changes.
     pub fn new() -> Self {
         let state = AppState::get();
         let document = RwSignal::new(None::<ConfigDocument>);
@@ -477,21 +623,37 @@ impl ConfigEditor {
             dirty,
             edited,
             render_error: RwSignal::new(None),
-            saving: RwSignal::new(false),
+            saving_nodes: RwSignal::new(HashSet::new()),
+            draft_epoch: StoredValue::new(0),
             notice: Transient::new(),
             text_mode: RwSignal::new(false),
             last_edited: RwSignal::new(None),
         };
 
-        spawn_local(editor.reload(Reload::Replace));
+        spawn_local(async move {
+            editor.reload(Reload::Replace).await;
+        });
 
-        // Another node's file: read it, replacing the draft, which was the other file's.
-        Effect::new(move |previous: Option<NodeState>| {
+        // Another node's file: read it, replacing the draft, which was the other file's. The
+        // same node under another id ([`NodeChange::Renamed`]) is read around a pending draft.
+        Effect::new(move |previous: Option<(NodeState, NodeId)>| {
             let node = state.node();
-            if previous.is_some_and(|previous| previous != node) {
-                spawn_local(editor.reload(Reload::Replace));
+            let shown = (node, node.info.with(|info| info.id.clone()));
+            let change =
+                previous.map_or(NodeChange::Same, |previous| node_change(&previous, &shown));
+            editor.shown_file().follow(change);
+            match change {
+                NodeChange::Same => {}
+                NodeChange::Renamed => spawn_local(editor.reload_pending()),
+                NodeChange::Other => {
+                    // The last outcome was the other node's.
+                    editor.notice.clear();
+                    spawn_local(async move {
+                        editor.reload(Reload::Replace).await;
+                    });
+                }
             }
-            node
+            shown
         });
         // The file was replaced elsewhere (a reset from the update recovery panel, or the one
         // below the panes): re-read it, keeping a pending draft.
@@ -509,16 +671,50 @@ impl ConfigEditor {
             let tab = state.tab.get();
             if tab == Tab::Configure
                 && previous.is_some_and(|previous| previous != tab)
-                && !editor.saving.get_untracked()
+                && !untrack(|| editor.saving())
                 && !editor.edited.get_untracked()
                 && !untrack(|| editor.has_invalid_edit())
                 && editor.load.with_untracked(|load| *load == Load::Ready)
             {
-                spawn_local(editor.reload(Reload::Replace));
+                spawn_local(async move {
+                    editor.reload(Reload::Replace).await;
+                });
             }
             tab
         });
         editor
+    }
+
+    /// The signals that hold the file the page shows and its draft.
+    fn shown_file(self) -> ShownFile {
+        ShownFile {
+            document: self.document,
+            load: self.load,
+            draft: self.draft,
+            edits: self.edits,
+            render_error: self.render_error,
+            draft_epoch: self.draft_epoch,
+        }
+    }
+
+    /// The selected node and its id, untracked: whose file the editor shows.
+    fn shown_untracked(self) -> (NodeState, NodeId) {
+        let node = self.state.node_untracked();
+        (node, node.id())
+    }
+
+    /// The page still shows the draft saved as `saved` (the node and its id) when the draft
+    /// epoch was `epoch`: the same node under the same id, and no other node's file replaced the
+    /// draft since, so picking another node and then this one again does not count.
+    fn shows_draft(self, saved: &(NodeState, NodeId), epoch: u64) -> bool {
+        node_change(saved, &self.shown_untracked()) == NodeChange::Same
+            && self.draft_epoch.get_value() == epoch
+    }
+
+    /// Whether the selected node's save is under way, tracked.
+    pub fn saving(self) -> bool {
+        let id = self.state.node().info.with(|info| info.id.clone());
+        self.saving_nodes.with(|saving| saving.contains(&id))
     }
 
     /// The saved file's text, tracked; empty until the first read.
@@ -584,34 +780,39 @@ impl ConfigEditor {
     async fn reload_pending(self) {
         let (mode, notice) = self.pending_reload();
         let before = self.saved_text_untracked();
-        self.reload(mode).await;
+        let done = self.reload(mode).await;
         if let Some(notice) = notice
             && self.saved_text_untracked() != before
             && self.load.with_untracked(|load| *load == Load::Ready)
         {
-            self.show_notice(notice);
+            self.show_notice(notice_after(notice, done));
         }
     }
 
-    /// Reads the file again and updates the draft as `mode` says. A failure leaves the draft
-    /// as it is and shows the error.
-    async fn reload(self, mode: Reload) {
+    /// Reads the file again and updates the draft as `mode` says ([`reload_on`] the fresh file),
+    /// and returns the reload done. A failure leaves the draft as it is, shows the error and
+    /// returns `None`.
+    async fn reload(self, mode: Reload) -> Option<Reload> {
         // The panes stay enabled while the file is read (a reload is not a save), so an edit
         // made meanwhile must not be replaced by the fresh file.
         let draft_before = self.draft.get_untracked();
-        let node = self.state.node_untracked();
-        let fresh = match api::read_config(&node.id()).await {
-            // Another node was picked meanwhile: its own read follows.
-            Ok(_) if self.state.node_untracked() != node => return,
+        let asked = self.shown_untracked();
+        let result = api::read_config(&asked.1).await;
+        // Another node was picked meanwhile, or this one got another id: its own read follows.
+        if node_change(&asked, &self.shown_untracked()) != NodeChange::Same {
+            return None;
+        }
+        let fresh = match result {
             Ok(fresh) => fresh,
             Err(error) => {
                 self.load
                     .set(Load::Failed(format!("Could not read zebrad.toml: {error}")));
-                return;
+                return None;
             }
         };
         let edited_meanwhile = self.draft.with_untracked(|draft| *draft != draft_before);
         let mode = reload_override(mode, edited_meanwhile, || self.pending_reload().0);
+        let mode = reload_on(mode, &fresh.text);
         match mode {
             Reload::Replace => {
                 self.document.set(Some(fresh));
@@ -633,6 +834,7 @@ impl ConfigEditor {
             }
         }
         self.load.set(Load::Ready);
+        Some(mode)
     }
 
     /// Makes the draft the saved file again, the form reading its values from it.
@@ -727,14 +929,15 @@ impl ConfigEditor {
 
     pub fn can_save(self) -> bool {
         self.load.with(|load| *load == Load::Ready)
-            && !self.saving.get()
+            && !self.saving()
             && self.dirty.get()
             && self.parsed.with(Result::is_ok)
             && self.errors.with(BTreeMap::is_empty)
             && self.render_error.with(Option::is_none)
     }
 
-    /// Applies the draft and treats the outcome as [`after_apply`] says.
+    /// Applies the draft and treats the outcome as [`outcome_on_page`] says; a failure the page
+    /// does not show goes to the saved node's timeline ([`failure_for_timeline`]).
     pub fn save(self) {
         if !untrack(|| self.can_save()) {
             return;
@@ -744,21 +947,50 @@ impl ConfigEditor {
             return;
         };
         let text = self.draft.get_untracked();
-        let restarted = untrack(|| self.restarts());
-        let node = self.state.node_untracked();
-        self.saving.set(true);
+        let saved = self.shown_untracked();
+        let epoch = self.draft_epoch.get_value();
+        self.saving_nodes.update(|saving| {
+            saving.insert(saved.1.clone());
+        });
         self.notice.clear();
         spawn_local(async move {
-            let result = api::apply_config(&node.id(), text, token).await;
+            let result = api::apply_config(&saved.1, text, token).await;
             if let Ok(outcome) = &result {
-                self.state.record_config_outcome(node, outcome);
+                self.state.record_config_outcome(saved.0, outcome);
             }
-            let (reload, notice) = after_apply(result, restarted, || self.keeps_draft());
-            if let Some(reload) = reload {
-                self.reload(reload).await;
+            let same_draft = self.draft_epoch.get_value() == epoch;
+            let page = outcome_on_page(
+                &saved,
+                &self.shown_untracked(),
+                same_draft,
+                result.clone(),
+                || self.keeps_draft(),
+            );
+            let shown = match page {
+                OnPage::Draft(reload, notice) => {
+                    let notice = match reload {
+                        Some(reload) => notice_after(notice, self.reload(reload).await),
+                        None => notice,
+                    };
+                    // Another node may have been picked during the re-read.
+                    let shown = self.shows_draft(&saved, epoch);
+                    if shown {
+                        self.show_notice(notice);
+                    }
+                    shown
+                }
+                OnPage::Reread => {
+                    self.reload_pending().await;
+                    false
+                }
+                OnPage::Elsewhere => false,
+            };
+            if let Some(error) = failure_for_timeline(&result, shown) {
+                self.state.record_config_failure(saved.0, error);
             }
-            self.saving.set(false);
-            self.show_notice(notice);
+            self.saving_nodes.update(|saving| {
+                saving.remove(&saved.1);
+            });
         });
     }
 
@@ -848,6 +1080,84 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::{fixtures::*, *};
+
+    /// The Configure page reads the file at once, for the placeholder node (`zebrad-mainnet`);
+    /// the first node list then hands that state to a first node whose id may be another one.
+    #[test]
+    fn a_node_that_gets_another_id_has_its_file_read_again() {
+        let mainnet = NodeId::new("zebrad-mainnet").unwrap();
+        let testnet = NodeId::new("zebrad-testnet").unwrap();
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(0, testnet.clone())),
+            NodeChange::Renamed
+        );
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(0, mainnet.clone())),
+            NodeChange::Same
+        );
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(1, testnet)),
+            NodeChange::Other
+        );
+        assert_eq!(
+            node_change(&(0, mainnet.clone()), &(1, mainnet)),
+            NodeChange::Other
+        );
+    }
+
+    /// Picking a node whose file cannot be read must not leave the previous node's file, path
+    /// and draft on its page, nor let a Retry put that draft on top of its file.
+    #[test]
+    fn another_nodes_file_is_dropped_before_the_new_one_is_read() {
+        let owner = Owner::new();
+        owner.with(|| {
+            // Node A's file on the page, with an unsaved edit the draft could not take.
+            let on_a = || ShownFile {
+                document: RwSignal::new(Some(ConfigDocument {
+                    text: "[rpc]\nparallel_cpu_threads = 1\n".to_owned(),
+                    token: "a".to_owned(),
+                    path: "/a/zebrad.toml".to_owned(),
+                })),
+                load: RwSignal::new(Load::Ready),
+                draft: RwSignal::new("[rpc]\nparallel_cpu_threads = 2\n".to_owned()),
+                edits: RwSignal::new(with(&[(PORT.id(), "2")])),
+                render_error: RwSignal::new(Some("not written".to_owned())),
+                draft_epoch: StoredValue::new(3),
+            };
+            let shown = |file: ShownFile| {
+                (
+                    file.document.get_untracked(),
+                    file.load.get_untracked(),
+                    file.draft.get_untracked(),
+                    file.edits.get_untracked(),
+                    file.render_error.get_untracked(),
+                    file.draft_epoch.get_value(),
+                )
+            };
+            // The same node, under its id or another one: its file and draft stay.
+            for change in [NodeChange::Same, NodeChange::Renamed] {
+                let file = on_a();
+                let before = shown(file);
+                file.follow(change);
+                assert_eq!(shown(file), before, "{change:?}");
+            }
+            // Node B: nothing of A's file is left, B's is loading, and a save of A's draft
+            // under way no longer counts as the page's.
+            let file = on_a();
+            file.follow(NodeChange::Other);
+            assert_eq!(
+                shown(file),
+                (
+                    None,
+                    Load::Loading,
+                    String::new(),
+                    FormState::default(),
+                    None,
+                    4
+                )
+            );
+        });
+    }
 
     #[test]
     fn normalising_unsets_empty_texts() {
@@ -989,6 +1299,9 @@ mod tests {
         assert_eq!(pristine_text(&with_forbidden), plain);
         // Not TOML: the text itself, so a broken file does not count as edited.
         assert_eq!(pristine_text("not = [toml"), "not = [toml");
+        // A byte order mark some Windows editors write: kept, so the file is not unsaved.
+        let bom = format!("\u{feff}{plain}");
+        assert_eq!(pristine_text(&bom), bom);
     }
 
     #[test]
@@ -1200,16 +1513,32 @@ mod tests {
     fn a_saves_outcome_decides_the_reload_and_the_notice() {
         for restarted in [false, true] {
             assert_eq!(
-                after_apply(Ok(ApplyOutcome::Applied), restarted, || unreachable!()),
+                after_apply(Ok(ApplyOutcome::Applied { restarted }), || unreachable!()),
                 (Some(Reload::Replace), Notice::Saved { restarted })
             );
         }
+        // zebrad was restarted with the kept file but did not start: said so, not "restarted
+        // with the new configuration".
+        let error = "zebrad exited while starting (Crash)";
+        assert_eq!(
+            after_apply(
+                Ok(ApplyOutcome::NotStarted {
+                    error: error.to_owned()
+                }),
+                || unreachable!()
+            ),
+            (Some(Reload::Replace), Notice::NotStarted(error.to_owned()))
+        );
+        assert_eq!(
+            not_started_message(error),
+            "Saved, but zebrad has not started with the new configuration: \
+             zebrad exited while starting (Crash)."
+        );
         assert_eq!(
             after_apply(
                 Ok(ApplyOutcome::RolledBack {
                     error: "bad port".to_owned()
                 }),
-                true,
                 || unreachable!()
             ),
             (
@@ -1219,11 +1548,11 @@ mod tests {
         );
         // A conflict re-reads the file around the draft as an edited draft's re-read does.
         assert_eq!(
-            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), true, || true),
+            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), || true),
             (Some(Reload::KeepDraft), Notice::Conflict { kept: true })
         );
         assert_eq!(
-            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), true, || false),
+            after_apply(Err(apply_error(ApplyErrorKind::Conflict)), || false),
             (
                 Some(Reload::ReapplyPending),
                 Notice::Conflict { kept: false }
@@ -1240,9 +1569,169 @@ mod tests {
             ApplyErrorKind::Internal,
         ] {
             assert_eq!(
-                after_apply(Err(apply_error(kind)), true, || unreachable!("{kind:?}")),
+                after_apply(Err(apply_error(kind)), || unreachable!("{kind:?}")),
                 (None, Notice::Failed(format!("{kind:?}")))
             );
+        }
+    }
+
+    /// A conflict on a draft that is the file with the form's edits puts those edits back on
+    /// top of the fresh file. When another editor saved that file with a TOML error, they cannot
+    /// be put back on it: the draft is kept as it is, and the notice says so rather than "Your
+    /// edits were put back on top of it".
+    #[test]
+    fn a_draft_is_kept_when_the_fresh_file_is_not_toml() {
+        // The real schema: `rpc.parallel_cpu_threads` is a user field.
+        let saved = "[rpc]\nparallel_cpu_threads = 4\n";
+        let values = with(&[(PORT.id(), "8")]);
+        let draft = render_config(saved, &values).expect("renders");
+        assert!(
+            !draft_must_be_kept(
+                false,
+                Some(&values_of(&draft)),
+                saved,
+                &draft,
+                &values,
+                &BTreeMap::new()
+            ),
+            "the test needs a draft whose edits are put back"
+        );
+        let (planned, notice) = after_apply(Err(apply_error(ApplyErrorKind::Conflict)), || false);
+        assert_eq!(planned, Some(Reload::ReapplyPending));
+
+        let broken = "[rpc]\nparallel_cpu_threads = [\n";
+        let done = reload_on(Reload::ReapplyPending, broken);
+        assert_eq!(done, Reload::KeepDraft);
+        assert_eq!(
+            notice_after(notice.clone(), Some(done)),
+            Notice::Conflict { kept: true }
+        );
+
+        // A fresh file that is TOML takes the edits on top.
+        let fresh = "# x\n[rpc]\nparallel_cpu_threads = 2\n";
+        assert_eq!(
+            reload_on(Reload::ReapplyPending, fresh),
+            Reload::ReapplyPending
+        );
+        assert_eq!(
+            notice_after(notice, Some(Reload::ReapplyPending)),
+            Notice::Conflict { kept: false }
+        );
+        // The other reloads, and the other notices, are as planned.
+        assert_eq!(reload_on(Reload::Replace, broken), Reload::Replace);
+        assert_eq!(reload_on(Reload::KeepDraft, broken), Reload::KeepDraft);
+        let rolled_back = Notice::RolledBack("bad port".to_owned());
+        assert_eq!(
+            notice_after(rolled_back.clone(), Some(Reload::KeepDraft)),
+            rolled_back
+        );
+        let saved_notice = Notice::Saved { restarted: true };
+        assert_eq!(
+            notice_after(saved_notice.clone(), Some(Reload::Replace)),
+            saved_notice
+        );
+    }
+
+    /// The user saves node A, then picks node B while A's zebrad restarts: A's outcome is not
+    /// B's, and B's draft is not the one A's save kept or replaced.
+    #[test]
+    fn a_saves_outcome_stays_off_another_nodes_page() {
+        let a = (0, NodeId::new("zebrad-mainnet").unwrap());
+        let b = (1, NodeId::new("zebrad-testnet").unwrap());
+        let outcomes = || {
+            [
+                Ok(ApplyOutcome::Applied { restarted: true }),
+                Ok(ApplyOutcome::NotStarted {
+                    error: "zebrad is still starting".to_owned(),
+                }),
+                Ok(ApplyOutcome::RolledBack {
+                    error: "bad port".to_owned(),
+                }),
+                Err(apply_error(ApplyErrorKind::Conflict)),
+                Err(apply_error(ApplyErrorKind::Io)),
+            ]
+        };
+        for result in outcomes() {
+            assert_eq!(
+                outcome_on_page(&a, &b, false, result, || unreachable!(
+                    "B's draft is not A's"
+                )),
+                OnPage::Elsewhere
+            );
+        }
+        // On the saved node's draft, the outcome is treated as usual.
+        for result in outcomes() {
+            assert_eq!(outcome_on_page(&a, &a, true, result.clone(), || true), {
+                let (reload, notice) = after_apply(result, || true);
+                OnPage::Draft(reload, notice)
+            });
+        }
+    }
+
+    /// The user saves node A (zebrad rejects the file), picks B, then picks A again while A's
+    /// zebrad starts with the restored file: A's draft is now its file as read on the way back,
+    /// not the one saved. The rollback holds no "Your draft is kept" over it, nor does any other
+    /// outcome treat it as the saved draft; the file is read again, since it may have been read
+    /// before the rollback put the previous one back.
+    #[test]
+    fn a_saves_outcome_stays_off_its_own_page_shown_again_with_another_draft() {
+        let a = (0, NodeId::new("zebrad-mainnet").unwrap());
+        for result in [
+            Ok(ApplyOutcome::Applied { restarted: true }),
+            Ok(ApplyOutcome::RolledBack {
+                error: "Configuration error: unknown field `bogus`".to_owned(),
+            }),
+            Err(apply_error(ApplyErrorKind::Conflict)),
+            Err(apply_error(ApplyErrorKind::Io)),
+        ] {
+            assert_eq!(
+                outcome_on_page(&a, &a, false, result, || unreachable!(
+                    "the draft shown is not the one saved"
+                )),
+                OnPage::Reread
+            );
+        }
+        // Under another id (a rename), the page reads the file itself; the outcome stays off.
+        let renamed = (0, NodeId::new("zebrad-testnet").unwrap());
+        assert_eq!(
+            outcome_on_page(
+                &a,
+                &renamed,
+                true,
+                Ok(ApplyOutcome::Applied { restarted: true }),
+                || { unreachable!("the page reads the renamed node's file itself") }
+            ),
+            OnPage::Elsewhere
+        );
+    }
+
+    /// A save fails after the long stop and start while another draft is shown (another node, or
+    /// the saved node picked again): the failure goes to the saved node's timeline, since the
+    /// page did not show it. One the page showed does not, and successes and rollbacks are on
+    /// the timeline anyway.
+    #[test]
+    fn a_failure_the_page_did_not_show_goes_to_the_saved_nodes_timeline() {
+        for kind in [
+            ApplyErrorKind::Io,
+            ApplyErrorKind::Internal,
+            ApplyErrorKind::Closed,
+            ApplyErrorKind::Conflict,
+        ] {
+            let result = Err(apply_error(kind));
+            assert_eq!(
+                failure_for_timeline(&result, false),
+                Some(&apply_error(kind)),
+                "{kind:?}"
+            );
+            assert_eq!(failure_for_timeline(&result, true), None, "{kind:?}");
+        }
+        for result in [
+            Ok(ApplyOutcome::Applied { restarted: true }),
+            Ok(ApplyOutcome::RolledBack {
+                error: "bad port".to_owned(),
+            }),
+        ] {
+            assert_eq!(failure_for_timeline(&result, false), None);
         }
     }
 
@@ -1254,7 +1743,7 @@ mod tests {
             until: std::time::UNIX_EPOCH,
             crashes: 1,
         }));
-        // The backend leaves a stopping zebrad stopped and only writes the file.
+        // The backend refuses a save while zebrad is stopping.
         assert!(!restarts_zebrad(&Phase::Stopping));
         assert!(!restarts_zebrad(&Phase::Stopped));
         assert!(!restarts_zebrad(&Phase::Failed {

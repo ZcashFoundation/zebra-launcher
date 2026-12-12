@@ -268,13 +268,9 @@ impl StatsHistory {
         Some(blocks / (elapsed.as_secs_f64() / 60.0))
     }
 
-    /// How long the newest sample's remaining blocks take at the window's rate. `Some(ZERO)`
-    /// at the tip; `None` while the rate is unknown or not positive.
-    pub fn eta_to_tip(&self, span: Option<Duration>, now: SystemTime) -> Option<Duration> {
-        self.eta_to_tip_from(span, None, now)
-    }
-
-    /// [`StatsHistory::eta_to_tip`] at the rate of [`StatsHistory::block_rate_from`].
+    /// How long the newest sample's remaining blocks take at the rate of
+    /// [`StatsHistory::block_rate_from`]. `Some(ZERO)` at the tip; `None` while the rate is
+    /// unknown or not positive.
     pub fn eta_to_tip_from(
         &self,
         span: Option<Duration>,
@@ -554,7 +550,7 @@ mod tests {
         let eta = history.eta_to_tip_from(span, Some(at(360)), now).unwrap();
         let expected = (3_120_000.0 - 3100.0) / 3000.0 * 60.0;
         assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
-        assert!(history.eta_to_tip(span, now).unwrap() > eta);
+        assert!(history.eta_to_tip_from(span, None, now).unwrap() > eta);
     }
 
     #[test]
@@ -562,18 +558,27 @@ mod tests {
         let now = at(60);
         // 90 blocks in a minute, 3_120_000 - 190 remaining.
         let history = history(&[(0, 100), (30, 130), (60, 190)]);
-        let eta = history.eta_to_tip(None, now).unwrap();
+        let eta = history.eta_to_tip_from(None, None, now).unwrap();
         let expected = (3_120_000.0 - 190.0) / 90.0 * 60.0;
         assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
         // Unknown rate, falling height.
-        assert_eq!(history.eta_to_tip(Some(Duration::from_secs(10)), now), None);
-        assert_eq!(StatsHistory::default().eta_to_tip(None, now), None);
+        assert_eq!(
+            history.eta_to_tip_from(Some(Duration::from_secs(10)), None, now),
+            None
+        );
+        assert_eq!(
+            StatsHistory::default().eta_to_tip_from(None, None, now),
+            None
+        );
         let falling = self::history(&[(0, 500), (60, 400)]);
-        assert_eq!(falling.eta_to_tip(None, now), None);
+        assert_eq!(falling.eta_to_tip_from(None, None, now), None);
         // At the tip the answer is zero whatever the rate.
         let mut synced = StatsHistory::default();
         synced.push(&stats(0, 3_119_999));
-        assert_eq!(synced.eta_to_tip(None, now), Some(Duration::ZERO));
+        assert_eq!(
+            synced.eta_to_tip_from(None, None, now),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]

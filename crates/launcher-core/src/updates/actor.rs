@@ -11,8 +11,8 @@ use std::{
 };
 
 use launcher_types::{
-    EosInfo, ExitClass, NodeStats, Phase, Settings, Status, UpdateHealthFailure, UpdateInfo,
-    UpdateMode, UpdateState,
+    EosInfo, ExitClass, Phase, Settings, Status, UpdateHealthFailure, UpdateInfo, UpdateMode,
+    UpdateState, UpdateStep,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -21,13 +21,17 @@ use tokio::{
 };
 
 use super::{
-    FoundUpdate, Jitter, NodeControl, PendingUpdate, UpdateBackend, UpdaterRecord, clear_marker,
-    eos_warning_active, next_check, save_record, should_auto_download, should_auto_install,
-    stale_check_warning, write_marker,
+    EosStats, FoundUpdate, Jitter, NodeControl, PendingUpdate, UpdateBackend, UpdaterRecord,
+    clear_marker, eos_warning_active, next_check, save_record, should_auto_download,
+    should_auto_install, stale_check_warning, write_marker,
 };
 
 /// Download progress is published at most this often.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+/// While an automatic check is scheduled, the actor reads the wall clock at
+/// least this often, so a check that came due while the computer slept runs
+/// soon after it wakes.
+const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 
 /// How the updater runs.
 #[derive(Clone, Debug)]
@@ -54,7 +58,8 @@ pub enum UpdaterError {
     /// There is no update to install.
     #[error("no update is available; check for updates first")]
     NoUpdate,
-    /// This installation cannot replace itself (the `.deb` package).
+    /// This installation cannot replace itself (the `.deb` package, or a
+    /// launcher in a folder it cannot write).
     #[error(
         "this installation cannot update itself; download the new version from the releases page"
     )]
@@ -77,11 +82,23 @@ enum Cmd {
     HealthFailed(UpdateHealthFailure),
 }
 
+/// Shared by the install job and the exit flow, so a quit never cuts short
+/// an install that is replacing the launcher's files, and no install begins
+/// once Zeal is quitting.
+#[derive(Clone, Copy, Debug, Default)]
+struct InstallGate {
+    /// The backend is replacing the launcher's files.
+    installing: bool,
+    /// Zeal is quitting: no install may begin.
+    closed: bool,
+}
+
 /// A cloneable handle to the updater actor.
 #[derive(Clone, Debug)]
 pub struct UpdaterHandle {
     cmd: mpsc::Sender<Cmd>,
     info: watch::Receiver<UpdateInfo>,
+    gate: Arc<watch::Sender<InstallGate>>,
 }
 
 impl UpdaterHandle {
@@ -135,10 +152,28 @@ impl UpdaterHandle {
         self.send(Cmd::HealthFailed(failure)).await
     }
 
+    /// Called by the exit flow before it stops the nodes. From now on no
+    /// install begins: one whose nodes are still stopping is called off and
+    /// leaves no pending-update marker, and the quit stops the nodes. An
+    /// install that is replacing the launcher's files is waited for, since
+    /// killing it halfway would leave no working launcher; it then does not
+    /// restart the launcher, the quit goes on, and the next launch runs the
+    /// new version. The caller caps the wait.
+    pub async fn close_for_exit(&self) {
+        self.gate.send_modify(|gate| gate.closed = true);
+        let mut gate = self.gate.subscribe();
+        // The sender lives in `self`, so the wait cannot fail.
+        let _ = gate.wait_for(|gate| !gate.installing).await;
+    }
+
     async fn send(&self, cmd: Cmd) -> Result<(), UpdaterError> {
         self.cmd.send(cmd).await.map_err(|_| UpdaterError::Closed)
     }
 }
+
+/// The wall clock the check schedule reads besides the monotonic one; tests
+/// move it.
+type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// Starts the updater actor. Must be called inside a Tokio runtime.
 ///
@@ -150,17 +185,37 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
     backend: B,
     node: N,
     settings: watch::Receiver<Settings>,
-    stats: watch::Receiver<Option<NodeStats>>,
+    stats: watch::Receiver<EosStats>,
     config: UpdaterConfig,
+) -> UpdaterHandle {
+    spawn_with_wall_clock(
+        backend,
+        node,
+        settings,
+        stats,
+        config,
+        Arc::new(SystemTime::now),
+    )
+}
+
+fn spawn_with_wall_clock<B: UpdateBackend, N: NodeControl>(
+    backend: B,
+    node: N,
+    settings: watch::Receiver<Settings>,
+    stats: watch::Receiver<EosStats>,
+    config: UpdaterConfig,
+    wall: WallClock,
 ) -> UpdaterHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let can_install = backend.can_install();
     let mode = settings.borrow().update_mode;
     let status = node.watch_status();
+    let gate = Arc::new(watch::channel(InstallGate::default()).0);
     let mut actor = Actor {
         backend: Arc::new(backend),
         node,
+        gate: gate.clone(),
         can_install,
         cmd_rx,
         cmd_closed: false,
@@ -185,8 +240,12 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
         .0,
         mode,
         launched: Instant::now(),
+        launched_wall: wall(),
+        wall,
         last_attempt: None,
+        last_attempt_wall: None,
         next_check: None,
+        next_check_wall: None,
         jitter: Jitter::new(config.seed),
         last_success: config.record.last_successful_check,
         eos: None,
@@ -211,7 +270,11 @@ pub fn spawn<B: UpdateBackend, N: NodeControl>(
     actor.publish();
     let info = actor.info.subscribe();
     tokio::spawn(actor.run());
-    UpdaterHandle { cmd: cmd_tx, info }
+    UpdaterHandle {
+        cmd: cmd_tx,
+        info,
+        gate,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +328,7 @@ impl<R> Event<R> {
 struct Actor<B: UpdateBackend, N: NodeControl> {
     backend: Arc<B>,
     node: N,
+    gate: Arc<watch::Sender<InstallGate>>,
     config: UpdaterConfig,
     can_install: bool,
 
@@ -274,21 +338,31 @@ struct Actor<B: UpdateBackend, N: NodeControl> {
     events_rx: mpsc::UnboundedReceiver<Event<B::Release>>,
     settings: watch::Receiver<Settings>,
     settings_open: bool,
-    stats: watch::Receiver<Option<NodeStats>>,
+    stats: watch::Receiver<EosStats>,
     stats_open: bool,
     status: watch::Receiver<Status>,
     status_open: bool,
     info: watch::Sender<UpdateInfo>,
 
     mode: UpdateMode,
+    wall: WallClock,
     launched: Instant,
+    launched_wall: SystemTime,
     last_attempt: Option<Instant>,
+    /// When `last_attempt` was, by the wall clock.
+    last_attempt_wall: Option<SystemTime>,
     next_check: Option<Instant>,
+    /// When `next_check` is due by the wall clock, which also counts the
+    /// time the computer sleeps: the monotonic clock does not on Linux and
+    /// macOS. A check is due when either clock says so.
+    next_check_wall: Option<SystemTime>,
     jitter: Jitter,
     last_success: Option<SystemTime>,
-    /// The last end-of-support estimate seen; kept while zebrad is stopped.
+    /// The last end-of-support estimate seen; kept while zebrad is stopped,
+    /// dropped once no node is on Mainnet.
     eos: Option<EosInfo>,
-    /// zebrad refused to run because it is past its end of support.
+    /// zebrad refused to run because it is past its end of support; kept
+    /// until no node is on Mainnet.
     eos_halted: bool,
 
     state: UpdateState,
@@ -388,7 +462,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             Some(JobKind::Check) | None => {
                 if self.job.is_some() {
                     self.abort_job();
-                    self.last_attempt = Some(Instant::now());
+                    self.note_attempt();
                     self.reschedule();
                 }
                 if self.bytes.is_some() {
@@ -408,7 +482,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
         match self.job_kind() {
             Some(JobKind::Check) => {
                 self.abort_job();
-                self.last_attempt = Some(Instant::now());
+                self.note_attempt();
                 self.reschedule();
                 // Back to what was shown before the check (up to date, or
                 // the last error), not to Idle.
@@ -454,7 +528,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 self.install_after_download = false;
                 self.countdown_until = None;
                 self.dismissed = None;
-                self.next_check = None;
+                self.unschedule();
                 self.state = UpdateState::Idle;
                 self.reply_waiters();
             }
@@ -479,14 +553,21 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
     }
 
     fn on_stats(&mut self) {
-        let stats = self.stats.borrow_and_update().clone();
-        if let Some(stats) = stats {
-            if let Some(eos) = stats.eos {
-                self.eos = Some(eos);
-            } else if stats.chain != "main" {
-                // Testnet has no end of support.
+        match self.stats.borrow_and_update().clone() {
+            // Testnet has no end of support, and no node on it halts at one.
+            EosStats::NoMainnetNode => {
                 self.eos = None;
+                self.eos_halted = false;
             }
+            EosStats::Mainnet(Some(stats)) => {
+                if let Some(eos) = stats.eos {
+                    self.eos = Some(eos);
+                } else if stats.chain != "main" {
+                    self.eos = None;
+                }
+            }
+            // Stopped: the last estimate still holds.
+            EosStats::Mainnet(None) => {}
         }
         self.maybe_start_countdown();
     }
@@ -498,7 +579,8 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 class: ExitClass::EosHalt
             }
         );
-        // Sticky for this launch: a halted zebrad never reports its estimate.
+        // Sticky while a node is on Mainnet: a halted zebrad never reports
+        // its estimate.
         self.eos_halted |= halted;
         self.maybe_start_countdown();
     }
@@ -510,12 +592,15 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             tracing::info!("starting the automatic update install");
             self.start_install();
         }
-        if self.next_check.is_some_and(|at| now >= at) {
+        let wall_now = (self.wall)();
+        if self.next_check.is_some_and(|at| now >= at)
+            || self.next_check_wall.is_some_and(|at| wall_now >= at)
+        {
             if self.mode == UpdateMode::Off {
-                self.next_check = None;
+                self.unschedule();
             } else if self.job.is_some() || self.installed || self.countdown_until.is_some() {
                 // Busy: skip this round.
-                self.last_attempt = Some(now);
+                self.note_attempt();
                 self.reschedule();
             } else {
                 self.start_check();
@@ -551,6 +636,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 self.dismissed = self.found.as_ref().map(|found| found.version.clone());
                 self.bytes = None;
                 self.state = UpdateState::Error {
+                    step: UpdateStep::Install,
                     message,
                     at: SystemTime::now(),
                 };
@@ -564,7 +650,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
 
     fn on_checked(&mut self, result: Result<Option<FoundUpdate<B::Release>>, String>) {
         self.job = None;
-        self.last_attempt = Some(Instant::now());
+        self.note_attempt();
         self.reschedule();
         match result {
             Ok(found) => {
@@ -600,6 +686,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             Err(message) => {
                 tracing::warn!(%message, "the update check failed");
                 self.state = self.resting_state().unwrap_or_else(|| UpdateState::Error {
+                    step: UpdateStep::Check,
                     message,
                     at: SystemTime::now(),
                 });
@@ -625,6 +712,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 tracing::warn!(%message, "the update download failed");
                 self.install_after_download = false;
                 self.state = UpdateState::Error {
+                    step: UpdateStep::Download,
                     message,
                     at: SystemTime::now(),
                 };
@@ -662,7 +750,7 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             kind: JobKind::Check,
             handle,
         });
-        self.next_check = None;
+        self.unschedule();
         self.before_check = Some(self.current_state());
         self.state = UpdateState::Checking;
     }
@@ -714,18 +802,6 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
         let (release, bytes) = (found.release.clone(), bytes.clone());
         let version = found.version.clone();
         self.countdown_until = None;
-        // A node that halted at its end of support makes the folded status
-        // `Failed`, while other nodes may still run: the nodes that run count
-        // too, so a failed install brings them back and the next launch
-        // starts and checks them.
-        let running_nodes = self.node.running_nodes();
-        let pending = PendingUpdate {
-            from_version: self.config.current_version.clone(),
-            to_version: version.clone(),
-            zebrad_was_running: self.status.borrow().phase.is_active() || !running_nodes.is_empty(),
-            running_nodes,
-            written_at: SystemTime::now(),
-        };
         // The supervisor's grace is fixed at launch; the settings may have
         // changed since, so the cap comes from the supervisor.
         let stop_cap = self.node.shutdown_cap();
@@ -734,10 +810,12 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             id,
             backend: self.backend.clone(),
             node: self.node.clone(),
+            gate: self.gate.clone(),
             release,
             bytes,
             marker: self.config.marker_file.clone(),
-            pending,
+            from_version: self.config.current_version.clone(),
+            to_version: version.clone(),
             stop_cap,
             events: self.events_tx.clone(),
         }));
@@ -772,6 +850,16 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
 
     // --- State ----------------------------------------------------------------
 
+    fn unschedule(&mut self) {
+        self.next_check = None;
+        self.next_check_wall = None;
+    }
+
+    fn note_attempt(&mut self) {
+        self.last_attempt = Some(Instant::now());
+        self.last_attempt_wall = Some((self.wall)());
+    }
+
     fn reschedule(&mut self) {
         self.next_check = next_check(
             self.mode,
@@ -779,10 +867,20 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
             self.last_attempt,
             &mut self.jitter,
         );
+        let (since, since_wall) = match (self.last_attempt, self.last_attempt_wall) {
+            (Some(at), Some(at_wall)) => (at, at_wall),
+            _ => (self.launched, self.launched_wall),
+        };
+        self.next_check_wall = self
+            .next_check
+            .and_then(|at| since_wall.checked_add(at.saturating_duration_since(since)));
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        let check = self.next_check.filter(|_| self.mode != UpdateMode::Off);
+        let check = self
+            .next_check
+            .filter(|_| self.mode != UpdateMode::Off)
+            .map(|at| at.min(Instant::now() + WALL_CLOCK_LOOK));
         // Wake every second during a countdown so the UI sees it tick.
         let countdown = self
             .countdown_until
@@ -887,38 +985,57 @@ struct InstallJob<B: UpdateBackend, N> {
     id: u64,
     backend: Arc<B>,
     node: N,
+    gate: Arc<watch::Sender<InstallGate>>,
     release: B::Release,
     bytes: Arc<Vec<u8>>,
     marker: Option<PathBuf>,
-    pending: PendingUpdate,
+    from_version: String,
+    to_version: String,
     stop_cap: Duration,
     events: mpsc::UnboundedSender<Event<B::Release>>,
 }
 
 /// verify → stop zebrad → marker → install → restart. On failure the marker
 /// is removed, zebrad is started again if it was running (once any stop has
-/// finished), and the actor is told.
+/// finished), and the actor is told once zebrad runs again, or after
+/// `stop_cap` of waiting for it, while the start carries on.
+///
+/// Once Zeal is quitting ([`UpdaterHandle::close_for_exit`]) the install
+/// does not begin, and one that ends neither restarts the launcher nor
+/// starts zebrad again: the quit stops the nodes and exits.
 async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
     let InstallJob {
         id,
         backend,
         node,
+        gate,
         release,
         bytes,
         marker,
-        pending,
+        from_version,
+        to_version,
         stop_cap,
         events,
     } = job;
-    let was_running = pending.zebrad_was_running;
     let fail = |message: String| {
         let _ = events.send(Event::InstallFailed { job: id, message });
     };
-    let start_again = async || {
+    // A start waits until zebrad runs, which a node may never do: the
+    // failure is not held back for longer than a stop may take.
+    let start_again = async |was_running: bool| {
         if was_running {
             tracing::info!("starting zebrad again after the failed update");
-            if let Err(err) = node.start().await {
-                tracing::warn!(%err, "zebrad did not start after the failed update");
+            let node = node.clone();
+            let start = tokio::spawn(async move {
+                if let Err(err) = node.start().await {
+                    tracing::warn!(%err, "zebrad did not start after the failed update");
+                }
+            });
+            if tokio::time::timeout(stop_cap, start).await.is_err() {
+                tracing::warn!(
+                    secs = stop_cap.as_secs(),
+                    "zebrad is still starting after the failed update; reporting the failure"
+                );
             }
         }
     };
@@ -935,6 +1052,24 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         fail(format!("the update's signature did not verify: {err}"));
         return;
     }
+    // Which nodes run, noted right before they are stopped: a node the user
+    // stopped while the package was verified stays stopped. A herd's nodes
+    // decide alone: its folded status can lag behind a node that just
+    // stopped, and is `Failed` when a node halted at its end of support while
+    // others still run. A failed install brings back the nodes that ran, and
+    // the next launch starts and checks them.
+    let running_nodes = node.running_nodes();
+    let was_running = match &running_nodes {
+        Some(nodes) => !nodes.is_empty(),
+        None => node.watch_status().borrow().phase.is_active(),
+    };
+    let pending = PendingUpdate {
+        from_version,
+        to_version,
+        zebrad_was_running: was_running,
+        running_nodes: running_nodes.unwrap_or_default(),
+        written_at: SystemTime::now(),
+    };
     tracing::info!("stopping zebrad before installing the update");
     let stop = node.stop();
     tokio::pin!(stop);
@@ -950,7 +1085,7 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
                 "zebrad did not stop in time; waiting for the stop to finish"
             );
             if tokio::time::timeout(stop_cap, &mut stop).await.is_ok() {
-                start_again().await;
+                start_again(was_running).await;
             } else {
                 tracing::error!("zebrad is still stopping; not starting it again");
             }
@@ -961,8 +1096,21 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         }
     };
     if let Err(err) = stopped {
-        start_again().await;
+        start_again(was_running).await;
         fail(format!("zebrad could not be stopped for the update: {err}"));
+        return;
+    }
+
+    let began = gate.send_if_modified(|gate| {
+        if gate.closed {
+            return false;
+        }
+        gate.installing = true;
+        true
+    });
+    if !began {
+        tracing::info!("Zeal is quitting; the update is not installed");
+        fail("Zeal quit before the update was installed".to_string());
         return;
     }
 
@@ -974,11 +1122,24 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
         // The update can still go ahead; only the post-update check is lost.
         tracing::warn!(%err, "could not write the pending-update marker");
     }
-    match backend.install(&release, bytes).await {
+    let installed = backend.install(&release, bytes).await;
+    let mut quitting = false;
+    gate.send_modify(|gate| {
+        gate.installing = false;
+        quitting = gate.closed;
+    });
+    match installed {
         Ok(()) => {
             let _ = events.send(Event::Installed { job: id });
-            tracing::info!(version = %pending.to_version, "update installed; restarting");
-            backend.restart();
+            if quitting {
+                tracing::info!(
+                    version = %pending.to_version,
+                    "update installed; Zeal is quitting, and the next launch runs it"
+                );
+            } else {
+                tracing::info!(version = %pending.to_version, "update installed; restarting");
+                backend.restart();
+            }
         }
         Err(err) => {
             if let Some(marker) = &marker
@@ -986,7 +1147,9 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
             {
                 tracing::warn!(%err, "could not remove the pending-update marker");
             }
-            start_again().await;
+            if !quitting {
+                start_again(was_running).await;
+            }
             fail(format!("the update could not be installed: {err}"));
         }
     }
@@ -996,10 +1159,10 @@ async fn install<B: UpdateBackend, N: NodeControl>(job: InstallJob<B, N>) {
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     };
 
-    use launcher_types::NodeId;
+    use launcher_types::{NodeId, NodeStats};
 
     use super::*;
     use crate::{
@@ -1022,6 +1185,8 @@ mod tests {
         not_installable: AtomicBool,
         bad_signature: AtomicBool,
         install_fails: AtomicBool,
+        check_fails: AtomicBool,
+        download_fails: AtomicBool,
         download_delay_secs: AtomicUsize,
         check_delay_secs: AtomicUsize,
         checks: AtomicUsize,
@@ -1029,6 +1194,11 @@ mod tests {
         verifies: AtomicUsize,
         installs: AtomicUsize,
         restarts: AtomicUsize,
+        /// While true, `install` has begun but does not return: the plugin
+        /// is still writing the new launcher.
+        install_held: watch::Sender<bool>,
+        /// Runs while the package is verified.
+        on_verify: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     }
 
     impl FakeBackend {
@@ -1059,6 +1229,9 @@ mod tests {
             self.inner.checks.fetch_add(1, Ordering::SeqCst);
             let delay = self.inner.check_delay_secs.load(Ordering::SeqCst) as u64;
             tokio::time::sleep(Duration::from_secs(delay)).await;
+            if self.inner.check_fails.load(Ordering::SeqCst) {
+                return Err("error sending request".into());
+            }
             Ok(self
                 .inner
                 .latest
@@ -1080,12 +1253,18 @@ mod tests {
             self.inner.downloads.fetch_add(1, Ordering::SeqCst);
             let delay = self.inner.download_delay_secs.load(Ordering::SeqCst) as u64;
             tokio::time::sleep(Duration::from_secs(delay)).await;
+            if self.inner.download_fails.load(Ordering::SeqCst) {
+                return Err("connection reset".into());
+            }
             on_chunk(release.len(), Some(release.len() as u64));
             Ok(release.as_bytes().to_vec())
         }
 
         fn verify(&self, release: &String, bytes: &[u8]) -> Result<(), String> {
             self.inner.verifies.fetch_add(1, Ordering::SeqCst);
+            if let Some(on_verify) = self.inner.on_verify.get() {
+                on_verify();
+            }
             if self.inner.bad_signature.load(Ordering::SeqCst) || bytes != release.as_bytes() {
                 Err("signature mismatch".into())
             } else {
@@ -1095,6 +1274,12 @@ mod tests {
 
         async fn install(&self, _release: &String, _bytes: Arc<Vec<u8>>) -> Result<(), String> {
             self.inner.installs.fetch_add(1, Ordering::SeqCst);
+            let _ = self
+                .inner
+                .install_held
+                .subscribe()
+                .wait_for(|held| !*held)
+                .await;
             if self.inner.install_fails.load(Ordering::SeqCst) {
                 Err("disk full".into())
             } else {
@@ -1120,8 +1305,11 @@ mod tests {
         stopping: Arc<AtomicBool>,
         /// A start arrived while a stop was under way.
         started_while_stopping: Arc<AtomicBool>,
-        /// What `running_nodes` answers: none, as for a single node.
-        running: Arc<watch::Sender<Vec<NodeId>>>,
+        /// What `running_nodes` answers: None for a single node, else the
+        /// herd's running nodes.
+        running: Arc<watch::Sender<Option<Vec<NodeId>>>>,
+        /// `start` never returns: zebrad never logs that it runs.
+        start_hangs: Arc<AtomicBool>,
     }
 
     fn running() -> Status {
@@ -1142,7 +1330,8 @@ mod tests {
                 stop_delay_secs: Arc::default(),
                 stopping: Arc::default(),
                 started_while_stopping: Arc::default(),
-                running: Arc::new(watch::channel(Vec::new()).0),
+                running: Arc::new(watch::channel(None).0),
+                start_hangs: Arc::default(),
             }
         }
     }
@@ -1169,10 +1358,13 @@ mod tests {
                 self.started_while_stopping.store(true, Ordering::SeqCst);
             }
             self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.start_hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             self.status.send_replace(running());
             Ok(())
         }
-        fn running_nodes(&self) -> Vec<NodeId> {
+        fn running_nodes(&self) -> Option<Vec<NodeId>> {
             self.running.borrow().clone()
         }
     }
@@ -1182,13 +1374,18 @@ mod tests {
         backend: FakeBackend,
         node: FakeNode,
         settings: watch::Sender<Settings>,
-        stats: watch::Sender<Option<NodeStats>>,
+        stats: watch::Sender<EosStats>,
         _dir: tempfile::TempDir,
         marker: PathBuf,
         record: PathBuf,
     }
 
     fn harness(mode: UpdateMode, backend: FakeBackend) -> Harness {
+        harness_with_wall_clock(mode, backend, Arc::new(SystemTime::now))
+    }
+
+    /// [`harness`] whose updater reads the wall clock from `wall`.
+    fn harness_with_wall_clock(mode: UpdateMode, backend: FakeBackend, wall: WallClock) -> Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("pending_update_check");
         let record = dir.path().join("updater.json");
@@ -1197,8 +1394,9 @@ mod tests {
             update_mode: mode,
             ..Settings::default()
         });
-        let (stats, stats_rx) = watch::channel(None);
-        let handle = spawn(
+        // A Mainnet node that reports nothing yet.
+        let (stats, stats_rx) = watch::channel(EosStats::Mainnet(None));
+        let handle = spawn_with_wall_clock(
             backend.clone(),
             node.clone(),
             settings_rx,
@@ -1212,6 +1410,7 @@ mod tests {
                 seed: 1,
                 countdown: AUTO_INSTALL_COUNTDOWN,
             },
+            wall,
         );
         Harness {
             handle,
@@ -1276,7 +1475,8 @@ mod tests {
     async fn off_mode_makes_zero_requests() {
         let h = harness(UpdateMode::Off, FakeBackend::with_latest(Some("0.2.0")));
         // Everything that could tempt it: EOS imminent, then a halted zebrad.
-        h.stats.send_replace(Some(stats_with_eos(1)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(1))));
         idle(Duration::from_secs(60)).await;
         h.node.status.send_replace(Status {
             phase: Phase::Failed {
@@ -1346,6 +1546,34 @@ mod tests {
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
     }
 
+    /// A laptop asleep most of the day: "every 6 h" counts the time asleep,
+    /// which the monotonic clock does not on Linux and macOS.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_comes_due_while_the_computer_sleeps() {
+        let asleep = Arc::new(AtomicU64::new(0));
+        let wall: WallClock = {
+            let asleep = asleep.clone();
+            Arc::new(move || SystemTime::now() + Duration::from_secs(asleep.load(Ordering::SeqCst)))
+        };
+        let h = harness_with_wall_clock(UpdateMode::Notify, FakeBackend::with_latest(None), wall);
+        idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
+        assert_eq!(h.backend.count(|i| &i.checks), 1);
+
+        // Asleep for a day: the wall clock moves on, the monotonic one does not.
+        asleep.fetch_add(DAY.as_secs(), Ordering::SeqCst);
+        idle(Duration::from_secs(2 * 60)).await;
+        assert_eq!(
+            h.backend.count(|i| &i.checks),
+            2,
+            "checked within minutes of waking"
+        );
+        // And then every 6 h again.
+        idle(CHECK_INTERVAL.mul_f64(0.9) - Duration::from_secs(5 * 60)).await;
+        assert_eq!(h.backend.count(|i| &i.checks), 2);
+        idle(CHECK_INTERVAL.mul_f64(0.2)).await;
+        assert_eq!(h.backend.count(|i| &i.checks), 3);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn notify_install_on_user_click() {
         let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
@@ -1376,7 +1604,8 @@ mod tests {
     async fn auto_downloads_then_installs_at_eos_after_a_countdown() {
         let h = harness(UpdateMode::Auto, FakeBackend::with_latest(Some("0.2.0")));
         // EOS far away: download, then wait for the user.
-        h.stats.send_replace(Some(stats_with_eos(40)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(40))));
         idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
         wait_for(&h.handle, "ready", |i| {
             i.state
@@ -1390,7 +1619,8 @@ mod tests {
         assert_eq!(h.backend.count(|i| &i.installs), 0, "never silently");
 
         // The EOS warning starts a visible countdown.
-        h.stats.send_replace(Some(stats_with_eos(10)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(10))));
         let info = wait_for(&h.handle, "countdown", |i| {
             matches!(
                 i.state,
@@ -1412,10 +1642,72 @@ mod tests {
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 1);
     }
 
+    /// The only Mainnet node, which reported its end of support 10 days away,
+    /// is removed or moved to Testnet. Testnet has no end of support: neither
+    /// the warning nor an automatic install outlives that node.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_support_goes_with_the_last_mainnet_node() {
+        let h = harness(UpdateMode::Auto, FakeBackend::with_latest(None));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(10))));
+        idle(Duration::from_secs(1)).await;
+        assert!(h.handle.info().stale_check_warning, "never checked");
+        h.stats.send_replace(EosStats::NoMainnetNode);
+        idle(Duration::from_secs(1)).await;
+        assert!(!h.handle.info().stale_check_warning);
+
+        // An update found later waits for the user.
+        h.backend.inner.latest.send_replace(Some("0.2.0".into()));
+        idle(FIRST_CHECK_DELAY + AUTO_INSTALL_COUNTDOWN + Duration::from_secs(5)).await;
+        assert_eq!(
+            h.handle.state(),
+            UpdateState::ReadyToInstall {
+                version: "0.2.0".into(),
+                countdown_secs: None
+            }
+        );
+        assert_eq!(h.backend.count(|i| &i.installs), 0);
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
+    }
+
+    /// The same for a Mainnet node that halted at its end of support.
+    #[tokio::test(start_paused = true)]
+    async fn a_halt_goes_with_the_last_mainnet_node() {
+        let h = harness(UpdateMode::Auto, FakeBackend::with_latest(None));
+        let testnet = halted_beside_a_running_node(&h);
+        idle(Duration::from_secs(1)).await;
+        assert!(h.handle.info().stale_check_warning, "never checked");
+        // The halted node is removed; the Testnet node runs on.
+        h.node.status.send_replace(running());
+        h.stats.send_replace(EosStats::NoMainnetNode);
+        idle(Duration::from_secs(1)).await;
+        assert!(!h.handle.info().stale_check_warning);
+
+        h.backend.inner.latest.send_replace(Some("0.2.0".into()));
+        idle(FIRST_CHECK_DELAY + AUTO_INSTALL_COUNTDOWN + Duration::from_secs(5)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 0);
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(h.node.running.borrow().clone(), Some(vec![testnet]));
+    }
+
+    /// A Mainnet node that is only stopped keeps its end of support: the
+    /// countdown still starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_mainnet_node_keeps_its_end_of_support() {
+        let h = harness(UpdateMode::Auto, FakeBackend::with_latest(Some("0.2.0")));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(10))));
+        idle(Duration::from_secs(1)).await;
+        h.stats.send_replace(EosStats::Mainnet(None));
+        idle(FIRST_CHECK_DELAY + AUTO_INSTALL_COUNTDOWN + Duration::from_secs(5)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelling_the_countdown_keeps_the_update_waiting() {
         let h = harness(UpdateMode::Auto, FakeBackend::with_latest(Some("0.2.0")));
-        h.stats.send_replace(Some(stats_with_eos(3)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(3))));
         idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
         wait_for(&h.handle, "countdown", |i| {
             matches!(
@@ -1475,7 +1767,7 @@ mod tests {
             ..Status::default()
         });
         let testnet = NodeId::new("zebrad-testnet").expect("an id");
-        h.node.running.send_replace(vec![testnet.clone()]);
+        h.node.running.send_replace(Some(vec![testnet.clone()]));
         testnet
     }
 
@@ -1491,6 +1783,44 @@ mod tests {
         let pending = read_marker(&h.marker).expect("read").expect("marker");
         assert!(pending.zebrad_was_running);
         assert_eq!(pending.running_nodes, vec![testnet]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_herd_whose_folded_status_lags_marks_no_node_as_running() {
+        let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
+        // The user just stopped the only running node: its supervisor says
+        // so, while the herd's folded status still shows it running.
+        h.node.running.send_replace(Some(Vec::new()));
+        assert!(h.node.status.borrow().phase.is_active());
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 1);
+        // The next launch starts and checks no node, not the first one.
+        let pending = read_marker(&h.marker).expect("read").expect("marker");
+        let first = NodeId::new("zebrad-mainnet").expect("an id");
+        assert!(!pending.zebrad_was_running);
+        assert_eq!(pending.nodes_to_check(Some(&first)), Vec::<NodeId>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_stopped_while_the_update_is_verified_is_not_brought_back() {
+        let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
+        let testnet = NodeId::new("zebrad-testnet").expect("an id");
+        h.node.running.send_replace(Some(vec![testnet]));
+        // The user stops the only running node while the package is hashed.
+        let (running, status) = (h.node.running.clone(), h.node.status.clone());
+        let hook: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+            running.send_replace(Some(Vec::new()));
+            status.send_replace(Status::default());
+        });
+        assert!(h.backend.inner.on_verify.set(hook).is_ok(), "set once");
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 1);
+        // The next launch leaves it stopped.
+        let pending = read_marker(&h.marker).expect("read").expect("marker");
+        assert!(!pending.zebrad_was_running);
+        assert!(pending.running_nodes.is_empty(), "{pending:?}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1526,14 +1856,86 @@ mod tests {
             matches!(i.state, UpdateState::Error { .. })
         })
         .await;
-        let UpdateState::Error { message, .. } = info.state else {
+        let UpdateState::Error { step, message, .. } = info.state else {
             unreachable!()
         };
+        assert_eq!(step, UpdateStep::Install);
         assert!(message.contains("disk full"), "{message}");
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 1);
         assert_eq!(h.node.starts.load(Ordering::SeqCst), 1);
         assert_eq!(h.backend.count(|i| &i.restarts), 0);
         assert_eq!(read_marker(&h.marker).expect("read"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_install_is_reported_while_zebrad_is_still_starting_again() {
+        let backend = FakeBackend::with_latest(Some("0.2.0"));
+        backend.inner.install_fails.store(true, Ordering::SeqCst);
+        let h = harness(UpdateMode::Notify, backend);
+        // zebrad never comes back up, say it never logs that it runs.
+        h.node.start_hangs.store(true, Ordering::SeqCst);
+        let limit = h.node.shutdown_cap() + T;
+        check_and_install(&h).await;
+        let mut rx = h.handle.watch();
+        let failed = |i: &UpdateInfo| matches!(i.state, UpdateState::Error { .. });
+        let info = tokio::time::timeout(limit, rx.wait_for(failed))
+            .await
+            .unwrap_or_else(|_| panic!("still {:?}", h.handle.info().state))
+            .expect("updater alive")
+            .clone();
+        let UpdateState::Error { message, .. } = info.state else {
+            unreachable!()
+        };
+        assert!(message.contains("disk full"), "{message}");
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(h.node.starts.load(Ordering::SeqCst), 1, "started again");
+        assert_eq!(read_marker(&h.marker).expect("read"), None);
+        // The install can be tried again.
+        tokio::time::timeout(T, h.handle.install())
+            .await
+            .expect("in time")
+            .expect("accepted");
+        tokio::time::timeout(limit, async {
+            while h.node.stops.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the retry stops zebrad");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_check_is_told_apart_from_a_failed_download() {
+        let backend = FakeBackend::with_latest(Some("0.2.0"));
+        backend.inner.check_fails.store(true, Ordering::SeqCst);
+        let h = harness(UpdateMode::Notify, backend);
+        // The automatic check, with the endpoint out of reach.
+        idle(FIRST_CHECK_DELAY + Duration::from_secs(1)).await;
+        let info = wait_for(&h.handle, "error", |i| {
+            matches!(i.state, UpdateState::Error { .. })
+        })
+        .await;
+        assert!(
+            matches!(info.state, UpdateState::Error { step: UpdateStep::Check, ref message, .. } if message.contains("sending request")),
+            "{:?}",
+            info.state
+        );
+        assert_eq!(h.backend.count(|i| &i.downloads), 0);
+
+        // The endpoint is back; the download fails.
+        h.backend.inner.check_fails.store(false, Ordering::SeqCst);
+        h.backend.inner.download_fails.store(true, Ordering::SeqCst);
+        check_and_install(&h).await;
+        let info = wait_for(&h.handle, "download error", |i| {
+            matches!(i.state, UpdateState::Error { .. })
+        })
+        .await;
+        assert!(
+            matches!(info.state, UpdateState::Error { step: UpdateStep::Download, ref message, .. } if message.contains("connection reset")),
+            "{:?}",
+            info.state
+        );
+        assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1554,7 +1956,7 @@ mod tests {
         })
         .await;
         assert!(
-            matches!(info.state, UpdateState::Error { ref message, .. } if message.contains("signature"))
+            matches!(info.state, UpdateState::Error { step: UpdateStep::Install, ref message, .. } if message.contains("signature"))
         );
         assert_eq!(h.node.stops.load(Ordering::SeqCst), 0);
         assert_eq!(h.backend.count(|i| &i.installs), 0);
@@ -1618,7 +2020,8 @@ mod tests {
         let backend = FakeBackend::with_latest(Some("0.2.0"));
         backend.inner.not_installable.store(true, Ordering::SeqCst);
         let h = harness(UpdateMode::Auto, backend);
-        h.stats.send_replace(Some(stats_with_eos(1)));
+        h.stats
+            .send_replace(EosStats::Mainnet(Some(stats_with_eos(1))));
         idle(FIRST_CHECK_DELAY + DAY).await;
         let info = h.handle.info();
         assert!(!info.can_install);
@@ -1663,6 +2066,66 @@ mod tests {
             .await
             .expect("in time")
             .expect("install starts");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_waits_for_an_install_that_replaces_the_launcher() {
+        let backend = FakeBackend::with_latest(Some("0.2.0"));
+        backend.inner.install_held.send_replace(true);
+        let h = harness(UpdateMode::Notify, backend);
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(
+            h.backend.count(|i| &i.installs),
+            1,
+            "the install is under way"
+        );
+
+        // The user quits while the new launcher is being written.
+        let quit = tokio::spawn({
+            let handle = h.handle.clone();
+            async move { handle.close_for_exit().await }
+        });
+        idle(Duration::from_secs(600)).await;
+        assert!(
+            !quit.is_finished(),
+            "the quit must not cut the install short"
+        );
+
+        h.backend.inner.install_held.send_replace(false);
+        tokio::time::timeout(T, quit)
+            .await
+            .expect("the quit goes on once the install ended")
+            .expect("joined");
+        // Zeal is quitting: the next launch runs the new version and checks it.
+        assert_eq!(h.backend.count(|i| &i.restarts), 0);
+        assert!(read_marker(&h.marker).expect("read").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quitting_while_the_nodes_stop_for_an_update_calls_the_install_off() {
+        let h = harness(UpdateMode::Notify, FakeBackend::with_latest(Some("0.2.0")));
+        h.node.stop_delay_secs.store(10, Ordering::SeqCst);
+        check_and_install(&h).await;
+        idle(Duration::from_secs(1)).await;
+        assert_eq!(
+            h.node.stops.load(Ordering::SeqCst),
+            1,
+            "the nodes are stopping"
+        );
+
+        // The user quits before the install began: nothing to wait for.
+        tokio::time::timeout(T, h.handle.close_for_exit())
+            .await
+            .expect("no install is under way");
+        idle(Duration::from_secs(60)).await;
+        assert_eq!(h.backend.count(|i| &i.installs), 0, "never begun");
+        assert_eq!(h.backend.count(|i| &i.restarts), 0);
+        // The next launch reports no failed update, and the quit, not the
+        // updater, ends the nodes.
+        assert_eq!(read_marker(&h.marker).expect("read"), None);
+        assert_eq!(h.node.starts.load(Ordering::SeqCst), 0);
+        assert!(matches!(h.handle.state(), UpdateState::Error { .. }));
     }
 
     #[tokio::test(start_paused = true)]

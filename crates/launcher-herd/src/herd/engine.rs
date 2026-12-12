@@ -33,6 +33,10 @@ pub const MAX_PROBES: usize = 64;
 /// A round this much later by the wall clock than by the monotonic one followed a sleep.
 const WAKE_SLACK: Duration = Duration::from_secs(30);
 
+/// Rounds come every 5 s: one this long after the last by the monotonic clock followed a
+/// time nobody looked, such as a sleep where that clock counts it (Windows).
+const WAKE_GAP: Duration = Duration::from_secs(60);
+
 /// A node not answering this long wants a look.
 const UNKNOWN_ATTENTION: Duration = Duration::from_secs(30);
 
@@ -68,6 +72,8 @@ struct Memory {
     /// When its tip last changed, and the main branch's top height then.
     tip_since: Duration,
     main_at_tip: u32,
+    /// When its tip last moved from one it had before: not set when it is first seen.
+    moved_at: Option<Duration>,
     /// Since when it has been more than the tolerance behind.
     behind_since: Option<Duration>,
     /// Probation: when this run was first seen, whether it was already within tolerance
@@ -111,6 +117,8 @@ struct Member {
     family: Family,
     lane: Lane,
     tip: Option<BlockRef>,
+    /// Its tip differs from the one it had when last seen: a block new to it.
+    new_tip: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -144,8 +152,9 @@ pub struct Engine {
     /// When each competing branch, by its fork height, was first seen.
     branch_since: BTreeMap<u32, Duration>,
     meter: SpacingMeter,
-    /// The main branch's top and when its height last grew.
-    top: Option<(BlockRef, Duration)>,
+    /// The main branch's top, when a witness at the top last took a block, and the highest
+    /// top it reached: a node back on a block the herd already had brings no new one.
+    top: Option<(BlockRef, Duration, u32)>,
     /// No herd stall before the grace has passed since this time: the first round or a wake.
     grace_from: Option<Duration>,
     last: Option<Now>,
@@ -175,13 +184,14 @@ impl Engine {
     pub fn begin(&mut self, facts: Vec<MemberFacts>, now: Now) -> Vec<Probe> {
         self.wake_check(now);
         self.grace_from.get_or_insert(now.mono);
-        let top_height = self.top.as_ref().map(|(top, _)| top.height);
+        let top_height = self.top.as_ref().map(|(top, ..)| top.height);
+        let network = self.network;
         let mut members: Vec<Member> = facts
             .into_iter()
             .filter(|fact| vote(fact.kind) != Vote::None)
             .map(|fact| {
                 let memory = self.memory.entry(fact.id.clone()).or_default();
-                let lane = lane_of(&fact, memory, now);
+                let lane = lane_of(&fact, memory, network, now);
                 let lane = match lane {
                     Lane::Near(..) if memory.aside_until.is_some_and(|until| now.mono < until) => {
                         Lane::Aside
@@ -192,20 +202,30 @@ impl Engine {
                     Lane::Catching(tip, _) | Lane::Near(tip, _) => Some(tip.clone()),
                     Lane::Out(_) | Lane::Genesis | Lane::Aside => None,
                 };
+                let new_tip = tip.is_some() && memory.tip.as_ref() != tip.as_ref();
                 match &lane {
                     Lane::Catching(..) | Lane::Near(..) => {
+                        let new_run = !memory.in_run;
                         memory.ran = true;
                         memory.in_run = true;
-                        if memory.tip.as_ref() != tip.as_ref() {
+                        if new_tip && memory.tip.is_some() {
+                            memory.moved_at = Some(now.mono);
+                        }
+                        // A new run's stall timer starts afresh, even on the block it had: the
+                        // time it was away never reads as stuck.
+                        if new_tip || new_run {
                             memory.tip_since = now.mono;
                             memory.main_at_tip =
                                 top_height.unwrap_or_else(|| tip.as_ref().map_or(0, |t| t.height));
                         }
                     }
                     Lane::Out(why) => {
-                        // A run that ended starts its probation again.
+                        // A run that ended starts its probation, and its count of failed
+                        // probes, again.
                         if !matches!(why, ExcludedWhy::NoStats | ExcludedWhy::NotCounted) {
                             memory.in_run = false;
+                            memory.failed_rounds = 0;
+                            memory.aside_until = None;
                         }
                         memory.seen_at = None;
                         memory.near_since = None;
@@ -221,19 +241,26 @@ impl Engine {
                     family: family(fact.kind, fact.program),
                     lane,
                     tip,
+                    new_tip,
                 }
             })
             .collect();
-        // Far below the others while its tip moves: catching up, unless it is stuck.
+        // Far below the others while its tip moves: catching up, unless it is stuck. Its tip
+        // changes at its own poll, not in every round, so it moves while its tip changed
+        // within the stall time; past it, it may be stalled.
         let highest = members
             .iter()
             .filter_map(|member| member.tip.as_ref().map(|tip| tip.height))
             .max()
             .unwrap_or(0);
+        let spacing = target_spacing(self.network, top_height.unwrap_or(highest));
+        let stall = Thresholds::new(self.network, self.meter.effective(spacing)).stall;
         for member in &mut members {
             if let Lane::Near(tip, progress) = &member.lane {
                 let memory = &self.memory[&member.id];
-                let moving = memory.tip_since == now.mono;
+                let moving = memory
+                    .moved_at
+                    .is_some_and(|at| now.mono.saturating_sub(at) < stall);
                 let stuck = matches!(memory.shown, Some(Relation::Stalled { .. }));
                 if highest - tip.height > MAX_REORG && moving && !stuck {
                     member.lane = Lane::Catching(tip.clone(), *progress);
@@ -377,24 +404,32 @@ impl Engine {
 
         // The main top, and the spacing the time rules use. With no node placed (every one
         // stopped, starting or not answering) nobody watches the top: its quiet time starts
-        // again when a node is back, so the time away never reads as a herd stall.
+        // again when a node is back, so the time away never reads as a herd stall. The top
+        // drops while its node is away; only blocks above the highest top are new to the
+        // herd, and a node back on the block it had takes none.
         if let Some(main) = main {
+            let took_block = main.members.iter().any(|(id, height)| {
+                *height == main.top.height && self.member(id).is_some_and(|member| member.new_tip)
+            });
             match &mut self.top {
-                Some((top, since)) if main.top.height > top.height => {
-                    self.meter.record(
-                        now.mono.saturating_sub(*since),
-                        main.top.height - top.height,
-                    );
+                Some((top, since, high)) if main.top.height > top.height => {
+                    if main.top.height > *high {
+                        self.meter
+                            .record(now.mono.saturating_sub(*since), main.top.height - *high);
+                        *high = main.top.height;
+                        *since = now.mono;
+                    } else if took_block {
+                        *since = now.mono;
+                    }
                     *top = main.top.clone();
-                    *since = now.mono;
                 }
-                Some((top, _)) => *top = main.top.clone(),
-                None => self.top = Some((main.top.clone(), now.mono)),
+                Some((top, ..)) => *top = main.top.clone(),
+                None => self.top = Some((main.top.clone(), now.mono, main.top.height)),
             }
         } else {
             self.top = None;
         }
-        let reference = self.top.as_ref().map(|(top, _)| top.height).or_else(|| {
+        let reference = self.top.as_ref().map(|(top, ..)| top.height).or_else(|| {
             self.round
                 .members
                 .iter()
@@ -570,7 +605,8 @@ impl Engine {
                                 own: split.main_len,
                                 main: split.side_len,
                                 side: split.side,
-                                deep: split.fork.deep,
+                                deep: split.fork.deep || split.main_len > MAX_REORG,
+                                bound: split.fork.deep,
                             }),
                             None => behind(memory, tip.height, main_top, false, &rules, now),
                         }
@@ -594,7 +630,8 @@ impl Engine {
                                     own,
                                     main: split.main_len,
                                     side: split.side,
-                                    deep: split.fork.deep,
+                                    deep: split.fork.deep || own > MAX_REORG,
+                                    bound: split.fork.deep,
                                 })
                             } else {
                                 // One block the others replaced: judged like a node at the
@@ -667,18 +704,23 @@ impl Engine {
         let running: Vec<&NodeInHerd> = witnesses
             .iter()
             .copied()
-            .filter(|node| match node.relation {
-                Relation::Excluded { why } => why == ExcludedWhy::Restarting,
-                _ => true,
-            })
+            .filter(|node| counts_in_n(node))
             .collect();
-        let quiet_for = self
-            .top
-            .as_ref()
-            .map_or(Duration::ZERO, |(_, since)| now.mono.saturating_sub(*since));
+        let quiet_for = self.top.as_ref().map_or(Duration::ZERO, |(_, since, _)| {
+            now.mono.saturating_sub(*since)
+        });
         let past_grace = self
             .grace_from
             .is_some_and(|from| now.mono.saturating_sub(from) >= rules.grace);
+        // The worst level among the running witnesses that do not agree: one on another chain
+        // or not answering is a problem or wants a look, however many others are at the tip.
+        let worst = running
+            .iter()
+            .filter(|node| !agrees(node))
+            .map(|node| node.level)
+            .max()
+            .unwrap_or(Level::Neutral)
+            .max(Level::Neutral);
         let (state, level) = if witnesses.len() < 2 {
             (HerdState::Off, Level::Neutral)
         } else if at_tip_nodes.is_empty() {
@@ -701,15 +743,9 @@ impl Engine {
                 },
             )
         } else if at_tip_nodes.len() == 1 {
-            (HerdState::Single, Level::Neutral)
+            (HerdState::Single, worst)
         } else if running.iter().filter(|node| agrees(node)).count() < running.len() {
-            let worst = running
-                .iter()
-                .filter(|node| !agrees(node))
-                .map(|node| node.level)
-                .max()
-                .unwrap_or(Level::Neutral);
-            (HerdState::Degraded, worst.max(Level::Neutral))
+            (HerdState::Degraded, worst)
         } else {
             (HerdState::Agreed, Level::Healthy)
         };
@@ -755,17 +791,18 @@ impl Engine {
         self.round.members.iter().find(|member| &member.id == id)
     }
 
-    /// A round much later by the wall clock than by the monotonic one followed a sleep: the
-    /// timers start again, and the herd gets its grace.
+    /// A round much later by the wall clock than by the monotonic one followed a sleep, and
+    /// so did one long after the last by the monotonic clock, which counts a sleep on Windows:
+    /// the timers start again, and the herd gets its grace.
     fn wake_check(&mut self, now: Now) {
         let Some(last) = self.last else {
             return;
         };
         let wall = now.wall.duration_since(last.wall).unwrap_or_default();
         let mono = now.mono.saturating_sub(last.mono);
-        if wall > mono + WAKE_SLACK {
+        if wall > mono + WAKE_SLACK || mono > WAKE_GAP {
             self.grace_from = Some(now.mono);
-            if let Some((_, since)) = &mut self.top {
+            if let Some((_, since, _)) = &mut self.top {
                 *since = now.mono;
             }
             for memory in self.memory.values_mut() {
@@ -796,6 +833,18 @@ pub(super) fn agrees(node: &NodeInHerd) -> bool {
     )
 }
 
+/// Whether a witness counts in the herd's "of n": every one but those stopped, stopping,
+/// starting for the first time or halted. A node restarting or whose RPC stopped answering
+/// is still one the user runs, so the others can't read as all of them agreeing.
+pub(super) fn counts_in_n(node: &NodeInHerd) -> bool {
+    match node.relation {
+        Relation::Excluded { why } => {
+            matches!(why, ExcludedWhy::Restarting | ExcludedWhy::NoStats)
+        }
+        _ => true,
+    }
+}
+
 fn pair(a: &NodeId, b: &NodeId) -> (NodeId, NodeId) {
     if a <= b {
         (a.clone(), b.clone())
@@ -808,8 +857,16 @@ fn secs(duration: Duration) -> u32 {
     u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
 }
 
-/// Where a node goes this round, from its facts.
-fn lane_of(fact: &MemberFacts, memory: &Memory, now: Now) -> Lane {
+/// The name zebrad gives `network` in `getblockchaininfo`'s `chain` ([`NodeStats::chain`]).
+fn chain_name(network: Network) -> &'static str {
+    match network {
+        Network::Mainnet => "main",
+        Network::Testnet => "test",
+    }
+}
+
+/// Where a node goes this round, from its facts, in `network`'s herd.
+fn lane_of(fact: &MemberFacts, memory: &Memory, network: Network, now: Now) -> Lane {
     if vote(fact.kind) != Vote::Witness {
         return Lane::Out(ExcludedWhy::NotCounted);
     }
@@ -832,20 +889,29 @@ fn lane_of(fact: &MemberFacts, memory: &Memory, now: Now) -> Lane {
         Ok(age) => age <= STALE_AFTER,
         Err(_) => true,
     };
-    let Some((tip, progress)) = fact
-        .stats
-        .as_ref()
-        .filter(|stats| fresh(stats))
-        .and_then(|stats| Some((stats.best.clone()?, stats.verification_progress)))
-    else {
-        // A run that has not answered yet is still starting.
-        return Lane::Out(if memory.in_run {
-            ExcludedWhy::NoStats
-        } else {
-            start
-        });
+    // A run that has not answered yet is still starting.
+    let silent = Lane::Out(if memory.in_run {
+        ExcludedWhy::NoStats
+    } else {
+        start
+    });
+    let Some(stats) = fact.stats.as_ref().filter(|stats| fresh(stats)) else {
+        return silent;
     };
-    if tip.height == 0 && memory.tip.as_ref().is_some_and(|known| known.height > 0) {
+    // Its tips are no witness of this network when zebrad runs another one: its spec names
+    // this network, but the zebrad.toml it started with names another. An empty name is
+    // unknown.
+    if !stats.chain.is_empty() && stats.chain != chain_name(network) {
+        return Lane::Out(ExcludedWhy::OtherNetwork);
+    }
+    let Some(tip) = stats.best.clone() else {
+        return silent;
+    };
+    let progress = stats.verification_progress;
+    // Only within one run: a node started again from an empty state reports genesis while it
+    // syncs from scratch.
+    if tip.height == 0 && memory.in_run && memory.tip.as_ref().is_some_and(|known| known.height > 0)
+    {
         return Lane::Genesis;
     }
     // Progress keeps a node in probation catching up. Past it block counts decide: zebrad's

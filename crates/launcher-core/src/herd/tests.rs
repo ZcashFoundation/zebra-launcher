@@ -154,7 +154,8 @@ impl Fixture {
         (fixture, handle)
     }
 
-    /// Every node's statistics from the chain, as the monitor publishes them.
+    /// Every node's statistics from the chain, as the monitor publishes them, from a zebrad
+    /// running its spec's network.
     fn publish(&self) {
         let chain = self.chain.borrow();
         for node in &self.nodes {
@@ -168,7 +169,10 @@ impl Fixture {
                 verification_progress: 1.0,
                 peers: 8,
                 mempool_transactions: 0,
-                chain: "main".into(),
+                chain: match node.spec.borrow().network {
+                    Network::Mainnet => "main".into(),
+                    Network::Testnet => "test".into(),
+                },
                 zebrad_version: "7.0.0".into(),
                 last_error: None,
                 eos: None,

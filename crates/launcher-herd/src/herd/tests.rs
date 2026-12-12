@@ -20,6 +20,10 @@ struct Node {
     program: NodeProgram,
     phase: Phase,
     progress: f64,
+    /// When its statistics stopped being updated: its RPC hangs.
+    stats_at: Option<SystemTime>,
+    /// The network zebrad names in `getblockchaininfo`.
+    chain: &'static str,
 }
 
 struct Harness {
@@ -59,6 +63,11 @@ impl Harness {
                     program: NodeProgram::Bundled,
                     phase: Phase::Running,
                     progress: 1.0,
+                    stats_at: None,
+                    chain: match network {
+                        Network::Mainnet => "main",
+                        Network::Testnet => "test",
+                    },
                 }
             })
             .collect();
@@ -85,11 +94,11 @@ impl Harness {
                         verification_progress: node.progress,
                         peers: 8,
                         mempool_transactions: 0,
-                        chain: "main".into(),
+                        chain: node.chain.into(),
                         zebrad_version: "7.0.0".into(),
                         last_error: None,
                         eos: None,
-                        updated_at: self.wall,
+                        updated_at: node.stats_at.unwrap_or(self.wall),
                     });
                 MemberFacts {
                     id: node.id.clone(),
@@ -280,6 +289,56 @@ fn past_probation_a_falling_progress_changes_no_state() {
     }
     let view = herd.run(20);
     assert_eq!(view.state, HerdState::Stalled);
+}
+
+#[test]
+fn a_node_far_behind_whose_tip_moves_between_rounds_is_catching_up() {
+    // The actor runs a round on every tip change and every 5 s: a syncing node's tip changes
+    // at its own 5 s poll, so it is unchanged in every other round.
+    let grow_far = |herd: &mut Harness, elapsed: u64| {
+        if (elapsed / 5).is_multiple_of(2) {
+            let height = herd.height(2);
+            herd.chain.put(&id(2), 0, height + 20);
+        }
+    };
+
+    // Stuck far below the others, then syncing again.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(30);
+    herd.chain.put(&id(0), 0, H + 1_500);
+    herd.chain.put(&id(1), 0, H + 1_500);
+    let view = herd.run(150);
+    assert!(
+        matches!(relation(&view, 2), Relation::Stalled { .. }),
+        "{:?}",
+        relation(&view, 2)
+    );
+    let view = herd.run_with(120, grow_far);
+    assert!(
+        matches!(
+            relation(&view, 2),
+            Relation::CatchingUp {
+                same_chain: Some(true),
+                ..
+            }
+        ),
+        "{:?}",
+        relation(&view, 2)
+    );
+    assert_eq!(view.node(&id(2)).unwrap().level, Level::Neutral);
+    assert_ne!(view.level, Level::Problem);
+
+    // Falling 1,500 blocks behind at once while it syncs.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(30);
+    herd.chain.put(&id(0), 0, H + 1_500);
+    herd.chain.put(&id(1), 0, H + 1_500);
+    let view = herd.run_with(120, grow_far);
+    assert!(
+        matches!(relation(&view, 2), Relation::CatchingUp { .. }),
+        "{:?}",
+        relation(&view, 2)
+    );
 }
 
 #[test]
@@ -550,6 +609,7 @@ fn one_node_is_no_herd_and_one_at_the_tip_checks_alone() {
         view.headline,
         "One Mainnet node checks the chain, at block 3,551,204; Zebra · Mainnet 2 is catching up (56.0 %)"
     );
+    assert_eq!(view.level, Level::Neutral);
     // Both catching up: nothing is through probation.
     syncing.nodes[0].progress = 0.5;
     let mut fresh = Harness::new(Network::Mainnet, 2, 2_000_000);
@@ -558,6 +618,37 @@ fn one_node_is_no_herd_and_one_at_the_tip_checks_alone() {
     let view = fresh.run(15);
     assert_eq!(view.state, HerdState::Checking);
     assert_eq!(view.headline, "Your Mainnet nodes are catching up");
+}
+
+#[test]
+fn one_node_at_the_tip_takes_the_level_of_the_other() {
+    // The second node syncs again on another chain: a damaged database, or another network.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    let branch = herd.chain.branch(H - 2_000);
+    herd.chain.put(&id(1), branch, H - 1_000);
+    herd.nodes[1].progress = 0.7;
+    let view = herd.run(15);
+    assert_eq!(view.state, HerdState::Single);
+    assert_eq!(
+        relation(&view, 1),
+        Relation::CatchingUp {
+            progress: 0.7,
+            same_chain: Some(false)
+        }
+    );
+    assert_eq!(view.node(&id(1)).unwrap().level, Level::Problem);
+    assert_eq!(view.level, Level::Problem);
+
+    // The second node, at the top, stops answering its probes.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.run(10);
+    herd.grow(&[1]);
+    herd.chain.fail(&id(1), true);
+    let view = herd.run(45);
+    assert_eq!(view.state, HerdState::Single);
+    assert_eq!(relation(&view, 1), Relation::Unknown);
+    assert_eq!(view.node(&id(1)).unwrap().level, Level::Attention);
+    assert_eq!(view.level, Level::Attention);
 }
 
 #[test]
@@ -698,6 +789,40 @@ fn a_fork_past_the_rollback_window_is_deep() {
             .unwrap()
             .sentence
             .contains("can't rejoin it by itself")
+    );
+}
+
+#[test]
+fn a_node_whose_own_branch_is_past_the_rollback_window_cannot_rejoin() {
+    // The third node's chain split 5 blocks below the others' top, which stopped there, and
+    // it went on 1,200 blocks: found exactly, yet past its rollback window.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    let branch = herd.chain.branch(H - 5);
+    herd.chain.put(&id(2), branch, H + 1_200);
+    let view = herd.run(20);
+    assert_eq!(view.branches[1].fork_at, Some(H - 5));
+    assert!(!view.branches[1].deep, "found exactly");
+    let Relation::Forked {
+        at,
+        own,
+        side,
+        deep,
+        ..
+    } = relation(&view, 2)
+    else {
+        panic!("{:?}", relation(&view, 2));
+    };
+    assert_eq!((at, own, side, deep), (H - 5, 1_206, Side::Minority, true));
+    let node = view.node(&id(2)).unwrap();
+    assert_eq!(node.word, "on a different chain since block 3,551,199");
+    assert_eq!(
+        node.sentence,
+        "Zebra · Mainnet 3 is on a different chain since block 3,551,199, and can't rejoin it by itself"
+    );
+    assert_eq!(
+        view.headline,
+        "Zebra · Mainnet 3 is on a different chain since block 3,551,199, and can't rejoin it by itself; your other 2 Mainnet nodes agree on block 3,551,204"
     );
 }
 
@@ -865,6 +990,69 @@ fn a_node_whose_chain_changed_while_it_was_stopped_is_asked_again() {
 }
 
 #[test]
+fn a_node_running_another_network_is_no_witness_of_this_one() {
+    // The user set the third node's zebrad.toml to Testnet by hand: its spec keeps it in the
+    // Mainnet herd, and it syncs Testnet, about 900,000 blocks above Mainnet.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.nodes[2].chain = "test";
+    herd.chain.fork(&id(2), 1, H + 900_000);
+    herd.run(180);
+    // A block reaches the first node a round before the second: the herd's top is Mainnet's.
+    let view = herd.run_with(0, |herd, _| herd.grow(&[0]));
+    assert_eq!(view.top.as_ref().map(|top| top.height), Some(H + 1));
+    assert!(!view.headline.contains("can't tell"), "{}", view.headline);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::Excluded {
+            why: ExcludedWhy::OtherNetwork
+        }
+    );
+    assert_eq!(view.node(&id(2)).unwrap().word, "on another network");
+    assert_eq!(view.state, HerdState::Agreed);
+    assert_eq!(
+        view.headline,
+        "Your 2 Mainnet nodes agree on block 3,551,205; Zebra · Mainnet 3 is on another network"
+    );
+    // The second node restarts and catches up on the blocks it missed, one a round: it is on
+    // the herd's chain, and the first never reads as forked.
+    herd.nodes[1].phase = Phase::Starting;
+    herd.run(5);
+    herd.chain.put(&id(1), 0, H - 3);
+    herd.nodes[1].phase = Phase::Running;
+    for _ in 0..4 {
+        let view = herd.run_with(0, |herd, _| herd.grow(&[1]));
+        assert_eq!(view.top.as_ref().map(|top| top.height), Some(H + 1));
+        assert!(
+            !matches!(
+                relation(&view, 1),
+                Relation::CatchingUp {
+                    same_chain: Some(false),
+                    ..
+                }
+            ),
+            "{:?}",
+            relation(&view, 1)
+        );
+        assert!(
+            !matches!(relation(&view, 0), Relation::Forked { .. }),
+            "{:?}",
+            relation(&view, 0)
+        );
+    }
+    // Still syncing the other network, below Mainnet's top: excluded too.
+    herd.nodes[2].progress = 0.5;
+    herd.chain.put(&id(2), 1, H - 2_000);
+    let view = herd.run(10);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::Excluded {
+            why: ExcludedWhy::OtherNetwork
+        }
+    );
+    assert_eq!(view.top.as_ref().map(|top| top.height), Some(H + 1));
+}
+
+#[test]
 fn probes_that_fail_twice_make_a_node_unknown() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
     herd.chain.put(&id(2), 0, H - 1);
@@ -897,6 +1085,46 @@ fn probes_that_fail_twice_make_a_node_unknown() {
 }
 
 #[test]
+fn a_node_whose_rpc_hangs_is_not_answering_and_the_herd_does_not_agree() {
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    let view = herd.run(30);
+    assert_eq!(view.state, HerdState::Agreed);
+    // The third node's RPC hangs: its statistics stop where they were, and it stays Running.
+    herd.nodes[2].stats_at = Some(herd.wall);
+    herd.chain.fail(&id(2), true);
+    let view = herd.run(45);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::Excluded {
+            why: ExcludedWhy::NoStats
+        }
+    );
+    assert_eq!(view.state, HerdState::Degraded);
+    assert_ne!(view.level, Level::Healthy);
+    assert_eq!(
+        view.headline,
+        "2 of your 3 Mainnet nodes agree on block 3,551,204; Zebra · Mainnet 3 is not answering its RPC"
+    );
+    // Every node's RPC hangs: nothing is checked, and the sentence says why.
+    for node in &mut herd.nodes {
+        node.stats_at.get_or_insert(herd.wall);
+    }
+    let view = herd.run(120);
+    assert_eq!(view.state, HerdState::Checking);
+    assert_eq!(
+        view.headline,
+        "Not checking: your Mainnet nodes are not answering their RPC"
+    );
+    // One of them is stopped instead.
+    herd.nodes[0].phase = Phase::Stopped;
+    let view = herd.round();
+    assert_eq!(
+        view.headline,
+        "Not checking: your Mainnet nodes are stopped or not answering their RPC"
+    );
+}
+
+#[test]
 fn a_sudden_genesis_tip_is_unknown_for_the_round() {
     let mut herd = Harness::new(Network::Mainnet, 3, H);
     herd.run(10);
@@ -904,6 +1132,32 @@ fn a_sudden_genesis_tip_is_unknown_for_the_round() {
     let view = herd.round();
     assert_eq!(relation(&view, 2), Relation::Unknown);
     assert_eq!(view.branches.len(), 1, "never placed as a fork");
+}
+
+#[test]
+fn a_node_started_again_from_an_empty_state_is_catching_up() {
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    // The user stops the third node and deletes its data: it starts again from genesis.
+    herd.nodes[2].phase = Phase::Stopped;
+    herd.run(10);
+    herd.chain.put(&id(2), 0, 0);
+    herd.nodes[2].progress = 0.0;
+    herd.nodes[2].phase = Phase::Starting;
+    herd.round();
+    herd.nodes[2].phase = Phase::Running;
+    let view = herd.run(40);
+    assert_eq!(
+        relation(&view, 2),
+        Relation::CatchingUp {
+            progress: 0.0,
+            same_chain: Some(true)
+        }
+    );
+    let node = view.node(&id(2)).unwrap();
+    assert_ne!(node.word, "not answering");
+    assert_eq!(node.level, Level::Neutral);
+    assert_ne!(view.level, Level::Attention);
 }
 
 #[test]
@@ -951,6 +1205,44 @@ fn the_herd_stalls_after_twelve_spacings_without_a_block_but_not_after_a_wake() 
 }
 
 #[test]
+fn a_wake_where_the_monotonic_clock_counts_the_sleep_is_a_wake_too() {
+    // On Windows the monotonic clock keeps counting through a sleep: two hours on both clocks
+    // between two rounds. The first round after it sees the nodes' tips from before.
+    let sleep = |herd: &mut Harness| {
+        herd.mono += Duration::from_secs(7_200);
+        herd.wall += Duration::from_secs(7_200);
+    };
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    assert_eq!(herd.run(290).state, HerdState::Agreed);
+    sleep(&mut herd);
+    let view = herd.round();
+    assert_eq!(view.state, HerdState::Agreed, "{}", view.headline);
+    assert_eq!(view.level, Level::Healthy);
+
+    // The first round reads the statistics from before the sleep; then both nodes answer on
+    // the blocks they had while they reconnect, and the first gets its missed blocks first.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    assert_eq!(herd.run(290).state, HerdState::Agreed);
+    let before = herd.wall;
+    sleep(&mut herd);
+    for node in &mut herd.nodes {
+        node.stats_at = Some(before);
+    }
+    herd.run(0);
+    for node in &mut herd.nodes {
+        node.stats_at = None;
+    }
+    herd.run(15);
+    for _ in 0..5 {
+        herd.grow(&[0]);
+    }
+    let view = herd.run(15);
+    assert_eq!(relation(&view, 1), Relation::InAgreement { behind: 5 });
+    assert_ne!(view.node(&id(1)).unwrap().level, Level::Problem);
+    assert_ne!(view.level, Level::Problem, "{}", view.headline);
+}
+
+#[test]
 fn the_time_every_node_was_stopped_is_not_a_herd_stall() {
     let mut herd = Harness::new(Network::Mainnet, 2, H);
     let view = herd.run_with(400, |herd, elapsed| {
@@ -977,6 +1269,163 @@ fn the_time_every_node_was_stopped_is_not_a_herd_stall() {
         view.headline,
         "No new block on your Mainnet nodes for 5 min"
     );
+}
+
+#[test]
+fn a_top_node_back_on_the_block_it_had_brings_no_new_block() {
+    // A real herd stall: the second node is one block behind, and no block comes.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.chain.put(&id(1), 0, H - 1);
+    let view = herd.run(320);
+    assert_eq!(view.state, HerdState::Stalled);
+    // The user restarts the top node: the second keeps watching.
+    herd.nodes[0].phase = Phase::Starting;
+    let view = herd.run(10);
+    assert_eq!(view.state, HerdState::Stalled);
+    // It comes back on the block it had: still no new block.
+    herd.nodes[0].phase = Phase::Running;
+    let view = herd.run(20);
+    assert_eq!(view.state, HerdState::Stalled, "{}", view.headline);
+    assert_eq!(
+        view.headline,
+        "No new block on your Mainnet nodes for 6 min"
+    );
+
+    // Nor does it bring the blocks between it and a node stuck far below: S_eff keeps what
+    // it measured.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    let view = herd.run_with(1_750, |herd, elapsed| {
+        if elapsed % 50 == 0 {
+            herd.grow(&[0, 1]);
+        }
+    });
+    assert_eq!(view.effective_spacing_secs, 50);
+    let low = herd.height(1) - 150;
+    herd.chain.put(&id(1), 0, low);
+    herd.run(10);
+    herd.nodes[0].phase = Phase::Starting;
+    herd.run(10);
+    herd.nodes[0].phase = Phase::Running;
+    let view = herd.run(10);
+    assert_eq!(view.effective_spacing_secs, 50);
+}
+
+#[test]
+fn blocks_the_herd_catches_up_on_are_not_new_blocks() {
+    // Ten rounds in which both nodes sync 29 old blocks each, as after a launch, a wake or
+    // Start all.
+    fn catch_up(herd: &mut Harness) {
+        for _ in 0..10 {
+            for _ in 0..29 {
+                herd.grow(&[0, 1]);
+            }
+            herd.round();
+            herd.mono += Duration::from_secs(5);
+            herd.wall += Duration::from_secs(5);
+        }
+    }
+    // Then new blocks every minute, the first a minute after the catch-up.
+    fn blocks_every_minute(herd: &mut Harness, blocks: u64) -> HerdView {
+        herd.run_with(55 + (blocks - 1) * 60, |herd, elapsed| {
+            if elapsed % 60 == 55 {
+                herd.grow(&[0, 1]);
+            }
+        })
+    }
+
+    // A launch while the nodes are behind: S_eff is measured from the new blocks only.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    catch_up(&mut herd);
+    let view = blocks_every_minute(&mut herd, 40);
+    assert_eq!(view.effective_spacing_secs, 60);
+
+    // A wake: S_eff keeps what it measured before the sleep...
+    herd.wall += Duration::from_secs(7_200);
+    catch_up(&mut herd);
+    let view = blocks_every_minute(&mut herd, 10);
+    assert_eq!(view.effective_spacing_secs, 60);
+    // ...so 6 min without a block, not rare at S_eff = 60 s, is no herd stall yet.
+    let view = herd.run(360);
+    assert_ne!(view.state, HerdState::Stalled, "{}", view.headline);
+}
+
+#[test]
+fn a_top_node_that_leaves_does_not_stall_a_herd_still_taking_blocks() {
+    // The other two nodes are 20 blocks behind and gain one every 2 spacings; the user stops
+    // the top node. They still take blocks, so the herd has not stalled.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    herd.chain.put(&id(1), 0, H - 20);
+    herd.chain.put(&id(2), 0, H - 20);
+    herd.nodes[0].phase = Phase::Stopped;
+    let view = herd.run_with(600, |herd, elapsed| {
+        if elapsed % 50 == 0 {
+            herd.grow(&[1, 2]);
+        }
+    });
+    assert_ne!(view.state, HerdState::Stalled, "{}", view.headline);
+}
+
+#[test]
+fn a_node_back_from_a_restart_on_the_block_it_had_is_not_stuck() {
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.run_with(400, |herd, elapsed| {
+        if elapsed % 25 == 0 {
+            herd.grow(&[0, 1]);
+        }
+    });
+    // Stop all for 20 min, then Start all: the nodes come back on the tips they had.
+    for node in &mut herd.nodes {
+        node.phase = Phase::Stopped;
+    }
+    herd.run(1_200);
+    for node in &mut herd.nodes {
+        node.phase = Phase::Running;
+    }
+    herd.run(20);
+    // The first node syncs 3 blocks before the second: the second is just behind.
+    for _ in 0..3 {
+        herd.grow(&[0]);
+    }
+    let view = herd.run(15);
+    assert_eq!(relation(&view, 1), Relation::InAgreement { behind: 3 });
+    assert_ne!(view.node(&id(1)).unwrap().level, Level::Problem);
+}
+
+#[test]
+fn a_node_back_from_a_restart_starts_with_no_failed_probes() {
+    let step = |herd: &mut Harness| {
+        let view = herd.round();
+        herd.mono += Duration::from_secs(5);
+        herd.wall += Duration::from_secs(5);
+        view
+    };
+    // One failed round before the restart, one after: not two in a row.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    herd.grow(&[2]);
+    herd.chain.fail(&id(2), true);
+    step(&mut herd);
+    herd.nodes[2].phase = Phase::Starting;
+    step(&mut herd);
+    herd.nodes[2].phase = Phase::Running;
+    let view = step(&mut herd);
+    assert_ne!(relation(&view, 2), Relation::Unknown);
+
+    // Set aside just before the restart, and answering after it.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    herd.grow(&[2]);
+    herd.chain.fail(&id(2), true);
+    step(&mut herd);
+    let view = step(&mut herd);
+    assert_eq!(relation(&view, 2), Relation::Unknown);
+    herd.nodes[2].phase = Phase::Starting;
+    step(&mut herd);
+    herd.chain.fail(&id(2), false);
+    herd.nodes[2].phase = Phase::Running;
+    let view = step(&mut herd);
+    assert_ne!(relation(&view, 2), Relation::Unknown);
 }
 
 #[test]

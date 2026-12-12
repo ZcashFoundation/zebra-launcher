@@ -188,8 +188,9 @@ pub fn tick_labels(ticks: &[f64]) -> Vec<String> {
     ticks.iter().map(full).collect()
 }
 
-/// Ticks like [`nice_ticks`], a whole number apart at least.
-fn whole_ticks(lo: f64, hi: f64) -> Vec<f64> {
+/// Ticks like [`nice_ticks`], a whole number apart at least: what an axis of whole things
+/// (peers, log lines, GiB) draws, so no gridline sits at a 0.5 that its label rounds away.
+pub fn whole_ticks(lo: f64, hi: f64) -> Vec<f64> {
     let ticks = nice_ticks(lo, hi, 3);
     let step = match ticks.as_slice() {
         [first, second, ..] => second - first,
@@ -265,7 +266,8 @@ impl Unit {
     /// last at or above `hi`.
     pub fn ticks(self, lo: f64, hi: f64) -> Vec<f64> {
         match self {
-            Unit::Count | Unit::Cores | Unit::BytesPerSec => nice_ticks(lo, hi, 3),
+            Unit::Count => whole_ticks(lo, hi),
+            Unit::Cores | Unit::BytesPerSec => nice_ticks(lo, hi, 3),
             Unit::Memory => {
                 let unit = if lo.abs().max(hi.abs()) >= GIB {
                     GIB
@@ -1465,6 +1467,28 @@ mod tests {
         // Counts keep the dashboard's labels.
         let ticks = Unit::Count.ticks(0.0, 200_000.0);
         assert_eq!(Unit::Count.tick_labels(&ticks), tick_labels(&ticks));
+    }
+
+    #[test]
+    fn a_count_axis_has_no_half_steps() {
+        // Peers between 0 and 1: a 0.5 gridline would read "1", like the one above it.
+        let ticks = Unit::Count.ticks(0.0, 1.0);
+        assert_eq!(ticks, vec![0.0, 1.0]);
+        assert_eq!(Unit::Count.tick_labels(&ticks), vec!["0", "1"]);
+        let ticks = Unit::Count.ticks(5.0, 6.0);
+        assert_eq!(Unit::Count.tick_labels(&ticks), vec!["5", "6"]);
+        let peers: Vec<Sample> = [0, 1, 1, 0]
+            .iter()
+            .zip(0..)
+            .map(|(peers, i)| sample(i * 5, 2_950_000, *peers))
+            .collect();
+        let peers = ChartData::from_samples(&peers, &[("Peers", "chart-series-1", Field::Peers)]);
+        let g = geometry(&peers, true, Unit::Count, |_| 0, VIEW_W).unwrap();
+        let labels: Vec<_> = g.y_ticks.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(labels, vec!["0", "1"]);
+        // Wider ranges keep their steps.
+        assert_eq!(Unit::Count.ticks(0.0, 8.0), vec![0.0, 5.0, 10.0]);
+        assert_eq!(Unit::Count.ticks(0.0, 0.0), vec![0.0, 1.0, 2.0]);
     }
 
     #[test]

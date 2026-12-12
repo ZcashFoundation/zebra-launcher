@@ -458,7 +458,12 @@ fn sanitize(settings: &mut Settings) {
     if let Some(url) = &settings.grafana_url
         && !is_loopback_http_url(url)
     {
-        tracing::warn!(%url, "launcher.json has an invalid Grafana URL; ignoring it");
+        // The URL is not logged: a refused one may hold a password, and the
+        // log goes into the diagnostics bundle.
+        tracing::warn!(
+            "launcher.json has a Grafana URL that is not http://127.0.0.1 or http://localhost \
+             without a user name or password; ignoring it"
+        );
         settings.grafana_url = None;
     }
 }
@@ -972,6 +977,66 @@ mod tests {
         );
         assert_eq!(store.current(), Settings::default());
         assert!(!paths.settings_file().exists());
+    }
+
+    /// Every event `f` logs on this thread, with all its fields, as the
+    /// launcher log writes them.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        struct Capture(std::sync::mpsc::Sender<String>);
+
+        struct Fields(String);
+
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!(" {}={value:?}", field.name()));
+            }
+        }
+
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields(event.metadata().level().to_string());
+                event.record(&mut fields);
+                let _ = self.0.send(fields.0);
+            }
+
+            fn enter(&self, _: &tracing::span::Id) {}
+
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        tracing::subscriber::with_default(Capture(tx), f);
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn a_hand_edited_grafana_url_with_a_password_is_dropped_without_logging_it() {
+        let (_dir, paths) = paths();
+        let edited = br#"{ "schema_version": 2, "grafana_url": "http://admin:s3cret@127.0.0.1:3000/d/zebra" }"#;
+        let mut parsed = None;
+        let lines = logged(|| parsed = Some(parse(edited, &paths, None).expect("parse")));
+        let (settings, _, _) = parsed.expect("parsed");
+        assert_eq!(settings.grafana_url, None);
+        assert!(
+            lines.iter().any(|line| line.contains("Grafana URL")),
+            "the refusal is logged: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("s3cret")),
+            "the password is not: {lines:?}"
+        );
     }
 
     /// The port of the Grafana URL, as a counter for [`concurrent_updates_serialise`].

@@ -30,7 +30,7 @@ pub use resources::{
     MAX_MEMBERS, MachineResources, MemoryPressure, NodeResources, Platform, ProcessUsage,
     VolumeUsage,
 };
-pub use zebrad::{NodeDocs, ZebradChannel};
+pub use zebrad::{NodeDocs, ZebradChannel, semver_newer};
 
 /// The names of the events the backend emits and the UI listens to. Logs do
 /// not go through an event: they take a `tauri::ipc::Channel` of
@@ -90,7 +90,9 @@ pub enum OpenTarget {
     /// The chosen chain data directory, or the launcher's data directory
     /// when none was chosen.
     DataDir,
-    /// The directory with the launcher and zebrad logs.
+    /// The directory with the node's `zebrad.log`; without a node, the
+    /// launcher's log directory, which also holds the `zebrad.log` of the
+    /// node set up at first run.
     LogDir,
     /// The launcher's releases page, in the browser.
     ReleasesPage,
@@ -330,7 +332,8 @@ impl Phase {
     /// ([`Phase::Starting`]), accepted its configuration ([`Phase::Running`])
     /// or crashed and is scheduled to restart ([`Phase::Backoff`]). Such a
     /// node is restarted by a configuration change and brought back after a
-    /// launcher update; a [`Phase::Stopping`] node is left stopped.
+    /// launcher update; a [`Phase::Stopping`] node is left stopped, unless a
+    /// start follows its stop (a restart, a configuration change).
     pub fn is_active(&self) -> bool {
         matches!(
             self,
@@ -918,8 +921,20 @@ pub struct ConfigDocument {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApplyOutcome {
-    /// zebrad started with the new file, which is now kept.
-    Applied,
+    /// The new file is kept. `restarted`: zebrad was restarted and started
+    /// with it; otherwise zebrad was not running and reads it on its next
+    /// start.
+    Applied {
+        /// Whether zebrad was restarted with the new file.
+        restarted: bool,
+    },
+    /// The new file is kept, and zebrad was restarted with it, but has not
+    /// started: it stopped after loading the file, or it was still starting
+    /// when the wait ran out. The node's status shows what it does next.
+    NotStarted {
+        /// What happened to the start.
+        error: String,
+    },
     /// zebrad refused the new file: the previous file was restored and
     /// zebrad restarted with it.
     RolledBack {
@@ -944,7 +959,8 @@ pub enum ApplyErrorKind {
     /// Reading or writing the file failed.
     Io,
     /// The node data is being changed (the data directory, an import or a
-    /// deletion of the state); try again when that has finished.
+    /// deletion of the state), or zebrad is stopping; try again when that has
+    /// finished.
     Busy,
     /// The launcher is shutting down, so zebrad could not be restarted.
     Closed,
@@ -1073,11 +1089,26 @@ pub enum UpdateState {
     },
     /// The last check, download or install failed.
     Error {
+        /// Which of them failed.
+        step: UpdateStep,
         /// What went wrong, for the user.
         message: String,
         /// When it happened.
         at: SystemTime,
     },
+}
+
+/// The step of a launcher update that failed, in [`UpdateState::Error`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStep {
+    /// Asking the update endpoint for the latest release: nothing was being
+    /// updated.
+    Check,
+    /// Downloading the release.
+    Download,
+    /// Verifying the release, stopping the nodes or installing it.
+    Install,
 }
 
 /// A recovery the UI offers when the launcher did not come back healthy after
@@ -1097,7 +1128,8 @@ pub enum RecoveryAction {
 /// `update_health_failed` event, also kept in [`UpdateInfo::health_failure`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateHealthFailure {
-    /// The version the update was installing.
+    /// The version the update was installing, or the newer one the user installed since,
+    /// which counts as updated.
     pub expected_version: String,
     /// The version that is running now.
     pub running_version: String,
@@ -1107,6 +1139,10 @@ pub struct UpdateHealthFailure {
     pub recovery: Vec<RecoveryAction>,
     /// The releases page, where previous installers can be downloaded.
     pub releases_url: String,
+    /// The node that did not come back healthy, whose recovery the UI offers; `None` when
+    /// the update itself did not complete, which concerns every node.
+    #[serde(default)]
+    pub node: Option<NodeId>,
 }
 
 /// Everything the UI shows about launcher updates: the `update_info` event
@@ -1124,9 +1160,9 @@ pub struct UpdateInfo {
     /// The end of support is near and no check succeeded in the last 14 days:
     /// the UI suggests checking for an update.
     pub stale_check_warning: bool,
-    /// False where this install cannot update itself (the `.deb` package, or
-    /// a development build): the UI links to [`UpdateInfo::releases_url`]
-    /// instead of offering to install.
+    /// False where this install cannot update itself (the `.deb` package, a
+    /// development build, or a launcher in a folder it cannot write): the UI
+    /// links to [`UpdateInfo::releases_url`] instead of offering to install.
     pub can_install: bool,
     /// The releases page.
     pub releases_url: String,
@@ -1158,8 +1194,15 @@ mod tests {
     #[test]
     fn apply_payload_shapes() {
         assert_eq!(
-            serde_json::to_value(ApplyOutcome::Applied).unwrap(),
-            serde_json::json!({"kind": "applied"})
+            serde_json::to_value(ApplyOutcome::Applied { restarted: true }).unwrap(),
+            serde_json::json!({"kind": "applied", "restarted": true})
+        );
+        assert_eq!(
+            serde_json::to_value(ApplyOutcome::NotStarted {
+                error: "zebrad is still starting".into()
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "not_started", "error": "zebrad is still starting"})
         );
         assert_eq!(
             serde_json::to_value(ApplyOutcome::RolledBack {

@@ -9,7 +9,7 @@ use launcher_types::{
     herd::{BlockRef, Branch, ExcludedWhy, Family, HerdState, NodeInHerd, Relation, Side, Vote},
 };
 
-use super::engine::agrees;
+use super::engine::{agrees, counts_in_n};
 
 /// `3551204` as `3,551,204`.
 pub fn thousands(value: u32) -> String {
@@ -40,10 +40,10 @@ fn block(height: u32) -> String {
     format!("block {}", thousands(height))
 }
 
-/// "since block 3,551,204". A deep fork's height can be only a bound, since the search stops
-/// 1,000 blocks below the lower top: "since block 3,550,204 or earlier".
-fn since(at: u32, deep: bool) -> String {
-    if deep {
+/// "since block 3,551,204". A fork's height can be only a bound, since the search stops 1,000
+/// blocks below the lower top: "since block 3,550,204 or earlier".
+fn since(at: u32, bound: bool) -> String {
+    if bound {
         format!("since {} or earlier", block(at))
     } else {
         format!("since {}", block(at))
@@ -69,6 +69,7 @@ pub fn describe(name: &str, relation: &Relation) -> (String, String) {
                 ExcludedWhy::Stopping => "stopping",
                 ExcludedWhy::EndOfSupport => "halted at its end of support",
                 ExcludedWhy::NoStats => "not answering its RPC",
+                ExcludedWhy::OtherNetwork => "on another network",
                 ExcludedWhy::NotCounted => "not counted",
             };
             let rest = match why {
@@ -139,14 +140,15 @@ pub fn describe(name: &str, relation: &Relation) -> (String, String) {
             at,
             side: Side::Minority,
             deep: true,
+            bound,
             ..
         } => {
-            let words = format!("on a different chain {}", since(*at, true));
+            let words = format!("on a different chain {}", since(*at, *bound));
             let sentence = format!("{name} is {words}, and can't rejoin it by itself");
             (words, sentence)
         }
-        Relation::Forked { at, deep, .. } => {
-            let words = format!("disagrees {}", since(*at, *deep));
+        Relation::Forked { at, bound, .. } => {
+            let words = format!("disagrees {}", since(*at, *bound));
             both(words.clone(), &words)
         }
         Relation::Unknown => both("not answering".to_owned(), "is not answering"),
@@ -192,10 +194,6 @@ pub fn headline(herd: &Herd<'_>) -> String {
         .iter()
         .filter(|node| node.vote == Vote::Witness)
         .collect();
-    let running = |node: &&&NodeInHerd| match node.relation {
-        Relation::Excluded { why } => why == ExcludedWhy::Restarting,
-        _ => true,
-    };
     let at_tip = |node: &&&NodeInHerd| {
         !matches!(
             node.relation,
@@ -231,8 +229,29 @@ pub fn headline(herd: &Herd<'_>) -> String {
                     }
                 )
             });
+            let silent = |node: &&NodeInHerd| {
+                matches!(
+                    node.relation,
+                    Relation::Excluded {
+                        why: ExcludedWhy::NoStats
+                    }
+                )
+            };
+            let out = witnesses.iter().all(|node| {
+                silent(node)
+                    || matches!(
+                        node.relation,
+                        Relation::Excluded {
+                            why: ExcludedWhy::Stopped | ExcludedWhy::EndOfSupport
+                        }
+                    )
+            });
             if stopped {
                 format!("Not checking: your {net} nodes are stopped")
+            } else if out && witnesses.iter().all(silent) {
+                format!("Not checking: your {net} nodes are not answering their RPC")
+            } else if out {
+                format!("Not checking: your {net} nodes are stopped or not answering their RPC")
             } else if syncing {
                 format!("Your {net} nodes are catching up")
             } else {
@@ -254,7 +273,8 @@ pub fn headline(herd: &Herd<'_>) -> String {
             )
         }
         HerdState::Degraded => {
-            let running: Vec<&&NodeInHerd> = witnesses.iter().filter(running).collect();
+            let running: Vec<&&NodeInHerd> =
+                witnesses.iter().filter(|node| counts_in_n(node)).collect();
             let agreeing = running.iter().filter(|node| agrees(node)).count();
             with_others(
                 format!(
@@ -279,16 +299,16 @@ fn split_headline(herd: &Herd<'_>, witnesses: &[&NodeInHerd], top: &str) -> Stri
         .copied()
         .filter(|node| matches!(node.relation, Relation::Forked { .. }))
         .collect();
-    // The lowest fork, named as a bound if any fork is deep: a deep one may start below it.
+    // The lowest fork, named as a bound if any fork is one: it may start below it.
     let forks: Vec<(u32, bool)> = forked
         .iter()
         .filter_map(|node| match node.relation {
-            Relation::Forked { at, deep, .. } => Some((at, deep)),
+            Relation::Forked { at, bound, .. } => Some((at, bound)),
             _ => None,
         })
         .collect();
     let at = forks.iter().map(|(at, _)| *at).min().unwrap_or(0);
-    let since = since(at, forks.iter().any(|(_, deep)| *deep));
+    let since = since(at, forks.iter().any(|(_, bound)| *bound));
     let side_of = |node: &NodeInHerd| match node.relation {
         Relation::Forked { side, .. } => Some(side),
         _ => None,
@@ -399,6 +419,7 @@ mod tests {
                     main: 3,
                     side: Side::Minority,
                     deep: false,
+                    bound: false,
                 },
                 "on a different chain since block 3,561,498",
             ),
@@ -416,8 +437,20 @@ mod tests {
                     main: 1_001,
                     side: Side::Minority,
                     deep: true,
+                    bound: true,
                 },
                 "on a different chain since block 3,560,498 or earlier",
+            ),
+            (
+                Relation::Forked {
+                    at: 3_561_498,
+                    own: 1_206,
+                    main: 6,
+                    side: Side::Minority,
+                    deep: true,
+                    bound: false,
+                },
+                "on a different chain since block 3,561,498",
             ),
             (
                 Relation::Forked {
@@ -426,6 +459,7 @@ mod tests {
                     main: 1_001,
                     side: Side::NoMajority,
                     deep: true,
+                    bound: true,
                 },
                 "disagrees since block 3,560,498 or earlier",
             ),
@@ -436,6 +470,7 @@ mod tests {
                     main: 3,
                     side: Side::Implementations,
                     deep: false,
+                    bound: false,
                 },
                 "disagrees since block 3,561,498",
             ),

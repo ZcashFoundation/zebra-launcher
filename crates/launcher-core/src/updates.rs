@@ -9,7 +9,7 @@
 //!
 //! ```text
 //!   UpdaterHandle ──Cmd──▶ actor ──▶ watch<UpdateInfo>
-//!   watch<Settings> ──────▶  │  ◀── watch<Option<NodeStats>> (end of support)
+//!   watch<Settings> ──────▶  │  ◀── watch<EosStats> (end of support)
 //!   watch<Status>  ───────▶  │  ──▶ UpdateBackend: check / download / verify / install
 //!                            └───▶ NodeControl: stop zebrad before installing
 //! ```
@@ -29,7 +29,7 @@ use std::{
 pub use launcher_types::EOS_WARNING_WINDOW;
 use launcher_types::{
     EosInfo, ExitClass, NodeId, NodeProgram, NodeStats, Phase, RecoveryAction, StaleProcessInfo,
-    Status, UpdateHealthFailure, UpdateMode, ZebradChannel,
+    Status, StopReport, UpdateHealthFailure, UpdateMode, ZebradChannel,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
@@ -148,6 +148,20 @@ pub fn stale_check_warning(
             .duration_since(at)
             .is_ok_and(|age| age > STALE_CHECK_AFTER),
     }
+}
+
+/// What the updater reads zebrad's end of support from
+/// ([`crate::registry::RegistryHandle::eos_stats`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum EosStats {
+    /// No zebrad node is on Mainnet, the only network with an end of support
+    /// (a Mainnet node was never added, was removed or moved to Testnet):
+    /// none is near, and no node halted at one.
+    NoMainnetNode,
+    /// The statistics of the running Mainnet zebrad node whose end of
+    /// support comes first; `None` while none of them runs, when the last
+    /// estimate seen still holds.
+    Mainnet(Option<NodeStats>),
 }
 
 /// Auto mode downloads a found update in the background.
@@ -299,7 +313,9 @@ pub trait UpdateBackend: Send + Sync + 'static {
     type Release: Clone + Send + Sync + 'static;
 
     /// Whether this installation can replace itself. False for the `.deb`
-    /// package, whose updates need root and go through the package manager.
+    /// package, whose updates need root and go through the package manager,
+    /// and where the launcher's folder cannot be written
+    /// ([`install_folder_writable`]).
     fn can_install(&self) -> bool;
 
     /// Asks the endpoint for a release newer than the running one.
@@ -332,6 +348,46 @@ pub trait UpdateBackend: Send + Sync + 'static {
     fn restart(&self);
 }
 
+/// Whether an update can replace the launcher in `folder`, the folder that
+/// holds the AppImage or the macOS `.app` bundle: the installer moves the
+/// launcher out of that folder and writes the new one in its place. A folder
+/// on a read-only volume never can be written: a mounted disk image, or the
+/// read-only copy macOS runs a quarantined app from (App Translocation). A
+/// folder this user may not write, such as `/opt`, can be with
+/// `admin_prompt`, where the installer asks for an administrator's password
+/// (macOS), and cannot without (the AppImage).
+///
+/// Asked before Install is offered: an install that cannot succeed would
+/// stop every node for nothing. Always true where neither installer runs.
+pub fn install_folder_writable(folder: &Path, admin_prompt: bool) -> bool {
+    #[cfg(unix)]
+    let access =
+        nix::unistd::access(folder, nix::unistd::AccessFlags::W_OK).map_err(io::Error::from);
+    #[cfg(not(unix))]
+    let access: io::Result<()> = Ok(());
+    let writable = folder_writable(&access, admin_prompt);
+    if let Err(err) = &access
+        && !writable
+    {
+        tracing::info!(
+            folder = %folder.display(),
+            %err,
+            "the launcher cannot update itself in its folder"
+        );
+    }
+    writable
+}
+
+/// [`install_folder_writable`] from the answer to whether the folder can be
+/// written.
+fn folder_writable(access: &io::Result<()>, admin_prompt: bool) -> bool {
+    match access {
+        Ok(()) => true,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => admin_prompt,
+        Err(_) => false,
+    }
+}
+
 /// What the updater needs from the zebrad supervisor.
 pub trait NodeControl: Clone + Send + Sync + 'static {
     /// The supervisor's status.
@@ -350,10 +406,13 @@ pub trait NodeControl: Clone + Send + Sync + 'static {
     fn stop(&self) -> impl Future<Output = Result<(), String>> + Send;
     /// Starts zebrad and waits until it accepted its configuration.
     fn start(&self) -> impl Future<Output = Result<(), String>> + Send;
-    /// The nodes that run now, for [`PendingUpdate::running_nodes`]. None
-    /// for a single node, which `zebrad_was_running` covers.
-    fn running_nodes(&self) -> Vec<NodeId> {
-        Vec::new()
+    /// The nodes that run now, or will without the user, for
+    /// [`PendingUpdate::running_nodes`]; asked right before [`Self::stop`].
+    /// None for a single node, which `zebrad_was_running` covers. A herd
+    /// answers from each node's own status, which is what counts: its folded
+    /// [`Self::watch_status`] can lag behind a node that just stopped.
+    fn running_nodes(&self) -> Option<Vec<NodeId>> {
+        None
     }
 }
 
@@ -390,12 +449,21 @@ fn health_failure(
     message: String,
     recovery: Vec<RecoveryAction>,
 ) -> UpdateHealthFailure {
+    // A newer launcher than the update's, which the user installed since, counts as updated:
+    // a failure then is its node's, on the version that runs.
+    let newer = update_reached(&pending.to_version, current_version)
+        && !versions_match(&pending.to_version, current_version);
     UpdateHealthFailure {
-        expected_version: pending.to_version.clone(),
+        expected_version: if newer {
+            current_version.to_string()
+        } else {
+            pending.to_version.clone()
+        },
         running_version: current_version.to_string(),
         message,
         recovery,
         releases_url: releases_url.to_string(),
+        node: None,
     }
 }
 
@@ -410,13 +478,20 @@ fn unhealthy_recovery() -> Vec<RecoveryAction> {
 }
 
 /// Checks that the launcher came back healthy after the update in `pending`:
-/// it runs the new version and, if zebrad was running before, zebrad reaches
-/// `Running` with an RPC address within `timeout`.
+/// it runs the new version (or a newer one the user installed since) and, if
+/// zebrad was running before, zebrad reaches `Running` with an RPC address
+/// within `timeout`.
 ///
 /// A zebrad left by an earlier launcher run (`Status::stale`) is not a
 /// failure of the update: the gate waits for the user to resolve it, and the
-/// time limit restarts once it is gone. If it is still there at the limit,
-/// the failure names it and offers only the logs.
+/// time limit restarts once a start goes ahead. If it is still there at the
+/// limit, or it exited by itself and the node is still stopped, the failure
+/// names it and offers only the logs. Neither is a stop the user
+/// asks for during the check (`Status::last_stop` changes with an exit the
+/// stop asked for, and zebrad is `Stopped`), which may also precede the node's
+/// removal: a node still stopped that way when the time is up, or removed,
+/// passes. A restart passes through that stop too, so a node started again is
+/// still checked, within the same time limit.
 ///
 /// A launcher still on the old version means the install did not complete
 /// (the marker is written right before it): that is reported with the logs
@@ -460,7 +535,7 @@ async fn health_gate_inner(
             unhealthy_recovery(),
         )
     };
-    if !versions_match(&pending.to_version, current_version) {
+    if !update_reached(&pending.to_version, current_version) {
         return Err(health_failure(
             pending,
             current_version,
@@ -477,13 +552,35 @@ async fn health_gate_inner(
     }
     let mut deadline = Instant::now() + timeout;
     let mut stale: Option<StaleProcessInfo> = None;
+    // A stale zebrad that blocked the start and has since exited, while the node stays
+    // stopped: nothing starts it again by itself.
+    let mut blocked: Option<StaleProcessInfo> = None;
     let mut stats_open = zebrad.is_some();
+    // A stop recorded after this is one the user asked for during the check; an exit recorded
+    // after it, without such a stop, is zebrad stopping by itself.
+    let (stop_before, exit_before) = {
+        let status = status.borrow();
+        (status.last_stop.clone(), status.last_exit.clone())
+    };
     loop {
         let running_with_rpc;
         {
             let status = status.borrow_and_update();
             match &status.phase {
                 Phase::Running if status.rpc_addr.is_some() => running_with_rpc = true,
+                // Stopped by the user during the check, which a restart also passes through:
+                // decided when the time is up or the node is removed.
+                Phase::Stopped if user_stopped(&status, stop_before.as_ref()) => {
+                    running_with_rpc = false
+                }
+                // zebrad exited 0 by itself, which the supervisor does not restart: it will not
+                // come up.
+                Phase::Stopped if status.last_exit != exit_before => {
+                    return Err(fail(match &status.last_exit {
+                        Some(exit) => failed_message(exit.class, Some(exit)),
+                        None => "zebrad stopped after the update.".to_string(),
+                    }));
+                }
                 // Not a configuration problem: only a newer release helps.
                 Phase::Failed {
                     class: ExitClass::EosHalt,
@@ -503,9 +600,18 @@ async fn health_gate_inner(
             }
             // A zebrad from an earlier launcher run blocks the start. That is
             // not the update's fault: the user was told (`stale_process`) and
-            // decides. Once it is resolved, zebrad gets the full time again.
-            if stale.is_some() && status.stale.is_none() {
-                deadline = Instant::now() + timeout;
+            // decides. Once a start goes ahead, zebrad gets the full time
+            // again. The status also stops showing it when it exits by itself,
+            // and then the node stays stopped until the user starts it.
+            if let Some(gone) = stale.take_if(|_| status.stale.is_none()) {
+                blocked = Some(gone);
+            }
+            let stopped = matches!(status.phase, Phase::Stopped);
+            if blocked.is_some() && (!stopped || status.stale.is_some()) {
+                if !stopped {
+                    deadline = Instant::now() + timeout;
+                }
+                blocked = None;
             }
             stale = status.stale.clone();
         }
@@ -551,6 +657,11 @@ async fn health_gate_inner(
         }
         tokio::select! {
             changed = status.changed() => if changed.is_err() {
+                // A removal ends the node's supervisor, which closes its status.
+                if user_stopped(&status.borrow(), stop_before.as_ref()) {
+                    tracing::info!("zebrad was stopped and removed during the post-update check");
+                    return Ok(());
+                }
                 return Err(fail(
                     "The zebrad supervisor stopped before zebrad was running.".to_string(),
                 ));
@@ -564,8 +675,12 @@ async fn health_gate_inner(
                 stats_open = changed.is_ok();
             },
             () = tokio::time::sleep_until(deadline) => {
-                return Err(match &stale {
-                    Some(stale) => health_failure(
+                if user_stopped(&status.borrow(), stop_before.as_ref()) {
+                    tracing::info!("zebrad was stopped during the post-update check");
+                    return Ok(());
+                }
+                return Err(match (&stale, &blocked) {
+                    (Some(stale), _) => health_failure(
                         pending,
                         current_version,
                         releases_url,
@@ -577,12 +692,24 @@ async fn health_gate_inner(
                         ),
                         vec![RecoveryAction::OpenLogs],
                     ),
-                    None if waiting_for_version => fail(format!(
+                    (None, Some(gone)) => health_failure(
+                        pending,
+                        current_version,
+                        releases_url,
+                        format!(
+                            "zebrad was not started after the update: a zebrad from an earlier \
+                             launcher run (pid {}, {}) blocked its start and has since exited. \
+                             Start the node.",
+                            gone.pid, gone.binary
+                        ),
+                        vec![RecoveryAction::OpenLogs],
+                    ),
+                    (None, None) if waiting_for_version => fail(format!(
                         "zebrad reached Running with RPC but did not report its version within {} \
                          minutes after the update.",
                         timeout.as_secs() / 60
                     )),
-                    None => fail(format!(
+                    (None, None) => fail(format!(
                         "zebrad did not reach Running with RPC within {} minutes after the update.",
                         timeout.as_secs() / 60
                     )),
@@ -592,8 +719,23 @@ async fn health_gate_inner(
     }
 }
 
+/// Whether zebrad is `Stopped` by a stop the user asked for during the post-update check: a
+/// stop recorded since `stop_before`, the one when the check began, that also ended the last
+/// run. A run that zebrad ended by itself after such a stop records no stop of its own.
+fn user_stopped(status: &Status, stop_before: Option<&StopReport>) -> bool {
+    matches!(status.phase, Phase::Stopped)
+        && status.last_stop.as_ref() != stop_before
+        && status.last_exit.as_ref().is_some_and(|exit| exit.requested)
+}
+
 fn versions_match(a: &str, b: &str) -> bool {
     a.trim_start_matches('v') == b.trim_start_matches('v')
+}
+
+/// Whether the launcher at `current` is past the update to `to`: it runs that version, or a
+/// newer one the user installed since.
+fn update_reached(to: &str, current: &str) -> bool {
+    versions_match(to, current) || launcher_types::semver_newer(current, to).unwrap_or(false)
 }
 
 fn failed_message(class: ExitClass, exit: Option<&launcher_types::ExitInfo>) -> String {
@@ -608,6 +750,8 @@ fn failed_message(class: ExitClass, exit: Option<&launcher_types::ExitInfo>) -> 
 pub struct GateNode<N> {
     /// The node.
     pub node: N,
+    /// Its id, which a failure of this node carries.
+    pub id: NodeId,
     /// The program whose version the running node must report.
     pub program: NodeProgram,
     /// Start it first when it was running before the update: the launcher
@@ -624,8 +768,9 @@ pub struct GateNode<N> {
 /// started first when zebrad was running, also when the update did not
 /// complete, since the update stopped it. The nodes are checked side by side,
 /// including each program channel's expected zebrad version when RPC stats are
-/// available. The first failure is the result, its message led by the node's
-/// name when there is one. Without a node to check, only the version is.
+/// available. The first failure is the result, with the node's id and its
+/// message led by the node's name when there is one, unless the update itself
+/// did not complete. Without a node to check, only the version is.
 /// Returns `None` when there was no marker.
 pub async fn run_health_gate<N: NodeControl>(
     marker: &Path,
@@ -658,9 +803,12 @@ pub async fn run_health_gate<N: NodeControl>(
         let status = watch::channel(Status::default()).1;
         health_gate(&idle, current_version, status, timeout, releases_url).await
     } else {
+        // A launcher still on the old version concerns every node.
+        let completed = update_reached(&pending.to_version, current_version);
         let mut gates = tokio::task::JoinSet::new();
         for GateNode {
             node,
+            id,
             program,
             start,
             name,
@@ -692,8 +840,11 @@ pub async fn run_health_gate<N: NodeControl>(
                 )
                 .await
                 .map_err(|mut failure| {
-                    if let Some(name) = name {
-                        failure.message = format!("{name}: {}", failure.message);
+                    if completed {
+                        if let Some(name) = name {
+                            failure.message = format!("{name}: {}", failure.message);
+                        }
+                        failure.node = Some(id);
                     }
                     failure
                 })
@@ -740,6 +891,51 @@ mod tests {
             block_height: 3_000_000,
             estimated_time: now + DAY * days as u32,
         }
+    }
+
+    /// An AppImage in a folder like `/opt`, which only root may write: the
+    /// install would fail after every node was stopped for it.
+    #[cfg(unix)]
+    #[test]
+    fn an_update_cannot_replace_a_launcher_in_a_folder_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("opt");
+        fs::create_dir(&folder).expect("create the folder");
+        fs::write(folder.join("Zeal.AppImage"), b"").expect("write the AppImage");
+        assert!(install_folder_writable(&folder, false));
+
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).expect("chmod");
+        // Root writes any folder whose volume is not read-only.
+        let root = fs::write(folder.join("probe"), b"").is_ok();
+        if !root {
+            assert!(
+                !install_folder_writable(&folder, false),
+                "the AppImage cannot be moved out of its folder"
+            );
+            assert!(
+                install_folder_writable(&folder, true),
+                "macOS asks for an administrator's password instead"
+            );
+        }
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).expect("chmod back");
+
+        // A folder that is gone cannot be written, with any password.
+        assert!(!install_folder_writable(&dir.path().join("gone"), true));
+    }
+
+    /// A mounted disk image, or the read-only copy macOS runs a quarantined
+    /// app from: no password makes it writable.
+    #[test]
+    fn a_read_only_volume_never_takes_an_update() {
+        let read_only = || Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        assert!(!folder_writable(&read_only(), true));
+        assert!(!folder_writable(&read_only(), false));
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(folder_writable(&denied(), true));
+        assert!(!folder_writable(&denied(), false));
+        assert!(folder_writable(&Ok(()), false));
     }
 
     #[test]
@@ -1039,6 +1235,232 @@ mod tests {
         assert!(failure.message.contains("5 minutes"), "{}", failure.message);
     }
 
+    /// The status a stop the user asked for leaves: `Stopped`, with the stop recorded.
+    fn stopped_by_the_user() -> Status {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        Status {
+            last_exit: Some(launcher_types::ExitInfo {
+                code: Some(0),
+                class: ExitClass::Clean,
+                detail: None,
+                at,
+                requested: true,
+            }),
+            last_stop: Some(launcher_types::StopReport {
+                requested_at: at,
+                exited_at: at,
+                forced: false,
+            }),
+            ..Status::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_the_user_stops_or_removes_during_the_check_is_not_a_failure() {
+        for removed in [false, true] {
+            let (tx, rx) = watch::channel(Status {
+                phase: Phase::Starting,
+                ..Status::default()
+            });
+            let gate = tokio::spawn(async move {
+                health_gate(
+                    &pending("0.2.0", true),
+                    "0.2.0",
+                    rx,
+                    HEALTH_GATE_TIMEOUT,
+                    "https://r",
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            tx.send_replace(Status {
+                phase: Phase::Stopping,
+                ..Status::default()
+            });
+            tokio::task::yield_now().await;
+            tx.send_replace(stopped_by_the_user());
+            if removed {
+                // A removal ends the node's supervisor, which closes its status.
+                drop(tx);
+                let result = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+                    .await
+                    .expect("in time")
+                    .expect("join");
+                assert_eq!(result, Ok(()), "removed");
+            } else {
+                let result = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+                    .await
+                    .expect("in time")
+                    .expect("join");
+                assert_eq!(result, Ok(()), "stopped");
+                drop(tx);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_from_before_the_check_does_not_end_it() {
+        // Stopped when the check begins, with a stop recorded earlier: it still
+        // waits for the node to run.
+        let (_tx, rx) = watch::channel(stopped_by_the_user());
+        let result = tokio::time::timeout(
+            HEALTH_GATE_TIMEOUT + T,
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            ),
+        )
+        .await
+        .expect("in time");
+        let failure = result.expect_err("times out");
+        assert!(failure.message.contains("5 minutes"), "{}", failure.message);
+    }
+
+    /// A restart (the Restart command, or a config save) stops the node and starts it again,
+    /// passing through `Stopped` with a new stop recorded: the node is still checked, within
+    /// the time limit the check began with.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_the_user_restarts_during_the_check_is_still_checked() {
+        let (tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let began = Instant::now();
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tx.send_replace(Status {
+            phase: Phase::Stopping,
+            ..Status::default()
+        });
+        tokio::task::yield_now().await;
+        tx.send_replace(stopped_by_the_user());
+        tokio::task::yield_now().await;
+        // Started again, and stuck before Running.
+        tx.send_replace(Status {
+            phase: Phase::Starting,
+            ..stopped_by_the_user()
+        });
+        let failure = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+            .await
+            .expect("in time")
+            .expect("join")
+            .expect_err("never Running");
+        assert!(
+            failure
+                .message
+                .contains("did not reach Running with RPC within 5 minutes"),
+            "{}",
+            failure.message
+        );
+        assert!(began.elapsed() < HEALTH_GATE_TIMEOUT + Duration::from_secs(1));
+        drop(tx);
+    }
+
+    /// zebrad exits 0 by itself after a restart the user asked for: the stop recorded is the
+    /// user's, but the exit is not, so the check fails at once.
+    #[tokio::test(start_paused = true)]
+    async fn zebrad_stopping_by_itself_after_a_restart_fails_the_check_at_once() {
+        let (tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tx.send_replace(stopped_by_the_user());
+        tokio::task::yield_now().await;
+        tx.send_replace(Status {
+            phase: Phase::Starting,
+            ..stopped_by_the_user()
+        });
+        tokio::task::yield_now().await;
+        let restarted = stopped_by_the_user();
+        tx.send_replace(Status {
+            last_exit: Some(launcher_types::ExitInfo {
+                code: Some(0),
+                class: ExitClass::Clean,
+                detail: None,
+                at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_060),
+                requested: false,
+            }),
+            ..restarted
+        });
+        let failure = tokio::time::timeout(T, gate)
+            .await
+            .expect("decided without waiting for the time limit")
+            .expect("join")
+            .expect_err("zebrad is not running");
+        assert!(
+            failure.message.contains("stopped after the update (Clean)"),
+            "{}",
+            failure.message
+        );
+        drop(tx);
+    }
+
+    /// zebrad exits 0 by itself (at its configured stop height, or on a `SIGTERM` from outside
+    /// Zeal), so the supervisor leaves it stopped and it will not come up: the check fails at
+    /// once with how zebrad ended, not after the time limit.
+    #[tokio::test(start_paused = true)]
+    async fn zebrad_stopping_by_itself_fails_the_check_at_once() {
+        let (tx, rx) = watch::channel(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "https://r",
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        tx.send_replace(Status {
+            last_exit: Some(launcher_types::ExitInfo {
+                code: Some(0),
+                class: ExitClass::Clean,
+                detail: None,
+                at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+                requested: false,
+            }),
+            ..Status::default()
+        });
+        let failure = tokio::time::timeout(T, gate)
+            .await
+            .expect("decided without waiting for the time limit")
+            .expect("join")
+            .expect_err("zebrad is not running");
+        assert!(
+            failure.message.contains("stopped after the update (Clean)"),
+            "{}",
+            failure.message
+        );
+        drop(tx);
+    }
+
     fn stale_info() -> StaleProcessInfo {
         StaleProcessInfo {
             pid: 4242,
@@ -1105,6 +1527,89 @@ mod tests {
             failure.message
         );
         assert_eq!(failure.recovery, vec![RecoveryAction::OpenLogs]);
+    }
+
+    /// The stale zebrad that blocked the start exits by itself (or the user ends it outside
+    /// Zeal), and the supervisor takes it off the status, but nothing starts the node again:
+    /// at the time limit the check names the stale zebrad and offers only the logs, without
+    /// blaming the update's zebrad or its configuration.
+    #[tokio::test(start_paused = true)]
+    async fn gate_names_a_stale_process_that_exited_while_the_node_stayed_stopped() {
+        let (tx, rx) = watch::channel(Status {
+            stale: Some(stale_info()),
+            ..Status::default()
+        });
+        let began = Instant::now();
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "u",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tx.send_replace(Status::default());
+        let failure = tokio::time::timeout(HEALTH_GATE_TIMEOUT + T, gate)
+            .await
+            .expect("in time")
+            .expect("join")
+            .expect_err("the node was never started");
+        assert!(
+            began.elapsed() < HEALTH_GATE_TIMEOUT + Duration::from_secs(1),
+            "the time limit restarts only when a start goes ahead"
+        );
+        assert!(failure.message.contains("4242"), "{}", failure.message);
+        assert!(
+            failure.message.contains("has since exited"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !failure.message.contains("did not reach Running"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(failure.recovery, vec![RecoveryAction::OpenLogs]);
+        drop(tx);
+    }
+
+    /// The stale zebrad exits while the node stays stopped, and the user starts the node later:
+    /// zebrad gets the full time from that start.
+    #[tokio::test(start_paused = true)]
+    async fn a_node_started_after_its_stale_process_exited_gets_the_full_time() {
+        let (tx, rx) = watch::channel(Status {
+            stale: Some(stale_info()),
+            ..Status::default()
+        });
+        let gate = tokio::spawn(async move {
+            health_gate(
+                &pending("0.2.0", true),
+                "0.2.0",
+                rx,
+                HEALTH_GATE_TIMEOUT,
+                "u",
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        tx.send_replace(Status::default());
+        tokio::time::sleep(HEALTH_GATE_TIMEOUT - Duration::from_secs(70)).await;
+        tx.send_replace(Status {
+            phase: Phase::Starting,
+            ..Status::default()
+        });
+        // Past the limit the check began with: zebrad is still given time.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!gate.is_finished());
+        tx.send_replace(running());
+        let result = tokio::time::timeout(T, gate)
+            .await
+            .expect("in time")
+            .expect("join");
+        assert_eq!(result, Ok(()));
     }
 
     #[tokio::test]
@@ -1252,6 +1757,7 @@ mod tests {
         move |_| {
             vec![GateNode {
                 node,
+                id: NodeId::new("zebrad-mainnet").unwrap(),
                 program: NodeProgram::Bundled,
                 start: true,
                 name: None,
@@ -1299,7 +1805,11 @@ mod tests {
         )
         .await
         .expect("in time");
-        assert!(matches!(result, Some(Err(_))), "{result:?}");
+        // That is the launcher's failure, not the node's.
+        assert!(
+            matches!(&result, Some(Err(failure)) if failure.node.is_none()),
+            "{result:?}"
+        );
         tokio::time::timeout(T, async {
             while node.starts.load(std::sync::atomic::Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
@@ -1318,6 +1828,141 @@ mod tests {
         .expect("in time");
         assert_eq!(result, None);
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_newer_launcher_than_the_update_counts_as_updated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(PENDING_UPDATE_MARKER);
+        let no_nodes = |_: &PendingUpdate| Vec::<GateNode<InstantNode>>::new();
+        // The install of 0.2.0 was cut short; the user installed 0.3.0 by hand.
+        write_marker(&marker, &pending("0.2.0", false)).expect("write");
+        let result = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.3.0", no_nodes, HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time");
+        assert_eq!(result, Some(Ok(())));
+        assert!(!marker.exists());
+
+        // The nodes that ran are still checked, on the newer launcher's pins.
+        write_marker(&marker, &pending("v0.2.0", true)).expect("write");
+        let node = InstantNode {
+            status: Arc::new(watch::channel(Status::default()).0),
+            stats: Arc::new(watch::channel(None).0),
+            starts: Arc::default(),
+        };
+        let result = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.2.1", one(&node), HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time");
+        assert_eq!(result, Some(Ok(())));
+        assert_eq!(node.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A node that fails on the newer launcher is the node's failure, on the version that
+        // runs: it does not name the update's older version as the one expected.
+        write_marker(&marker, &pending("0.2.0", true)).expect("write");
+        let failed = InstantNode {
+            status: Arc::new(
+                watch::channel(Status {
+                    phase: Phase::Failed {
+                        class: ExitClass::ConfigError,
+                    },
+                    ..Status::default()
+                })
+                .0,
+            ),
+            stats: Arc::new(watch::channel(None).0),
+            starts: Arc::default(),
+        };
+        let nodes = move |_: &PendingUpdate| {
+            vec![GateNode {
+                node: failed,
+                id: NodeId::new("zebrad-mainnet").unwrap(),
+                program: NodeProgram::Bundled,
+                start: false,
+                name: None,
+            }]
+        };
+        let failure = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.3.0", nodes, HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time")
+        .expect("a marker")
+        .expect_err("the node failed");
+        assert_eq!(failure.expected_version, "0.3.0");
+        assert_eq!(failure.running_version, "0.3.0");
+
+        // Still the old launcher, or an older one than the update: it did not complete.
+        for current in ["0.1.0", "0.2.0-beta.1"] {
+            write_marker(&marker, &pending("0.2.0", false)).expect("write");
+            let failure = tokio::time::timeout(
+                T,
+                run_health_gate(&marker, current, no_nodes, HEALTH_GATE_TIMEOUT, "u"),
+            )
+            .await
+            .expect("in time")
+            .expect("a marker")
+            .expect_err("not updated");
+            assert!(failure.message.contains("did not complete"), "{current}");
+            assert_eq!(failure.expected_version, "0.2.0");
+            assert_eq!(failure.node, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_the_only_node_checked_carries_its_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(PENDING_UPDATE_MARKER);
+        write_marker(&marker, &pending("0.2.0", true)).expect("write");
+        // Not the first node, and unnamed: the gate checks one node only.
+        let failed = InstantNode {
+            status: Arc::new(
+                watch::channel(Status {
+                    phase: Phase::Failed {
+                        class: ExitClass::ConfigError,
+                    },
+                    ..Status::default()
+                })
+                .0,
+            ),
+            stats: Arc::new(watch::channel(None).0),
+            starts: Arc::default(),
+        };
+        let testnet = NodeId::new("zebrad-testnet").unwrap();
+        let nodes = {
+            let testnet = testnet.clone();
+            move |_: &PendingUpdate| {
+                vec![GateNode {
+                    node: failed,
+                    id: testnet,
+                    program: NodeProgram::Bundled,
+                    start: false,
+                    name: None,
+                }]
+            }
+        };
+        let failure = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.2.0", nodes, HEALTH_GATE_TIMEOUT, "u"),
+        )
+        .await
+        .expect("in time")
+        .expect("a marker")
+        .expect_err("the node failed");
+        assert!(
+            failure
+                .message
+                .starts_with("zebrad stopped after the update"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(failure.node, Some(testnet));
     }
 
     #[test]
@@ -1365,9 +2010,10 @@ mod tests {
             let node = node.clone();
             move |pending: &PendingUpdate| {
                 let ids = pending.nodes_to_check(Some(&main));
-                assert_eq!(ids, vec![testnet], "only the node that ran");
+                assert_eq!(ids, vec![testnet.clone()], "only the node that ran");
                 vec![GateNode {
                     node,
+                    id: testnet,
                     program: NodeProgram::Bundled,
                     start: true,
                     name: None,
@@ -1405,12 +2051,14 @@ mod tests {
             vec![
                 GateNode {
                     node: waiting,
+                    id: NodeId::new("zebrad-nightly").unwrap(),
                     program: NodeProgram::BundledNightly,
                     start: false,
                     name: Some("Nightly node".into()),
                 },
                 GateNode {
                     node: wrong,
+                    id: NodeId::new("zebrad-beta").unwrap(),
                     program: NodeProgram::BundledBeta,
                     start: false,
                     name: Some("Beta node".into()),
@@ -1426,6 +2074,7 @@ mod tests {
         .expect("a marker")
         .expect_err("wrong beta version");
         assert!(failure.message.starts_with("Beta node: "));
+        assert_eq!(failure.node, Some(NodeId::new("zebrad-beta").unwrap()));
         assert!(
             failure.message.contains(ZebradChannel::Beta.version()),
             "{}",
@@ -1459,6 +2108,7 @@ mod tests {
                 vec![
                     GateNode {
                         node: main,
+                        id: NodeId::new("zebrad-mainnet").unwrap(),
                         program: NodeProgram::Bundled,
                         start: true,
                         name: Some("Zebra · Mainnet".into()),
@@ -1466,6 +2116,7 @@ mod tests {
                     // It starts at launch by itself: the gate does not start it.
                     GateNode {
                         node: test,
+                        id: NodeId::new("zebrad-testnet").unwrap(),
                         program: NodeProgram::Bundled,
                         start: false,
                         name: Some("Zebra · Testnet".into()),
@@ -1501,6 +2152,11 @@ mod tests {
                 .starts_with("Zebra · Testnet: zebrad stopped after the update"),
             "{}",
             failure.message
+        );
+        assert_eq!(
+            failure.node,
+            Some(NodeId::new("zebrad-testnet").unwrap()),
+            "the failure is the Testnet node's, for its verdict and its recovery"
         );
         assert_eq!(main.starts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(test.starts.load(std::sync::atomic::Ordering::SeqCst), 0);

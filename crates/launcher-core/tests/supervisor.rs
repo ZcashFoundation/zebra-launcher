@@ -495,6 +495,65 @@ async fn crashes_restart_with_backoff_then_give_up() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// Waits past every restart `fast_supervisor_config` would schedule, then
+/// checks that the one run of `handle` ended with exit code 0 that nobody in
+/// the launcher asked for, and left the node stopped.
+async fn assert_stopped_by_itself(handle: &SupervisorHandle) {
+    wait_status(handle, LIMIT, "the exit", |s| s.last_exit.is_some()).await;
+    // The backoffs are 50 to 200 ms and the third crash gives up: a restart
+    // would show by now.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = handle.status();
+    let history = within(handle.history_since(0)).await.expect("history");
+    assert_eq!(status.phase, Phase::Stopped, "{:#?}", messages(&history));
+    assert_eq!(status.restarts, 0, "{:#?}", messages(&history));
+    assert_eq!(status.pid, None);
+    let exit = status.last_exit.expect("exit recorded");
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    assert_eq!(exit.class, ExitClass::Clean);
+    assert!(!exit.requested, "{exit:?}");
+    assert_eq!(status.last_stop, None, "no stop was requested");
+    let exits = history
+        .iter()
+        .filter(|l| l.message.starts_with("zebrad exited"))
+        .count();
+    assert_eq!(exits, 1, "{:#?}", messages(&history));
+    assert!(!contains(&history, "restarting zebrad in"));
+}
+
+/// zebrad exits 0 by itself once it reaches `state.debug_stop_at_height`
+/// ("Stop at height" in Configure), and again at once on every later start:
+/// the node is stopped, not restarted as a crash until it fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zebrad_stopping_at_its_configured_height_leaves_the_node_stopped() {
+    let fx = fixture("stop-at-height");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    start_a_crashing_fake(&handle).await;
+    assert_stopped_by_itself(&handle).await;
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A `kill <pid>` from outside Zeal (or Activity Monitor's Quit) ends zebrad
+/// gracefully with exit code 0: Zeal does not start it again a second later.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sigterm_from_outside_the_launcher_leaves_the_node_stopped() {
+    let fx = fixture("ok");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start()).await.expect("start");
+    // zebrad handles SIGTERM only from just after `Starting zebrad`: signal it once it runs.
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    while !contains(&sub.history, "estimated progress to chain tip") {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    let pid = handle.status().pid.expect("zebrad runs");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal zebrad");
+    assert_stopped_by_itself(&handle).await;
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn database_lock_and_port_conflicts_are_deterministic_failures() {
     let fx = fixture("db-locked");
@@ -795,6 +854,144 @@ async fn stale_pidfile_blocks_start_unless_killed() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// How long a stale zebrad that exited may still be shown.
+const STALE_GONE_LIMIT: Duration = Duration::from_secs(10);
+
+/// A zebrad left behind that the user ends outside Zeal, after a start
+/// reported it, is no longer shown as running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_zebrad_that_exits_is_no_longer_reported() {
+    let fx = fixture("ok");
+    let mut orphan = Command::new(fake_zebrad())
+        .args([
+            "-c",
+            &fx.config.command.config.display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn orphan");
+    let orphan_pid = orphan.id();
+    pidfile::write(
+        fx.config.pidfile.as_ref().unwrap(),
+        orphan_pid,
+        &fake_zebrad(),
+    )
+    .expect("write pidfile");
+
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let err = within(handle.start())
+        .await
+        .expect_err("stale process blocks start");
+    assert!(
+        matches!(err, SupervisorError::StaleProcess(ref s) if s.pid == orphan_pid),
+        "{err}"
+    );
+    assert_eq!(
+        handle.status().stale.as_ref().map(|s| s.pid),
+        Some(orphan_pid)
+    );
+
+    // Ended outside the launcher, which gets no command.
+    orphan.kill().expect("kill orphan");
+    orphan.wait().expect("reap orphan");
+    let status = wait_status(
+        &handle,
+        STALE_GONE_LIMIT,
+        "the exited stale zebrad to be forgotten",
+        |s| s.stale.is_none(),
+    )
+    .await;
+    assert_eq!(status.phase, Phase::Stopped, "nothing was started");
+    assert_eq!(status.pid, None);
+    let history = within(handle.history_since(0)).await.expect("history");
+    assert!(
+        contains(&history, &format!("(pid {orphan_pid}) has exited")),
+        "{:#?}",
+        messages(&history)
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// After a reboot the pid in a pid file left behind can belong to init or a
+/// system daemon, which this user can neither inspect nor stop: the node
+/// still starts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pid_file_naming_another_users_process_does_not_block_start() {
+    use std::os::unix::fs::MetadataExt;
+    let uid = |path: &str| std::fs::metadata(path).map(|meta| meta.uid());
+    let ours = uid("/proc/self").expect("/proc/self exists on Linux");
+    if ours == 0 || uid("/proc/1").is_ok_and(|owner| owner == ours) {
+        eprintln!("skipped: init is not another user's process here");
+        return;
+    }
+    let fx = fixture("ok");
+    pidfile::write(fx.config.pidfile.as_ref().unwrap(), 1, &fake_zebrad()).expect("write pidfile");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start())
+        .await
+        .expect("the node starts despite the pid file");
+    assert_eq!(handle.status().stale, None);
+    assert_ne!(handle.status().pid, Some(1));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A process of the same user whose executable cannot be read (it made
+/// itself undumpable, like `systemd --user`) is not a zebrad the launcher
+/// started either: those are always readable. Reporting it would offer to
+/// terminate it.
+///
+/// Here rather than in the library's unit tests: the resource reader's test
+/// there reads its own process tree, and this unreadable child would be in it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unreadable_process_of_the_same_user_is_not_stale() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let ours = std::fs::metadata("/proc/self")
+        .expect("/proc/self exists on Linux")
+        .uid();
+    if ours == 0 {
+        eprintln!("skipped: root can read every process's executable");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("zebrad.pid");
+    // A binary the user may run but not read makes its process undumpable,
+    // so its /proc/<pid>/exe cannot be read.
+    let sleep = dir.path().join("sleep");
+    std::fs::copy("/bin/sleep", &sleep).expect("copy sleep");
+    std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o111)).expect("chmod");
+    let mut live = Command::new(&sleep)
+        .arg("30")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("an execute-only sleep spawns");
+    let pid = live.id();
+    // Until the exec, the child still shows the test binary.
+    let readable = || std::fs::read_link(format!("/proc/{pid}/exe")).is_ok();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while readable() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let found = (!readable()).then(|| {
+        pidfile::write(&path, pid, std::path::Path::new("/opt/zebrad")).expect("write");
+        pidfile::check(&path)
+    });
+    let still_alive = pidfile::is_alive(pid);
+    live.kill().expect("kill");
+    live.wait().expect("reap");
+    let Some(found) = found else {
+        eprintln!("skipped: this file system lets the user read the execute-only binary");
+        return;
+    };
+    assert!(still_alive, "the process itself is alive");
+    assert_eq!(found.expect("read"), None);
+    assert!(!path.exists(), "the entry is removed");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     let fx = fixture("ok");
@@ -813,13 +1010,17 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn orphan");
-    // Its signal handlers are installed before its first line.
+    // Its signal handlers are installed before its first line. The rest of its output is
+    // read too: a write to a closed pipe would end it before the start finds it.
     let mut stdout = BufReader::new(orphan.stdout.take().expect("piped stdout"));
-    let mut first_line = String::new();
-    tokio::task::spawn_blocking(move || stdout.read_line(&mut first_line))
-        .await
-        .expect("task")
-        .expect("the orphan started");
+    let mut stdout = tokio::task::spawn_blocking(move || {
+        let mut first_line = String::new();
+        stdout.read_line(&mut first_line).map(|_| stdout)
+    })
+    .await
+    .expect("task")
+    .expect("the orphan started");
+    std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
     let orphan_pid = orphan.id();
     pidfile::write(
         fx.config.pidfile.as_ref().unwrap(),
@@ -874,8 +1075,16 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     } else {
         result.expect("the stale zebrad was terminated");
     }
+    // It exits after the wait gave up on it: no longer shown as running.
     orphan.kill().expect("kill orphan");
     orphan.wait().expect("reap orphan");
+    wait_status(
+        &handle,
+        STALE_GONE_LIMIT,
+        "the exited stale zebrad to be forgotten",
+        |s| s.stale.is_none(),
+    )
+    .await;
     within(handle.shutdown()).await.expect("shutdown");
 }
 
@@ -898,6 +1107,48 @@ async fn a_stop_after_send_start_stops_what_it_launched() {
     assert!(exit.requested, "{exit:?}");
     let history = within(handle.history_since(0)).await.expect("history");
     assert!(contains(&history, "zebrad started (pid "));
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A start sent while a stop is under way waits for zebrad to exit. A stop sent after it, such
+/// as a tray Stop all or the updater's stop, cancels it: zebrad stays stopped once that stop
+/// has returned, instead of being launched again right after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_cancels_a_start_waiting_for_an_earlier_stop() {
+    // zebrad ignores the stop until the grace period ends, so the stop stays under way. The
+    // stdin-close mode makes the stop a request zebrad can ignore on every platform: without it,
+    // a stop on Windows ends zebrad's job at once.
+    let mut fx = fixture("hang-on-signal");
+    fx.config.command.shutdown_on_stdin_close = true;
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start()).await.expect("start");
+    let first_stop = {
+        let handle = handle.clone();
+        tokio::spawn(async move { handle.stop().await })
+    };
+    wait_phase(&handle, |p| *p == Phase::Stopping).await;
+    let answer = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    within(handle.stop()).await.expect("the later stop");
+    within(first_stop)
+        .await
+        .expect("task")
+        .expect("the first stop");
+    let started = within(answer).await;
+    assert!(
+        matches!(started, Err(SupervisorError::Cancelled)),
+        "the start was not cancelled: {started:?}"
+    );
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Stopped);
+    assert_eq!(status.pid, None);
+    let history = within(handle.history_since(0)).await.expect("history");
+    let launches = history
+        .iter()
+        .filter(|l| l.stream == LogStream::Launcher && l.message.starts_with("zebrad started"))
+        .count();
+    assert_eq!(launches, 1, "{:#?}", messages(&history));
     within(handle.shutdown()).await.expect("shutdown");
 }
 
@@ -946,6 +1197,34 @@ async fn stop_during_startup_and_restart() {
 
     within(handle.restart()).await.expect("restart");
     assert_eq!(handle.status().phase, Phase::Running);
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// zebrad handles `SIGTERM` only once its runtime runs, just after
+/// `Starting zebrad`: a Stop clicked while it is still starting kills it with
+/// the signal's default action. That is the stop the user asked for, not a
+/// crash.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_before_zebrad_handles_signals_is_not_a_crash() {
+    let mut fx = fixture("ok");
+    fx.config
+        .command
+        .env
+        .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "5000".into()));
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let answer = within(handle.send_start(StartOptions::default()))
+        .await
+        .expect("the start is sent");
+    wait_phase(&handle, |p| *p == Phase::Starting).await;
+    within(handle.stop()).await.expect("stop");
+    let _ = within(answer).await;
+    let status = handle.status();
+    assert_eq!(status.phase, Phase::Stopped);
+    let exit = status.last_exit.expect("the run ended");
+    assert!(exit.requested, "{exit:?}");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    assert_ne!(exit.detail.as_deref(), Some("killed by signal 15"));
     within(handle.shutdown()).await.expect("shutdown");
 }
 

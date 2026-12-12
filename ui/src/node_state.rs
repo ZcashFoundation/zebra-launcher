@@ -60,12 +60,9 @@ pub struct NodeState {
     pub resources: RwSignal<Option<NodeResources>>,
     /// The resource samples since the launcher opened.
     pub resource_history: RwSignal<ResourceHistory>,
-    /// Since when the dashboard's verdict has read as it does, for its "for N min" and "stop
-    /// requested N s ago". One rule, the dashboard's: the page resets it to now whenever the
-    /// verdict's rule or level changes; the first status seeds it here, from `started_at`
-    /// while the node is starting or running (the launcher may have been opened long after
-    /// it started) and from now otherwise. A phase change on its own does not touch it: the
-    /// verdict that follows it does.
+    /// Since when the node's phase is what it is, for the verdict's "stop requested N s ago"
+    /// and "for N min": kept by [`NodeState::record_status`] for every node, selected or not
+    /// ([`next_phase_since`]).
     pub phase_since: RwSignal<SystemTime>,
     /// Bumped whenever the node's config file was replaced outside the Configure page's own
     /// save (a `reset_config` from any page), so the Configure page (always mounted) re-reads
@@ -97,21 +94,22 @@ impl NodeState {
 
     /// Publishes a status, turning what changed since the last one into session events
     /// ([`status_events`]). The first status is the baseline: it says where the node is, not
-    /// that anything happened, and it seeds `phase_since`.
+    /// that anything happened. Each status moves `phase_since` ([`next_phase_since`]).
     pub fn record_status(&self, status: Status) {
         let now = clock::now();
         let previous = self.status.get_untracked();
-        if self.status_loaded.get_untracked() {
+        let loaded = self.status_loaded.get_untracked();
+        if loaded {
             for event in status_events(&previous, &status, now) {
                 self.record_event(event);
             }
         } else {
             self.status_loaded.set(true);
-            let since = match status.phase {
-                Phase::Starting | Phase::Running => status.started_at.unwrap_or(now),
-                _ => now,
-            };
-            self.phase_since.set(since);
+        }
+        let since = self.phase_since.get_untracked();
+        let next = next_phase_since(loaded.then_some(&previous), &status, since, now);
+        if next != since {
+            self.phase_since.set(next);
         }
         self.status.set(status);
     }
@@ -202,6 +200,26 @@ impl NodeState {
     }
 }
 
+/// A node's `phase_since` once `next` arrives after `previous` (`None` for the first status),
+/// given its value `since` and the time `now`: the first status seeds it, from `started_at`
+/// while the node is starting or running (the launcher may have been opened long after it
+/// started) and from now otherwise; a change of phase sets it to now.
+pub fn next_phase_since(
+    previous: Option<&Status>,
+    next: &Status,
+    since: SystemTime,
+    now: SystemTime,
+) -> SystemTime {
+    match previous {
+        None => match next.phase {
+            Phase::Starting | Phase::Running => next.started_at.unwrap_or(now),
+            _ => now,
+        },
+        Some(previous) if previous.phase != next.phase => now,
+        Some(_) => since,
+    }
+}
+
 /// The first node as the UI expects it before the backend's list arrives: the bundled zebrad
 /// on Mainnet with zebrad's default ports.
 pub fn placeholder() -> NodeInfo {
@@ -247,5 +265,62 @@ impl NodeState {
     /// Whether an event of the kind `pick` names has arrived.
     pub fn has_seen(&self, pick: fn(&Seen) -> bool) -> bool {
         self.seen.with_value(pick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn status(phase: Phase, started_at: Option<u64>) -> Status {
+        Status {
+            phase,
+            started_at: started_at.map(at),
+            ..Status::default()
+        }
+    }
+
+    #[test]
+    fn phase_since_follows_each_nodes_own_phase() {
+        // The first status: a running node counts from its start, which may be long before the
+        // launcher opened; any other phase from now.
+        let running = status(Phase::Running, Some(0));
+        assert_eq!(
+            next_phase_since(None, &running, at(10_800), at(10_800)),
+            at(0)
+        );
+        let stopped = status(Phase::Stopped, None);
+        assert_eq!(
+            next_phase_since(None, &stopped, at(0), at(10_800)),
+            at(10_800)
+        );
+        // Stopped from the overview while another node is selected, 3 h after its start: the
+        // stop counts from when the node went Stopping, not from the start.
+        let stopping = status(Phase::Stopping, Some(0));
+        assert_eq!(
+            next_phase_since(Some(&running), &stopping, at(0), at(10_800)),
+            at(10_800)
+        );
+        // Another status in the same phase keeps the time.
+        assert_eq!(
+            next_phase_since(Some(&stopping), &stopping, at(10_800), at(10_820)),
+            at(10_800)
+        );
+        let failed = status(
+            Phase::Failed {
+                class: launcher_types::ExitClass::Crash,
+            },
+            None,
+        );
+        assert_eq!(
+            next_phase_since(Some(&stopping), &failed, at(10_800), at(10_830)),
+            at(10_830)
+        );
     }
 }

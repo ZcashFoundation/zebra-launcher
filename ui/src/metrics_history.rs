@@ -30,7 +30,6 @@ pub mod names {
     pub const NET_IN_BYTES: &str = "zcash_net_in_bytes_total";
     pub const NET_OUT_BYTES: &str = "zcash_net_out_bytes_total";
     pub const HANDSHAKE_FAILURES: &str = "zcash_net_peer_handshake_failures_total";
-    pub const OBSOLETE_PEERS: &str = "zcash_net_peers_version_obsolete";
     pub const OBSOLETE_REFUSED: &str = "zcash_net_peers_obsolete";
 }
 
@@ -49,7 +48,6 @@ pub const KEPT_FAMILIES: &[&str] = &[
     names::NET_IN_BYTES,
     names::NET_OUT_BYTES,
     names::HANDSHAKE_FAILURES,
-    names::OBSOLETE_PEERS,
     names::OBSOLETE_REFUSED,
 ];
 
@@ -218,6 +216,16 @@ impl MetricsHistory {
         self.newest_value(name).map(count_of)
     }
 
+    /// The newest sum of the counter `name` over its label sets
+    /// ([`launcher_types::MetricFamily::total`]), as a count; `None` when not finite.
+    fn newest_total(&self, name: &str) -> Option<u64> {
+        self.newest
+            .as_ref()?
+            .total(name)
+            .filter(|value| value.is_finite())
+            .map(count_of)
+    }
+
     /// Peers the peer set reports as ready, from the newest snapshot.
     pub fn ready_peers(&self) -> Option<u64> {
         self.newest_count(names::READY_PEERS)
@@ -255,19 +263,15 @@ impl MetricsHistory {
         self.newest_count(names::MEMPOOL_BYTES)
     }
 
-    /// Peer handshakes that failed since zebrad started.
+    /// Peer handshakes that failed since zebrad started, over every `reason`.
     pub fn handshake_failures(&self) -> Option<u64> {
-        self.newest_count(names::HANDSHAKE_FAILURES)
+        self.newest_total(names::HANDSHAKE_FAILURES)
     }
 
-    /// Connected peers on an obsolete protocol version.
-    pub fn obsolete_peers(&self) -> Option<u64> {
-        self.newest_count(names::OBSOLETE_PEERS)
-    }
-
-    /// Peers refused for an obsolete protocol version since zebrad started.
+    /// Peers refused for an obsolete protocol version since zebrad started, over every
+    /// `remote_version` and `min_version`.
     pub fn obsolete_refused(&self) -> Option<u64> {
-        self.newest_count(names::OBSOLETE_REFUSED)
+        self.newest_total(names::OBSOLETE_REFUSED)
     }
 }
 
@@ -314,7 +318,6 @@ mod tests {
                 family(names::BLOCK_CACHE_BYTES, MetricKind::Gauge, 200_000_000.0),
                 family(names::MEMPOOL_BYTES, MetricKind::Gauge, 44_400.0),
                 family(names::HANDSHAKE_FAILURES, MetricKind::Counter, 3.0),
-                family(names::OBSOLETE_PEERS, MetricKind::Gauge, 1.0),
                 family(names::OBSOLETE_REFUSED, MetricKind::Counter, 2.0),
                 // Not kept in the history, but on the newest snapshot.
                 family("rpc_active_requests", MetricKind::Gauge, 2.0),
@@ -513,7 +516,6 @@ mod tests {
         assert_eq!(history.memory_bytes(), Some(1_200_000_000));
         assert_eq!(history.mempool_bytes(), Some(44_400));
         assert_eq!(history.handshake_failures(), Some(3));
-        assert_eq!(history.obsolete_peers(), Some(1));
         assert_eq!(history.obsolete_refused(), Some(2));
         // A gauge with a non-finite value, or missing, is unknown; a negative one is zero.
         let mut odd = MetricsHistory::default();
@@ -533,5 +535,77 @@ mod tests {
             Some(5),
             "no block cache gauge: tables alone"
         );
+    }
+
+    /// zebrad counts failed handshakes by `reason` and obsolete peers it refused by
+    /// `remote_version` and `min_version`: one sample per label set, none unlabelled.
+    #[test]
+    fn labelled_counters_are_summed() {
+        fn labelled(name: &str, samples: &[(&[(&str, &str)], f64)]) -> MetricFamily {
+            MetricFamily {
+                name: name.into(),
+                kind: MetricKind::Counter,
+                help: None,
+                samples: samples
+                    .iter()
+                    .map(|(labels, value)| MetricSample {
+                        name: name.into(),
+                        labels: labels
+                            .iter()
+                            .map(|(key, value)| (key.to_string(), value.to_string()))
+                            .collect(),
+                        value: *value,
+                    })
+                    .collect(),
+            }
+        }
+        let history_of = |families| {
+            let mut history = MetricsHistory::default();
+            history.push(&MetricsSnapshot {
+                at: at(0),
+                families,
+            });
+            history
+        };
+        let two_each = history_of(vec![
+            labelled(
+                names::HANDSHAKE_FAILURES,
+                &[
+                    (&[("reason", "timeout")], 5.0),
+                    (&[("reason", "obsolete_version")], 3.0),
+                ],
+            ),
+            labelled(
+                names::OBSOLETE_REFUSED,
+                &[
+                    (
+                        &[("remote_version", "170100"), ("min_version", "170140")],
+                        2.0,
+                    ),
+                    (
+                        &[("remote_version", "170120"), ("min_version", "170140")],
+                        1.0,
+                    ),
+                ],
+            ),
+        ]);
+        assert_eq!(two_each.handshake_failures(), Some(8));
+        assert_eq!(two_each.obsolete_refused(), Some(3));
+        // One reason so far reads as its own count.
+        let one_each = history_of(vec![
+            labelled(
+                names::HANDSHAKE_FAILURES,
+                &[(&[("reason", "timeout")], 5.0)],
+            ),
+            labelled(
+                names::OBSOLETE_REFUSED,
+                &[(
+                    &[("remote_version", "170100"), ("min_version", "170140")],
+                    2.0,
+                )],
+            ),
+        ]);
+        assert_eq!(one_each.handshake_failures(), Some(5));
+        assert_eq!(one_each.obsolete_refused(), Some(2));
     }
 }

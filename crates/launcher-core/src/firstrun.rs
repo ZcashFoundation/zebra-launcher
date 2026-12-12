@@ -84,6 +84,41 @@ pub fn volume(path: &Path) -> io::Result<Volume> {
     platform_volume(&existing)
 }
 
+/// The volume holding `path`, a folder in `within` that may not exist yet:
+/// like [`volume`], but the nearest existing folder is looked for no higher
+/// than `within`, which must exist. A part that is there but cannot be read
+/// is an error too, not a folder that does not exist yet: `within` or a link
+/// in it on a disk that was unplugged, or a network mount that dropped.
+/// Measuring the folder above it would give another disk's space.
+pub fn volume_within(path: &Path, within: &Path) -> io::Result<Volume> {
+    for ancestor in path.ancestors().take_while(|dir| dir.starts_with(within)) {
+        match fs::metadata(ancestor) {
+            Ok(meta) if meta.is_dir() => return platform_volume(ancestor),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a folder", ancestor.display()),
+                ));
+            }
+            // Not created yet, unless it is a link whose target is gone.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && ancestor != within
+                    && fs::symlink_metadata(ancestor).is_err() => {}
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("cannot read {}: {err}", ancestor.display()),
+                ));
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is not in {}", path.display(), within.display()),
+    ))
+}
+
 /// The bytes available to this user on the volume holding `path`, as
 /// [`volume`] reads it.
 pub fn free_space(path: &Path) -> io::Result<u64> {
@@ -152,8 +187,27 @@ fn mount_point(dir: &Path, dev: u64) -> PathBuf {
     top
 }
 
+/// GetDiskFreeSpaceExW follows a symbolic link or a junction in the path to the
+/// volume the folder is on, but GetVolumePathNameW names the volume from the
+/// path as written: with `state` in a data folder on `C:` linked to `E:\zcash`,
+/// `E:`'s space would be read under `C:`'s name and key. Both calls are given
+/// the path with its links resolved (in its `C:\` form where it has one), so
+/// they name the same volume. The path as written is measured when it cannot be
+/// resolved, or the resolved path cannot be read.
 #[cfg(windows)]
 fn platform_volume(dir: &Path) -> io::Result<Volume> {
+    match dunce::canonicalize(dir) {
+        Ok(resolved) if resolved != dir => {
+            volume_as_written(&resolved).or_else(|_| volume_as_written(dir))
+        }
+        _ => volume_as_written(dir),
+    }
+}
+
+/// The volume GetDiskFreeSpaceExW and GetVolumePathNameW read for `dir`, links in
+/// it unresolved ([`platform_volume`]).
+#[cfg(windows)]
+fn volume_as_written(dir: &Path) -> io::Result<Volume> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumePathNameW};
@@ -184,13 +238,35 @@ fn platform_volume(dir: &Path) -> io::Result<Volume> {
         return Err(io::Error::last_os_error());
     }
     let end = root.iter().position(|&c| c == 0).unwrap_or(root.len());
-    let label = String::from_utf16_lossy(&root[..end]);
+    let label = plain_volume_path(&String::from_utf16_lossy(&root[..end]));
     Ok(Volume {
         key: label.to_lowercase(),
         label,
         available,
         total,
     })
+}
+
+/// A volume path in the form Windows shows people: `\\?\C:\` as `C:\` and
+/// `\\?\UNC\server\share\` as `\\server\share\`, the forms GetVolumePathNameW
+/// gives for a resolved path that keeps its `\\?\` prefix (a long path, or one
+/// on a network share). Other paths are kept as they are.
+#[cfg(any(windows, test))]
+fn plain_volume_path(root: &str) -> String {
+    let after = |prefix: &str| {
+        root.get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &root[prefix.len()..])
+    };
+    if let Some(share) = after(r"\\?\UNC\") {
+        format!(r"\\{share}")
+    } else if let Some(drive) = after(r"\\?\").filter(
+        |rest| matches!(rest.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic()),
+    ) {
+        drive.to_string()
+    } else {
+        root.to_string()
+    }
 }
 
 /// Creates `dir` if needed and checks that the launcher can write there, by
@@ -316,7 +392,7 @@ impl LegacyLocations {
 /// `path` with symbolic links resolved, as far as it exists: the nearest
 /// existing ancestor is canonicalized and the rest appended unchanged. Falls
 /// back to `path` itself when nothing can be resolved.
-fn resolve(path: &Path) -> PathBuf {
+pub fn resolve(path: &Path) -> PathBuf {
     for ancestor in path.ancestors() {
         if let Ok(resolved) = fs::canonicalize(ancestor) {
             return match path.strip_prefix(ancestor) {
@@ -482,8 +558,10 @@ fn is_cross_device(err: &io::Error) -> bool {
 ///
 /// Refuses unless `state_dir` is named `state` and lies strictly inside one
 /// of `allowed_roots` (the launcher's data directory and the data directory
-/// chosen in the settings), after resolving symbolic links. A missing
-/// directory frees 0 bytes. The caller makes sure zebrad is stopped.
+/// chosen in the settings), after resolving symbolic links. A `state` that is
+/// a link goes with the folder it leads to, or alone, freeing 0 bytes, when
+/// that folder is gone. A missing directory frees 0 bytes. The caller makes
+/// sure zebrad is stopped.
 pub fn delete_node_data(
     state_dir: &Path,
     allowed_roots: &[&Path],
@@ -538,19 +616,41 @@ pub fn delete_legacy_state(
     )
 }
 
+/// The name a chain state is renamed to before it is deleted, next to it.
+const TRASH_DIR_NAME: &str = "state.deleting";
+
+/// Where [`delete_node_data`] moves `state_dir` before deleting it: a quit,
+/// a crash or a file that cannot be removed leaves the rest there, never a
+/// partly deleted state where zebrad looks for one. The next launch
+/// ([`empty_state_trash`]) or the next deletion of the same state removes it.
+pub fn trash_dir(state_dir: &Path) -> PathBuf {
+    state_dir.with_file_name(TRASH_DIR_NAME)
+}
+
+/// Deletes what a cut-short deletion of the chain state `state_dir` left in
+/// its [`trash_dir`], with the rules a deletion empties it by: only inside
+/// `allowed_roots`, and of a link that leads out of them only the link.
+/// Nothing there is not an error. The registry runs it for every node at
+/// launch, so a quit during a deletion leaks no disk space.
+pub fn empty_state_trash(state_dir: &Path, allowed_roots: &[&Path]) -> io::Result<()> {
+    empty_trash(&trash_dir(state_dir), allowed_roots)
+}
+
 /// Deletes `state_dir` if it is a `state` directory strictly inside one of
-/// `allowed_roots` (described as `roots_text` in the refusal).
+/// `allowed_roots` (described as `roots_text` in the refusal). A `state` that
+/// is a link goes with the folder it leads to: a link to nothing would keep
+/// zebrad from making its state again.
+///
+/// The state is first renamed to its [`trash_dir`], one step on the same
+/// volume, and only then deleted, which can take minutes: from the rename
+/// on, the next start of zebrad makes a fresh state. What an earlier
+/// deletion left in the trash goes first.
 fn delete_state_dir(
     state_dir: &Path,
     allowed_roots: &[&Path],
     sizes: &SizeCache,
     roots_text: &str,
 ) -> io::Result<u64> {
-    match fs::symlink_metadata(state_dir) {
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(err) => return Err(err),
-    }
     let refuse = || {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -563,21 +663,114 @@ fn delete_state_dir(
     if state_dir.file_name() != Some(STATE_DIR_NAME.as_ref()) {
         return Err(refuse());
     }
-    let resolved = state_dir.canonicalize()?;
-    let inside = allowed_roots.iter().any(|root| {
-        root.canonicalize()
-            .is_ok_and(|root| resolved.starts_with(&root) && resolved != root)
-    });
-    if !inside {
+    let trash = trash_dir(state_dir);
+    empty_trash(&trash, allowed_roots).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "could not delete {}, which an earlier deletion left: {err}",
+                trash.display()
+            ),
+        )
+    })?;
+    let is_link = match fs::symlink_metadata(state_dir) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
+    };
+    let resolved = match state_dir.canonicalize() {
+        Ok(resolved) => resolved,
+        // A link to a folder already gone (deleted by hand, or by an earlier
+        // build that kept the link) goes itself, as zebrad cannot make its
+        // state through it, but only where the link itself lies inside.
+        Err(err) if is_link && err.kind() == io::ErrorKind::NotFound => {
+            let parent = state_dir.parent().ok_or_else(refuse)?.canonicalize()?;
+            if !strictly_inside(&parent.join(STATE_DIR_NAME), allowed_roots) {
+                return Err(refuse());
+            }
+            remove_link(state_dir)?;
+            tracing::info!(link = %state_dir.display(), "deleted a chain state link that led nowhere");
+            return Ok(0);
+        }
+        Err(err) => return Err(err),
+    };
+    if !strictly_inside(&resolved, allowed_roots) {
         return Err(refuse());
     }
     let bytes = sizes
         .cached(state_dir)
         .or_else(|| sizes.cached(&resolved))
         .map_or(0, |(bytes, _)| bytes);
-    fs::remove_dir_all(&resolved)?;
+    // A link moves as itself, still leading to the folder.
+    fs::rename(state_dir, &trash)?;
+    if is_link {
+        fs::remove_dir_all(&resolved)?;
+        remove_link(&trash)?;
+    } else {
+        fs::remove_dir_all(&trash)?;
+    }
     tracing::info!(dir = %resolved.display(), bytes, "deleted a chain state directory");
     Ok(bytes)
+}
+
+/// Deletes what a deletion cut short left in `trash`: the rest of a state,
+/// or a link to the rest of one, whose folder goes only inside
+/// `allowed_roots`. What is gone before this gets to it (the launch's sweep
+/// and a deletion side by side) counts as deleted.
+fn empty_trash(trash: &Path, allowed_roots: &[&Path]) -> io::Result<()> {
+    let gone = |result: io::Result<()>| match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    let is_link = match fs::symlink_metadata(trash) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match trash.canonicalize() {
+        Ok(resolved) if strictly_inside(&resolved, allowed_roots) => {
+            gone(fs::remove_dir_all(&resolved))?;
+        }
+        // A link that leads out of the roots: only the link goes.
+        Ok(_) if is_link => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to delete {}: it is not inside the allowed directories",
+                    trash.display()
+                ),
+            ));
+        }
+        // A link to what was already deleted.
+        Err(err) if is_link && err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    if is_link {
+        gone(remove_link(trash))?;
+    }
+    tracing::info!(dir = %trash.display(), "deleted what an earlier deletion left");
+    Ok(())
+}
+
+/// `resolved` (a canonical path) lies strictly inside one of `roots`.
+fn strictly_inside(resolved: &Path, roots: &[&Path]) -> bool {
+    roots.iter().any(|root| {
+        root.canonicalize()
+            .is_ok_and(|root| resolved.starts_with(&root) && resolved != root)
+    })
+}
+
+/// Removes the link `path` itself, never what it leads to: a link to a folder
+/// is a file on Unix, and a folder (a directory symbolic link or a junction)
+/// on Windows.
+fn remove_link(path: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
 }
 
 #[cfg(test)]
@@ -650,6 +843,28 @@ mod tests {
                 "{}",
                 volume.label
             );
+        }
+    }
+
+    /// A resolved path keeps its `\\?\` prefix when it is long or on a network share, and
+    /// GetVolumePathNameW keeps it in the volume path: the label and the key drop it, so a
+    /// volume has one name whichever path it was read through.
+    #[test]
+    fn a_volume_path_is_named_without_its_verbatim_prefix() {
+        let guid = r"\\?\Volume{0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0}\";
+        for (root, plain) in [
+            (r"C:\", r"C:\"),
+            (r"\\?\D:\", r"D:\"),
+            (r"\\?\d:\", r"d:\"),
+            (r"\\?\UNC\nas\zcash\", r"\\nas\zcash\"),
+            (r"\\?\unc\nas\zcash\", r"\\nas\zcash\"),
+            (r"\\nas\zcash\", r"\\nas\zcash\"),
+            (r"C:\mnt\e\", r"C:\mnt\e\"),
+            // A volume with no drive letter keeps its only name.
+            (guid, guid),
+            (r"\\?\", r"\\?\"),
+        ] {
+            assert_eq!(plain_volume_path(root), plain, "{root}");
         }
     }
 
@@ -1004,6 +1219,151 @@ mod tests {
             delete_legacy_state(&cache, &[&link.join("state")], &sizes).expect_err("ours via link");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(cache.join("state/b").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_a_state_link_with_what_it_leads_to() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        let chain = root.join("chains/testnet");
+        write_file(&chain.join("v27/testnet/a.sst"), 1);
+        let state = root.join("state");
+        std::os::unix::fs::symlink(&chain, &state).expect("symlink");
+
+        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        assert!(!chain.exists(), "the chain is freed");
+        assert_eq!(
+            fs::symlink_metadata(&state).map_err(|err| err.kind()).err(),
+            Some(io::ErrorKind::NotFound),
+            "no link to nothing is left"
+        );
+        // So zebrad can make its state again where the node keeps it.
+        fs::create_dir_all(state.join("v27/testnet")).expect("zebrad makes its state again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_a_state_link_that_leads_nowhere() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        // The folder the link led to was deleted by hand.
+        fs::create_dir_all(&root).expect("mkdir");
+        let state = root.join("state");
+        std::os::unix::fs::symlink(root.join("chains/testnet"), &state).expect("symlink");
+        let not_found = |path: &Path| fs::symlink_metadata(path).map_err(|err| err.kind()).err();
+
+        assert_eq!(
+            delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete"),
+            0
+        );
+        assert_eq!(
+            not_found(&state),
+            Some(io::ErrorKind::NotFound),
+            "no link to nothing is left"
+        );
+        // So zebrad can make its state again where the node keeps it.
+        fs::create_dir_all(state.join("v27/testnet")).expect("zebrad makes its state again");
+
+        // Such a link outside the allowed roots stays.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).expect("mkdir");
+        let outside = elsewhere.join("state");
+        std::os::unix::fs::symlink(elsewhere.join("gone"), &outside).expect("symlink");
+        let err = delete_node_data(&outside, &[root.as_path()], &SizeCache::default())
+            .expect_err("outside");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(not_found(&outside), None, "the link outside stays");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deletion_cut_short_leaves_no_partly_deleted_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        let state = root.join("state");
+        let chain = state.join("v27/mainnet");
+        write_file(&chain.join("CURRENT"), 1);
+        write_file(&chain.join("MANIFEST-000001"), 1);
+        // Files that cannot be removed stand in for a quit partway through.
+        let locked = chain.join("locked");
+        write_file(&locked.join("000001.sst"), 1);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("lock it");
+        let unlock = || {
+            for dir in [&locked, &root.join("state.deleting/v27/mainnet/locked")] {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        };
+        if fs::write(locked.join("probe"), b"").is_ok() {
+            // Permissions do not bind this user (root): nothing to test.
+            unlock();
+            return;
+        }
+
+        let deleted = delete_node_data(&state, &[root.as_path()], &SizeCache::default());
+        let gone = fs::symlink_metadata(&state).map_err(|err| err.kind()).err();
+        // zebrad makes a new state.
+        write_file(&state.join("v27/mainnet/a.sst"), 1);
+        let again = delete_node_data(&state, &[root.as_path()], &SizeCache::default());
+        unlock();
+        deleted.expect_err("the locked files stay");
+        // zebrad found no state, so its start synced from scratch instead of
+        // failing on a chain with files missing.
+        assert_eq!(
+            gone,
+            Some(io::ErrorKind::NotFound),
+            "no partly deleted state is left where zebrad looks"
+        );
+        // While the rest cannot be deleted, neither is the new state, and
+        // the error says where the rest is.
+        let err = again.expect_err("the locked files are still there");
+        assert!(err.to_string().contains("state.deleting"), "{err}");
+        assert!(state.join("v27/mainnet/a.sst").exists());
+
+        // Once it can be, the next deletion takes it with the new state.
+        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        assert!(!state.exists());
+        assert!(!root.join("state.deleting").exists());
+        assert!(root.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_next_deletion_removes_what_a_cut_short_linked_one_left() {
+        let dir = tempdir();
+        let root = dir.path().join("data");
+        // A linked state's deletion was cut short: the link was moved aside
+        // and part of the folder it leads to is left.
+        let chain = root.join("chains/testnet");
+        write_file(&chain.join("v27/testnet/b.sst"), 1);
+        let trash = root.join("state.deleting");
+        std::os::unix::fs::symlink(&chain, &trash).expect("symlink");
+        let state = root.join("state");
+
+        // With no state since, the leftover still goes.
+        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        assert!(!chain.exists(), "the rest of the chain is freed");
+        assert_eq!(
+            fs::symlink_metadata(&trash).map_err(|err| err.kind()).err(),
+            Some(io::ErrorKind::NotFound),
+            "and the link to it"
+        );
+
+        // A leftover link that leads out of the allowed roots loses only
+        // itself.
+        let elsewhere = dir.path().join("elsewhere/state");
+        write_file(&elsewhere.join("a"), 1);
+        std::os::unix::fs::symlink(&elsewhere, &trash).expect("symlink");
+        write_file(&state.join("v27/testnet/a.sst"), 1);
+        delete_node_data(&state, &[root.as_path()], &SizeCache::default()).expect("delete");
+        assert!(!state.exists());
+        assert!(elsewhere.join("a").exists(), "never outside the roots");
+        assert_eq!(
+            fs::symlink_metadata(&trash).map_err(|err| err.kind()).err(),
+            Some(io::ErrorKind::NotFound)
+        );
     }
 
     #[test]

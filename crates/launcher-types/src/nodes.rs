@@ -433,15 +433,22 @@ impl NodeInfo {
         format!("{} · {network}", kind.label())
     }
 
-    /// The default name for a new node that none of `taken` has: "Zebra · Testnet", then
-    /// "Zebra · Testnet 2", "Zebra · Testnet 3" and so on.
+    /// The default name for a new node that none of `taken` has, ignoring case and
+    /// surrounding spaces as the name rule does: "Zebra · Testnet", then "Zebra · Testnet 2",
+    /// "Zebra · Testnet 3" and so on.
     pub fn unique_default_name<'a>(
         kind: NodeKind,
         network: Network,
         taken: impl IntoIterator<Item = &'a str> + Clone,
     ) -> String {
         let base = Self::default_name(kind, network);
-        let free = |candidate: &str| taken.clone().into_iter().all(|name| name != candidate);
+        let free = |candidate: &str| {
+            let candidate = candidate.to_lowercase();
+            taken
+                .clone()
+                .into_iter()
+                .all(|name| name.trim().to_lowercase() != candidate)
+        };
         if free(&base) {
             return base;
         }
@@ -754,6 +761,15 @@ mod tests {
                 NodeKind::Zebrad,
                 Network::Testnet,
                 ["Zebra · Testnet", "Zebra · Testnet 2"]
+            ),
+            "Zebra · Testnet 3"
+        );
+        // Taken ignoring case and surrounding spaces, as a node's name is.
+        assert_eq!(
+            NodeInfo::unique_default_name(
+                NodeKind::Zebrad,
+                Network::Testnet,
+                ["zebra · testnet", " ZEBRA · TESTNET 2 "]
             ),
             "Zebra · Testnet 3"
         );

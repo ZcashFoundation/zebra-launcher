@@ -10,16 +10,16 @@ use std::{
 };
 
 use launcher_core::{
+    exit::ExitGuard,
     firstrun::{LegacyLocations, SizeCache},
     herd::HerdHandle,
+    instance::InstanceLock,
     paths::Paths,
     registry::{NodeHandle, RegistryHandle},
     settings::SettingsHandle,
 };
 use launcher_types::{MachineResources, NodeId};
 use tokio::sync::watch;
-
-use crate::exit::ExitGuard;
 
 /// Managed with `app.manage` once startup succeeds.
 #[derive(Clone, Debug)]
@@ -45,6 +45,9 @@ pub struct AppState {
     /// `get_first_run_info` and reused by `delete_node_data` and
     /// `delete_legacy_state`; the registry shares it for removals.
     pub sizes: Arc<SizeCache>,
+    /// Held for as long as Zeal runs, so a second Zeal refuses to start;
+    /// `None` when the lock file could not be used.
+    pub instance: Option<InstanceLock>,
 }
 
 impl AppState {
@@ -56,6 +59,7 @@ impl AppState {
         sizes: Arc<SizeCache>,
         machine: watch::Receiver<Option<MachineResources>>,
         herd: HerdHandle,
+        instance: Option<InstanceLock>,
     ) -> Self {
         Self {
             paths,
@@ -66,6 +70,7 @@ impl AppState {
             exit: Arc::new(ExitGuard::default()),
             tray_ready: Arc::new(AtomicBool::new(false)),
             sizes,
+            instance,
         }
     }
 

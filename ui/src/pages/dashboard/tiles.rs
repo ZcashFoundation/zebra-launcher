@@ -14,7 +14,7 @@ use crate::{
         widgets::{RangeControl, StatTile, Tone},
     },
     clock,
-    format::{bytes, exit_class_text, local_datetime_short, relative, thousands},
+    format::{bytes, exit_class_text, exit_code_text, local_datetime_short, relative, thousands},
     health::STALE_AFTER,
     machine_history::volume_fresh,
     stats_history::Field,
@@ -164,17 +164,12 @@ pub fn uptime_detail(since: &str, restarts: usize) -> String {
 /// The Uptime tile's detail while zebrad is stopped: how the last run ended.
 pub fn stopped_detail(exit: Option<&ExitInfo>, now: SystemTime) -> String {
     match exit {
-        Some(exit) => {
-            let code = exit.code.map_or_else(
-                || "killed by a signal".to_owned(),
-                |code| format!("code {code}"),
-            );
-            format!(
-                "{} {} ({code})",
-                exit_class_text(exit.class),
-                relative(exit.at, now)
-            )
-        }
+        Some(exit) => format!(
+            "{} {} ({})",
+            exit_class_text(exit.class),
+            relative(exit.at, now),
+            exit_code_text(exit)
+        ),
         None => "not started in this session".to_owned(),
     }
 }
@@ -425,7 +420,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
             let restarts = state
                 .node()
                 .insights
-                .with(|insights| insights.runs().len().saturating_sub(1));
+                .with(|insights| insights.earlier_runs());
             uptime_detail(&since, restarts)
         }
         None => {
@@ -649,6 +644,16 @@ mod tests {
         assert_eq!(
             stopped_detail(Some(&killed), now),
             "zebrad crashed 12 min ago (killed by a signal)"
+        );
+        // A spawn that failed never ran: no signal killed it.
+        let not_spawned = ExitInfo {
+            code: None,
+            class: ExitClass::SpawnFailed,
+            ..killed.clone()
+        };
+        assert_eq!(
+            stopped_detail(Some(&not_spawned), now),
+            "zebrad could not be started 12 min ago (no exit code)"
         );
         assert_eq!(stopped_detail(None, now), "not started in this session");
     }

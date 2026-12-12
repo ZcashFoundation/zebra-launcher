@@ -1,12 +1,12 @@
 //! The launcher settings form, plus the data directory, diagnostics and "Delete node data".
 //! Save sends the whole settings object to `set_settings`. With one node the form also holds
 //! that node's start at launch, stop grace period and network, as it did when they were the
-//! launcher's, and Save sends those that changed to `update_node`; its data folder changes
+//! launcher's, and Save sends those the user changed to `update_node`; its data folder changes
 //! through `choose_data_dir` right away. With several nodes those fields are each node's and
 //! leave this page.
 
 use launcher_types::{
-    Network, NodeInfo, NodeUpdate, OpenTarget, STOP_GRACE_SECS, Settings, Theme,
+    Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, STOP_GRACE_SECS, Settings, Theme,
     is_loopback_http_url,
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -74,6 +74,67 @@ impl NodeChoices {
             name: None,
         };
         (update != NodeUpdate::default()).then_some(update)
+    }
+}
+
+/// What Save sends to `update_node` for the selected node `selected`, stored as `stored`,
+/// when the form's node fields read `edited` and were filled from `base` (a node's id and
+/// choices then), and are `shown` (one node): the fields the user changed since the form was
+/// filled that still change something. Nothing while the fields are hidden (several nodes keep
+/// them on each node's own page) or were filled from another node, as they are until
+/// [`refill`] fills them from the node picked since. A change made elsewhere does not refill
+/// the form over a pending edit, so a field the user did not touch may hold an older value.
+fn node_update_to_send(
+    shown: bool,
+    base: Option<&(NodeId, NodeChoices)>,
+    edited: &NodeChoices,
+    selected: &NodeId,
+    stored: &NodeChoices,
+) -> Option<NodeUpdate> {
+    let (base_id, base) = base?;
+    if !shown || base_id != selected {
+        return None;
+    }
+    let edits = edited.update(base)?;
+    let changes = edited.update(stored)?;
+    let update = NodeUpdate {
+        autostart: edits.autostart.and(changes.autostart),
+        network: edits.network.and(changes.network),
+        stop_grace_secs: edits.stop_grace_secs.and(changes.stop_grace_secs),
+        name: None,
+    };
+    (update != NodeUpdate::default()).then_some(update)
+}
+
+/// The node the form's node fields are for (the selected one) and whether they are shown (one
+/// node).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NodeFieldsFor {
+    id: NodeId,
+    shown: bool,
+}
+
+/// What the form fills again from what is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refill {
+    Nothing,
+    /// The node fields only, keeping the user's edits to the launcher's.
+    Node,
+    All,
+}
+
+/// What the form fills again when what it shows changes elsewhere (the first-run flow, another
+/// window, the node picked in the sidebar): all of it while the user has not edited it
+/// (`untouched`). Otherwise the node fields, when they are now for another node than `before`
+/// or were shown or hidden since: they belong to the node, not to a pending launcher edit, and
+/// left as they were they would show another node's values, which Save does not send.
+fn refill(untouched: bool, before: Option<&NodeFieldsFor>, now: &NodeFieldsFor) -> Refill {
+    if untouched {
+        Refill::All
+    } else if before != Some(now) {
+        Refill::Node
+    } else {
+        Refill::Nothing
     }
 }
 
@@ -172,6 +233,9 @@ pub fn SettingsPage() -> impl IntoView {
     let state = AppState::get();
     let draft = RwSignal::new(None::<Settings>);
     let node_draft = RwSignal::new(None::<NodeChoices>);
+    // The node `node_draft` was filled from, with its choices then: Save sends only the
+    // fields edited since, and only to that node.
+    let node_base = RwSignal::new(None::<(NodeId, NodeChoices)>);
     let fields = RwSignal::new(TextFields::default());
     let busy = RwSignal::new(None::<Mutation>);
     let saving = move || busy.get() == Some(Mutation::Save);
@@ -185,7 +249,25 @@ pub fn SettingsPage() -> impl IntoView {
             .get()
             .then(|| state.node().info.with(NodeChoices::of))
     });
+    // Which node the node fields are for, by id (the first run can change it), and whether
+    // they are shown.
+    let node_fields_for = Memo::new(move |_| NodeFieldsFor {
+        id: state.node().info.with(|info| info.id.clone()),
+        shown: !state.herd(),
+    });
 
+    // Fills the node fields from the selected node.
+    let reset_node = move || {
+        let node = stored_node.get_untracked();
+        let grace = node
+            .as_ref()
+            .map(|node| node.stop_grace_secs.to_string())
+            .unwrap_or_default();
+        fields.update(|fields| fields.stop_grace_secs = grace);
+        let id = state.node_untracked().id();
+        node_base.set(node.clone().map(|node| (id, node)));
+        node_draft.set(node);
+    };
     let reset = move || {
         let loaded = state.settings.get_untracked();
         let node = stored_node.get_untracked();
@@ -194,17 +276,19 @@ pub fn SettingsPage() -> impl IntoView {
             _ => TextFields::default(),
         });
         draft.set(loaded);
-        node_draft.set(node);
+        reset_node();
     };
     // Fill the form when the settings and the node arrive, and again when they change
-    // elsewhere (the first-run flow, another window) while the form is not edited. The data
-    // folder is not a form field, so it does not count as an edit.
+    // elsewhere (the first-run flow, another window) while the form is not edited; fill the
+    // node fields again when another node is picked or they are shown or hidden ([`refill`]).
+    // The data folder is not a form field, so it does not count as an edit.
     Effect::new(
-        move |previous: Option<(Option<Settings>, Option<NodeChoices>)>| {
+        move |previous: Option<(Option<Settings>, Option<NodeChoices>, NodeFieldsFor)>| {
             let loaded = state.settings.get();
             let node = stored_node.get();
+            let node_for = node_fields_for.get();
             let untouched = match &previous {
-                Some((Some(previous), Some(previous_node))) => draft.with_untracked(|draft| {
+                Some((Some(previous), Some(previous_node), _)) => draft.with_untracked(|draft| {
                     node_draft.with_untracked(|node_draft| match (draft, node_draft) {
                         (Some(draft), Some(node_draft)) => !fields.with_untracked(|fields| {
                             draft_differs(previous, previous_node, draft, node_draft, fields)
@@ -214,10 +298,18 @@ pub fn SettingsPage() -> impl IntoView {
                 }),
                 _ => true,
             };
-            if loaded.is_some() && node.is_some() && untouched {
-                reset();
+            if loaded.is_some() && node.is_some() {
+                match refill(
+                    untouched,
+                    previous.as_ref().map(|(_, _, before)| before),
+                    &node_for,
+                ) {
+                    Refill::All => reset(),
+                    Refill::Node => reset_node(),
+                    Refill::Nothing => {}
+                }
             }
-            (loaded, node)
+            (loaded, node, node_for)
         },
     );
 
@@ -281,10 +373,13 @@ pub fn SettingsPage() -> impl IntoView {
             ..node_choices
         };
         let stored = state.settings.get_untracked();
-        let node_update = stored_node
-            .get_untracked()
-            .and_then(|stored_node| edited_node.update(&stored_node));
         let node = state.node_untracked();
+        let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
+        let node_update = stored_node.get_untracked().and_then(|stored_node| {
+            node_base.with_untracked(|base| {
+                node_update_to_send(shown, base.as_ref(), &edited_node, &node.id(), &stored_node)
+            })
+        });
         busy.set(Some(Mutation::Save));
         outcome.clear();
         spawn_local(async move {
@@ -537,6 +632,20 @@ fn data_change_open(state: AppState) -> impl Fn() -> bool + Copy {
     }
 }
 
+/// Shows the free space read at `dir`.
+fn take_free_space(
+    dir_in_use: Memo<Option<String>>,
+    free_in_use: RwSignal<Option<Option<u64>>>,
+    dir: &str,
+    free: Option<u64>,
+) {
+    // Unless the folder changed meanwhile, or the row went away: the task outlives it, and a
+    // second node unmounts it while a read on a slow volume is still out.
+    if dir_in_use.try_with_untracked(|current| current.as_deref() == Some(dir)) == Some(true) {
+        free_in_use.try_set(Some(free));
+    }
+}
+
 /// The node's data folder, with "Change…" (folder picker, then `choose_data_dir`). It is saved
 /// right away, not by the form's Save.
 #[component]
@@ -561,10 +670,7 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         };
         spawn_local(async move {
             let free = api::free_space(dir.clone()).await.ok().flatten();
-            // Unless the folder changed meanwhile.
-            if dir_in_use.with_untracked(|current| current.as_ref() == Some(&dir)) {
-                free_in_use.set(Some(free));
-            }
+            take_free_space(dir_in_use, free_in_use, &dir, free);
         });
     });
 
@@ -907,6 +1013,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_free_space_reading_returning_after_the_row_went_away_is_dropped() {
+        let owner = Owner::new();
+        let (dir_in_use, free_in_use) = owner.with(|| {
+            (
+                Memo::new(|_| Some("/data".to_owned())),
+                RwSignal::new(None::<Option<u64>>),
+            )
+        });
+        // A reading for a folder no longer in use is dropped; one for the folder is shown.
+        take_free_space(dir_in_use, free_in_use, "/old", Some(1));
+        assert_eq!(free_in_use.get_untracked(), None);
+        take_free_space(dir_in_use, free_in_use, "/data", Some(1));
+        assert_eq!(free_in_use.get_untracked(), Some(Some(1)));
+        // A second node unmounts the row, whose Show disposes what it owns, while a read on
+        // a slow volume is still out.
+        owner.cleanup();
+        take_free_space(dir_in_use, free_in_use, "/data", Some(2));
+        assert!(free_in_use.is_disposed());
+    }
+
+    #[test]
     fn stop_grace_must_be_in_range() {
         assert_eq!(parse_stop_grace(" 60 "), Ok(60));
         assert!(parse_stop_grace("4").is_err());
@@ -921,6 +1048,120 @@ mod tests {
             network: Network::Mainnet,
             stop_grace_secs: 60,
         }
+    }
+
+    #[test]
+    fn save_sends_only_the_node_fields_the_user_changed_to_the_node_they_were_for() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let (a, b) = (id("zebrad-mainnet"), id("zebrad-testnet"));
+        let on_a = node();
+        let on_b = NodeChoices {
+            autostart: false,
+            network: Network::Testnet,
+            stop_grace_secs: 120,
+        };
+        let base_a = (a.clone(), on_a.clone());
+        // Several nodes: a theme edited on Settings, then B picked in the sidebar. The hidden
+        // node fields still hold A's choices; Save must not move B to Mainnet.
+        assert_eq!(
+            node_update_to_send(false, Some(&base_a), &on_a, &b, &on_b),
+            None
+        );
+        // Several nodes: A's autostart turned off on its Node settings page while a theme
+        // edit waited here. Save must not turn it back on.
+        let a_without_autostart = NodeChoices {
+            autostart: false,
+            ..on_a.clone()
+        };
+        assert_eq!(
+            node_update_to_send(false, Some(&base_a), &on_a, &a, &a_without_autostart),
+            None
+        );
+        // One node whose network changed elsewhere (the first-run wizard) while a launcher
+        // field was edited here: the network field was not touched, so it is not sent back.
+        let a_on_testnet = NodeChoices {
+            network: Network::Testnet,
+            ..on_a.clone()
+        };
+        assert_eq!(
+            node_update_to_send(true, Some(&base_a), &on_a, &a, &a_on_testnet),
+            None
+        );
+        // One node, the user unticked autostart here: that is sent, and only that.
+        assert_eq!(
+            node_update_to_send(true, Some(&base_a), &a_without_autostart, &a, &on_a),
+            Some(NodeUpdate {
+                autostart: Some(false),
+                ..NodeUpdate::default()
+            })
+        );
+        // An edit made for one node is not sent to another.
+        assert_eq!(
+            node_update_to_send(true, Some(&base_a), &a_without_autostart, &b, &on_b),
+            None
+        );
+        assert_eq!(
+            node_update_to_send(true, None, &a_without_autostart, &a, &on_a),
+            None
+        );
+    }
+
+    #[test]
+    fn the_node_fields_follow_their_node_over_a_pending_launcher_edit() {
+        let id = |text: &str| NodeId::new(text).unwrap();
+        let (a, b) = (id("zebrad-mainnet"), id("zebrad-testnet"));
+        let fields_for = |id: &NodeId, shown| NodeFieldsFor {
+            id: id.clone(),
+            shown,
+        };
+        // An untouched form is filled again whole; an edited one is kept while its node
+        // fields stay with their node.
+        assert_eq!(
+            refill(true, Some(&fields_for(&a, true)), &fields_for(&a, true)),
+            Refill::All
+        );
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, true)), &fields_for(&a, true)),
+            Refill::Nothing
+        );
+        // Two nodes, A picked, Dark chosen and not saved, then B picked: the hidden node
+        // fields take B's values.
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, false)), &fields_for(&b, false)),
+            Refill::Node
+        );
+        // A removed on B's Node settings page: B is the only node and its fields show here.
+        assert_eq!(
+            refill(false, Some(&fields_for(&b, false)), &fields_for(&b, true)),
+            Refill::Node
+        );
+        // The first run changed the one node's id.
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, true)), &fields_for(&b, true)),
+            Refill::Node
+        );
+        // A second node added: the fields leave the page, with an edit they held.
+        assert_eq!(
+            refill(false, Some(&fields_for(&a, true)), &fields_for(&a, false)),
+            Refill::Node
+        );
+        // The fields filled from B, a stop grace typed there is sent to B.
+        let on_b = NodeChoices {
+            autostart: false,
+            network: Network::Testnet,
+            stop_grace_secs: 30,
+        };
+        let edited = NodeChoices {
+            stop_grace_secs: 120,
+            ..on_b.clone()
+        };
+        assert_eq!(
+            node_update_to_send(true, Some(&(b.clone(), on_b.clone())), &edited, &b, &on_b),
+            Some(NodeUpdate {
+                stop_grace_secs: Some(120),
+                ..NodeUpdate::default()
+            })
+        );
     }
 
     #[test]

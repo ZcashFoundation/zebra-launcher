@@ -37,7 +37,7 @@ use tracing::Instrument;
 
 use crate::{
     app_state::{AppState, legacy_cache_dir},
-    bridge, docs, sidecar,
+    bridge, docs, logging, sidecar,
 };
 
 /// How long `apply_config` waits for zebrad to accept a configuration.
@@ -213,8 +213,8 @@ pub async fn read_config(
 }
 
 /// Replaces the node's `zebrad.toml` with a fresh minimal file holding only
-/// the managed keys, keeping the old file as `zebrad.toml.bak`, and returns
-/// the new document ([`launcher_core::registry::RegistryHandle::reset_config`]).
+/// the managed keys, keeping the old file as `zebrad.toml.before-reset`, and
+/// returns the new document ([`launcher_core::registry::RegistryHandle::reset_config`]).
 /// Only while the node is stopped or failed: it holds the same gate as the
 /// data changes, so zebrad cannot start in the middle, and refuses while a
 /// configuration change is being applied.
@@ -242,12 +242,15 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 ///
 /// `token` is the one `read_config` returned. When the node is not running
 /// (stopped, or failed and waiting for the user) the file is saved and the
-/// outcome is `applied`; zebrad reads it on its next start. Otherwise zebrad
-/// is restarted: if it refuses the file as a configuration error, the
-/// previous file is restored, zebrad is started with it, and the outcome is
-/// `rolled_back` with zebrad's message. Any other start failure keeps the
-/// new file (zebrad got past loading it) and shows up in the status.
-/// Rejections leave the file unchanged.
+/// outcome is `applied`; zebrad reads it on its next start. While zebrad is
+/// stopping the save is refused (`busy`). Otherwise zebrad is restarted: if
+/// it refuses the file as a configuration error, the previous file is
+/// restored, zebrad is started with it, and the outcome is `rolled_back` with
+/// zebrad's message. A launcher exit during the restart restores the previous
+/// file too, keeping the new one as `zebrad.toml.abandoned` (error `closed`).
+/// Any other start failure, or a start still under way after the wait, keeps
+/// the new file (zebrad got past loading it): the outcome is `not_started`,
+/// and the status shows the rest. Rejections leave the file unchanged.
 #[tauri::command]
 pub async fn apply_config(
     state: State<'_, AppState>,
@@ -398,7 +401,9 @@ const REPO_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher";
 /// Opens one of a fixed set of locations ([`OpenTarget`]) with the system's
 /// default handler. A `target` outside the set is refused by Tauri before
 /// this runs. The folder of a node's `zebrad.toml`, its data folder and its
-/// metrics page are those of `node`, or of the first node without one.
+/// metrics page are those of `node`, or of the first node without one. The
+/// log folder is the one with `node`'s `zebrad.log`, or the launcher's own
+/// without one.
 #[tauri::command]
 pub fn open_path<R: Runtime>(
     app: AppHandle<R>,
@@ -407,16 +412,22 @@ pub fn open_path<R: Runtime>(
     node: Option<NodeId>,
 ) -> Result<(), String> {
     let opener = app.opener();
-    let node = || match &node {
+    let node_or_first = || match &node {
         Some(id) => state.node(id),
         None => state.first_node(),
     };
     let result = match target {
         OpenTarget::ConfigDir => {
-            opener.open_path(path_arg(node()?.paths.config_dir()), None::<&str>)
+            opener.open_path(path_arg(node_or_first()?.paths.config_dir()), None::<&str>)
         }
-        OpenTarget::DataDir => opener.open_path(path_arg(&node()?.data_dir()), None::<&str>),
-        OpenTarget::LogDir => opener.open_path(path_arg(state.paths.log_dir()), None::<&str>),
+        OpenTarget::DataDir => {
+            opener.open_path(path_arg(&node_or_first()?.data_dir()), None::<&str>)
+        }
+        OpenTarget::LogDir => {
+            let of = node.as_ref().map(|id| state.node(id)).transpose()?;
+            let dir = state.paths.log_folder(of.as_ref().map(|of| &of.paths));
+            opener.open_path(path_arg(dir), None::<&str>)
+        }
         OpenTarget::ReleasesPage => opener.open_url(RELEASES_URL, None::<&str>),
         OpenTarget::Repo => opener.open_url(REPO_URL, None::<&str>),
         // Validated as a loopback http URL when it was saved (`is_loopback_http_url`).
@@ -425,7 +436,7 @@ pub fn open_path<R: Runtime>(
             None => return Err("no Grafana URL is set".into()),
         },
         // The address zebrad logged as opened in this run; cleared when it exits.
-        OpenTarget::MetricsEndpoint => match node()?.supervisor.status().metrics_addr {
+        OpenTarget::MetricsEndpoint => match node_or_first()?.supervisor.status().metrics_addr {
             Some(addr) => opener.open_url(format!("http://{addr}/metrics"), None::<&str>),
             None => return Err("zebrad is not running, so its metrics page is closed".into()),
         },
@@ -616,7 +627,13 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                 },
             )
             .collect();
-        let mut text = diagnostics::bundle(&paths, &settings, &reports, Some(&sidecar));
+        let mut text = diagnostics::bundle(
+            &paths,
+            &settings,
+            &reports,
+            Some(&sidecar),
+            logging::launcher_log_written(),
+        );
         text.push_str(&diagnostics::machine_section(machine.as_ref()));
         text
     })

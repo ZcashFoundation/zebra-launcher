@@ -9,7 +9,7 @@
 //! keep the draft.
 //!
 //! "Reset to managed defaults" (only while zebrad is stopped or failed) replaces the file with
-//! the launcher's minimal one, keeping the old file as `zebrad.toml.bak`.
+//! the launcher's minimal one, keeping the old file as `zebrad.toml.before-reset`.
 
 use std::time::Duration;
 
@@ -20,8 +20,8 @@ use crate::{
     app::AppState,
     components::{config_form_view::ZebradConfigForm, reset_config::ResetConfigButton},
     config_editor::{
-        ConfigEditor, Load, Notice, changed_list, changes_text, fix_text, save_label,
-        saved_message, text_only_note,
+        ConfigEditor, Load, Notice, changed_list, changes_text, fix_text, not_started_message,
+        save_label, saved_message, text_only_note,
     },
     config_view::{
         LineChange, change_summary, highlight_toml, key_line, line_changes, scroll_to_reveal,
@@ -95,6 +95,14 @@ pub fn Configure() -> impl IntoView {
     let notice_view = move || {
         editor.notice.get().and_then(|notice| match notice {
             Notice::Saved { .. } => None,
+            Notice::NotStarted(error) => Some(
+                view! {
+                    <div class="banner banner-warn" role="alert">
+                        {not_started_message(&error)}
+                    </div>
+                }
+                .into_any(),
+            ),
             Notice::RolledBack(error) => Some(
                 view! {
                     <div class="banner banner-error error-panel" role="alert">
@@ -165,7 +173,7 @@ pub fn Configure() -> impl IntoView {
     // draft or rejected text typed into a field, which Discard clears first. A forbidden key
     // the draft drops is not such a draft.
     let reset_blocked = Signal::derive(move || {
-        editor.saving.get()
+        editor.saving()
             || editor.edited.get()
             || editor.has_invalid_edit()
             || editor.load.with(|load| *load == Load::Loading)
@@ -236,7 +244,7 @@ pub fn Configure() -> impl IntoView {
                         type="button"
                         class="cfg-text-toggle"
                         aria-pressed=move || editor.text_mode.get().to_string()
-                        disabled=move || editor.saving.get()
+                        disabled=move || editor.saving()
                         on:click=move |_| editor.set_text_mode(!editor.text_mode.get_untracked())
                     >
                         "Edit as text"
@@ -281,7 +289,7 @@ pub fn Configure() -> impl IntoView {
                         <button
                             type="button"
                             disabled=move || {
-                                editor.saving.get()
+                                editor.saving()
                                     || !(editor.edited.get() || editor.has_invalid_edit())
                             }
                             on:click=move |_| editor.discard()
@@ -295,7 +303,7 @@ pub fn Configure() -> impl IntoView {
                             on:click=move |_| editor.save()
                         >
                             {move || {
-                                if editor.saving.get() {
+                                if editor.saving() {
                                     "Saving…"
                                 } else {
                                     save_label(editor.restarts())
@@ -377,7 +385,7 @@ fn FilePane(editor: ConfigEditor) -> impl IntoView {
                     aria-describedby=move || {
                         editor.parsed.with(Result::is_err).then_some("cfg-text-error")
                     }
-                    disabled=move || editor.saving.get()
+                    disabled=move || editor.saving()
                     prop:value=move || editor.draft.get()
                     on:input=move |event| editor.set_text(event_target_value(&event))
                 ></textarea>

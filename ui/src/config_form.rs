@@ -17,8 +17,9 @@ use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
 };
 
-use toml_edit::{Array, DocumentMut, Item, RawString, Table, Value, value};
+use toml_edit::{Array, DocumentMut, Item, RawString, Table, TableLike, Value, value};
 
+use schema::ALIASES;
 pub use schema::{FIELDS, SECTIONS, SKIPPED_SECTIONS};
 
 /// A config section, in display order.
@@ -122,6 +123,29 @@ pub fn field_named(section: &str, key: &str) -> Option<&'static Field> {
         .find(|field| field.section == section && field.key == key)
 }
 
+/// The field whose old spelling `key` is: a key zebrad still reads under that name
+/// ([`ALIASES`]).
+fn field_aliased(section: &str, key: &str) -> Option<&'static Field> {
+    ALIASES
+        .iter()
+        .find(|(aliased, old, _)| *aliased == section && *old == key)
+        .and_then(|(section, _, current)| field_named(section, current))
+}
+
+/// The key `field` is set under in its section's `table`: its name, or an old spelling zebrad
+/// still reads when only that one is there; its name when neither is.
+fn key_in(table: &dyn TableLike, field: &Field) -> &'static str {
+    if table.contains_key(field.key) {
+        return field.key;
+    }
+    ALIASES
+        .iter()
+        .filter(|(section, _, current)| *section == field.section && *current == field.key)
+        .map(|(_, old, _)| *old)
+        .find(|old| table.contains_key(old))
+        .unwrap_or(field.key)
+}
+
 /// The fields of one section, in display order.
 pub fn fields_of(section: &str) -> impl Iterator<Item = &'static Field> {
     FIELDS.iter().filter(move |field| field.section == section)
@@ -185,7 +209,9 @@ pub struct ParsedConfig {
 /// Reads the form values out of a `zebrad.toml`. Fails only when the text is not TOML.
 ///
 /// Every key one level inside a top-level table is looked up in the schema; a nested table
-/// counts as one key. Top-level entries that are not tables are ignored.
+/// counts as one key. A key under an old spelling zebrad still reads is its field's, unless the
+/// file also sets the current spelling, which zebrad refuses: it is unknown then. Top-level
+/// entries that are not tables are ignored.
 pub fn parse_config(text: &str) -> Result<ParsedConfig, String> {
     let doc = parse_document(text)?;
     let mut parsed = ParsedConfig::default();
@@ -198,7 +224,10 @@ pub fn parse_config(text: &str) -> Result<ParsedConfig, String> {
         };
         for (key, item) in table.iter() {
             let path = format!("{section}.{key}");
-            match field_named(section, key) {
+            let field = field_named(section, key).or_else(|| {
+                field_aliased(section, key).filter(|field| key_in(table, field) == key)
+            });
+            match field {
                 None => parsed.unknown.push(path),
                 Some(field) => match item_text(field.kind, item) {
                     Some(text) => parsed.form.set(field.id(), Some(text)),
@@ -444,10 +473,11 @@ fn is_host_name(host: &str) -> bool {
 /// differs from the file's fails [`validate`].
 ///
 /// Only [`Control::User`] fields are written; managed and forced fields, unknown keys and
-/// values of an unexpected type are left as they are. A value equal to the one in the file is
-/// not rewritten (nor checked), so rendering a [`parse_config`] result gives back the original
-/// text. A section emptied by a removal is dropped too, unless a comment is attached to its
-/// header.
+/// values of an unexpected type are left as they are. A value set under an old spelling zebrad
+/// still reads is changed or removed under that spelling, so the file never holds both, which
+/// zebrad refuses. A value equal to the one in the file is not rewritten (nor checked), so
+/// rendering a [`parse_config`] result gives back the original text. A section emptied by a
+/// removal is dropped too, unless a comment is attached to its header.
 pub fn render_config(original: &str, form: &FormState) -> Result<String, String> {
     let mut doc = parse_document(original)?;
     for field in FIELDS {
@@ -456,7 +486,7 @@ pub fn render_config(original: &str, form: &FormState) -> Result<String, String>
             // A key zebrad.toml must not carry, whatever its value: dropped so the launcher
             // accepts the file.
             Control::Forbidden { .. } => {
-                remove_key(&mut doc, field);
+                remove_key(&mut doc, field.section, field.key);
                 continue;
             }
             Control::Managed { .. } | Control::Forced { .. } => continue,
@@ -470,7 +500,8 @@ pub fn render_config(original: &str, form: &FormState) -> Result<String, String>
             None => remove_value(&mut doc, field),
         }
     }
-    Ok(restore_line_endings(original, doc.to_string()))
+    let rendered = restore_line_endings(original, doc.to_string());
+    Ok(restore_byte_order_mark(original, rendered))
 }
 
 /// Keeps the file's line endings: `toml_edit` writes `\n`, so a file that uses `\r\n` (common
@@ -478,6 +509,17 @@ pub fn render_config(original: &str, form: &FormState) -> Result<String, String>
 fn restore_line_endings(original: &str, rendered: String) -> String {
     if original.contains("\r\n") {
         rendered.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        rendered
+    }
+}
+
+/// Keeps a byte order mark some Windows editors write: the TOML parser skips it and `toml_edit`
+/// does not write it back, so without it a file nobody changed would always look unsaved.
+fn restore_byte_order_mark(original: &str, rendered: String) -> String {
+    const BOM: char = '\u{feff}';
+    if original.starts_with(BOM) && !rendered.starts_with(BOM) {
+        format!("{BOM}{rendered}")
     } else {
         rendered
     }
@@ -494,7 +536,8 @@ fn set_value(doc: &mut DocumentMut, field: &Field, text: &str) -> Result<(), Str
         .get_mut(field.section)
         .and_then(Item::as_table_like_mut)
         .ok_or_else(|| format!("`{}` in zebrad.toml is not a table.", field.section))?;
-    let existing = table.get(field.key);
+    let key = key_in(&*table, field);
+    let existing = table.get(key);
     let unchanged = existing
         .and_then(|item| item_text(field.kind, item))
         .is_some_and(|current| normalize(field.kind, &current) == text);
@@ -505,15 +548,18 @@ fn set_value(doc: &mut DocumentMut, field: &Field, text: &str) -> Result<(), Str
     // hand-edited file can carry one the form rejects, and that must not block the other
     // fields. Only a new value is checked.
     validate(field, text).map_err(|message| format!("{}: {message}", field.path()))?;
-    // Keep the spacing and any comment after the old value.
-    let decor = existing
-        .and_then(Item::as_value)
-        .map(|old| old.decor().clone());
     let mut item = typed_item(field.kind, text)?;
-    if let (Some(decor), Some(new)) = (decor, item.as_value_mut()) {
-        *new.decor_mut() = decor;
+    // An old value is replaced in place, keeping the spacing and any comment after it: an
+    // `insert` would also reset the key's own formatting, which holds the comment lines,
+    // blank lines and indentation above it.
+    if let Some(old) = table.get_mut(key).and_then(Item::as_value_mut)
+        && let Some(new) = item.as_value_mut()
+    {
+        *new.decor_mut() = old.decor().clone();
+        std::mem::swap(old, new);
+        return Ok(());
     }
-    table.insert(field.key, item);
+    table.insert(key, item);
     Ok(())
 }
 
@@ -525,29 +571,34 @@ fn remove_value(doc: &mut DocumentMut, field: &Field) {
         .as_table()
         .get(field.section)
         .and_then(Item::as_table_like)
-        .and_then(|table| table.get(field.key))
-        .is_some_and(|item| item_text(field.kind, item).is_some());
-    if readable {
-        remove_key(doc, field);
+        .and_then(|table| {
+            let key = key_in(table, field);
+            table
+                .get(key)
+                .filter(|item| item_text(field.kind, item).is_some())
+                .map(|_| key)
+        });
+    if let Some(key) = readable {
+        remove_key(doc, field.section, key);
     }
 }
 
 /// Removes a key whatever its value and, when that empties a section with no comment on its
 /// header, the section.
-fn remove_key(doc: &mut DocumentMut, field: &Field) {
+fn remove_key(doc: &mut DocumentMut, section: &str, key: &str) {
     let root = doc.as_table_mut();
-    let Some(item) = root.get_mut(field.section) else {
+    let Some(item) = root.get_mut(section) else {
         return;
     };
     let Some(table) = item.as_table_like_mut() else {
         return;
     };
-    if table.remove(field.key).is_none() {
+    if table.remove(key).is_none() {
         return;
     }
     let emptied = table.is_empty();
     if emptied && !has_comment(item) {
-        remove_section(root, field.section);
+        remove_section(root, section);
     }
 }
 
@@ -583,13 +634,15 @@ fn remove_section(root: &mut Table, section: &str) {
     }
 }
 
-/// True when a comment is attached to a table's header.
+/// True when a comment is attached to a table's header: on the lines above it (the decor's
+/// prefix) or after it on the header line (its suffix).
 fn has_comment(item: &Item) -> bool {
     item.as_table().is_some_and(|table| {
-        table
-            .decor()
-            .prefix()
-            .is_some_and(|prefix| prefix.as_str().is_none_or(|prefix| prefix.contains('#')))
+        let decor = table.decor();
+        [decor.prefix(), decor.suffix()]
+            .into_iter()
+            .flatten()
+            .any(|raw| raw.as_str().is_none_or(|text| text.contains('#')))
     })
 }
 
@@ -634,10 +687,27 @@ pub fn matches_filter(field: &Field, needle: &str) -> bool {
         || field.path().to_lowercase().contains(&needle)
 }
 
+/// A field's default in a file whose values are `values`: the schema's (`zebrad generate`
+/// writes Mainnet's), except the listen address on Testnet, where zebrad adds port 18233 to the
+/// default address. Zeal leaves the key out of a node on its network's default port.
+pub fn default_in(field: &Field, values: &FormState) -> Option<&'static str> {
+    if field.id() == ("network", "listen_addr")
+        && values.get(("network", "network")) == Some("Testnet")
+    {
+        return Some("[::]:18233");
+    }
+    field.default
+}
+
 /// The default as shown next to a field: the value (list entries separated by commas), or
 /// "not set".
 pub fn display_default(field: &Field) -> String {
-    match (field.default, field.kind) {
+    display_default_value(field.kind, field.default)
+}
+
+/// [`display_default`] for a field of `kind` whose default is `default`.
+pub fn display_default_value(kind: Kind, default: Option<&str>) -> String {
+    match (default, kind) {
         (None, _) => "not set".to_owned(),
         (Some(default), Kind::StringList) => default.lines().collect::<Vec<_>>().join(", "),
         (Some(default), _) => default.to_owned(),
@@ -873,6 +943,21 @@ mod tests {
             listeners(false),
             BTreeSet::from([("network", "listen_addr"), ("network", "external_addr")])
         );
+    }
+
+    #[test]
+    fn aliases_name_user_fields_under_another_key() {
+        for (section, old, current) in ALIASES {
+            let field = field_aliased(section, old)
+                .unwrap_or_else(|| panic!("{section}.{current} is not in the schema"));
+            assert_eq!(field.id(), (*section, *current));
+            assert_eq!(field.control, Control::User, "{section}.{current}");
+            assert!(
+                field_named(section, old).is_none(),
+                "{section}.{old} is a field"
+            );
+        }
+        assert_eq!(ALIASES.len(), 3);
     }
 
     #[test]
@@ -1274,6 +1359,19 @@ enabled = false
     }
 
     #[test]
+    fn a_file_with_a_byte_order_mark_keeps_it() {
+        let bom = format!("\u{feff}{FIXTURE}");
+        let parsed = parse_config(&bom).expect("parses");
+        assert_eq!(render_config(&bom, &parsed.form).expect("renders"), bom);
+        let mut form = parsed.form;
+        form.set(("sync", "download_concurrency_limit"), Some("60".into()));
+        let rendered = render_config(&bom, &form).expect("renders");
+        assert!(rendered.starts_with('\u{feff}'));
+        assert!(rendered.contains("download_concurrency_limit = 60\n"));
+        assert_eq!(rendered.matches('\u{feff}').count(), 1);
+    }
+
+    #[test]
     fn round_trip_of_the_fixture_is_identical() {
         let form = parse_config(FIXTURE).expect("parses").form;
         assert_eq!(render_config(FIXTURE, &form).expect("renders"), FIXTURE);
@@ -1353,6 +1451,23 @@ enabled = false
     }
 
     #[test]
+    fn an_emptied_section_with_a_comment_on_its_header_line_is_kept() {
+        let original = "[sync] # tuned for my slow link\ndownload_concurrency_limit = 10\n";
+        assert_eq!(
+            render_config(original, &FormState::default()).expect("renders"),
+            "[sync] # tuned for my slow link\n"
+        );
+
+        let original = "[sync] # note\nparallel_cpu_threads = 4\n\n[mempool]\ntx_cost_limit = 1\n";
+        let mut form = parse_config(original).expect("parses").form;
+        form.set(("sync", "parallel_cpu_threads"), None);
+        assert_eq!(
+            render_config(original, &form).expect("renders"),
+            "[sync] # note\n\n[mempool]\ntx_cost_limit = 1\n"
+        );
+    }
+
+    #[test]
     fn comments_and_unknown_keys_survive_a_change() {
         let original = "\
 # header comment
@@ -1384,6 +1499,28 @@ peerset_initial_target_size = 40
 [zcashd_compat]
 enabled = false
 "
+        );
+    }
+
+    #[test]
+    fn a_changed_key_keeps_the_comments_and_spacing_above_it() {
+        let original =
+            "[mempool]\n# raised for my exchange node\n\n  tx_cost_limit = 100000000 # note\n";
+        let mut form = parse_config(original).expect("parses").form;
+        form.set(("mempool", "tx_cost_limit"), Some("120000000".to_owned()));
+        assert_eq!(
+            render_config(original, &form).expect("renders"),
+            "[mempool]\n# raised for my exchange node\n\n  tx_cost_limit = 120000000 # note\n"
+        );
+
+        let original = "[sync]\nparallel_cpu_threads = 4\n\n# fewer for my slow link\n\
+                        download_concurrency_limit = 10\n";
+        let mut form = parse_config(original).expect("parses").form;
+        form.set(("sync", "download_concurrency_limit"), Some("8".to_owned()));
+        assert_eq!(
+            render_config(original, &form).expect("renders"),
+            "[sync]\nparallel_cpu_threads = 4\n\n# fewer for my slow link\n\
+             download_concurrency_limit = 8\n"
         );
     }
 
@@ -1527,6 +1664,78 @@ enabled = false
         );
     }
 
+    /// zebrad still reads these keys under an old spelling (a serde alias), as a file pasted from
+    /// an older zebrad has them. The form shows that value, not the default, and a change or a
+    /// reset edits that key: writing the current spelling next to it would make zebrad refuse
+    /// the file with a duplicate-field error.
+    #[test]
+    fn a_key_under_its_old_spelling_is_read_and_edited_in_place() {
+        // (section, old key, current key, value in the file, as the form shows it, a new value
+        // as typed and as written)
+        let cases = [
+            (
+                "sync",
+                "max_concurrent_block_requests",
+                "download_concurrency_limit",
+                "100",
+                "100",
+                "80",
+                "80",
+            ),
+            (
+                "sync",
+                "lookahead_limit",
+                "checkpoint_verify_concurrency_limit",
+                "1200",
+                "1200",
+                "900",
+                "900",
+            ),
+            (
+                "network",
+                "new_peer_interval",
+                "crawl_new_peer_interval",
+                "\"2m\"",
+                "2m",
+                "3m",
+                "\"3m\"",
+            ),
+        ];
+        for (section, old, current, in_file, shown, typed, written) in cases {
+            let id = (section, current);
+            let original = format!("# mine\n[{section}]\n{old} = {in_file} # tuned\n");
+            let parsed = parse_config(&original).expect("parses");
+            assert_eq!(parsed.form.get(id), Some(shown), "{section}.{old}");
+            assert!(parsed.unknown.is_empty(), "{:?}", parsed.unknown);
+            assert_eq!(
+                render_config(&original, &parsed.form).expect("renders"),
+                original
+            );
+
+            let mut form = parsed.form.clone();
+            form.set(id, Some(typed.to_owned()));
+            assert_eq!(
+                render_config(&original, &form).expect("renders"),
+                format!("# mine\n[{section}]\n{old} = {written} # tuned\n"),
+                "{section}.{old}"
+            );
+
+            form.set(id, None);
+            assert_eq!(
+                render_config(&original, &form).expect("renders"),
+                format!("# mine\n[{section}]\n"),
+                "{section}.{old}"
+            );
+
+            // Both spellings: zebrad refuses the file whatever the form does, so the current
+            // one is shown and the old one is kept as written.
+            let both = format!("[{section}]\n{current} = {written}\n{old} = {in_file}\n");
+            let parsed = parse_config(&both).expect("parses");
+            assert_eq!(parsed.form.get(id), Some(typed));
+            assert_eq!(parsed.unknown, [format!("{section}.{old}")]);
+        }
+    }
+
     #[test]
     fn invalid_values_fail_with_their_path() {
         let form = form_with(("rpc", "indexer_listen_addr"), "0.0.0.0:8230");
@@ -1589,6 +1798,25 @@ enabled = false
         assert!(matches_filter(field, "LOOPBACK"));
         assert!(matches_filter(field, "  "));
         assert!(!matches_filter(field, "mempool"));
+    }
+
+    /// zebrad adds the network's port to a listen address without one, and Zeal leaves the
+    /// key out of a node on its network's default port: a Testnet node listens on 18233.
+    #[test]
+    fn the_listen_addresss_default_has_the_networks_port() {
+        let listen = get(("network", "listen_addr"));
+        let testnet = parse_config("[network]\nnetwork = \"Testnet\"\n")
+            .expect("parses")
+            .form;
+        assert_eq!(default_in(listen, &testnet), Some("[::]:18233"));
+        let mainnet = parse_config("[network]\nnetwork = \"Mainnet\"\n")
+            .expect("parses")
+            .form;
+        assert_eq!(default_in(listen, &mainnet), Some("[::]:8233"));
+        assert_eq!(default_in(listen, &FormState::default()), Some("[::]:8233"));
+        // Other fields keep the schema's default.
+        let threads = get(("sync", "parallel_cpu_threads"));
+        assert_eq!(default_in(threads, &testnet), threads.default);
     }
 
     #[test]

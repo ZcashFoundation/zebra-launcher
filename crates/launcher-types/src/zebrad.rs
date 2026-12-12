@@ -222,7 +222,9 @@ fn prerelease_cmp(left: &str, right: &str) -> Ordering {
     }
 }
 
-fn semver_newer(candidate: &str, current: &str) -> Option<bool> {
+/// Whether `candidate` is a newer SemVer version than `current` (build metadata ignored, a
+/// leading `v` accepted); `None` when either does not parse.
+pub fn semver_newer(candidate: &str, current: &str) -> Option<bool> {
     let candidate = parse_semver(candidate)?;
     let current = parse_semver(current)?;
     for (candidate, current) in candidate.core.iter().zip(current.core.iter()) {

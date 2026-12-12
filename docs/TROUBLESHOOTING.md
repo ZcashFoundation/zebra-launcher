@@ -3,7 +3,8 @@
 Start with **Settings → Copy diagnostics**: it copies the launcher and bundled zebrad
 versions, the OS, the settings, the last 200 lines of the launcher log and, for every node,
 its channel, resolved sidecar, status, managed `zebrad.toml` and the last 200 lines of its
-zebrad log to the clipboard, ready to paste into an issue.
+zebrad log to the clipboard, ready to paste into an issue. A log that was just rotated, or
+a launcher log that a new day just started, is continued from the file before it.
 It never includes the RPC cookie, and credentials in the Grafana URL are redacted. If the
 clipboard cannot be written, the text is shown below the button to copy by hand.
 
@@ -69,7 +70,8 @@ If it is the launcher's own zebrad from an earlier run (the launcher crashed or 
 killed), the launcher finds it through its pid file at the next start and shows a banner
 instead of starting a second one: "A zebrad from an earlier launcher run is still running
 (pid …), so the launcher cannot start its own." Its **Stop it and start** button
-terminates that zebrad and starts a fresh one; or wait for it to exit by itself.
+terminates that zebrad and starts a fresh one; or wait for it to exit by itself, or end
+it yourself: the banner goes away within a second of it exiting.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
 again once the node is stopped, so the removal never leaves it running unseen.
 
@@ -155,12 +157,19 @@ banner at the top offers **Install** when a new launcher is available; in Auto m
 update is downloaded in the background and, once the halt is under 14 days away or zebrad
 has halted, installed after a 60 s countdown that **Cancel** stops. The halt card itself
 has **Check for updates**. The `.deb` cannot update itself and shows **Open releases
-page** instead.
+page** instead, and so does a launcher in a folder it cannot write: an app run straight
+from its disk image (copy it to Applications first) or an AppImage in a folder such as
+`/opt`.
 
 ## Config change rolled back
 
 If zebrad rejects an edited config, the launcher restores the previous file, restarts
 zebrad, and shows zebrad's error. Fix the key named in the error and save again.
+
+If you quit Zeal while a save restarted zebrad, Zeal restores the previous file before it
+exits; if Zeal was killed or the computer shut down then, the next launch restores it.
+Either way the edit is kept as `zebrad.toml.abandoned` next to the node's `zebrad.toml`,
+whose path the Configure page shows; copy what you need from it into Configure.
 
 ## Observability stack (Prometheus and Grafana)
 

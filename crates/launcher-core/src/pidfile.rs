@@ -8,7 +8,9 @@
 //! anything.
 //!
 //! The executable check is best effort ([`process::executable_of`]): where
-//! the platform cannot tell, the entry is trusted as before.
+//! the platform cannot tell, the entry is trusted as before. On Linux it can
+//! always tell for a zebrad the launcher started, so a live process it cannot
+//! read (another user's, a kernel thread) is not the recorded zebrad.
 
 use std::{
     fs, io,
@@ -55,7 +57,8 @@ pub fn remove(path: &Path) -> io::Result<()> {
 ///
 /// Returns `None` when there is no file, the file is malformed, the process
 /// has exited, or the pid now belongs to a process running a different
-/// executable than the recorded binary. Such an entry is removed.
+/// executable than the recorded binary or to a zebrad this launcher runs for
+/// a node ([`process::launched_here`]). Such an entry is removed.
 pub fn check(path: &Path) -> io::Result<Option<StaleProcess>> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
@@ -71,9 +74,11 @@ pub fn check(path: &Path) -> io::Result<Option<StaleProcess>> {
             binary: PathBuf::from(lines.next().unwrap_or_default().trim()),
         });
     match parsed {
-        // pid 0 and our own pid never name a zebrad left behind.
+        // pid 0, our own pid and the zebrads we run never name a zebrad left
+        // behind.
         Some(stale)
             if !is_own_or_group(stale.pid)
+                && !process::launched_here(stale.pid)
                 && is_alive(stale.pid)
                 && runs_binary(stale.pid, &stale.binary) =>
         {
@@ -86,10 +91,22 @@ pub fn check(path: &Path) -> io::Result<Option<StaleProcess>> {
     }
 }
 
-/// Whether the live process `pid` runs `binary`. True when the executable of
-/// `pid` cannot be determined, so the check only ever rules a process out.
+/// Whether the live process `pid` runs `binary`. When the executable of `pid`
+/// cannot be determined: false where every zebrad's can be
+/// ([`process::READS_EVERY_ZEBRAD_EXECUTABLE`], Linux), as the process is
+/// then another user's, a kernel thread or one that hides itself, which the
+/// launcher could not stop either; true elsewhere, so the check only ever
+/// rules a process out there.
 fn runs_binary(pid: u32, binary: &Path) -> bool {
     let Some(live) = process::executable_of(pid) else {
+        if process::READS_EVERY_ZEBRAD_EXECUTABLE {
+            tracing::info!(
+                pid,
+                recorded = %binary.display(),
+                "the recorded zebrad pid now belongs to a process this user cannot inspect"
+            );
+            return false;
+        }
         return true;
     };
     let matches = same_file_path(&live, binary);
@@ -204,6 +221,47 @@ mod tests {
         assert!(still_alive, "the process itself is alive");
         assert_eq!(found.expect("read"), None);
         assert!(!path.exists(), "the mismatched entry is removed");
+    }
+
+    /// The uid this test runs as: the owner of `/proc/self`.
+    #[cfg(target_os = "linux")]
+    fn own_uid() -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata("/proc/self")
+            .expect("/proc/self exists on Linux")
+            .uid()
+    }
+
+    /// A pid file left behind across a reboot can name a pid that now
+    /// belongs to another user's process (init, a system daemon) or a kernel
+    /// thread: alive, but neither readable nor stoppable by this user, so it
+    /// can never be a zebrad this user's launcher started.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn another_users_process_is_not_stale() {
+        use std::os::unix::fs::MetadataExt;
+        let ours = own_uid();
+        if ours == 0 {
+            eprintln!("skipped: root can read and signal every process");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zebrad.pid");
+        // init, then kthreadd (a kernel thread), where /proc shows them.
+        let foreign: Vec<u32> = [1, 2]
+            .into_iter()
+            .filter(|pid| fs::metadata(format!("/proc/{pid}")).is_ok_and(|meta| meta.uid() != ours))
+            .collect();
+        if foreign.is_empty() {
+            eprintln!("skipped: no process of another user is visible");
+            return;
+        }
+        for pid in foreign {
+            assert!(is_alive(pid), "pid {pid} is alive");
+            write(&path, pid, Path::new("/opt/zebrad")).expect("write");
+            assert_eq!(check(&path).expect("read"), None, "pid {pid}");
+            assert!(!path.exists(), "the entry for pid {pid} is removed");
+        }
     }
 
     #[test]

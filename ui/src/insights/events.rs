@@ -10,9 +10,14 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{ApplyOutcome, ExitClass, ExitInfo, Phase, Status, UpdateInfo, UpdateState};
+use launcher_types::{
+    ApplyError, ApplyOutcome, ExitClass, ExitInfo, Phase, Status, UpdateInfo, UpdateState,
+};
 
-use crate::format::{exit_class_text, exit_code_words, rough_duration};
+use crate::{
+    format::{exit_class_text, exit_code_words, rough_duration},
+    update_text::update_failure_title,
+};
 
 use super::{EventKind, Problem, ProblemLevel, RunEvent, Tone, fields::message_text};
 
@@ -422,10 +427,10 @@ pub fn update_events(
             format!("Installing launcher {version}"),
             Tone::Neutral,
         )),
-        UpdateState::Error { message, at } => events.push(event(
+        UpdateState::Error { step, message, at } => events.push(event(
             *at,
             EventKind::Update,
-            format!("Launcher update failed: {message}"),
+            format!("{}: {message}", update_failure_title(*step)),
             Tone::Warning,
         )),
     }
@@ -445,7 +450,8 @@ pub fn config_replaced_event(now: SystemTime) -> RunEvent {
 /// The outcome of a save on the Configure page.
 pub fn config_outcome_event(outcome: &ApplyOutcome, now: SystemTime) -> RunEvent {
     match outcome {
-        ApplyOutcome::Applied => event(
+        // The file is kept either way; a zebrad that did not start has its own events.
+        ApplyOutcome::Applied { .. } | ApplyOutcome::NotStarted { .. } => event(
             now,
             EventKind::ConfigApplied,
             "Configuration applied",
@@ -458,6 +464,17 @@ pub fn config_outcome_event(outcome: &ApplyOutcome, now: SystemTime) -> RunEvent
             Tone::Warning,
         ),
     }
+}
+
+/// A save on the Configure page that failed while the page showed another node, so it did not
+/// show why: `Configuration change failed: <the launcher's message>`.
+pub fn config_failure_event(error: &ApplyError, now: SystemTime) -> RunEvent {
+    event(
+        now,
+        EventKind::ConfigFailed,
+        format!("Configuration change failed: {}", error.message),
+        Tone::Warning,
+    )
 }
 
 /// A problem's first appearance in the current run as a timeline row:
@@ -476,8 +493,8 @@ pub fn problem_event(problem: &Problem) -> RunEvent {
         text.push('…');
     }
     let mut text = format!("{}: {}", problem.level.label(), text.trim());
-    if problem.count > 1 {
-        text.push_str(&format!(" ×{}", problem.count));
+    if problem.run_count > 1 {
+        text.push_str(&format!(" ×{}", problem.run_count));
     }
     let tone = match problem.level {
         ProblemLevel::Warn => Tone::Warning,
@@ -571,7 +588,7 @@ fn sequence_rank(kind: EventKind) -> u8 {
         EventKind::Restarting => 2,
         EventKind::Started => 3,
         EventKind::Milestone => 4,
-        EventKind::ConfigApplied | EventKind::ConfigRolledBack => 5,
+        EventKind::ConfigApplied | EventKind::ConfigRolledBack | EventKind::ConfigFailed => 5,
         EventKind::Update => 6,
         EventKind::StopRequested => 7,
         EventKind::Problem => 8,
@@ -582,7 +599,7 @@ fn sequence_rank(kind: EventKind) -> u8 {
 mod tests {
     use std::time::UNIX_EPOCH;
 
-    use launcher_types::{StaleProcessInfo, UpdateMode};
+    use launcher_types::{ApplyErrorKind, StaleProcessInfo, UpdateMode, UpdateStep};
 
     use super::*;
 
@@ -1015,6 +1032,7 @@ mod tests {
         assert_eq!(events[0].text, "Installing launcher 0.2.0");
         let failed = info(
             UpdateState::Error {
+                step: UpdateStep::Check,
                 message: "could not fetch latest.json".into(),
                 at: at(95),
             },
@@ -1023,10 +1041,20 @@ mod tests {
         let events = update_events(Some(&info(UpdateState::Checking, "0.1.0")), &failed, now);
         assert_eq!(
             events[0].text,
-            "Launcher update failed: could not fetch latest.json"
+            "Launcher update check failed: could not fetch latest.json"
         );
         assert_eq!(events[0].tone, Tone::Warning);
         assert_eq!(events[0].at, at(95));
+        let failed = info(
+            UpdateState::Error {
+                step: UpdateStep::Download,
+                message: "connection reset".into(),
+                at: at(95),
+            },
+            "0.1.0",
+        );
+        let events = update_events(Some(&downloading(100)), &failed, now);
+        assert_eq!(events[0].text, "Launcher update failed: connection reset");
         // The new version running: the update landed.
         let events = update_events(Some(&installing), &info(UpdateState::Idle, "0.2.0"), now);
         assert_eq!(events.len(), 1);
@@ -1048,9 +1076,16 @@ mod tests {
         let replaced = config_replaced_event(now);
         assert_eq!(replaced.kind, EventKind::ConfigApplied);
         assert_eq!(replaced.text, "Configuration replaced");
-        let applied = config_outcome_event(&ApplyOutcome::Applied, now);
-        assert_eq!(applied.kind, EventKind::ConfigApplied);
-        assert_eq!(applied.text, "Configuration applied");
+        for outcome in [
+            ApplyOutcome::Applied { restarted: true },
+            ApplyOutcome::NotStarted {
+                error: "zebrad is still starting".into(),
+            },
+        ] {
+            let applied = config_outcome_event(&outcome, now);
+            assert_eq!(applied.kind, EventKind::ConfigApplied);
+            assert_eq!(applied.text, "Configuration applied");
+        }
         let rolled_back = config_outcome_event(
             &ApplyOutcome::RolledBack {
                 error: "bad key".into(),
@@ -1063,13 +1098,27 @@ mod tests {
             "Configuration rolled back: zebrad rejected it"
         );
         assert_eq!(rolled_back.tone, Tone::Warning);
+        let failed = config_failure_event(
+            &ApplyError {
+                kind: ApplyErrorKind::Io,
+                message: "zebrad refused the new configuration (bad key), and the previous one could not be restored: disk full".into(),
+            },
+            now,
+        );
+        assert_eq!(failed.kind, EventKind::ConfigFailed);
+        assert_eq!(
+            failed.text,
+            "Configuration change failed: zebrad refused the new configuration (bad key), and the previous one could not be restored: disk full"
+        );
+        assert_eq!(failed.tone, Tone::Warning);
 
         let problem = Problem {
             level: ProblemLevel::Error,
             target: Some("zebrad::components::sync".into()),
             pattern: "block download failed hash=_".into(),
             sample: "block download failed hash=block::Hash(\"abc\")".into(),
-            count: 3,
+            count: 7,
+            run_count: 3,
             first: at(20),
             run_first: at(50),
             last: at(90),
@@ -1100,6 +1149,7 @@ mod tests {
             level: ProblemLevel::Stderr,
             sample: "thread 'main' panicked at x.rs:1:1:".into(),
             count: 1,
+            run_count: 1,
             ..problem.clone()
         };
         assert_eq!(
@@ -1110,6 +1160,7 @@ mod tests {
             level: ProblemLevel::Warn,
             sample: format!("{} tail=1", "w".repeat(150)),
             count: 1,
+            run_count: 1,
             ..problem
         };
         let event = problem_event(&warn);

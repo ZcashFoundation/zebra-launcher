@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeStats, Phase, RecoveryAction,
-    StaleProcessInfo, Status, UpdateInfo, UpdateState, eos_within,
+    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateState, eos_within,
 };
 pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
 pub use resources::{ResourceInput, machine_history, memory_carrier};
@@ -179,17 +179,39 @@ pub struct HealthInput<'a> {
     /// What the node's processes and the computer use.
     pub resources: ResourceInput<'a>,
     pub now: SystemTime,
-    /// When the current phase (or the current rule) began, for "for N min".
+    /// When the current phase began, for "for N min" and "stop requested N s ago".
     pub phase_since: SystemTime,
+}
+
+/// Whether the post-update `failure` is the verdict of `input`'s node. An update that did not
+/// complete concerns every node. A node that did not come back concerns only itself, until it
+/// runs with RPC and its channel's zebrad, which is what the post-update check waited for.
+fn update_failure_applies(failure: &UpdateHealthFailure, input: &HealthInput<'_>) -> bool {
+    let info = input.resources.info;
+    let Some(node) = &failure.node else {
+        return true;
+    };
+    if *node != info.id {
+        return false;
+    }
+    let back = input.status.phase == Phase::Running
+        && input.status.rpc_addr.is_some()
+        && input.stats.is_some_and(|stats| {
+            info.program
+                .channel()
+                .version_matches(&stats.zebrad_version)
+        });
+    !back
 }
 
 /// The verdict for `input`: the first rule that matches, in the specification's order.
 pub fn health_verdict(input: &HealthInput<'_>) -> Verdict {
     let facts = Facts::new(input);
-    // 1: the launcher itself did not come back healthy from an update.
+    // 1: the launcher itself, or this node, did not come back healthy from an update.
     if let Some(failure) = input
         .update
         .and_then(|update| update.health_failure.as_ref())
+        .filter(|failure| update_failure_applies(failure, input))
     {
         let actions = failure
             .recovery
@@ -825,8 +847,12 @@ impl<'a> Facts<'a> {
             })
             .collect();
         let newest = recent.first()?;
-        // Lines, not distinct patterns: the count the Recent problems rows show as ×N.
-        let total: u64 = recent.iter().map(|problem| u64::from(problem.count)).sum();
+        // Lines, not distinct patterns, of this run only: the count the This run rows show
+        // as ×N. A pattern's lines of an earlier run are the session's, not this run's.
+        let total: u64 = recent
+            .iter()
+            .map(|problem| u64::from(problem.run_count))
+            .sum();
         let headline = match total {
             1 => "1 error in the log".to_owned(),
             n => format!("{n} errors in the log"),
@@ -840,10 +866,11 @@ impl<'a> Facts<'a> {
         ))
     }
 
-    // Rule 15.
+    // Rule 15. Only a crash: the supervisor never retries the other classes, so a run after
+    // one of them was started by the user (or by Configure's rollback), not restarted.
     fn restarted_after_crash(&self) -> Option<Verdict> {
         let exit = self.status().last_exit.as_ref()?;
-        if exit.requested || exit.class == ExitClass::Clean || self.started_at()? <= exit.at {
+        if exit.requested || exit.class != ExitClass::Crash || self.started_at()? <= exit.at {
             return None;
         }
         if self.now().duration_since(exit.at).ok()? > RECENT_CRASH {
@@ -1254,8 +1281,8 @@ mod tests {
 
     use launcher_types::{
         EosInfo, ExitInfo, LogLevel, LogLine, LogStream, MachineResources, MetricFamily,
-        MetricKind, MetricSample, NodeInfo, NodeResources, Platform, ProcessUsage,
-        UpdateHealthFailure, UpdateMode,
+        MetricKind, MetricSample, NodeInfo, NodeResources, Platform, ProcessUsage, UpdateMode,
+        ZebradChannel,
     };
 
     use super::*;
@@ -1693,6 +1720,8 @@ mod tests {
                     RecoveryAction::OpenReleasesPage,
                 ],
                 releases_url: "https://example.test/releases".into(),
+                // The launcher's own failure: every node's verdict.
+                node: None,
             }),
             ..update(UpdateState::Idle)
         });
@@ -1709,6 +1738,74 @@ mod tests {
             ]
         );
         assert_eq!(verdict.title(), "Problem · Launcher update failed");
+    }
+
+    /// An update info whose post-update gate failed for the node with `id`.
+    fn gate_failed_for(id: &str) -> UpdateInfo {
+        UpdateInfo {
+            health_failure: Some(UpdateHealthFailure {
+                expected_version: "0.3.0".into(),
+                running_version: "0.3.0".into(),
+                message: format!(
+                    "{id}: zebrad did not reach Running with RPC within 5 minutes after the update."
+                ),
+                recovery: vec![
+                    RecoveryAction::OpenLogs,
+                    RecoveryAction::ResetConfig,
+                    RecoveryAction::OpenReleasesPage,
+                ],
+                releases_url: "https://example.test/releases".into(),
+                node: Some(NodeId::new(id).unwrap()),
+            }),
+            ..update(UpdateState::Idle)
+        }
+    }
+
+    #[test]
+    fn rule_1_one_nodes_update_failure_is_not_another_nodes_verdict() {
+        let healthy = Scene::syncing(600).verdict();
+        assert_ne!(healthy.rule, 1);
+        // The Testnet node did not come back; this Mainnet node runs as it should.
+        let mut scene = Scene::syncing(600);
+        scene.update = Some(gate_failed_for("zebrad-testnet"));
+        assert_eq!(scene.verdict(), healthy);
+        // Its own problems still show, with their own actions.
+        scene.status.phase = Phase::Failed {
+            class: ExitClass::ConfigError,
+        };
+        let verdict = scene.verdict();
+        assert_eq!(verdict.rule, 2, "{verdict:?}");
+    }
+
+    #[test]
+    fn rule_1_a_nodes_update_failure_ends_once_it_runs_its_version() {
+        let mut scene = Scene::syncing(600);
+        let id = scene.info.id.to_string();
+        scene.update = Some(gate_failed_for(&id));
+        // Not back yet: stopped, failed, or running another zebrad than its channel's.
+        for phase in [
+            Phase::Stopped,
+            Phase::Failed {
+                class: ExitClass::ConfigError,
+            },
+        ] {
+            let mut scene = Scene::syncing(600);
+            scene.update = Some(gate_failed_for(&id));
+            scene.status.phase = phase;
+            assert_eq!(scene.verdict().rule, 1);
+        }
+        let mut wrong = Scene::syncing(600);
+        wrong.update = Some(gate_failed_for(&id));
+        if let Some(stats) = wrong.stats.as_mut() {
+            stats.zebrad_version = "6.0.0".into();
+        }
+        assert_eq!(wrong.verdict().rule, 1);
+        // Running with RPC and its channel's zebrad, as the gate checks: its own verdict.
+        if let Some(stats) = scene.stats.as_mut() {
+            stats.zebrad_version = ZebradChannel::Stable.version().into();
+        }
+        let healthy = Scene::syncing(600).verdict();
+        assert_eq!(scene.verdict(), healthy);
     }
 
     #[test]
@@ -2355,6 +2452,30 @@ mod tests {
     }
 
     #[test]
+    fn rule_14_counts_this_runs_errors_only() {
+        // 300 errors of a pattern in the previous run, once more in this one.
+        let failed = |seq, secs| {
+            line(
+                seq,
+                secs,
+                LogLevel::Error,
+                "zebrad::components::sync",
+                "block download failed hash=block::Hash(\"abc\")",
+            )
+        };
+        let mut lines = vec![tracing_started(0, 1)];
+        lines.extend((1..=300).map(|seq| failed(seq, 10)));
+        lines.push(tracing_started(301, 500));
+        lines.push(failed(302, 590));
+        let mut scene = Scene::syncing(600);
+        scene.status.started_at = Some(t(500));
+        scene.insights = insights(&lines);
+        let verdict = scene.verdict();
+        assert_eq!(verdict.rule, 14);
+        assert_eq!(verdict.headline, "1 error in the log");
+    }
+
+    #[test]
     fn rule_15_restarted_after_a_crash() {
         let mut scene = Scene::syncing(600);
         scene.status.started_at = Some(t(0));
@@ -2388,6 +2509,29 @@ mod tests {
             ..exit(ExitClass::Crash, Some(101), 0, false)
         });
         assert_eq!(scene.verdict().rule, 17);
+    }
+
+    #[test]
+    fn rule_15_not_after_an_exit_that_is_never_retried() {
+        // Configure's rollback after zebrad rejected a new file, or Start pressed after a
+        // port, lock or spawn failure: the supervisor gave up on that exit and the user
+        // started zebrad again. Nothing crashed and nothing restarted on its own.
+        for (class, code) in [
+            (ExitClass::ConfigError, Some(1)),
+            (ExitClass::EosHalt, None),
+            (ExitClass::DbLocked, Some(1)),
+            (ExitClass::PortInUse, None),
+            (ExitClass::SpawnFailed, None),
+        ] {
+            let mut scene = Scene::syncing(600);
+            scene.status.started_at = Some(t(0));
+            scene.status.last_exit = Some(ExitInfo {
+                at: t(0) - Duration::from_secs(5),
+                ..exit(class, code, 0, false)
+            });
+            let verdict = scene.verdict();
+            assert_eq!(verdict.rule, 17, "{class:?}: {}", verdict.headline);
+        }
     }
 
     #[test]

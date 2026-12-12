@@ -19,8 +19,9 @@
 //! the node's files go straight to the node's actors through its
 //! [`NodeHandle`], which callers look up by id in the published list without
 //! a round trip. Long work (a removal that stops the node and deletes its
-//! chain state, the shutdown at quit) runs in a task that reports back, so
-//! one of them never holds up the others. No locks.
+//! chain state, the check of a data folder the user chose for a new node,
+//! the shutdown at quit) runs in a task that reports back, so one of them
+//! never holds up the others. No locks.
 
 use std::{
     io,
@@ -52,6 +53,7 @@ use crate::{
     runtime::{self, NodeActors},
     settings::SettingsHandle,
     supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
+    updates::EosStats,
 };
 
 /// Whether another program holds a node's port: `(role, port)`.
@@ -63,6 +65,15 @@ pub type ZebradResolver = Arc<dyn Fn(ZebradChannel) -> PathBuf + Send + Sync>;
 /// A last word on each node's supervisor configuration before it starts: the
 /// app sets the stdin-close mode, tests a fake zebrad's mode and fast timings.
 pub type Customize = Arc<dyn Fn(&NodeSpec, &mut SupervisorConfig) + Send + Sync>;
+
+/// A path with its links resolved, for the data folder checks
+/// ([`firstrun::resolve`]).
+pub type LinkResolver = Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>;
+
+/// How long a check of a data folder the user chose waits for the folders it
+/// compares, read with links resolved, before it refuses the folder. Another
+/// node's folder on a network mount that dropped can block every read of it.
+pub const FOLDER_READ_LIMIT: Duration = Duration::from_secs(10);
 
 /// How the registry runs its nodes.
 #[derive(Clone)]
@@ -85,13 +96,18 @@ pub struct RegistryConfig {
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
     pub sizes: Arc<SizeCache>,
+    /// Resolves the links in a folder for the data folder checks.
+    pub resolve_links: LinkResolver,
+    /// How long the data folder checks wait for the folders they resolve.
+    pub folder_read_limit: Duration,
 }
 
 impl RegistryConfig {
     /// The single-stable-path configuration: zebrad's polling intervals, the
-    /// resource samplers' [`resources::INTERVAL`], and a port counts as in use
-    /// when binding it fails ([`port_in_use`]). Use [`Self::with_resolver`] to
-    /// run beta or nightly nodes.
+    /// resource samplers' [`resources::INTERVAL`], a port counts as in use
+    /// when binding it fails ([`port_in_use`]), and folders are resolved with
+    /// [`firstrun::resolve`] within [`FOLDER_READ_LIMIT`]. Use
+    /// [`Self::with_resolver`] to run beta or nightly nodes.
     pub fn new(paths: Paths, zebrad: impl Into<PathBuf>) -> Self {
         Self {
             paths,
@@ -103,6 +119,8 @@ impl RegistryConfig {
             resource_interval: resources::INTERVAL,
             port_in_use: Arc::new(port_in_use),
             sizes: Arc::new(SizeCache::default()),
+            resolve_links: Arc::new(firstrun::resolve),
+            folder_read_limit: FOLDER_READ_LIMIT,
         }
     }
 
@@ -193,6 +211,33 @@ pub fn herd_phase<'a>(phases: impl IntoIterator<Item = &'a Phase>) -> Phase {
     } else {
         Phase::Stopped
     }
+}
+
+/// What [`RegistryHandle::eos_stats`] publishes for the statistics of the
+/// Mainnet zebrad nodes, `sources`: none means no node is on Mainnet.
+fn eos_of(sources: &[watch::Receiver<Option<NodeStats>>]) -> EosStats {
+    if sources.is_empty() {
+        EosStats::NoMainnetNode
+    } else {
+        EosStats::Mainnet(earliest_eos(sources))
+    }
+}
+
+/// Of the nodes' statistics, those whose end of support comes first, else
+/// the first a node reports, for [`RegistryHandle::eos_stats`]. A node whose
+/// monitor ended reports none.
+fn earliest_eos(sources: &[watch::Receiver<Option<NodeStats>>]) -> Option<NodeStats> {
+    sources
+        .iter()
+        .filter(|source| source.has_changed().is_ok())
+        .filter_map(|source| source.borrow().clone())
+        .min_by_key(|stats| {
+            // `None` sorts first: put a node without an end of support last.
+            stats
+                .eos
+                .as_ref()
+                .map_or((1, None), |eos| (0, Some(eos.estimated_time)))
+        })
 }
 
 /// One node's runtime: cheap to clone, every part a handle to the node's own
@@ -293,6 +338,16 @@ impl NodeHandle {
         Ok(())
     }
 
+    /// zebrad runs or will without the user: its phase is active
+    /// ([`Phase::is_active`]), or it is stopping on the way to a start, which
+    /// holds a start permit ([`NodeGates::start_in_flight`]): a restart, a
+    /// config apply, or a start sent while it stops. A node the user stops
+    /// is left stopped.
+    pub fn will_run(&self) -> bool {
+        let phase = self.supervisor.status().phase;
+        phase.is_active() || (phase == Phase::Stopping && self.gates.start_in_flight())
+    }
+
     /// Stops the node, then starts it again, under the same rules as
     /// [`NodeHandle::start`].
     pub async fn restart(&self, settings: &Settings) -> Result<(), StartError> {
@@ -355,6 +410,19 @@ enum Event {
         permits: RemovalPermits,
         reply: Reply<u64>,
     },
+    /// A removal deleted its node's files, or could not.
+    Deleted {
+        serial: u64,
+        result: Result<u64, NodeError>,
+        reply: Reply<u64>,
+    },
+    /// An add's check of the data folder the user chose ended: the node to
+    /// add, or why Zeal cannot use the folder.
+    Checked {
+        id: NodeId,
+        result: Result<NodeSpec, NodeError>,
+        reply: Reply<NodeInfo>,
+    },
 }
 
 /// A node as the actor keeps it: the published handle and the senders behind it.
@@ -372,6 +440,65 @@ pub struct RegistryHandle {
     cmd: mpsc::Sender<Cmd>,
     nodes: watch::Receiver<Arc<Vec<NodeHandle>>>,
     summaries: watch::Receiver<Vec<NodeSummary>>,
+    links: LinkCheck,
+}
+
+/// The check that a data folder the user chose is no other node's with links
+/// resolved ([`nodes::check_data_dir_with`]), as [`RegistryConfig`] sets it.
+#[derive(Clone)]
+struct LinkCheck {
+    resolve: LinkResolver,
+    limit: Duration,
+}
+
+impl std::fmt::Debug for LinkCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkCheck")
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinkCheck {
+    fn new(config: &RegistryConfig) -> Self {
+        Self {
+            resolve: config.resolve_links.clone(),
+            limit: config.folder_read_limit,
+        }
+    }
+
+    /// Checks `node` against `others` with every folder resolved, in a
+    /// blocking task. A folder that does not answer within the limit (another
+    /// node's, on a network mount that dropped) refuses the chosen folder,
+    /// naming the one that did not answer: the caller's permits and
+    /// reservations are freed, and the blocked thread is left behind.
+    async fn check(
+        &self,
+        node: NodeSpec,
+        others: Vec<NodeSpec>,
+        paths: Paths,
+    ) -> Result<(), NodeError> {
+        let resolve = self.resolve.clone();
+        // The folder being read, for the refusal.
+        let (reading_tx, reading) = watch::channel(node.data_dir(&paths));
+        let check = blocking(move || {
+            let read = |path: &Path| {
+                reading_tx.send_replace(path.to_path_buf());
+                resolve(path)
+            };
+            Ok(nodes::check_data_dir_with(&node, &others, &paths, &read))
+        });
+        match tokio::time::timeout(self.limit, check).await {
+            Ok(checked) => checked.map_err(|err| NodeError::Failed(err.to_string()))?,
+            Err(_) => Err(NodeError::Failed(format!(
+                "{} did not answer within {:?}, so the folder could not be compared with the \
+                 other nodes' folders: if it is on a network drive, check that the drive is \
+                 reachable, then try again",
+                reading.borrow().display(),
+                self.limit
+            ))),
+        }
+    }
 }
 
 /// Starts a runtime for every node in `settings` and the registry actor.
@@ -381,7 +508,9 @@ pub struct RegistryHandle {
 /// exit interrupted is rolled back ([`config::recover`]) and the managed keys
 /// of its `zebrad.toml` are brought up to date ([`config::ensure`]); a
 /// failure of either is logged, not fatal, as zebrad reports a broken file
-/// and the editor can fix it. No node is started.
+/// and the editor can fix it. No node is started. What cut-short deletions
+/// of chain states left behind is deleted in the background
+/// ([`sweep_trash`]).
 pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<RegistryHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let (events_tx, events_rx) = mpsc::channel(64);
@@ -389,6 +518,8 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         config,
         settings,
         nodes: Vec::new(),
+        adding: Vec::new(),
+        deleting: Vec::new(),
         next_serial: 1,
         stopped_for_update: Vec::new(),
         closed: false,
@@ -404,10 +535,12 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         actor.nodes.push(runtime);
     }
     actor.publish();
+    sweep_trash(&actor.config.paths, &actor.nodes);
     let handle = RegistryHandle {
         cmd: cmd_tx,
         nodes: actor.nodes_tx.subscribe(),
         summaries: actor.summaries_tx.subscribe(),
+        links: LinkCheck::new(&actor.config),
     };
     tokio::spawn(actor.run());
     Ok(handle)
@@ -450,12 +583,12 @@ impl RegistryHandle {
     }
 
     /// The ids of the nodes that run or will without the user
-    /// ([`Phase::is_active`]), in the list's order.
+    /// ([`NodeHandle::will_run`]), in the list's order.
     pub fn running_nodes(&self) -> Vec<NodeId> {
         self.nodes
             .borrow()
             .iter()
-            .filter(|node| node.supervisor.status().phase.is_active())
+            .filter(|node| node.will_run())
             .map(|node| node.id.clone())
             .collect()
     }
@@ -475,18 +608,30 @@ impl RegistryHandle {
         self.summaries.clone()
     }
 
-    /// Each node's data folder, in the list's order, following a node added,
-    /// removed or given another folder: whose volumes the machine sampler
-    /// reads. A task keeps it up to date until the registry or every receiver
-    /// is gone. Must be called inside a Tokio runtime.
+    /// The folder each node's chain database is in, in the list's order,
+    /// following a node added, removed or given another folder: whose volumes
+    /// the machine sampler reads. A task keeps it up to date until the
+    /// registry or every receiver is gone. Must be called inside a Tokio
+    /// runtime.
+    ///
+    /// zebrad keeps its database in `state` in its `state.cache_dir`, the
+    /// node's [`NodeHandle::state_dir`], and a legacy import moves the old
+    /// one there too. Measuring that folder follows a link or a mount that
+    /// puts the chain on another disk at either level; before the chain
+    /// exists, [`crate::firstrun::volume_within`] measures the nearest folder
+    /// that does, up to the data folder.
     pub fn watch_data_dirs(&self) -> watch::Receiver<Vec<resources::DataDir>> {
         let mut summaries = self.watch_summaries();
         let dirs = |summaries: &[NodeSummary]| -> Vec<resources::DataDir> {
             summaries
                 .iter()
-                .map(|summary| resources::DataDir {
-                    node: summary.info.id.clone(),
-                    path: PathBuf::from(&summary.info.data_dir),
+                .map(|summary| {
+                    let data_dir = PathBuf::from(&summary.info.data_dir);
+                    resources::DataDir {
+                        node: summary.info.id.clone(),
+                        path: data_dir.join("state").join("state"),
+                        data_dir,
+                    }
                 })
                 .collect()
         };
@@ -527,17 +672,18 @@ impl RegistryHandle {
     /// [`nodes::plan_new_node`] and, for a data folder of the user's
     /// choosing, that Zeal can write there ([`firstrun::check_chosen_dir`]):
     /// its folder is created with a minimal `zebrad.toml`, and it is saved to
-    /// the node list.
+    /// the node list. The chosen folder is checked in a task, so one on a
+    /// mount that hangs holds up only this add.
     pub async fn add(&self, draft: NodeDraft) -> Result<NodeInfo, NodeError> {
         self.ask(|reply| Cmd::Add { draft, reply }).await
     }
 
     /// Changes a node ([`nodes::plan_update`]). A new network moves its ports
-    /// and rewrites the managed keys of its `zebrad.toml` right away (refused
-    /// while a configuration change is being applied); like a new stop grace
-    /// period it takes effect on the node's next start, the stop grace on the
-    /// next launch. While the first run is not done, a node in the launcher's
-    /// directories also takes its new network's id.
+    /// and rewrites the managed keys of its `zebrad.toml` right away, only
+    /// while the node is stopped or failed and no configuration change is
+    /// being applied; it takes effect on the node's next start, a new stop
+    /// grace period on the next launch. While the first run is not done, a
+    /// node in the launcher's directories also takes its new network's id.
     pub async fn update(&self, id: &NodeId, update: NodeUpdate) -> Result<NodeInfo, NodeError> {
         let id = id.clone();
         self.ask(|reply| Cmd::Update { id, update, reply }).await
@@ -545,10 +691,13 @@ impl RegistryHandle {
 
     /// Makes `path` the node's data folder: its chain state then lives in
     /// `<path>/state`. The folder is created if needed and must be writable,
-    /// and may not be another node's; choosing the node's default folder
-    /// restores the default. Only while the node is stopped or failed: it
-    /// holds the node's data and config permits, and rewrites the managed
-    /// `state.cache_dir`. Returns the node and the free space at `path`.
+    /// and may not be another node's, also with links resolved
+    /// ([`nodes::check_data_dir_with`], giving up on a folder that does not
+    /// answer within [`RegistryConfig::folder_read_limit`]); choosing the
+    /// node's default folder restores the default. Only while the node is
+    /// stopped or failed: it holds the node's data and config permits, and
+    /// rewrites the managed `state.cache_dir`. Returns the node and the free
+    /// space at `path`.
     pub async fn choose_data_dir(
         &self,
         id: &NodeId,
@@ -564,6 +713,17 @@ impl RegistryHandle {
         })
         .await
         .map_err(|err| NodeError::Failed(err.to_string()))??;
+        if !is_default {
+            // With links resolved, the folder may be no other node's either.
+            let next = NodeSpec {
+                data_dir: Some(path.trim().to_string()),
+                ..node.spec()
+            };
+            let others = self.nodes().iter().map(NodeHandle::spec).collect();
+            self.links
+                .check(next, others, node.launcher.clone())
+                .await?;
+        }
         let dir = (!is_default).then(|| path.trim().to_string());
         let id = id.clone();
         let info = self.ask(|reply| Cmd::SetDataDir { id, dir, reply }).await?;
@@ -571,9 +731,10 @@ impl RegistryHandle {
     }
 
     /// Replaces the node's `zebrad.toml` with a fresh minimal file holding only the managed
-    /// keys ([`config::reset`]), keeping the old file as `zebrad.toml.bak`, and returns the
-    /// new document. Only while the node is stopped or failed: it holds the node's data and
-    /// config permits, so zebrad cannot start in the middle and no apply runs. The new file
+    /// keys ([`config::reset`]), keeping the old file as `zebrad.toml.before-reset`, and returns
+    /// the new document. Only while the node is stopped or failed: it holds the node's data and
+    /// config permits, so zebrad cannot start in the middle and no apply runs. A change an
+    /// apply could not finish is undone first ([`config::recover_leftover`]). The new file
     /// has no `network.cache_dir` of the user's, so a node that kept its own
     /// ([`PeerCache::Kept`]) gets its own folder from now on, as a new node does, and its
     /// spec is saved with [`PeerCache::Own`].
@@ -588,9 +749,13 @@ impl RegistryHandle {
         }
         .managed_keys(&node.launcher);
         let files = node.paths.clone();
-        let document = blocking(move || config::reset(&files, &keys).map_err(io::Error::other))
-            .await
-            .map_err(|err| NodeError::Failed(err.to_string()))?;
+        let document = blocking(move || {
+            config::recover_leftover(&files)
+                .and_then(|()| config::reset(&files, &keys))
+                .map_err(io::Error::other)
+        })
+        .await
+        .map_err(|err| NodeError::Failed(err.to_string()))?;
         if spec.peer_cache != PeerCache::Own {
             let id = id.clone();
             if let Err(err) = self.ask(|reply| Cmd::OwnPeerCache { id, reply }).await {
@@ -697,15 +862,19 @@ impl RegistryHandle {
     }
 
     /// The statistics the updater reads the end of support from: those of
-    /// the first zebrad node on Mainnet, the only network with one, and `None`
-    /// while there is no such node or its runtime has ended. Kept up to date by a task,
-    /// which follows the node list too, until the receiver or the registry
-    /// is gone; the receiver hears of a change of the value only.
-    pub fn eos_stats(&self) -> watch::Receiver<Option<NodeStats>> {
+    /// the zebrad node on Mainnet, the only network with one, whose end of
+    /// support comes first, among the nodes that report statistics (a node
+    /// reports none while it is not running); `Mainnet(None)` while no such
+    /// node does, and [`EosStats::NoMainnetNode`] while no zebrad node is on
+    /// Mainnet. Kept up to date by a task, which follows the node list too,
+    /// until the receiver or the registry is gone; the receiver hears of a
+    /// change of the value only.
+    pub fn eos_stats(&self) -> watch::Receiver<EosStats> {
         let registry = self.clone();
-        let (tx, rx) = watch::channel(None);
+        // Until the task looked: nothing heard, which clears nothing.
+        let (tx, rx) = watch::channel(EosStats::Mainnet(None));
         tokio::spawn(async move {
-            let publish = |latest: Option<NodeStats>| {
+            let publish = |latest: EosStats| {
                 tx.send_if_modified(|current| {
                     let changed = *current != latest;
                     *current = latest;
@@ -715,45 +884,55 @@ impl RegistryHandle {
             let mut summaries = registry.summaries.clone();
             loop {
                 summaries.borrow_and_update();
-                let source = registry
+                let sources: Vec<_> = registry
                     .nodes()
                     .iter()
-                    .find(|node| {
+                    .filter(|node| {
                         let spec = node.spec();
                         spec.kind == launcher_types::NodeKind::Zebrad
                             && spec.network == launcher_types::Network::Mainnet
                     })
-                    .cloned();
-                let Some(node) = source else {
-                    publish(None);
-                    tokio::select! {
-                        changed = summaries.changed() => if changed.is_err() {
-                            return;
-                        },
-                        () = tx.closed() => return,
-                    }
-                    continue;
-                };
-                let mut stats = node.stats.clone();
-                loop {
-                    // The node's monitor ended with its runtime (at quit,
-                    // the others may still be stopping): nothing more comes
-                    // from it, so wait for the list to change, as without a
-                    // node, rather than find the same node again at once.
-                    if stats.has_changed().is_err() {
-                        publish(None);
-                        tokio::select! {
-                            changed = summaries.changed() => if changed.is_err() {
+                    .map(|node| node.stats.clone())
+                    .collect();
+                // A task per node wakes the loop below when the node's
+                // statistics change or its monitor ends (with its runtime:
+                // at quit, the others may still be stopping). Dropping the
+                // set when the list changes ends them.
+                let (wake_tx, mut wake) = mpsc::channel::<()>(1);
+                let mut watchers = JoinSet::new();
+                for source in &sources {
+                    let mut source = source.clone();
+                    let wake_tx = wake_tx.clone();
+                    watchers.spawn(async move {
+                        loop {
+                            let ended = source.changed().await.is_err();
+                            // A full channel already holds a wake-up.
+                            if let Err(mpsc::error::TrySendError::Closed(())) = wake_tx.try_send(())
+                            {
                                 return;
-                            },
-                            () = tx.closed() => return,
+                            }
+                            if ended {
+                                return;
+                            }
                         }
-                        break;
-                    }
-                    publish(stats.borrow_and_update().clone());
+                    });
+                }
+                drop(wake_tx);
+                loop {
+                    publish(eos_of(&sources));
                     tokio::select! {
-                        // An end is handled above.
-                        _ = stats.changed() => {}
+                        woken = wake.recv() => if woken.is_none() {
+                            // Every node's monitor ended, or there is no
+                            // node: nothing more comes until the list changes.
+                            publish(eos_of(&sources));
+                            tokio::select! {
+                                changed = summaries.changed() => if changed.is_err() {
+                                    return;
+                                },
+                                () = tx.closed() => return,
+                            }
+                            break;
+                        },
                         changed = summaries.changed() => {
                             if changed.is_err() {
                                 return;
@@ -812,6 +991,13 @@ struct Actor {
     config: RegistryConfig,
     settings: SettingsHandle,
     nodes: Vec<Runtime>,
+    /// Nodes planned by an add that waits for its check of the data folder
+    /// the user chose: no other node may take their names, ids, ports or
+    /// folders meanwhile.
+    adding: Vec<NodeSpec>,
+    /// Removed nodes whose files a removal is deleting, by serial: no node
+    /// may take their folders until it has ended.
+    deleting: Vec<(u64, NodeSpec)>,
     next_serial: u64,
     stopped_for_update: Vec<NodeId>,
     /// A shutdown was asked for: no more changes.
@@ -898,6 +1084,14 @@ impl Actor {
             .collect()
     }
 
+    /// The nodes a new or changed node is checked against: those in the
+    /// list and those being added.
+    fn planned(&self) -> Vec<NodeSpec> {
+        let mut specs = self.specs();
+        specs.extend(self.adding.iter().cloned());
+        specs
+    }
+
     fn index_of(&self, id: &NodeId) -> Result<usize, NodeError> {
         self.nodes
             .iter()
@@ -949,10 +1143,7 @@ impl Actor {
 
     async fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Add { draft, reply } => {
-                let result = self.add(draft).await;
-                let _ = reply.send(result);
-            }
+            Cmd::Add { draft, reply } => self.begin_add(draft, reply).await,
             Cmd::Update { id, update, reply } => {
                 let result = self.update(&id, update).await;
                 let _ = reply.send(result);
@@ -974,7 +1165,7 @@ impl Actor {
                 self.stopped_for_update = self
                     .nodes
                     .iter()
-                    .filter(|runtime| runtime.handle.supervisor.status().phase.is_active())
+                    .filter(|runtime| runtime.handle.will_run())
                     .map(|runtime| runtime.handle.id.clone())
                     .collect();
                 let _ = reply.send(self.nodes.iter().map(|r| r.handle.clone()).collect());
@@ -999,54 +1190,130 @@ impl Actor {
                 self.finish_remove(serial, delete_data, result, permits, reply)
                     .await
             }
+            Event::Deleted {
+                serial,
+                result,
+                reply,
+            } => {
+                self.deleting.retain(|(deleting, _)| *deleting != serial);
+                let _ = reply.send(result);
+            }
+            Event::Checked { id, result, reply } => {
+                self.adding.retain(|planned| planned.id != id);
+                let result = match result {
+                    Ok(spec) => self.add(spec).await,
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(result);
+            }
         }
     }
 
-    async fn add(&mut self, draft: NodeDraft) -> Result<NodeInfo, NodeError> {
+    /// Plans the node `draft` describes. A data folder the user chose must be
+    /// one Zeal can write to and, with links resolved, no other node's, as
+    /// for `choose_data_dir`, which a task checks: the folder may be on a
+    /// mount that hangs, and the actor goes on with other work meanwhile, the
+    /// planned node held in `adding`. The comparison with the other nodes'
+    /// folders gives up on one that does not answer ([`LinkCheck`]), so only a
+    /// hang of the chosen folder holds the add. The node's own folder chosen
+    /// by hand is its default.
+    async fn begin_add(&mut self, draft: NodeDraft, reply: Reply<NodeInfo>) {
+        if self.closed {
+            let _ = reply.send(Err(NodeError::Closed));
+            return;
+        }
+        let in_use = self.config.port_in_use.clone();
+        let others = self.planned();
+        let planned = nodes::plan_new_node(&draft, &others, &self.config.paths, &|role, port| {
+            in_use(role, port)
+        });
+        let spec = match planned.and_then(|spec| self.check_not_deleting(&spec).map(|()| spec)) {
+            Ok(spec) => spec,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+        let Some(dir) = spec.data_dir.clone() else {
+            let result = self.add(spec).await;
+            let _ = reply.send(result);
+            return;
+        };
+        self.adding.push(spec.clone());
+        let id = spec.id.clone();
+        let paths = self.config.paths.clone();
+        let links = LinkCheck::new(&self.config);
+        let events = self.events_tx.clone();
+        tokio::spawn(
+            async move {
+                let own = spec.paths(&paths).data_dir().to_path_buf();
+                let chosen = blocking(move || {
+                    firstrun::check_chosen_dir(Path::new(&dir), &own).map_err(io::Error::other)
+                })
+                .await;
+                let result = match chosen {
+                    Err(err) => Err(NodeError::Failed(err.to_string())),
+                    Ok((_, true)) => Ok(NodeSpec {
+                        data_dir: None,
+                        ..spec
+                    }),
+                    Ok((_, false)) => links
+                        .check(spec.clone(), others, paths)
+                        .await
+                        .map(|()| spec),
+                };
+                let _ = events.send(Event::Checked { id, result, reply }).await;
+            }
+            .in_current_span(),
+        );
+    }
+
+    /// Adds the planned node `spec`, whose data folder was checked.
+    async fn add(&mut self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
         if self.closed {
             return Err(NodeError::Closed);
         }
         let specs = self.specs();
-        let in_use = self.config.port_in_use.clone();
-        let mut spec = nodes::plan_new_node(&draft, &specs, &self.config.paths, &|role, port| {
-            in_use(role, port)
-        })?;
-        // A data folder the user chose must be one Zeal can write to, as for
-        // `choose_data_dir`; the node's own folder chosen by hand is the
-        // default.
-        if let Some(dir) = spec.data_dir.clone() {
-            let own = spec.paths(&self.config.paths).data_dir().to_path_buf();
-            let (_, is_own) = blocking(move || {
-                firstrun::check_chosen_dir(Path::new(&dir), &own).map_err(io::Error::other)
-            })
-            .await
-            .map_err(|err| NodeError::Failed(err.to_string()))?;
-            if is_own {
-                spec.data_dir = None;
-            }
-        }
         // The folder is new: a removed node's folder keeps its id from being
-        // planned. Created before the list is saved, and removed again if the
-        // save fails.
+        // planned. Created, and the node's runtime with it, before the list
+        // is saved; both go again if either of the next steps fails, so the
+        // list on disk never has a node the registry does not run. A folder
+        // left half made would keep the id from being planned again.
         let files = spec.paths(&self.config.paths);
         let keys = spec.managed_keys(&self.config.paths);
         let created = files.clone();
         blocking(move || {
-            created.ensure_dirs()?;
-            config::ensure(&created, &keys).map_err(io::Error::other)
+            let made = created
+                .ensure_dirs()
+                .and_then(|()| config::ensure(&created, &keys).map_err(io::Error::other));
+            if made.is_err() {
+                let _ = std::fs::remove_dir_all(created.data_dir());
+            }
+            made
         })
         .await
         .map_err(|err| NodeError::Failed(format!("could not create the node's files: {err}")))?;
+        let folder = files.data_dir().to_path_buf();
+        let runtime = match self.new_runtime(spec.clone()) {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                let _ = remove_folder(folder).await;
+                return Err(NodeError::Failed(format!(
+                    "could not start the node's supervisor: {err}"
+                )));
+            }
+        };
         let mut next = specs;
-        next.push(spec.clone());
+        next.push(spec);
         if let Err(err) = self.save(next).await {
-            let folder = files.data_dir().to_path_buf();
-            let _ = blocking(move || std::fs::remove_dir_all(folder)).await;
+            // The node's log file is closed by its writer thread a moment after
+            // the supervisor has ended, and Windows (or a virus scan of the new
+            // files) keeps a folder with an open file: `remove_folder` retries
+            // meanwhile.
+            let _ = runtime.handle.supervisor.shutdown().await;
+            let _ = remove_folder(folder).await;
             return Err(err);
         }
-        let runtime = self.new_runtime(spec).map_err(|err| {
-            NodeError::Failed(format!("could not start the node's supervisor: {err}"))
-        })?;
         let info = runtime.handle.info();
         tracing::info!(node = %info.id, name = %info.name, "added a node");
         self.nodes.push(runtime);
@@ -1065,7 +1332,7 @@ impl Actor {
         }
         let current = runtime.spec.borrow().clone();
         let others: Vec<NodeSpec> = self
-            .specs()
+            .planned()
             .into_iter()
             .filter(|spec| &spec.id != id)
             .collect();
@@ -1074,9 +1341,22 @@ impl Actor {
         if next == current {
             return Ok(runtime.handle.info());
         }
+        // A running zebrad keeps the network it started on, so the node moves
+        // only while it is stopped or failed, as for a new data folder, and
+        // no start begins until the move is saved.
+        let _data = if next.network != current.network {
+            let permit = runtime
+                .handle
+                .gates
+                .data_change_permit()
+                .map_err(NodeError::Failed)?;
+            Some(permit)
+        } else {
+            None
+        };
         // A new network changes the managed keys: written now, under the
         // node's config permit, so no apply interleaves.
-        let _config =
+        let config_permit =
             if next.managed_keys(&self.config.paths) != current.managed_keys(&self.config.paths) {
                 let permit = runtime
                     .handle
@@ -1096,7 +1376,12 @@ impl Actor {
             };
         let mut specs = self.specs();
         specs[index] = next.clone();
-        self.save(specs).await?;
+        if let Err(err) = self.save(specs).await {
+            if config_permit.is_some() {
+                self.restore_keys(&current).await;
+            }
+            return Err(err);
+        }
         let runtime = &mut self.nodes[index];
         runtime.listeners.send_replace(listeners(&next));
         runtime.spec.send_replace(next.clone());
@@ -1125,10 +1410,11 @@ impl Actor {
         let current = self.nodes[index].spec.borrow().clone();
         let next = NodeSpec {
             data_dir: dir,
-            ..current
+            ..current.clone()
         };
+        nodes::check_data_dir(&next, &self.planned(), &self.config.paths)?;
+        self.check_not_deleting(&next)?;
         let specs = self.specs();
-        nodes::check_data_dir(&next, &specs, &self.config.paths)?;
         let files = next.paths(&self.config.paths);
         let keys = next.managed_keys(&self.config.paths);
         blocking(move || config::ensure(&files, &keys).map_err(io::Error::other))
@@ -1140,12 +1426,46 @@ impl Actor {
             })?;
         let mut specs = specs;
         specs[index] = next.clone();
-        self.save(specs).await?;
+        if let Err(err) = self.save(specs).await {
+            self.restore_keys(&current).await;
+            return Err(err);
+        }
         self.nodes[index].spec.send_replace(next);
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, data_dir = %info.data_dir, "data folder chosen");
         self.publish();
         Ok(info)
+    }
+
+    /// Refuses a data folder that reaches the files a removal is deleting
+    /// ([`nodes::data_dir_clash`]).
+    fn check_not_deleting(&self, node: &NodeSpec) -> Result<(), NodeError> {
+        let deleting = self.deleting.iter().map(|(_, spec)| spec);
+        match nodes::data_dir_clash(node, deleting, &self.config.paths, &Path::to_path_buf) {
+            Some(removed) => Err(NodeError::DataDirDeleting {
+                dir: node.data_dir(&self.config.paths).display().to_string(),
+                holder: removed.name.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Writes the managed keys of `spec`, the node as the list keeps it, back
+    /// into its `zebrad.toml` after a change written there could not be
+    /// saved to the list: zebrad then starts as Zeal reports it. A failure is
+    /// logged; the next launch writes them again.
+    async fn restore_keys(&self, spec: &NodeSpec) {
+        let files = spec.paths(&self.config.paths);
+        let keys = spec.managed_keys(&self.config.paths);
+        if let Err(err) =
+            blocking(move || config::ensure(&files, &keys).map_err(io::Error::other)).await
+        {
+            tracing::warn!(
+                node = %spec.id,
+                %err,
+                "zebrad.toml keeps a change the node list could not save, until Zeal opens again"
+            );
+        }
     }
 
     /// Saves that Zeal sets the node's `network.cache_dir` from now on.
@@ -1240,8 +1560,10 @@ impl Actor {
     /// saved, and its runtime goes; only then are its files deleted, in a
     /// task. A quit during a long deletion so never leaves the node listed
     /// with part of its state gone (a folder left behind keeps its id from a
-    /// new node, as kept data does). The permits go with that task, so no
-    /// start can begin before the node's supervisor has ended.
+    /// new node, as kept data does). Until the task reports back, the node's
+    /// folders are in `deleting`, out of reach of a new or moved node. The
+    /// permits go with that task, so no start can begin before the node's
+    /// supervisor has ended.
     async fn finish_remove(
         &mut self,
         serial: u64,
@@ -1269,9 +1591,13 @@ impl Actor {
         }
         let runtime = self.nodes.remove(index);
         tracing::info!(node = %spec.id, delete_data, "removed a node");
+        if delete_data {
+            self.deleting.push((serial, spec.clone()));
+        }
         self.publish();
         let sizes = self.config.sizes.clone();
         let nodes_dir = self.config.paths.nodes_dir();
+        let events = self.events_tx.clone();
         let span = tracing::info_span!("node", node = %spec.id);
         tokio::spawn(
             async move {
@@ -1279,13 +1605,21 @@ impl Actor {
                 // then can the rest of its own folder go (Windows keeps open
                 // files).
                 let _ = runtime.handle.supervisor.shutdown().await;
-                let result = if delete_data {
-                    delete_files(&runtime.handle, &spec, &nodes_dir, &sizes).await
+                if delete_data {
+                    let result = delete_files(&runtime.handle, &spec, &nodes_dir, &sizes).await;
+                    drop(permits);
+                    // The actor frees the folders, then answers.
+                    let _ = events
+                        .send(Event::Deleted {
+                            serial,
+                            result,
+                            reply,
+                        })
+                        .await;
                 } else {
-                    Ok(0)
-                };
-                drop(permits);
-                let _ = reply.send(result);
+                    drop(permits);
+                    let _ = reply.send(Ok(0));
+                }
             }
             .instrument(span),
         );
@@ -1363,7 +1697,20 @@ async fn delete_files(
         firstrun::delete_node_data(&target, &roots, &sizes)
     })
     .await
-    .map_err(|err| left_behind(&state, err))?;
+    .map_err(|err| {
+        // Once the state was moved aside, the rest is in the trash. Until
+        // then (a leftover of an earlier deletion that cannot be removed
+        // stops it before the state is touched) the whole state stays.
+        let trash = firstrun::trash_dir(&state);
+        let left = if std::fs::symlink_metadata(&state).is_err()
+            && std::fs::symlink_metadata(&trash).is_ok()
+        {
+            trash
+        } else {
+            state.clone()
+        };
+        left_behind(&left, err)
+    })?;
     let folder = node.paths.data_dir();
     if spec.layout == NodeLayout::Folder && folder.starts_with(nodes_dir) {
         remove_folder(folder.to_path_buf())
@@ -1373,8 +1720,60 @@ async fn delete_files(
     Ok(freed)
 }
 
-/// Removes a removed node's own folder, retrying for a moment while its log
-/// file is still being closed.
+/// Deletes, in a blocking task off the launch, what chain state deletions
+/// that a quit, a crash or a locked file cut short left in `state.deleting`
+/// folders ([`firstrun::empty_state_trash`]): next to each node's state,
+/// within the node's [`NodeHandle::data_roots`], and next to the states of
+/// the nodes that are no longer listed (the launcher's own and every folder
+/// under the nodes folder), within the launcher's data folder only. The rest
+/// of a state can be hundreds of GB that nothing else would name or delete.
+/// What cannot be deleted is logged and waits for the next launch.
+fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
+    let mut states: Vec<(PathBuf, Vec<PathBuf>)> = nodes
+        .iter()
+        .map(|runtime| (runtime.handle.state_dir(), runtime.handle.data_roots()))
+        .collect();
+    let data_dir = paths.data_dir().to_path_buf();
+    let launcher_state = paths.launcher_node().data_dir().join("state");
+    let nodes_dir = paths.nodes_dir();
+    let span = tracing::info_span!("trash");
+    tokio::task::spawn_blocking(move || {
+        let _span = span.enter();
+        let folders = match std::fs::read_dir(&nodes_dir) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .collect(),
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%err, dir = %nodes_dir.display(), "could not list the nodes' folders");
+                }
+                Vec::new()
+            }
+        };
+        for state in
+            std::iter::once(launcher_state).chain(folders.into_iter().map(|f| f.join("state")))
+        {
+            if !states.iter().any(|(listed, _)| *listed == state) {
+                states.push((state, vec![data_dir.clone()]));
+            }
+        }
+        for (state, roots) in states {
+            let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+            if let Err(err) = firstrun::empty_state_trash(&state, &roots) {
+                tracing::warn!(
+                    %err,
+                    dir = %firstrun::trash_dir(&state).display(),
+                    "could not delete what an earlier deletion left"
+                );
+            }
+        }
+    });
+}
+
+/// Removes a node's own folder, of a removed node or of one whose add failed,
+/// retrying for a moment while its log file is still being closed.
 async fn remove_folder(folder: PathBuf) -> io::Result<()> {
     let mut attempt = 0;
     loop {
@@ -1432,5 +1831,45 @@ mod tests {
         assert_eq!(herd_phase([&backoff]), Phase::Running);
         assert_eq!(herd_phase([&Phase::Stopping]), Phase::Stopped);
         assert_eq!(herd_phase([&Phase::Running, &halted]), halted);
+    }
+
+    fn stats(version: &str, eos_in_days: Option<u64>) -> NodeStats {
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        NodeStats {
+            best: None,
+            height: 1,
+            estimated_height: 1,
+            verification_progress: 1.0,
+            peers: 8,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: version.into(),
+            last_error: None,
+            eos: eos_in_days.map(|days| launcher_types::EosInfo {
+                block_height: 9,
+                estimated_time: now + Duration::from_secs(days * 86_400),
+            }),
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn the_updater_reads_the_end_of_support_that_comes_first() {
+        // A stopped node first, a nightly node with a late end of support,
+        // a node with none reported yet, and a stable node whose comes first.
+        let (_stopped, stopped) = watch::channel(None);
+        let (nightly_tx, nightly) = watch::channel(Some(stats("nightly", Some(90))));
+        let (_unknown, unknown) = watch::channel(Some(stats("unknown", None)));
+        let (_stable, stable) = watch::channel(Some(stats("stable", Some(3))));
+        let earliest = earliest_eos(&[stopped.clone(), nightly.clone(), unknown.clone(), stable]);
+        assert_eq!(earliest, Some(stats("stable", Some(3))));
+        // Without an end of support anywhere, a node's statistics still come.
+        let earliest = earliest_eos(&[stopped.clone(), unknown.clone()]);
+        assert_eq!(earliest, Some(stats("unknown", None)));
+        assert_eq!(earliest_eos(&[stopped]), None);
+        // A node whose monitor ended reports none.
+        drop(nightly_tx);
+        assert_eq!(earliest_eos(&[nightly]), None);
+        assert_eq!(earliest_eos(&[]), None);
     }
 }

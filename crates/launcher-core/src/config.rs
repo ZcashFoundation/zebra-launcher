@@ -28,7 +28,7 @@
 //! `zebrad.toml.bak` too.
 
 use std::{
-    fs,
+    fmt, fs,
     hash::{DefaultHasher, Hasher},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -202,7 +202,7 @@ pub fn ensure(paths: &NodePaths, keys: &ManagedKeys) -> Result<bool, ConfigError
         Some(text) => {
             let mut doc: DocumentMut = text.parse()?;
             let changed = set_managed(&mut doc, keys)?;
-            (doc.to_string(), changed)
+            (with_line_endings_of(text, &doc), changed)
         }
         None => (render_minimal(keys)?, true),
     };
@@ -211,6 +211,19 @@ pub fn ensure(paths: &NodePaths, keys: &ManagedKeys) -> Result<bool, ConfigError
         fsutil::write_atomic(&path, text.as_bytes())?;
     }
     Ok(changed)
+}
+
+/// `doc` as text, with the line endings of `original`, the text it was parsed from: toml_edit
+/// ends the lines it writes (keys and headers) with LF but keeps the CRLF of the comments and
+/// blank lines it read, so a CRLF file would come back with mixed endings. A text with any
+/// CRLF gets CRLF throughout, as the Configure page writes it (`restore_line_endings`).
+fn with_line_endings_of(original: &str, doc: &DocumentMut) -> String {
+    let text = doc.to_string();
+    if original.contains("\r\n") {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    }
 }
 
 /// The minimal file for `keys`: a short header and the managed keys only.
@@ -520,9 +533,11 @@ fn lookup<'a>(doc: &'a DocumentMut, section: &str, key: &str) -> Option<&'a Item
 
 /// A configuration change written to disk but not yet confirmed by a zebrad run.
 ///
-/// Call [`PendingApply::commit`] once zebrad started with the new file, or
-/// [`PendingApply::rollback`] if it refused it. Dropping it does neither: the
-/// pending marker stays, so [`recover`] rolls back on the next launch.
+/// Call [`PendingApply::commit`] once zebrad started with the new file,
+/// [`PendingApply::rollback`] if it refused it, or [`PendingApply::abandon`]
+/// if the launcher exits before zebrad loaded it. Dropping it does none of
+/// these: the pending marker stays, so [`recover`] rolls back on the next
+/// launch.
 #[must_use = "a pending apply must be committed or rolled back"]
 #[derive(Debug)]
 pub struct PendingApply {
@@ -539,6 +554,14 @@ impl PendingApply {
     /// Restores the previous file from `zebrad.toml.bak`.
     pub fn rollback(self) -> Result<(), ConfigError> {
         restore_backup(&self.paths)
+    }
+
+    /// Restores the previous file as [`recover`] does at the next launch,
+    /// keeping the new one as `zebrad.toml.abandoned` first: for a change the
+    /// launcher's exit interrupted before zebrad loaded the new file, whose
+    /// edit then has no other copy (the editor's window is closing).
+    pub fn abandon(self) -> Result<Option<Recovered>, ConfigError> {
+        recover(&self.paths)
     }
 }
 
@@ -608,19 +631,21 @@ pub fn begin_apply_with_managed(
         ConfigError::ApplyInProgress => ConfigEditError::ApplyInProgress,
         ConfigError::Io(err) => ConfigEditError::Io(err),
     })?;
-    begin_apply(paths, &doc.to_string(), expected_token)
+    begin_apply(paths, &with_line_endings_of(new_text, &doc), expected_token)
 }
 
 /// Replaces `zebrad.toml` with a fresh minimal managed file (the one [`ensure`]
 /// creates when there is none) and returns it with its token.
 ///
-/// The current file, if any, is kept as `zebrad.toml.bak`, the backup
-/// [`begin_apply`] keeps too, so a reset can be undone by hand. The bytes are
-/// copied unchanged, so an unparsable or non-UTF-8 file is backed up as well.
-/// Refused with [`ConfigError::ApplyInProgress`] while an apply is pending
-/// (its marker exists), because the backup is the file a [`recover`] would
-/// restore. The caller makes sure no zebrad is running and no apply runs at
-/// the same time.
+/// The current file, if any, is kept as `zebrad.toml.before-reset`
+/// ([`NodePaths::zebrad_config_before_reset`]), so a reset can be undone by
+/// hand; only the next reset replaces it, not the saves that put settings
+/// back one at a time (they keep `zebrad.toml.bak`). The bytes are copied
+/// unchanged, so an unparsable or non-UTF-8 file is kept as well. Refused
+/// with [`ConfigError::ApplyInProgress`] while an apply is pending (its
+/// marker exists), because a [`recover`] would put that apply's previous
+/// file back over the reset one. The caller makes sure no zebrad is running
+/// and no apply runs at the same time.
 pub fn reset(paths: &NodePaths, keys: &ManagedKeys) -> Result<ConfigDocument, ConfigError> {
     if paths.pending_apply_marker().exists() {
         return Err(ConfigError::ApplyInProgress);
@@ -629,12 +654,12 @@ pub fn reset(paths: &NodePaths, keys: &ManagedKeys) -> Result<ConfigDocument, Co
     let config = paths.zebrad_config();
     fs::create_dir_all(paths.config_dir())?;
     match fs::read(&config) {
-        Ok(current) => fsutil::write_atomic(&paths.zebrad_config_backup(), &current)?,
+        Ok(current) => fsutil::write_atomic(&paths.zebrad_config_before_reset(), &current)?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
     fsutil::write_atomic(&config, text.as_bytes())?;
-    tracing::info!(backup = %paths.zebrad_config_backup().display(), "reset zebrad.toml to the managed defaults");
+    tracing::info!(kept = %paths.zebrad_config_before_reset().display(), "reset zebrad.toml to the managed defaults");
     // What `read` would return, from the text just written.
     Ok(ConfigDocument {
         token: token(text.as_bytes()),
@@ -646,12 +671,27 @@ pub fn reset(paths: &NodePaths, keys: &ManagedKeys) -> Result<ConfigDocument, Co
 /// What [`recover`] rolled back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Recovered {
-    /// The configuration that was being applied when the launcher stopped.
-    pub abandoned_text: String,
+    /// Where the configuration that was being applied when the launcher
+    /// stopped is kept ([`NodePaths::zebrad_config_abandoned`]); `None` when
+    /// there was no `zebrad.toml`.
+    pub abandoned: Option<PathBuf>,
+}
+
+impl fmt::Display for Recovered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "a configuration change was interrupted by a launcher exit; restored the previous zebrad.toml",
+        )?;
+        match &self.abandoned {
+            Some(path) => write!(f, " and kept the interrupted one as {}", path.display()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Rolls back a configuration change interrupted by a launcher crash. Call it
-/// at launcher start, before zebrad is started.
+/// at launcher start, before zebrad is started. The interrupted file is kept
+/// as `zebrad.toml.abandoned` first: the edit has no other copy.
 ///
 /// Returns `None` when no change was pending.
 pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
@@ -659,9 +699,9 @@ pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
     if !marker.exists() {
         return Ok(None);
     }
-    let abandoned_text = match fs::read_to_string(paths.zebrad_config()) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+    let abandoned_bytes = match fs::read(paths.zebrad_config()) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
     };
     if !paths.zebrad_config_backup().exists() {
@@ -671,8 +711,31 @@ pub fn recover(paths: &NodePaths) -> Result<Option<Recovered>, ConfigError> {
         fsutil::remove_if_exists(&marker)?;
         return Ok(None);
     }
+    let abandoned = match abandoned_bytes {
+        Some(bytes) => {
+            let path = paths.zebrad_config_abandoned();
+            fsutil::write_atomic(&path, &bytes)?;
+            Some(path)
+        }
+        None => None,
+    };
     restore_backup(paths)?;
-    Ok(Some(Recovered { abandoned_text }))
+    Ok(Some(Recovered { abandoned }))
+}
+
+/// [`recover`], for a caller that holds the node's config permit, so that no
+/// change is in flight: a pending marker is then one an earlier change left
+/// when its rollback or its commit failed, or one the recovery at launch
+/// could not clear. Undoing that change now, as the next launch would, keeps
+/// every later save and reset from being refused until then.
+pub fn recover_leftover(paths: &NodePaths) -> Result<(), ConfigError> {
+    if let Some(recovered) = recover(paths)? {
+        tracing::warn!(
+            abandoned = ?recovered.abandoned,
+            "restored the zebrad.toml from before a configuration change that could not finish"
+        );
+    }
+    Ok(())
 }
 
 fn restore_backup(paths: &NodePaths) -> Result<(), ConfigError> {
@@ -1151,6 +1214,46 @@ tx_cost_limit = 1000
         assert_eq!(read(&paths).expect("read"), current);
     }
 
+    /// A file saved from a Windows editor ends its lines with CRLF. Rewritten by toml_edit, it
+    /// came back with LF after keys and headers and CRLF in comments and blank lines, and the
+    /// Configure page, which writes every line of such a file with CRLF, never matched it.
+    #[test]
+    fn a_crlf_file_keeps_crlf_line_endings() {
+        let (_dir, paths, keys) = setup();
+        ensure(&paths, &keys).expect("ensure");
+        let crlf = |text: &str| text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let all_crlf = |text: &str| !text.replace("\r\n", "").contains('\n');
+        let managed = fs::read_to_string(paths.zebrad_config()).expect("read");
+
+        // A managed key ensure sets again.
+        let user = crlf(&format!(
+            "{}\n# mine\n[mempool]\ntx_cost_limit = 1000\n",
+            managed.replace("127.0.0.1:9999", "127.0.0.1:1")
+        ));
+        fs::write(paths.zebrad_config(), &user).expect("write");
+        assert!(ensure(&paths, &keys).expect("ensure"));
+        let ensured = read(&paths).expect("read");
+        assert!(all_crlf(&ensured.text), "{:?}", ensured.text);
+        assert_eq!(ensured.text, user.replace("127.0.0.1:1", "127.0.0.1:9999"));
+
+        // A save of the draft the Configure page makes of it.
+        let edited = ensured.text.replace("1000", "2000");
+        begin_apply_with_managed(&paths, &edited, &ensured.token, &keys)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        assert_eq!(read(&paths).expect("read").text, edited);
+
+        // An LF file stays LF.
+        let lf = edited.replace("\r\n", "\n");
+        let current = read(&paths).expect("read");
+        begin_apply_with_managed(&paths, &lf, &current.token, &keys)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        assert_eq!(read(&paths).expect("read").text, lf);
+    }
+
     #[test]
     fn recover_rolls_back_an_interrupted_apply() {
         let (_dir, paths, keys) = setup();
@@ -1160,13 +1263,23 @@ tx_cost_limit = 1000
         // Simulate a launcher crash: the pending apply is never resolved.
         drop(begin_apply(&paths, new_text, &original.token).expect("begin"));
 
+        let recovered = recover(&paths).expect("recover").expect("rolled back");
         assert_eq!(
-            recover(&paths).expect("recover"),
-            Some(Recovered {
-                abandoned_text: new_text.to_string()
-            })
+            recovered,
+            Recovered {
+                abandoned: Some(paths.zebrad_config_abandoned())
+            }
         );
+        // The launcher log names where it is.
+        let kept = paths.zebrad_config_abandoned().display().to_string();
+        assert!(recovered.to_string().ends_with(&kept), "{recovered}");
         assert_eq!(read(&paths).expect("read"), original);
+        // The edit the launcher exit interrupted is kept next to the restored file.
+        assert_eq!(
+            fs::read_to_string(paths.config_dir().join("zebrad.toml.abandoned"))
+                .expect("the abandoned file is kept"),
+            new_text
+        );
         assert_eq!(recover(&paths).expect("second recover"), None);
     }
 
@@ -1183,16 +1296,51 @@ tx_cost_limit = 1000
         assert_eq!(doc, read(&paths).expect("read"));
         assert_eq!(doc.path, paths.zebrad_config().display().to_string());
         assert_eq!(
-            fs::read_to_string(paths.zebrad_config_backup()).expect("backup"),
+            fs::read_to_string(paths.zebrad_config_before_reset()).expect("kept"),
             user
         );
         assert_eq!(
             files(paths.config_dir()),
-            ["zebrad.toml", "zebrad.toml.bak"]
+            ["zebrad.toml", "zebrad.toml.before-reset"]
         );
         // The result is what ensure keeps.
         ensure(&paths, &keys).expect("ensure");
         assert_eq!(read(&paths).expect("read").token, doc.token);
+    }
+
+    /// After a reset, the user puts settings back one at a time from the file the reset
+    /// replaced, saving after each: a save must not replace the reset's copy of that file.
+    #[test]
+    fn a_save_after_a_reset_keeps_the_file_from_before_the_reset() {
+        let (_dir, paths, keys) = setup();
+        ensure(&paths, &keys).expect("ensure");
+        let custom = format!(
+            "{}\n# my settings\n[mempool]\ntx_cost_limit = 1\n",
+            read(&paths).expect("read").text
+        );
+        fs::write(paths.zebrad_config(), &custom).expect("customize");
+        let minimal = reset(&paths, &keys).expect("reset");
+
+        let one_back = format!("{}\n[mempool]\ntx_cost_limit = 1\n", minimal.text);
+        begin_apply(&paths, &one_back, &minimal.token)
+            .expect("begin")
+            .commit()
+            .expect("commit");
+        let kept: Vec<String> = files(paths.config_dir())
+            .into_iter()
+            .filter(|name| {
+                fs::read_to_string(paths.config_dir().join(name))
+                    .ok()
+                    .as_ref()
+                    == Some(&custom)
+            })
+            .collect();
+        assert_eq!(kept, ["zebrad.toml.before-reset"]);
+        // The rollback slot holds the file the save replaced.
+        assert_eq!(
+            fs::read_to_string(paths.zebrad_config_backup()).expect("backup"),
+            minimal.text
+        );
     }
 
     #[test]
@@ -1208,7 +1356,7 @@ tx_cost_limit = 1000
         fs::write(paths.zebrad_config(), &broken).expect("write");
         reset(&paths, &keys).expect("reset broken");
         assert_eq!(
-            fs::read(paths.zebrad_config_backup()).expect("backup"),
+            fs::read(paths.zebrad_config_before_reset()).expect("kept"),
             broken
         );
         validate(&read(&paths).expect("read").text).expect("valid");

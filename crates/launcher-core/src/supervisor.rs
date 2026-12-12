@@ -34,6 +34,7 @@ use std::{
 
 use launcher_types::{ExitInfo, LogLevel, LogLine, PortRole, Status};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tracing::Instrument;
 
 use crate::{
     logfile::RotatingLogConfig,
@@ -158,6 +159,10 @@ pub enum SupervisorError {
     /// started; the message names it.
     #[error("{0}")]
     PortInUse(String),
+    /// The start was waiting for an earlier stop to finish, and a stop sent after it cancelled
+    /// it, so zebrad was not started again.
+    #[error("a stop sent after the start cancelled it")]
+    Cancelled,
     /// The supervisor is shutting down or has shut down.
     #[error("the supervisor has shut down")]
     Closed,
@@ -235,6 +240,8 @@ pub struct SupervisorHandle {
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
+/// The actor and its log-file writer log inside the span that is current
+/// here, so a node's supervisor started in the node's span logs to that node.
 ///
 /// zebrad is not started until [`SupervisorHandle::start`] is called.
 pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
@@ -246,7 +253,7 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
     let (probe_tx, probe_rx) = watch::channel(None);
     let stop_grace = config.stop_grace;
     let actor = actor::Actor::new(config, cmd_rx, status_tx, probe_tx)?;
-    tokio::spawn(actor.run());
+    tokio::spawn(actor.run().in_current_span());
     Ok(SupervisorHandle {
         cmd: cmd_tx,
         status: status_rx,
@@ -329,8 +336,9 @@ impl SupervisorHandle {
     }
 
     /// Stops zebrad (gracefully, then by force after the grace period) and
-    /// waits until it has exited. Cancels a pending restart. Does nothing if
-    /// zebrad is not running.
+    /// waits until it has exited. Cancels a pending restart, and a start sent
+    /// while an earlier stop was under way ([`SupervisorError::Cancelled`]).
+    /// Does nothing if zebrad is not running.
     pub async fn stop(&self) -> Result<(), SupervisorError> {
         let (reply, response) = oneshot::channel();
         self.send(Cmd::Stop { reply }).await?;
