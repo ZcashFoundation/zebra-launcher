@@ -69,9 +69,11 @@ struct PeersPage {
     off: RwSignal<Vec<NodeId>>,
     set: RwSignal<PeerSetKind>,
     range: RwSignal<Range>,
-    /// What to ask for: nothing unless the page is on screen in a visible window and a node
-    /// runs. The chips do not change it.
-    wanted: Memo<Option<(PeersQuery, Range, Vec<Run>)>>,
+    /// The report to ask for, and the history: nothing unless the page is on screen in a
+    /// visible window and a node runs. The chips change neither, the set and its state only
+    /// the report, the range only the history.
+    wanted: Memo<Option<(PeersQuery, Vec<Run>)>>,
+    wanted_history: Memo<Option<(Network, Range, Vec<Run>)>>,
     report: RwSignal<Option<PeersReport>>,
     history: RwSignal<Option<PeerHistory>>,
     /// The runs a book report found without `getnodeaddresses`.
@@ -100,18 +102,23 @@ impl PeersPage {
         });
         let set = RwSignal::new(PeerSetKind::Connected);
         let range = RwSignal::new(Range::Hour4);
-        let wanted = Memo::new(move |_| {
-            let (network, set) = (network.get(), set.get());
+        let runs = move || {
             let runs = (tab.get() == Tab::Peers && shown.get()).then(|| running.get());
-            let runs = runs.filter(|runs| !runs.is_empty());
-            runs.map(|runs| (PeersQuery { network, set }, range.get(), runs))
-        });
+            runs.filter(|runs| !runs.is_empty())
+        };
+        let query = move || PeersQuery {
+            network: network.get(),
+            set: set.get(),
+        };
+        let wanted = Memo::new(move |_| Some((query(), runs()?)));
+        let wanted_history = Memo::new(move |_| Some((network.get(), range.get(), runs()?)));
         PeersPage {
             running,
             off: RwSignal::new(Vec::new()),
             set,
             range,
             wanted,
+            wanted_history,
             report: RwSignal::new(None),
             history: RwSignal::new(None),
             no_book: RwSignal::new(Vec::new()),
@@ -148,7 +155,7 @@ impl PeersPage {
             nodes.any(|node| node.node == *id && node.source == SetSource::NoBook)
         };
         if book {
-            let lacking: Vec<Run> = wanted.2.iter().filter(lacks).cloned().collect();
+            let lacking: Vec<Run> = wanted.1.iter().filter(lacks).cloned().collect();
             self.no_book.set(lacking);
         }
         // A failed fetch is not tried again before BOOK_EVERY, so only a book still to come is.
@@ -167,8 +174,8 @@ impl PeersPage {
         follow: bool,
         call: impl AsyncFn(Network, Option<u64>, Option<u64>) -> ApiResult<PeerHistory>,
     ) -> Option<String> {
-        let wanted = self.wanted.try_get_untracked().flatten()?;
-        let (network, range) = (wanted.0.network, wanted.1.span().map(|span| span.as_secs()));
+        let wanted = self.wanted_history.try_get_untracked().flatten()?;
+        let (network, range) = (wanted.0, wanted.1.span().map(|span| span.as_secs()));
         let old = follow.then(|| self.history.try_get_untracked().flatten());
         let old = old.flatten();
         let since = old.as_ref().map(|old| old.at);
@@ -177,7 +184,7 @@ impl PeersPage {
             answer = call(network, range, None).await.map(Some);
         }
         match self.failed(1, answer) {
-            Ok(history) if self.wanted.try_get_untracked().flatten() == Some(wanted) => {
+            Ok(history) if self.wanted_history.try_get_untracked().flatten() == Some(wanted) => {
                 self.history.set(history);
                 None
             }
@@ -194,10 +201,17 @@ impl PeersPage {
         result.map_err(|error| (was == Some(false)).then(|| error.to_string()))
     }
 
-    /// Asks at once and every [`PEERS_EVERY`] while wanted, and early while a book waits.
+    /// Asks for the report and for the history at once and every [`PEERS_EVERY`] while each is
+    /// wanted, and for the report early while a book waits.
     fn ask_while_wanted(self, banner: RwSignal<Option<String>>) {
-        let both = move |follow, query| {
-            self.ask_report(banner, query);
+        let first = move |_: &_| {
+            let next = |quick: &mut (u32, u8)| *quick = (quick.0.wrapping_add(1), 0);
+            self.quick.update_value(next);
+            self.ask_report(banner, self.quick.get_value().0);
+        };
+        let again = move |_: &_| self.ask_report(banner, self.quick.get_value().0);
+        ask_while(self.wanted, PEERS_EVERY, first, again);
+        let history = move |follow| {
             spawn_local(async move {
                 let call = async |network, range, since| {
                     api::get_peer_history(network, range, since).await
@@ -207,13 +221,8 @@ impl PeersPage {
                 }
             });
         };
-        let first = move |_: &_| {
-            let next = |quick: &mut (u32, u8)| *quick = (quick.0.wrapping_add(1), 0);
-            self.quick.update_value(next);
-            both(false, self.quick.get_value().0);
-        };
-        let again = move |_: &_| both(true, self.quick.get_value().0);
-        ask_while(self.wanted, PEERS_EVERY, first, again);
+        let (first, again) = (move |_: &_| history(false), move |_: &_| history(true));
+        ask_while(self.wanted_history, PEERS_EVERY, first, again);
     }
 
     /// The report's set of the node `id`, if it has one.
@@ -655,22 +664,28 @@ mod tests {
     }
 
     /// §4.6: the page asks only while it is on screen in a visible window and a node runs; the
-    /// chips do not change what it asks, so a chip change projects the report it holds.
+    /// chips do not change what it asks, so a chip change projects the report it holds. A set
+    /// or state change asks for the report alone, a range change for the history alone.
     #[test]
     fn asks_wait_for_the_tab_and_the_window_and_a_chip_change_asks_nothing() {
         Owner::new().with(|| {
             let (a, b) = (running_node("zebra-a", 1), running_node("zebra-b", 1));
             let (page, tab, shown) = page(vec![a, b]);
-            let asked = page.wanted.get_untracked().expect("on screen");
-            assert_eq!(
-                (asked.0.set, asked.1),
-                (PeerSetKind::Connected, Range::Hour4)
-            );
+            let asks = || {
+                (
+                    page.wanted.get_untracked(),
+                    page.wanted_history.get_untracked(),
+                )
+            };
+            let asked = asks();
+            let (set, range) = (asked.0.as_ref().map(|wanted| wanted.0.set), &asked.1);
+            assert_eq!(set, Some(PeerSetKind::Connected));
+            assert_eq!(range.as_ref().map(|wanted| wanted.1), Some(Range::Hour4));
             tab.set(Tab::Dashboard);
-            assert_eq!(page.wanted.get_untracked(), None, "another tab");
+            assert_eq!(asks(), (None, None), "another tab");
             tab.set(Tab::Peers);
             shown.set(false);
-            assert_eq!(page.wanted.get_untracked(), None, "a hidden window");
+            assert_eq!(asks(), (None, None), "a hidden window");
             shown.set(true);
 
             let held = report(
@@ -686,11 +701,7 @@ mod tests {
             };
             assert_eq!(overlap(&[]), "9 IPs in the chosen sets · 2 in all of them");
             page.off.set(vec![id("zebra-b")]);
-            assert_eq!(
-                page.wanted.get_untracked(),
-                Some(asked.clone()),
-                "nothing asked"
-            );
+            assert_eq!(asks(), asked, "nothing asked");
             assert_eq!(
                 overlap(&page.off.get_untracked()),
                 "Pick a second node on Mainnet to compare"
@@ -698,14 +709,14 @@ mod tests {
             assert_eq!(project(&held.masks, 0b01), [(0b01, 5)]);
 
             page.set.set(PeerSetKind::Book { state: None });
-            assert_ne!(
-                page.wanted.get_untracked(),
-                Some(asked),
-                "a set change asks"
-            );
+            let book = asks();
+            assert!(book.0 != asked.0 && book.1 == asked.1, "the report alone");
+            page.range.set(Range::Hour1);
+            let hour = asks();
+            assert!(hour.0 == book.0 && hour.1 != book.1, "the history alone");
             b.record_status_at(Status::default(), UNIX_EPOCH);
             a.record_status_at(Status::default(), UNIX_EPOCH);
-            assert_eq!(page.wanted.get_untracked(), None, "no node runs");
+            assert_eq!(asks(), (None, None), "no node runs");
         });
     }
 
