@@ -13,10 +13,14 @@
 //!
 //! Only the fields the launcher shows are decoded; zebrad may add others.
 //! Beyond the handful of required fields every field is optional, so a field
-//! a zebrad release renames or drops cannot fail the whole poll.
+//! a zebrad release renames or drops cannot fail the whole poll. Answers are
+//! untrusted: every body is capped ([`BODY_CAP`], [`BOOK_BODY_CAP`]), and peer
+//! lists keep their first entries only ([`Bounded`]).
 
 use std::{
     collections::BTreeMap,
+    fmt,
+    marker::PhantomData,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -28,12 +32,21 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use launcher_types::{PeerInfo, RpcProblemKind};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, IgnoredAny, SeqAccess, Visitor},
+};
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 
 /// How long one call may take, unless it names its own limit with `call_timeout`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most bytes an answer may have, but an address book's: a `getpeerinfo` of 300 peers whose
+/// 256-byte agents JSON escapes to about 1.7 KB each takes about 0.5 MB.
+pub const BODY_CAP: usize = 1 << 20;
+/// The most bytes `getnodeaddresses` may answer: 5,000 verbose entries of at most 608 B, with
+/// cleaned agents, take about 3.04 MB.
+pub const BOOK_BODY_CAP: usize = 4 << 20;
 /// The HTTP status of a refused cookie.
 const UNAUTHORIZED: u16 = 401;
 /// Why building a loopback HTTP client cannot fail.
@@ -72,6 +85,9 @@ pub enum RpcError {
     /// The response was not the expected JSON.
     #[error("unexpected RPC response: {0}")]
     InvalidResponse(String),
+    /// The response's body was longer than the call allows.
+    #[error("the RPC response is larger than the call allows")]
+    TooLarge,
 }
 
 impl RpcError {
@@ -88,6 +104,7 @@ impl RpcError {
             RpcError::EmptyResponse => RpcProblemKind::Empty,
             RpcError::Rpc { code, .. } => RpcProblemKind::Rpc(*code),
             RpcError::InvalidResponse(_) => RpcProblemKind::Invalid,
+            RpcError::TooLarge => RpcProblemKind::TooLarge,
         }
     }
 }
@@ -232,11 +249,11 @@ pub struct MempoolInfo {
     pub usage: Option<u64>,
 }
 
-/// One `getpeerinfo` entry, in zebrad's field names.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+/// One `getpeerinfo` entry, in zebrad's field names. `addr` is required, so an entry that names
+/// no peer fails the answer. `Debug` prints neither the address nor the user agent.
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct Peer {
     /// The peer's address, `ip:port`.
-    #[serde(default)]
     pub addr: String,
     /// The peer connected to us (true) or we to it (false).
     #[serde(default)]
@@ -261,6 +278,83 @@ pub struct Peer {
     pub pingtime: Option<f64>,
 }
 
+impl fmt::Debug for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Peer")
+            .field("inbound", &self.inbound)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One `getnodeaddresses` entry. Zeal reads the address and port of a default entry, and the
+/// state, direction, last message and agent of a verbose one; its other fields are not read, so
+/// the times a peer claimed and the node's dialling history never reach Zeal's memory. zebrad
+/// leaves out the fields it does not know, and they decode as zero or empty. `Debug` prints
+/// neither the address nor the user agent.
+#[derive(Clone, Default, PartialEq, Deserialize)]
+pub struct NodeAddress {
+    /// The IP address.
+    pub address: String,
+    /// The port: for an inbound entry, the one the peer connected from.
+    pub port: u16,
+    /// `connected`, `never_connected`, `failed` or `connecting`. Only a verbose answer has it.
+    #[serde(default)]
+    pub connection_state: Option<String>,
+    /// An inbound connection created the entry.
+    #[serde(default)]
+    pub inbound: bool,
+    /// The node's own time of the peer's last message, in seconds since the epoch; 0 for none.
+    #[serde(default)]
+    pub last_response: u32,
+    /// The user agent of the peer's last handshake; empty when unknown.
+    #[serde(default)]
+    pub subver: String,
+}
+
+impl fmt::Debug for NodeAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeAddress")
+            .field("connection_state", &self.connection_state)
+            .field("inbound", &self.inbound)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A JSON array read up to its first `N` entries. The rest are skipped unread, so however many
+/// entries a node lists, Zeal holds `N` at most.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bounded<T, const N: usize> {
+    /// The first `N` entries, or fewer.
+    pub items: Vec<T>,
+    /// The array had more than `N` entries.
+    pub truncated: bool,
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Bounded<T, N> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries<T, const N: usize>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Entries<T, N> {
+            type Value = Bounded<T, N>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while items.len() < N
+                    && let Some(item) = seq.next_element()?
+                {
+                    items.push(item);
+                }
+                let truncated = seq.next_element::<IgnoredAny>()?.is_some();
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Bounded { items, truncated })
+            }
+        }
+        deserializer.deserialize_seq(Entries(PhantomData))
+    }
+}
+
 impl From<Peer> for PeerInfo {
     /// The wire form: empty strings and zeros become `None`.
     fn from(peer: Peer) -> Self {
@@ -271,7 +365,9 @@ impl From<Peer> for PeerInfo {
             user_agent: (!peer.subver.is_empty()).then_some(peer.subver),
             protocol_version: (peer.version != 0).then_some(peer.version),
             state: (!peer.connection_state.is_empty()).then_some(peer.connection_state),
-            last_seen: (last_seen != 0).then(|| UNIX_EPOCH + Duration::from_secs(last_seen)),
+            last_seen: (last_seen != 0)
+                .then(|| UNIX_EPOCH.checked_add(Duration::from_secs(last_seen)))
+                .flatten(),
             ping_secs: peer.pingtime,
         }
     }
@@ -388,9 +484,41 @@ impl RpcClient {
         Ok(response.status() == reqwest::StatusCode::OK)
     }
 
-    /// `getpeerinfo`: one entry per peer; the count is the length.
-    pub async fn get_peer_info(&self) -> Result<Vec<Peer>, RpcError> {
+    /// `getpeerinfo`: one entry per peer, the first 1,000.
+    pub async fn get_peer_info(&self) -> Result<Bounded<Peer, 1_000>, RpcError> {
         self.call("getpeerinfo", json!([])).await
+    }
+
+    /// `getnodeaddresses` for every entry, in up to [`BOOK_BODY_CAP`]. With `verbose`
+    /// (`[0, null, true]`), zebrad from Zebra PR #12847 lists its whole address book with states,
+    /// 5,000 entries at most, and refuses with `-8` when its RPC has no authentication. Without
+    /// (`[0]`), the node lists the addresses it gossips: its book's and its own, 5,001 at most.
+    /// A node whose method lacks `verbose` ignores it and answers that list, so the caller tells
+    /// the two apart by `connection_state`. The bound follows the answer's shape: only a list
+    /// whose every kept entry has a state is cut to 5,000.
+    pub async fn get_node_addresses(
+        &self,
+        verbose: bool,
+    ) -> Result<Bounded<NodeAddress, 5_001>, RpcError> {
+        let params = if verbose {
+            json!([0, null, true])
+        } else {
+            json!([0])
+        };
+        let mut book: Bounded<NodeAddress, 5_001> = self
+            .call_capped("getnodeaddresses", params, REQUEST_TIMEOUT, BOOK_BODY_CAP)
+            .await?;
+        if verbose
+            && book.items.len() > 5_000
+            && book
+                .items
+                .iter()
+                .all(|entry| entry.connection_state.is_some())
+        {
+            book.items.truncate(5_000);
+            book.truncated = true;
+        }
+        Ok(book)
     }
 
     /// Calls `method` with `params` and decodes the result, within [`REQUEST_TIMEOUT`].
@@ -409,10 +537,24 @@ impl RpcClient {
         params: Value,
         timeout: Duration,
     ) -> Result<T, RpcError> {
+        self.call_capped(method, params, timeout, BODY_CAP).await
+    }
+
+    /// Like [`RpcClient::call_timeout`], with an answer of at most `cap` bytes.
+    async fn call_capped<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cap: usize,
+    ) -> Result<T, RpcError> {
         let sent = self.authorization().await?;
-        match self.exchange(&sent, method, params.clone(), timeout).await {
+        match self
+            .exchange(&sent, method, params.clone(), timeout, cap)
+            .await
+        {
             Err(err) if may_be_stale_cookie(&err) => match self.reread(&sent).await {
-                Some(fresh) => self.exchange(&fresh, method, params, timeout).await,
+                Some(fresh) => self.exchange(&fresh, method, params, timeout, cap).await,
                 None => Err(err),
             },
             other => other,
@@ -451,17 +593,18 @@ impl RpcClient {
     }
 
     /// One request with `authorization` and its decoded result, counted. `timeout` replaces
-    /// the client's own for this request.
+    /// the client's own for this request, and an answer over `cap` bytes is refused.
     async fn exchange<T: DeserializeOwned>(
         &self,
         authorization: &str,
         method: &str,
         params: Value,
         timeout: Duration,
+        cap: usize,
     ) -> Result<T, RpcError> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         self.shared.requests.fetch_add(1, Ordering::Relaxed);
-        let response = self
+        let mut response = self
             .shared
             .http
             .post(&self.shared.url)
@@ -474,11 +617,24 @@ impl RpcClient {
         if !status.is_success() {
             return Err(RpcError::Status(status.as_u16()));
         }
-        let bytes = response.bytes().await?;
-        if bytes.is_empty() {
+        // Refused unread when the node says it is too long, and else counted as it streams in.
+        if response
+            .content_length()
+            .is_some_and(|length| usize::try_from(length).unwrap_or(usize::MAX) > cap)
+        {
+            return Err(RpcError::TooLarge);
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            match body.len().checked_add(chunk.len()) {
+                Some(read) if read <= cap => body.extend_from_slice(&chunk),
+                _ => return Err(RpcError::TooLarge),
+            }
+        }
+        if body.is_empty() {
             return Err(RpcError::EmptyResponse);
         }
-        decode(&bytes)
+        decode(&body)
     }
 }
 
@@ -510,7 +666,10 @@ fn may_be_stale_cookie(err: &RpcError) -> bool {
         RpcError::Status(status) => *status == UNAUTHORIZED,
         RpcError::EmptyResponse => true,
         RpcError::Http(err) => !err.is_timeout(),
-        RpcError::Cookie { .. } | RpcError::Rpc { .. } | RpcError::InvalidResponse(_) => false,
+        RpcError::Cookie { .. }
+        | RpcError::Rpc { .. }
+        | RpcError::InvalidResponse(_)
+        | RpcError::TooLarge => false,
     }
 }
 
@@ -553,7 +712,7 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RpcError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -629,7 +788,7 @@ mod tests {
 
     /// A client of `addr` with a cookie file that holds `__cookie__:x`, and the folder that
     /// keeps the file.
-    fn client_of(addr: SocketAddr) -> (RpcClient, tempfile::TempDir) {
+    pub(crate) fn client_of(addr: SocketAddr) -> (RpcClient, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let cookie_file = dir.path().join(".cookie");
         std::fs::write(&cookie_file, "__cookie__:x").expect("write");
@@ -667,6 +826,7 @@ mod tests {
         assert!(!may_be_stale_cookie(&RpcError::InvalidResponse(
             String::new()
         )));
+        assert!(!may_be_stale_cookie(&RpcError::TooLarge));
     }
 
     /// Each variant gives its kind; a connection error is a refusal, a timeout or another
@@ -734,6 +894,7 @@ mod tests {
                 RpcError::InvalidResponse("no result".into()),
                 RpcProblemKind::Invalid,
             ),
+            (RpcError::TooLarge, RpcProblemKind::TooLarge),
         ] {
             assert_eq!(err.kind(), kind, "{err:?}");
         }
@@ -848,18 +1009,17 @@ mod tests {
 
     #[test]
     fn peers_decode_in_zebrad_shape_and_convert() {
-        let peers: Vec<Peer> = decode(
+        let peers: Bounded<Peer, 1_000> = decode(
             br#"{"result":[
                 {"addr":"192.0.2.1:8233","services":"0000000000000001","lastrecv":1800000000,
                  "inbound":true,"banscore":0,"subver":"/Zebra:7.0.0/","version":170140,
                  "connection_state":"connected","pingtime":0.012,"pingwait":0.0},
-                {"addr":"192.0.2.2:8233","inbound":false,"lastsend":1800000010,"state":"failed"},
-                {}
+                {"addr":"192.0.2.2:8233","inbound":false,"lastsend":1800000010,"state":"failed"}
             ]}"#,
         )
         .expect("ok");
-        assert_eq!(peers.len(), 3);
-        let infos: Vec<PeerInfo> = peers.into_iter().map(PeerInfo::from).collect();
+        assert!(!peers.truncated);
+        let infos: Vec<PeerInfo> = peers.items.into_iter().map(PeerInfo::from).collect();
         assert_eq!(
             infos[0],
             PeerInfo {
@@ -881,11 +1041,218 @@ mod tests {
         assert_eq!(infos[1].user_agent, None);
         assert_eq!(infos[1].protocol_version, None);
         assert_eq!(infos[1].ping_secs, None);
-        // Nothing known: nothing invented.
-        assert_eq!(infos[2].addr, "");
-        assert!(!infos[2].inbound);
-        assert_eq!(infos[2].last_seen, None);
-        assert_eq!(infos[2].state, None);
+    }
+
+    /// A JSON-RPC answer of `result`, padded with spaces to `size` bytes when it is shorter.
+    fn answer(result: &str, size: usize) -> Vec<u8> {
+        let mut body = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{result}}}"#).into_bytes();
+        body.resize(size.max(body.len()), b' ');
+        body
+    }
+
+    /// A loopback server that answers every request with `body` and closes the connection, with
+    /// a Content-Length when `length` and else streamed until it closes, and sends each
+    /// request's JSON on the channel.
+    pub(crate) async fn answering_server(
+        body: Vec<u8>,
+        length: bool,
+    ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let (requests, received) = tokio::sync::mpsc::unbounded_channel();
+        let body = Arc::new(body);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (body, requests) = (body.clone(), requests.clone());
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut request_length = 0;
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).await.is_ok_and(|read| read > 2) {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            request_length = value.trim().parse().expect("a length");
+                        }
+                        line.clear();
+                    }
+                    let mut request = vec![0; request_length];
+                    stream.read_exact(&mut request).await.expect("the request");
+                    let _ = requests.send(serde_json::from_slice(&request).expect("JSON"));
+                    let length = match length {
+                        true => format!("Content-Length: {}\r\n", body.len()),
+                        false => String::new(),
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
+                    let stream = stream.get_mut();
+                    // Zeal may close the connection once it has read enough.
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (addr, received)
+    }
+
+    /// An answer of 1 MiB is read, and one a byte longer is refused, whether the node says its
+    /// length first or streams it.
+    #[tokio::test]
+    async fn answers_are_capped_at_one_mib() {
+        for length in [true, false] {
+            let (addr, _requests) = answering_server(answer("7", BODY_CAP), length).await;
+            let (client, _dir) = client_of(addr);
+            let count: u64 = client
+                .call("getblockcount", json!([]))
+                .await
+                .expect("1 MiB");
+            assert_eq!(count, 7);
+
+            let (addr, _requests) = answering_server(answer("7", BODY_CAP + 1), length).await;
+            let (client, _dir) = client_of(addr);
+            let err = client
+                .call::<u64>("getblockcount", json!([]))
+                .await
+                .expect_err("a byte too long");
+            assert!(matches!(err, RpcError::TooLarge), "{length}: {err:?}");
+        }
+    }
+
+    /// The address book may take 4 MiB where `getpeerinfo` may not, and its verbose ask is
+    /// `[0, null, true]`.
+    #[tokio::test]
+    async fn the_address_book_may_take_four_mib() {
+        let entry = r#"{"address":"192.0.2.1","port":8233}"#;
+        let body = answer(&format!("[{entry},{entry}]"), 7 * BODY_CAP / 2);
+        let (addr, mut requests) = answering_server(body, true).await;
+        let (client, _dir) = client_of(addr);
+        let book = client.get_node_addresses(true).await.expect("3.5 MiB");
+        assert_eq!(book.items.len(), 2);
+        let asked = requests.recv().await.expect("a request");
+        assert_eq!(asked["method"], "getnodeaddresses");
+        assert_eq!(asked["params"].to_string(), "[0,null,true]");
+        client.get_node_addresses(false).await.expect("3.5 MiB");
+        let asked = requests.recv().await.expect("a request");
+        assert_eq!(asked["params"].to_string(), "[0]");
+
+        let err = client.get_peer_info().await.expect_err("over 1 MiB");
+        assert!(matches!(err, RpcError::TooLarge), "{err:?}");
+    }
+
+    /// Asked with `verbose`, a full book (every entry has a state) keeps 5,000 entries, while the
+    /// gossiped set of a node that ignores `verbose` keeps 5,001: its book and its own listener.
+    #[tokio::test]
+    async fn address_books_are_bounded_by_their_shape() {
+        let full = r#"{"address":"192.0.2.1","port":8233,"connection_state":"connected"}"#;
+        let gossiped = r#"{"address":"192.0.2.1","port":8233}"#;
+        for (entry, count, kept, truncated) in [
+            (full, 5_001, 5_000, true),
+            (gossiped, 5_001, 5_001, false),
+            (gossiped, 5_002, 5_001, true),
+        ] {
+            let body = answer(&format!("[{}]", vec![entry; count].join(",")), 0);
+            let (addr, _requests) = answering_server(body, true).await;
+            let (client, _dir) = client_of(addr);
+            let book = client.get_node_addresses(true).await.expect("under 4 MiB");
+            let got = (book.items.len(), book.truncated);
+            assert_eq!(got, (kept, truncated), "{count} entries like {entry}");
+        }
+    }
+
+    /// 1 MiB of peers keeps the first 1,000 and skips the rest unread: the last entry would
+    /// fail the answer if it were read, as an entry without `addr` among the first does.
+    #[tokio::test]
+    async fn peer_lists_keep_their_first_thousand_entries() {
+        let entry = r#"{"addr":"192.0.2.1:8233"}"#;
+        let mut entries = vec![entry; BODY_CAP / (entry.len() + 1) - 4];
+        entries.push("{}");
+        let body = answer(&format!("[{}]", entries.join(",")), 0);
+        assert!(body.len() <= BODY_CAP, "{}", body.len());
+        let (addr, _requests) = answering_server(body, true).await;
+        let (client, _dir) = client_of(addr);
+        let peers = client.get_peer_info().await.expect("1 MiB");
+        assert_eq!(peers.items.len(), 1_000);
+        assert!(peers.truncated);
+
+        let err = decode::<Bounded<Peer, 1_000>>(&answer(&format!("[{entry},{{}}]"), 0))
+            .expect_err("an entry without addr");
+        assert!(matches!(err, RpcError::InvalidResponse(_)), "{err:?}");
+        for entry in [r#"{"port":8233}"#, r#"{"address":"192.0.2.1"}"#] {
+            let book = decode::<Bounded<NodeAddress, 5_001>>(&answer(&format!("[{entry}]"), 0));
+            assert!(matches!(book, Err(RpcError::InvalidResponse(_))), "{entry}");
+        }
+    }
+
+    /// A verbose entry gives its state, direction, last message and agent, and a default one
+    /// its address and port; the fields Zeal does not read, the other times among them, are
+    /// skipped.
+    #[test]
+    fn book_entries_decode_in_both_shapes() {
+        let book: Bounded<NodeAddress, 5_001> = decode(
+            br#"{"result":[
+                {"time":1765400150,"services":1,"address":"198.51.100.4","port":51734,
+                 "network":"ipv4","connection_state":"failed","inbound":true,"source":"inbound",
+                 "last_response":1765400150,"untrusted_last_seen":1765300000,
+                 "last_attempt":1765396000,"last_failure":1765400190,
+                 "subver":"/MagicBean:6.10.0/","version":170140},
+                {"time":1765400000,"services":1,"address":"2001:db8::5","port":8233,"network":"ipv6"}
+            ]}"#,
+        )
+        .expect("ok");
+        assert!(!book.truncated);
+        let verbose = NodeAddress {
+            address: "198.51.100.4".into(),
+            port: 51_734,
+            connection_state: Some("failed".into()),
+            inbound: true,
+            last_response: 1_765_400_150,
+            subver: "/MagicBean:6.10.0/".into(),
+        };
+        let default = NodeAddress {
+            address: "2001:db8::5".into(),
+            port: 8233,
+            ..NodeAddress::default()
+        };
+        assert!(book.items == [verbose, default]);
+    }
+
+    /// The `Debug` of a peer prints neither its address nor its agent.
+    #[test]
+    fn peers_print_no_address_and_no_agent() {
+        let peer = Peer {
+            addr: "198.51.100.9:8233".into(),
+            inbound: true,
+            subver: "/Zebra:7.3.0/".into(),
+            version: 170_140,
+            connection_state: "connected".into(),
+            lastrecv: 1_800_000_000,
+            lastsend: 1_800_000_000,
+            pingtime: Some(0.012),
+        };
+        let book = NodeAddress {
+            address: "198.51.100.9".into(),
+            port: 8233,
+            subver: "/Zebra:7.3.0/".into(),
+            ..NodeAddress::default()
+        };
+        let list = Bounded::<Peer, 1> {
+            items: vec![peer.clone()],
+            truncated: false,
+        };
+        for printed in [
+            format!("{peer:?}"),
+            format!("{book:#?}"),
+            format!("{:?}", PeerInfo::from(peer)),
+            format!("{list:?}"),
+        ] {
+            assert!(
+                !printed.contains("198.51.100.9") && !printed.contains("Zebra"),
+                "{printed}"
+            );
+        }
     }
 
     #[tokio::test]

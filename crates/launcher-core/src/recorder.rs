@@ -5,7 +5,8 @@
 //! ```text
 //!   ResourceHub ──RecMsg::RunClosed, Memory──┐
 //!   exit path ───RecMsg::Flush──────────────┴─▶ std mpsc ─▶ thread "zeal-recorder", every 10 s
-//!   every node's watches, Zeal's row, the computer's ──borrow──▶ │ one Row per series
+//!   every node's watches, PeerWatch's samples,
+//!   Zeal's row, the computer's ────────────────────────borrow──▶ │ one Row per series
 //!                                                                ├─▶ 6 h ring, tier files (store)
 //!                                                                └─▶ watch<Arc<Latest>>
 //! ```
@@ -32,12 +33,14 @@ use std::{
 use launcher_types::{
     MachineResources, MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, Status,
     history::{self, GAP_STEPS, Row, SeriesKind, SeriesReply, Span, series_from_rows},
+    peers::{COLUMNS, PeerHistory, peer_columns},
 };
 use tokio::sync::{oneshot, watch};
 
 use crate::{
     firstrun::{self, Measure},
     paths::Paths,
+    peers::Samples,
     process::TreeProbe,
     registry::{NodeHandle, RegistryHandle},
 };
@@ -48,7 +51,7 @@ pub mod store;
 pub use launcher_types::history::{MACHINE, ZEAL};
 pub use series::{CLOSE_AFTER, RING_ROWS};
 use series::{Closed, MachineSeries, NodeSeries, NodeView, ZealSeries, unix};
-use store::SeriesFiles;
+use store::{SeriesFiles, Tier};
 
 /// How often the Recorder takes a row of every series.
 pub const EVERY: Duration = Duration::from_secs(10);
@@ -139,6 +142,8 @@ pub enum RecMsg {
     Checkpoint(oneshot::Sender<()>),
     /// Chart series asked for ([`RecorderHandle::series`]), answered as soon as it comes.
     Series(SeriesQuery),
+    /// Peer history asked for ([`RecorderHandle::peer_history`]), answered as soon as it comes.
+    PeerHistory(PeerQuery),
 }
 
 /// A request for chart series: [`Recorder::series`]'s arguments and where to answer.
@@ -150,6 +155,15 @@ pub struct SeriesQuery {
     pub since: Option<u64>,
     pub reply: oneshot::Sender<SeriesReply>,
 }
+
+/// A request for peer history: [`Recorder::peer_history`]'s nodes, range and since, and where
+/// to answer.
+pub type PeerQuery = (
+    Vec<NodeId>,
+    Option<u64>,
+    Option<u64>,
+    oneshot::Sender<PeerHistory>,
+);
 
 /// The sending half of the Recorder's channel. Cheap to clone; sending never blocks.
 pub type RecorderSender = mpsc::Sender<RecMsg>;
@@ -182,6 +196,8 @@ pub async fn forget(
 pub struct NodeFeed {
     /// The node's id, which names its series in [`Latest`] and in the hub's messages.
     pub id: NodeId,
+    /// Its registry serial, which PeerWatch's samples carry.
+    pub serial: u64,
     /// The name people see, which its chart series carries for a legend.
     pub name: String,
     /// Its history's files, in its data folder: what tells one series from another.
@@ -211,6 +227,7 @@ impl NodeFeed {
     pub fn of(node: &NodeHandle) -> Self {
         Self {
             id: node.id.clone(),
+            serial: node.serial,
             name: node.watch_spec().borrow().name.clone(),
             files: SeriesFiles::node(&node.paths),
             state: node.state_dir(),
@@ -234,19 +251,23 @@ pub struct Sources {
     pub zeal: watch::Receiver<Option<NodeResources>>,
     /// The computer ([`crate::resources::MachineSampler`]).
     pub machine: watch::Receiver<Option<MachineResources>>,
+    /// PeerWatch's samples ([`crate::peers::PeerWatchHandle::samples`]).
+    pub peers: watch::Receiver<Samples>,
 }
 
 impl Sources {
-    /// The registry's nodes, its hub's row of Zeal, and `machine`.
+    /// The registry's nodes, its hub's row of Zeal, `machine` and PeerWatch's `peers`.
     pub fn of(
         registry: &RegistryHandle,
         machine: watch::Receiver<Option<MachineResources>>,
+        peers: watch::Receiver<Samples>,
     ) -> Self {
         let nodes = registry.watch_nodes();
         Self {
             nodes: Box::new(move || nodes.borrow().iter().map(NodeFeed::of).collect()),
             zeal: registry.hub().zeal(),
             machine,
+            peers,
         }
     }
 }
@@ -383,6 +404,20 @@ impl RecorderHandle {
             reply,
         };
         self.tx.send(RecMsg::Series(query)).ok()?;
+        tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
+    }
+
+    /// The peer history of `nodes`, as [`Recorder::peer_history`] builds it, answered as
+    /// [`series`](Self::series) are.
+    pub async fn peer_history(
+        &self,
+        nodes: Vec<NodeId>,
+        range: Option<u64>,
+        since: Option<u64>,
+    ) -> Option<PeerHistory> {
+        let (reply, answer) = oneshot::channel();
+        let query = (nodes, range, since, reply);
+        self.tx.send(RecMsg::PeerHistory(query)).ok()?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 }
@@ -526,10 +561,11 @@ impl Recorder {
             self.pending.push(message);
         }
         self.follow_nodes((self.sources.nodes)(), t);
+        let samples = Arc::clone(&self.sources.peers.borrow());
         let views: Vec<NodeView> = self
             .nodes
             .iter()
-            .map(|node| NodeView::of(&node.feed))
+            .map(|node| NodeView::of(&node.feed, samples.get(&node.feed.id)))
             .collect();
         let zeal = self.sources.zeal.borrow().clone();
         let machine = self.sources.machine.borrow().clone();
@@ -572,6 +608,7 @@ impl Recorder {
                     let _ = done.send(self.forget(&files, true));
                 }
                 RecMsg::Series(query) => self.answer(query),
+                RecMsg::PeerHistory(query) => self.answer_peers(query),
             }
         }
 
@@ -745,6 +782,7 @@ impl Recorder {
                 let _ = done.send(self.forget(&files, borrowed));
             }
             RecMsg::Series(query) => self.answer(query),
+            RecMsg::PeerHistory(query) => self.answer_peers(query),
             message => self.pending.push(message),
         }
     }
@@ -807,6 +845,69 @@ impl Recorder {
             let series = self.series(&query.names, query.kind, query.span, query.since);
             // The asker may stop waiting meanwhile.
             let _ = query.reply.send(series);
+        }
+    }
+
+    /// The peer history of `nodes`; one with no series gets none. [`peer_columns`] groups each
+    /// node's rows: for a `range` of seconds back from the last tick, the minute rows, in
+    /// columns of its 60th rounded up to a minute; without one, the 10-minute rows since the
+    /// oldest of any of the nodes (`Series::oldest`), in columns of that span's 60th
+    /// rounded up to 10 minutes. `since` is as [`Self::series`] takes it. The rows are read
+    /// back from the newest only as far as the first column's churn needs: a refresh with
+    /// `since` reads to a step before its first column, where the row that churn starts from
+    /// is unless a gap moved it, so about one column of rows, not 4 columns of 10-minute rows
+    /// that each span days.
+    pub fn peer_history(
+        &self,
+        nodes: &[NodeId],
+        range: Option<u64>,
+        since: Option<u64>,
+    ) -> PeerHistory {
+        let at = self.latest.borrow().at;
+        let now = if at == 0 { unix(SystemTime::now()) } else { at };
+        let since = SeriesReply::follows(since, at);
+        let found: Vec<&NodeSeries> = (nodes.iter())
+            .filter_map(|id| self.nodes.iter().find(|node| &node.feed.id == id))
+            .collect();
+        let (span, step, start) = match range {
+            Some(secs) => (Span::D1, 60, now.saturating_sub(secs)),
+            // The oldest stored row, and not after the tick, which rows from before a backward
+            // step of the clock are.
+            None => {
+                let stored = found
+                    .iter()
+                    .map(|node| node.series.oldest(Tier::TenMinutes));
+                (Span::All, 600, stored.flatten().fold(now, u64::min))
+            }
+        };
+        // A 60th of the span rounded up to a step; COLUMNS is 60, which any integer holds.
+        let column = now.saturating_sub(start).div_ceil(COLUMNS as u64);
+        let width = column.div_ceil(step).max(1).saturating_mul(step);
+        let from = since.map_or(start, |since| since.max(start));
+        // The first column counts its churn from the newest row before it, up to GAP_STEPS
+        // columns back.
+        let first = from - from % width;
+        let back_to = from.saturating_sub(width.saturating_mul(GAP_STEPS + 1));
+        let columns = |node: &&NodeSeries| {
+            let near = since.map(|_| node.series.rows(span, first.saturating_sub(step), now));
+            let near = near.filter(|rows| rows.iter().any(|row| row.t < first));
+            let rows = near.unwrap_or_else(|| node.series.rows(span, back_to, now));
+            (node.feed.id.clone(), peer_columns(&rows, width, from))
+        };
+        let nodes = found.iter().map(columns).collect();
+        PeerHistory {
+            at,
+            since,
+            width,
+            nodes,
+        }
+    }
+
+    /// Answers a request for peer history, unless its asker stopped waiting.
+    fn answer_peers(&self, (nodes, range, since, reply): PeerQuery) {
+        if !reply.is_closed() {
+            // The asker may stop waiting meanwhile.
+            let _ = reply.send(self.peer_history(&nodes, range, since));
         }
     }
 

@@ -65,6 +65,7 @@ pub fn parse(text: &str, at: SystemTime) -> Result<MetricsSnapshot, ParseError> 
     Ok(MetricsSnapshot {
         at,
         families: page.families,
+        peers: None,
     })
 }
 

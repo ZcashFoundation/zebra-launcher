@@ -176,8 +176,8 @@ mod tests {
 
     #[test]
     fn arrow_keys_step_and_home_end_jump() {
-        assert_eq!(tab_for_key(Tab::Dashboard, "ArrowRight"), Some(Tab::Logs));
-        assert_eq!(tab_for_key(Tab::Logs, "ArrowLeft"), Some(Tab::Dashboard));
+        assert_eq!(tab_for_key(Tab::Dashboard, "ArrowRight"), Some(Tab::Peers));
+        assert_eq!(tab_for_key(Tab::Logs, "ArrowLeft"), Some(Tab::Peers));
         // From the ends, the arrows wrap around the bar.
         assert_eq!(
             tab_for_key(Tab::Settings, "ArrowRight"),

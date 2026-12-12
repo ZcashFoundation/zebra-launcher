@@ -364,7 +364,7 @@ A sidebar replaces the top tab bar once there is more than one node:
 ```text
 +------------------------+------------------------------------------------------------+
 | (zebra) Zeal           |  Zebra · Mainnet  zebrad 7.0.0  [Running] [Stop] [Restart] |
-|                        |  Dashboard   Logs   Configure   Node settings              |
+|                        |  Dashboard   Peers   Logs   Configure   Node settings      |
 | [Mainnet 3|Testnet 2]  | +--------------------------------------------------------+ |
 |                        | |  (today's dashboard, for this node)                    | |
 |  Overview          2/3 | |                                                        | |
@@ -393,7 +393,7 @@ A sidebar replaces the top tab bar once there is more than one node:
   "at tip", "stopped", or "no answer" once a running node's RPC has been quiet for
   30 s, a problem after 5 min, like the dashboard's verdict). Under 900 px it folds to a rail
   of dots.
-- A node's page has tabs scoped to it (Dashboard, Logs, Docs, Configure) plus Node
+- A node's page has tabs scoped to it (Dashboard, Peers, Logs, Docs, Configure) plus Node
   settings (name, autostart, stop grace, data folder, ports, binary, remove). Docs offers
   Book, Config and Changes for that node's channel in a sandboxed, light/dark local
   asset iframe; released pages come from the exact pinned Zebra commit and need no

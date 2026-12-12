@@ -18,7 +18,7 @@ pub const GAP_STEPS: u64 = 3;
 
 /// One point of a node's history, of Zeal's or of the computer's, stored as one JSON line.
 ///
-/// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`) are lifetime totals. The other
+/// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`, `pc`) are lifetime totals. The other
 /// fields are values as they stood when the row was taken. A field with no value is left out
 /// of the line, not written as `null`, and reads as `None`: Zeal's and the computer's rows
 /// have no height, peers or network, and every row of a stored series is written, so each
@@ -84,6 +84,14 @@ pub struct Row {
     /// `None` from a node that does not report it, and in rows stored without it.
     #[serde(rename = "eh", default, skip_serializing_if = "Option::is_none")]
     pub estimated_height: Option<u32>,
+    /// Peers that joined and left the node, `[joined inbound, joined outbound, left inbound,
+    /// left outbound]`, from PeerWatch's samples. The 10 s tier does not store it.
+    #[serde(rename = "pc", default, skip_serializing_if = "Option::is_none")]
+    pub churn: Option<[u32; 4]>,
+    /// The node's address book by state ([`crate::peers::PeerGauges::book`]), from its metrics
+    /// page. The 10 s tier does not store it.
+    #[serde(rename = "ab", default, skip_serializing_if = "Option::is_none")]
+    pub book: Option<[u16; 5]>,
 }
 
 /// Writes CPU-seconds to the hundredth of a second, which is finer than any rate a chart draws
@@ -545,6 +553,10 @@ mod tests {
         };
         let line = serde_json::to_string(&zeal).expect("a row serializes");
         assert!(!line.contains("null"), "{line}");
+        assert!(
+            !line.contains(r#""pc""#) && !line.contains(r#""ab""#),
+            "{line}"
+        );
         assert!(line.contains(r#""c":3.79,"#), "{line}");
         assert!(line.len() <= 130, "{} B: {line}", line.len());
         let back: Row = serde_json::from_str(&line).expect("a row reads back");
@@ -565,9 +577,13 @@ mod tests {
             net_out: Some(1_234_567_890),
             data: Some(271_000_000_000),
             estimated_height: Some(3_150_010),
+            churn: Some([410, 395, 405, 380]),
+            book: Some([37, 300, 2, 2_900, 1_600]),
             ..zeal
         };
         let line = serde_json::to_string(&node).expect("a row serializes");
+        let peers = r#","pc":[410,395,405,380],"ab":[37,300,2,2900,1600]"#;
+        assert!(line.contains(peers), "{line}");
         let back: Row = serde_json::from_str(&line).expect("a row reads back");
         assert_eq!(
             back,
@@ -580,6 +596,9 @@ mod tests {
         let old = line.replace(r#""h":3150000"#, r#""h":null"#);
         let back: Row = serde_json::from_str(&old).expect("an old row reads");
         assert_eq!(back.height, None);
+        // So does one stored before the peer counts.
+        let back: Row = serde_json::from_str(&line.replace(peers, "")).expect("an old row reads");
+        assert_eq!((back.churn, back.book), (None, None));
 
         // Rounding never makes a growing counter fall.
         let mut last = 0.0;

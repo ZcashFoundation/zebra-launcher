@@ -35,6 +35,11 @@ What the launcher protects:
   64 KiB, with `ZEBRA_*`, `ZAKURA_*` and `ZEAL_*` removed from its environment), so a wrong
   pick fails early. Picking a file trusts it; the check runs it once, as it is picked, and a
   file replaced at that path later runs unchecked ([MULTI-NODE.md](MULTI-NODE.md#picked-programs)).
+- **Peers' addresses.** Peer IPs and user agents stay in Zeal's memory: they are never
+  written to disk or to the logs, and the website will get counts only. A node's full address
+  book (`getnodeaddresses` with `verbose`), which lists past inbound peers and the addresses
+  the node dialled, is read only while the desktop shows a book view, and is dropped 10
+  minutes after the view last asked for it ([PEERS.md](PEERS.md#address-books)).
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

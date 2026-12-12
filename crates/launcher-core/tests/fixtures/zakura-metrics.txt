@@ -30,3 +30,24 @@ zakura_quic_bytes_sent 2000
 
 # TYPE zakura_quic_packets_lost counter
 zakura_quic_packets_lost 3
+
+# TYPE candidate_set_responded gauge
+candidate_set_responded 10
+
+# TYPE candidate_set_gossiped gauge
+candidate_set_gossiped 120
+
+# TYPE candidate_set_failed gauge
+candidate_set_failed 15
+
+# TYPE candidate_set_pending gauge
+candidate_set_pending 1
+
+# TYPE candidate_set_recently_live gauge
+candidate_set_recently_live 7
+
+# TYPE candidate_set_disconnected gauge
+candidate_set_disconnected 3
+
+# TYPE zakura_p2p_conn_active gauge
+zakura_p2p_conn_active 4

@@ -145,6 +145,7 @@ mod tests {
             node_tabs(true),
             [
                 Tab::Dashboard,
+                Tab::Peers,
                 Tab::Logs,
                 Tab::Configure,
                 Tab::Docs,
@@ -153,7 +154,13 @@ mod tests {
         );
         assert_eq!(
             node_tabs(false),
-            [Tab::Dashboard, Tab::Logs, Tab::Configure, Tab::NodeSettings]
+            [
+                Tab::Dashboard,
+                Tab::Peers,
+                Tab::Logs,
+                Tab::Configure,
+                Tab::NodeSettings
+            ]
         );
     }
 

@@ -20,6 +20,7 @@ pub mod herd;
 pub mod history;
 pub mod metrics;
 mod nodes;
+pub mod peers;
 mod resources;
 mod tick;
 mod zebrad;
@@ -835,13 +836,15 @@ pub enum RpcProblemKind {
     Rpc(i64),
     /// The answer was not the JSON expected.
     Invalid,
+    /// The answer's body was longer than the call allows: 1 MiB, or 4 MiB for an address book.
+    TooLarge,
 }
 
 /// The details behind [`NodeStats`], from the same polls of zebrad's JSON-RPC
 /// interface: [`NodeTick::details`] in the `tick` event
 /// ([`events::TICK`]). `None` on the wire while zebrad is not running. Every field but `updated_at` is optional, so a field a
 /// zebrad release does not report cannot fail the poll. The peer list is not
-/// among them: it is asked for on request ([`PeerInfo`]).
+/// among them: the core's PeerWatch polls it apart ([`PeerInfo`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDetails {
     /// The hash of the best block, hex.
@@ -882,10 +885,11 @@ pub struct NodeDetails {
     pub updated_at: SystemTime,
 }
 
-/// One peer, from `getpeerinfo`: the `get_node_peers` command asks a running
-/// node for its list, which nothing polls. The UI asks while it shows the
-/// node's peer table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One peer, from `getpeerinfo`, which the core's PeerWatch asks each Running node once a minute
+/// ([`peers::PEERS_EVERY`]); the `get_node_peers` command answers its latest list. The address is
+/// canonical and the user agent printable ASCII. Its `Debug` prints neither the address nor the
+/// user agent, so no log line can hold one.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     /// The peer's address, `ip:port`.
     pub addr: String,
@@ -897,7 +901,8 @@ pub struct PeerInfo {
     /// The negotiated protocol version.
     #[serde(default)]
     pub protocol_version: Option<u32>,
-    /// The connection state zebrad reports, such as `connected` or `failed`.
+    /// The connection state zebrad reports, such as `connected` or `failed`; `other` for a
+    /// state Zeal does not know.
     #[serde(default)]
     pub state: Option<String>,
     /// When a message was last exchanged with the peer.
@@ -906,6 +911,15 @@ pub struct PeerInfo {
     /// The round-trip ping time, in seconds.
     #[serde(default)]
     pub ping_secs: Option<f64>,
+}
+
+impl fmt::Debug for PeerInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerInfo")
+            .field("inbound", &self.inbound)
+            .field("protocol_version", &self.protocol_version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A value pool's balance.
@@ -940,6 +954,10 @@ pub struct MetricsSnapshot {
     pub at: SystemTime,
     /// The metric families, in the order of the page.
     pub families: Vec<MetricFamily>,
+    /// The address book's gauges, read before the families are reduced; `None` when the page
+    /// lacks one or one is out of range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<peers::PeerGauges>,
 }
 
 impl MetricsSnapshot {
@@ -1664,6 +1682,7 @@ mod tests {
             (RpcProblemKind::Empty, json!("empty")),
             (RpcProblemKind::Rpc(-32601), json!({ "rpc": -32601 })),
             (RpcProblemKind::Invalid, json!("invalid")),
+            (RpcProblemKind::TooLarge, json!("too_large")),
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), wire);
             assert_eq!(
@@ -1914,10 +1933,22 @@ mod tests {
                 MetricKind::Gauge,
                 vec![sample("zcash_net_peers", &[("network", "main")], 8.0)],
             )],
+            peers: None,
         };
         let json = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(json["families"][0]["kind"], "gauge");
         assert_eq!(json["families"][0]["help"], serde_json::Value::Null);
+        assert_eq!(json.get("peers"), None, "no gauges, no key");
+        let round_trip: MetricsSnapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, snapshot);
+        // zebrad's gauges: no v2 key.
+        let book = [8, 20, 1, 3_000, 500];
+        let snapshot = MetricsSnapshot {
+            peers: Some(peers::PeerGauges { book, v2: None }),
+            ..snapshot
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["peers"], serde_json::json!({ "book": book }));
         let round_trip: MetricsSnapshot = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, snapshot);
     }
@@ -1963,6 +1994,7 @@ mod tests {
                 family("u", MetricKind::Untyped, vec![sample("u", &[], 7.0)]),
                 family("empty", MetricKind::Gauge, Vec::new()),
             ],
+            peers: None,
         };
         // A gauge with one labelled sample is still a single value.
         assert_eq!(snapshot.gauge("zcash_net_peers"), Some(8.0));

@@ -21,6 +21,7 @@ use launcher_core::{
     monitor::Cadence,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
+    peers::Samples,
     pidfile,
     policy::RestartPolicy,
     process::TreeProbe,
@@ -2092,7 +2093,11 @@ async fn deleting_a_nodes_data_forgets_its_history() {
     let recorder = recorder::spawn(
         config,
         (tx, rx),
-        Sources::of(&fx.registry, machine.subscribe()),
+        Sources::of(
+            &fx.registry,
+            machine.subscribe(),
+            watch::channel(Samples::default()).1,
+        ),
     )
     .expect("the recorder's thread");
     let mut latest = recorder.latest();
@@ -2236,7 +2241,11 @@ async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
     let recorder = recorder::spawn(
         config,
         (tx, rx),
-        Sources::of(&fx.registry, machine.subscribe()),
+        Sources::of(
+            &fx.registry,
+            machine.subscribe(),
+            watch::channel(Samples::default()).1,
+        ),
     )
     .expect("the recorder's thread");
     let mut latest = recorder.latest();

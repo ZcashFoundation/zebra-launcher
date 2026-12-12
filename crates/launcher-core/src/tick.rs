@@ -415,6 +415,7 @@ mod tests {
         MetricsSnapshot {
             at: at(secs),
             families: Vec::new(),
+            peers: None,
         }
     }
 

@@ -44,18 +44,20 @@ use crate::{
         logs::Logs,
         node_settings::NodeSettings,
         overview::Overview,
+        peers::Peers,
         settings::SettingsPage,
     },
     theme,
     update_text::update_needs_attention,
 };
 
-/// The pages: the six of the tab bar, and the overview and a node's settings of a launcher
-/// that runs several nodes, which the sidebar and the node header show instead of the tab bar.
+/// The pages: the eight of the tab bar, and the overview of a launcher that runs several nodes,
+/// which the sidebar and the node header show instead of the tab bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Overview,
     Dashboard,
+    Peers,
     Logs,
     Grafana,
     Configure,
@@ -93,8 +95,9 @@ impl Badge {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Dashboard,
+        Tab::Peers,
         Tab::Logs,
         Tab::Grafana,
         Tab::Configure,
@@ -104,8 +107,10 @@ impl Tab {
     ];
 
     /// The pages about the selected node, as opposed to the overview and the launcher's own.
-    pub const NODE: [Tab; 5] = [
+    /// Peers compares it with the other Running nodes on its network.
+    pub const NODE: [Tab; 6] = [
         Tab::Dashboard,
+        Tab::Peers,
         Tab::Logs,
         Tab::Configure,
         Tab::Docs,
@@ -120,6 +125,7 @@ impl Tab {
         match self {
             Tab::Overview => "Overview",
             Tab::Dashboard => "Dashboard",
+            Tab::Peers => "Peers",
             Tab::Logs => "Logs",
             Tab::Grafana => "Grafana",
             Tab::Configure => "Configure",
@@ -129,7 +135,7 @@ impl Tab {
         }
     }
 
-    /// The tab's position, 1 to 7: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
+    /// The tab's position, 1 to 8: its keyboard shortcut is Ctrl (or Cmd) plus this digit.
     pub fn number(self) -> usize {
         Tab::ALL.iter().position(|tab| *tab == self).unwrap_or(0) + 1
     }
@@ -150,7 +156,9 @@ impl Tab {
     pub fn stays_mounted(self) -> bool {
         match self {
             Tab::Configure | Tab::NodeSettings | Tab::Settings => true,
-            Tab::Overview | Tab::Dashboard | Tab::Logs | Tab::Grafana | Tab::Docs => false,
+            Tab::Overview | Tab::Dashboard | Tab::Peers | Tab::Logs | Tab::Grafana | Tab::Docs => {
+                false
+            }
         }
     }
 
@@ -165,6 +173,7 @@ impl Tab {
         match self {
             Tab::Overview => "overview",
             Tab::Dashboard => "dashboard",
+            Tab::Peers => "peers",
             Tab::Logs => "logs",
             Tab::Grafana => "grafana",
             Tab::Configure => "configure",
@@ -184,8 +193,8 @@ impl Tab {
         format!("page-{}", self.slug())
     }
 
-    /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `7`, or the
-    /// layout-independent `Digit1` to `Digit7`. The caller checks the modifier.
+    /// The tab for a keyboard shortcut, from a keydown's `key` and `code`: `1` to `8`, or the
+    /// layout-independent `Digit1` to `Digit8`. The caller checks the modifier.
     pub fn from_shortcut(key: &str, code: &str) -> Option<Tab> {
         let digit = if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
             key
@@ -214,6 +223,7 @@ impl Tab {
             }
             Tab::Overview
             | Tab::Dashboard
+            | Tab::Peers
             | Tab::Grafana
             | Tab::Configure
             | Tab::Docs
@@ -1194,7 +1204,7 @@ pub fn App() -> impl IntoView {
         }
     });
 
-    // Ctrl (or Cmd) + 1..7 switch tabs. The modifier keeps the shortcut out of the way of typing,
+    // Ctrl (or Cmd) + 1..8 switch tabs. The modifier keeps the shortcut out of the way of typing,
     // so it works while an input has focus too; a handler that already claimed the key wins.
     let shortcuts = window_event_listener(ev::keydown, move |event| {
         if event.default_prevented() || !(event.ctrl_key() || event.meta_key()) || event.alt_key() {
@@ -1361,6 +1371,17 @@ pub fn App() -> impl IntoView {
                         hidden=hidden(Tab::Dashboard)
                     >
                         <Dashboard />
+                    </section>
+                </Show>
+                <Show when=mounted(Tab::Peers)>
+                    <section
+                        class="page"
+                        role="tabpanel"
+                        id=Tab::Peers.page_id()
+                        aria-labelledby=Tab::Peers.button_id()
+                        hidden=hidden(Tab::Peers)
+                    >
+                        <Peers />
                     </section>
                 </Show>
                 <Show when=mounted(Tab::Logs)>
@@ -1911,25 +1932,38 @@ pub(crate) mod tests {
         });
     }
 
+    /// Peers comes after Dashboard (M4.5), so the tabs after it moved one number on.
     #[test]
     fn tabs_are_numbered_in_order() {
-        assert_eq!(Tab::Dashboard.number(), 1);
-        assert_eq!(Tab::Grafana.number(), 3);
-        assert_eq!(Tab::Docs.number(), 5);
-        assert_eq!(Tab::Settings.number(), 7);
+        let numbers: Vec<(Tab, usize)> = Tab::ALL.map(|tab| (tab, tab.number())).to_vec();
+        assert_eq!(
+            numbers,
+            [
+                (Tab::Dashboard, 1),
+                (Tab::Peers, 2),
+                (Tab::Logs, 3),
+                (Tab::Grafana, 4),
+                (Tab::Configure, 5),
+                (Tab::Docs, 6),
+                (Tab::NodeSettings, 7),
+                (Tab::Settings, 8)
+            ]
+        );
+        assert!(Tab::Peers.is_node_tab(), "it compares the selected node");
+        assert_eq!(Tab::Peers.label(), "Peers");
     }
 
     #[test]
     fn steps_wrap_around_the_tab_bar() {
-        assert_eq!(Tab::Dashboard.step(1), Tab::Logs);
+        assert_eq!(Tab::Dashboard.step(1), Tab::Peers);
         assert_eq!(Tab::Grafana.step(-1), Tab::Logs);
         assert_eq!(Tab::Docs.step(1), Tab::NodeSettings);
         // Past either end, the bar wraps.
         assert_eq!(Tab::Settings.step(1), Tab::Dashboard);
         assert_eq!(Tab::Dashboard.step(-1), Tab::Settings);
         assert_eq!(Tab::Logs.step(0), Tab::Logs);
-        assert_eq!(Tab::Logs.step(7), Tab::Logs);
-        assert_eq!(Tab::Logs.step(-8), Tab::Dashboard);
+        assert_eq!(Tab::Logs.step(8), Tab::Logs);
+        assert_eq!(Tab::Logs.step(-10), Tab::Dashboard);
     }
 
     #[test]
@@ -1956,6 +1990,7 @@ pub(crate) mod tests {
         let every = [
             Tab::Overview,
             Tab::Dashboard,
+            Tab::Peers,
             Tab::Logs,
             Tab::Grafana,
             Tab::Configure,
@@ -1987,14 +2022,15 @@ pub(crate) mod tests {
     #[test]
     fn shortcuts_map_digits_to_tabs() {
         assert_eq!(Tab::from_shortcut("1", "Digit1"), Some(Tab::Dashboard));
-        assert_eq!(Tab::from_shortcut("3", "Digit3"), Some(Tab::Grafana));
-        assert_eq!(Tab::from_shortcut("5", "Digit5"), Some(Tab::Docs));
-        assert_eq!(Tab::from_shortcut("6", "Digit6"), Some(Tab::NodeSettings));
-        assert_eq!(Tab::from_shortcut("7", "Digit7"), Some(Tab::Settings));
+        assert_eq!(Tab::from_shortcut("2", "Digit2"), Some(Tab::Peers));
+        assert_eq!(Tab::from_shortcut("4", "Digit4"), Some(Tab::Grafana));
+        assert_eq!(Tab::from_shortcut("6", "Digit6"), Some(Tab::Docs));
+        assert_eq!(Tab::from_shortcut("7", "Digit7"), Some(Tab::NodeSettings));
+        assert_eq!(Tab::from_shortcut("8", "Digit8"), Some(Tab::Settings));
         // Layouts where Ctrl changes the key: the code still names the digit.
         assert_eq!(Tab::from_shortcut("&", "Digit1"), Some(Tab::Dashboard));
         assert_eq!(Tab::from_shortcut("0", "Digit0"), None);
-        assert_eq!(Tab::from_shortcut("8", "Digit8"), None);
+        assert_eq!(Tab::from_shortcut("9", "Digit9"), None);
         assert_eq!(Tab::from_shortcut("a", "KeyA"), None);
         assert_eq!(Tab::from_shortcut("Enter", "Enter"), None);
         assert_eq!(Tab::from_shortcut("1", "Numpad1"), Some(Tab::Dashboard));

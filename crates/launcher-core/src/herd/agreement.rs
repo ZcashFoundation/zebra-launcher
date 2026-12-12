@@ -102,12 +102,12 @@ impl MemberInput {
         }
     }
 
-    fn network(&self) -> Network {
+    pub(crate) fn network(&self) -> Network {
         self.spec.borrow().network
     }
 
     /// Whether it is Running, with a chain the herd compares.
-    fn runs(&self) -> bool {
+    pub(crate) fn runs(&self) -> bool {
         self.status.borrow().phase == Phase::Running
     }
 

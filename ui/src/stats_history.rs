@@ -17,13 +17,13 @@ pub const MIN_RATE_SPAN: Duration = Duration::from_secs(30);
 pub const HERO_RATE_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// How long after a peer list its counts by direction still stand for a time
-/// ([`StatsHistory::peer_split_at`]): twice the 15 s between the Dashboard's asks, so each
+/// ([`StatsHistory::peer_split_at`]): twice the 60 s between the Dashboard's asks, so each
 /// sample of a time the list was asked for gets them, and a sample long after the asks stopped
 /// does not.
-pub const PEER_LIST_REACH: Duration = Duration::from_secs(30);
+pub const PEER_LIST_REACH: Duration = Duration::from_secs(120);
 
-/// How many peer lists are kept: four hours of the Dashboard's asks every 15 s.
-pub const MAX_PEER_LISTS: usize = 4 * 60 * 60 / 15;
+/// How many peer lists are kept: four hours of the Dashboard's asks every 60 s.
+pub const MAX_PEER_LISTS: usize = 4 * 60 * 60 / 60;
 
 /// One published statistics value, reduced to the fields the dashboard plots.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -849,8 +849,8 @@ mod tests {
         history.record_peers(at(12), &list);
         assert_eq!(history.peer_split_at(at(11)), None, "before the list");
         assert_eq!(history.peer_split_at(at(12)), Some((2, 2)));
-        assert_eq!(history.peer_split_at(at(42)), Some((2, 2)));
-        assert_eq!(history.peer_split_at(at(43)), None, "past PEER_LIST_REACH");
+        assert_eq!(history.peer_split_at(at(132)), Some((2, 2)));
+        assert_eq!(history.peer_split_at(at(133)), None, "past PEER_LIST_REACH");
         // The published stats are the newest numbers; without them, the newest sample.
         history.push(&stats(20, 120));
         let newest = *history.latest().unwrap();
@@ -876,10 +876,16 @@ mod tests {
     fn the_oldest_peer_lists_go_past_the_cap() {
         let mut history = StatsHistory::default();
         for i in 0..(MAX_PEER_LISTS as u64 + 10) {
-            history.record_peers(at(i * 15), &outbound(8));
+            history.record_peers(at(i * 60), &outbound(8));
         }
         assert_eq!(history.peer_lists.len(), MAX_PEER_LISTS);
-        assert_eq!(history.peer_lists[0].at, at(150));
+        assert_eq!(history.peer_lists[0].at, at(600));
+        // Four hours of the Dashboard's asks every 60 s.
+        let newest = history.peer_lists[MAX_PEER_LISTS - 1].at;
+        assert_eq!(
+            newest.duration_since(at(600)).ok(),
+            Some(Duration::from_secs(14_340))
+        );
     }
 
     /// The caption's "not reachable" rule: no inbound peer over 15 minutes.
@@ -899,12 +905,12 @@ mod tests {
     }
 
     /// Bugs-deferred row 19: the lists must cover the whole span, the Dashboard's asks every
-    /// 15 s from the start of the run.
+    /// 60 s from the start of the run.
     #[test]
     fn lists_covering_fifteen_minutes_without_inbound_are_unreachable() {
         let from = Some(at(0));
         let mut history = StatsHistory::default();
-        for secs in (0..=885).step_by(15) {
+        for secs in (0..=840).step_by(60) {
             history.push(&stats(secs, 3_120_000));
             history.record_peers(at(secs), &outbound(8));
         }
@@ -913,16 +919,16 @@ mod tests {
         assert!(history.no_inbound_over(NO_INBOUND, from, at(900)));
         // A list with an inbound peer in the span says it is reachable, until the lists after
         // it cover the span again.
-        history.record_peers(at(915), &[peer(true, None)]);
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(915)));
-        for secs in (930..=1815).step_by(15) {
+        history.record_peers(at(960), &[peer(true, None)]);
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(960)));
+        for secs in (1020..=1860).step_by(60) {
             history.record_peers(at(secs), &outbound(8));
         }
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1814)));
-        assert!(history.no_inbound_over(NO_INBOUND, from, at(1830)));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1919)));
+        assert!(history.no_inbound_over(NO_INBOUND, from, at(1920)));
         // Lists that stopped (the Dashboard is not shown) say nothing of the time since.
-        assert!(history.no_inbound_over(NO_INBOUND, from, at(1845)));
-        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1846)));
+        assert!(history.no_inbound_over(NO_INBOUND, from, at(1980)));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1981)));
         // A gap between lists is no evidence either: inbound peers may have come and gone.
         history.record_peers(at(3000), &outbound(8));
         assert!(!history.no_inbound_over(NO_INBOUND, from, at(3000)));
@@ -930,13 +936,13 @@ mod tests {
         // asks in a row do not.
         let skipping = |missing: &[u64]| {
             let mut history = StatsHistory::default();
-            for secs in (0..=900).step_by(15).filter(|secs| !missing.contains(secs)) {
+            for secs in (0..=900).step_by(60).filter(|secs| !missing.contains(secs)) {
                 history.record_peers(at(secs), &outbound(8));
             }
             history
         };
-        assert!(skipping(&[450]).no_inbound_over(NO_INBOUND, from, at(900)));
-        assert!(!skipping(&[450, 465]).no_inbound_over(NO_INBOUND, from, at(900)));
+        assert!(skipping(&[420]).no_inbound_over(NO_INBOUND, from, at(900)));
+        assert!(!skipping(&[420, 480]).no_inbound_over(NO_INBOUND, from, at(900)));
     }
 
     /// Review of bugs-deferred row 19's fix: two snapshots 20 minutes apart, the Dashboard
@@ -947,7 +953,7 @@ mod tests {
     fn two_snapshots_far_apart_are_not_fifteen_minutes_without_inbound() {
         let from = Some(at(0));
         let mut history = StatsHistory::default();
-        for secs in (1200..=1260).step_by(15) {
+        for secs in (1200..=1260).step_by(60) {
             history.push(&stats(secs, 3_120_000));
             history.record_peers(at(secs), &outbound(8));
         }
@@ -961,7 +967,7 @@ mod tests {
     #[test]
     fn lists_from_an_earlier_run_do_not_count() {
         let mut history = StatsHistory::default();
-        for secs in (0..=1200).step_by(15) {
+        for secs in (0..=1200).step_by(60) {
             history.record_peers(at(secs), &outbound(8));
         }
         assert!(history.no_inbound_over(NO_INBOUND, Some(at(0)), at(1200)));
@@ -973,7 +979,7 @@ mod tests {
             history.no_inbound_over(NO_INBOUND, None, at(1220)),
             "every list counts without a run start"
         );
-        for secs in (1230..=2115).step_by(15) {
+        for secs in (1275..=2115).step_by(60) {
             history.record_peers(at(secs), &outbound(8));
         }
         assert!(!history.no_inbound_over(NO_INBOUND, run, at(2114)));

@@ -1,0 +1,238 @@
+/* The Peers page (ui/src/pages/peers.rs). */
+
+.peers {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 1400px;
+}
+
+.peers-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.peers-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* A node chip: on (pressed), off, or greyed past the first 8. */
+.peers-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.peers-chip[aria-pressed="false"] {
+  color: var(--muted);
+}
+
+.peers-chip .icon {
+  color: var(--warn);
+}
+
+/* Address book while no chosen node can list one: still hoverable for its tooltip. */
+.peers [aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.peers-sources {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.peers-card h2 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+
+.peers-card p {
+  margin: 4px 0;
+}
+
+.peers-card h3 {
+  margin: 12px 0 4px;
+  font-size: 13px;
+}
+
+.peers-card h4 {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+/* Book states and churn (pages/peers/makeup.rs, churn.rs): each class sets `color`, which the
+   bars and the column charts fill with; a pattern tells them apart too (charts.css). */
+.peers-live {
+  color: var(--series-1);
+}
+
+.peers-pending,
+.peers-new {
+  color: var(--series-2);
+}
+
+.peers-failed,
+.peers-left {
+  color: var(--series-3);
+}
+
+.peers-joined {
+  color: var(--series-1);
+}
+
+/* A Makeup bar: a track of the 5,000 entries a book holds at most, its right edge the tick at
+   the cap. Its pieces are key blocks (charts.css) stretched to their share. */
+.peers-bar {
+  display: flex;
+  height: 14px;
+  overflow: hidden;
+  background: var(--series-track);
+  border-right: 2px solid var(--text);
+  border-radius: 2px 0 0 2px;
+}
+
+.peers-bar .chart-key-block {
+  flex: none;
+  height: 100%;
+  border-radius: 0;
+}
+
+.peers-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.peers-counts .chart-key-block {
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+
+/* A user agent, up to 64 characters with no space, wraps rather than run past the card. */
+.peers-counts,
+.peers-multiples .chart-table td:first-child {
+  overflow-wrap: anywhere;
+}
+
+/* Small multiples: the nodes' charts over time, and a node's inbound and outbound churn, side
+   by side while the page is wide enough; in a card narrower than 400px, one column as wide as
+   the card. */
+.peers-multiples {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
+  gap: 4px 24px;
+}
+
+/* Overlap (pages/peers/overlap.rs): an UpSet table, a column per node with its IPs and source
+   under its name, a ●/○ per node in each pattern's row, then a bar of the pattern's IPs as a
+   share of the largest row's, and the IPs. */
+.peers-upset {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.peers-upset th,
+.peers-upset td {
+  padding: 3px 10px;
+  text-align: center;
+  border-bottom: 1px solid var(--grid);
+}
+
+.peers-upset th {
+  font-weight: 600;
+  vertical-align: bottom;
+}
+
+.peers-upset th .muted {
+  display: block;
+  font-weight: 400;
+}
+
+.peers-upset td {
+  font-size: 14px;
+}
+
+.peers-upset td:nth-last-child(2):not([colspan]) {
+  width: 200px;
+  text-align: left;
+}
+
+.peers-upset td:last-child {
+  font-size: 12px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.peers-upset td[colspan] {
+  font-size: 12px;
+  text-align: left;
+  color: var(--text-secondary);
+}
+
+.peers-upset-bar {
+  display: block;
+  height: 10px;
+  background: var(--series-1);
+  border-radius: 2px;
+}
+
+/* Diversity (pages/peers/diversity.rs): the card's title beside its Table toggle, and a group's
+   bar: its label, a track of the node's entries, its entries and share. */
+.peers-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.peers-share {
+  display: grid;
+  grid-template-columns: minmax(110px, 30%) 1fr 11ch;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.peers-share > :last-child {
+  text-align: right;
+}
+
+.peers-share > :first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.peers-share-bar {
+  height: 10px;
+  background: var(--series-track);
+  border-radius: 2px;
+}
+
+.peers-share-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--series-1);
+  border-radius: 2px;
+}
+
+/* A 100 % bar's "other" piece, after 5 patterned ones: the bare track, in the bar and its key. */
+.peers-track {
+  color: var(--series-track);
+}

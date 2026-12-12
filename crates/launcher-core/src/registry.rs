@@ -37,8 +37,8 @@ use std::{
 
 use launcher_types::{
     ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeKind,
-    NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, PeerInfo, Phase, PortRole,
-    RpcProblem, Settings, ZebradChannel,
+    NodePort, NodeProgram, NodeResources, NodeStats, NodeUpdate, Phase, PortRole, RpcProblem,
+    Settings, ZebradChannel,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -51,14 +51,14 @@ use crate::{
     firstrun::{self, SizeCache},
     gates::NodeGates,
     impls,
-    monitor::{self, Cadence},
+    monitor::Cadence,
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
     pidfile,
     process::Spawner,
     recorder::{self, RecorderSender, store::SeriesFiles},
     resources::{self, HubHandle, Reader},
-    rpc::{RpcClient, RpcError},
+    rpc::RpcClient,
     runtime::{self, NodeActors},
     settings::SettingsHandle,
     supervisor::{self, Listener, Note, Refusal, StartOptions, SupervisorConfig, SupervisorError},
@@ -592,14 +592,6 @@ impl NodeHandle {
     pub fn will_run(&self) -> bool {
         let phase = self.supervisor.status().phase;
         phase.is_active() || self.gates.start_in_flight()
-    }
-
-    /// The node's peers, asked of zebrad now through the run's shared client
-    /// ([`NodeHandle::rpc`]), which counts the call on [`NodeHandle::requests`];
-    /// `None` while the node is not running ([`monitor::peers`]). Nothing polls
-    /// them: the UI asks while it shows the node's peer table.
-    pub async fn peers(&self) -> Result<Option<Vec<PeerInfo>>, RpcError> {
-        monitor::peers(&self.supervisor.watch_status(), &self.rpc).await
     }
 
     /// Stops the node, then starts it again, under the same rules as

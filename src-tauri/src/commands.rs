@@ -25,10 +25,11 @@ use launcher_core::{
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate, OpenTarget,
-    PeerInfo, ReleaseInfo, Settings, Status, ZebradChannel,
+    Network, NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate,
+    OpenTarget, PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
+    peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -348,16 +349,30 @@ pub async fn set_settings(
         .map_err(message)
 }
 
-/// The node's peers, asked of zebrad now (`getpeerinfo`) through its RPC
-/// client: nothing polls them, and the UI asks every 15 s while it shows the
-/// node's peer table. `None` while the node is not running.
+/// The node's latest peer list from PeerWatch, which asks each Running node
+/// once a minute (`getpeerinfo`): this asks the node nothing. `None` while the
+/// node is not running and before its run's first list; an error naming the
+/// failure's kind once 3 polls in a row failed.
 #[tauri::command]
 pub async fn get_node_peers(
     state: State<'_, AppState>,
     node: NodeId,
 ) -> Result<Option<Vec<PeerInfo>>, String> {
-    let handle = state.node(&node)?;
-    on_node(&node, handle.peers()).await.map_err(message)
+    state.node(&node)?;
+    state.peers.node_peers(&node).await.map_err(message)
+}
+
+/// The connected sets or the address books of `query.network`'s Running nodes,
+/// the first 8 in the list's order, compared by IP, from what PeerWatch holds:
+/// a connected report asks no node, and a book report starts the
+/// `getnodeaddresses` fetches that are due without waiting for them. An unknown
+/// network is refused.
+#[tauri::command]
+pub async fn get_peers(
+    state: State<'_, AppState>,
+    query: PeersQuery,
+) -> Result<PeersReport, String> {
+    state.peers.report(query).await.map_err(message)
 }
 
 /// The offline book, configuration and changes pages for the node's bundled
@@ -399,6 +414,26 @@ pub async fn get_series(
         .recorder
         .series(nodes, kind, span, since)
         .await
+        .ok_or_else(|| "the history recorder did not answer".to_owned())
+}
+
+/// The peer history of `network`'s Running nodes, the first 8 in the list's order: each
+/// node's address book and the peers that joined and left it, in at most 60 columns, from
+/// its stored minute rows over `range_secs` back from the newest row (15 min, 1 h and 4 h),
+/// or from all of its 10-minute rows without it. `since` is as `get_series` takes it.
+#[tauri::command]
+pub async fn get_peer_history(
+    state: State<'_, AppState>,
+    network: Network,
+    range_secs: Option<u64>,
+    since: Option<u64>,
+) -> Result<PeerHistory, String> {
+    let nodes: Vec<NodeId> = (state.registry.watch_summaries().borrow().iter())
+        .filter(|node| node.phase == Phase::Running && node.info.network == network)
+        .take(MAX_COMPARED)
+        .map(|node| node.info.id.clone())
+        .collect();
+    (state.recorder.peer_history(nodes, range_secs, since).await)
         .ok_or_else(|| "the history recorder did not answer".to_owned())
 }
 

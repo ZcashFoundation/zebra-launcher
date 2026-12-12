@@ -579,6 +579,7 @@ mod tests {
                     counter(names::NET_IN_BYTES, received),
                     counter(names::NET_OUT_BYTES, received / 4.0),
                 ],
+                peers: None,
             });
         }
         // The read due at 90 s is still on its way at 95 s.

@@ -1,0 +1,117 @@
+//! The Churn card (docs/PEERS.md): the peers that joined and left each compared node, inbound
+//! and outbound apart, from the minute polls' differences.
+
+use std::time::SystemTime;
+
+use launcher_types::peers::PeerColumn;
+use leptos::prelude::*;
+
+use super::{PeersPage, Style, chart, charts, history_charts, pick, share};
+use crate::{charts::activity::Columns, node_state::NodeState};
+
+/// A direction's layers: the peers that joined, above zero, and those that left, below it.
+const STYLES: [Style; 2] = [
+    ("joined", "peers-joined", "chart-pattern-solid", false),
+    ("left", "peers-left", "chart-pattern-hatch", true),
+];
+/// What zebrad's `getpeerinfo` and the minute polls cannot see (DESIGN-PEERS §2.5).
+const CAPTION: &str = "zebrad lists the peers that answered in the last 119 s, and Zeal asks \
+    once a minute: a departure shows up to 2 minutes late, and a reconnect inside that window \
+    or a session shorter than a minute is not seen. The counts are lower bounds.";
+
+/// Each node's inbound churn as a chart's columns, in the nodes' order, then each one's
+/// outbound churn, all on one scale.
+fn churn(nodes: &[&[PeerColumn]], name: fn(SystemTime) -> String) -> Vec<Option<Columns>> {
+    // PeerColumn::churn is joined in, joined out, left in, left out.
+    let direction = |out: usize| {
+        let values = |column: &PeerColumn| column.churn.map(|c| [c[out], c[2 + out]]);
+        charts(nodes, STYLES, values, name)
+    };
+    let mut all = [direction(0), direction(1)].concat();
+    share(&mut all);
+    all
+}
+
+/// The Churn card of the `compared` nodes.
+#[component]
+pub(super) fn Churn(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl IntoView {
+    // The node's name, and its connected peers in and out while it has a list, in either set.
+    let head = move |node: NodeState| {
+        let name = node.info.with(|info| info.name.clone());
+        match page.peers(&node.id()).and_then(|peers| peers.connected) {
+            Some([inbound, outbound]) => format!("{name}: {inbound} in, {outbound} out"),
+            None => name,
+        }
+    };
+    let all = history_charts(page, compared, churn);
+    let node = move |node: NodeState| {
+        let id = node.id();
+        view! {
+            <h3>{move || head(node)}</h3>
+            <div class="peers-multiples">
+                <div><h4>"Inbound"</h4>
+                    {chart(pick(all, id.clone(), 0), "Inbound peers that joined and left", "No inbound peer came or went")}</div>
+                <div><h4>"Outbound"</h4>
+                    {chart(pick(all, id, 1), "Outbound peers that joined and left", "No outbound peer came or went")}</div>
+            </div>
+        }
+    };
+    view! {
+        <section class="card peers-card">
+            <h2>"Churn"</h2>
+            <p class="muted">{CAPTION}</p>
+            <For each=move || compared.get() key=NodeState::id children=node />
+        </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::charts::activity::{Layer, geometry};
+
+    /// §4.6: per direction, the peers that joined stand above zero and those that left below
+    /// it, and every node's two charts share one scale.
+    #[test]
+    fn joins_stand_above_zero_and_departures_below_per_direction() {
+        let column = |t, churn| PeerColumn {
+            t,
+            book: None,
+            churn,
+        };
+        let a = [
+            column(0, None),
+            column(60, Some([3, 1, 2, 0])),
+            column(120, Some([0, 4, 1, 5])),
+        ];
+        let b = [column(0, Some([20, 0, 0, 0])), column(60, Some([0; 4]))];
+        let data = churn(&[&a, &b], |_| String::new());
+        // Inbound for a and b, then outbound for a and b.
+        let [Some(inbound), Some(_), Some(outbound), Some(_)] = data.as_slice() else {
+            panic!("two charts each for a and b: {data:?}");
+        };
+        let layers = |data: &Columns| {
+            let layer = |layer: &Layer| (layer.label, layer.below, layer.values.clone());
+            data.layers.iter().map(layer).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            layers(inbound),
+            [
+                ("joined", false, vec![0, 3, 0]),
+                ("left", true, vec![0, 2, 1])
+            ]
+        );
+        assert_eq!(
+            layers(outbound),
+            [
+                ("joined", false, vec![0, 1, 4]),
+                ("left", true, vec![0, 0, 5])
+            ]
+        );
+        assert_eq!(inbound.unknown, [true, false, false]);
+        // b's 20 joined inbound and a's 5 left outbound set every chart's scale.
+        assert!(data.iter().flatten().all(|data| data.reach == [20.0, 5.0]));
+        let layout = geometry(outbound);
+        assert!(layout.top >= 20 && layout.bottom <= -5, "{layout:?}");
+    }
+}

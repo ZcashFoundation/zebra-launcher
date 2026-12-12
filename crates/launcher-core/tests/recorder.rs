@@ -24,6 +24,7 @@ use launcher_core::{
     firstrun::{self, Measure},
     nodes::NodeSpec,
     paths::Paths,
+    peers::{PeerSample, Samples},
     process::TreeProbe,
     recorder::{
         self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
@@ -37,6 +38,7 @@ use launcher_types::{
     NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform, Status,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
+    peers::PeerGauges,
 };
 use tokio::sync::{oneshot, watch};
 use tracing::Level;
@@ -49,6 +51,8 @@ use support::{LIMIT, Lines, within_limit};
 /// 2026-12-09 12:00:00 UTC.
 const T0: u64 = 1_796_817_600;
 const NODE: &str = "zebrad-mainnet";
+/// The node's registry serial.
+const SERIAL: u64 = 1;
 /// The node's name, which its series carries for a chart's legend.
 const NAME: &str = "Zebra · Mainnet";
 const GIB: u64 = 1 << 30;
@@ -146,6 +150,7 @@ fn metrics(read_at: u64, net_in: f64, net_out: f64) -> MetricsSnapshot {
             counter(names::NET_IN_BYTES, net_in),
             counter(names::NET_OUT_BYTES, net_out),
         ],
+        peers: None,
     }
 }
 
@@ -159,6 +164,8 @@ struct FakeNode {
     ended: watch::Sender<Option<NodeResources>>,
     metrics: watch::Sender<Option<MetricsSnapshot>>,
     requests: Arc<AtomicU64>,
+    /// PeerWatch's samples.
+    peer_samples: watch::Sender<Samples>,
     files: SeriesFiles,
     /// Its chain state folder.
     state: PathBuf,
@@ -176,6 +183,7 @@ impl FakeNode {
             ended: watch::Sender::new(None),
             metrics: watch::Sender::new(None),
             requests: Arc::new(AtomicU64::new(0)),
+            peer_samples: watch::Sender::new(Samples::default()),
             files: SeriesFiles::node(&paths.node_folder(&id)),
             state: paths.node_folder(&id).default_state_dir(),
         }
@@ -184,6 +192,7 @@ impl FakeNode {
     fn feed(&self) -> NodeFeed {
         NodeFeed {
             id: NodeId::new(NODE).expect("a valid id"),
+            serial: SERIAL,
             name: NAME.into(),
             files: self.files.clone(),
             state: self.state.clone(),
@@ -201,6 +210,24 @@ impl FakeNode {
     /// Publishes `sample` as the live run's newest.
     fn sample(&self, sample: NodeResources) {
         self.resources.send_replace(Some(sample));
+    }
+
+    /// PeerWatch's sample of the node `serial`'s run `run`: the peers that joined and left,
+    /// `[joined in, joined out, left in, left out]`.
+    fn peers(&self, serial: u64, run: u64, churn: [u32; 4]) {
+        let id = NodeId::new(NODE).expect("a valid id");
+        let sample = PeerSample {
+            serial,
+            run,
+            at: SystemTime::now(),
+            inbound: 0,
+            outbound: 0,
+            churn,
+            stale: false,
+            counts: Default::default(),
+        };
+        self.peer_samples
+            .send_replace(Arc::new([(id, sample)].into()));
     }
 
     /// The run stopped: its last sample moves to `ended`, as the hub does.
@@ -248,6 +275,7 @@ fn recorder(
     let feed = node.feed();
     let sources = Sources {
         zeal: zeal.subscribe(),
+        peers: node.peer_samples.subscribe(),
         ..sources(move || vec![feed.clone()])
     };
     (Recorder::new(config, rx, sources), tx, zeal)
@@ -298,6 +326,7 @@ fn sources(nodes: impl Fn() -> Vec<NodeFeed> + Send + 'static) -> Sources {
         nodes: Box::new(nodes),
         zeal: watch::Sender::new(None).subscribe(),
         machine: watch::Sender::new(None).subscribe(),
+        peers: watch::Sender::new(Samples::default()).subscribe(),
     }
 }
 
@@ -325,12 +354,14 @@ fn assert_not_lower(before: &Row, after: &Row) {
             row.up_secs,
             row.zeal_requests,
         ]
+        .into_iter()
+        .chain(row.churn.unwrap_or_default().map(u64::from))
     };
     assert!(
         after.cpu_secs >= before.cpu_secs,
         "CPU fell from {before:?} to {after:?}"
     );
-    for (low, high) in counters(before).into_iter().zip(counters(after)) {
+    for (low, high) in counters(before).zip(counters(after)) {
         assert!(high >= low, "a counter fell from {before:?} to {after:?}");
     }
 }
@@ -590,6 +621,91 @@ fn lifetime_counters_never_fall_across_runs() {
             .collect::<Vec<_>>(),
         [(35.0, true), (9.0, false), (2.0, true), (0.5, true)]
     );
+}
+
+/// `pc`, the peers PeerWatch saw join and leave the node, counts on from the base in
+/// `node.json` across a run's close and a restart of the Recorder, as the other lifetime
+/// counters do; `ab` is the metrics page's address book. `Recent.now` carries both, and so do
+/// the minute and 10-minute rows, while the 10 s lines carry neither.
+#[test]
+fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut first, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    let book = [37, 300, 2, 2_900, 1_600];
+
+    // Run 1, whose counts PeerWatch publishes: those of a node with another serial, removed
+    // and added again under the same id, are not the node's.
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 5, 1.0, 1, GIB));
+    node.metrics.send_replace(Some(MetricsSnapshot {
+        peers: Some(PeerGauges { book, v2: None }),
+        ..metrics(T0 + 5, 0.0, 0.0)
+    }));
+    node.peers(SERIAL + 1, 1, [50; 4]);
+    let row = tick(&mut first, &mut rows);
+    assert_eq!((row.churn, row.book), (Some([0; 4]), Some(book)));
+    node.peers(SERIAL, 1, [2, 3, 1, 0]);
+    assert_eq!(tick(&mut first, &mut rows).churn, Some([2, 3, 1, 0]));
+
+    // Run 1 ends and PeerWatch drops it: its counts join the base. Run 2's add on.
+    tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 2, GIB), true))
+        .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+    node.stop();
+    node.peer_samples.send_replace(Samples::default());
+    assert_eq!(tick(&mut first, &mut rows).churn, Some([2, 3, 1, 0]));
+    node.probe.send_replace(Some(probe(2, T0 + 40)));
+    node.sample(sample(2, T0 + 40, T0 + 45, 1.0, 1, GIB));
+    node.peers(SERIAL, 2, [1, 1, 0, 2]);
+    for _ in 0..60 {
+        tick(&mut first, &mut rows);
+    }
+    assert_eq!(node_row(&first).now.churn, Some([3, 4, 1, 2]));
+
+    // Zeal exits once run 2 stopped, and closes it into the base.
+    node.stop();
+    first.finish(at(rows.last().expect("rows").t + 10));
+    let stored = |tier| -> Vec<Row> {
+        let files = store::tier_files(&node.files.dir, tier).expect("the history lists");
+        let rows = files
+            .iter()
+            .map(|file| store::read_rows(file).expect("the rows read"));
+        rows.flatten().collect()
+    };
+    let fine = stored(Tier::TenSeconds);
+    assert!(fine.len() > 60, "{} 10 s rows", fine.len());
+    assert!(fine.iter().all(|row| (row.churn, row.book) == (None, None)));
+    for tier in [Tier::Minute, Tier::TenMinutes] {
+        let coarse = stored(tier);
+        assert!(coarse.len() >= 2, "{tier:?}: {coarse:?}");
+        let newest = coarse.last().expect("a coarse row");
+        assert_eq!(
+            (newest.churn, newest.book),
+            (Some([3, 4, 1, 2]), Some(book))
+        );
+    }
+    let json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&node.files.node_json).expect("node.json"))
+            .expect("node.json parses");
+    assert_eq!(
+        json["base"]["pc"],
+        serde_json::json!([3, 4, 1, 2]),
+        "{json}"
+    );
+
+    // Zeal starts again: the node's new runtime numbers its runs from 1, its counts from 0.
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = T0 + 1_200;
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, spawned + 5, 1.0, 1, GIB));
+    node.peers(SERIAL, 1, [5, 0, 0, 1]);
+    recorder.tick_at(at(spawned + 10));
+    assert_eq!(node_row(&recorder).now.churn, Some([8, 4, 1, 3]));
 }
 
 /// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a
@@ -1406,6 +1522,86 @@ fn each_span_reads_its_ring_or_tier() {
     assert_eq!(six_hours.points[0].0, x_of(ten_seconds[0].t));
 }
 
+/// Peer history reads a range's minute rows in columns of a minute up to an hour and of 4
+/// minutes for 4 hours, and all of the 10-minute rows in columns of their span's 60th rounded
+/// up to 10 minutes: at most 60, lined up to end with the last tick's, with their width. `since`
+/// gives the column holding it and those after, its churn still counted from the column before.
+#[test]
+fn peer_history_reads_a_coarse_tier_in_columns_of_its_range() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = FakeNode::new(&Paths::under(dir.path()));
+    // A day of minute rows and 30 days of 10-minute rows, a peer of each kind a minute.
+    let counted = |tier, n| -> Vec<Row> {
+        let rows = steady(tier, T0, n, 1.0).into_iter().map(|row| {
+            let minutes = (row.t - (T0 - 40 * 86_400)) / 60;
+            let churn = Some([u32::try_from(minutes).expect("40 days of minutes"); 4]);
+            Row { churn, ..row }
+        });
+        rows.collect()
+    };
+    store_rows(&node.files.dir, Tier::Minute, &counted(Tier::Minute, 1_440));
+    store_rows(
+        &node.files.dir,
+        Tier::TenMinutes,
+        &counted(Tier::TenMinutes, 4_320),
+    );
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0));
+
+    let id = NodeId::new(NODE).expect("a valid id");
+    let ranges = [
+        (Some(900), 60, 16),
+        (Some(3_600), 60, 60),
+        (Some(14_400), 240, 60),
+        (None, 43_200, 60),
+    ];
+    for (range, width, count) in ranges {
+        let history = recorder.peer_history(std::slice::from_ref(&id), range, None);
+        assert_eq!(
+            (history.at, history.since, history.width),
+            (T0, None, width)
+        );
+        let (node, columns) = &history.nodes[0];
+        assert_eq!((node, columns.len()), (&id, count), "{range:?}");
+        assert_eq!(columns.last().map(|column| column.t), Some(T0), "{range:?}");
+        assert!(
+            columns
+                .windows(2)
+                .all(|pair| pair[1].t - pair[0].t == width)
+        );
+        // The newest column holds the tick's row, which repeats the newest stored count.
+        let per_column = Some([u32::try_from(width / 60).expect("a short width"); 4]);
+        let older = &columns[..count - 1];
+        assert!(
+            older.iter().all(|column| column.churn == per_column),
+            "{range:?}: {older:?}"
+        );
+    }
+    let since = T0 - 570;
+    let history = recorder.peer_history(std::slice::from_ref(&id), Some(3_600), Some(since));
+    let columns = &history.nodes[0].1;
+    assert_eq!(history.since, Some(since));
+    assert_eq!((columns.len(), columns[0].t), (11, T0 - 600));
+    assert_eq!(columns[0].churn, Some([1; 4]));
+    // All too, its width from the oldest stored row, which a refresh reads instead of every
+    // row: the first column's churn still comes from the column before it.
+    let since = T0 - 2 * 43_200 + 5;
+    let history = recorder.peer_history(std::slice::from_ref(&id), None, Some(since));
+    let columns = &history.nodes[0].1;
+    assert_eq!((history.since, history.width), (Some(since), 43_200));
+    assert_eq!((columns.len(), columns[0].t), (3, T0 - 2 * 43_200));
+    assert_eq!(columns[0].churn, Some([720; 4]));
+    // With a gap just before the first column, the refresh reads back further for that row:
+    // 10 minutes older, so 10 more of each kind.
+    let dir = &node.files.dir;
+    fs::remove_file(dir.join(Tier::TenMinutes.file_name(T0))).expect("the 10-minute file");
+    let mut gap = counted(Tier::TenMinutes, 4_320);
+    gap.retain(|row| row.t != T0 - 2 * 43_200 - 600);
+    store_rows(dir, Tier::TenMinutes, &gap);
+    let history = recorder.peer_history(std::slice::from_ref(&id), None, Some(since));
+    assert_eq!(history.nodes[0].1[0].churn, Some([730; 4]));
+}
+
 /// How far [`stepped_back`]'s clock steps back.
 const STEP_BACK: u64 = 3_605;
 
@@ -1596,7 +1792,8 @@ fn a_refresh_from_the_answers_time_loses_no_row() {
 
 /// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
 /// launcher's data, beside a node's from its own; a name with no series gets none. Asked
-/// through the handle, so the Recorder's thread answers between its ticks.
+/// through the handle, so the Recorder's thread answers between its ticks, as it answers peer
+/// history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn machine_and_zeal_series_come_from_their_folders() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1664,6 +1861,19 @@ async fn machine_and_zeal_series_come_from_their_folders() {
         };
         assert_rate(&stored, cores, &series.node);
     }
+
+    // Peer history comes between the ticks too: the next is an hour away, and the handle
+    // gives up after 10 s.
+    let node = NodeId::new(NODE).expect("a valid id");
+    let history = within_limit(
+        LIMIT,
+        "the peer history",
+        handle.peer_history(vec![node.clone()], Some(900), None),
+    )
+    .await
+    .expect("the recorder answers between its ticks");
+    assert_eq!(history.at, latest.borrow().at);
+    assert_eq!(history.nodes.first().map(|(id, _)| id), Some(&node));
     assert!(handle.flush().await, "the flush is answered");
 }
 

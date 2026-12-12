@@ -718,11 +718,34 @@ in [ARCHITECTURE.md](ARCHITECTURE.md#footprint).
 | History files, six series (four nodes, Zeal, the computer) | 5.6 to 5.7 KB a minute in all; 136 to 137 B a row on average and 155 to 161 B in the largest series, so 1.4 MB a day per series and 1.6 MB for the largest, at 10,224 rows a day | none |
 | Storage the history dirties (the Recorder thread's `write_bytes`, quiet nodes) | 16.4 KB a minute for the six series, about 3.9 MB a day each: an append dirties a 4 KiB page of each tier file again, so it is about three times the rows' bytes with appends every 5 minutes (about twelve times when they came every minute) | none |
 
+Requests to each node: the monitor polls the tip every 10 s (every 2 s in the first 2
+minutes of a start), `getinfo`, `getmempoolinfo` and `/ready` once a minute and the end of
+support hourly, the metrics poller reads `/metrics` every 30 s, and PeerWatch asks
+`getpeerinfo` once a minute ([PEERS.md](PEERS.md)): 12 a minute. The budget is ≤17 a minute
+while a node syncs and ≤12 once it is synced, for every node, whether it is shown or not:
+`get_node_peers`, the Dashboard's peer table, answers from PeerWatch's latest list and makes
+no node request, and the Dashboard asks for it once a minute (every 15 s before PeerWatch).
+On top of that, only while the desktop shows a book view, PeerWatch asks each
+node with `getnodeaddresses` at most once per 5 minutes (up to 0.2 a minute, and never again
+in the run of a node without the method), one fetch at a time across the nodes, and buffers
+its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); the planned headless mode will
+not ask it. The footprint test checks these budgets on fake nodes
+([DEVELOPMENT.md](DEVELOPMENT.md#footprint)): ≤12 requests a minute to each, 0.2 more while a
+book view is shown; `getpeerinfo` once a minute, which the Dashboard's asks do not add to;
+`getnodeaddresses` at most once per 5 minutes of a shown book view, and once at most after
+the view is hidden, a fetch that was due at the hide.
+
 These are from the M3 review's runs (2026-12-09, 600 s each), after the rows lost their empty
 fields and the appends went to every 5 minutes; the first runs measured 181 to 195 B a row,
 larger than the 170 B the 1.8 MB a day estimate assumed. On a host with
 2,600 processes one scan took 11 ms ([Open questions](#open-questions), phase 2), so the hub's
 one scan per tick stays near that there, where a scan per node would cost it once per node.
+
+The tick also carries each node's address-book gauges: the metrics poller reads zebrad's and
+Zakura's `candidate_set_*` families and Zakura's `zakura_p2p_conn_active` into a typed
+`MetricsSnapshot::peers` (`PeerGauges`) before it keeps `KEPT_FAMILIES`, so the families
+themselves reach neither the tick nor the UI's history. That is about 30 B as JSON on each
+metrics change, twice a minute, so about 60 B a minute per node (estimate, not measured).
 
 ### History on disk
 
@@ -740,13 +763,22 @@ rows.
 
 | Tier | File (UTC dates) | Rows | Kept |
 | --- | --- | --- | --- |
-| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured) | 2 days |
-| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute; `mx` is the most memory of the minute's rows | 31 days |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured), without `pc` and `ab` | 2 days |
+| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute, with `pc` and `ab`; `mx` is the most memory of the minute's rows | 31 days |
 | 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
 
 - **Rows.** One JSON line each. A field with no value (Zeal's and the computer's rows have
   no height, peers, network or data size) is left out rather than written as `null`, and
   reads back as none; `c` is written to the hundredth of a CPU-second.
+- **Peer counts.** A node's row also carries `pc`, the peers PeerWatch saw join and leave
+  it, `[joined in, joined out, left in, left out]`, a lifetime counter like `rq`, and `ab`,
+  its address book by state from its metrics page (`MetricsSnapshot::peers`), `[live,
+  stale, pending, new, failed]`. Every row in memory has both, so `Latest`'s rows do; the
+  10 s lines leave them out (`SeriesStore::append`), and the minute and 10-minute rows keep
+  them, since a coarse row is the newest of its minute or 10 minutes. Together they take
+  about 50 to 60 B a row: about 79 KB a day of minute rows and 8 KB of 10-minute rows per
+  node, some 5 to 6 % more than the 1.4 to 1.65 MB of its 10,224 rows a day (estimate, not
+  measured).
 - **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
   write, opening and closing the file, so no handle stays open on a node's folder.
   `close` also writes the coarse rows of the minute and the 10 minutes still open, and
@@ -767,7 +799,7 @@ rows.
   tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB
   ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null}`: the
-  lifetime counters before the open run (under the row's keys), and the run while it is
+  lifetime counters before the open run (under the row's keys, `pc` included), and the run while it is
   live. It is replaced through a temporary file and a rename when a run starts and when it
   ends.
 - **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
@@ -802,15 +834,17 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
 
 - **Wiring** (`start` in `src-tauri/src/lib.rs`, and the footprint test): `recorder::channel()`
   makes the std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
-  registry's hub can hold it. After the registry and the machine sampler, `recorder::spawn`
-  starts the thread on the receiver with `Sources::of(&registry, machine)`: the node list
-  (a `NodeFeed` per node, made from its handle every tick), the hub's row of Zeal and the
-  computer's samples. `AppState::recorder` keeps the `RecorderHandle`.
+  registry's hub can hold it. After the registry, the machine sampler and PeerWatch,
+  `recorder::spawn` starts the thread on the receiver with
+  `Sources::of(&registry, machine, peers.samples)`: the node list (a `NodeFeed` per node,
+  made from its handle every tick), the hub's row of Zeal, the computer's samples and
+  PeerWatch's. `AppState::recorder` keeps the `RecorderHandle`.
 - **The loop.** The thread waits on `recv_timeout` until its next tick, every 10 s
   (`recorder::EVERY`), the first at once, and keeps the messages that come meanwhile.
 - **Each tick:**
   1. It borrows every node's probe, status, statistics, details, samples (`resources` and
-     `ended`), metrics and request counter, Zeal's row and the computer's.
+     `ended`), metrics and request counter, PeerWatch's samples, Zeal's row and the
+     computer's.
   2. It takes the kept messages and those still in the channel: after the borrow, since a
      borrowed sample of a node's next run then always finds the hub's close of the run
      before it.
@@ -818,7 +852,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      before its open run, in `node.json`) plus that run's own: CPU, read and written from the
      run's samples, up seconds on the wall clock from its spawn, the network bytes from its
      metrics page (`zcash_net_{in,out}_bytes_total`, taken only from a page read after the
-     run's spawn), and Zeal's requests from `NodeHandle.requests`. `up` is whether the probe
+     run's spawn), Zeal's requests from `NodeHandle.requests`, and `pc` from PeerWatch's
+     sample of the run (its joins and departures, when the sample's registry serial and run
+     are the node's; a PeerWatch that started again counts from 0, which reads as a fall).
+     `ab` is the metrics page's address book. `up` is whether the probe
      names a run. `m`, `f` and `th` come from the live run's sample, and `mx` is the most
      memory of every sample the hub sent since the last row. Zeal's row counts from its
      base plus this session's, and the computer's busy CPU-seconds add up the busy cores over
@@ -914,6 +951,26 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   cut back from the newest row, and All all of it. For a span read from a coarser tier it
   asks from the start of the step that held the last answer's `at`, as that step's row
   stood for it while it was open, and replaces its points from there.
+- **Peer history.** `RecorderHandle::peer_history(nodes, range, since)`, for the app's
+  `get_peer_history` command (the network's Running nodes, at most 8), sends
+  `RecMsg::PeerHistory` and is answered as series are. It reads each node's rows
+  (`Series::rows`) from the newest back: the minute tier for a range in seconds (15 min,
+  1 h, 4 h), and the 10-minute tier without one (All). A first load reads back to 3 columns
+  before the first it returns. A refresh with `since` reads back to one tier step before its
+  first column, where the row that column's churn starts from is, and again to 3 columns
+  before only when a gap left no row there; so on All, whose columns span days, it reads
+  about one column of rows. All's span starts at the oldest row of any of the nodes, the
+  first row of its oldest 10-minute file (`store::oldest_row`, which reads at most 8 KiB of
+  it), so only a first load reads every row. `peer_columns`
+  (`launcher-types/src/peers.rs`) groups them into at most 60 columns lined up on multiples
+  of their width: a range's 60th rounded up to a minute (1, 1 and 4 minutes), or the stored
+  span's 60th rounded up to 10 minutes. A column has the newest `ab` of its rows and, as
+  `churn`, how far `pc` grew since the column before with rows: none when that one starts
+  more than 3 columns earlier (`GAP_STEPS`), or when a counter fell. With `since`, the column holding it
+  and those after come back, and the answer's `since` follows `SeriesReply::follows`. The
+  answer carries the columns' `width`: All's grows with the stored span and moves when
+  pruning does, so a chart whose width or nodes differ from those it holds asks again without
+  `since`.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows
@@ -960,7 +1017,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   ring or tier with the rows not written yet and reaches back its length from the last
   tick; `since` gives only the points of newer rows, the first a rate from the row before
   them; a series has at most 720 points, each still the run's rate; `zeal` and `machine`
-  read their folders, through the thread's oneshot; and a crash: the test binary runs
+  read their folders, through the thread's oneshot, as peer history comes; `pc` counts on from `node.json`'s base
+  across a run's close and a restart, only from samples of the node's serial and run, and
+  rides `Latest` and the coarse rows but no 10 s line; peer history reads each range's tier
+  in its column width, and from `since`, All's too; and a crash: the test binary runs
   itself as a child that records a running node, is killed with `SIGKILL` after two ticks,
   and a Recorder started on the same folder lowers no counter and writes one `exact: false`
   line to `runs.jsonl`. `tests/registry.rs` (`deleting_a_nodes_data_forgets_its_history`):

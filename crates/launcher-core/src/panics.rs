@@ -8,7 +8,7 @@
 //! A hook runs before the panic unwinds to `catch_unwind`, so catching alone
 //! would still log "the launcher panicked", in every node's log.
 
-use std::{any::Any, cell::Cell, panic::UnwindSafe};
+use std::{any::Any, cell::Cell, panic::UnwindSafe, sync::Once};
 
 thread_local! {
     /// Set on this thread while [`catch_expected`] runs its closure.
@@ -16,16 +16,20 @@ thread_local! {
 }
 
 /// Routes panics to the log, so a crash leaves a trace for support; a panic
-/// inside [`catch_expected`] is left to its caller.
+/// inside [`catch_expected`] is left to its caller. Only the first call
+/// installs it, so tests that each install it log a panic once.
 pub fn install_hook() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if EXPECTED.get() {
-            return;
-        }
-        tracing::error!(%info, "the launcher panicked");
-        previous(info);
-    }));
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if EXPECTED.get() {
+                return;
+            }
+            tracing::error!(%info, "the launcher panicked");
+            previous(info);
+        }));
+    });
 }
 
 /// Runs `f`, which may panic for a reason the caller expects and reports,

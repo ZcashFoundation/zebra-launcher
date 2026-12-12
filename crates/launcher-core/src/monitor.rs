@@ -12,9 +12,9 @@
 //! appear once `getinfo` and `getmempoolinfo` have then come back, and only the tip's answers
 //! refresh their `updated_at`. The first failed call of any tier sets the RPC problem, which
 //! the next answer of the tip clears. The end of support is dated by the node's lag
-//! (`end_of_support`); the peer list is no tier ([`peers`]). A running node with a health
-//! address is asked its `/ready` ([`Tier::Ready`]), which is no RPC call: its failures are no
-//! RPC problem.
+//! (`end_of_support`); the peer list is no tier: PeerWatch polls it ([`crate::peers`]). A
+//! running node with a health address is asked its `/ready` ([`Tier::Ready`]), which is no RPC
+//! call: its failures are no RPC problem.
 
 use std::{
     future::Future,
@@ -28,8 +28,8 @@ use std::{
 
 use launcher_herd::herd::spacing;
 use launcher_types::{
-    EosInfo, Network, NodeDetails, NodeStats, PeerInfo, Phase, RpcProblem, RpcProblemKind, Status,
-    ValuePool, herd::BlockRef,
+    EosInfo, Network, NodeDetails, NodeStats, Phase, RpcProblem, RpcProblemKind, Status, ValuePool,
+    herd::BlockRef,
 };
 use serde_json::json;
 use tokio::sync::watch;
@@ -689,31 +689,6 @@ async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Ou
             () = tokio::time::sleep(wait) => {}
             changed = status.changed() => if changed.is_err() { return },
             () = out.closed() => return,
-        }
-    }
-}
-
-/// The node's peers, asked of zebrad now (`getpeerinfo`) through the client the monitor made for
-/// the run (`rpc`), so the call shares its cookie, its connections and its request counter.
-/// Zeal never polls them: the UI asks while it shows the node's peer table. `None` while the
-/// node is not [`Phase::Running`], and when it stopped running while the call was out.
-pub async fn peers(
-    status: &watch::Receiver<Status>,
-    rpc: &watch::Receiver<Option<RpcClient>>,
-) -> Result<Option<Vec<PeerInfo>>, RpcError> {
-    let running = || status.borrow().phase == Phase::Running;
-    if !running() {
-        return Ok(None);
-    }
-    let Some(client) = rpc.borrow().clone() else {
-        return Ok(None);
-    };
-    match client.get_peer_info().await {
-        Ok(peers) => Ok(Some(peers.into_iter().map(PeerInfo::from).collect())),
-        Err(_) if !running() => Ok(None),
-        Err(err) => {
-            tracing::debug!(%err, "asking zebrad for its peers failed");
-            Err(err)
         }
     }
 }

@@ -123,6 +123,7 @@ mod tests {
                     value: 8.0,
                 }],
             }],
+            peers: None,
         }
     }
 

@@ -189,7 +189,7 @@ pub(super) fn unchanged(node: &NodeId) -> NodeTick {
 }
 
 /// Notes a change of `node`'s values for the next tick: `set` fills in what changed.
-fn queue(node: &NodeId, set: impl FnOnce(&mut NodeTick)) {
+pub(super) fn queue(node: &NodeId, set: impl FnOnce(&mut NodeTick)) {
     PENDING.with_borrow_mut(|pending| {
         let index = match pending.nodes.iter().position(|tick| tick.id == *node) {
             Some(index) => index,

@@ -3,9 +3,9 @@
 //! adds. [`super::nodes`] routes the node-scoped API here for every node but the main one.
 //!
 //! The nodes are light simulations, not the zebrad mock: a status, statistics that move
-//! every 5 s while running, resource samples every 5 s while they have a pid
-//! ([`NodeSamples`]), a log line now and then, and a `zebrad.toml` or `zakura.toml` of its
-//! own.
+//! every 5 s while running with the address book's gauges of a metrics page, resource samples
+//! every 5 s while they have a pid ([`NodeSamples`]), a log line now and then, and a
+//! `zebrad.toml` or `zakura.toml` of its own.
 //!
 //! | Node | State |
 //! | --- | --- |
@@ -27,8 +27,8 @@ use std::{
 
 use launcher_types::{
     ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass, ExitInfo, LogCounts,
-    LogLevel, LogLine, LogStream, Network, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
-    NodeResources, NodeStats, Phase, PortRole, Status,
+    LogLevel, LogLine, LogStream, MetricsSnapshot, Network, NodeId, NodeInfo, NodeKind, NodePort,
+    NodeProgram, NodeResources, NodeStats, Phase, PortRole, Status, peers::PeerGauges,
 };
 use leptos::prelude::*;
 
@@ -36,7 +36,7 @@ use super::{
     DEFAULT_DATA_DIR, FIRST_TIP, Flags,
     agreement::{self, Agree},
     config::minimal_config,
-    mock, nodes,
+    mock, nodes, peers,
     resources::NodeSamples,
 };
 use crate::{clock, format};
@@ -401,6 +401,16 @@ impl HerdNode {
             eos: None,
             updated_at: clock::now(),
         };
+        // Only the address book's gauges of its metrics page, which the Peers page's Makeup
+        // reads, with a Zakura node's P2P v2 connections, some not upgraded from legacy ones.
+        let v2 = (self.kind() == NodeKind::Zakura).then(|| 12 + random_below(4));
+        let gauges = peers::gauges(stats.peers, blocks_since_load());
+        let metrics = MetricsSnapshot {
+            at: clock::now(),
+            families: Vec::new(),
+            peers: Some(PeerGauges { v2, ..gauges }),
+        };
+        nodes::queue(&self.id(), |tick| tick.metrics = Some(Some(metrics)));
         self.stats.set(Some(stats));
         if random_below(3) == 0 {
             self.log(LogLevel::Info, &self.sample_message(height));
@@ -522,6 +532,7 @@ impl HerdNode {
                 });
             });
             self.stats.set(None);
+            nodes::queue(&self.id(), |tick| tick.metrics = Some(None));
             self.note(&format!(
                 "{} exited (exit code 0, Clean, stop requested)",
                 self.kind().program()

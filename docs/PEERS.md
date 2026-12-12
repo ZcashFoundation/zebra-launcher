@@ -1,0 +1,167 @@
+# Peers
+
+The Peers tab compares the peers of the Running nodes on one network, the first 8 in node
+order. This guide says where each figure comes from, what it cannot say, and what Zeal keeps;
+[ARCHITECTURE.md](ARCHITECTURE.md) describes the code.
+
+## The four views
+
+Above the cards are a chip per node, the Connected / Address book toggle, the book's state row
+(All, live, stale, connecting, never connected, failed, and unknown while an entry has a state
+Zeal does not know) and the Dashboard's ranges. While the tab is shown it asks Zeal, not the
+nodes, for a report and for the history once a minute.
+
+- **Makeup.** Each node's address book by state, from its metrics gauges, in either set: now,
+  as a bar up to the book's cap of 5,000 entries, with a patterned segment per state; over
+  time, as stacked columns per node on one y scale.
+- **Churn.** Per node, an inbound and an outbound row of columns: the peers that joined stand
+  above zero, those that left below it. The heading adds the node's connected peers in and out.
+- **Overlap** (two nodes or more). An UpSet table: a column per node with its set's size and
+  source, and a row per membership pattern (● in the set, ○ not) with its count of IPs. The 15
+  largest patterns get a row and "other patterns (n)" holds the rest, so the rows add up to the
+  union of the sets.
+- **Diversity.** Per node: entries, IPv4 and IPv6 shares, the share on the network's own port
+  (8233, or 18233 on Testnet) of entries that are not inbound, the inbound share, and its groups
+  (an IPv4 /16 or an IPv6 /32), with bars for the 10 largest; then 100 % bars of its IPs with a
+  user agent, by implementation (Zebra, Zakura, zcashd, other) and by agent (the 5 most common,
+  ordered by implementation, then by version, newest first).
+  Each piece of a bar has its own pattern, and an implementation the same one on every node's
+  bar; the agents' "other" is the bare track.
+
+Overlap and Diversity follow the toggle and, for a book, the state row. The history cards
+outline a column after a gap or a fallen counter rather than draw it as zero.
+
+## Where the data comes from
+
+| | zebrad with `getnodeaddresses` | zebrad without it (every release so far) | Zakura |
+|---|---|---|---|
+| Connected set: `getpeerinfo`, once a minute | yes | yes | its listed connections |
+| Makeup: the `candidate_set_*` gauges on `/metrics` | yes | yes | its legacy book |
+| Address book: `getnodeaddresses`, while a book view asks | the full book by state, or the gossiped set | none | none |
+
+**The background poll.** PeerWatch asks every Running node for its connected peers with
+`getpeerinfo` once a minute (`PEERS_EVERY`), whether the Peers tab is shown or not, each node at
+its own second of the minute. With it the budget is ≤17 requests a minute while a node syncs and
+≤12 once synced, for every node, the one on screen included
+([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)): the Dashboard's peer table reads
+PeerWatch's latest list, so its ping and last-seen values can be a minute old. Makeup's gauges
+come with the metrics page Zeal reads every 30 s, at no extra request.
+
+From one list to the next PeerWatch counts the peers that joined and left, inbound and outbound
+apart. A run's first list counts no joins: those peers came before Zeal looked. A failed poll
+marks the node's chip in the Connected view with the failure's kind and keeps the last list; a
+good poll clears the mark. After three failed polls in a row the list is dropped, the page says
+the node's peers cannot be read, and the next good list again counts no joins. A node that stops
+or is removed counts no departures.
+
+## Address books
+
+Only the desktop reads address books, while it shows a book view, with `getnodeaddresses`,
+which Zebra PR #12847 adds (no release has it yet). The planned headless mode and website will
+not read one.
+
+- **When.** Each book report starts a fetch for every compared node whose last one is 5 minutes
+  old (`BOOK_EVERY`), one at a time, and answers at once with the books Zeal holds; a node with
+  none yet is waiting. Only the latest book report's nodes are fetched, so a book view of
+  another network fetches nothing for the one closed before it. A failed fetch (a timeout, an
+  answer over 4 MiB, a bad body) also waits 5 minutes, and the last good book is shown with
+  the failure until it is 10 minutes old; a book dropped 10 minutes after the last book view
+  takes its failure with it.
+- **What.** `getnodeaddresses [0, null, true]`, every entry with `verbose`. Zeal learns what
+  the node does from its answers, once per run:
+  - every entry has a `connection_state`: the full book;
+  - an entry lacks one: the node ignored `verbose` and listed the set it gossips;
+  - `-8`: zebrad refuses `verbose` without RPC authentication
+    ([What `verbose` exposes](#what-verbose-exposes)), so Zeal asks again at once with `[0]`;
+  - `-32601`: no such method (every zebrad release so far, Zakura), so Zeal does not ask again;
+  - an empty answer decides nothing, and the node stays waiting.
+
+  A run that ignored or refused `verbose` is asked `[0]` from then on; a restart asks afresh.
+
+Zeal reads each entry's address, state, `inbound` flag, times and user agent. A node without
+the method has no book view: Zeal does not read its peer cache file instead.
+
+## Comparing nodes
+
+A report comes from PeerWatch's memory and asks no node. Overlap is keyed by IP, since an
+inbound peer connects from an ephemeral port; a chip change narrows the report's membership
+patterns to the chosen nodes exactly, with no new report. With a state picked, an IP is in a
+node's set when any of its entries is in that state. Implementations and agents count each IP
+once, from its entry with the newest `last_response` that has an agent, so a peer with thousands
+of inbound book entries counts once. A report carries numbers, plus for the desktop the largest
+groups' prefixes and each node's 5 most common agents; never an IP.
+
+## What the data can and cannot say
+
+- **zebrad's `getpeerinfo`** lists the peers that answered within 119 s: a departure shows up
+  to about 2 minutes late, a quick reconnect to the same address is not seen, and a connection
+  shorter than the minute between polls may be missed, so churn counts are lower bounds.
+- **Zakura's `getpeerinfo`** lists its connections that carry legacy handshake data: legacy ones,
+  and native ones upgraded from a legacy handshake. Overlap says how many P2P v2 connections
+  the node has, since the others are not listed.
+- **Book states**, as zebrad names them:
+  - **connected**: a handshake succeeded and nothing failed since, not "connected now". Zeal
+    splits it into **live** (a message within 119 s of its fetch, as zebrad's gauge counts) and
+    **stale**; zebrad answers from a snapshot up to 30 s old, so the split can be 30 s off.
+  - **connecting**: an outbound attempt has started.
+  - **never connected**: learnt from the DNS seeders, the config, the peer cache, `addnode`,
+    gossip or a peer's handshake, and never tried.
+  - **failed**: the last attempt failed or a connection closed. zebrad records every closed
+    connection as a failure, inbound ones included, so disconnected inbound peers are failed.
+  - **unknown**: a state Zeal does not know, or a connected entry whose last message is more
+    than 10 minutes after Zeal's fetch.
+- **Inbound** is a flag, not a state: an inbound connection created the entry, so its port is
+  the remote's ephemeral one, and port shares leave such entries out. zebrad also keeps an
+  inbound peer's IP with the port it advertised, as an entry that is not inbound, so inbound
+  counts and shares are lower bounds.
+- **Times.** Zeal keeps one time per entry, `last_response`, zebrad's own clock at the peer's
+  last message, which splits live from stale and picks an IP's agent. A `last_response` over 10
+  minutes after Zeal's fetch is kept out of both. The other times of a verbose entry, the
+  last-seen time a peer claimed and zebrad's attempt and failure times, are not read.
+- **The gossiped set**, listed by a node that refuses or ignores `verbose`, is what zebrad
+  gossips: entries active in the last 3 hours, and its listener, without those inbound
+  connections created, with rounded times and no states, so it takes part under All only.
+- **Not in a book:** banned groups, which a ban removes, and the entries evicted when the book
+  is full, so many short inbound connections can crowd it.
+- **One connection per IP.** Nodes on one machine share its public IP, and Zebra and Zakura
+  peers keep one connection per IP by default (zcashd peers have no such limit). So nodes on one
+  machine rarely share a connected Zebra-family peer: compare their books instead.
+- **Versions.** The Dashboard's peer version is the negotiated one for zebrad, and the one the
+  peer advertised for Zakura.
+
+## What `verbose` exposes
+
+The full book is the node's peer history: past inbound peers' IPs and the ports they connected
+from, the addresses it dialled with the times of its attempts and failures, and the user agents
+and protocol versions peers sent (zebrad keeps only their letters, digits and ` .-/:`). So
+zebrad answers `verbose` only when its RPC has authentication. Without it the call gets `-8`,
+"verbose needs RPC authentication: set rpc.enable_cookie_auth, or rpc.rpc_user with
+rpc.rpc_password_file", while the default answer still works: Zeal shows the gossiped set and
+says "X refuses verbose because its RPC has no authentication". The nodes Zeal starts always
+have cookie authentication, a managed key that config edits cannot turn off.
+
+## What Zeal keeps
+
+These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `getnodeaddresses`.
+
+- **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends,
+  and on the desktop its latest book, which also goes 10 minutes after a book view last asked
+  (`BOOK_KEEP`). A book never enters PeerWatch's published samples.
+- **No disk.** Zeal writes none of them to disk. History rows store counts only: each node's
+  joins and departures as lifetime counters, and its gauges by state, on the minute rows (kept
+  31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).
+- **No logs.** Errors are logged by kind only, a panic in the code that reads an answer logs no
+  message, and the types that hold an IP or an agent print neither in their `Debug` output.
+- **Counts only for the website.** PeerWatch publishes numbers to the rest of Zeal, and the
+  planned website will serve those alone: no IP, group prefix, agent or book.
+
+A node's own output is another matter. zebrad logs peer addresses at its default level, for
+example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`
+and puts its last 200 lines in **Copy diagnostics**
+([TROUBLESHOOTING.md](TROUBLESHOOTING.md)); the node's peer cache file, in its data directory,
+lists addresses too. Read a diagnostics text before you post it in public.
+
+Answers are untrusted: bodies are capped (1 MiB, or 4 MiB for a book) and so are lists (1,000
+peers, 5,000 book entries); unusable addresses are dropped; agents are mapped to printable ASCII
+(`?` for the rest, so bidi and zero-width characters cannot disguise one) and cut to 256 bytes,
+one per IP and 256 per book. Diversity shows what was left out (`dropped N`).
