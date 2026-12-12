@@ -123,6 +123,12 @@
   vertical-align: -1px;
 }
 
+/* A user agent, up to 64 characters with no space, wraps rather than run past the card. */
+.peers-counts,
+.peers-multiples .chart-table td:first-child {
+  overflow-wrap: anywhere;
+}
+
 /* Small multiples: the nodes' charts over time, and a node's inbound and outbound churn, side
    by side while the page is wide enough; in a card narrower than 400px, one column as wide as
    the card. */

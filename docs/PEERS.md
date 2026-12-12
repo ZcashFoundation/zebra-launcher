@@ -205,8 +205,9 @@ distinct groups, the largest group's entries and share, and the 3 largest groups
 Then, per node, a bar for each of its 10 largest groups and one for the rest, each a share of
 its entries, labelled by prefix (a view without prefixes names them by rank), and two 100 %
 bars of its IPs with a user agent: by implementation (Zebra, Zakura, zcashd, other) and by agent
-(the 5 most common, then other). Both count each IP once. For a book every figure counts the
-entries in the state picked. The Table button shows the bars as tables.
+(the 5 most common, then other, each shown to its first 64 characters). Both count each IP
+once. For a book every figure counts the entries in the state picked. The Table button shows
+the bars as tables.
 
 ## What Zeal keeps
 

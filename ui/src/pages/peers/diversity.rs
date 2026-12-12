@@ -69,13 +69,14 @@ fn groups(counts: &PeerCounts, labels: &[String]) -> Vec<(String, u32)> {
 }
 
 /// A node's IPs with an agent, and them by implementation and by agent: the 5 most common, then
-/// the rest.
+/// the rest. An agent shows its first 64 characters (printable ASCII, so no character is split).
 fn makeup(counts: &PeerCounts, agents: &[(String, u32)]) -> (u32, [Vec<(String, u32)>; 2]) {
     let all = (counts.implementations.iter()).fold(0u32, |sum, ips| sum.saturating_add(*ips));
     let named = (agents.iter()).fold(0u32, |sum, (_, ips)| sum.saturating_add(*ips));
     let kinds = IMPLEMENTATIONS.iter().zip(counts.implementations);
     let kinds = (kinds.filter(|kind| kind.1 > 0)).map(|(kind, ips)| ((*kind).into(), ips));
-    let mut agents = agents.to_vec();
+    let shown = |(agent, ips): &(String, u32)| (agent.chars().take(64).collect(), *ips);
+    let mut agents: Vec<_> = agents.iter().map(shown).collect();
     agents.extend((all > named).then(|| ("other".into(), all - named)));
     (all, [kinds.collect(), agents])
 }
@@ -285,5 +286,8 @@ mod tests {
         );
         assert_eq!(bars[..3], agents);
         assert_eq!(bars[3], ("other".into(), 2));
+        let long = [("/".repeat(256), 10)];
+        let (_, [_, bars]) = makeup(&counts(200, None, vec![], 0), &long);
+        assert_eq!(bars, [("/".repeat(64), 10)], "an agent shows 64 characters");
     }
 }
