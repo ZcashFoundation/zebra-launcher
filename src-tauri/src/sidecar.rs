@@ -137,7 +137,10 @@ pub fn copy_out(source: &Path, dir: &Path) -> io::Result<PathBuf> {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
         }
-        File::open(&tmp)?.sync_all()?;
+        // Opened for writing, without a truncation, since Windows syncs a file only through a
+        // handle that may write it (`FlushFileBuffers` refuses a read-only one with
+        // `ERROR_ACCESS_DENIED`). Nothing is written.
+        fs::OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
         fs::rename(&tmp, &target)
     });
     if let Err(err) = copied {
