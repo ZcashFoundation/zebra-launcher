@@ -732,7 +732,8 @@ its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); headless never asks
 footprint test checks these budgets on fake nodes ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)):
 ≤12 requests a minute to each, 0.2 more while a book view is shown; `getpeerinfo` once a
 minute, which the Dashboard's asks do not add to; `getnodeaddresses` at most once per 5
-minutes of a shown book view.
+minutes of a shown book view, and once at most after the view is hidden, a fetch that was due
+at the hide.
 
 These are from the M3 review's runs (2026-12-09, 600 s each), after the rows lost their empty
 fields and the appends went to every 5 minutes; the first runs measured 181 to 195 B a row,

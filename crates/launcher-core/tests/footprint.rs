@@ -12,7 +12,8 @@
 //!
 //! Besides the figures, the run checks the footprint targets that depend only on Zeal's
 //! cadence ([`targets`]: requests to each node in each half, PeerWatch's `getpeerinfo` once a
-//! minute, a book view's `getnodeaddresses` once per 5 minutes, ticks while shown, nothing
+//! minute, a book view's `getnodeaddresses` once per 5 minutes shown and once at most while
+//! hidden, ticks while shown, nothing
 //! while hidden, log file writes), that Zeal's own row
 //! agrees with `getrusage`, and that each node's request counter agrees with what its fake
 //! received. CPU and memory are reported, not checked: they depend on the host.
@@ -77,8 +78,10 @@ use support::{fake_zebrad, free_ports, within_limit};
 const DEFAULT_FAKES: usize = 4;
 /// Time for the first polls, reads and log replays before the window opens.
 const WARM_UP: Duration = Duration::from_secs(15);
-/// The window when `ZEAL_FOOTPRINT_SECS` is not set.
-const DEFAULT_SECS: u64 = 180;
+/// The window when `ZEAL_FOOTPRINT_SECS` is not set: the shortest whose shown half holds two of
+/// the pages' 60 s asks, which [`problems`] wants, so the checks of `getpeerinfo` and
+/// `getnodeaddresses` catch a page that adds to them.
+const DEFAULT_SECS: u64 = 240;
 const START_LIMIT: Duration = Duration::from_secs(120);
 const STOP_LIMIT: Duration = Duration::from_secs(90);
 const CALL_LIMIT: Duration = Duration::from_secs(10);
@@ -401,10 +404,11 @@ async fn measure(reads: TreeReads) {
 
 /// Why the window from `t0` to `t1`, shown until `tm`, is not a fair measurement, empty when it
 /// is: each fake was polled for its status and its metrics, the Dashboard got the shown node's
-/// peer list and its series while shown, the Peers page a report with every node's book, and
-/// none of the pages' asks failed, every figure
+/// peer list twice and its series while shown, the Peers page two reports with every node's
+/// book, and none of the pages' asks failed, every figure
 /// is finite, every payload serialized (`failures` counts the ones that did not), and the same
-/// log-file writer threads ran at both ends.
+/// log-file writer threads ran at both ends. With one of each page's 60 s asks while shown, the
+/// edge the checks allow hides an extra `getpeerinfo` or `getnodeaddresses` that it brings.
 fn problems(
     t0: &Snapshot,
     tm: &Snapshot,
@@ -420,17 +424,17 @@ fn problems(
             }
         }
     }
-    for (kind, name) in [
-        (Kind::Peers, "get_node_peers"),
-        (Kind::Series, "get_series"),
-    ] {
-        if tm.events[kind.index()].saturating_sub(t0.events[kind.index()]) == 0 {
-            problems.push(format!("the Dashboard got no {name} reply while shown"));
-        }
+    let shown = |kind: Kind| tm.events[kind.index()].saturating_sub(t0.events[kind.index()]);
+    if shown(Kind::Peers) < 2 {
+        problems.push("the Dashboard got fewer than two get_node_peers replies while shown".into());
     }
-    if tm.full_books.saturating_sub(t0.full_books) == 0 {
+    if shown(Kind::Series) == 0 {
+        problems.push("the Dashboard got no get_series reply while shown".into());
+    }
+    if tm.full_books.saturating_sub(t0.full_books) < 2 {
         problems.push(
-            "the Peers page got no get_peers reply with every node's book while shown".into(),
+            "the Peers page got fewer than two get_peers replies with every node's book while shown"
+                .into(),
         );
     }
     let failed = t1.failed_asks.saturating_sub(t0.failed_asks);
@@ -1430,16 +1434,16 @@ fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
             met: shown_met && hidden_met,
         });
     }
-    // Each fake's calls of `method` over the window, and the most of them.
-    let calls = |method| -> Vec<u64> {
-        let pairs = t0.requests.iter().zip(&t1.requests);
+    // Each fake's calls of `method` from `a` to `b`, and the most of them.
+    let calls = |a: &Snapshot, b: &Snapshot, method| -> Vec<u64> {
+        let pairs = a.requests.iter().zip(&b.requests);
         pairs
             .map(|(a, b)| b.received(method).saturating_sub(a.received(method)))
             .collect()
     };
     let most = |calls: &[u64]| float(calls.iter().copied().max().unwrap_or(0));
     // PeerWatch's poll, shown or hidden; the Dashboard's asks would add to the node on screen's.
-    let polled = calls("getpeerinfo");
+    let polled = calls(t0, t1, "getpeerinfo");
     let peers_a_minute = 60.0 / PEERS_EVERY.as_secs_f64();
     targets.push(Target {
         what: "`getpeerinfo`: PeerWatch's, to each node".into(),
@@ -1450,14 +1454,21 @@ fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
             .all(|&count| within_rate(count, whole, peers_a_minute, 1.0)),
     });
     // The fetches the shown book view starts, over the whole window: one while hidden counts.
-    let fetched = calls("getnodeaddresses");
+    // While hidden, only the fetches due at the hide finish, one a node.
+    let fetched = calls(t0, t1, "getnodeaddresses");
+    let fetched_hidden = calls(tm, t1, "getnodeaddresses");
     targets.push(Target {
         what: "`getnodeaddresses`: the book view's, to each node".into(),
-        limit: "≤1 per 5 min shown, plus one".into(),
-        measured: format!("{:.0} at most, {shown:.0} s shown", most(&fetched)),
+        limit: "≤1 per 5 min shown, plus one; ≤1 while hidden".into(),
+        measured: format!(
+            "{:.0} at most, {:.0} hidden, {shown:.0} s shown",
+            most(&fetched),
+            most(&fetched_hidden)
+        ),
         met: fetched
             .iter()
-            .all(|&count| within_rate(count, shown, book, 1.0)),
+            .all(|&count| within_rate(count, shown, book, 1.0))
+            && fetched_hidden.iter().all(|&count| count <= 1),
     });
     let tick = Kind::Tick.index();
     let ticks = tm.events[tick].saturating_sub(t0.events[tick]);
@@ -1900,14 +1911,14 @@ fn counted(at: Instant, requests: &[(&str, u64)]) -> Snapshot {
     }
 }
 
-/// `snapshot` once the Dashboard asked for the node's peer list and its series, and the Peers
-/// page for the books: a `get_node_peers`, a `get_series` and a `get_peers` reply counted, the
-/// last with every node's book.
+/// `snapshot` once the Dashboard asked twice for the node's peer list and for its series, and
+/// the Peers page twice for the books: two `get_node_peers`, two `get_series` and two
+/// `get_peers` replies counted, the last with every node's book.
 fn asked(mut snapshot: Snapshot) -> Snapshot {
     for kind in [Kind::Peers, Kind::Series, Kind::Books] {
-        snapshot.events[kind.index()] = 1;
+        snapshot.events[kind.index()] = 2;
     }
-    snapshot.full_books = 1;
+    snapshot.full_books = 2;
     snapshot
 }
 
@@ -1951,20 +1962,30 @@ fn a_shown_half_without_the_pages_asks_is_not_fair() {
     let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     // Neither the peer list, the series nor the books were asked for while shown.
     let silent = counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]);
+    let fewer_books =
+        "the Peers page got fewer than two get_peers replies with every node's book while shown";
     assert_eq!(
         problems(&t0, &silent, &polled, &[], 0),
         [
-            "the Dashboard got no get_node_peers reply while shown",
+            "the Dashboard got fewer than two get_node_peers replies while shown",
             "the Dashboard got no get_series reply while shown",
-            "the Peers page got no get_peers reply with every node's book while shown",
+            fewer_books,
         ],
     );
     // A report while a book was still to come compares no book.
     let mut waiting = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]));
-    waiting.full_books = 0;
+    waiting.full_books = 1;
+    assert_eq!(problems(&t0, &waiting, &polled, &[], 0), [fewer_books]);
+    // One of each page's 60 s asks while shown, as in a window of 3 minutes: the edge the
+    // checks allow would hide the extra `getpeerinfo` or `getnodeaddresses` of either page.
+    let mut once = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]));
+    (once.events[Kind::Peers.index()], once.full_books) = (1, 1);
     assert_eq!(
-        problems(&t0, &waiting, &polled, &[], 0),
-        ["the Peers page got no get_peers reply with every node's book while shown"],
+        problems(&t0, &once, &polled, &[], 0),
+        [
+            "the Dashboard got fewer than two get_node_peers replies while shown",
+            fewer_books,
+        ],
     );
     // An ask that failed brought the backend's error, not what the UI draws.
     let mut failed = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
@@ -2182,6 +2203,10 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     let books = "`getnodeaddresses`: the book view's, to each node";
     assert_eq!(fetched(3, 0), [books]);
     assert_eq!(fetched(2, 1), [books]);
+    // While hidden, one: the fetch due at the hide finishing. A second is PeerWatch fetching
+    // with no view asking, though the whole window allows two.
+    assert!(fetched(1, 1).is_empty());
+    assert_eq!(fetched(0, 2), [books]);
 
     // A tick more than one every 5 s, unless a phase changed meanwhile.
     let ticks = |phases: u64| {
