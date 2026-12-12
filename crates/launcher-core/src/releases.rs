@@ -67,6 +67,9 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 const TEMP_PREFIX: &str = ".tmp-";
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const DAY_SECS: u64 = 86_400;
+/// How long an out-of-window release fetched directly (e.g. "Download now" before saving a node)
+/// is kept before cleanup may evict it if no node claims it.
+const UNCLAIMED_KEEP: Duration = Duration::from_secs(15 * 60);
 
 /// The releases the nodes run, which cleanup keeps.
 pub type InUse = BTreeSet<(NodeKind, String)>;
@@ -251,6 +254,7 @@ impl From<verify::VerifyError> for ReleaseError {
     fn from(err: verify::VerifyError) -> Self {
         match err {
             verify::VerifyError::Rejected(why) => ReleaseError::Rejected(why),
+            verify::VerifyError::ClockSkew(why) => ReleaseError::Failed(why),
             verify::VerifyError::Io(err) => err.into(),
         }
     }
@@ -375,6 +379,31 @@ enum Cmd {
     Retire(Key),
 }
 
+/// Keeps a release's folder from being removed by [`Task::clean_up`] while a start, a supervisor
+/// command or a running child process still uses it, even if the node's spec moves to another
+/// program meanwhile.
+#[derive(Debug)]
+pub struct ReleaseLease {
+    key: Key,
+    held: Arc<watch::Sender<BTreeMap<Key, usize>>>,
+}
+
+impl Drop for ReleaseLease {
+    fn drop(&mut self) {
+        let key = self.key.clone();
+        self.held.send_if_modified(|held| {
+            let Some(count) = held.get_mut(&key) else {
+                return false;
+            };
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                held.remove(&key);
+            }
+            true
+        });
+    }
+}
+
 /// A cloneable handle to the releases task.
 #[derive(Clone, Debug)]
 pub struct ReleasesHandle {
@@ -383,13 +412,68 @@ pub struct ReleasesHandle {
     programs: PathBuf,
     /// What the nodes run; `None` until [`Self::set_in_use`], and nothing is removed before.
     in_use: Arc<watch::Sender<Option<InUse>>>,
+    /// Active leases held by in-flight starts, armed supervisors, or running nodes.
+    held: Arc<watch::Sender<BTreeMap<Key, usize>>>,
+    /// Out-of-window releases fetched while no node listed them yet ("Download now" in the
+    /// picker before the node is saved), kept until claimed or expired.
+    unclaimed: Arc<watch::Sender<BTreeMap<Key, Instant>>>,
 }
 
 impl ReleasesHandle {
+    /// Pins `kind`'s release `tag` against cleanup until the returned [`ReleaseLease`] is dropped.
+    pub fn hold(&self, kind: NodeKind, tag: &str) -> ReleaseLease {
+        let key = (kind, tag.to_owned());
+        self.unclaimed
+            .send_if_modified(|unclaimed| unclaimed.remove(&key).is_some());
+        self.hold_raw(key)
+    }
+
+    fn hold_raw(&self, key: Key) -> ReleaseLease {
+        let add = key.clone();
+        self.held.send_modify(|held| {
+            let entry = held.entry(add).or_insert(0);
+            *entry = entry.saturating_add(1);
+        });
+        ReleaseLease {
+            key,
+            held: self.held.clone(),
+        }
+    }
+
+    /// Like [`Self::fetch`], also returning a [`ReleaseLease`] acquired before checking or
+    /// downloading the release so cleanup cannot remove it before the caller spawns it.
+    pub async fn fetch_leased(
+        &self,
+        kind: NodeKind,
+        tag: &str,
+    ) -> Result<(PathBuf, ReleaseLease), ReleaseError> {
+        let lease = self.hold(kind, tag);
+        let path = self.fetch_inner(kind, tag).await?;
+        Ok((path, lease))
+    }
+
     /// The program of `kind`'s release `tag`, downloaded and verified first, after the
     /// downloads asked for before it, unless Zeal keeps it and it is still the file Zeal
     /// verified: one changed or gone since is downloaded again.
     pub async fn fetch(&self, kind: NodeKind, tag: &str) -> Result<PathBuf, ReleaseError> {
+        let key = (kind, tag.to_owned());
+        let _lease = self.hold_raw(key.clone());
+        let path = self.fetch_inner(kind, tag).await?;
+        let claimed = self
+            .in_use
+            .borrow()
+            .as_ref()
+            .is_some_and(|in_use| in_use.contains(&key));
+        if !claimed {
+            let until = Instant::now() + UNCLAIMED_KEEP;
+            self.unclaimed.send_modify(|unclaimed| {
+                unclaimed.insert(key, until);
+            });
+        }
+        Ok(path)
+    }
+
+    async fn fetch_inner(&self, kind: NodeKind, tag: &str) -> Result<PathBuf, ReleaseError> {
         if let Some(path) = self.cached(kind, tag)
             && still_verified(&path).await
         {
@@ -426,6 +510,11 @@ impl ReleasesHandle {
     /// Tells which releases the nodes run. Cleanup keeps them, and at once removes a kept one
     /// no node runs any more that is outside its kind's window.
     pub fn set_in_use(&self, in_use: InUse) {
+        self.unclaimed.send_if_modified(|unclaimed| {
+            let before = unclaimed.len();
+            unclaimed.retain(|key, _| !in_use.contains(key));
+            unclaimed.len() != before
+        });
         self.in_use.send_if_modified(|now| {
             let changed = now.as_ref() != Some(&in_use);
             *now = Some(in_use);
@@ -456,6 +545,9 @@ pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
     let (cmd, cmds) = mpsc::channel(16);
     let (info, watch) = watch::channel(Arc::new(Vec::new()));
     let (in_use, in_use_rx) = watch::channel(None);
+    let (held, held_rx) = watch::channel(BTreeMap::new());
+    let (unclaimed, _) = watch::channel(BTreeMap::new());
+    let unclaimed = Arc::new(unclaimed);
     let programs = config.programs.clone();
     let task = Task {
         // Only a cache of the lists: one that does not read is fetched again.
@@ -468,6 +560,8 @@ pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
         failures: BTreeMap::new(),
         info,
         in_use: in_use_rx,
+        held: held_rx,
+        unclaimed: unclaimed.clone(),
     };
     tokio::spawn(task.run(cmds));
     ReleasesHandle {
@@ -475,6 +569,8 @@ pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
         info: watch,
         programs,
         in_use: Arc::new(in_use),
+        held: Arc::new(held),
+        unclaimed,
     }
 }
 
@@ -519,6 +615,8 @@ struct Task {
     failures: BTreeMap<Key, (usize, Instant)>,
     info: watch::Sender<Arc<Vec<ReleaseInfo>>>,
     in_use: watch::Receiver<Option<InUse>>,
+    held: watch::Receiver<BTreeMap<Key, usize>>,
+    unclaimed: Arc<watch::Sender<BTreeMap<Key, Instant>>>,
 }
 
 impl Task {
@@ -526,6 +624,8 @@ impl Task {
         self.start_up();
         let mut refresh_at = Instant::now();
         let mut in_use = self.in_use.clone();
+        let mut held = self.held.clone();
+        let mut unclaimed_rx = self.unclaimed.subscribe();
         loop {
             // A key no node uses any more and outside the window is not tried again.
             let retry = (self.failures.iter())
@@ -533,6 +633,7 @@ impl Task {
                 .map(|(key, (_, due))| (*due, key.clone()))
                 .min();
             let retry_at = retry.as_ref().map_or(refresh_at, |(due, _)| *due);
+            let unclaimed_at = self.unclaimed.borrow().values().copied().min();
             tokio::select! {
                 cmd = cmds.recv() => match cmd {
                     Some(Cmd::Fetch { key, reply }) => {
@@ -551,6 +652,20 @@ impl Task {
                     None => break,
                 },
                 Ok(()) = in_use.changed() => {
+                    self.clean_up();
+                    self.publish();
+                }
+                Ok(()) = held.changed() => {
+                    self.clean_up();
+                    self.publish();
+                }
+                Ok(()) = unclaimed_rx.changed() => {}
+                () = async {
+                    match unclaimed_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
                     self.clean_up();
                     self.publish();
                 }
@@ -943,9 +1058,17 @@ impl Task {
     /// forgets the failed or unsupported fetches of the others. A kind whose list was never
     /// fetched keeps all of its releases, and nothing goes before the nodes' releases are known.
     fn clean_up(&mut self) {
+        let now = Instant::now();
+        self.unclaimed.send_if_modified(|unclaimed| {
+            let before = unclaimed.len();
+            unclaimed.retain(|_, until| now < *until);
+            unclaimed.len() != before
+        });
         let Some(in_use) = self.in_use.borrow().clone() else {
             return;
         };
+        let held = self.held.borrow().clone();
+        let unclaimed = self.unclaimed.borrow().clone();
         let unwanted: Vec<Key> = (self.states.iter())
             .filter(|(_, state)| {
                 matches!(
@@ -968,6 +1091,8 @@ impl Task {
                 let key = (list.kind, entry.file_name().to_string_lossy().into_owned());
                 if window.contains(&key.1)
                     || in_use.contains(&key)
+                    || held.contains_key(&key)
+                    || unclaimed.contains_key(&key)
                     || !entry.file_type().is_ok_and(|kind| kind.is_dir())
                 {
                     continue;

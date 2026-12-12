@@ -189,3 +189,37 @@ async fn a_restart_whose_rpc_is_slow_to_answer_is_applied() {
     assert_eq!(fx.handle.status().phase, Phase::Starting);
     within(fx.handle.shutdown()).await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_external_stop_during_apply_cancels_the_restart_and_restores_the_file() {
+    let fx = fixture_with("ignore-term", |config| {
+        config.stop_grace = Duration::from_millis(500);
+    });
+    within(fx.handle.start()).await.expect("start");
+    within(fx.handle.wait_until(|s| s.phase == Phase::Running))
+        .await
+        .expect("running");
+
+    let stop_handle = fx.handle.handle.clone();
+    let stopper = tokio::spawn(async move {
+        let _ = stop_handle.wait_until(|s| s.phase == Phase::Stopping).await;
+        stop_handle.stop().await
+    });
+
+    let err = apply(&fx).await.expect_err("external stop cancels restart");
+    assert_eq!(
+        err.kind,
+        launcher_types::ApplyErrorKind::NotStarted,
+        "{err}"
+    );
+    stopper.await.expect("join").expect("external stop");
+
+    assert_eq!(fx.handle.status().phase, Phase::Stopped);
+    assert_eq!(fx.handle.status().pid, None);
+    assert_eq!(
+        fs::read_to_string(fx.paths.zebrad_config()).expect("read zebrad.toml"),
+        fx.original.text
+    );
+    assert!(!fx.paths.pending_apply_marker().exists());
+    within(fx.handle.shutdown()).await.expect("shutdown");
+}

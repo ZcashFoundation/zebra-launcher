@@ -565,6 +565,14 @@ impl<B: UpdateBackend, N: NodeControl> Actor<B, N> {
                 } else if stats.chain != "main" {
                     self.eos = None;
                 }
+                if !matches!(
+                    self.status.borrow().phase,
+                    Phase::Failed {
+                        class: ExitClass::EosHalt
+                    }
+                ) {
+                    self.eos_halted = false;
+                }
             }
             // Stopped: the last estimate still holds.
             EosStats::Mainnet(None) => {}

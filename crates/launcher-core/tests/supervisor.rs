@@ -5,6 +5,7 @@
 
 use std::{
     io::{BufRead, BufReader},
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
@@ -31,8 +32,8 @@ use tokio::time::timeout;
 #[path = "support/helpers.rs"]
 mod support;
 use support::{
-    LIMIT, Monitored, contains, fake_zebrad, fake_zebrad_command, fast_supervisor_config, messages,
-    rpc_endpoint, spawn_monitored, wait_status, within, within_limit,
+    LIMIT, Monitored, contains, fake_zebrad, fake_zebrad_command, fast_supervisor_config,
+    free_ports, messages, rpc_endpoint, spawn_monitored, wait_status, within, within_limit,
 };
 
 struct Fixture {
@@ -936,19 +937,43 @@ async fn database_lock_and_port_conflicts_are_deterministic_failures() {
 
 #[test]
 fn the_port_probe_sees_a_socket_that_holds_the_address() {
+    let refusal = |role, addr| supervisor::refusal(&Listener { role, addr });
     let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a free port");
     let taken = holder.local_addr().expect("bound address");
-    let refusal = |addr| {
-        let role = PortRole::Rpc;
-        supervisor::refusal(&Listener { role, addr })
+    assert_eq!(
+        refusal(PortRole::Rpc, taken),
+        Some(supervisor::Refusal::InUse)
+    );
+
+    // A UDP socket on a port does not hold it for zebrad's TCP listeners, loopback or every
+    // address, and holds it for Zakura's QUIC one. The port is one the probe finds free over TCP
+    // before the UDP socket binds it: Windows counts TCP and UDP ports apart and excludes port
+    // ranges per protocol, so a port it hands a UDP socket can be refused over TCP whatever
+    // holds it, and one free over TCP can be refused over UDP. No other test here gets it.
+    let lo = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let any = |port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let tcp_free = |port| {
+        refusal(PortRole::Rpc, lo(port)).is_none() && refusal(PortRole::P2p, any(port)).is_none()
     };
-    assert_eq!(refusal(taken), Some(supervisor::Refusal::InUse));
-    // A UDP socket on a port does not hold it for zebrad's TCP listeners.
-    let bound = std::net::UdpSocket::bind("127.0.0.1:0").expect("a UDP socket");
-    let udp = bound.local_addr().expect("bound address");
-    assert_eq!(refusal(udp), None, "only TCP counts");
+    let (port, _udp) = std::iter::repeat_with(|| free_ports(1)[0])
+        .take(1_000)
+        .find_map(|port| {
+            if !tcp_free(port) {
+                return None;
+            }
+            Some((port, std::net::UdpSocket::bind(lo(port)).ok()?))
+        })
+        .expect("a port free over TCP binds over UDP");
+    assert_eq!(refusal(PortRole::Rpc, lo(port)), None, "only TCP counts");
+    assert_eq!(refusal(PortRole::P2p, any(port)), None, "only TCP counts");
+    assert_eq!(
+        refusal(PortRole::Quic, lo(port)),
+        Some(supervisor::Refusal::InUse),
+        "QUIC listens over UDP"
+    );
+
     // Port 0 always binds: nothing holds it.
-    assert_eq!(refusal("127.0.0.1:0".parse().expect("an address")), None);
+    assert_eq!(refusal(PortRole::Rpc, lo(0)), None);
     drop(holder);
 }
 
@@ -1793,4 +1818,14 @@ async fn a_multi_line_note_continues_like_a_multi_line_zebrad_message() {
         assert!(std::time::Instant::now() < deadline, "log file: {log:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_is_not_starved_during_a_stderr_flood() {
+    let fx = fixture("stderr-flood");
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    within(handle.stop()).await.expect("stop");
+    assert_eq!(handle.status().phase, Phase::Stopped);
+    within(handle.shutdown()).await.expect("shutdown");
 }

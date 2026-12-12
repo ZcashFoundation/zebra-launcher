@@ -113,13 +113,24 @@ pub fn select(
     root: Option<Identity>,
     sticky: &[Identity],
 ) -> Vec<Identity> {
+    let reused_group_start = (group != 0)
+        .then(|| {
+            entries
+                .iter()
+                .find(|entry| entry.pid == group)
+                .filter(|entry| root != Some(entry.id()) && !sticky.contains(&entry.id()))
+                .map(|entry| entry.start)
+        })
+        .flatten();
     let mut members: Vec<ProcEntry> = entries
         .iter()
         .filter(|entry| entry.pid != 0)
         .filter(|entry| {
-            root == Some(entry.id())
-                || (group != 0 && entry.pgrp == group)
-                || sticky.contains(&entry.id())
+            let in_group = group != 0
+                && entry.pgrp == group
+                && reused_group_start
+                    .is_none_or(|reused_start| entry.pid != group && entry.start < reused_start);
+            root == Some(entry.id()) || in_group || sticky.contains(&entry.id())
         })
         .copied()
         .collect();
@@ -943,6 +954,19 @@ mod tests {
         assert!(
             select(&entries, 0, None, &[]).is_empty(),
             "group 0 is nobody's"
+        );
+        // When the group's pid is recycled to an unrelated process in its own pgrp, neither
+        // that process nor children it spawned join the exited node's tree, while an older
+        // lingering member from before the reuse still counts.
+        let recycled = [
+            entry(100, 1, 100, 9000),
+            entry(205, 100, 100, 9100),
+            entry(101, 1, 100, 1100),
+        ];
+        assert_eq!(select(&recycled, 100, None, &[]), vec![id(101, 1100)]);
+        assert_eq!(
+            select(&recycled, 100, Some(id(100, 1000)), &[]),
+            vec![id(101, 1100)]
         );
     }
 

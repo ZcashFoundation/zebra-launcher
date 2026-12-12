@@ -248,10 +248,13 @@ fn descriptors(pid: c_int) -> io::Result<u32> {
     // SAFETY: a null buffer asks for the size the list needs now; nothing is written.
     let need =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    let need = usize::try_from(need)
-        .ok()
-        .filter(|&need| need > 0)
-        .ok_or_else(io::Error::last_os_error)?;
+    if need < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if need == 0 {
+        return Ok(0);
+    }
+    let need = usize::try_from(need).map_err(io::Error::other)?;
     let mut capacity = need / entry + 16;
     for _ in 0..=LIST_RETRIES {
         let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);

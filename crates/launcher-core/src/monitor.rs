@@ -526,7 +526,8 @@ impl Run {
             }
             Answer::Tip(Err(err))
                 if hold_back
-                    && matches!(err.kind(), RpcProblemKind::Refused | RpcProblemKind::Cookie) =>
+                    && (matches!(err.kind(), RpcProblemKind::Refused | RpcProblemKind::Cookie)
+                        || (self.tip.is_none() && err.kind() == RpcProblemKind::Status(401))) =>
             {
                 tracing::debug!(%err, "zebrad's RPC does not answer yet");
             }

@@ -69,6 +69,14 @@ pub(super) fn is_alive(pid: u32) -> bool {
     }
 }
 
+/// Returns true when `pid` exists and this user has permission to signal it.
+pub(super) fn can_signal(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    kill(Pid::from_raw(pid), None).is_ok()
+}
+
 /// The executable of the running process `pid`, if the platform tells us.
 #[cfg(target_os = "linux")]
 pub(super) fn executable_of(pid: u32) -> Option<PathBuf> {

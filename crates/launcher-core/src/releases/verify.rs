@@ -13,7 +13,7 @@ use std::{
 use flate2::read::MultiGzDecoder;
 use minisign_verify::{PublicKey, Signature};
 use sigstore_verify::{
-    Error as SigstoreError, IdentityMatcher, VerificationPolicy, Verifier,
+    Error as SigstoreError, IdentityMatcher, TransparencyLogError, VerificationPolicy, Verifier,
     trust_root::{SIGSTORE_PRODUCTION_TRUSTED_ROOT, TrustedRoot},
     types::Bundle,
 };
@@ -31,11 +31,19 @@ pub const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
 /// GitHub Actions' OpenID issuer, which vouches for the workflow that signs Zebra's releases.
 const GITHUB_ACTIONS: &str = "https://token.actions.githubusercontent.com";
 
+/// GitHub's immutable repository and owner IDs for `ZcashFoundation/zebra`.
+const ZEBRA_REPO_ID: &str = "205255683";
+const ZFND_OWNER_ID: &str = "26173891";
+
 #[derive(Debug, thiserror::Error)]
 pub enum VerifyError {
     /// The release is not what it claims to be, or cannot be checked: it is never run.
     #[error("{0}")]
     Rejected(String),
+    /// Verification could not complete because this computer's clock lags behind Sigstore's
+    /// transparency log; retried later without blacklisting the release.
+    #[error("{0}")]
+    ClockSkew(String),
     /// Writing the program out failed on this computer.
     #[error("writing the program out: {0}")]
     Io(#[from] io::Error),
@@ -74,6 +82,11 @@ pub fn zebra_sums(sums: &[u8], bundle: &[u8], tag: &str) -> Result<Option<String
     // `new` verifies the certificate chain, the SCT and the log; nothing is skipped.
     let policy = VerificationPolicy::new(IdentityMatcher::Uri(identity.clone()), GITHUB_ACTIONS);
     let result = verifier.verify(sums, &bundle, &policy).map_err(|e| {
+        if is_clock_skew(&e) {
+            return VerifyError::ClockSkew(format!(
+                "this computer's clock appears behind Sigstore's transparency log ({e}); sync the system clock and retry"
+            ));
+        }
         let hint = match e {
             SigstoreError::Certificate(_) | SigstoreError::TransparencyLog(_) => {
                 " (if Sigstore changed its keys, a newer Zeal knows them)"
@@ -92,13 +105,62 @@ pub fn zebra_sums(sums: &[u8], bundle: &[u8], tag: &str) -> Result<Option<String
     if !checked {
         return Err(rejected("the Sigstore signature was not fully checked"));
     }
-    Ok(result.certificate().and_then(|cert| {
-        let claims = &cert.ci_claims;
-        claims
-            .source_repository_digest
-            .clone()
-            .or_else(|| claims.deprecated_github.workflow_sha.clone())
-    }))
+    let Some(cert) = result.certificate() else {
+        return Ok(None);
+    };
+    check_zebra_ci_claims(&cert.ci_claims)
+}
+
+/// Whether `err` is caused by the local wall clock lagging behind a valid transparency-log entry.
+fn is_clock_skew(err: &SigstoreError) -> bool {
+    matches!(
+        err,
+        SigstoreError::TransparencyLog(
+            TransparencyLogError::IntegratedTimeInFuture { .. }
+                | TransparencyLogError::LogKeyNotValidAt { .. }
+        )
+    )
+}
+
+/// Validates immutable CI claims on Zebra's Fulcio certificate (when present) and extracts a
+/// normalized 40-character lowercase hex commit digest.
+fn check_zebra_ci_claims(
+    claims: &sigstore_verify::crypto::x509::FulcioCiClaims,
+) -> Result<Option<String>, VerifyError> {
+    if let Some(env) = claims.runner_environment.as_deref()
+        && env != "github-hosted"
+    {
+        return Err(rejected(format!(
+            "the Sigstore certificate is for runner {env:?}, not \"github-hosted\""
+        )));
+    }
+    if let Some(repo_id) = claims.source_repository_identifier.as_deref()
+        && repo_id != ZEBRA_REPO_ID
+    {
+        return Err(rejected(format!(
+            "the Sigstore certificate is for repository ID {repo_id:?}, not Zebra's"
+        )));
+    }
+    if let Some(owner_id) = claims.source_repository_owner_identifier.as_deref()
+        && owner_id != ZFND_OWNER_ID
+    {
+        return Err(rejected(format!(
+            "the Sigstore certificate is for owner ID {owner_id:?}, not ZcashFoundation's"
+        )));
+    }
+    let raw = claims
+        .source_repository_digest
+        .as_deref()
+        .or(claims.deprecated_github.workflow_sha.as_deref());
+    match raw {
+        None => Ok(None),
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(Some(sha.to_ascii_lowercase()))
+        }
+        Some(bad) => Err(rejected(format!(
+            "the Sigstore certificate names a malformed commit digest {bad:?}"
+        ))),
+    }
 }
 
 /// Checks Zakura's `SHA256SUMS.txt` against its `SHA256SUMS.txt.minisig`, made with `key` (the
@@ -181,7 +243,10 @@ fn unpack(
         rejected(format!("the archive unpacks to over {mib} MiB"))
     };
     // The bound covers what tar reads on its own too, such as a long name.
+    // `ignore_zeros` keeps reading past a first member's 1024-byte zero EOF blocks so every gzip
+    // member's CRC32/ISIZE trailer and any concatenated tar member after it are checked too.
     let mut archive = tar::Archive::new(MultiGzDecoder::new(archive).take(MAX_UNPACKED));
+    archive.set_ignore_zeros(true);
     for entry in archive.entries().map_err(unreadable)? {
         let mut entry = entry.map_err(unreadable)?;
         let path = entry.path().map_err(unreadable)?.into_owned();
@@ -449,10 +514,23 @@ mod tests {
                 "\"/tmp/zebrad\", outside",
             ),
             (tarball(&[good(), file("./zebrad", b"y")]), "zebrad twice"),
-            // A second gzip member, which `tar -xzf` would unpack over the first zebrad.
+            // A second gzip member, which `tar -xzf` / `tar -ixzf` unpacks after the first.
             (
                 [gz(&good()), tarball(&[file("zebrad", b"y")])].concat(),
                 "zebrad twice",
+            ),
+            (
+                [tarball(&[good()]), tarball(&[file("zebrad", b"y")])].concat(),
+                "zebrad twice",
+            ),
+            (
+                {
+                    let mut bad_crc = tarball(&[good()]);
+                    let last = bad_crc.len() - 5;
+                    bad_crc[last] ^= 0xff;
+                    bad_crc
+                },
+                "does not read",
             ),
             (
                 tarball(&[entry("zebrad", EntryType::Regular, b"", MAX_UNPACKED)]),
