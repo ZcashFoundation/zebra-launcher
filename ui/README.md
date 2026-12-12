@@ -226,8 +226,9 @@ hidden.
   every 5 s, then the mock zebrad's full book, with a few entries in an unknown state, so
   the state row offers "unknown". Another zebrad shows the set it gossips (the first refuses
   verbose, the others ignore it), and Zakura has no `getnodeaddresses`. Every address is in
-  a documentation range (`src/mock/peers.rs`). Herd nodes have no metrics page, so their
-  Makeup bar says it needs one. Makeup and Churn draw every node's history, a column a minute
+  a documentation range (`src/mock/peers.rs`). A herd node's metrics page has only the
+  address book's gauges, so its Makeup bar fills, and a Zakura node's has its P2P v2
+  connections, which Overlap captions. Makeup and Churn draw every node's history, a column a minute
   (4 minutes over 4 h, the run's first without churn), asked again each minute with `since`.
   Overlap compares the chosen nodes' sets, and Diversity counts them, with the mock's group
   prefixes and agents;
