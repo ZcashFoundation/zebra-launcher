@@ -1150,7 +1150,22 @@ state asks for the report alone, a range change for the history alone, and a chi
 again for 5 minutes) it asks again every 5 s, 6 times at most for one query. Under the
 controls, one line per node says where its set comes from and how old it is, or why there is
 none: waiting for its first list, or the failure that left it without one. "Reading peers:
-asked once a minute." shows until a node has a list or a failure.
+asked once a minute." shows until a node has a list or a failure. The first ask for the
+history reads every column of the range; each later one passes `since`, the time of the newest
+row the page holds, and the answer's columns replace the page's from the column holding it.
+Only a history read whole for the same range and nodes is followed this way, and an answer whose
+column `width` or nodes differ from the page's (All's width grows with the history) makes the
+page read all of it again. The cards live in `peers/`: `makeup.rs` draws the tick's `peers`
+gauges as a 0 to 5,000 bar (live solid, stale light, pending outline, new dots, failed hatch)
+and the rows' `ab` as columns on one y scale; `churn.rs` draws the `pc` differences, headed by
+`NodePeers::connected`, with Zakura's v2 count (`PeerGauges::v2`) in its caption. Both build
+each node's chart once from one memo of the history, say "Collecting: one point a minute."
+below 2 columns, outline a column with no value, and name a column by its time, or under All
+by its day and time. `overlap.rs` heads each column with the node's set size and source and
+draws each pattern's bar as a share of the largest row's. `diversity.rs` lists a node only
+when it has a set in the view (a gossiped one under All only), says what Zeal left out of its
+list (`dropped N`, "listed more than Zeal keeps"), labels groups by prefix, or by rank without
+one, and shows an agent's first 64 characters.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
 summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing, near
