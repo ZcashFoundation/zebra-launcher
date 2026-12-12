@@ -11,11 +11,11 @@ use leptos::prelude::*;
 use super::{PeersPage, chosen, compared_sets, name};
 use crate::format::{share, thousands};
 
-/// [`PeerCounts::implementations`]' order.
+/// [`PeerCounts::implementations`]' order, which keys their pieces alike on every node's bar.
 const IMPLEMENTATIONS: [&str; 4] = ["Zebra", "Zakura", "zcashd", "other"];
-/// A 100 % bar's pieces take these colours and patterns in turn, so none rests on colour alone.
+/// A 100 % bar's pieces take a pattern each, then the bare track, so none rests on colour alone.
 const COLOURS: [&str; 3] = ["live", "new", "failed"];
-const PATTERNS: [&str; 6] = ["solid", "dots", "hatch", "light", "outline", "light"];
+const PATTERNS: [&str; 5] = ["solid", "dots", "hatch", "light", "outline"];
 const CAPTION: &str = "Groups are an IPv4 address's /16 and an IPv6 address's /32. The \
     canonical port is 8233, or 18233 on Testnet: an inbound entry has the remote's ephemeral \
     one. Inbound shares are lower bounds for a book. Implementations and user agents count each \
@@ -83,44 +83,49 @@ fn makeup(counts: &PeerCounts, agents: &[(String, u32)]) -> (u32, [Vec<(String, 
     let all = (counts.implementations.iter()).fold(0u32, |sum, ips| sum.saturating_add(*ips));
     let named = (agents.iter()).fold(0u32, |sum, (_, ips)| sum.saturating_add(*ips));
     let kinds = IMPLEMENTATIONS.iter().zip(counts.implementations);
-    let kinds = (kinds.filter(|kind| kind.1 > 0)).map(|(kind, ips)| ((*kind).into(), ips));
+    let kinds = kinds.map(|(kind, ips)| ((*kind).into(), ips));
     let shown = |(agent, ips): &(String, u32)| (agent.chars().take(64).collect(), *ips);
     let mut agents: Vec<_> = agents.iter().map(shown).collect();
     agents.extend((all > named).then(|| ("other".into(), all - named)));
     (all, [kinds.collect(), agents])
 }
 
-/// `rows` out of `whole`: a table while `table`, otherwise a bar each, or with `stacked` one bar
-/// of 100 % with a key.
+/// The classes of a 100 % bar's piece `at`: the 6th, only ever the agents' "other", is the track.
+fn key(at: usize) -> String {
+    let style = |pattern| format!("peers-{} chart-pattern-{pattern}", COLOURS[at % 3]);
+    let style = PATTERNS.get(at).map_or("peers-track".into(), style);
+    format!("chart-key-block {style}")
+}
+
+/// `rows` out of `whole`, but those of none: a table while `table`, otherwise a bar each, or with
+/// `stacked` one bar of 100 % with a key, a piece's [`key`] from its place in `rows`.
 fn list(rows: Vec<(String, u32)>, whole: u32, table: bool, stacked: bool) -> AnyView {
     let width = move |count| format!("{:.2}%", f64::from(count) / f64::from(whole.max(1)) * 100.0);
-    let key = |at: usize| {
-        let (colour, pattern) = (COLOURS[at % 3], PATTERNS[at % 6]);
-        format!("chart-key-block peers-{colour} chart-pattern-{pattern}")
-    };
+    let rows = rows.into_iter().enumerate().filter(|(_, row)| row.1 > 0);
+    let rows: Vec<_> = rows.collect();
     if rows.is_empty() {
         view! { <p class="muted">"None"</p> }.into_any()
     } else if table {
-        let row = |(label, count): (String, u32)| {
+        let row = |(_, (label, count)): (usize, (String, u32))| {
             view! { <tr><td>{label}</td><td>{thousands(count.into())}</td><td>{of(count, whole)}</td></tr> }
         };
         let rows = rows.into_iter().map(row).collect_view();
         view! { <table class="chart-table"><tbody>{rows}</tbody></table> }.into_any()
     } else if stacked {
-        let piece = |(at, (_, count)): (usize, &(String, u32))| {
-            view! { <span class=key(at) style:width=width(*count)></span> }
+        let piece = |(at, (_, count)): &(usize, (String, u32))| {
+            view! { <span class=key(*at) style:width=width(*count)></span> }
         };
         let named = |(at, (label, count)): (usize, (String, u32))| {
             view! { <span><span class=key(at) aria-hidden="true"></span>{label}" "{of(count, whole)}</span> }
         };
-        let pieces = rows.iter().enumerate().map(piece).collect_view();
+        let pieces = rows.iter().map(piece).collect_view();
         view! {
             <div class="peers-bar" aria-hidden="true">{pieces}</div>
-            <p class="peers-counts">{rows.into_iter().enumerate().map(named).collect_view()}</p>
+            <p class="peers-counts">{rows.into_iter().map(named).collect_view()}</p>
         }
         .into_any()
     } else {
-        let bar = |(label, count): (String, u32)| {
+        let bar = |(_, (label, count)): (usize, (String, u32))| {
             let figure = format!("{} · {}", thousands(count.into()), of(count, whole));
             view! { <div class="peers-share"><span>{label}</span><span class="peers-share-bar"><span style:width=width(count)></span></span><span>{figure}</span></div> }
         };
@@ -303,8 +308,9 @@ mod tests {
         );
     }
 
-    /// The 100 % bars count IPs with an agent: by implementation, leaving out the empty ones, and
-    /// by agent, the report's 5 most common and then the rest.
+    /// The 100 % bars count IPs with an agent: by implementation, each in its place so it keys
+    /// its piece alike on every node's bar, and by agent, the report's 5 most common and then
+    /// the rest.
     #[test]
     fn implementation_and_agent_bars_count_ips_with_an_agent() {
         let agents = [
@@ -315,7 +321,7 @@ mod tests {
         let agents = agents.map(|(agent, ips)| (agent.to_owned(), ips));
         let (all, [kinds, bars]) = makeup(&counts(200, None, vec![], 0), &agents);
         assert_eq!(all, 10);
-        let kinds_wanted = [("Zebra", 5), ("Zakura", 3), ("other", 2)];
+        let kinds_wanted = [("Zebra", 5), ("Zakura", 3), ("zcashd", 0), ("other", 2)];
         assert_eq!(
             kinds,
             kinds_wanted.map(|(kind, ips)| (kind.to_owned(), ips))
@@ -325,5 +331,18 @@ mod tests {
         let long = [("/".repeat(256), 10)];
         let (_, [_, bars]) = makeup(&counts(200, None, vec![], 0), &long);
         assert_eq!(bars, [("/".repeat(64), 10)], "an agent shows 64 characters");
+    }
+
+    /// No two pieces of a bar share a pattern: 5 named agents take the 5 patterns, and "other"
+    /// after them is the bare track.
+    #[test]
+    fn no_two_pieces_of_a_bar_share_a_pattern() {
+        let keys: Vec<String> = (0..6).map(key).collect();
+        let patterns: std::collections::BTreeSet<&str> = keys[..5]
+            .iter()
+            .filter_map(|key| key.split(' ').nth(2))
+            .collect();
+        assert_eq!(patterns.len(), 5, "{keys:?}");
+        assert_eq!(keys[5], "chart-key-block peers-track");
     }
 }

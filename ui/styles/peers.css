@@ -231,3 +231,8 @@
   background: var(--series-1);
   border-radius: 2px;
 }
+
+/* A 100 % bar's "other" piece, after 5 patterned ones: the bare track, in the bar and its key. */
+.peers-track {
+  color: var(--series-track);
+}
