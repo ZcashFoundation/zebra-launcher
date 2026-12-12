@@ -120,7 +120,7 @@ impl Fixture {
         let id = &self.nodes[0].id;
         let counted = |samples: &Samples| {
             let sample = samples.get(id);
-            sample.is_some_and(|s| [s.joined[0], s.joined[1], s.left[0], s.left[1]] == churn)
+            sample.is_some_and(|sample| sample.churn == churn)
         };
         let mut samples = self.peers.samples.clone();
         within(samples.wait_for(counted))
@@ -259,10 +259,7 @@ async fn a_node_is_polled_once_an_interval_and_asks_add_no_poll() {
     );
     // The same 8 peers each time: nobody joined or left.
     let sample = fx.peers.samples.borrow()[&node.id].clone();
-    assert_eq!(
-        (sample.joined, sample.left, sample.stale),
-        ([0; 2], [0; 2], false)
-    );
+    assert_eq!((sample.churn, sample.stale), ([0; 4], false));
 
     within(node.supervisor.stop())
         .await

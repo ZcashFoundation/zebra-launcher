@@ -81,11 +81,11 @@ pub struct PeerSample {
     pub inbound: u16,
     /// The list's outbound peers.
     pub outbound: u16,
-    /// This run's peers that were in a list and not in the one before, `[inbound, outbound]`.
-    /// The run's first list, and the first after a stale one, count none.
-    pub joined: [u32; 2],
-    /// This run's peers that were in a list and not in the next one, `[inbound, outbound]`.
-    pub left: [u32; 2],
+    /// This run's peers that joined, in a list and not in the one before, and that left, in a
+    /// list and not in the next: `[joined in, joined out, left in, left out]`, as
+    /// [`launcher_types::history::Row::churn`] stores them. The run's first list, and the first
+    /// after a stale one, count none.
+    pub churn: [u32; 4],
     /// The last [`STALE_AFTER`] polls failed: the counts are old, and the list is dropped.
     pub stale: bool,
     /// The last good list in numbers, which the website may serve.
@@ -509,8 +509,7 @@ struct RunPeers {
     failures: u32,
     /// When the last good list came, with its inbound and outbound sizes.
     last: Option<(SystemTime, u16, u16)>,
-    joined: [u32; 2],
-    left: [u32; 2],
+    churn: [u32; 4],
     /// The last good list's entries left out for an unusable address, and whether the node
     /// listed more than the 1,000 kept.
     dropped: u32,
@@ -552,12 +551,9 @@ impl RunPeers {
     /// lacks left. With no last list, nothing is counted.
     fn good(&mut self, list: List, at: SystemTime) {
         if let Some(last) = &self.list {
-            let (joined, left) = (missing(&list, last), missing(last, &list));
-            for (total, more) in [(&mut self.joined, joined), (&mut self.left, left)] {
-                *total = [
-                    total[0].saturating_add(more[0]),
-                    total[1].saturating_add(more[1]),
-                ];
+            let more = [missing(&list, last), missing(last, &list)].concat();
+            for (total, more) in self.churn.iter_mut().zip(more) {
+                *total = total.saturating_add(more);
             }
         }
         let inbound = list.iter().filter(|(_, peer)| peer.inbound).count();
@@ -647,8 +643,7 @@ impl RunPeers {
             at,
             inbound,
             outbound,
-            joined: self.joined,
-            left: self.left,
+            churn: self.churn,
             stale: self.failures >= STALE_AFTER,
             counts: self.counts.clone(),
         })
@@ -1102,17 +1097,13 @@ mod tests {
         };
         let counts = |run: &RunPeers| {
             let sample = run.sample().expect("a good list came");
-            (sample.joined, sample.left, sample.stale)
+            (sample.churn, sample.stale)
         };
         let mut run = RunPeers::new(1, 1);
         run.good(list(&[(1, true), (2, false)]), at);
-        assert_eq!(
-            counts(&run),
-            ([0, 0], [0, 0], false),
-            "the first list joins none"
-        );
+        assert_eq!(counts(&run), ([0; 4], false), "the first list joins none");
         run.good(list(&[(2, false), (3, true), (4, false)]), at);
-        assert_eq!(counts(&run), ([1, 1], [1, 0], false));
+        assert_eq!(counts(&run), ([1, 1, 1, 0], false));
         let sample = run.sample().expect("a good list came");
         assert_eq!((sample.inbound, sample.outbound), (1, 2));
 
@@ -1123,16 +1114,16 @@ mod tests {
         assert!(matches!(run.list(), Ok(Some(_))));
         run.failed(RpcProblemKind::TooLarge);
         assert_eq!(run.list(), Err(RpcProblemKind::TooLarge));
-        assert_eq!(counts(&run), ([1, 1], [1, 0], true));
+        assert_eq!(counts(&run), ([1, 1, 1, 0], true));
         run.good(list(&[(5, true)]), at);
-        assert_eq!((counts(&run), run.problem), (([1, 1], [1, 0], false), None));
+        assert_eq!((counts(&run), run.problem), (([1, 1, 1, 0], false), None));
 
         // A new run, or the node added again, starts over without departures.
         assert!(!run.follow(1, 1));
         assert!(run.follow(1, 2));
         assert_eq!(run.sample(), None);
         run.good(list(&[(6, false)]), at);
-        assert_eq!(counts(&run), ([0, 0], [0, 0], false));
+        assert_eq!(counts(&run), ([0; 4], false));
         assert!(run.follow(2, 2));
         assert_eq!(run.list(), Ok(None));
     }

@@ -212,9 +212,9 @@ impl FakeNode {
         self.resources.send_replace(Some(sample));
     }
 
-    /// PeerWatch's sample of the node `serial`'s run `run`: `joined` and `left` peers,
-    /// `[inbound, outbound]`.
-    fn peers(&self, serial: u64, run: u64, joined: [u32; 2], left: [u32; 2]) {
+    /// PeerWatch's sample of the node `serial`'s run `run`: the peers that joined and left,
+    /// `[joined in, joined out, left in, left out]`.
+    fn peers(&self, serial: u64, run: u64, churn: [u32; 4]) {
         let id = NodeId::new(NODE).expect("a valid id");
         let sample = PeerSample {
             serial,
@@ -222,8 +222,7 @@ impl FakeNode {
             at: SystemTime::now(),
             inbound: 0,
             outbound: 0,
-            joined,
-            left,
+            churn,
             stale: false,
             counts: Default::default(),
         };
@@ -645,10 +644,10 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
         peers: Some(PeerGauges { book, v2: None }),
         ..metrics(T0 + 5, 0.0, 0.0)
     }));
-    node.peers(SERIAL + 1, 1, [50, 50], [50, 50]);
+    node.peers(SERIAL + 1, 1, [50; 4]);
     let row = tick(&mut first, &mut rows);
     assert_eq!((row.churn, row.book), (Some([0; 4]), Some(book)));
-    node.peers(SERIAL, 1, [2, 3], [1, 0]);
+    node.peers(SERIAL, 1, [2, 3, 1, 0]);
     assert_eq!(tick(&mut first, &mut rows).churn, Some([2, 3, 1, 0]));
 
     // Run 1 ends and PeerWatch drops it: its counts join the base. Run 2's add on.
@@ -661,7 +660,7 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     assert_eq!(tick(&mut first, &mut rows).churn, Some([2, 3, 1, 0]));
     node.probe.send_replace(Some(probe(2, T0 + 40)));
     node.sample(sample(2, T0 + 40, T0 + 45, 1.0, 1, GIB));
-    node.peers(SERIAL, 2, [1, 1], [0, 2]);
+    node.peers(SERIAL, 2, [1, 1, 0, 2]);
     for _ in 0..60 {
         tick(&mut first, &mut rows);
     }
@@ -704,7 +703,7 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     let spawned = T0 + 1_200;
     node.probe.send_replace(Some(probe(1, spawned)));
     node.sample(sample(1, spawned, spawned + 5, 1.0, 1, GIB));
-    node.peers(SERIAL, 1, [5, 0], [0, 1]);
+    node.peers(SERIAL, 1, [5, 0, 0, 1]);
     recorder.tick_at(at(spawned + 10));
     assert_eq!(node_row(&recorder).now.churn, Some([8, 4, 1, 3]));
 }

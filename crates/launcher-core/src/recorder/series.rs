@@ -451,7 +451,7 @@ impl NodeView {
                 net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
             }),
             requests: feed.requests.load(std::sync::atomic::Ordering::Relaxed),
-            churn: sample.map(|s| (s.run, [s.joined[0], s.joined[1], s.left[0], s.left[1]])),
+            churn: sample.map(|sample| (sample.run, sample.churn)),
             book: book.map(|peers| peers.book),
         }
     }
