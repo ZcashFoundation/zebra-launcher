@@ -154,12 +154,9 @@ Each compared node's address book by state:
 
 - **Now:** a bar from 0 to 5,000, the most entries a book holds, with a tick at the cap. Its
   segments are live (solid), stale (light), pending (outline), new (dots) and failed (hatch),
-  and unknown when a book has an entry in a state Zeal does not know, with the counts beneath.
-  The bar shows the node's `candidate_set_*` gauges from its metrics page. While the Address
-  book set is shown and the node has a full book fetched at most 5 minutes (`BOOK_EVERY`)
-  before the report, it shows that book instead, each state's inbound part underlined, and says
-  "from the address book, N min ago; inbound parts are lower bounds" ([The full
-  book](#the-full-book)). A node with neither says "Needs the node's metrics endpoint".
+  with the counts beneath. The bar shows the node's `candidate_set_*` gauges from its metrics
+  page, in either set: a full book's counts are not drawn. A node without metrics says "Needs
+  the node's metrics endpoint".
 - **Over time:** the gauges stored on the history rows, as stacked columns per node, all on one
   y scale so the nodes compare at a glance. A column without gauges is outlined, not drawn as
   zero.

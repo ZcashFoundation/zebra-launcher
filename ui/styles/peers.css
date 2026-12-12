@@ -89,10 +89,6 @@
   color: var(--series-3);
 }
 
-.peers-other {
-  color: var(--series-muted);
-}
-
 .peers-joined {
   color: var(--series-1);
 }
@@ -112,17 +108,6 @@
   flex: none;
   height: 100%;
   border-radius: 0;
-}
-
-/* A state's inbound part, from a full book: underlined. */
-.peers-bar .chart-key-block.peers-inbound {
-  box-shadow: inset 0 -4px 0 var(--text);
-}
-
-.peers-bar .chart-key-block.chart-pattern-outline.peers-inbound {
-  box-shadow:
-    inset 0 0 0 1.5px currentColor,
-    inset 0 -4px 0 var(--text);
 }
 
 .peers-counts {
