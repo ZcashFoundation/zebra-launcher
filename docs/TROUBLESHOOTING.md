@@ -225,8 +225,8 @@ whose path the Configure page shows; copy what you need from it into Configure.
 ## Peers: "no getnodeaddresses"
 
 The Peers page lists address books with `getnodeaddresses`, which Zebra PR #12847 adds and no
-release has yet. A node without it (zebrad 7.3.0 and older, or Zakura) says "zebrad 7.3.0 has
-no getnodeaddresses: its address book cannot be listed" or "Zakura has no getnodeaddresses"
+release has yet. A node without it (every zebrad release so far, or Zakura) says "zebrad 7.3.0
+has no getnodeaddresses: its address book cannot be listed" or "Zakura has no getnodeaddresses"
 under Address book, which cannot be picked once no chosen node has the method. Its connected
 peers, churn and makeup still show. To compare books, run a zebrad built with the method as the
 node's program ([MULTI-NODE.md](MULTI-NODE.md#picked-programs)): Zeal asks each run afresh.

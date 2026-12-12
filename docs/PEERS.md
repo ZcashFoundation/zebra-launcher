@@ -30,7 +30,7 @@ outline a column after a gap or a fallen counter rather than draw it as zero.
 
 ## Where the data comes from
 
-| | zebrad with `getnodeaddresses` | zebrad 7.3.0 and older | Zakura |
+| | zebrad with `getnodeaddresses` | zebrad without it (every release so far) | Zakura |
 |---|---|---|---|
 | Connected set: `getpeerinfo`, once a minute | yes | yes | its listed connections |
 | Makeup: the `candidate_set_*` gauges on `/metrics` | yes | yes | its legacy book |
@@ -65,7 +65,7 @@ website will not either.
   - an entry lacks one: the node ignored `verbose` and listed the set it gossips;
   - `-8`: zebrad refuses `verbose` without RPC authentication
     ([What `verbose` exposes](#what-verbose-exposes)), so Zeal asks again at once with `[0]`;
-  - `-32601`: no such method (zebrad 7.3.0 and older, Zakura), so Zeal does not ask again;
+  - `-32601`: no such method (every zebrad release so far, Zakura), so Zeal does not ask again;
   - an empty answer decides nothing, and the node stays waiting.
 
   A run that ignored or refused `verbose` is asked `[0]` from then on; a restart asks afresh.
