@@ -270,11 +270,11 @@ fn count(set: &[usize], directions: bool) -> (PeerCounts, Vec<String>, Vec<(Stri
     let mut ranked: Vec<(&str, u32)> = groups.into_iter().collect();
     ranked.sort_by_key(|&(group, count)| (std::cmp::Reverse(count), group));
     let top: Vec<(&str, u32)> = ranked.iter().take(10).copied().collect();
-    let mut agents: Vec<(String, u32)> = (AGENTS.iter().zip(implementations))
+    // In implementation order, as the core orders a node's top agents.
+    let agents: Vec<(String, u32)> = (AGENTS.iter().zip(implementations))
         .filter(|(_, count)| *count > 0)
         .map(|(agent, count)| ((*agent).to_owned(), count))
         .collect();
-    agents.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
     let counts = PeerCounts {
         total: tally(&|_| true),
         family: [

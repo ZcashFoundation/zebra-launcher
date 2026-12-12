@@ -3,6 +3,7 @@
 //! desktop. A pure function over PeerWatch's lists and books, which asks no node.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
@@ -146,7 +147,8 @@ impl<'a> From<&'a (SocketAddr, PeerInfo)> for Seen<'a> {
     }
 }
 
-/// A set's counts, with its largest groups' prefixes and its 5 most common user agents.
+/// A set's counts, with its largest groups' prefixes and its 5 most common user agents in
+/// [`rank`] order.
 type Tally = (PeerCounts, Vec<String>, Vec<(String, u32)>);
 
 /// A connected list's [`Tally`].
@@ -200,10 +202,28 @@ fn count(set: &[Seen], network: Network) -> Tally {
         top,
         other,
     };
-    let agents = (largest(agents, 5).0.into_iter())
+    let mut agents = largest(agents, 5).0;
+    agents.sort_by_cached_key(|(agent, _)| rank(agent));
+    let agents = (agents.into_iter())
         .map(|(agent, count)| (agent.to_owned(), count))
         .collect();
     (counts, labels, agents)
+}
+
+/// A user agent's version as [`rank`] orders it: its numbers, then whether it is a release
+/// (a pre-release sorts below its release).
+type AgentVersion = (Vec<u32>, bool);
+
+/// Where `agent`'s bar goes among its node's top agents: by [`implementation`], then by the
+/// `x.y.z` after its first `:`, newest first, with a pre-release below its release, and an
+/// agent without one last.
+fn rank(agent: &str) -> (usize, Reverse<Option<AgentVersion>>) {
+    let after = agent.split_once(':').map_or("", |(_, after)| after);
+    let end = after.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let (number, rest) = after.split_at(end.unwrap_or(after.len()));
+    let parts: Option<Vec<u32>> = number.split('.').map(|part| part.parse().ok()).collect();
+    let version = parts.map(|parts| (parts, !rest.starts_with('-')));
+    (implementation(agent), Reverse(version))
 }
 
 /// The group of `ip`: the first address of its /16 for IPv4, of its /32 for IPv6.
@@ -395,10 +415,39 @@ mod tests {
         assert_eq!(
             agents,
             [
-                agent("/Other:1/"),
+                agent("/Zebra:7.3.0/"),
                 agent("/Zakura:1.9.1/"),
-                agent("/Zebra:7.3.0/")
+                agent("/Other:1/")
             ]
+        );
+    }
+
+    #[test]
+    fn top_agents_come_by_implementation_then_newest_version() {
+        // Agent `i` on `counts[i]` IPs of its own, so the counts alone would order them
+        // otherwise.
+        let order = |agents: &[&str], counts: &[usize]| {
+            let each = (agents.iter().zip(counts)).flat_map(|(agent, &n)| vec![*agent; n]);
+            let peers = (each.enumerate())
+                .map(|(host, agent)| peer(&format!("192.0.2.{host}:8233"), false, Some(agent), 0));
+            let run = run(peers);
+            let (_, _, top) = tally(run.list.as_deref().expect("a list"), Network::Mainnet);
+            top.into_iter().map(|(agent, _)| agent).collect::<Vec<_>>()
+        };
+        let want = [
+            "/Zebra:7.3.0/",
+            "/Zebra:7.3.0-rc.1/",
+            "/Zebra:6.4.1/",
+            "/Zakura:1.9.1/",
+            "/MagicBean:6.2.0/",
+        ];
+        assert_eq!(order(&want, &[1, 2, 3, 4, 5]), want);
+        assert_eq!(order(&want, &[5, 1, 4, 2, 3]), want);
+        let unversioned = ["/Zakura:1.9.1/", "/Zebra:dev/", "/Zebra:6.4.1/"];
+        assert_eq!(
+            order(&unversioned, &[3, 2, 1]),
+            ["/Zebra:6.4.1/", "/Zebra:dev/", "/Zakura:1.9.1/"],
+            "an agent with no version comes last in its implementation"
         );
     }
 
@@ -520,7 +569,7 @@ mod tests {
         assert_eq!((counts.total, counts.inbound), (1_003, Some(1_001)));
         assert_eq!(counts.implementations, [1, 1, 0, 0]);
         let agent = |name: &str| (name.to_owned(), 1);
-        let agents = [agent("/Zakura:1000/"), agent("/Zebra:7.3.0/")];
+        let agents = [agent("/Zebra:7.3.0/"), agent("/Zakura:1000/")];
         assert_eq!(all.detail.agents[0], agents);
         assert_eq!(
             all.nodes[1].counts.inbound, None,

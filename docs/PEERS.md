@@ -23,7 +23,8 @@ nodes, for a report and for the history once a minute.
 - **Diversity.** Per node: entries, IPv4 and IPv6 shares, the share on the network's own port
   (8233, or 18233 on Testnet) of entries that are not inbound, the inbound share, and its groups
   (an IPv4 /16 or an IPv6 /32), with bars for the 10 largest; then 100 % bars of its IPs with a
-  user agent, by implementation (Zebra, Zakura, zcashd, other) and by agent (the 5 most common).
+  user agent, by implementation (Zebra, Zakura, zcashd, other) and by agent (the 5 most common,
+  ordered by implementation, then by version, newest first).
   Each piece of a bar has its own pattern, and an implementation the same one on every node's
   bar; the agents' "other" is the bare track.
 
