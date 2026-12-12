@@ -173,12 +173,14 @@ fn check_file(path: &Path) -> Result<(), String> {
         return Err("this is not a regular file".into());
     }
     #[cfg(unix)]
-    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0 {
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 == 0
+        || nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_err()
+    {
         return Err("this file is not executable".into());
     }
     let mut head = Vec::new();
     std::fs::File::open(path)
-        .and_then(|file| file.take(4).read_to_end(&mut head))
+        .and_then(|file| file.take(8).read_to_end(&mut head))
         .map_err(|err| format!("it cannot be read: {err}"))?;
     match what_it_is(&head) {
         HOST_BINARY => Ok(()),
@@ -192,8 +194,17 @@ fn what_it_is(head: &[u8]) -> &'static str {
         [0x7f, b'E', b'L', b'F', ..] => "a Linux binary",
         [0xfe, 0xed, 0xfa, 0xce | 0xcf, ..]
         | [0xce | 0xcf, 0xfa, 0xed, 0xfe, ..]
-        | [0xca, 0xfe, 0xba, 0xbe, ..] => "a macOS binary",
-        [b'M', b'Z', ..] => "a Windows program",
+        | [0xca, 0xfe, 0xba, 0xbf, ..]
+        | [0xbe | 0xbf, 0xba, 0xfe, 0xca, ..] => "a macOS binary",
+        // `0xcafebabe` is shared by 32-bit Mach-O universal binaries (`nfat_arch` 1..=20) and Java
+        // `.class` files (major class version >= 45 in bytes 6..8).
+        [0xca, 0xfe, 0xba, 0xbe, a, b, c, d, ..]
+            if (1..=20).contains(&u32::from_be_bytes([*a, *b, *c, *d])) =>
+        {
+            "a macOS binary"
+        }
+        [0xca, 0xfe, 0xba, 0xbe] => "a macOS binary",
+        [b'M', b'Z', _, _, ..] => "a Windows program",
         [b'#', b'!', ..] => "a script, not a binary",
         _ => "not a program",
     }
@@ -215,19 +226,33 @@ pub(crate) enum NoVersion {
 pub(crate) async fn ask_version(imp: &Impl, path: &Path) -> Result<String, NoVersion> {
     let did_not_run =
         |err: std::io::Error| NoVersion::DidNotRun(format!("it could not be run: {err}"));
-    let mut child = process::version_command(imp, path)
-        .spawn()
-        .map_err(did_not_run)?;
-    let stdout = child.stdout.take().expect("version_command pipes stdout");
-    let stderr = child.stderr.take().expect("version_command pipes stderr");
-    let (mut stdout, mut stderr) = (stdout.take(ANSWER_MAX), stderr.take(ANSWER_MAX));
+    let mut child = process::spawn_version(imp, path).map_err(did_not_run)?;
+    let stdout = child
+        .child
+        .stdout
+        .take()
+        .expect("spawn_version pipes stdout");
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .expect("spawn_version pipes stderr");
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    // A read that fails keeps what it read: the answer is judged on that.
-    let (status, _, _) = tokio::join!(
-        child.wait(),
-        stdout.read_to_end(&mut out),
-        stderr.read_to_end(&mut err),
-    );
+    // Read at most `ANSWER_MAX` into memory and drain any further output to `sink()` so a verbose
+    // `--version` neither blocks in `write()` nor dies with `SIGPIPE`.
+    let read_out = async move {
+        let mut stdout = stdout;
+        let _ = (&mut stdout).take(ANSWER_MAX).read_to_end(&mut out).await;
+        let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+        out
+    };
+    let read_err = async move {
+        let mut stderr = stderr;
+        let _ = (&mut stderr).take(ANSWER_MAX).read_to_end(&mut err).await;
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        err
+    };
+    let (status, out, err) = tokio::join!(child.child.wait(), read_out, read_err);
     let status = status.map_err(did_not_run)?;
     if !status.success() {
         let said = String::from_utf8_lossy(&err);
@@ -257,5 +282,62 @@ fn quoted(text: &str) -> String {
     match text.char_indices().nth(QUOTED_MAX) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_headers_distinguish_fat_macho_java_class_and_short_mz() {
+        assert_eq!(what_it_is(b"\x7fELF\x02\x01\x01\x00"), "a Linux binary");
+        assert_eq!(
+            what_it_is(&[0xcf, 0xfa, 0xed, 0xfe, 0x07, 0, 0, 1]),
+            "a macOS binary"
+        );
+        // 64-bit fat Mach-O (`FAT_MAGIC_64`) and 32-bit fat Mach-O with 2 slices.
+        assert_eq!(
+            what_it_is(&[0xca, 0xfe, 0xba, 0xbf, 0, 0, 0, 2]),
+            "a macOS binary"
+        );
+        assert_eq!(
+            what_it_is(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2]),
+            "a macOS binary"
+        );
+        // Java 17 `.class` file (`0xcafebabe`, minor 0, major 61 = 0x003d).
+        assert_eq!(
+            what_it_is(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 61]),
+            "not a program"
+        );
+        // 2-byte "MZ" text is not a PE header; 4+ bytes is.
+        assert_eq!(what_it_is(b"MZ"), "not a program");
+        assert_eq!(what_it_is(b"MZ\x90\x00"), "a Windows program");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ask_version_does_not_deadlock_on_large_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let noisy = dir.path().join("noisy.sh");
+        // Writes > 256 KiB after printing a version line; would block in pipe write() if Take
+        // kept stdout open after ANSWER_MAX (64 KiB).
+        std::fs::write(
+            &noisy,
+            "#!/bin/sh\necho 'zebrad 7.3.0'\nyes 'padding-line-0123456789abcdef' | head -n 12000\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let version = tokio::time::timeout(
+            Duration::from_secs(3),
+            ask_version(of(NodeKind::Zebrad), &noisy),
+        )
+        .await
+        .expect("finishes promptly without hitting 5s timeout")
+        .expect("version parsed from first 64 KiB");
+        assert_eq!(version, "7.3.0");
     }
 }

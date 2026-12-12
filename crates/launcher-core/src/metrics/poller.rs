@@ -33,6 +33,8 @@ use crate::{impls::Impl, log_span::LogSpan};
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Consecutive failed reads after which the snapshot is withdrawn.
 pub const FAILURE_LIMIT: u32 = 3;
+/// Cap on `/metrics` response payload size so a rogue loopback listener cannot exhaust memory.
+const MAX_METRICS_BYTES: usize = 4 * 1024 * 1024;
 
 /// A read of the metrics page failed.
 #[derive(Debug, thiserror::Error)]
@@ -70,8 +72,9 @@ pub fn spawn(
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
-        // zebrad is always on loopback; never route through a system proxy.
+        // zebrad is always on loopback; never route through a system proxy or follow redirects.
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect(crate::rpc::BUILDS)
 }
@@ -85,12 +88,27 @@ pub async fn fetch(
     addr: SocketAddr,
     renames: &[(&str, &str)],
 ) -> Result<MetricsSnapshot, MetricsError> {
-    let response = client.get(format!("http://{addr}/metrics")).send().await?;
+    let mut response = client.get(format!("http://{addr}/metrics")).send().await?;
     let status = response.status();
     if !status.is_success() {
         return Err(MetricsError::Status(status.as_u16()));
     }
-    let text = response.text().await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > MAX_METRICS_BYTES {
+            return Err(MetricsError::Parse(ParseError {
+                line: 1,
+                reason: "metrics page exceeds 4 MiB".into(),
+            }));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8(body).map_err(|_| {
+        MetricsError::Parse(ParseError {
+            line: 1,
+            reason: "metrics page is not valid UTF-8".into(),
+        })
+    })?;
     let mut snapshot = parse(&text, SystemTime::now())?;
     let mut kept: Vec<MetricFamily> = Vec::new();
     for mut family in snapshot.families {

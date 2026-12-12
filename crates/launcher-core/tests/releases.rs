@@ -555,6 +555,40 @@ async fn cleanup_keeps_the_window_and_what_a_node_uses() {
     assert_eq!(release(&handle, "v1.1.0"), None);
 }
 
+#[tokio::test]
+async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
+    let mut site = site(Archive::Good);
+    site.list = list(&[(TAG, 300)]);
+    let (addr, _) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(config(root.path(), addr));
+    handle.set_in_use(InUse::new());
+    within(handle.refresh()).await;
+
+    // A standalone fetch (like "Download now" before saving a node) survives refresh cleanup
+    // until a node claims and then releases it.
+    let program = within(handle.fetch(NodeKind::Zakura, TAG))
+        .await
+        .expect("verified");
+    let folder = program.parent().expect("folder").to_owned();
+    within(handle.refresh()).await;
+    assert!(folder.is_dir(), "unclaimed download kept across refresh");
+
+    // Once a lease claims it and drops with no node in_use, cleanup removes it.
+    let lease = handle.hold(NodeKind::Zakura, TAG);
+    within(handle.refresh()).await;
+    assert!(folder.is_dir(), "kept while lease is held");
+    drop(lease);
+    within(handle.refresh()).await;
+    assert!(!folder.exists(), "removed once lease is dropped");
+
+    // Clock-skew verification errors map to retriable Failed, never permanent Rejected.
+    let err = ReleaseError::from(releases::verify::VerifyError::ClockSkew(
+        "clock behind".into(),
+    ));
+    assert!(matches!(err, ReleaseError::Failed(_)), "{err:?}");
+}
+
 /// A registry in `root` whose first node, a zebrad, runs fake-zebrad and whose releases come
 /// from `releases`, with a Zakura node added on v1.9.1. The release's program runs fake-zebrad
 /// too, as Zakura in `mode`.

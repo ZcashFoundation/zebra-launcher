@@ -345,8 +345,9 @@ impl RpcClient {
     pub fn counted(addr: SocketAddr, cookie_file: PathBuf, requests: Arc<AtomicU64>) -> Self {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
-            // zebrad is always on loopback; never route through a system proxy.
+            // zebrad is always on loopback; never route through a system proxy or follow redirects.
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect(BUILDS);
         Self {
@@ -489,7 +490,17 @@ async fn read_authorization(cookie_file: &Path) -> Result<String, RpcError> {
             path: cookie_file.to_path_buf(),
             source,
         })?;
-    Ok(format!("Basic {}", STANDARD.encode(cookie.trim())))
+    let trimmed = cookie.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::Cookie {
+            path: cookie_file.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the RPC cookie file is empty",
+            ),
+        });
+    }
+    Ok(format!("Basic {}", STANDARD.encode(trimmed)))
 }
 
 /// Whether `err` may come from a cookie the node no longer accepts: a `401`, an empty body,
@@ -875,5 +886,16 @@ mod tests {
         assert!(!infos[2].inbound);
         assert_eq!(infos[2].last_seen, None);
         assert_eq!(infos[2].state, None);
+    }
+
+    #[tokio::test]
+    async fn empty_cookie_file_is_rejected_as_cookie_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cookie = dir.path().join(".cookie");
+        std::fs::write(&cookie, "   \n").expect("write empty cookie");
+        let err = read_authorization(&cookie)
+            .await
+            .expect_err("empty cookie rejected");
+        assert!(matches!(err, RpcError::Cookie { .. }), "{err:?}");
     }
 }

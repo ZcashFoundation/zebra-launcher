@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
@@ -89,6 +89,7 @@ pub struct LogFileWriter {
     queued: Arc<AtomicUsize>,
     limit: usize,
     dropped: AtomicU64,
+    abort: Arc<AtomicBool>,
     /// Closed by the writer thread when it ends, after its last write and
     /// with the file closed.
     ended: oneshot::Receiver<()>,
@@ -115,6 +116,8 @@ impl LogFileWriter {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         let taken = Arc::clone(&queued);
+        let abort = Arc::new(AtomicBool::new(false));
+        let aborted = Arc::clone(&abort);
         let (end, ended) = oneshot::channel();
         let dispatch = tracing::dispatcher::get_default(tracing::Dispatch::clone);
         let mut span = span.here();
@@ -128,6 +131,9 @@ impl LogFileWriter {
                 let mut flushed_at: Option<Instant> = None;
                 let mut buffered = false;
                 loop {
+                    if aborted.load(Ordering::Acquire) {
+                        break;
+                    }
                     let next = if buffered {
                         // Lines join the buffer until FLUSH_EVERY after the
                         // last flush made here (not one of a full buffer);
@@ -140,6 +146,9 @@ impl LogFileWriter {
                     } else {
                         rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
                     };
+                    if aborted.load(Ordering::Acquire) {
+                        break;
+                    }
                     // The span as it is now: a renamed node's lines name its new id.
                     match next {
                         Ok(line) => {
@@ -160,14 +169,16 @@ impl LogFileWriter {
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                let flushed = file.flush();
-                {
-                    let _span = span.get().enter();
-                    failures.flushed(flushed);
-                }
                 // The file is closed before `close` returns: Windows keeps a
                 // folder with an open file in it. A panic drops `end` too.
-                drop(file);
+                if !aborted.load(Ordering::Acquire) {
+                    let flushed = file.flush();
+                    let _span = span.get().enter();
+                    failures.flushed(flushed);
+                    drop(file);
+                } else {
+                    let _ = file.out.into_parts();
+                }
                 drop(end);
             })?;
         Ok(Self {
@@ -175,6 +186,7 @@ impl LogFileWriter {
             queued,
             limit,
             dropped: AtomicU64::new(0),
+            abort,
             ended,
         })
     }
@@ -183,10 +195,14 @@ impl LogFileWriter {
     /// queued line on disk, closed the file and ended, at most
     /// [`CLOSE_WAIT`]: a disk that stalls keeps those lines, not the caller.
     pub async fn close(self) {
-        let Self { tx, ended, .. } = self;
+        let Self {
+            tx, abort, ended, ..
+        } = self;
         drop(tx);
         // The thread ending closes `ended`: there is no value to read.
-        let _ = tokio::time::timeout(CLOSE_WAIT, ended).await;
+        if tokio::time::timeout(CLOSE_WAIT, ended).await.is_err() {
+            abort.store(true, Ordering::Release);
+        }
     }
 
     /// Queues one line. stderr lines are marked, launcher notes bracketed.
@@ -362,10 +378,15 @@ impl<W: Write> RotatingFile<W> {
         })
     }
 
+    fn open_sink(&self) -> io::Result<W> {
+        (self.open)(&self.config.path)
+    }
+
     /// Opens the current file again, behind a new buffer. Only after a
     /// flush: the old buffer is dropped.
     fn reopen(&mut self) -> io::Result<()> {
-        self.out = BufWriter::with_capacity(BUFFER, (self.open)(&self.config.path)?);
+        let next = BufWriter::with_capacity(BUFFER, self.open_sink()?);
+        let _ = std::mem::replace(&mut self.out, next).into_parts();
         Ok(())
     }
 
@@ -393,7 +414,17 @@ impl<W: Write> RotatingFile<W> {
                 },
             };
         }
-        self.out.write_all(line)?;
+        if let Err(write_err) = self.out.write_all(line) {
+            if self.size > 0
+                && write_err.kind() == io::ErrorKind::StorageFull
+                && self.truncate().is_ok()
+            {
+                self.out.write_all(line)?;
+                self.size = len;
+                return Ok(Written::Truncated(write_err));
+            }
+            return Err(write_err);
+        }
         self.size += len;
         Ok(written)
     }
@@ -468,14 +499,15 @@ impl<W: Write> RotatingFile<W> {
         Ok(())
     }
 
-    /// Empties the current file and reopens it.
+    /// Empties the current file and reopens it, discarding any unflushed bytes
+    /// left in the buffer when a rotation flush failed (for instance on a full
+    /// disk).
     ///
     /// Not `set_len(0)` on the open handle: that handle is append-only, and on
     /// Windows an append-only handle may not change the file's length (access
     /// denied). A second, write handle truncates the file; the append handle
     /// is then reopened so the next line starts at the new end.
     fn truncate(&mut self) -> io::Result<()> {
-        self.out.flush()?;
         OpenOptions::new()
             .create(true)
             .write(true)
@@ -1228,5 +1260,67 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn truncate_fallback_succeeds_when_flush_fails_with_storage_full() {
+        struct QuotaWriter {
+            file: File,
+            fail_writes: Arc<AtomicBool>,
+        }
+        impl Write for QuotaWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Err(io::Error::from(io::ErrorKind::StorageFull));
+                }
+                self.file.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail_writes.load(Ordering::Acquire) {
+                    return Err(io::Error::from(io::ErrorKind::StorageFull));
+                }
+                self.file.flush()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = RotatingLogConfig {
+            path: dir.path().join("zebrad.log"),
+            max_bytes: 40,
+            keep: 1,
+        };
+        let fail_first_handle = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let fail_clone = Arc::clone(&fail_first_handle);
+        let opened_clone = Arc::clone(&opened);
+        let mut file = RotatingFile::open_with(config.clone(), move |path| {
+            let n = opened_clone.fetch_add(1, Ordering::Relaxed);
+            // The initial handle fails to flush at rotation (`StorageFull`), while the
+            // reopened handle after truncation succeeds because space was reclaimed.
+            let fail = if n == 0 {
+                Arc::clone(&fail_clone)
+            } else {
+                Arc::new(AtomicBool::new(false))
+            };
+            Ok(QuotaWriter {
+                file: append(path)?,
+                fail_writes: fail,
+            })
+        })
+        .expect("open");
+
+        file.write_line(b"012345678901234567890123456789\n")
+            .expect("buffered write");
+        fail_first_handle.store(true, Ordering::Release);
+
+        let res = file
+            .write_line(b"after-truncate\n")
+            .expect("truncate fallback reclaims space without flushing full buffer");
+        assert!(matches!(res, Written::Truncated(_)), "{res:?}");
+        file.flush().expect("flush fresh handle");
+        assert_eq!(
+            fs::read_to_string(&config.path).expect("read"),
+            "after-truncate\n"
+        );
     }
 }

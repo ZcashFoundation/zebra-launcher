@@ -56,6 +56,20 @@ pub(crate) fn is_alive(pid: u32) -> bool {
     }
 }
 
+/// Whether this user's launcher has permission to signal `pid`: false on Unix when `kill(pid, 0)`
+/// fails with `EPERM`, ruling out processes owned by root or another user.
+pub(crate) fn can_signal(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unix::can_signal(pid)
+    }
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Sends the platform's termination request to a process the launcher did
 /// not start: `SIGTERM` on Unix, `TerminateProcess` on Windows (a stale
 /// process is in no job the launcher owns).
@@ -222,6 +236,9 @@ pub struct SpawnedChild {
     pub stdout: ChildStdout,
     /// zebrad's stderr.
     pub stderr: ChildStderr,
+    /// `/proc/<pid>/exe` opened synchronously at spawn before `child` can be reaped.
+    #[cfg(target_os = "linux")]
+    pub exe: Option<std::fs::File>,
 }
 
 /// How a stop was requested.
@@ -418,18 +435,60 @@ fn set_env(cmd: &mut Command, imp: &Impl) {
     cmd.envs(imp.set_env.iter().copied());
 }
 
-/// `binary --version`, with the environment a node of `imp` gets, its output piped and the
-/// process killed when dropped: how a picked program is asked what it is
-/// ([`crate::impls::check_program`]).
-pub(crate) fn version_command(imp: &Impl, binary: &Path) -> Command {
+/// A `--version` probe process placed in its own process group (Unix) or kill-on-close job
+/// (Windows), so any descendants it spawns are killed as soon as the probe finishes or times out.
+pub(crate) struct VersionChild {
+    pub child: Child,
+    #[cfg(unix)]
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: windows::Job,
+}
+
+impl Drop for VersionChild {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            let _ = unix::kill_group(pid);
+        }
+        #[cfg(windows)]
+        {
+            let _ = self.job.terminate();
+        }
+    }
+}
+
+/// Spawns `binary --version` with `imp`'s environment, piped output, and full process-tree
+/// cleanup on drop ([`crate::impls::check_program`]).
+pub(crate) fn spawn_version(imp: &Impl, binary: &Path) -> io::Result<VersionChild> {
     let mut cmd = Command::new(binary);
     cmd.arg("--version").stdin(Stdio::null());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.kill_on_drop(true);
     set_env(&mut cmd, imp);
+    #[cfg(unix)]
+    cmd.process_group(0);
     #[cfg(windows)]
-    windows::no_window(&mut cmd);
-    cmd
+    windows::prepare(&mut cmd);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    let pid = child.id();
+    #[cfg(windows)]
+    let job = match windows::attach_job(&child, true) {
+        Ok(job) => job,
+        Err(err) => {
+            let _ = child.start_kill();
+            return Err(err);
+        }
+    };
+    Ok(VersionChild {
+        child,
+        #[cfg(unix)]
+        pid,
+        #[cfg(windows)]
+        job,
+    })
 }
 
 /// Spawns on the calling thread. See the module docs for why that matters.
@@ -461,6 +520,10 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
     #[cfg(windows)]
     windows::prepare(&mut cmd);
 
+    #[cfg(target_os = "linux")]
+    let pre_exe = std::fs::File::open(&command.binary).ok();
+
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut child = cmd.spawn()?;
     let pid = child
         .id()
@@ -468,6 +531,28 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
     // At once, so another node's pid file check never takes it for a
     // leftover; a failure below frees the slot again.
     let launched = Launched::register(pid);
+    #[cfg(target_os = "linux")]
+    let exe = {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let is_shebang = pre_exe.as_ref().is_some_and(|file| {
+            let mut magic = [0u8; 2];
+            matches!(file.read_at(&mut magic, 0), Ok(2)) && &magic == b"#!"
+        });
+        if is_shebang {
+            // For `#!` test wrappers the kernel maps the interpreter into `/proc/<pid>/exe`,
+            // so verify the script file across `spawn()` by matching `(dev, ino)` and hashing
+            // the post-spawn handle.
+            match (pre_exe, std::fs::File::open(&command.binary).ok()) {
+                (Some(pre), Some(post)) => match (pre.metadata(), post.metadata()) {
+                    (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() => Some(post),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            std::fs::File::open(format!("/proc/{pid}/exe")).ok()
+        }
+    };
 
     #[cfg(windows)]
     let job = match windows::attach_job(&child, command.kill_on_launcher_exit) {
@@ -500,6 +585,8 @@ fn spawn_here(command: &ZebradCommand) -> io::Result<SpawnedChild> {
         child,
         stdout,
         stderr,
+        #[cfg(target_os = "linux")]
+        exe,
     })
 }
 

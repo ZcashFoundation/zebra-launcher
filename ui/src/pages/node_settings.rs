@@ -88,7 +88,11 @@ fn restart_takes(
         return None;
     }
     let program = status.program.as_ref() != Some(&info.program);
-    let ports = ports_saved.is_some_and(|(run, ports)| run == status.run && ports != info.ports);
+    let ports = if !status.ports.is_empty() {
+        status.ports != info.ports
+    } else {
+        ports_saved.is_some_and(|(run, ports)| run == status.run && ports != info.ports)
+    };
     match (program, ports) {
         (true, true) => Some("program and ports"),
         (true, false) => Some("program"),

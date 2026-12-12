@@ -752,6 +752,49 @@ fn delete_state_dir(
     Ok(bytes)
 }
 
+/// Like [`delete_node_data`], also refusing any resolved target inside `forbidden_roots` (such as
+/// `<launcher_data>/nodes`, `<launcher_data>/programs` or `<launcher_data>/zeal` when deleting the
+/// launcher-layout first node's state) or overlapping `other_states` (another node's chain state
+/// or node folder).
+pub fn delete_node_data_excluding(
+    state_dir: &Path,
+    allowed_roots: &[&Path],
+    forbidden_roots: &[&Path],
+    other_states: &[&Path],
+    sizes: &SizeCache,
+) -> io::Result<u64> {
+    if let Ok(resolved) = state_dir.canonicalize() {
+        for other in other_states {
+            if let Ok(other) = other.canonicalize()
+                && (resolved.starts_with(&other) || other.starts_with(&resolved))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to delete {}: it belongs to another node",
+                        resolved.display()
+                    ),
+                ));
+            }
+        }
+        for forbidden in forbidden_roots {
+            if let Ok(forbidden) = forbidden.canonicalize()
+                && resolved.starts_with(&forbidden)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to delete {}: it lies inside {}",
+                        resolved.display(),
+                        forbidden.display()
+                    ),
+                ));
+            }
+        }
+    }
+    delete_node_data(state_dir, allowed_roots, sizes)
+}
+
 /// Deletes what a deletion cut short left in `trash`: the rest of a state,
 /// or a link to the rest of one, whose folder goes only inside
 /// `allowed_roots`. What is gone before this gets to it (the launch's sweep

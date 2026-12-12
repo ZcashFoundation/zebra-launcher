@@ -1794,3 +1794,13 @@ async fn a_multi_line_note_continues_like_a_multi_line_zebrad_message() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_is_not_starved_during_a_stderr_flood() {
+    let fx = fixture("stderr-flood");
+    let handle = fx.spawn();
+    within(handle.start()).await.expect("start");
+    within(handle.stop()).await.expect("stop");
+    assert_eq!(handle.status().phase, Phase::Stopped);
+    within(handle.shutdown()).await.expect("shutdown");
+}

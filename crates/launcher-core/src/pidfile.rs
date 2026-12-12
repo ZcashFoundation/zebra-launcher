@@ -69,17 +69,19 @@ pub fn check(path: &Path) -> io::Result<Option<StaleProcess>> {
     let parsed = lines
         .next()
         .and_then(|pid| pid.trim().parse::<u32>().ok())
-        .map(|pid| StaleProcess {
+        .zip(lines.next().map(str::trim).filter(|b| !b.is_empty()))
+        .map(|(pid, binary)| StaleProcess {
             pid,
-            binary: PathBuf::from(lines.next().unwrap_or_default().trim()),
+            binary: PathBuf::from(binary),
         });
     match parsed {
-        // pid 0, our own pid and the zebrads we run never name a zebrad left
-        // behind.
+        // pid 0, our own pid, processes we cannot signal (another user's) and
+        // the zebrads we run never name a zebrad left behind.
         Some(stale)
             if !is_own_or_group(stale.pid)
                 && !process::launched_here(stale.pid)
                 && is_alive(stale.pid)
+                && process::can_signal(stale.pid)
                 && runs_binary(stale.pid, &stale.binary) =>
         {
             Ok(Some(stale))
@@ -308,10 +310,12 @@ mod tests {
         live.wait().expect("reap");
         assert_eq!(found.expect("read"), Some(StaleProcess { pid, binary }));
 
-        // A malformed file is removed.
-        fs::write(&path, "not a pid\n").expect("write");
-        assert_eq!(check(&path).expect("read"), None);
-        assert!(!path.exists());
+        // A malformed or truncated 1-line file is removed.
+        for bad in ["not a pid\n", "12345\n", "12345\n   \n"] {
+            fs::write(&path, bad).expect("write");
+            assert_eq!(check(&path).expect("read"), None, "{bad:?}");
+            assert!(!path.exists(), "{bad:?}");
+        }
 
         // A dead pid is removed. A child that has already exited and been
         // waited for is dead, and its pid is not reused that quickly.

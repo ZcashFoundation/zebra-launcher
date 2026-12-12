@@ -194,11 +194,22 @@ pub const RESERVED_PORTS: [u16; 2] = [8233, 18233];
 /// peers on one is never reached: [`assign_ports`] gives none of them to a P2P port.
 pub const REFUSED_P2P_PORTS: [u16; 7] = [8232, 18232, 18344, 8033, 18033, 16125, 26125];
 
+/// Why `port` cannot serve `role`: `zebra-network` refuses to dial [`REFUSED_P2P_PORTS`], so a
+/// P2P listener on one can never be reached by peers.
+pub fn port_role_problem(role: PortRole, port: u16) -> Option<&'static str> {
+    match role {
+        PortRole::P2p if REFUSED_P2P_PORTS.contains(&port) => {
+            Some("peers refuse to connect to this port; pick another P2P port")
+        }
+        _ => None,
+    }
+}
+
 /// Whether `port` may serve `role` when [`assign_ports`] places it: not one of
 /// [`REFUSED_P2P_PORTS`] for P2P, and not one of [`RESERVED_PORTS`] for anything else.
 fn port_fits(role: PortRole, port: u16) -> bool {
     match role {
-        PortRole::P2p => !REFUSED_P2P_PORTS.contains(&port),
+        PortRole::P2p => port_role_problem(role, port).is_none(),
         _ => !RESERVED_PORTS.contains(&port),
     }
 }

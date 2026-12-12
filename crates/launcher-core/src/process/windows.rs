@@ -48,11 +48,6 @@ pub(super) fn prepare(cmd: &mut tokio::process::Command) {
     cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
 }
 
-/// Hides the console window of a short run, such as a picked program's `--version`.
-pub(super) fn no_window(cmd: &mut tokio::process::Command) {
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
 /// How many more times a process list that did not fit is grown and asked for again.
 const LIST_RETRIES: usize = 3;
 

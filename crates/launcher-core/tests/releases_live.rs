@@ -82,29 +82,31 @@ async fn the_newest_releases_verify() {
             }
         };
         println!("{name}: Zeal's window is {window:?}");
-        let Some(tag) = window.first() else {
+        if window.is_empty() {
             failures.push(format!(
                 "{name} ({}): no vX.Y.Z release published in the last {MAX_AGE_DAYS} days, so \
                  Zeal offers none to download",
                 source.repo
             ));
             continue;
-        };
-        match tokio::time::timeout(FETCH_LIMIT, handle.fetch(kind, tag)).await {
-            Ok(Ok(program)) => match releases::verified(&program) {
-                Ok(Some(verified)) => println!(
-                    "{name} {tag}: verified; program sha256 {}, commit {:?}",
-                    verified.sha256, verified.commit
-                ),
-                other => failures.push(format!(
-                    "{name} {tag}: the kept program is not the file verified: {other:?}"
+        }
+        for tag in &window {
+            match tokio::time::timeout(FETCH_LIMIT, handle.fetch(kind, tag)).await {
+                Ok(Ok(program)) => match releases::verified(&program) {
+                    Ok(Some(verified)) => println!(
+                        "{name} {tag}: verified; program sha256 {}, commit {:?}",
+                        verified.sha256, verified.commit
+                    ),
+                    other => failures.push(format!(
+                        "{name} {tag}: the kept program is not the file verified: {other:?}"
+                    )),
+                },
+                Ok(Err(err)) => failures.push(format!("{name} {tag}: {err:?}")),
+                Err(_) => failures.push(format!(
+                    "{name} {tag}: not verified within {} min",
+                    FETCH_LIMIT.as_secs() / 60
                 )),
-            },
-            Ok(Err(err)) => failures.push(format!("{name} {tag}: {err:?}")),
-            Err(_) => failures.push(format!(
-                "{name} {tag}: not verified within {} min",
-                FETCH_LIMIT.as_secs() / 60
-            )),
+            }
         }
     }
     assert!(

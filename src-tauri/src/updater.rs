@@ -36,6 +36,7 @@ use tauri::{
 };
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 use tokio::sync::watch;
+use tracing::Instrument;
 
 use crate::{LaunchPlan, app_state::AppState, commands::RELEASES_URL};
 
@@ -270,7 +271,9 @@ impl<R: Runtime> NodeControl for Herd<R> {
             .registry
             .stop_for_update()
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        let _ = self.state.recorder.checkpoint().await;
+        Ok(())
     }
 
     async fn start(&self) -> Result<(), String> {
@@ -285,7 +288,8 @@ impl<R: Runtime> NodeControl for Herd<R> {
                 // start (the node's data being changed) adds no line of the
                 // node's supervisor: this is all its log says of it.
                 if let Err(err) = &started {
-                    tracing::warn!(node = %node.id, %err, "zebrad did not start after the failed update");
+                    let program = node.spec().kind.program();
+                    tracing::warn!(node = %node.id, %err, "{program} did not start after the failed update");
                 }
                 started
             }));
@@ -316,10 +320,34 @@ fn gate_nodes<R: Runtime>(
 ) -> Vec<GateNode<GatedNode<R>>> {
     let first = state.registry.first().map(|node| node.id);
     let ids = pending.nodes_to_check(first.as_ref());
-    let several = ids.len() > 1;
-    state
+    let nodes: Vec<_> = state
         .registry
         .nodes_of(&ids)
+        .into_iter()
+        .filter(|node| {
+            if node.spec().program.channel().is_some() {
+                return true;
+            }
+            // Non-bundled nodes (picked files or downloaded releases) are brought back if the
+            // update stopped them, without gating Zeal's own post-update health on them.
+            if pending.zebrad_was_running && plan.gate_may_start(&node.id) {
+                let (app, state, node) = (app.clone(), state.clone(), node.clone());
+                let span = launcher_core::log_span::node_span(&node.id);
+                tauri::async_runtime::spawn(
+                    async move {
+                        if let Err(err) = crate::start_node(&app, &state, &node).await {
+                            let program = node.spec().kind.program();
+                            tracing::warn!(%err, "{program} did not start after the update");
+                        }
+                    }
+                    .instrument(span),
+                );
+            }
+            false
+        })
+        .collect();
+    let several = nodes.len() > 1;
+    nodes
         .into_iter()
         .map(|node| {
             let program = node.spec().program;
