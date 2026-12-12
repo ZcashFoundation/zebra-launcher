@@ -92,8 +92,8 @@ groups' prefixes and each node's 5 most common agents; never an IP.
   to about 2 minutes late, a quick reconnect to the same address is not seen, and a connection
   shorter than the minute between polls may be missed, so churn counts are lower bounds.
 - **Zakura's `getpeerinfo`** lists its connections that carry legacy handshake data: legacy ones,
-  and native ones upgraded from a legacy handshake. Churn says how many P2P v2 connections the
-  node has, since the others are not listed.
+  and native ones upgraded from a legacy handshake. Overlap says how many P2P v2 connections
+  the node has, since the others are not listed.
 - **Book states**, as zebrad names them:
   - **connected**: a handshake succeeded and nothing failed since, not "connected now". Zeal
     splits it into **live** (a message within 119 s of its fetch, as zebrad's gauge counts) and

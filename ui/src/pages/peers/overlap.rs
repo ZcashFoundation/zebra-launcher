@@ -4,12 +4,12 @@
 
 use launcher_types::{
     Network, NodeId,
-    peers::{NodePeers, PeerSetKind, PeersReport, SetSource, project},
+    peers::{NodePeers, PeerGauges, PeerSetKind, PeersReport, SetSource, project},
 };
 use leptos::prelude::*;
 
-use super::{PeersPage, STATES, chosen, compared_sets, name};
-use crate::format::thousands;
+use super::{PeersPage, STATES, chosen, compared_sets, gauges, name};
+use crate::{app::AppState, format::thousands};
 
 /// The patterns with a row of their own, the largest; the rest share one.
 const ROWS: usize = 15;
@@ -67,6 +67,14 @@ fn source_label(source: SetSource, set: PeerSetKind) -> String {
     format!("full book, {label}")
 }
 
+/// Zakura's caption for the P2P v2 connections of the node `name`, which `getpeerinfo` lists
+/// only when they were upgraded from a legacy handshake (DESIGN-PEERS §2.5).
+fn v2_caption(name: &str, gauges: Option<PeerGauges>) -> Option<String> {
+    let v2 = thousands(gauges?.v2.filter(|v2| *v2 > 0)?.into());
+    let text = "P2P v2 connections; those not upgraded from a legacy handshake are not listed";
+    Some(format!("{name}: {v2} {text}"))
+}
+
 /// The card's captions for the `set` of nodes whose sets come from `sources`.
 fn captions(set: PeerSetKind, sources: &[SetSource]) -> Vec<&'static str> {
     if set == PeerSetKind::Connected {
@@ -108,7 +116,12 @@ pub(super) fn Overlap(page: PeersPage, network: Signal<Network>) -> impl IntoVie
             view! { <tr><td colspan=span>{format!("other patterns ({others})")}</td>{count(other)}</tr> }
         });
         let sources: Vec<SetSource> = columns.iter().map(|column| column.2).collect();
-        let captions = captions(set, &sources).into_iter();
+        // Zakura's caption, while the connected peers are compared (§2.3).
+        let v2 =
+            |(id, ..): &Column| v2_caption(&name(id), AppState::get().find(id).and_then(gauges));
+        let v2 = (set == PeerSetKind::Connected).then(|| columns.iter().filter_map(v2));
+        let captions = captions(set, &sources).into_iter().map(String::from);
+        let captions = captions.chain(v2.into_iter().flatten());
         Some(view! {
             <table class="peers-upset">
                 <thead><tr>{columns.iter().map(head).collect_view()}<th scope="col" colspan="2">"IPs"</th></tr></thead>
@@ -233,5 +246,22 @@ mod tests {
             labels,
             ["full book, live", "gossiped set", "no book", "waiting"]
         );
+    }
+
+    /// A Zakura node's column lists only its connections upgraded from a legacy handshake, and
+    /// the card says how many P2P v2 connections it has.
+    #[test]
+    fn zakura_names_the_p2p_v2_connections_it_does_not_list() {
+        let gauges = |v2| Some(PeerGauges { book: [0; 5], v2 });
+        assert_eq!(
+            v2_caption("Zakura", gauges(Some(1_234))).as_deref(),
+            Some(
+                "Zakura: 1,234 P2P v2 connections; those not upgraded from a legacy handshake \
+                 are not listed"
+            )
+        );
+        assert_eq!(v2_caption("Zakura", gauges(Some(0))), None, "legacy");
+        assert_eq!(v2_caption("Zebra", gauges(None)), None, "zebrad");
+        assert_eq!(v2_caption("Zebra", None), None, "no metrics");
     }
 }

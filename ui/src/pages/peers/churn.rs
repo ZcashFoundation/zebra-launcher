@@ -3,11 +3,11 @@
 
 use std::time::SystemTime;
 
-use launcher_types::peers::{PeerColumn, PeerGauges};
+use launcher_types::peers::PeerColumn;
 use leptos::prelude::*;
 
-use super::{PeersPage, Style, chart, charts, gauges, history_charts, pick, share};
-use crate::{charts::activity::Columns, format::thousands, node_state::NodeState};
+use super::{PeersPage, Style, chart, charts, history_charts, pick, share};
+use crate::{charts::activity::Columns, node_state::NodeState};
 
 /// A direction's layers: the peers that joined, above zero, and those that left, below it.
 const STYLES: [Style; 2] = [
@@ -32,14 +32,6 @@ fn churn(nodes: &[&[PeerColumn]], name: fn(SystemTime) -> String) -> Vec<Option<
     all
 }
 
-/// Zakura's caption for its P2P v2 connections, which `getpeerinfo` lists only when they were
-/// upgraded from a legacy handshake (DESIGN-PEERS §2.5).
-fn v2_caption(gauges: Option<PeerGauges>) -> Option<String> {
-    let v2 = thousands(gauges?.v2.filter(|v2| *v2 > 0)?.into());
-    let text = "P2P v2 connections; those not upgraded from a legacy handshake are not listed";
-    Some(format!("{v2} {text}"))
-}
-
 /// The Churn card of the `compared` nodes.
 #[component]
 pub(super) fn Churn(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl IntoView {
@@ -51,14 +43,11 @@ pub(super) fn Churn(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl I
             None => name,
         }
     };
-    let caption =
-        move |node| v2_caption(gauges(node)).map(|text| view! { <p class="muted">{text}</p> });
     let all = history_charts(page, compared, churn);
     let node = move |node: NodeState| {
         let id = node.id();
         view! {
             <h3>{move || head(node)}</h3>
-            {move || caption(node)}
             <div class="peers-multiples">
                 <div><h4>"Inbound"</h4>
                     {chart(pick(all, id.clone(), 0), "Inbound peers that joined and left", "No inbound peer came or went")}</div>
@@ -124,19 +113,5 @@ mod tests {
         assert!(data.iter().flatten().all(|data| data.reach == [20.0, 5.0]));
         let layout = geometry(outbound);
         assert!(layout.top >= 20 && layout.bottom <= -5, "{layout:?}");
-    }
-
-    #[test]
-    fn zakura_names_the_p2p_v2_connections_it_does_not_list() {
-        let gauges = |v2| Some(PeerGauges { book: [0; 5], v2 });
-        assert_eq!(
-            v2_caption(gauges(Some(1_234))).as_deref(),
-            Some(
-                "1,234 P2P v2 connections; those not upgraded from a legacy handshake are not listed"
-            )
-        );
-        assert_eq!(v2_caption(gauges(Some(0))), None, "the legacy stack");
-        assert_eq!(v2_caption(gauges(None)), None, "zebrad");
-        assert_eq!(v2_caption(None), None, "no metrics");
     }
 }
