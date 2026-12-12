@@ -62,8 +62,10 @@ not read one.
 - **When.** Each book report starts a fetch for every compared node whose last one is 5 minutes
   old (`BOOK_EVERY`), one at a time, and answers at once with the books Zeal holds; a node with
   none yet is waiting. Only the latest book report's nodes are fetched, so a book view of
-  another network fetches nothing for the one closed before it. A failed fetch (a timeout, an answer over 4 MiB, a bad body) also waits
-  5 minutes, and the last good book is shown with the failure until it is 10 minutes old.
+  another network fetches nothing for the one closed before it. A failed fetch (a timeout, an
+  answer over 4 MiB, a bad body) also waits 5 minutes, and the last good book is shown with
+  the failure until it is 10 minutes old; a book dropped 10 minutes after the last book view
+  takes its failure with it.
 - **What.** `getnodeaddresses [0, null, true]`, every entry with `verbose`. Zeal learns what
   the node does from its answers, once per run:
   - every entry has a `connection_state`: the full book;
