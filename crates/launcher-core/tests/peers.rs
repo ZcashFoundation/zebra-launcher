@@ -228,6 +228,8 @@ async fn polls(node: &NodeHandle) -> u64 {
     counts["getpeerinfo"].as_u64().expect("a count")
 }
 
+/// A node is polled once an interval, `get_node_peers` asks it nothing, and once it stops it has
+/// no list and no sample.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_is_polled_once_an_interval_and_asks_add_no_poll() {
     let fx = running(&[("zebrad-mainnet", NodeKind::Zebrad, None)]).await;
@@ -261,12 +263,7 @@ async fn a_node_is_polled_once_an_interval_and_asks_add_no_poll() {
         (sample.joined, sample.left, sample.stale),
         ([0; 2], [0; 2], false)
     );
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stopped_node_answers_none() {
-    let fx = running(&[("zebrad-mainnet", NodeKind::Zebrad, None)]).await;
-    let node = &fx.nodes[0];
     within(node.supervisor.stop())
         .await
         .expect("fake-zebrad stops");
