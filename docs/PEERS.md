@@ -171,7 +171,9 @@ the Connected set is shown. The caption says why the counts are lower bounds ([W
 how many, since those not upgraded from a legacy handshake are not listed. A column after a gap
 in the history, or after a counter fell, is outlined.
 
-Both cards say "Collecting: one point a minute." for a node with fewer than 2 columns.
+Both cards say "Collecting: one point a minute." for a node with fewer than 2 columns. They name
+a column by its time (`21:13`), and under All by its day and time (`23 Oct, 21:13`), since All's
+columns can cover several days.
 
 ### Overlap
 

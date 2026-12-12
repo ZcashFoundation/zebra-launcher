@@ -31,7 +31,7 @@ use crate::{
         widgets::RangeControl,
     },
     components::{icons::warning_icon, log_insights::local_hhmm},
-    format::relative,
+    format::{local_datetime_short, relative},
     health::rpc_kind_text,
     node_state::NodeState,
     pages::dashboard::ask_while,
@@ -448,12 +448,18 @@ fn share(charts: &mut [Option<Columns>]) {
 }
 
 /// The `compared` nodes with their charts of the page's history, as `charts` draws them:
-/// computed once for all of their [`chart`]s, which [`pick`] theirs.
+/// computed once for all of their [`chart`]s, which [`pick`] theirs. A column is named `HH:MM`,
+/// and with its day when it is All's, 10 minutes wide or more, whose times of day can repeat.
 fn history_charts(page: PeersPage, compared: Signal<Vec<NodeState>>, charts: Draw) -> Charts {
     let all = Memo::new(move |_| {
         let nodes = compared.get();
-        page.history
-            .with(|history| charts(&held(history.as_ref(), &nodes), local_hhmm))
+        page.history.with(|history| {
+            let name = match history.as_ref().map(|history| history.width) {
+                Some(600..) => local_datetime_short,
+                _ => local_hhmm,
+            };
+            charts(&held(history.as_ref(), &nodes), name)
+        })
     });
     (compared, all)
 }
@@ -938,6 +944,40 @@ mod tests {
             charts.set(["b in", "b out"].map(named).to_vec());
             assert_eq!(names(b_out), Some(vec!["b out".to_owned()]));
             assert_eq!(names(a_in), None, "its chip is off");
+        });
+    }
+
+    /// All's columns, 10 minutes wide or more, are named with their day, since their times of
+    /// day can repeat. (`HH:MM` reads the browser's zone, which a native test has not.)
+    #[test]
+    fn alls_columns_are_named_with_their_day() {
+        Owner::new().with(|| {
+            let node = running_node("zebra-a", 1);
+            let (page, ..) = page(vec![node]);
+            let (day, column) = (86_400, |t| PeerColumn {
+                t,
+                book: None,
+                churn: None,
+            });
+            page.history.set(Some(PeerHistory {
+                at: 2 * day,
+                since: None,
+                width: 1_800,
+                nodes: vec![(id("zebra-a"), vec![column(day / 2), column(day + day / 2)])],
+            }));
+            let names: Draw = |nodes, name| {
+                let names =
+                    |columns: &[PeerColumn]| columns.iter().map(|c| name(unix(c.t))).collect();
+                let data = |columns: &&[PeerColumn]| Columns {
+                    names: names(columns),
+                    ..Columns::default()
+                };
+                nodes.iter().map(|columns| Some(data(columns))).collect()
+            };
+            let (_, all) = history_charts(page, Signal::stored(vec![node]), names);
+            let names = all.get_untracked()[0].clone().map(|data| data.names);
+            let want = ["1 Jan, 12:00", "2 Jan, 12:00"].map(str::to_owned).to_vec();
+            assert_eq!(names, Some(want));
         });
     }
 
