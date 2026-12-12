@@ -10,12 +10,21 @@
 //!   SupervisorHandle ──Cmd──▶ actor ──▶ watch<Status>
 //!        ▲                     │ ▲ ──▶ watch<Option<TreeProbe>>
 //!        │                     │ │ ──▶ broadcast<Arc<LogLine>>
+//!        │                     │ │ ──▶ watch<LogCounts>
 //!        └── status/logs ──────┘ │
 //!                 stdout/stderr readers, exit waiter ──ChildEvent──┘
 //! ```
 //!
-//! The probe watch tells a resource sampler which process tree to read: `Some` from the spawn
-//! until the run is finalized, after its exit drain.
+//! The actor counts the WARN, ERROR and stderr lines of the current run as it records them
+//! ([`LogCounts`]), with a total of the warnings and errors of all its runs, and publishes the
+//! counts as they move, so a node whose log nobody streams still has its problems counted.
+//!
+//! The probe watch tells the ResourceHub which process tree to read: `Some` from the spawn
+//! until the run is finalized, after its exit drain. On Linux, with
+//! [`SupervisorConfig::final_readings`] set, the exit waiter holds an exited zebrad unreaped
+//! while the hub takes the run's final reading, for at most [`FINAL_READING_WAIT`]: the zombie
+//! keeps its final CPU times, and `waitid` reports its final I/O. The waiter tells the actor
+//! of the exit before the hold, so a stop whose grace period ends during it is not escalated.
 //!
 //! The log stream also carries the launcher's own lines (`LogStream::Launcher`):
 //! the actor's notes about what it did (`zebrad started`, `restarting zebrad
@@ -32,15 +41,16 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{ExitInfo, LogLevel, LogLine, PortRole, Status};
+use launcher_types::{ExitInfo, LogCounts, LogLevel, LogLine, PortRole, Status};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tracing::Instrument;
 
 use crate::{
+    log_span::LogSpan,
     logfile::RotatingLogConfig,
     pidfile::StaleProcess,
     policy::RestartPolicy,
-    process::{TreeProbe, ZebradCommand},
+    process::{Spawner, TreeProbe, ZebradCommand},
+    resources::FinalReadings,
 };
 
 mod actor;
@@ -50,6 +60,9 @@ mod actor;
 const SHUTDOWN_MARGIN: Duration = Duration::from_secs(10);
 /// The shutdown cap is never shorter than this.
 const MIN_SHUTDOWN_CAP: Duration = Duration::from_secs(70);
+/// How long the exit waiter holds an exited zebrad, unreaped, for the ResourceHub's final
+/// reading of its run ([`SupervisorConfig::final_readings`]).
+pub const FINAL_READING_WAIT: Duration = Duration::from_secs(2);
 
 /// How long to wait for zebrad to stop, given the stop grace period, before
 /// giving up on a clean shutdown. Callers of a running supervisor use
@@ -69,7 +82,8 @@ pub struct SupervisorConfig {
     /// After zebrad exits, how long to wait for its pipes to close before the
     /// run is classified (a grandchild could keep them open).
     pub exit_drain: Duration,
-    /// How many log lines to keep for late subscribers.
+    /// How many log lines to keep for late subscribers: a new subscription's replay and
+    /// [`SupervisorHandle::history_since`] come from these.
     pub history_capacity: usize,
     /// Capacity of the live log broadcast; slow subscribers see a gap.
     pub broadcast_capacity: usize,
@@ -87,6 +101,23 @@ pub struct SupervisorConfig {
     /// backstop: the check binds each address briefly ([`addr_in_use`]),
     /// which some systems allow even while another program listens there.
     pub listeners: watch::Receiver<Vec<Listener>>,
+    /// Where the actor, its log-file writer and each run's exit waiter log. By default the span
+    /// current at [`spawn`]; a node's runtime gives the node's spec, so the
+    /// lines of a renamed node name its new id.
+    pub log_span: LogSpan,
+    /// Where to ask the ResourceHub for the final reading of each run, if
+    /// anywhere: on Linux, once zebrad has exited, the exit waiter asks with
+    /// what zebrad read and wrote, holds it unreaped until the hub answers or
+    /// [`FINAL_READING_WAIT`] has passed, then reaps it. A node's runtime
+    /// gives the node's registration on the hub. Without it, and on macOS and
+    /// Windows, zebrad is reaped at once, and its run's last sample is the last
+    /// one taken on the hub's tick.
+    pub final_readings: Option<FinalReadings>,
+    /// The thread that spawns zebrad, if a caller shares one: a node's runtime gives the
+    /// registry's, so the parent-death signal of every node follows that one thread, which
+    /// lives as long as the registry. Without it the supervisor starts a thread of its own,
+    /// which lives as long as the supervisor.
+    pub spawner: Option<Spawner>,
 }
 
 /// An address zebrad will listen on ([`SupervisorConfig::listeners`]).
@@ -125,19 +156,24 @@ pub fn addr_in_use(addr: SocketAddr) -> bool {
 
 impl SupervisorConfig {
     /// Production defaults around `command`: a 60 s stop grace (zebrad's own
-    /// task shutdown timeout is 20 s), 10 000 lines of history, the default
-    /// restart policy, no pid file, no log file and no listeners to check.
+    /// task shutdown timeout is 20 s), 2,000 lines of history, the default
+    /// restart policy, no pid file, no log file, no listeners to check, logs
+    /// in the span current at [`spawn`], no final readings and a spawner thread
+    /// of its own.
     pub fn new(command: ZebradCommand) -> Self {
         Self {
             command,
             stop_grace: Duration::from_secs(60),
             exit_drain: Duration::from_secs(2),
-            history_capacity: 10_000,
+            history_capacity: 2_000,
             broadcast_capacity: 1024,
             restart: RestartPolicy::default(),
             pidfile: None,
             log_file: None,
             listeners: watch::channel(Vec::new()).1,
+            log_span: LogSpan::Current,
+            final_readings: None,
+            spawner: None,
         }
     }
 }
@@ -194,6 +230,24 @@ pub struct LogSubscription {
     pub live: broadcast::Receiver<Arc<LogLine>>,
 }
 
+impl LogSubscription {
+    /// Leaves out of the history the lines before `since`, which the subscriber holds already:
+    /// a window that streams a node's log again after a hide or another page needs only what
+    /// came since, not the whole ring again. A `since` past the line after the newest kept is
+    /// not this log's: the node was removed and added again, its lines numbered from 0 again,
+    /// so the whole history stays.
+    pub fn from_seq(mut self, since: u64) -> Self {
+        let next = self
+            .history
+            .last()
+            .map_or(0, |line| line.seq.saturating_add(1));
+        if since <= next {
+            self.history.retain(|line| line.seq >= since);
+        }
+        self
+    }
+}
+
 /// A launcher line for the log stream: what the launcher did or decided,
 /// shown next to zebrad's lines. See [`SupervisorHandle::note`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,12 +290,13 @@ pub struct SupervisorHandle {
     cmd: mpsc::Sender<Cmd>,
     status: watch::Receiver<Status>,
     probe: watch::Receiver<Option<TreeProbe>>,
+    log_counts: watch::Receiver<LogCounts>,
     stop_grace: Duration,
 }
 
 /// Starts the supervisor actor. Must be called from within a Tokio runtime.
-/// The actor and its log-file writer log inside the span that is current
-/// here, so a node's supervisor started in the node's span logs to that node.
+/// The actor, its log-file writer and each run's exit waiter log in
+/// [`SupervisorConfig::log_span`], so a node's supervisor logs to that node.
 ///
 /// zebrad is not started until [`SupervisorHandle::start`] is called.
 pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
@@ -251,13 +306,18 @@ pub fn spawn(config: SupervisorConfig) -> io::Result<SupervisorHandle> {
         ..Status::default()
     });
     let (probe_tx, probe_rx) = watch::channel(None);
+    let (log_counts_tx, log_counts_rx) = watch::channel(LogCounts::default());
     let stop_grace = config.stop_grace;
-    let actor = actor::Actor::new(config, cmd_rx, status_tx, probe_tx)?;
-    tokio::spawn(actor.run().in_current_span());
+    let mut span = config.log_span.clone().here();
+    let actor = span
+        .get()
+        .in_scope(|| actor::Actor::new(config, cmd_rx, status_tx, probe_tx, log_counts_tx))?;
+    tokio::spawn(span.instrument(actor.run()));
     Ok(SupervisorHandle {
         cmd: cmd_tx,
         status: status_rx,
         probe: probe_rx,
+        log_counts: log_counts_rx,
         stop_grace,
     })
 }
@@ -291,6 +351,15 @@ impl SupervisorHandle {
     /// The sender closes when the actor ends.
     pub fn watch_probe(&self) -> watch::Receiver<Option<TreeProbe>> {
         self.probe.clone()
+    }
+
+    /// A receiver of the current run's [`LogCounts`]: its WARN, ERROR and stderr lines, the
+    /// launcher's notes included, published as they move. A new run counts from 0 under its
+    /// own id, and carries on the total of every run's warnings and errors
+    /// ([`LogCounts::problems_total`]); before the first, the counts are run 0's. The sender
+    /// closes when the actor ends.
+    pub fn watch_log_counts(&self) -> watch::Receiver<LogCounts> {
+        self.log_counts.clone()
     }
 
     /// Waits until `predicate` holds for the status, checking the current
@@ -398,5 +467,71 @@ impl SupervisorHandle {
             .send(cmd)
             .await
             .map_err(|_| SupervisorError::Closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A supervisor with the production defaults whose zebrad is never started.
+    fn idle_supervisor() -> SupervisorHandle {
+        spawn(SupervisorConfig::new(ZebradCommand::new(
+            "zebrad",
+            "zebrad.toml",
+        )))
+        .expect("the supervisor starts")
+    }
+
+    /// Logs `note 0` to `note {count - 1}` through the queue, waiting for room: `note` would
+    /// drop a line once 64 wait.
+    async fn send_notes(handle: &SupervisorHandle, count: u64) {
+        for n in 0..count {
+            let note = Note {
+                at: SystemTime::now(),
+                level: LogLevel::Info,
+                target: "zeal::test".to_string(),
+                message: format!("note {n}"),
+            };
+            handle.send(Cmd::Note(note)).await.expect("the actor runs");
+        }
+    }
+
+    #[tokio::test]
+    async fn history_keeps_two_thousand_lines() {
+        let handle = idle_supervisor();
+        send_notes(&handle, 2_500).await;
+
+        let history = handle.history_since(0).await.expect("the actor runs");
+        assert_eq!(history.len(), 2_000, "the newest 2,000 lines");
+        assert_eq!(history.first().map(|line| line.seq), Some(500));
+        assert_eq!(
+            history.last().map(|line| line.message.as_str()),
+            Some("note 2499")
+        );
+        // A late subscriber's replay is the ring, so it is capped too.
+        let replay = handle.subscribe().await.expect("the actor runs").history;
+        assert_eq!(replay.len(), 2_000);
+        handle.shutdown().await.expect("the actor shuts down");
+    }
+
+    /// M3 review: every show of the window, and every return to the Dashboard or the Logs page,
+    /// subscribed again with no `since`, so the whole ring (2,000 lines, about 0.64 MB) went to
+    /// the UI again, which dropped every line it held. A subscription from a line on replays
+    /// only the lines from it.
+    #[tokio::test]
+    async fn a_subscription_from_a_line_replays_only_the_lines_from_it() {
+        let handle = idle_supervisor();
+        send_notes(&handle, 100).await;
+        let seqs = |subscription: LogSubscription| -> Vec<u64> {
+            subscription.history.iter().map(|line| line.seq).collect()
+        };
+        let subscribe = || async { handle.subscribe().await.expect("the actor runs") };
+        assert_eq!(seqs(subscribe().await.from_seq(97)), [97, 98, 99]);
+        assert!(seqs(subscribe().await.from_seq(100)).is_empty(), "all held");
+        assert_eq!(seqs(subscribe().await.from_seq(0)).len(), 100);
+        // Numbers past the next line are another runtime's: the whole ring.
+        assert_eq!(seqs(subscribe().await.from_seq(5_000)).len(), 100);
+        handle.shutdown().await.expect("the actor shuts down");
     }
 }

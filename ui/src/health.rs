@@ -12,7 +12,9 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     EOS_WARNING_WINDOW, EosInfo, ExitClass, MetricsSnapshot, NodeStats, Phase, RecoveryAction,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateState, eos_within,
+    RpcProblem, RpcProblemKind, StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo,
+    UpdateState, eos_within,
+    metrics::{KEPT_FAMILIES, names},
 };
 pub use launcher_types::{Level, NO_PEERS_FOR, STALE_AFTER};
 pub use resources::{ResourceInput, machine_history, memory_carrier};
@@ -24,7 +26,7 @@ use crate::{
         rough_duration, thousands,
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
-    metrics_history::{MetricsHistory, names},
+    metrics_history::MetricsHistory,
     stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
 };
 
@@ -56,6 +58,24 @@ pub const EOS_URGENT: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 /// The checkpoint verifier is still at work while its height is within this many blocks of
 /// the verified height; further behind, it has finished and full validation runs.
 pub const CHECKPOINT_NEAR_BLOCKS: u64 = 5_000;
+
+/// The checkpoint verifier's height `checkpoint`, from the metrics read at `read_at`, while the
+/// verifier is at work: within [`CHECKPOINT_NEAR_BLOCKS`] of the verified height at that read.
+/// `None` once it is further behind, as full validation has taken over.
+///
+/// The tip is read every 10 s and the metrics every 30 s, and a checkpoint sync can verify
+/// more than the margin between two metrics reads (7,500 blocks at 250 blocks/s), so the
+/// height compared is the one at the read ([`StatsHistory::height_at`]), not the newest.
+/// `height`, the newest, stands in only for a history without a sample.
+pub fn checkpoint_at_work(
+    checkpoint: u64,
+    read_at: SystemTime,
+    history: &StatsHistory,
+    height: u64,
+) -> Option<u64> {
+    let height = history.height_at(read_at).unwrap_or(height);
+    (height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS).then_some(checkpoint)
+}
 
 /// A log timestamp may run a little ahead of the supervisor's spawn time; a line this close
 /// to the start still belongs to the run.
@@ -171,6 +191,9 @@ impl Verdict {
 pub struct HealthInput<'a> {
     pub status: &'a Status,
     pub stats: Option<&'a NodeStats>,
+    /// Why Zeal's calls to the node's RPC are failing, while they are: apart from the
+    /// statistics, so it shows before their first answer too.
+    pub rpc_error: Option<&'a RpcProblem>,
     pub history: &'a StatsHistory,
     pub metrics: Option<&'a MetricsSnapshot>,
     pub metrics_history: &'a MetricsHistory,
@@ -380,24 +403,39 @@ impl<'a> Facts<'a> {
         }
     }
 
-    /// A metric from the newest snapshot: the published one, or the history's when it is this
-    /// run's. A snapshot withdrawn from an earlier process says nothing about this one.
-    fn metric(&self, name: &str) -> Option<f64> {
+    /// A metric from the newest snapshot, with when that snapshot was read: the published one,
+    /// or the history's newest when it is this run's. A snapshot withdrawn from an earlier
+    /// process says nothing about this one. Both hold only the families in [`KEPT_FAMILIES`],
+    /// so `name` must be one of them.
+    fn metric_read(&self, name: &str) -> Option<(f64, SystemTime)> {
+        debug_assert!(
+            KEPT_FAMILIES.contains(&name),
+            "{name} is not kept: the backend drops it"
+        );
         self.input
             .metrics
-            .and_then(|snapshot| snapshot.family(name)?.single())
-            .filter(|value| value.is_finite())
+            .and_then(|snapshot| {
+                let value = snapshot.family(name)?.single()?;
+                value.is_finite().then_some((value, snapshot.at))
+            })
             .or_else(|| {
                 let history = self.input.metrics_history;
-                history
-                    .latest()
-                    .filter(|newest| self.this_run(newest.at))
-                    .and_then(|_| history.newest_value(name))
+                let newest = history.latest().filter(|newest| self.this_run(newest.at))?;
+                Some((history.newest_value(name)?, newest.at))
             })
     }
 
+    /// [`Facts::metric_count_read`] without the time.
     fn metric_count(&self, name: &str) -> Option<u64> {
-        self.metric(name).map(|value| value.round().max(0.0) as u64)
+        self.metric_count_read(name).map(|(count, _)| count)
+    }
+
+    /// [`Facts::metric_read`] as a count.
+    fn metric_count_read(&self, name: &str) -> Option<(u64, SystemTime)> {
+        // The value is finite, rounded and not negative, and a float's `as` saturates at
+        // `u64::MAX`, so the cast is the count.
+        self.metric_read(name)
+            .map(|(value, at)| (value.round().max(0.0) as u64, at))
     }
 
     fn downloads_in_flight(&self) -> Option<u64> {
@@ -646,20 +684,18 @@ impl<'a> Facts<'a> {
         } else {
             Level::Attention
         };
-        let reason = self
-            .input
-            .stats
-            .and_then(|stats| stats.last_error.clone())
-            .unwrap_or_else(|| {
-                let pid = self
-                    .status()
-                    .pid
-                    .map_or_else(String::new, |pid| format!(" (pid {pid})"));
-                format!(
-                    "No answer for {} · zebrad is still running{pid}",
-                    rough_duration(age)
-                )
-            });
+        let pid = self
+            .status()
+            .pid
+            .map_or_else(String::new, |pid| format!(" (pid {pid})"));
+        let silent = format!(
+            "no answer for {} · zebrad is still running{pid}",
+            rough_duration(age)
+        );
+        let reason = match self.input.rpc_error {
+            Some(problem) => sentence(&format!("{} · {silent}", rpc_kind_text(problem.kind))),
+            None => sentence(&silent),
+        };
         let actions = if level == Level::Problem {
             vec![Action::Restart]
         } else {
@@ -916,13 +952,16 @@ impl<'a> Facts<'a> {
     // Rules 17 and 18.
     fn running(&self) -> Verdict {
         match self.latest {
-            None => Verdict::new(
-                Level::Neutral,
-                17,
-                "Running",
-                format!("Waiting for zebrad's RPC · {}", for_text(self.run_for())),
-                Vec::new(),
-            ),
+            None => {
+                let mut parts = vec!["Waiting for zebrad's RPC".to_owned()];
+                parts.extend(
+                    self.input
+                        .rpc_error
+                        .map(|problem| rpc_kind_text(problem.kind)),
+                );
+                parts.push(for_text(self.run_for()));
+                Verdict::new(Level::Neutral, 17, "Running", parts.join(" · "), Vec::new())
+            }
             Some(latest) if !latest.at_tip() => {
                 Verdict::new(Level::Neutral, 17, "Syncing", self.sync_line(), Vec::new())
             }
@@ -970,6 +1009,45 @@ pub fn last_block_text(
     let said = Duration::from_secs(humantime_secs(sync.since_last_block.as_deref()?)?);
     let since = said + now.duration_since(sync.at).unwrap_or(Duration::ZERO);
     Some(format!("last block {} ago", rough_duration(since)))
+}
+
+/// What kind of failure Zeal's calls to a node meet, in a few words to go inside a line:
+/// `connection refused`, `cannot read the RPC cookie`.
+pub fn rpc_kind_text(kind: RpcProblemKind) -> String {
+    match kind {
+        RpcProblemKind::Cookie => "cannot read the RPC cookie".to_owned(),
+        RpcProblemKind::Refused => "connection refused".to_owned(),
+        RpcProblemKind::Timeout => "no answer in time".to_owned(),
+        RpcProblemKind::Http => "connection failed".to_owned(),
+        RpcProblemKind::Status(401) => "cookie refused (HTTP 401)".to_owned(),
+        RpcProblemKind::Status(status) => format!("HTTP status {status}"),
+        RpcProblemKind::Empty => "empty answer".to_owned(),
+        RpcProblemKind::Rpc(code) => format!("RPC error {code}"),
+        RpcProblemKind::Invalid => "unexpected answer".to_owned(),
+    }
+}
+
+/// An RPC problem in one line: its kind, the newest error's text (left out where it was
+/// withheld, as from a web viewer) and how many calls failed:
+/// `Connection refused · RPC request failed: … · 3 failed calls`.
+pub fn rpc_problem_text(problem: &RpcProblem) -> String {
+    let mut parts = vec![sentence(&rpc_kind_text(problem.kind))];
+    if !problem.message.is_empty() {
+        parts.push(problem.message.clone());
+    }
+    if problem.failures > 1 {
+        parts.push(format!(
+            "{} failed calls",
+            thousands(u64::from(problem.failures))
+        ));
+    }
+    parts.join(" · ")
+}
+
+/// zebrad's own warning (`getinfo.errors`), said to be its: `zebrad reports: …`. Never an
+/// error of Zeal's calls, which [`rpc_problem_text`] gives.
+pub fn warning_text(warning: &str) -> String {
+    format!("zebrad reports: {warning}")
 }
 
 /// `for 12 min`.
@@ -1160,13 +1238,16 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
             }
             // The page's rule: the checkpoint verifier is at work while its height is near
             // the verified height; further behind, full validation has taken over.
-            match facts.metric_count(names::CHECKPOINT_HEIGHT) {
-                Some(checkpoint)
-                    if sample.height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS =>
-                {
+            let checkpoint = facts.metric_count_read(names::CHECKPOINT_HEIGHT).and_then(
+                |(checkpoint, read_at)| {
+                    checkpoint_at_work(checkpoint, read_at, input.history, sample.height)
+                },
+            );
+            match checkpoint {
+                Some(checkpoint) => {
                     parts.push(format!("checkpoints verified to {}", thousands(checkpoint)));
                 }
-                _ => {
+                None => {
                     if let Some(since) = input.insights.checkpoints().final_reached {
                         parts.push(format!(
                             "full validation since {}",
@@ -1179,7 +1260,7 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
             lines.push(format!("Sync: {}", parts.join(" · ")));
 
             let mut peers = vec![peers_text(sample.peers)];
-            if let Some((inbound, outbound)) = sample.peer_split() {
+            if let Some((inbound, outbound)) = input.history.peer_split_at(sample.at) {
                 peers.push(format!("{outbound} outbound · {inbound} inbound"));
             }
             if let Some(ready) = facts.ready_peers() {
@@ -1220,8 +1301,15 @@ pub fn summary_text(input: &HealthInput<'_>, verdict: &Verdict) -> String {
             relative(eos.estimated_time, now)
         ));
     }
-    if let Some(error) = input.stats.and_then(|stats| stats.last_error.as_deref()) {
-        lines.push(format!("Last RPC error: {error}"));
+    if let Some(problem) = input.rpc_error {
+        lines.push(format!(
+            "Last RPC error: {} · since {}",
+            rpc_problem_text(problem),
+            local_datetime_short(problem.since)
+        ));
+    }
+    if let Some(warning) = input.stats.and_then(|stats| stats.warning.as_deref()) {
+        lines.push(warning_text(warning));
     }
 
     // The newest problems in the Recent problems card's order: errors ahead of warnings
@@ -1287,10 +1375,13 @@ mod tests {
 
     use super::*;
     use crate::{
+        components::status_strip::strip_error,
         machine_history::MachineHistory,
+        node_state::NodeState,
         resource_history::{RATE_WINDOW, ResourceHistory},
     };
-    use launcher_types::{MemoryPressure, NodeId};
+    use launcher_types::{MemoryPressure, NodeId, NodeTick, RpcProblemKind};
+    use leptos::prelude::{GetUntracked, Owner};
 
     /// 2026-10-23 19:00:00 UTC: the run started.
     const START: u64 = 1_792_782_000;
@@ -1329,7 +1420,8 @@ mod tests {
             mempool_transactions: 24,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: t(secs),
         }
@@ -1440,6 +1532,7 @@ mod tests {
     struct Scene {
         status: Status,
         stats: Option<NodeStats>,
+        rpc_error: Option<RpcProblem>,
         history: StatsHistory,
         metrics: Option<MetricsSnapshot>,
         metrics_history: MetricsHistory,
@@ -1464,6 +1557,7 @@ mod tests {
             Scene {
                 status: running(),
                 stats,
+                rpc_error: None,
                 history,
                 metrics: Some(metrics(now, &[(names::DOWNLOADS_IN_FLIGHT, 40.0)])),
                 metrics_history: MetricsHistory::default(),
@@ -1507,6 +1601,7 @@ mod tests {
             HealthInput {
                 status: &self.status,
                 stats: self.stats.as_ref(),
+                rpc_error: self.rpc_error.as_ref(),
                 history: &self.history,
                 metrics: self.metrics.as_ref(),
                 metrics_history: &self.metrics_history,
@@ -1579,6 +1674,7 @@ mod tests {
         NodeResources {
             run: 1,
             at: t(secs),
+            spawned_at: t(0),
             run_secs: secs as f64,
             platform: Platform::Linux,
             cpu_secs: 5.6 * secs as f64,
@@ -2065,19 +2161,27 @@ mod tests {
         assert_eq!(verdict.reason, "Waiting for zebrad's RPC · for 10 s");
         scene.now = t(680);
         assert_eq!(scene.verdict().rule, 7);
-        // A stale sample while running, with zebrad's own error as the reason.
+        // A stale sample while running, with what Zeal's calls meet in the reason.
         let mut scene = Scene::syncing(600);
-        scene.now = t(645);
+        scene.now = t(655);
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (7, Level::Attention));
         assert_eq!(
             verdict.reason,
-            "No answer for 45 s · zebrad is still running (pid 4242)"
+            "No answer for 55 s · zebrad is still running (pid 4242)"
         );
-        scene.stats.as_mut().unwrap().last_error = Some("connection refused".into());
-        assert_eq!(scene.verdict().reason, "connection refused");
-        // Thirty seconds exactly is still fresh.
-        scene.now = t(630);
+        scene.rpc_error = Some(RpcProblem {
+            message: "RPC request failed: error sending request".into(),
+            since: t(610),
+            failures: 9,
+            kind: RpcProblemKind::Refused,
+        });
+        assert_eq!(
+            scene.verdict().reason,
+            "Connection refused · no answer for 55 s · zebrad is still running (pid 4242)"
+        );
+        // `STALE_AFTER` exactly is still fresh.
+        scene.now = t(600) + STALE_AFTER;
         assert_ne!(scene.verdict().rule, 7);
     }
 
@@ -2290,6 +2394,36 @@ mod tests {
         // Without peers the stall is rule 8's, not this one's.
         stalled.peers_from(0, 0);
         assert_eq!(stalled.verdict().rule, 8);
+    }
+
+    #[test]
+    fn a_node_alone_on_its_network_gets_its_stall_verdicts_without_the_herd() {
+        // With one running node the network's herd runs no rounds and is Off (docs/HERD.md, A
+        // round): no herd words on the node's card or on its network's tab.
+        let off = launcher_types::herd::HerdView::off(launcher_types::Network::Mainnet, t(1200));
+        let id = NodeId::new("zebrad-mainnet").unwrap();
+        assert_eq!(crate::herd_view::node_state(Some(&off), &id), None);
+        assert_eq!(crate::herd_view::glyph(Some(&off)), None);
+        // The node's own samples still find a stalled sync (rule 9) ...
+        let mut syncing = Scene::syncing(600);
+        syncing.frozen_from(470);
+        let verdict = syncing.verdict();
+        assert_eq!((verdict.rule, verdict.level), (9, Level::Attention));
+        // ... and a tip with no new block for ten minutes (rule 10).
+        let mut quiet = Scene::at_tip(600);
+        let still = |secs: u64| NodeStats {
+            estimated_height: 3_120_008,
+            verification_progress: 1.0,
+            ..stats(secs, 3_120_008, 12)
+        };
+        for secs in (605..=1200).step_by(5) {
+            quiet.history.push(&still(secs));
+        }
+        quiet.stats = Some(still(1200));
+        quiet.now = t(1200);
+        let verdict = quiet.verdict();
+        assert_eq!((verdict.rule, verdict.level), (10, Level::Attention));
+        assert_eq!(verdict.headline, "No new block for 10 min");
     }
 
     #[test]
@@ -2699,17 +2833,17 @@ mod tests {
         assert_eq!(scene.verdict().rule, 17);
 
         // A reading that stopped coming (its folder's read hangs, and the samples carry it on)
-        // says nothing once it is more than 90 s old.
+        // says nothing once it is more than 180 s old, three of the sampler's intervals.
         let mut scene = Scene::syncing(1200);
         scene.disk(1170, 1200, |_| 1_400_000_000);
         let stale = |_: u64, machine: &mut MachineResources| {
             machine.volumes = vec![volume(1200, 1_400_000_000)];
         };
-        scene.machine_with(1205, 1290, stale);
-        scene.until(1290);
-        assert_eq!(scene.verdict().rule, 19, "90 s old");
-        scene.machine_with(1295, 1295, stale);
-        scene.until(1295);
+        scene.machine_with(1205, 1380, stale);
+        scene.until(1380);
+        assert_eq!(scene.verdict().rule, 19, "180 s old");
+        scene.machine_with(1385, 1385, stale);
+        scene.until(1385);
         assert_eq!(scene.verdict().rule, 17);
 
         // The data folder moved from a nearly full disk to one with 2.5 GB free: the first
@@ -2757,8 +2891,8 @@ mod tests {
         scene.carries_memory = false;
         assert_eq!(scene.verdict().rule, 17);
         scene.carries_memory = true;
-        // A computer sample older than 30 s says nothing.
-        scene.now = t(1231);
+        // A computer sample older than `STALE_AFTER` says nothing.
+        scene.now = t(1200) + STALE_AFTER + Duration::from_secs(1);
         assert_ne!(scene.verdict().rule, 20);
 
         // Under 10 % for 5 min, and under 5 % for less than 2: low.
@@ -2989,18 +3123,23 @@ mod tests {
         scene.disk(1100, 1200, |_| 40_000_000_000);
         scene.info.network = launcher_types::Network::Testnet;
         assert_eq!(scene.verdict().rule, 17);
-        // Nor from a reading that stopped coming.
+        // Nor from a reading that stopped coming, once it is more than 180 s old.
         let mut scene = Scene::syncing(1200);
         scene.disk(1100, 1200, |_| 40_000_000_000);
-        scene.machine_with(1205, 1300, |_, machine| {
+        let stale = |_: u64, machine: &mut MachineResources| {
             machine.volumes = vec![volume(1200, 40_000_000_000)];
-        });
-        scene.until(1300);
-        scene.metrics = Some(metrics(1300, &[state]));
+        };
+        scene.machine_with(1205, 1380, stale);
+        scene.until(1380);
+        scene.metrics = Some(metrics(1380, &[state]));
+        assert_eq!(scene.verdict().rule, 21, "180 s old");
+        scene.machine_with(1385, 1385, stale);
+        scene.until(1385);
+        scene.metrics = Some(metrics(1385, &[state]));
         assert_eq!(scene.verdict().rule, 17);
-        scene.disk(1305, 1305, |_| 40_000_000_000);
-        scene.until(1305);
-        scene.metrics = Some(metrics(1305, &[state]));
+        scene.disk(1390, 1390, |_| 40_000_000_000);
+        scene.until(1390);
+        scene.metrics = Some(metrics(1390, &[state]));
         assert_eq!(scene.verdict().rule, 21, "a fresh reading again");
     }
 
@@ -3441,6 +3580,153 @@ This run:
         assert_eq!(
             sync_line,
             "Sync: 2,950,024 of 3,120,000 · 94.5 % · last block 23 Oct, 19:00 · RPC answered 23 Oct, 19:00"
+        );
+    }
+
+    /// The height of a checkpoint sync at 250 blocks/s, `secs` after the start.
+    fn checkpoint_sync_height(secs: u64) -> u64 {
+        2_000_000 + 250 * secs
+    }
+
+    /// That sync's tip, read every 10 s from 900 s to 1,230 s after the start.
+    fn checkpoint_sync() -> StatsHistory {
+        let mut history = StatsHistory::default();
+        for secs in (900..=1_230).step_by(10) {
+            history.push(&stats(secs, checkpoint_sync_height(secs), 12));
+        }
+        history
+    }
+
+    /// The metrics are read every 30 s and the tip every 10 s: a checkpoint height is judged
+    /// against the height when it was read, not against a tip up to 30 s newer, which a fast
+    /// checkpoint sync puts more than [`CHECKPOINT_NEAR_BLOCKS`] ahead.
+    #[test]
+    fn checkpoints_are_compared_with_the_height_at_their_read() {
+        let history = checkpoint_sync();
+        let (read, newest) = (checkpoint_sync_height(1_200), checkpoint_sync_height(1_230));
+        assert!(newest - (read - 1_000) > CHECKPOINT_NEAR_BLOCKS);
+        let at_work = |checkpoint, history: &StatsHistory| {
+            checkpoint_at_work(checkpoint, t(1_200), history, newest)
+        };
+        assert_eq!(at_work(read - 1_000, &history), Some(read - 1_000));
+        assert_eq!(
+            at_work(read - CHECKPOINT_NEAR_BLOCKS, &history),
+            Some(read - CHECKPOINT_NEAR_BLOCKS)
+        );
+        // Further behind at its read: the verifier has finished.
+        assert_eq!(at_work(read - CHECKPOINT_NEAR_BLOCKS - 1, &history), None);
+        // A checkpoint height ahead of the verified height is still the verifier at work.
+        assert_eq!(at_work(read + 400, &history), Some(read + 400));
+        // Without a sample, the newest height stands in.
+        let empty = StatsHistory::default();
+        assert_eq!(at_work(read - 1_000, &empty), None);
+        assert_eq!(at_work(newest - 1_000, &empty), Some(newest - 1_000));
+    }
+
+    #[test]
+    fn the_summary_names_the_checkpoints_of_a_metrics_read_30_s_old() {
+        let mut scene = Scene::syncing(1_230);
+        scene.stats = Some(stats(1_230, checkpoint_sync_height(1_230), 12));
+        scene.history = checkpoint_sync();
+        // Read at 1,200 s, 1,000 blocks behind the height then, and 8,500 behind the newest.
+        assert_eq!(checkpoint_sync_height(1_200), 2_300_000);
+        scene.metrics = Some(metrics(1_200, &[(names::CHECKPOINT_HEIGHT, 2_299_000.0)]));
+        let summary = scene.summary();
+        assert!(
+            summary.contains(" · checkpoints verified to 2,299,000 · "),
+            "{summary}"
+        );
+    }
+
+    /// zebrad's own warning, which `getinfo.errors` keeps for the whole run, is not Zeal's
+    /// calls failing (bugs-deferred row 6): the summary gives it as zebrad's, and a silent
+    /// RPC's verdict does not give it as the reason.
+    #[test]
+    fn an_old_zebrad_warning_is_not_an_rpc_error() {
+        let mut scene = Scene::syncing(600);
+        scene.stats.as_mut().unwrap().warning = Some("some old warning".into());
+        assert_eq!(scene.rpc_error, None);
+        let summary = scene.summary();
+        assert!(!summary.contains("Last RPC error"), "{summary}");
+        assert!(
+            summary.contains("\nzebrad reports: some old warning\n"),
+            "{summary}"
+        );
+        // The answers go stale: the RPC is silent, and the warning is not why.
+        scene.now = t(655);
+        let verdict = scene.verdict();
+        assert_eq!(verdict.rule, 7);
+        assert_eq!(
+            verdict.reason,
+            "No answer for 55 s · zebrad is still running (pid 4242)"
+        );
+    }
+
+    /// Zeal's calls fail before zebrad ever answered, as with a cookie it cannot read
+    /// (bugs-deferred row 5): the tick brings the problem to the node's state, and the strip,
+    /// the verdict and the summary show it with no statistics yet.
+    #[test]
+    fn an_rpc_problem_before_the_first_poll_is_shown() {
+        let problem = RpcProblem {
+            message: "could not read the RPC cookie /data/.cookie: permission denied".into(),
+            since: t(5),
+            failures: 4,
+            kind: RpcProblemKind::Cookie,
+        };
+        let owner = Owner::new();
+        let delivered = owner.with(|| {
+            let node = NodeState::new_at(crate::node_state::placeholder(), t(0));
+            node.apply_tick(NodeTick {
+                id: node.id(),
+                stats: None,
+                details: None,
+                rpc_error: Some(Some(problem.clone())),
+                metrics: None,
+                resources: None,
+                ended: None,
+                logs: None,
+            });
+            assert_eq!(node.stats.get_untracked(), None);
+            node.rpc_error.get_untracked()
+        });
+        assert_eq!(delivered.as_ref(), Some(&problem));
+
+        let mut scene = Scene::syncing(30);
+        scene.stats = None;
+        scene.history = StatsHistory::default();
+        scene.rpc_error = delivered;
+        let text = "Cannot read the RPC cookie · could not read the RPC cookie /data/.cookie: \
+                    permission denied · 4 failed calls";
+        assert_eq!(
+            strip_error(&scene.status, scene.rpc_error.as_ref()),
+            Some(("RPC error", text.to_owned()))
+        );
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (17, Level::Neutral));
+        assert_eq!(
+            verdict.reason,
+            "Waiting for zebrad's RPC · cannot read the RPC cookie · for 30 s"
+        );
+        let summary = scene.summary();
+        assert!(
+            summary.contains(&format!("\nLast RPC error: {text} · since 23 Oct, 19:00\n")),
+            "{summary}"
+        );
+        scene.now = t(90);
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (7, Level::Attention));
+        assert_eq!(
+            verdict.reason,
+            "Cannot read the RPC cookie · no answer for 1 min · zebrad is still running (pid 4242)"
+        );
+        // A problem whose text was withheld, as a web viewer gets it: its kind alone.
+        scene.rpc_error.as_mut().unwrap().message.clear();
+        assert_eq!(
+            strip_error(&scene.status, scene.rpc_error.as_ref()),
+            Some((
+                "RPC error",
+                "Cannot read the RPC cookie · 4 failed calls".to_owned()
+            ))
         );
     }
 }

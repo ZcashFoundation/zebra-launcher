@@ -86,7 +86,10 @@ it, rebuilding on changes. Useful environment variables:
 | --- | --- |
 | `RUST_LOG` | Launcher log filter, default `info`. Debug builds also log to stderr. |
 | `FAKE_ZEBRAD_MODE` | fake-zebrad's behaviour, see above. |
-| `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_ALLOC_MB`, `FAKE_ZEBRAD_WRITE_MB`, `FAKE_ZEBRAD_CHILD` | Give fake-zebrad's process tree a busy thread, held memory, written bytes or a child (`busy`, `session`, `short`, `late`), for the dashboard's Resources card on Linux, macOS and Windows; the table at the top of [`fake-zebrad.rs`](../crates/launcher-core/src/bin/fake-zebrad.rs) says what each does. `RUST_LOG=info,launcher_core::resources=debug` logs each reading's time. |
+| `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_ALLOC_MB`, `FAKE_ZEBRAD_WRITE_MB`, `FAKE_ZEBRAD_CHILD`, `FAKE_ZEBRAD_EXIT_AFTER_MS` | Give fake-zebrad's process tree a busy thread, held memory, written bytes or a child (`busy`, `session`, `short`, `late`), for the dashboard's Resources card on Linux, macOS and Windows, and end the run that long after start-up, once the burn and the write are done; the table at the top of [`fake-zebrad.rs`](../crates/launcher-core/src/bin/fake-zebrad.rs) says what each does. `RUST_LOG=info,launcher_core::resources=debug` logs each reading's time. |
+| `FAKE_ZEBRAD_GETINFO_ERRORS='text'` | fake-zebrad's `getinfo` reports `text` in `errors`, logged 3 hours ago (`errorstimestamp`), the way zebrad reports its own last warning; the monitor carries it in `NodeStats.warning`. |
+| `FAKE_ZEBRAD_NO_TIP_ANSWERS=N` | fake-zebrad answers its first `N` `getblockchaininfo` calls as zebrad does before its state has a block (height 0, estimated height 0), and meanwhile dates its end of support from its highest checkpoint, as a new node does in its first moments. |
+| `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>`, `FAKE_ZEBRAD_FAIL_METHOD=<method>` | fake-zebrad answers every call of that RPC method that much later, or fails it with the JSON-RPC error `-32000`; several methods are separated by commas. A call is counted as it arrives. |
 | `LAUNCHER_STDIN_CLOSE=1` | Spawn zebrad with `--shutdown-on-stdin-close` and stop it by closing its stdin (fake-zebrad, or a zebrad with the proposed upstream flag; the pinned zebrad does not have it yet). |
 
 The launcher keeps its files in the per-user directories for the identifier
@@ -102,8 +105,8 @@ To see dashboards in the Grafana tab, start the stack in [GRAFANA.md](GRAFANA.md
 Tauri, `trunk serve` in `ui/` shows the UI against a mock backend at http://localhost:1420.
 The mock starts zebrad on load; query flags such as `?firstrun`, `?stale`, `?eos=halt` or
 `?update=available` put it into other states (`?running` is a first-run flag: zebrad is
-already running and Start fails), and `?stalled`, `?nopeers` and `?crashloop` put the
-dashboard's verdict into its warning states. `?herd` runs several nodes, including a
+already running and Start fails), and `?stalled`, `?nopeers`, `?rpcfail` and `?crashloop`
+put the dashboard's verdict into its warning states. `?herd` runs several nodes, including a
 Nightly Zebra on Testnet, so the network and channel warnings appear together. The add-node
 dialog demonstrates Stable, available/unavailable Beta and Nightly, and every channel's
 Book, Config and Changes docs are demoable without Tauri or network access. The table at
@@ -316,6 +319,103 @@ them too (the `real-zebrad` job of `ci.yml`): on every push to `main`, and on pu
 requests that change `ZEBRAD_VERSION` or `ZEBRAD_COMMIT`, with the release binary
 fetched and verified by `scripts/fetch-zebrad-linux.sh`. Other pull requests skip them,
 so plain `cargo test` still needs no zebrad.
+
+## Footprint
+
+`crates/launcher-core/tests/footprint.rs` measures what Zeal's backend costs while it runs
+four fake zebrads on Mainnet (`ZEAL_FOOTPRINT_FAKES` sets how many), wired the way the app
+wires them: the registry with production intervals, the computer's sampler, the history
+recorder, the herd, and a model of
+`src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every event and log
+batch the bridge would send (each node's status, a tick every 5 s with what changed of the
+nodes' statistics, details, RPC problems, metrics, resources and log counts, the computer's
+and Zeal's own row, the herd at most once a second per network, the node list, and the log of
+the one node the UI shows, the first node's Dashboard). It also asks what that Dashboard asks
+while it is shown, and counts each reply as what the command sends back: the node's peer list
+(`get_node_peers`, through `NodeHandle::peers`) every 15 s, and its series of the stored
+history with the computer's (`get_series`, one call for each of the seven series the
+Dashboard draws, over the last hour, then only the rows since the last answer) every 30 s.
+The ticks, the herd's throttle and the log batches run the app's own `emit_every` and
+`Visibility` (`crates/launcher-core/src/tick.rs`), `throttle` and `pump_logs`
+(`crates/launcher-core/src/stream.rs`), so a change to them shows in the figures. The window
+is shown for the first half of the measured time; then the model does what the UI does when
+its page is hidden (`set_ui_visible(false)`, `unsubscribe_logs`, and the Dashboard's
+intervals cleared; asks already out finish in the shown half), and the second half is
+measured hidden. The test process stands in for Zeal: the figures are its own, and the fakes
+are its children. Linux only.
+
+It is ignored by default. Run it in release, with nothing else building:
+
+```sh
+ZEAL_FOOTPRINT_SECS=600 ZEAL_FOOTPRINT_OUT=footprint.md \
+  cargo test --release -p launcher-core --test footprint -- --ignored --nocapture
+```
+
+Once every node runs and has answered a poll, it waits 15 s, measures for
+`ZEAL_FOOTPRINT_SECS` seconds, stops the nodes and prints markdown tables. Each snapshot waits
+for the hub's next publication of Zeal's own row (at most 5 s), so a window is up to 5 s
+longer than asked, and its shown half ends with the moments it waits after the hide.
+
+| Figure | Source |
+|---|---|
+| CPU seconds and % of a core over the window, shown and hidden; peak and final RSS; threads | `/proc/self/stat`, `/proc/self/status` |
+| Storage written (net of cancelled writes), `wchar` and write syscalls per minute: all of them, the log files', and the rest (sockets, pipes, the runtime's eventfd wakeups) | `/proc/self/io`; the log files' from `/proc/self/task/<tid>/io` of each `zebrad-log-writer` thread |
+| Storage written by the history and by the node log writers: the pages each dirtied, a page counting again each time an append dirties it after it was written back | `write_bytes` of `/proc/self/task/<tid>/io` of the `zeal-recorder` thread and of each `zebrad-log-writer` thread |
+| History files: growth per minute, and the bytes of a row, on average and in the largest series, times the 10,224 rows a series stores a day. The Recorder appends every 5 minutes, so a window shorter than 10 minutes says little of the growth | the tier files (`10s-`, `1m-`, `10m-`) in every series' folder |
+| Requests per minute to each fake: per method, `GET /metrics`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
+| Events, replies to the Dashboard's asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered while shown | the bridge model |
+| `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
+| Load average at the start and the end | `/proc/loadavg` |
+
+Then a table of checks, each `met` or `missed`. They depend only on Zeal's cadence, not on the
+host:
+
+| Check | Limit |
+|---|---|
+| Requests to each fake, in each half | ≤16 a minute while it syncs, ≤11 at the tip (the fakes sync), plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`) for the half's edges, and one more for the peer list of the node on screen while shown. Each half on its own, so the hidden half does not dilute what the node on screen gets |
+| `getpeerinfo` | ≤4 a minute to the node on screen while shown, plus one for the edge; none to the others, and none while hidden |
+| Ticks while shown | ≤12 a minute (one per 5 s), plus one for the edge and one per phase change |
+| Ticks, herd events, log batches and replies to the Dashboard's asks while hidden | none; statuses and the node list still go out |
+| Write syscalls to each node's log file | ≤1 a second, plus one per 64 KiB written and one for the edge |
+| Zeal's row (`HubHandle::zeal`): CPU and bytes written over the window | within 10 % of `getrusage(RUSAGE_SELF)` read right after the row: `ru_utime + ru_stime`, `ru_oublock × 512`; plus two clock ticks of CPU, as the row's `utime` and `stime` are each cut to a whole tick, and 64 KiB written, a log file's buffer whose pages may be dirtied between the two reads. Not memory: `ru_maxrss` keeps the peak of the image the test replaced at `exec` (cargo's) |
+
+CPU and memory are reported, not checked: they depend on the host, and they are the launcher
+core's part of Zeal only, since the test process loads no Tauri runtime, GTK, tray, updater or
+webview. The backend's targets (≤0.3 % of a core, ≤60 MB) are judged on Zeal's row of the real
+app, which on Linux counts the WebKitGTK helpers too.
+
+| Variable | Effect |
+|---|---|
+| `ZEAL_FOOTPRINT_SECS` | The measured window in seconds (default 180), half shown and half hidden. |
+| `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file, once the run has passed its fairness checks (below), even when it misses a target. A relative path is taken from the workspace root. |
+| `ZEAL_FOOTPRINT_FAKES` | How many fake zebrads run (default 4, at least 1: the first is the node on screen). |
+| `ZEAL_FOOTPRINT_ZEBRAD` | Adds a real zebrad, the binary at this path, on Testnet; it syncs into the test's folder. Its requests are not counted. |
+| `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. |
+
+The run fails, and appends nothing, when the window is not a fair measurement: a fake got no
+`getblockchaininfo` or no `/metrics` request in it, the node on screen got no `getpeerinfo` or
+the Dashboard no `get_series` reply while shown, one of the Dashboard's asks failed, a figure
+is not finite, a payload did not serialize, or no `zebrad-log-writer` thread ran through the
+whole window. Its tables are printed but are not evidence. A fair run that misses a check is
+appended with the miss marked, then fails.
+
+**Reading it.** The busy 50 ms heartbeat shows the log path at its worst: one node's 20 lines a
+second reach the UI while shown, and each node's file still takes one write a second. A slow
+heartbeat, for example `FAKE_ZEBRAD_HEARTBEAT_MS=10000`, leaves the nodes nearly silent: what
+is left is Zeal's own cadence, and the write syscalls are then mostly the sockets' and the
+wakeups'. A log batcher has no idle wakeups by construction: it polls its 100 ms deadline only
+while a batch waits (`pump_logs`). The "Events and replies, log batches left out" row is what Zeal itself
+sends the UI: the log batches' size is the shown node's logging, not Zeal's. The node on
+screen gets about 14 requests a minute while shown, its peer list four times on top of the
+polls, against 10 for the others. The four fakes share one tip, 2,500,000 of an estimated
+3,000,000, so they count as syncing and the herd never asks them for a block hash
+(`getblockhash` stays 0): the figures leave out the herd's probes of nodes at different
+heights, and the synced limit is checked by the unit tests only. Compare runs only on a quiet
+machine; the load average shows what else ran. [ARCHITECTURE.md](ARCHITECTURE.md#footprint)
+has the latest figures.
+
+The nodes' folders are under `target/tmp`, on disk, so their log writes count as storage. The
+webview is not measured: use `pidstat` on its processes on a Linux desktop or Windows.
 
 ## Observability stack
 

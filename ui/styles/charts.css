@@ -461,6 +461,10 @@
   --series: var(--series-2);
 }
 
+.chart-series-3 {
+  --series: var(--series-3);
+}
+
 .chart-series-muted {
   --series: var(--series-muted);
 }

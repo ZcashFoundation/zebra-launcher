@@ -1,66 +1,56 @@
 //! Forwards launcher-core's channels to the webview.
 //!
-//! The node list and each node's status, statistics, details, metrics and
-//! resources change rarely, so every change is emitted as a Tauri event
-//! ([`events::NODES`], and for each node [`events::STATUS`],
-//! [`events::NODE_STATS`], [`events::NODE_DETAILS`], [`events::METRICS`],
-//! [`events::NODE_RESOURCES`] with the node's id in a [`NodeEvent`]); so are
-//! the computer's resources, without an id ([`events::MACHINE_RESOURCES`]).
-//! Logs can arrive by the thousand per second, so they go through a
-//! `tauri::ipc::Channel` in batches, one subscription per node.
+//! The node list and each node's status drive the buttons, so every change
+//! is emitted at once as a Tauri event ([`events::NODES`], and for each node
+//! [`events::STATUS`] with the node's id in a [`NodeEvent`]). Each node's
+//! statistics, details, metrics and resources, the computer's resources and
+//! Zeal's own row go out together every 5 s, as one [`events::TICK`] of what
+//! changed. Logs can arrive by the thousand per second, so they go through a
+//! `tauri::ipc::Channel` in batches, for the one node whose log the UI shows: a new
+//! subscription ends the one before ([`RegistryHandle::new_log_subscription`]).
 //! Each network's herd is an event too ([`events::HERD`]), at most once a second per
-//! network.
+//! network. While the window is hidden ([`Visibility`]) no tick is built and
+//! the herd's changes wait; once it is shown, a full tick and the latest herd
+//! of each network that changed go out at once. The UI ends its log
+//! subscription while hidden and subscribes again on show.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::time::Duration;
 
 use launcher_core::{
     herd::{self, HerdHandle},
-    registry::{NodeHandle, NodeSummary, RegistryHandle},
+    registry::{LogTurn, NodeHandle, NodeSummary, RegistryHandle},
+    stream::{pump_logs, throttle},
     supervisor::LogSubscription,
+    tick::{TICK_INTERVAL, TickBuilder, Visibility, emit_every},
 };
-use launcher_types::{LogLine, MachineResources, NodeEvent, NodeId, NodeInfo, events};
-use serde::Serialize;
+use launcher_types::{LogLine, NodeEvent, NodeInfo, events};
 use tauri::{AppHandle, Emitter, Runtime, async_runtime::JoinHandle, ipc::Channel};
-use tokio::{
-    sync::{broadcast::error::RecvError, watch},
-    time::MissedTickBehavior,
-};
+use tokio::sync::watch;
 
-/// How long log lines are collected before a batch is sent.
-pub const LOG_BATCH_INTERVAL: Duration = Duration::from_millis(100);
-/// A batch is sent early once it holds this many lines.
-pub const MAX_LOG_BATCH: usize = 1000;
+use crate::app_state::AppState;
 
 /// Emits [`events::NODES`] now and whenever the nodes' infos change, and
-/// each node's events now and on every change, for as long as the node is in
-/// the list. A node that leaves, or gets a new id during the first run,
-/// takes its forwarders with it.
+/// each node's [`events::STATUS`] now and on every change, for as long as the
+/// node is in the list. A node that leaves, or gets a new id during the first
+/// run, takes its forwarder with it.
 pub fn forward_nodes<R: Runtime>(app: AppHandle<R>, registry: RegistryHandle) {
     tauri::async_runtime::spawn(forward_list(app.clone(), registry.watch_summaries()));
     tauri::async_runtime::spawn(async move {
         let mut nodes = registry.watch_nodes();
-        // The forwarders of each published handle, by its serial.
-        let mut running: Vec<(u64, Vec<JoinHandle<()>>)> = Vec::new();
+        // The status forwarder of each published handle, by its serial.
+        let mut running: Vec<(u64, JoinHandle<()>)> = Vec::new();
         loop {
             let current = nodes.borrow_and_update().clone();
-            running.retain(|(serial, tasks)| {
+            running.retain(|(serial, task)| {
                 let keep = current.iter().any(|node| node.serial == *serial);
                 if !keep {
-                    for task in tasks {
-                        task.abort();
-                    }
+                    task.abort();
                 }
                 keep
             });
             for node in current.iter() {
                 if !running.iter().any(|(serial, _)| *serial == node.serial) {
-                    running.push((node.serial, forward_node(&app, node)));
+                    running.push((node.serial, forward_status(&app, node)));
                 }
             }
             if nodes.changed().await.is_err() {
@@ -70,42 +60,49 @@ pub fn forward_nodes<R: Runtime>(app: AppHandle<R>, registry: RegistryHandle) {
     });
 }
 
-/// Starts the forwarders of one node's events.
-fn forward_node<R: Runtime>(app: &AppHandle<R>, node: &NodeHandle) -> Vec<JoinHandle<()>> {
-    use tauri::async_runtime::spawn;
-    let id = || node.id.clone();
-    vec![
-        spawn(forward_watch(
-            app.clone(),
-            events::STATUS,
-            id(),
-            node.supervisor.watch_status(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::NODE_STATS,
-            id(),
-            node.stats.clone(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::NODE_DETAILS,
-            id(),
-            node.details.clone(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::METRICS,
-            id(),
-            node.metrics.clone(),
-        )),
-        spawn(forward_watch(
-            app.clone(),
-            events::NODE_RESOURCES,
-            id(),
-            node.resources.clone(),
-        )),
-    ]
+/// Starts the forwarder of one node's status: [`events::STATUS`] now and on
+/// every change, until its supervisor ends.
+fn forward_status<R: Runtime>(app: &AppHandle<R>, node: &NodeHandle) -> JoinHandle<()> {
+    let app = app.clone();
+    let id = node.id.clone();
+    let mut rx = node.supervisor.watch_status();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let payload = NodeEvent {
+                node: id.clone(),
+                value: rx.borrow_and_update().clone(),
+            };
+            if let Err(err) = app.emit(events::STATUS, payload) {
+                tracing::warn!(%err, "could not emit a node's status to the UI");
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Emits [`events::TICK`] every [`TICK_INTERVAL`] with what changed since
+/// the previous one, the first at once with everything, and nothing when
+/// nothing changed; until the registry ends. Nothing while the window is
+/// hidden, and everything at once each time it is said to be shown
+/// ([`emit_every`]).
+pub fn forward_ticks<R: Runtime>(app: AppHandle<R>, state: &AppState, visibility: &Visibility) {
+    let builder = TickBuilder::new(
+        state.registry.watch_nodes(),
+        state.machine.clone(),
+        state.zeal.clone(),
+    );
+    tauri::async_runtime::spawn(emit_every(
+        builder,
+        TICK_INTERVAL,
+        visibility.watch(),
+        move |tick| {
+            if let Err(err) = app.emit(events::TICK, tick) {
+                tracing::warn!(%err, "could not emit a tick to the UI");
+            }
+        },
+    ));
 }
 
 /// Emits the list whenever the nodes' infos change; a change of a phase
@@ -137,92 +134,32 @@ async fn forward_list<R: Runtime>(
 pub const HERD_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Emits [`events::HERD`] with each network's view now and on every change, at most once per
-/// [`HERD_INTERVAL`] per network, until its actor ends.
-pub fn forward_herd<R: Runtime>(app: AppHandle<R>, herd: &HerdHandle) {
+/// [`HERD_INTERVAL`] per network, until its actor ends. A change while the window is hidden
+/// waits, and the latest goes out once it is shown ([`throttle`]).
+pub fn forward_herd<R: Runtime>(app: AppHandle<R>, herd: &HerdHandle, visibility: &Visibility) {
     for network in herd::NETWORKS {
         let app = app.clone();
-        tauri::async_runtime::spawn(throttle(herd.watch(network), HERD_INTERVAL, move |view| {
-            if let Err(err) = app.emit(events::HERD, view) {
-                tracing::warn!(%err, "could not emit herd to the UI");
-            }
-        }));
-    }
-}
-
-/// Emits [`events::MACHINE_RESOURCES`] now and on every change (a sample every
-/// 5 s), until the sampler ends.
-pub fn forward_machine_resources<R: Runtime>(
-    app: AppHandle<R>,
-    rx: watch::Receiver<Option<MachineResources>>,
-) {
-    tauri::async_runtime::spawn(forward_value(app, events::MACHINE_RESOURCES, rx));
-}
-
-/// Like [`forward_watch`], for a value that carries no node's id.
-async fn forward_value<R: Runtime, T: Clone + Serialize>(
-    app: AppHandle<R>,
-    event: &'static str,
-    mut rx: watch::Receiver<T>,
-) {
-    loop {
-        let value = rx.borrow_and_update().clone();
-        if let Err(err) = app.emit(event, value) {
-            tracing::warn!(%err, event, "could not emit an event to the UI");
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-async fn forward_watch<R: Runtime, T: Clone + Serialize>(
-    app: AppHandle<R>,
-    event: &'static str,
-    node: NodeId,
-    mut rx: watch::Receiver<T>,
-) {
-    loop {
-        let value = rx.borrow_and_update().clone();
-        let payload = NodeEvent {
-            node: node.clone(),
-            value,
-        };
-        if let Err(err) = app.emit(event, payload) {
-            tracing::warn!(%err, event, "could not emit an event to the UI");
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-/// Sends the watch's value now and after every change, waiting `interval` after each send: the
-/// latest value always arrives, and the ones in between may not.
-pub async fn throttle<T: Clone>(
-    mut rx: watch::Receiver<T>,
-    interval: Duration,
-    mut send: impl FnMut(T),
-) {
-    loop {
-        let value = rx.borrow_and_update().clone();
-        send(value);
-        tokio::time::sleep(interval).await;
-        if rx.changed().await.is_err() {
-            return;
-        }
+        tauri::async_runtime::spawn(throttle(
+            herd.watch(network),
+            HERD_INTERVAL,
+            visibility.watch(),
+            move |view| {
+                if let Err(err) = app.emit(events::HERD, view) {
+                    tracing::warn!(%err, "could not emit herd to the UI");
+                }
+            },
+        ));
     }
 }
 
 /// Sends the subscription's history, then live lines in batches, to
-/// `channel` until the supervisor ends or `generation` moves past `mine`
-/// (a newer subscription replaced this one).
-pub fn forward_logs(
-    subscription: LogSubscription,
-    channel: Channel<Vec<LogLine>>,
-    generation: Arc<AtomicU64>,
-    mine: u64,
-) {
-    let current = move || generation.load(Ordering::SeqCst) == mine;
+/// `channel` until the supervisor ends. Once `turn` is no longer current (a
+/// newer subscription replaced this one, or the UI shows no node's log), it
+/// ends at once, with no line to send too ([`LogTurn::replaced`]), and lets go
+/// of `channel` and its JavaScript callback, as [`pump_logs`] does.
+pub fn forward_logs(subscription: LogSubscription, channel: Channel<Vec<LogLine>>, turn: LogTurn) {
+    let replaced = turn.clone().replaced();
+    let current = move || turn.is_current();
     tauri::async_runtime::spawn(async move {
         let send = |batch: Vec<LogLine>| match channel.send(batch) {
             Ok(()) => true,
@@ -231,162 +168,6 @@ pub fn forward_logs(
                 false
             }
         };
-        pump_logs(subscription, send, current).await;
+        pump_logs(subscription, send, current, replaced).await;
     });
-}
-
-/// The batching loop behind [`forward_logs`], independent of Tauri.
-///
-/// `send` returns false when the receiver is gone; `active` returns false
-/// when this forwarder has been replaced. When the live feed lags, a
-/// [`gap_marker`] takes the place of the dropped lines.
-pub async fn pump_logs(
-    subscription: LogSubscription,
-    mut send: impl FnMut(Vec<LogLine>) -> bool,
-    active: impl Fn() -> bool,
-) {
-    let LogSubscription { history, mut live } = subscription;
-    for chunk in history.chunks(MAX_LOG_BATCH) {
-        if !active() || !send(chunk.iter().map(|line| LogLine::clone(line)).collect()) {
-            return;
-        }
-    }
-
-    let mut batch = Vec::new();
-    let mut dropped = 0u64;
-    let mut tick = tokio::time::interval(LOG_BATCH_INTERVAL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            received = live.recv() => match received {
-                Ok(line) => {
-                    if dropped > 0 {
-                        batch.push(gap_marker(dropped, line.seq));
-                        dropped = 0;
-                    }
-                    batch.push(Arc::unwrap_or_clone(line));
-                    if batch.len() >= MAX_LOG_BATCH && !send(std::mem::take(&mut batch)) {
-                        return;
-                    }
-                }
-                Err(RecvError::Lagged(n)) => dropped += n,
-                Err(RecvError::Closed) => {
-                    if !batch.is_empty() {
-                        send(batch);
-                    }
-                    return;
-                }
-            },
-            _ = tick.tick() => {
-                if !active() {
-                    return;
-                }
-                if !batch.is_empty() && !send(std::mem::take(&mut batch)) {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// A launcher line standing in for `dropped` lines the UI fell behind on
-/// ([`LogLine::gap_marker`]), placed before the live line with `next_seq`: it
-/// takes the sequence number of the last dropped line, `next_seq - 1`.
-pub fn gap_marker(dropped: u64, next_seq: u64) -> LogLine {
-    LogLine::gap_marker(dropped, next_seq.saturating_sub(1))
-}
-
-#[cfg(test)]
-mod tests {
-    use launcher_types::LogStream;
-    use tokio::sync::broadcast;
-
-    use super::*;
-
-    fn line(seq: u64) -> Arc<LogLine> {
-        Arc::new(LogLine {
-            seq,
-            stream: LogStream::Stdout,
-            timestamp: None,
-            level: None,
-            spans: None,
-            target: None,
-            message: format!("line {seq}"),
-            dropped: None,
-        })
-    }
-
-    #[tokio::test]
-    async fn history_then_live_with_a_gap_marker() {
-        let (tx, live) = broadcast::channel(2);
-        // Five lines into a two-slot channel: the receiver lags by three
-        // (2, 3 and 4) and still gets 5 and 6.
-        for seq in 2..7 {
-            tx.send(line(seq)).expect("send");
-        }
-        drop(tx);
-        let subscription = LogSubscription {
-            history: vec![line(0), line(1)],
-            live,
-        };
-        let mut batches = Vec::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            pump_logs(
-                subscription,
-                |batch| {
-                    batches.push(batch);
-                    true
-                },
-                || true,
-            ),
-        )
-        .await
-        .expect("the pump ends when the feed closes");
-
-        let lines: Vec<LogLine> = batches.into_iter().flatten().collect();
-        let seqs: Vec<u64> = lines.iter().map(|l| l.seq).collect();
-        assert_eq!(seqs, vec![0, 1, 4, 5, 6]);
-        assert_eq!(lines[2].stream, LogStream::Launcher);
-        assert_eq!(lines[2].dropped, Some(3));
-        assert_eq!(lines[2].message, "3 lines dropped");
-        assert!(lines.iter().filter(|line| line.is_gap_marker()).count() == 1);
-    }
-
-    #[tokio::test]
-    async fn throttled_events_end_on_the_latest() {
-        let (tx, rx) = watch::channel(0u32);
-        let (sent_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(throttle(rx, Duration::from_millis(100), move |value| {
-            let _ = sent_tx.send(value);
-        }));
-        assert_eq!(sent.recv().await, Some(0));
-        for value in 1..=10 {
-            tx.send_replace(value);
-        }
-        // The changes made while it waited arrive as one: the latest.
-        let next = tokio::time::timeout(Duration::from_secs(5), sent.recv())
-            .await
-            .expect("in time");
-        assert_eq!(next, Some(10));
-        drop(tx);
-        tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("the forwarder ends with the watch")
-            .expect("no panic");
-        assert!(sent.try_recv().is_err(), "nothing else was sent");
-    }
-
-    #[test]
-    fn gap_marker_shape() {
-        let marker = gap_marker(7, 10);
-        assert_eq!(marker.seq, 9);
-        assert_eq!(marker.dropped, Some(7));
-        let json = serde_json::to_value(&marker).expect("serialize");
-        assert_eq!(json["stream"], "launcher");
-        assert_eq!(json["dropped"], 7);
-        // Ordinary lines carry no `dropped` key, so the field is invisible to them.
-        let json = serde_json::to_value(&*line(3)).expect("serialize");
-        assert!(json.get("dropped").is_none(), "{json}");
-    }
 }

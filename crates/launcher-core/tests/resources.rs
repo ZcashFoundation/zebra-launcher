@@ -1,10 +1,11 @@
-//! The resource sampler against `fake-zebrad`'s process trees, through the supervisor's probe,
-//! on Linux, macOS and Windows.
+//! The ResourceHub against `fake-zebrad`'s process trees, through the supervisor's probe, on
+//! Linux, macOS and Windows.
 //!
 //! On Unix a reaped child's CPU reaches its parent's rollup; on Windows the job keeps the CPU of
-//! every process ever in it, and members have no parent links. Every wait is bounded, so a hang
-//! fails fast instead of stalling the test run. Also the volume read of a data folder whose
-//! chain is linked to another folder.
+//! every process ever in it, and members have no parent links. On Linux the hub takes each
+//! run's final reading while the supervisor holds the exited fake unreaped. Every wait is
+//! bounded, so a hang fails fast instead of stalling the test run. Also the volume read of a
+//! data folder whose chain is linked to another folder.
 
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
@@ -14,17 +15,18 @@ use std::time::Duration;
 use launcher_core::pidfile;
 use launcher_core::{
     firstrun,
-    resources::{self, ResourceSampler, platform_reader},
+    nodes::NodeSpec,
+    resources::{self, platform_reader},
     supervisor::{self, SupervisorHandle},
 };
-use launcher_types::{NodeResources, Platform, ProcessUsage};
+use launcher_types::{Network, NodeResources, Platform, ProcessUsage};
 use tokio::sync::watch;
 
 #[path = "support/helpers.rs"]
 mod support;
 use support::{LIMIT, fake_zebrad_command, fast_supervisor_config, within, within_limit};
 
-/// The sampler's interval in these tests.
+/// The hub's interval in these tests.
 const INTERVAL: Duration = Duration::from_millis(200);
 
 /// Whether members name their parent: on Unix, not on Windows, where the job's list is the tree.
@@ -45,11 +47,15 @@ struct Live {
     _dir: tempfile::TempDir,
     handle: SupervisorHandle,
     samples: watch::Receiver<Option<NodeResources>>,
+    /// The last sample of each run whose sample the hub withdrew.
+    #[cfg(target_os = "linux")]
+    ended: watch::Receiver<Option<NodeResources>>,
 }
 
 impl Live {
     /// fake-zebrad with `env`, on a config in a directory on the build's disk (a tmpfs `/tmp`
-    /// would not count written bytes), sampled every `interval`.
+    /// would not count written bytes), sampled by a hub of its own every `interval`, which
+    /// takes each run's final reading as a node's runtime has it do.
     async fn start(env: &[(&str, &str)], interval: Duration) -> Live {
         Self::start_with(env, interval, |_| {}).await
     }
@@ -67,16 +73,23 @@ impl Live {
         command
             .env
             .extend(env.iter().map(|(key, value)| (key.into(), value.into())));
+        let hub = resources::spawn_hub(platform_reader(), interval, None);
+        let spec = watch::channel(NodeSpec::first(Network::Mainnet)).1;
+        let (finals, requests) = resources::FinalReadings::channel();
         let mut config = fast_supervisor_config(command);
+        config.final_readings = Some(finals);
         configure(&mut config);
         let handle = supervisor::spawn(config).expect("supervisor");
-        let samples =
-            ResourceSampler::spawn_with(handle.watch_probe(), interval, platform_reader());
+        let (samples, ended) = hub.track(spec, handle.watch_probe(), Some(requests));
+        #[cfg(not(target_os = "linux"))]
+        drop(ended);
         within(handle.start()).await.expect("start");
         Live {
             _dir: dir,
             handle,
             samples,
+            #[cfg(target_os = "linux")]
+            ended,
         }
     }
 
@@ -97,7 +110,10 @@ impl Live {
                         return sample;
                     }
                 }
-                self.samples.changed().await.expect("the sampler is alive");
+                self.samples
+                    .changed()
+                    .await
+                    .expect("the hub runs while it tracks the node");
             }
         })
         .await
@@ -161,7 +177,13 @@ async fn a_busy_thread_shows_as_cpu() {
         );
     }
     assert!(sample.descriptors.unwrap_or(0) > 0);
-    assert!(busiest > 0.3, "some interval was busy: {busiest}");
+    // The rates, weighted by their intervals, average `cpu_secs / run_secs` over the run, so
+    // the busiest is at least that. Half of it leaves room for a sample the watch skipped.
+    let average = sample.cpu_secs / sample.run_secs;
+    assert!(
+        busiest >= average / 2.0,
+        "some interval was busy: {busiest}, against {average} on average"
+    );
     live.stop().await;
 }
 
@@ -260,16 +282,19 @@ async fn a_child_in_a_session_of_its_own_is_a_member() {
     live.stop().await;
 }
 
+/// The child starts 300 ms after `Starting zebrad` and is reaped once it has used 100 ms of
+/// CPU time: after the spawn's reading, and well before the hub's first tick, 3 s after the
+/// hub started, even on a loaded computer where the spin takes several times as long.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_between_two_samples_is_counted_but_never_listed() {
-    let mut live = Live::start(&[("FAKE_ZEBRAD_CHILD", "short")], Duration::from_secs(1)).await;
+    let mut live = Live::start(&[("FAKE_ZEBRAD_CHILD", "short")], Duration::from_secs(3)).await;
     let mut most = 0;
     let sample = live
         .until(
             LIMIT,
-            "three seconds of samples",
+            "the first tick's sample",
             |sample| most = most.max(tree(sample).len()),
-            |sample| sample.run_secs >= 3.0,
+            |sample| sample.run_secs >= 2.0,
         )
         .await;
     assert_eq!(most, 1, "the child lived between two samples");
@@ -296,7 +321,10 @@ async fn samples_stop_with_the_run_and_start_again_with_the_next() {
     within(live.handle.stop()).await.expect("stop");
     within(async {
         while live.samples.borrow_and_update().is_some() {
-            live.samples.changed().await.expect("the sampler is alive");
+            live.samples
+                .changed()
+                .await
+                .expect("the hub runs while it tracks the node");
         }
     })
     .await;
@@ -317,7 +345,73 @@ async fn samples_stop_with_the_run_and_start_again_with_the_next() {
     live.stop().await;
 }
 
-/// Windows: the sampler holds the run's job only while it reads, and what is left in the job
+/// The bridge reads the samples once per tick, every 5 s. A run's final reading is followed
+/// within milliseconds by the run's `None`, so both fall between two ticks and the next tick's
+/// `resources` holds only the `None`: the tick carries the final reading as the run's last
+/// sample (`NodeTick::ended`), with the run's last seconds counted (bugs-deferred row 8).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tick_after_a_run_ended_carries_its_final_reading() {
+    use std::sync::Arc;
+
+    use launcher_core::tick::{NodeWatches, TickBuilder};
+    use launcher_types::NodeId;
+
+    let mut live = Live::start(
+        &[
+            ("FAKE_ZEBRAD_BURN_MS", "1500"),
+            ("FAKE_ZEBRAD_WRITE_MB", "32"),
+            ("FAKE_ZEBRAD_EXIT_AFTER_MS", "2500"),
+        ],
+        resources::INTERVAL,
+    )
+    .await;
+    let node = NodeWatches {
+        id: NodeId::new("zebrad-mainnet").expect("a valid id"),
+        serial: 1,
+        stats: watch::channel(None).1,
+        details: watch::channel(None).1,
+        rpc_error: watch::channel(None).1,
+        metrics: watch::channel(None).1,
+        resources: live.samples.clone(),
+        ended: live.ended.clone(),
+        logs: watch::channel(launcher_types::LogCounts::default()).1,
+    };
+    let (_list, nodes) = watch::channel(Arc::new(vec![node]));
+    let mut builder = TickBuilder::new(nodes, watch::channel(None).1, watch::channel(None).1);
+    let first = live.until(LIMIT, "a sample", |_| {}, |_| true).await;
+    builder
+        .build(false)
+        .expect("the first tick carries everything");
+
+    // The run exits 2.5 s in, before the hub's first tick: its final reading, then its end.
+    within(async {
+        while live.samples.borrow_and_update().is_some() {
+            live.samples
+                .changed()
+                .await
+                .expect("the hub runs while it tracks the node");
+        }
+    })
+    .await;
+    let tick = builder.build(false).expect("the run ended");
+    let node = &tick.nodes[0];
+    assert_eq!(node.resources, Some(None), "the run is over");
+    let last = node
+        .ended
+        .clone()
+        .flatten()
+        .expect("the tick carries the run's last sample");
+    assert_eq!(last.run, first.run);
+    assert!(last.cpu_secs >= 1.4, "the burn is counted: {last:?}");
+    assert!(
+        last.written_bytes.unwrap_or(0) >= 32 << 20,
+        "the write is counted: {last:?}"
+    );
+    live.stop().await;
+}
+
+/// Windows: the hub holds the run's job only while it reads, and what is left in the job
 /// dies when the supervisor finalizes the run (`KILL_ON_JOB_CLOSE`, and the handle's drop).
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

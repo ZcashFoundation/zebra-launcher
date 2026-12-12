@@ -1,0 +1,2081 @@
+//! The history Recorder (`crates/launcher-core/src/recorder.rs`): its rows follow fake
+//! watches, the ResourceHub tells it of each run's close and of every memory sample, its
+//! lifetime counters never fall, it resumes after being killed, and it serves the chart
+//! series of the ring and the tiers.
+//!
+//! Unix only: the fakes build `TreeProbe`s, which on Windows carry a job only the crate makes.
+
+#![cfg(unix)]
+
+use std::{
+    fs,
+    io::{self, BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use launcher_core::{
+    firstrun::{self, Measure},
+    nodes::NodeSpec,
+    paths::Paths,
+    process::TreeProbe,
+    recorder::{
+        self, Latest, MemoryReading, NodeFeed, RecMsg, Recent, Recorder, RecorderConfig,
+        RecorderSender, SIZE_TICKS, SeriesQuery, Sources, Whose, ZEAL,
+        store::{self, RunRecord, SeriesFiles, SeriesStore, Tier},
+    },
+    resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
+};
+use launcher_types::{
+    ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
+    NodeDetails, NodeId, NodeResources, NodeStats, Platform, Status,
+    history::{self, MAX_POINTS, Row, SeriesKind, Span},
+    metrics::names,
+};
+use tokio::sync::{oneshot, watch};
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt;
+
+#[path = "support/helpers.rs"]
+mod support;
+use support::{LIMIT, Lines, within_limit};
+
+/// 2026-12-09 12:00:00 UTC.
+const T0: u64 = 1_796_817_600;
+const NODE: &str = "zebrad-mainnet";
+/// The node's name, which its series carries for a chart's legend.
+const NAME: &str = "Zebra · Mainnet";
+const GIB: u64 = 1 << 30;
+
+fn at(t: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(t)
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs()
+}
+
+/// A sample of run `run`, spawned at `spawned`, read at `read_at`.
+fn sample(run: u64, spawned: u64, read_at: u64, cpu: f64, io: u64, memory: u64) -> NodeResources {
+    NodeResources {
+        run,
+        at: at(read_at),
+        spawned_at: at(spawned),
+        run_secs: 0.0,
+        platform: Platform::Linux,
+        cpu_secs: cpu,
+        cpu_cores: Some(1.0),
+        memory_bytes: memory,
+        peak_memory_bytes: memory,
+        committed_bytes: None,
+        read_bytes: Some(io),
+        written_bytes: Some(2 * io),
+        processes: 1,
+        threads: Some(40),
+        descriptors: Some(300),
+        members: Vec::new(),
+    }
+}
+
+fn probe(run: u64, spawned: u64) -> TreeProbe {
+    TreeProbe {
+        run,
+        pid: 4_000_000,
+        spawned_at: at(spawned),
+        spawned: Instant::now(),
+    }
+}
+
+fn stats(height: u64, peers: u32) -> NodeStats {
+    NodeStats {
+        height,
+        estimated_height: height + 10,
+        best: None,
+        verification_progress: 0.5,
+        peers,
+        mempool_transactions: 0,
+        chain: "main".into(),
+        zebrad_version: "7.3.0".into(),
+        warning: None,
+        ready: None,
+        eos: None,
+        updated_at: SystemTime::now(),
+    }
+}
+
+fn details(headers: u64) -> NodeDetails {
+    NodeDetails {
+        best_block_hash: None,
+        headers: Some(headers),
+        difficulty: None,
+        size_on_disk: None,
+        chain_supply_zec: None,
+        value_pools: Vec::new(),
+        active_upgrade: None,
+        subversion: None,
+        protocol_version: None,
+        mempool_bytes: None,
+        mempool_usage: None,
+        updated_at: SystemTime::now(),
+    }
+}
+
+fn metrics(read_at: u64, net_in: f64, net_out: f64) -> MetricsSnapshot {
+    let counter = |name: &str, value: f64| MetricFamily {
+        name: name.into(),
+        kind: MetricKind::Counter,
+        help: None,
+        samples: vec![MetricSample {
+            name: name.into(),
+            labels: Vec::new(),
+            value,
+        }],
+    };
+    MetricsSnapshot {
+        at: at(read_at),
+        families: vec![
+            counter(names::NET_IN_BYTES, net_in),
+            counter(names::NET_OUT_BYTES, net_out),
+        ],
+    }
+}
+
+/// A node's watches, as its runtime would publish them.
+struct FakeNode {
+    probe: watch::Sender<Option<TreeProbe>>,
+    status: watch::Sender<Status>,
+    stats: watch::Sender<Option<NodeStats>>,
+    details: watch::Sender<Option<NodeDetails>>,
+    resources: watch::Sender<Option<NodeResources>>,
+    ended: watch::Sender<Option<NodeResources>>,
+    metrics: watch::Sender<Option<MetricsSnapshot>>,
+    requests: Arc<AtomicU64>,
+    files: SeriesFiles,
+    /// Its chain state folder.
+    state: PathBuf,
+}
+
+impl FakeNode {
+    fn new(paths: &Paths) -> Self {
+        let id = NodeId::new(NODE).expect("a valid id");
+        Self {
+            probe: watch::Sender::new(None),
+            status: watch::Sender::new(Status::default()),
+            stats: watch::Sender::new(None),
+            details: watch::Sender::new(None),
+            resources: watch::Sender::new(None),
+            ended: watch::Sender::new(None),
+            metrics: watch::Sender::new(None),
+            requests: Arc::new(AtomicU64::new(0)),
+            files: SeriesFiles::node(&paths.node_folder(&id)),
+            state: paths.node_folder(&id).default_state_dir(),
+        }
+    }
+
+    fn feed(&self) -> NodeFeed {
+        NodeFeed {
+            id: NodeId::new(NODE).expect("a valid id"),
+            name: NAME.into(),
+            files: self.files.clone(),
+            state: self.state.clone(),
+            probe: self.probe.subscribe(),
+            status: self.status.subscribe(),
+            stats: self.stats.subscribe(),
+            details: self.details.subscribe(),
+            resources: self.resources.subscribe(),
+            ended: self.ended.subscribe(),
+            metrics: self.metrics.subscribe(),
+            requests: Arc::clone(&self.requests),
+        }
+    }
+
+    /// Publishes `sample` as the live run's newest.
+    fn sample(&self, sample: NodeResources) {
+        self.resources.send_replace(Some(sample));
+    }
+
+    /// The run stopped: its last sample moves to `ended`, as the hub does.
+    fn stop(&self) {
+        self.probe.send_replace(None);
+        let last = self.resources.send_replace(None);
+        self.ended.send_replace(last);
+    }
+}
+
+/// The first row of the node that `done` accepts, within [`LIMIT`].
+async fn until(
+    latest: &mut watch::Receiver<Arc<Latest>>,
+    what: &str,
+    done: impl Fn(&Row) -> bool,
+) -> Row {
+    within_limit(LIMIT, what, async {
+        latest
+            .wait_for(|latest| latest.get(NODE).is_some_and(|recent| done(&recent.now)))
+            .await
+            .expect("the recorder publishes")
+            .get(NODE)
+            .expect("the node's row")
+            .now
+    })
+    .await
+}
+
+/// A recorder in `root` that reads `node`, driven by the test.
+fn recorder(
+    root: &Path,
+    node: &FakeNode,
+    flush_ticks: u32,
+) -> (
+    Recorder,
+    RecorderSender,
+    watch::Sender<Option<NodeResources>>,
+) {
+    let (tx, rx) = recorder::channel();
+    let zeal = watch::Sender::new(None);
+    let config = RecorderConfig {
+        flush_ticks,
+        ..RecorderConfig::new(Paths::under(root))
+    };
+    let feed = node.feed();
+    let sources = Sources {
+        zeal: zeal.subscribe(),
+        ..sources(move || vec![feed.clone()])
+    };
+    (Recorder::new(config, rx, sources), tx, zeal)
+}
+
+/// The row `recorder` published last for the node.
+fn node_row(recorder: &Recorder) -> Recent {
+    *recorder
+        .latest()
+        .borrow()
+        .get(NODE)
+        .expect("the node has a row")
+}
+
+fn runs(files: &SeriesFiles) -> Vec<RunRecord> {
+    store::read_jsonl(&files.runs_jsonl).expect("runs.jsonl reads")
+}
+
+/// The hub's close of the node's run `run`, spawned at `spawned`, with `totals`.
+fn closed(run: u64, spawned: u64, totals: NodeResources, exact: bool) -> RecMsg {
+    RecMsg::RunClosed {
+        node: NodeId::new(NODE).expect("a valid id"),
+        run,
+        spawned_at: at(spawned),
+        totals: Some(Box::new(totals)),
+        exact,
+    }
+}
+
+/// A status whose last exit came at `at_secs`, of `class`, with `code`.
+fn exited(at_secs: u64, class: ExitClass, code: i32) -> Status {
+    Status {
+        last_exit: Some(ExitInfo {
+            code: Some(code),
+            class,
+            detail: None,
+            at: at(at_secs),
+            requested: true,
+        }),
+        ..Status::default()
+    }
+}
+
+/// The Recorder's sources: `nodes`, and no readings of Zeal or of the computer.
+fn sources(nodes: impl Fn() -> Vec<NodeFeed> + Send + 'static) -> Sources {
+    Sources {
+        nodes: Box::new(nodes),
+        zeal: watch::Sender::new(None).subscribe(),
+        machine: watch::Sender::new(None).subscribe(),
+    }
+}
+
+/// Ticks `recorder` 10 s after the last of `rows` (`T0` before the first), and returns the
+/// node's row, once it is checked that no lifetime counter fell since that last row.
+fn tick(recorder: &mut Recorder, rows: &mut Vec<Row>) -> Row {
+    let t = rows.last().map_or(T0, |row| row.t) + 10;
+    recorder.tick_at(at(t));
+    let row = node_row(recorder).now;
+    if let Some(before) = rows.last() {
+        assert_not_lower(before, &row);
+    }
+    rows.push(row);
+    row
+}
+
+/// Every lifetime counter of `after` is at least that of `before`.
+fn assert_not_lower(before: &Row, after: &Row) {
+    let counters = |row: &Row| {
+        [
+            row.read,
+            row.written,
+            row.net_in.unwrap_or(0),
+            row.net_out.unwrap_or(0),
+            row.up_secs,
+            row.zeal_requests,
+        ]
+    };
+    assert!(
+        after.cpu_secs >= before.cpu_secs,
+        "CPU fell from {before:?} to {after:?}"
+    );
+    for (low, high) in counters(before).into_iter().zip(counters(after)) {
+        assert!(high >= low, "a counter fell from {before:?} to {after:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_follow_the_watches_every_tick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let config = RecorderConfig {
+        every: Duration::from_millis(50),
+        flush_ticks: 1,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let feed = node.feed();
+    let sources = sources(move || vec![feed.clone()]);
+    let handle = recorder::spawn(config, recorder::channel(), sources).expect("the thread");
+    let mut latest = handle.latest();
+
+    let stopped = until(&mut latest, "a row of the stopped node", |row| !row.up).await;
+    assert_eq!(
+        (stopped.height, stopped.cpu_secs, stopped.rss),
+        (None, 0.0, 0)
+    );
+    assert!(latest.borrow().get(ZEAL).is_some(), "Zeal has a row");
+    assert!(
+        latest.borrow().get(recorder::MACHINE).is_some(),
+        "the computer has a row"
+    );
+
+    // A run: its sample, statistics, header, metrics and requests reach the next row.
+    let spawned = now();
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, spawned + 5, 5.0, 1_000, GIB));
+    node.stats.send_replace(Some(stats(100, 8)));
+    node.details.send_replace(Some(details(150)));
+    node.metrics
+        .send_replace(Some(metrics(spawned + 5, 7_000.0, 9_000.0)));
+    node.requests.store(12, Ordering::Relaxed);
+    // The thread may tick between two of those sends: the row that has them all.
+    let row = until(&mut latest, "the run's first row", |row| {
+        row.cpu_secs == 5.0
+            && row.height == Some(100)
+            && row.headers == Some(150)
+            && row.net_in.is_some()
+            && row.zeal_requests == 12
+    })
+    .await;
+    assert!(row.up);
+    assert_eq!(row.height, Some(100));
+    assert_eq!(row.estimated_height, Some(110));
+    assert_eq!(row.headers, Some(150));
+    assert_eq!(row.peers, Some(8));
+    assert_eq!((row.read, row.written), (1_000, 2_000));
+    assert_eq!((row.rss, row.fds, row.threads), (GIB, Some(300), Some(40)));
+    assert_eq!((row.net_in, row.net_out), (Some(7_000), Some(9_000)));
+    assert_eq!(row.zeal_requests, 12);
+
+    // The next values follow at the next ticks.
+    node.sample(sample(1, spawned, spawned + 10, 7.5, 3_000, 2 * GIB));
+    node.stats.send_replace(Some(stats(120, 9)));
+    let row = until(&mut latest, "the run's next row", |row| {
+        row.height == Some(120) && row.cpu_secs == 7.5
+    })
+    .await;
+    assert_eq!((row.read, row.rss), (3_000, 2 * GIB));
+
+    // Every tick takes a row, and each is appended to the 10 s file.
+    let stored = || -> Vec<Row> {
+        store::tier_files(&node.files.dir, Tier::TenSeconds)
+            .expect("the history folder lists")
+            .iter()
+            .flat_map(|file| store::read_rows(file).expect("the rows read"))
+            .collect()
+    };
+    let rows = stored();
+    assert!(rows.iter().any(|row| row.height == Some(100)), "{rows:?}");
+    assert!(rows.iter().any(|row| row.height == Some(120)), "{rows:?}");
+    let count = rows.len();
+    within_limit(LIMIT, "three more rows", async {
+        while stored().len() < count + 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+
+    // The exit's flush answers, closes Zeal's run and stops the thread.
+    assert!(handle.flush().await, "the flush is answered");
+    let zeal_runs = runs(&SeriesFiles::zeal(&paths));
+    assert_eq!(zeal_runs.len(), 1, "{zeal_runs:?}");
+    assert!(zeal_runs[0].exact);
+    // The node still runs: its run stays open for the next start to close.
+    let rows = stored().len();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(stored().len(), rows, "no row after the flush");
+    // A second shutdown, which ran beside the first, flushes again: the thread has ended,
+    // and the flush is done.
+    assert!(handle.flush().await, "a second flush finds the first done");
+}
+
+/// A Recorder whose thread ended without its flush (a panic, a bug) has written nothing at
+/// exit: its flush says so, and the exit path warns that history may be lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_that_ended_without_its_flush_did_not_flush() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = recorder::spawn(
+        RecorderConfig::new(Paths::under(dir.path())),
+        recorder::channel(),
+        sources(|| panic!("a bug in the node list, to end the Recorder's thread")),
+    )
+    .expect("the thread");
+    let mut latest = handle.latest();
+    within_limit(LIMIT, "the thread's end", async {
+        while latest.changed().await.is_ok() {}
+    })
+    .await;
+    assert!(!handle.flush().await, "no flush was done");
+}
+
+#[test]
+fn lifetime_counters_never_fall_across_runs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+
+    // Run 1: three samples, its metrics and requests.
+    node.probe.send_replace(Some(probe(1, T0)));
+    for i in 1..=3u32 {
+        let secs = u64::from(i) * 10;
+        node.sample(sample(
+            1,
+            T0,
+            T0 + secs,
+            10.0 * f64::from(i),
+            100 * secs,
+            GIB,
+        ));
+        node.metrics
+            .send_replace(Some(metrics(T0 + secs, 1_000.0 * f64::from(i), 500.0)));
+        node.requests.store(u64::from(i) * 5, Ordering::Relaxed);
+        tick(&mut recorder, &mut rows);
+    }
+    // The hub's final reading closes it, exactly, while the supervisor still holds it.
+    tx.send(closed(
+        1,
+        T0,
+        sample(1, T0, T0 + 35, 35.0, 3_500, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    let closing = tick(&mut recorder, &mut rows);
+    assert_eq!(closing.cpu_secs, 35.0);
+    assert!(closing.up);
+    // A late duplicate of the close changes nothing.
+    tx.send(closed(
+        1,
+        T0,
+        sample(1, T0, T0 + 40, 99.0, 9_900, GIB),
+        false,
+    ))
+    .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(T0 + 36, ExitClass::Clean, 0));
+    node.stop();
+    let stopped = tick(&mut recorder, &mut rows);
+    assert_eq!(stopped.cpu_secs, 35.0);
+    assert!(!stopped.up);
+    assert_eq!(stopped.rss, 0);
+    let lines = runs(&node.files);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        (
+            lines[0].cpu,
+            lines[0].read,
+            lines[0].class,
+            lines[0].code,
+            lines[0].exact
+        ),
+        (35.0, 3_500, Some(ExitClass::Clean), Some(0), true)
+    );
+
+    // Run 2 counts from 0 on top of run 1.
+    let spawned = T0 + 55;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    node.sample(sample(2, spawned, spawned + 5, 4.0, 10, GIB));
+    let second = tick(&mut recorder, &mut rows);
+    assert_eq!(second.cpu_secs, 39.0);
+    node.sample(sample(2, spawned, spawned + 15, 8.0, 20, GIB));
+    tick(&mut recorder, &mut rows);
+
+    // Run 2 ends and run 3 starts between two ticks. The hub sent run 2's close before run
+    // 3's first sample; the recorder borrows run 3's sample before it reads its channel.
+    tx.send(closed(
+        2,
+        spawned,
+        sample(2, spawned, spawned + 20, 9.0, 25, GIB),
+        false,
+    ))
+    .expect("the recorder's channel");
+    let third = spawned + 21;
+    node.probe.send_replace(Some(probe(3, third)));
+    node.sample(sample(3, third, third + 1, 1.0, 1, GIB));
+    let switched = tick(&mut recorder, &mut rows);
+    assert_eq!(switched.cpu_secs, 35.0 + 9.0 + 1.0);
+    // A run no sample of reached the recorder still counts, once its close comes.
+    node.stop();
+    tx.send(closed(
+        3,
+        third,
+        sample(3, third, third + 2, 2.0, 2, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    tx.send(closed(
+        4,
+        third + 5,
+        sample(4, third + 5, third + 6, 0.5, 0, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    let last = tick(&mut recorder, &mut rows);
+    assert_eq!(last.cpu_secs, 35.0 + 9.0 + 2.0 + 0.5);
+    assert_eq!(
+        last.net_in,
+        Some(3_000),
+        "run 1's network counters stay counted"
+    );
+    assert_eq!(last.zeal_requests, 15);
+    let lines = runs(&node.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.cpu, line.exact))
+            .collect::<Vec<_>>(),
+        [(35.0, true), (9.0, false), (2.0, true), (0.5, true)]
+    );
+}
+
+/// While `runs.jsonl` cannot be written (a full disk, or a file another program holds for a
+/// moment on Windows), a run that closes still joins the base: the rows never fall, the next
+/// run counts on top of it, and each line is written once the file can be.
+#[test]
+fn runs_count_while_their_lines_cannot_be_written() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let mut rows: Vec<Row> = Vec::new();
+    let close = |run: u64, spawned: u64, cpu: f64| {
+        closed(
+            run,
+            spawned,
+            sample(run, spawned, spawned + 30, cpu, 100, GIB),
+            true,
+        )
+    };
+
+    // The history opens, then a folder takes the name of its `runs.jsonl`.
+    tick(&mut recorder, &mut rows);
+    fs::create_dir(&node.files.runs_jsonl).expect("a folder in its place");
+
+    // Run 1 uses 1,000 CPU-seconds and stops.
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 900.0, 100, GIB));
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 900.0);
+    tx.send(close(1, T0, 1_000.0))
+        .expect("the recorder's channel");
+    node.stop();
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_000.0);
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_000.0);
+
+    // Run 2 counts on top of it, and closes too.
+    let spawned = T0 + 60;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    node.sample(sample(2, spawned, spawned + 5, 5.0, 10, GIB));
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_005.0);
+    tx.send(close(2, spawned, 7.0))
+        .expect("the recorder's channel");
+    node.stop();
+    assert_eq!(tick(&mut recorder, &mut rows).cpu_secs, 1_007.0);
+
+    // Once the file can be written, each line goes in once.
+    fs::remove_dir(&node.files.runs_jsonl).expect("the folder goes");
+    tick(&mut recorder, &mut rows);
+    tick(&mut recorder, &mut rows);
+    assert_eq!(
+        runs(&node.files)
+            .iter()
+            .map(|line| (line.started, line.cpu))
+            .collect::<Vec<_>>(),
+        [(T0, 1_000.0), (spawned, 7.0)]
+    );
+}
+
+#[test]
+fn mx_is_the_highest_five_second_sample() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 5, 1.0, 0, GIB));
+    zeal.send_replace(Some(sample(0, T0, T0 + 5, 1.0, 0, 100)));
+
+    // The hub read 3 GiB at the 5 s tick between two rows; the row borrows the 1 GiB after it.
+    let memory = |whose: Whose, bytes: u64| MemoryReading {
+        whose,
+        run: 1,
+        bytes,
+    };
+    let node_id = || Whose::Node(NodeId::new(NODE).expect("an id"));
+    tx.send(RecMsg::Memory(vec![
+        memory(node_id(), 3 * GIB),
+        memory(Whose::Zeal, 300),
+    ]))
+    .expect("the recorder's channel");
+    tx.send(RecMsg::Memory(vec![
+        memory(node_id(), GIB),
+        memory(Whose::Zeal, 100),
+    ]))
+    .expect("the recorder's channel");
+    recorder.tick_at(at(T0 + 10));
+    let row = node_row(&recorder).now;
+    assert_eq!((row.rss, row.rss_max), (GIB, 3 * GIB));
+    let zeal_row = recorder
+        .latest()
+        .borrow()
+        .get(ZEAL)
+        .expect("Zeal's row")
+        .now;
+    assert_eq!((zeal_row.rss, zeal_row.rss_max), (100, 300));
+
+    // The next row starts again: its highest is what came since.
+    tx.send(RecMsg::Memory(vec![memory(node_id(), GIB)]))
+        .expect("the recorder's channel");
+    recorder.tick_at(at(T0 + 20));
+    assert_eq!(node_row(&recorder).now.rss_max, GIB);
+    recorder.finish(at(T0 + 30));
+    // The minute's row keeps the highest of its rows.
+    let minute = store::read_rows(&node.files.dir.join(Tier::Minute.file_name(T0)))
+        .expect("the minute's rows");
+    assert_eq!(minute.last().map(|row| row.rss_max), Some(3 * GIB));
+}
+
+/// The hub's side: its readings' memory goes to the recorder from each read, so `mx` sees
+/// every 5 s sample, not only those the recorder borrows every 10 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mx_takes_every_sample_the_hub_reads() {
+    let reader = Arc::new(FakeReader::new(
+        |n, _run| if n == 1 { 3 * GIB } else { GIB },
+    ));
+    let (tx, rx) = recorder::channel();
+    let hub = resources::spawn_hub(reader.clone(), Duration::from_millis(30), Some(tx));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    node.probe.send_replace(Some(probe(1, now())));
+    let (mut samples, ended) = hub.track(watch::channel(spec()).1, node.probe.subscribe(), None);
+    let mut feed = node.feed();
+    feed.resources = samples.clone();
+    feed.ended = ended;
+    let sources = Sources {
+        zeal: hub.zeal(),
+        ..sources(move || vec![feed.clone()])
+    };
+    let mut recorder = Recorder::new(RecorderConfig::new(paths), rx, sources);
+
+    // Reads 0, 1 and 2 of the node: 1 GiB, 3 GiB, then 1 GiB from then on.
+    within_limit(LIMIT, "the node's third reading", async {
+        samples
+            .wait_for(|sample| sample.as_ref().is_some_and(|sample| sample.cpu_secs >= 2.0))
+            .await
+            .expect("the hub runs")
+    })
+    .await;
+    recorder.tick_at(SystemTime::now());
+    let row = node_row(&recorder).now;
+    assert_eq!((row.rss, row.rss_max), (GIB, 3 * GIB));
+}
+
+/// The node's run closes in `messages`, in order: each close's run, `exact`, and the run of
+/// its totals.
+fn closes(messages: &[RecMsg]) -> Vec<(u64, bool, Option<u64>)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            RecMsg::RunClosed {
+                node,
+                run,
+                totals,
+                exact,
+                ..
+            } => {
+                assert_eq!(node.as_str(), NODE);
+                Some((*run, *exact, totals.as_ref().map(|totals| totals.run)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `message` holds a memory reading of the node's run `run`.
+fn node_memory(message: &RecMsg, run: u64) -> bool {
+    match message {
+        RecMsg::Memory(readings) => readings.iter().any(|reading| {
+            matches!(&reading.whose, Whose::Node(id) if id.as_str() == NODE) && reading.run == run
+        }),
+        _ => false,
+    }
+}
+
+/// Asserts that run `run`'s close comes in `messages` before every memory reading of the run
+/// after it, of which there is one at least.
+fn closed_before_the_next_runs_readings(messages: &[RecMsg], run: u64) {
+    let close = messages
+        .iter()
+        .position(
+            |message| matches!(message, RecMsg::RunClosed { run: closed, .. } if *closed == run),
+        )
+        .unwrap_or_else(|| panic!("run {run}'s close"));
+    let first_of_next = messages
+        .iter()
+        .position(|message| node_memory(message, run + 1))
+        .unwrap_or_else(|| panic!("run {}'s memory", run + 1));
+    assert!(
+        close < first_of_next,
+        "run {run} closed at {close}, run {} read at {first_of_next}",
+        run + 1
+    );
+}
+
+/// Waits until `samples` hold a sample of run `run`, or `None` for no run.
+async fn run_shows(samples: &watch::Receiver<Option<NodeResources>>, run: Option<u64>) {
+    let mut samples = samples.clone();
+    within_limit(LIMIT, &format!("run {run:?} in the samples"), async {
+        samples
+            .wait_for(|sample| sample.as_ref().map(|sample| sample.run) == run)
+            .await
+            .expect("the hub runs");
+    })
+    .await;
+}
+
+/// Takes the messages from `rx` into `messages` until one holds a memory reading of run `run`.
+async fn until_memory_of(rx: &mpsc::Receiver<RecMsg>, messages: &mut Vec<RecMsg>, run: u64) {
+    within_limit(LIMIT, &format!("a memory reading of run {run}"), async {
+        loop {
+            messages.extend(rx.try_iter());
+            if messages.iter().any(|message| node_memory(message, run)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_is_closed_once_and_before_the_next_runs_readings() {
+    let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
+    let (tx, rx) = recorder::channel();
+    let hub = resources::spawn_hub(reader, Duration::from_millis(30), Some(tx));
+    let (finals, requests) = resources::FinalReadings::channel();
+    let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
+    let (samples, _) = hub.track(watch::channel(spec()).1, probe_rx, Some(requests));
+    run_shows(&samples, Some(1)).await;
+
+    // Run 1 exits: its final reading closes it, exactly, before the answer.
+    assert!(
+        finals.read(1, None, LIMIT).await,
+        "the final reading is taken"
+    );
+    let mut messages: Vec<RecMsg> = rx.try_iter().collect();
+    assert_eq!(closes(&messages), [(1, true, Some(1))]);
+
+    // Run 2 starts: when its first sample shows, run 1's close is already in the channel, and
+    // ahead of every memory reading of run 2.
+    probe_tx.send_replace(Some(probe(2, now())));
+    run_shows(&samples, Some(2)).await;
+    until_memory_of(&rx, &mut messages, 2).await;
+    closed_before_the_next_runs_readings(&messages, 1);
+
+    // Run 2 ends without a final reading: closed once, not exactly, with its last sample.
+    probe_tx.send_replace(None);
+    run_shows(&samples, None).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    messages.extend(rx.try_iter());
+    assert_eq!(closes(&messages), [(1, true, Some(1)), (2, false, Some(2))]);
+
+    // The node's probe closes: nothing is left to close, and nothing closes twice.
+    drop(probe_tx);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    messages.extend(rx.try_iter());
+    assert_eq!(closes(&messages).len(), 2, "each run closes once");
+}
+
+/// The probe names run 2 straight after run 1, with no final reading of run 1 (macOS and
+/// Windows take none, and on Linux it can fail or time out): the hub closes run 1, not
+/// exactly, before it reads run 2. Otherwise the Recorder would close run 1 itself on run 2's
+/// sample and drop the hub's close as late.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_replaced_without_a_final_reading_closes_before_the_next_runs_readings() {
+    let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
+    let (tx, rx) = recorder::channel();
+    let hub = resources::spawn_hub(reader, Duration::from_millis(30), Some(tx));
+    let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
+    let samples = hub.track(watch::channel(spec()).1, probe_rx, None).0;
+    run_shows(&samples, Some(1)).await;
+    let mut messages: Vec<RecMsg> = rx.try_iter().collect();
+    assert_eq!(closes(&messages), []);
+
+    probe_tx.send_replace(Some(probe(2, now())));
+    run_shows(&samples, Some(2)).await;
+    until_memory_of(&rx, &mut messages, 2).await;
+    assert_eq!(closes(&messages), [(1, false, Some(1))]);
+    closed_before_the_next_runs_readings(&messages, 1);
+}
+
+/// Run 1 exits and run 2 starts, and run 2 exits too before the hub followed its probe: the
+/// final reading of run 2 comes while the hub still follows run 1. The hub closes run 1, not
+/// exactly, before it reads run 2, then closes run 2 exactly.
+///
+/// One thread, so the hub runs only when the test waits: it takes the request before it sees
+/// the probe change, as it does when both are pending (it looks at the requests first).
+#[tokio::test(flavor = "current_thread")]
+async fn a_final_reading_of_a_run_not_followed_yet_closes_the_run_before_it_first() {
+    let reader = Arc::new(FakeReader::new(|_n, run| run * GIB));
+    let (tx, rx) = recorder::channel();
+    let hub = resources::spawn_hub(reader, Duration::from_millis(30), Some(tx));
+    let (finals, requests) = resources::FinalReadings::channel();
+    let (probe_tx, probe_rx) = watch::channel(Some(probe(1, now())));
+    let (samples, _) = hub.track(watch::channel(spec()).1, probe_rx, Some(requests));
+    run_shows(&samples, Some(1)).await;
+    let mut messages: Vec<RecMsg> = rx.try_iter().collect();
+
+    probe_tx.send_replace(Some(probe(2, now())));
+    assert!(
+        finals.read(2, None, LIMIT).await,
+        "run 2's final reading is taken"
+    );
+    until_memory_of(&rx, &mut messages, 2).await;
+    assert_eq!(closes(&messages), [(1, false, Some(1)), (2, true, Some(2))]);
+    closed_before_the_next_runs_readings(&messages, 1);
+}
+
+/// The Recorder takes its channel after it borrows the watches. Here the hub acts inside the
+/// tick, between the start of the tick and the borrow (the node list is read there): it sends
+/// run 1's exact close and publishes run 2's first sample. The borrow sees run 2, and the
+/// close is in the channel when the tick takes it, so run 1 closes exactly. A tick that took
+/// its channel first would close run 1 on run 2's sample, not exactly, and drop the hub's close
+/// as late.
+#[test]
+fn a_close_sent_before_the_borrow_reaches_the_same_tick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = Arc::new(FakeNode::new(&paths));
+    let (tx, rx) = recorder::channel();
+    // Set before the tick in which the hub acts.
+    let switch = Arc::new(AtomicBool::new(false));
+    let nodes = {
+        let (node, tx, switch) = (Arc::clone(&node), tx.clone(), Arc::clone(&switch));
+        move || {
+            if switch.swap(false, Ordering::SeqCst) {
+                tx.send(closed(1, T0, sample(1, T0, T0 + 15, 15.0, 150, GIB), true))
+                    .expect("the recorder's channel");
+                node.probe.send_replace(Some(probe(2, T0 + 16)));
+                node.sample(sample(2, T0 + 16, T0 + 17, 1.0, 10, GIB));
+            }
+            vec![node.feed()]
+        }
+    };
+    let sources = sources(nodes);
+    let config = RecorderConfig {
+        flush_ticks: 1,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let mut recorder = Recorder::new(config, rx, sources);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 10.0, 100, GIB));
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 10.0);
+
+    switch.store(true, Ordering::SeqCst);
+    recorder.tick_at(at(T0 + 20));
+    assert!(!switch.load(Ordering::SeqCst), "the hub acted in the tick");
+    assert_eq!(node_row(&recorder).now.cpu_secs, 15.0 + 1.0);
+    let lines = runs(&node.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.started, line.cpu, line.exact))
+            .collect::<Vec<_>>(),
+        [(T0, 15.0, true)]
+    );
+}
+
+/// M3 review: a node removed with its data kept and added again within one tick's interval
+/// left its old runtime's close of the run that was live in the channel. The tick that
+/// followed the new runtime closed that run with what it saw, and the close drained after it,
+/// which found no run open and no run closed under the new runtime's numbering, counted and
+/// closed the run a second time: `node.json`'s base had its counters twice, and `runs.jsonl`
+/// two lines for it. The run now closes once, with the close's own totals.
+#[test]
+fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    // One folder, two runtimes: the second is the node added again.
+    let old = Arc::new(FakeNode::new(&paths));
+    let new = Arc::new(FakeNode::new(&paths));
+    let (tx, rx) = recorder::channel();
+    let added_again = Arc::new(AtomicBool::new(false));
+    let nodes = {
+        let (old, new, added_again) =
+            (Arc::clone(&old), Arc::clone(&new), Arc::clone(&added_again));
+        move || {
+            if added_again.load(Ordering::SeqCst) {
+                vec![new.feed()]
+            } else {
+                vec![old.feed()]
+            }
+        }
+    };
+    let sources = sources(nodes);
+    let config = RecorderConfig {
+        flush_ticks: 1,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let mut recorder = Recorder::new(config, rx, sources);
+
+    // The old runtime's run 3, seen live.
+    old.probe.send_replace(Some(probe(3, T0)));
+    old.sample(sample(3, T0, T0 + 10, 10.0, 100, GIB));
+    old.requests.store(4, Ordering::Relaxed);
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 10.0);
+
+    // Removed with its data kept: the hub's final reading closes run 3, the supervisor
+    // publishes its exit and the run stops. Added again on the same folder before the tick.
+    tx.send(closed(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), true))
+        .expect("the recorder's channel");
+    old.status
+        .send_replace(exited(T0 + 16, ExitClass::Clean, 0));
+    old.stop();
+    added_again.store(true, Ordering::SeqCst);
+    recorder.tick_at(at(T0 + 20));
+    let row = node_row(&recorder).now;
+    assert_eq!(
+        row.cpu_secs, 15.0,
+        "run 3 counts once, with its close's totals"
+    );
+    assert_eq!((row.read, row.zeal_requests), (150, 4));
+    let lines = runs(&new.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.started, line.cpu, line.class, line.exact))
+            .collect::<Vec<_>>(),
+        [(T0, 15.0, Some(ExitClass::Clean), true)]
+    );
+
+    // The new runtime's run 1 counts on top, from its own numbering: a late copy of the old
+    // runtime's close of run 3, numbered above it, does not end it.
+    new.probe.send_replace(Some(probe(1, T0 + 25)));
+    new.sample(sample(1, T0 + 25, T0 + 30, 2.0, 20, GIB));
+    recorder.tick_at(at(T0 + 30));
+    tx.send(closed(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), false))
+        .expect("the recorder's channel");
+    new.sample(sample(1, T0 + 25, T0 + 40, 3.0, 30, GIB));
+    recorder.tick_at(at(T0 + 40));
+    let row = node_row(&recorder).now;
+    assert_eq!((row.cpu_secs, row.read), (18.0, 180));
+    assert!(row.up);
+    assert_eq!(runs(&new.files).len(), 1, "run 1 is still open");
+
+    // Run 1 ends: the base holds run 3 once and run 1.
+    tx.send(closed(
+        1,
+        T0 + 25,
+        sample(1, T0 + 25, T0 + 45, 4.0, 40, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    new.status
+        .send_replace(exited(T0 + 46, ExitClass::Clean, 0));
+    new.stop();
+    recorder.tick_at(at(T0 + 50));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 19.0);
+    assert_eq!(
+        runs(&new.files)
+            .iter()
+            .map(|line| (line.started, line.cpu))
+            .collect::<Vec<_>>(),
+        [(T0, 15.0), (T0 + 25, 4.0)]
+    );
+}
+
+/// M3 review: the supervisor withdrew a run's probe before it published the run's exit, with
+/// a pid file to delete in between. A tick that fell in that window found the probe gone, the
+/// hub's close come and the previous run's exit, closed the run at once, and wrote its
+/// `runs.jsonl` line for good with no class or code. The supervisor now publishes the exit
+/// first; and a run whose close came waits for its exit, at most `CLOSE_AFTER` ticks.
+#[test]
+fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+
+    // Run 1 ended clean; run 2 runs.
+    node.status
+        .send_replace(exited(T0 - 100, ExitClass::Clean, 0));
+    node.probe.send_replace(Some(probe(2, T0)));
+    node.sample(sample(2, T0, T0 + 10, 10.0, 100, GIB));
+    recorder.tick_at(at(T0 + 10));
+
+    // Run 2 crashes. The hub's final reading closed it and its probe is gone, but the status
+    // still holds run 1's exit.
+    tx.send(closed(2, T0, sample(2, T0, T0 + 12, 12.0, 120, GIB), true))
+        .expect("the recorder's channel");
+    node.stop();
+    recorder.tick_at(at(T0 + 20));
+    assert!(
+        runs(&node.files).is_empty(),
+        "closed without its exit: {:?}",
+        runs(&node.files)
+    );
+    assert_eq!(node_row(&recorder).now.cpu_secs, 12.0);
+
+    // Its exit lands: the run closes with it, its counters once.
+    node.status
+        .send_replace(exited(T0 + 13, ExitClass::Crash, 101));
+    recorder.tick_at(at(T0 + 30));
+    let lines = runs(&node.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.cpu, line.class, line.code, line.exact))
+            .collect::<Vec<_>>(),
+        [(12.0, Some(ExitClass::Crash), Some(101), true)]
+    );
+    assert_eq!(node_row(&recorder).now.cpu_secs, 12.0);
+
+    // An exit that never comes holds a run at most CLOSE_AFTER ticks.
+    node.probe.send_replace(Some(probe(3, T0 + 40)));
+    node.sample(sample(3, T0 + 40, T0 + 45, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 50));
+    tx.send(closed(
+        3,
+        T0 + 40,
+        sample(3, T0 + 40, T0 + 52, 2.0, 20, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    node.stop();
+    let mut t = T0 + 50;
+    for _ in 1..recorder::CLOSE_AFTER {
+        t += 10;
+        recorder.tick_at(at(t));
+        assert_eq!(runs(&node.files).len(), 1);
+    }
+    recorder.tick_at(at(t + 10));
+    let lines = runs(&node.files);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.cpu, line.class, line.exact))
+            .collect::<Vec<_>>(),
+        [(12.0, Some(ExitClass::Crash), true), (2.0, None, true)]
+    );
+    assert_eq!(node_row(&recorder).now.cpu_secs, 14.0);
+}
+
+#[test]
+fn latest_holds_the_rows_from_one_and_ten_minutes_and_a_day_ago() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    // A day and an hour of rows every 10 s, from an earlier session of Zeal.
+    let (mut stored, _) =
+        SeriesStore::open(node.files.clone(), T0).expect("the node's history opens");
+    let mut row = Row {
+        height: Some(1),
+        ..Row::default()
+    };
+    for t in (T0 - 25 * 3_600..T0).step_by(10) {
+        row.t = t;
+        stored.append(&row);
+    }
+    stored.close().expect("the rows are written");
+
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0));
+    let recent = node_row(&recorder);
+    assert_eq!(recent.now.t, T0);
+    assert_eq!(recent.min1.map(|row| row.t), Some(T0 - 60));
+    assert_eq!(recent.min10.map(|row| row.t), Some(T0 - 600));
+    let day = recent.day.expect("a row from a day ago").t;
+    assert!(
+        (T0 - 86_400 - 600 < day) && (day <= T0 - 86_400),
+        "{day} is {} s before a day ago",
+        T0 - 86_400 - day
+    );
+    // Zeal's series starts now: nothing before.
+    let zeal = *recorder.latest().borrow().get(ZEAL).expect("Zeal's row");
+    assert_eq!((zeal.min1, zeal.min10, zeal.day), (None, None, None));
+
+    // A minute later the rows of this session are the ones from a minute ago.
+    for i in 1..=6 {
+        recorder.tick_at(at(T0 + 10 * i));
+    }
+    let recent = node_row(&recorder);
+    assert_eq!(recent.min1.map(|row| row.t), Some(T0));
+    assert_eq!(recent.min10.map(|row| row.t), Some(T0 + 60 - 600));
+    let zeal = *recorder.latest().borrow().get(ZEAL).expect("Zeal's row");
+    assert_eq!(zeal.min1.map(|row| row.t), Some(T0));
+
+    // The clock steps back an hour. The rows from before the step now have later times than
+    // those after it, and none is taken: the stored row a minute before the third tick by its
+    // time was taken about an hour before it, and a rate over it would be some 60 times too
+    // high.
+    let stepped = T0 + 70 - 3_600;
+    for i in 0..3 {
+        recorder.tick_at(at(stepped + 10 * i));
+    }
+    let recent = node_row(&recorder);
+    assert_eq!((recent.min1, recent.min10, recent.day), (None, None, None));
+    let zeal = *recorder.latest().borrow().get(ZEAL).expect("Zeal's row");
+    assert_eq!((zeal.min1, zeal.min10, zeal.day), (None, None, None));
+
+    // A minute after the step, the rows taken since are the ones from a minute ago.
+    for i in 3..=6 {
+        recorder.tick_at(at(stepped + 10 * i));
+    }
+    let recent = node_row(&recorder);
+    assert_eq!(recent.min1.map(|row| row.t), Some(stepped));
+    assert_eq!((recent.min10, recent.day), (None, None));
+}
+
+/// `t` as a chart's x.
+fn x_of(t: u64) -> f64 {
+    // Unix seconds are below 2^53, so the f64 is exact.
+    t as f64
+}
+
+/// A live row at `t` with `cpu` CPU-seconds, its other counters 0.
+fn live_row(t: u64, cpu: f64) -> Row {
+    Row {
+        t,
+        up: true,
+        cpu_secs: cpu,
+        rss: GIB,
+        rss_max: GIB,
+        ..Row::default()
+    }
+}
+
+/// A run at `cores` CPUs as `tier` stores it: `n` rows a step apart, the last a step before
+/// `end`.
+fn steady(tier: Tier, end: u64, n: u64, cores: f64) -> Vec<Row> {
+    let step = tier.step_secs();
+    (1..=n)
+        .rev()
+        .map(|back| {
+            let secs = u32::try_from(step * (n - back)).expect("a test's run is short");
+            live_row(end - step * back, cores * f64::from(secs))
+        })
+        .collect()
+}
+
+/// Appends `rows` to `tier`'s files in `dir`, one JSON line each, as the store writes them.
+fn store_rows(dir: &Path, tier: Tier, rows: &[Row]) {
+    use std::io::Write;
+    let mut files: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    for row in rows {
+        let lines = files.entry(tier.file_name(row.t)).or_default();
+        serde_json::to_writer(&mut *lines, row).expect("a row serializes");
+        lines.push(b'\n');
+    }
+    fs::create_dir_all(dir).expect("the history folder");
+    for (name, lines) in files {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(name))
+            .and_then(|mut file| file.write_all(&lines))
+            .expect("the rows are stored");
+    }
+}
+
+/// Every value of `series` is `rate`, and it has some.
+fn assert_rate(series: &history::Series, rate: f64, what: &str) {
+    let values: Vec<f64> = series.points.iter().filter_map(|&(_, y)| y).collect();
+    assert!(!values.is_empty(), "{what}: no value");
+    for y in values {
+        assert!((y - rate).abs() <= 1e-9 * rate, "{what}: {y} is not {rate}");
+    }
+}
+
+/// The node's series of `kind` over `span` that `recorder` serves.
+fn node_series(
+    recorder: &Recorder,
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+) -> history::Series {
+    let mut found = recorder
+        .series(&[NODE.to_owned()], kind, span, since)
+        .series;
+    assert_eq!(found.len(), 1, "{kind:?} {span:?}: {found:?}");
+    found.remove(0)
+}
+
+/// H1 and H6 read the 6 h ring, D1 and D7 the 1-minute tier, D30 and All the 10-minute tier,
+/// each with its rows not written yet. Each tier here holds a run at its own pace, so the
+/// rate tells which a span read. A span reaches back its length from the last tick.
+#[test]
+fn each_span_reads_its_ring_or_tier() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    // 2 h of 10 s rows at 1 core, 2 days of minute rows at 2, 40 days of 10-minute rows at 3.
+    let history = &node.files.dir;
+    let ten_seconds = steady(Tier::TenSeconds, T0, 720, 1.0);
+    store_rows(history, Tier::TenSeconds, &ten_seconds);
+    store_rows(
+        history,
+        Tier::Minute,
+        &steady(Tier::Minute, T0, 2 * 1_440, 2.0),
+    );
+    store_rows(
+        history,
+        Tier::TenMinutes,
+        &steady(Tier::TenMinutes, T0, 40 * 144, 3.0),
+    );
+
+    // The first tick fills the ring from the 10 s files. They go then, so H1 and H6 can only
+    // read the ring.
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0));
+    for file in store::tier_files(history, Tier::TenSeconds).expect("the history lists") {
+        fs::remove_file(file).expect("a 10 s file goes");
+    }
+
+    for (span, rate) in [
+        (Span::H1, 1.0),
+        (Span::H6, 1.0),
+        (Span::D1, 2.0),
+        (Span::D7, 2.0),
+        (Span::D30, 3.0),
+        (Span::All, 3.0),
+    ] {
+        let series = node_series(&recorder, SeriesKind::CpuCores, span, None);
+        assert_eq!(
+            (
+                series.node.as_str(),
+                series.name.as_str(),
+                series.x_is_height
+            ),
+            (NODE, NAME, false),
+            "{span:?}"
+        );
+        assert!(series.points.len() <= MAX_POINTS, "{span:?}");
+        assert_rate(&series, rate, &format!("{span:?}"));
+        // The newest point is the tick's row, of the stopped node, so a gap. Only the ring
+        // and the open rows of the coarse tiers hold it: no file does.
+        assert_eq!(series.points.last(), Some(&(x_of(T0), None)), "{span:?}");
+        let first = series.points[0].0;
+        if let Some(secs) = span.secs() {
+            assert!(first > x_of(T0 - secs), "{span:?} starts at {first}");
+        }
+        // The spans the stored rows cover reach back their length.
+        let reach = match span {
+            Span::H1 => Some(3_600),
+            Span::D1 => Some(86_400),
+            Span::D30 => Some(30 * 86_400),
+            _ => None,
+        };
+        if let Some(secs) = reach {
+            assert!(
+                first <= x_of(T0 - secs * 99 / 100),
+                "{span:?} starts at {first}"
+            );
+        }
+    }
+    // H6 holds the whole ring.
+    let six_hours = node_series(&recorder, SeriesKind::CpuCores, Span::H6, None);
+    assert_eq!(six_hours.points[0].0, x_of(ten_seconds[0].t));
+}
+
+/// How far [`stepped_back`]'s clock steps back.
+const STEP_BACK: u64 = 3_605;
+
+/// A recorder whose node ran at 1 core for 2 h, a block a tick, after which the clock stepped
+/// back an hour and 5 s, and 30 more ticks: the newest row is at the returned time, and the
+/// rows from before the step reach an hour past it.
+fn stepped_back(root: &Path, node: &FakeNode) -> (Recorder, u64) {
+    let (mut recorder, _tx, _zeal) = recorder(root, node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    let ticks = (1..=720u32)
+        .map(|i| T0 + 10 * u64::from(i))
+        .chain((1..=30u64).map(|j| T0 + 7_200 - STEP_BACK + 10 * j));
+    let mut newest = T0;
+    for (i, t) in (1u32..).zip(ticks) {
+        node.sample(sample(1, T0, t, 10.0 * f64::from(i), 0, GIB));
+        node.stats.send_replace(Some(stats(100 + u64::from(i), 8)));
+        recorder.tick_at(at(t));
+        newest = t;
+    }
+    assert_eq!(recorder.latest().borrow().at, newest);
+    (recorder, newest)
+}
+
+/// Every point of `series` is at or before `newest`, and they go forward.
+fn assert_forward(series: &history::Series, newest: u64, what: &str) {
+    let xs: Vec<f64> = series.points.iter().map(|&(x, _)| x).collect();
+    assert!(!xs.is_empty(), "{what}: no point");
+    assert!(
+        xs.iter().all(|&x| x <= x_of(newest)),
+        "{what}: a point after the newest row at {newest}: {xs:?}"
+    );
+    assert!(
+        xs.windows(2).all(|pair| pair[0] <= pair[1]),
+        "{what}: the points go back: {xs:?}"
+    );
+}
+
+/// After the clock stepped back an hour, a chart over the last hour or day has no point after
+/// the newest row: the rows from before the step that the rows taken since reach again give
+/// none, the older ones keep theirs, and the step is a gap (bugs-deferred rows 13 and 18,
+/// "old points to the right of now").
+#[test]
+fn a_backward_clock_step_leaves_no_point_after_the_newest_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (recorder, newest) = stepped_back(dir.path(), &node);
+    let first_after_step = T0 + 7_200 - STEP_BACK + 10;
+
+    // The ring: the hour before the newest row, then the rows since the step.
+    let hour = node_series(&recorder, SeriesKind::CpuCores, Span::H1, None);
+    assert_forward(&hour, newest, "H1");
+    assert_rate(&hour, 1.0, "H1");
+    let gaps: Vec<f64> = hour
+        .points
+        .iter()
+        .filter(|(_, y)| y.is_none())
+        .map(|&(x, _)| x)
+        .collect();
+    assert_eq!(gaps, [x_of(first_after_step)]);
+    assert_eq!(
+        hour.points.first().map(|&(x, _)| x),
+        Some(x_of(newest - 3_600 + 5))
+    );
+
+    // The minute tier, from its file and its open minute: the minutes before the step, a gap
+    // at the first written after it, and those since.
+    let day = node_series(&recorder, SeriesKind::CpuCores, Span::D1, None);
+    assert_forward(&day, newest, "D1");
+    assert_rate(&day, 1.0, "D1");
+    assert_eq!(
+        day.points
+            .iter()
+            .rev()
+            .take(5)
+            .map(|&(x, _)| x)
+            .collect::<Vec<_>>(),
+        [3_895, 3_835, 3_775, 3_715, 3_655].map(|secs| x_of(T0 + secs))
+    );
+    assert_eq!(day.points[day.points.len() - 5].1, None);
+
+    // A value and a height too.
+    for kind in [SeriesKind::Memory, SeriesKind::Height] {
+        for span in [Span::H1, Span::D1] {
+            let series = node_series(&recorder, kind, span, None);
+            assert_forward(&series, newest, &format!("{kind:?} {span:?}"));
+        }
+    }
+}
+
+/// A chart refreshed with a `since` from before the clock stepped back gets the whole span, and
+/// the answer says to replace its points, rather than nothing until the clock passes `since`
+/// again (bugs-deferred row 18, "freeze until wall time catches up"). A `since` from after
+/// the step gets only the newer points.
+#[test]
+fn a_since_from_before_a_backward_step_gets_the_whole_span() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (recorder, newest) = stepped_back(dir.path(), &node);
+    let names = [NODE.to_owned()];
+    // The time of a chart's last answer before the step.
+    let before_step = T0 + 7_200;
+    for span in [Span::H1, Span::D1] {
+        let whole = recorder.series(&names, SeriesKind::CpuCores, span, None);
+        assert_eq!((whole.at, whole.since), (newest, None), "{span:?}");
+        let stale = recorder.series(&names, SeriesKind::CpuCores, span, Some(before_step));
+        assert_eq!((stale.at, stale.since), (newest, None), "{span:?}");
+        assert_eq!(stale.series, whole.series, "{span:?}");
+        assert_forward(&stale.series[0], newest, &format!("{span:?}"));
+
+        let since = newest - 60;
+        let newer = recorder.series(&names, SeriesKind::CpuCores, span, Some(since));
+        assert_eq!((newer.at, newer.since), (newest, Some(since)), "{span:?}");
+        let expected: Vec<(f64, Option<f64>)> = whole.series[0]
+            .points
+            .iter()
+            .copied()
+            .filter(|&(x, _)| x > x_of(since))
+            .collect();
+        assert!(!expected.is_empty(), "{span:?}");
+        assert_eq!(newer.series[0].points, expected, "{span:?}");
+
+        // Nothing is newer than the newest row.
+        let none = recorder.series(&names, SeriesKind::CpuCores, span, Some(newest));
+        assert_eq!(none.since, Some(newest), "{span:?}");
+        assert_eq!(none.series[0].points, [], "{span:?}");
+    }
+}
+
+/// A chart that refreshes with the answer's `at` as its `since` loses no row, even when it
+/// asked while a tick was being taken: that answer reaches to the tick before, whose rows are
+/// the newest stored, and the next has the tick's own. By height x is no time, so only `at`
+/// says where an answer ends, and the caller's clock, already past the tick, would skip it.
+#[test]
+fn a_refresh_from_the_answers_time_loses_no_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    // A block and 10 CPU-seconds a tick.
+    let tick = |recorder: &mut Recorder, i: u32| {
+        let t = T0 + 10 * u64::from(i);
+        node.sample(sample(1, T0, t, 10.0 * f64::from(i), 0, GIB));
+        node.stats.send_replace(Some(stats(100 + u64::from(i), 8)));
+        recorder.tick_at(at(t));
+    };
+    for i in 1..=10 {
+        tick(&mut recorder, i);
+    }
+    let names = [NODE.to_owned()];
+    let kind = SeriesKind::CpuByHeight;
+
+    // Asked as tick 11 starts: the Recorder takes the message after the tick's borrow, before
+    // its rows.
+    let (reply, mut answer) = oneshot::channel();
+    tx.send(RecMsg::Series(SeriesQuery {
+        names: names.to_vec(),
+        kind,
+        span: Span::H1,
+        since: None,
+        reply,
+    }))
+    .expect("the recorder listens");
+    tick(&mut recorder, 11);
+    let first = answer.try_recv().expect("answered within the tick");
+    assert_eq!((first.at, first.since), (T0 + 100, None));
+    let mut chart = first.series[0].points.clone();
+    assert_eq!(chart.last().map(|&(x, _)| x), Some(110.0));
+
+    // Refreshed with its time after the next tick: tick 11's row is there.
+    tick(&mut recorder, 12);
+    let next = recorder.series(&names, kind, Span::H1, Some(first.at));
+    assert_eq!((next.at, next.since), (T0 + 120, Some(first.at)));
+    chart.extend_from_slice(&next.series[0].points);
+    let whole = node_series(&recorder, kind, Span::H1, None);
+    assert_eq!(chart, whole.points);
+    assert_eq!(
+        chart.iter().map(|&(x, _)| x).collect::<Vec<_>>(),
+        (101..=112).map(f64::from).collect::<Vec<_>>()
+    );
+
+    // The time the first answer came, by a clock that had passed tick 11's, skips its row.
+    let skipped = node_series(&recorder, kind, Span::H1, Some(T0 + 110));
+    assert_eq!(skipped.points, [(112.0, Some(120.0))]);
+}
+
+/// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
+/// launcher's data, beside a node's from its own; a name with no series gets none. Asked
+/// through the handle, so the Recorder's thread answers between its ticks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn machine_and_zeal_series_come_from_their_folders() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    // The last hour of each, at a pace of its own.
+    let end = now();
+    for (files, cores) in [
+        (SeriesFiles::zeal(&paths), 0.25),
+        (SeriesFiles::machine(&paths), 3.5),
+        (node.files.clone(), 1.0),
+    ] {
+        store_rows(
+            &files.dir,
+            Tier::TenSeconds,
+            &steady(Tier::TenSeconds, end, 360, cores),
+        );
+    }
+    // The first tick, at once, is the only one.
+    let config = RecorderConfig {
+        every: Duration::from_secs(3_600),
+        ..RecorderConfig::new(paths.clone())
+    };
+    let feed = node.feed();
+    let sources = sources(move || vec![feed.clone()]);
+    let handle = recorder::spawn(config, recorder::channel(), sources).expect("the thread");
+    let mut latest = handle.latest();
+    within_limit(
+        LIMIT,
+        "the first tick",
+        latest.wait_for(|latest| latest.at > 0),
+    )
+    .await
+    .expect("the recorder publishes");
+
+    let names = [ZEAL, recorder::MACHINE, NODE, "zebrad-testnet"]
+        .map(String::from)
+        .to_vec();
+    let reply = within_limit(
+        LIMIT,
+        "the series",
+        handle.series(names, SeriesKind::CpuCores, Span::H1, None),
+    )
+    .await
+    .expect("the recorder answers");
+    assert_eq!(reply.at, latest.borrow().at);
+    let found = reply.series;
+    assert_eq!(
+        found
+            .iter()
+            .map(|series| (series.node.as_str(), series.name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (ZEAL, "Zeal"),
+            (recorder::MACHINE, "Whole computer"),
+            (NODE, NAME)
+        ]
+    );
+    for (series, cores) in found.iter().zip([0.25, 3.5, 1.0]) {
+        // The tick's own row ends each: Zeal's and the computer's watches are empty, so their
+        // counters stand still, and the node is stopped.
+        let stored = history::Series {
+            points: series.points[..series.points.len() - 1].to_vec(),
+            ..series.clone()
+        };
+        assert_rate(&stored, cores, &series.node);
+    }
+    assert!(handle.flush().await, "the flush is answered");
+}
+
+#[test]
+fn write_failures_are_logged_once_per_streak() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let (warnings, mut warned) = tokio::sync::mpsc::unbounded_channel();
+    let blocker = node.files.dir.join(Tier::TenSeconds.file_name(T0));
+    let mut t = T0;
+    let mut ticks = |recorder: &mut Recorder, n: usize| {
+        let subscriber = tracing_subscriber::registry().with(Lines {
+            target: "launcher_core",
+            level: Level::WARN,
+            tx: warnings.clone(),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..n {
+                recorder.tick_at(at(t));
+                t += 10;
+            }
+        });
+        std::iter::from_fn(|| warned.try_recv().ok())
+            .map(|line| line.message)
+            .collect::<Vec<String>>()
+    };
+    let failing_since = |recorder: &Recorder| recorder.latest().borrow().failing_since;
+
+    assert_eq!(ticks(&mut recorder, 1), Vec::<String>::new());
+    assert_eq!(failing_since(&recorder), None);
+
+    // The day's 10 s file cannot be written: a folder took its name.
+    fs::remove_file(&blocker).expect("the day's file was written");
+    fs::create_dir(&blocker).expect("a folder in its place");
+    let warned_now = ticks(&mut recorder, 4);
+    assert_eq!(warned_now.len(), 1, "{warned_now:?}");
+    assert!(
+        warned_now[0].contains("node zebrad-mainnet's history"),
+        "{warned_now:?}"
+    );
+    assert!(
+        warned_now[0].contains("later failures are not reported"),
+        "{warned_now:?}"
+    );
+    assert_eq!(failing_since(&recorder), Some(T0 + 10));
+
+    // A write that works ends the streak; the next failure is reported again.
+    fs::remove_dir(&blocker).expect("the folder goes");
+    assert_eq!(ticks(&mut recorder, 1), Vec::<String>::new());
+    assert_eq!(failing_since(&recorder), None);
+    fs::remove_file(&blocker).expect("the file was written again");
+    fs::create_dir(&blocker).expect("a folder in its place again");
+    let warned_again = ticks(&mut recorder, 3);
+    assert_eq!(warned_again.len(), 1, "{warned_again:?}");
+    assert!(failing_since(&recorder).is_some());
+}
+
+/// `len` bytes that do not compress, written and synced to `path`, whose folders are made.
+fn write_incompressible(path: &Path, offset: u64, len: usize) {
+    use std::io::{Seek, SeekFrom, Write};
+    fs::create_dir_all(path.parent().expect("a folder")).expect("the folders");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .expect("the file opens");
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ offset;
+    let data: Vec<u8> = (0..len)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.to_le_bytes()[0]
+        })
+        .collect();
+    file.seek(SeekFrom::Start(offset)).expect("seek");
+    file.write_all(&data).expect("write");
+    file.sync_all().expect("sync");
+}
+
+/// Each node's chain state is sized every [`SIZE_TICKS`] ticks (10 minutes), the first tick
+/// included, by the space its files take; the rows in between repeat the newest size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_data_size_is_measured_on_its_interval() {
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    // A sparse file: 64 MiB long, 64 KiB written. The size is what it takes.
+    let sst = node.state.join("v27").join("mainnet").join("000001.sst");
+    write_incompressible(&sst, MIB, 64 * 1024);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&sst)
+        .and_then(|file| file.set_len(64 * MIB))
+        .expect("64 MiB long");
+    let allocated = || {
+        firstrun::dir_size(&node.state, usize::MAX, Measure::Allocated)
+            .expect("the state reads")
+            .0
+    };
+    let first = allocated();
+    assert!(first < 2 * MIB, "{first}");
+
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let data = |recorder: &Recorder| node_row(recorder).now.data;
+    recorder.tick_at(at(T0));
+    assert_eq!(
+        data(&recorder),
+        None,
+        "no size before the first sizing ends"
+    );
+    assert!(recorder.wait_for_sizes(LIMIT), "the first sizing ends");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(data(&recorder), Some(first), "the space the state takes");
+
+    // The state grows: the rows keep the size until the next sizing, 10 minutes after the
+    // first, and the one after it takes the new size.
+    write_incompressible(
+        &node.state.join("v27").join("mainnet").join("000002.sst"),
+        0,
+        256 * 1024,
+    );
+    let grown = allocated();
+    assert!(grown >= first + 256 * 1024, "{grown}");
+    for tick in 3..=SIZE_TICKS + 1 {
+        recorder.tick_at(at(T0 + 10 * (tick - 1)));
+        assert_eq!(data(&recorder), Some(first), "tick {tick}");
+    }
+    assert!(recorder.wait_for_sizes(LIMIT), "the second sizing ends");
+    recorder.tick_at(at(T0 + 10 * (SIZE_TICKS + 1)));
+    assert_eq!(data(&recorder), Some(grown));
+
+    // The stored rows carry the sizes too.
+    let stored: Vec<Option<u64>> = store::tier_files(&node.files.dir, Tier::TenSeconds)
+        .expect("the history folder lists")
+        .iter()
+        .flat_map(|file| store::read_rows(file).expect("the rows read"))
+        .map(|row| row.data)
+        .collect();
+    let expected: Vec<Option<u64>> = std::iter::once(None)
+        .chain(std::iter::repeat_n(
+            Some(first),
+            usize::try_from(SIZE_TICKS).expect("small"),
+        ))
+        .chain(std::iter::once(Some(grown)))
+        .collect();
+    assert_eq!(stored, expected);
+}
+
+/// A sizing that stops at its entry limit gives a lower bound, which no row takes as the
+/// state's size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_data_size_is_not_recorded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    for name in ["000001.sst", "000002.sst", "000003.sst"] {
+        write_incompressible(&node.state.join(name), 0, 4096);
+    }
+    let feed = node.feed();
+    let sources = sources(move || vec![feed.clone()]);
+    let (_tx, rx) = recorder::channel();
+    let config = RecorderConfig {
+        size_limit: 2,
+        ..RecorderConfig::new(paths.clone())
+    };
+    let mut recorder = Recorder::new(config, rx, sources);
+    recorder.tick_at(at(T0));
+    assert!(recorder.wait_for_sizes(LIMIT), "the sizing ends");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.data, None);
+}
+
+/// A state folder that cannot be read (no permission, a network mount that dropped) has no
+/// size, which no row takes as 0; a missing one, as after Delete node data, is empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_chain_state_has_no_data_size() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    write_incompressible(&node.state.join("000001.sst"), 0, 4096);
+    fs::set_permissions(&node.state, fs::Permissions::from_mode(0o000)).expect("lock it");
+    let unlock = || {
+        fs::set_permissions(&node.state, fs::Permissions::from_mode(0o700)).expect("unlock");
+    };
+    if fs::read_dir(&node.state).is_ok() {
+        // Permissions do not bind this user (root): nothing to test.
+        unlock();
+        return;
+    }
+
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    recorder.tick_at(at(T0));
+    assert!(recorder.wait_for_sizes(LIMIT), "the first sizing ends");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(node_row(&recorder).now.data, None, "no size, not 0");
+
+    unlock();
+    fs::remove_dir_all(&node.state).expect("the state is deleted");
+    for tick in 2..=SIZE_TICKS {
+        recorder.tick_at(at(T0 + 10 * tick));
+    }
+    assert!(recorder.wait_for_sizes(LIMIT), "the second sizing ends");
+    recorder.tick_at(at(T0 + 10 * (SIZE_TICKS + 1)));
+    assert_eq!(
+        node_row(&recorder).now.data,
+        Some(0),
+        "a missing state is empty"
+    );
+}
+
+/// A node's history forgotten between a tick's borrow and its rows (its data deleted, or the
+/// node removed with it while the tick ran) gets no row at that tick, so no file comes back.
+/// At the next tick a node still listed starts a new history from 0: the run that was open,
+/// its late close and the requests Zeal sent before do not count again.
+#[test]
+fn a_node_forgotten_within_a_tick_gets_no_row_then_counts_from_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = T0 - 100;
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, T0, 50.0, 1_000, GIB));
+    node.requests.store(7, Ordering::Relaxed);
+    recorder.tick_at(at(T0));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 50.0);
+    assert!(node.files.node_json.is_file(), "the run is noted");
+
+    // The run stops and its data is deleted: the forget is in the channel when the next tick
+    // starts, so the tick borrows the node and then takes the forget.
+    node.stop();
+    let (done, forgotten) = tokio::sync::oneshot::channel();
+    tx.send(RecMsg::Forget {
+        files: node.files.clone(),
+        done,
+    })
+    .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 10));
+    assert!(
+        matches!(forgotten.blocking_recv(), Ok(Ok(()))),
+        "the forget is answered"
+    );
+    assert!(recorder.latest().borrow().get(NODE).is_none(), "no row");
+    for gone in [
+        &node.files.dir,
+        &node.files.node_json,
+        &node.files.runs_jsonl,
+    ] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{gone:?} came back");
+    }
+
+    // The hub's close of the old run comes late.
+    tx.send(closed(
+        1,
+        spawned,
+        sample(1, spawned, T0 + 5, 60.0, 2_000, GIB),
+        true,
+    ))
+    .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 20));
+    let row = node_row(&recorder).now;
+    assert_eq!(
+        (
+            row.cpu_secs,
+            row.read,
+            row.written,
+            row.up_secs,
+            row.zeal_requests
+        ),
+        (0.0, 0, 0, 0, 0),
+        "{row:?}"
+    );
+    assert!(runs(&node.files).is_empty(), "{:?}", runs(&node.files));
+    node.requests.store(9, Ordering::Relaxed);
+    recorder.tick_at(at(T0 + 30));
+    assert_eq!(
+        node_row(&recorder).now.zeal_requests,
+        2,
+        "requests count from the forget"
+    );
+}
+
+/// A node's history forgotten between ticks (Delete node data while the thread waits for the
+/// next tick) is gone before the next tick borrows the node, so that tick takes its row,
+/// counted from 0, and opens its new files.
+#[test]
+fn a_node_forgotten_between_ticks_gets_a_row_at_the_next_tick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = T0 - 100;
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, T0, 50.0, 1_000, GIB));
+    node.requests.store(7, Ordering::Relaxed);
+    recorder.tick_at(at(T0));
+    assert_eq!(node_row(&recorder).now.cpu_secs, 50.0);
+
+    node.stop();
+    let (done, forgotten) = tokio::sync::oneshot::channel();
+    tx.send(RecMsg::Forget {
+        files: node.files.clone(),
+        done,
+    })
+    .expect("the recorder listens");
+    recorder.receive_between_ticks();
+    assert!(
+        matches!(forgotten.blocking_recv(), Ok(Ok(()))),
+        "the forget is answered"
+    );
+    assert!(
+        fs::symlink_metadata(&node.files.dir).is_err(),
+        "the history is gone"
+    );
+
+    recorder.tick_at(at(T0 + 10));
+    let row = recorder
+        .latest()
+        .borrow()
+        .get(NODE)
+        .map(|recent| recent.now);
+    let row = row.expect("a row at the tick after the forget");
+    assert_eq!(
+        (row.cpu_secs, row.up_secs, row.zeal_requests),
+        (0.0, 0, 0),
+        "{row:?}"
+    );
+    assert!(node.files.dir.is_dir(), "the node's new history");
+}
+
+/// The variable that makes this test binary the recorder that gets killed.
+const CHILD: &str = "ZEAL_RECORDER_CHILD";
+
+/// What the child prints after each tick.
+const CHILD_TICK: &str = "recorder-child tick";
+
+#[test]
+fn a_killed_recorder_resumes_without_lowering_counters() {
+    if let Some(root) = std::env::var_os(CHILD) {
+        killed_child(Path::new(&root));
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut child = Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--exact",
+            "a_killed_recorder_resumes_without_lowering_counters",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, dir.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the child starts");
+    let stdout = child.stdout.take().expect("the child's stdout");
+    let (ticked, ticks) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(n) = line.strip_prefix(CHILD_TICK) {
+                let _ = ticked.send(n.trim().parse::<u32>().unwrap_or(0));
+            }
+        }
+    });
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match ticks.recv_timeout(left) {
+            Ok(n) if n >= 2 => break,
+            Ok(_) => {}
+            Err(_) => {
+                let _ = child.kill();
+                panic!("the child did not tick twice within {LIMIT:?}");
+            }
+        }
+    }
+    // SIGKILL: no flush, no close of the open runs.
+    child.kill().expect("the child is killed");
+    child.wait().expect("the child is reaped");
+
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let before = store::newest_row(&node.files.dir, Tier::TenSeconds)
+        .expect("the history reads")
+        .expect("the child stored rows");
+    assert!(before.cpu_secs >= 20.0, "{before:?}");
+    let open: serde_json::Value =
+        serde_json::from_slice(&fs::read(&node.files.node_json).expect("node.json"))
+            .expect("node.json parses");
+    assert!(
+        !open["open_run"].is_null(),
+        "the child's run was open: {open}"
+    );
+    assert!(runs(&node.files).is_empty());
+
+    // Zeal starts again: the node's new runtime starts its runs from 1, its counters from 0.
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    let spawned = now();
+    node.probe.send_replace(Some(probe(1, spawned)));
+    node.sample(sample(1, spawned, spawned, 0.5, 1, GIB));
+    recorder.tick_at(SystemTime::now());
+    let after = node_row(&recorder).now;
+    assert_not_lower(&before, &after);
+    assert_eq!(after.cpu_secs, before.cpu_secs + 0.5);
+    let lines = runs(&node.files);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(!lines[0].exact);
+    assert_eq!(lines[0].cpu, before.cpu_secs);
+    let zeal_runs = runs(&SeriesFiles::zeal(&paths));
+    assert_eq!(zeal_runs.len(), 1, "{zeal_runs:?}");
+    assert!(!zeal_runs[0].exact);
+}
+
+/// The child: a recorder of a running node whose counters grow, storing every tick, until it
+/// is killed.
+fn killed_child(root: &Path) -> ! {
+    let paths = Paths::under(root);
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, zeal) = recorder(root, &node, 1);
+    let spawned = now();
+    node.probe.send_replace(Some(probe(1, spawned)));
+    zeal.send_replace(Some(sample(0, spawned, spawned, 1.0, 0, 100)));
+    for n in 1u32.. {
+        let cpu = 10.0 * f64::from(n);
+        node.sample(sample(1, spawned, now(), cpu, 1_000 * u64::from(n), GIB));
+        node.requests.store(u64::from(n), Ordering::Relaxed);
+        recorder.tick_at(SystemTime::now());
+        println!("{CHILD_TICK} {n}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    unreachable!("the child ticks until it is killed")
+}
+
+fn spec() -> NodeSpec {
+    NodeSpec {
+        id: NodeId::new(NODE).expect("a valid id"),
+        ..NodeSpec::first(Network::Mainnet)
+    }
+}
+
+/// A reader that answers each tree with its root alone: the node's `n`th reading (0 first)
+/// has `n` CPU-seconds and the memory `memory(n, run)`; Zeal's own process reads as 1 MiB.
+struct FakeReader {
+    reads: AtomicU32,
+    memory: Box<dyn Fn(u32, u64) -> u64 + Send + Sync>,
+}
+
+impl FakeReader {
+    fn new(memory: impl Fn(u32, u64) -> u64 + Send + Sync + 'static) -> Self {
+        Self {
+            reads: AtomicU32::new(0),
+            memory: Box::new(memory),
+        }
+    }
+}
+
+impl Reader for FakeReader {
+    fn tree(&self, probe: &TreeProbe, _sticky: &[Identity]) -> io::Result<TreeReading> {
+        let own = probe.pid == std::process::id();
+        let (n, memory) = if own {
+            (0, 1 << 20)
+        } else {
+            let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            (n, (self.memory)(n, probe.run))
+        };
+        let elapsed = probe.spawned.elapsed();
+        Ok(TreeReading {
+            at: probe.spawned_at + elapsed,
+            mono: probe.spawned + elapsed,
+            members: vec![MemberReading {
+                id: Identity {
+                    pid: probe.pid,
+                    start: 7,
+                },
+                ppid: 1,
+                name: "zebrad".into(),
+                started_at: probe.spawned_at,
+                cpu_own: f64::from(n),
+                cpu_rollup: 0.0,
+                memory: Some(memory),
+                peak: Some(memory),
+                committed: None,
+                read: Some(0),
+                written: Some(0),
+                cancelled: Some(0),
+                threads: Some(4),
+                descriptors: None,
+            }],
+            denied: Denied::default(),
+            job: None,
+        })
+    }
+}

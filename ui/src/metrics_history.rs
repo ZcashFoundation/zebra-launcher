@@ -1,63 +1,24 @@
 //! The snapshots of zebrad's metrics page kept since the launcher opened, for the dashboard's
-//! derived series (disk growth, network rates, ready peers, downloads in flight). Pure Rust,
-//! tested natively.
+//! derived series (disk growth, network rates, ready peers, downloads in flight) and its
+//! one-off gauges. Pure Rust, tested natively.
 //!
-//! A page has well over a hundred families, histograms among them, so a kept snapshot is
-//! reduced to the families in [`KEPT_FAMILIES`]; the newest snapshot stays whole for the
-//! one-off gauges the page reads ([`MetricsHistory::latest`]).
+//! The backend publishes only the families in [`KEPT_FAMILIES`]; a snapshot is reduced to
+//! them here as well (the mock sends the whole page), newest included.
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::MetricsSnapshot;
+use launcher_types::{
+    MetricsSnapshot,
+    metrics::{KEPT_FAMILIES, names},
+};
 
-use crate::stats_history::MIN_RATE_SPAN;
+/// Four hours of the backend's 30-second snapshots.
+pub const MAX_SNAPSHOTS: usize = 480;
 
-/// Four hours of 10-second snapshots.
-pub const MAX_SNAPSHOTS: usize = 1440;
-
-/// The wire names (underscores) of the series the dashboard derives from the history.
-pub mod names {
-    pub const READY_PEERS: &str = "pool_num_ready";
-    pub const UNREADY_PEERS: &str = "pool_num_unready";
-    pub const DOWNLOADS_IN_FLIGHT: &str = "sync_downloads_in_flight";
-    pub const CHECKPOINT_HEIGHT: &str = "checkpoint_verified_height";
-    pub const CHAIN_COUNT: &str = "state_memory_chain_count";
-    pub const DISK_BYTES: &str = "zebra_state_rocksdb_total_disk_size_bytes";
-    pub const MEMORY_BYTES: &str = "zebra_state_rocksdb_total_memory_size_bytes";
-    pub const BLOCK_CACHE_BYTES: &str = "zebra_state_rocksdb_block_cache_usage_bytes";
-    pub const MEMPOOL_BYTES: &str = "zcash_mempool_size_bytes";
-    pub const VERIFIED_BLOCKS: &str = "zcash_chain_verified_block_total";
-    pub const NET_IN_BYTES: &str = "zcash_net_in_bytes_total";
-    pub const NET_OUT_BYTES: &str = "zcash_net_out_bytes_total";
-    pub const HANDSHAKE_FAILURES: &str = "zcash_net_peer_handshake_failures_total";
-    pub const OBSOLETE_REFUSED: &str = "zcash_net_peers_obsolete";
-}
-
-/// The families a kept snapshot holds: everything the dashboard plots or derives over time.
-pub const KEPT_FAMILIES: &[&str] = &[
-    names::READY_PEERS,
-    names::UNREADY_PEERS,
-    names::DOWNLOADS_IN_FLIGHT,
-    names::CHECKPOINT_HEIGHT,
-    names::CHAIN_COUNT,
-    names::DISK_BYTES,
-    names::MEMORY_BYTES,
-    names::BLOCK_CACHE_BYTES,
-    names::MEMPOOL_BYTES,
-    names::VERIFIED_BLOCKS,
-    names::NET_IN_BYTES,
-    names::NET_OUT_BYTES,
-    names::HANDSHAKE_FAILURES,
-    names::OBSOLETE_REFUSED,
-];
-
-/// The snapshots, oldest first.
+/// The snapshots, oldest first, each reduced to [`KEPT_FAMILIES`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MetricsHistory {
-    /// Reduced to [`KEPT_FAMILIES`].
     snapshots: Vec<MetricsSnapshot>,
-    /// The newest snapshot, whole.
-    newest: Option<MetricsSnapshot>,
 }
 
 /// The value of the family `name` in `snapshot`, whatever its kind: its one sample
@@ -88,29 +49,27 @@ fn reduce(snapshot: &MetricsSnapshot) -> MetricsSnapshot {
 }
 
 impl MetricsHistory {
-    /// Records a published snapshot. One not newer than the newest kept (a repeat, or a
-    /// late one) is ignored; past [`MAX_SNAPSHOTS`] the oldest go.
+    /// Records a published snapshot. One with the newest's time is a repeat and is ignored.
+    /// An older one means the wall clock stepped back: every snapshot kept was read before it,
+    /// however it is dated, and how long before is not known, so the history starts again from
+    /// it and no rate or delta spans the step. Past [`MAX_SNAPSHOTS`] the oldest go.
     pub fn push(&mut self, snapshot: &MetricsSnapshot) {
-        if self
-            .snapshots
-            .last()
-            .is_some_and(|last| snapshot.at <= last.at)
-        {
-            return;
+        match self.snapshots.last() {
+            Some(last) if last.at == snapshot.at => return,
+            Some(last) if last.at > snapshot.at => self.snapshots.clear(),
+            _ => {}
         }
         self.snapshots.push(reduce(snapshot));
-        self.newest = Some(snapshot.clone());
         let excess = self.snapshots.len().saturating_sub(MAX_SNAPSHOTS);
         self.snapshots.drain(..excess);
     }
 
-    /// The newest snapshot, whole.
+    /// The newest snapshot.
     pub fn latest(&self) -> Option<&MetricsSnapshot> {
-        self.newest.as_ref()
+        self.snapshots.last()
     }
 
-    /// The snapshots within `span` of `now` (all of them for `None`), oldest first, each
-    /// reduced to [`KEPT_FAMILIES`].
+    /// The snapshots within `span` of `now` (all of them for `None`), oldest first.
     pub fn window(&self, span: Option<Duration>, now: SystemTime) -> &[MetricsSnapshot] {
         let Some(span) = span else {
             return &self.snapshots;
@@ -196,19 +155,9 @@ impl MetricsHistory {
         Some((rate(names::NET_IN_BYTES)?, rate(names::NET_OUT_BYTES)?))
     }
 
-    /// Verified blocks per minute over the window, from zebrad's own counter (gossiped blocks
-    /// count too). `None` until the readings span [`MIN_RATE_SPAN`].
-    pub fn verified_block_rate(&self, span: Option<Duration>, now: SystemTime) -> Option<f64> {
-        let (growth, elapsed) = self.counter_growth(names::VERIFIED_BLOCKS, span, now)?;
-        if elapsed < MIN_RATE_SPAN {
-            return None;
-        }
-        Some(growth / (elapsed.as_secs_f64() / 60.0))
-    }
-
     /// The newest reading of `name`, whatever its kind.
     pub fn newest_value(&self, name: &str) -> Option<f64> {
-        value_of(self.newest.as_ref()?, name)
+        value_of(self.latest()?, name)
     }
 
     /// The newest reading of `name` as a count.
@@ -219,8 +168,7 @@ impl MetricsHistory {
     /// The newest sum of the counter `name` over its label sets
     /// ([`launcher_types::MetricFamily::total`]), as a count; `None` when not finite.
     fn newest_total(&self, name: &str) -> Option<u64> {
-        self.newest
-            .as_ref()?
+        self.latest()?
             .total(name)
             .filter(|value| value.is_finite())
             .map(count_of)
@@ -319,7 +267,7 @@ mod tests {
                 family(names::MEMPOOL_BYTES, MetricKind::Gauge, 44_400.0),
                 family(names::HANDSHAKE_FAILURES, MetricKind::Counter, 3.0),
                 family(names::OBSOLETE_REFUSED, MetricKind::Counter, 2.0),
-                // Not kept in the history, but on the newest snapshot.
+                // Not kept in the history.
                 family("rpc_active_requests", MetricKind::Gauge, 2.0),
                 MetricFamily {
                     name: "sync_block_verify_duration_seconds".into(),
@@ -346,27 +294,100 @@ mod tests {
     #[test]
     fn push_keeps_order_reduces_and_caps() {
         let mut history = history(&[(0, 1.0, 0.0, 0.0, 0.0), (10, 2.0, 0.0, 0.0, 0.0)]);
-        // A repeat and a late snapshot are ignored.
+        // A repeat is ignored.
         history.push(&snapshot(10, 99.0, 0.0, 0.0, 0.0));
-        history.push(&snapshot(5, 99.0, 0.0, 0.0, 0.0));
         let all = history.window(None, at(10));
         assert_eq!(all.len(), 2);
         assert_eq!(value_of(&all[1], names::DISK_BYTES), Some(2.0));
-        // Kept snapshots hold the dashboard's families only; the newest is whole.
+        // Every snapshot holds the dashboard's families only, the newest too.
         assert!(all.iter().all(|s| s.families.len() == KEPT_FAMILIES.len()));
         assert!(all[0].family("rpc_active_requests").is_none());
         let newest = history.latest().unwrap();
-        assert_eq!(newest.gauge("rpc_active_requests"), Some(2.0));
+        assert_eq!(newest, &all[1]);
         assert_eq!(newest.at, at(10));
-        assert_eq!(history.newest_value("rpc_active_requests"), Some(2.0));
-        // The cap drops the oldest.
+        assert_eq!(newest.gauge("rpc_active_requests"), None);
+        assert_eq!(history.newest_value("rpc_active_requests"), None);
+        assert_eq!(history.newest_value(names::DISK_BYTES), Some(2.0));
+        // The cap drops the oldest: four hours of 30 s snapshots are kept.
+        // 480 fits in a u64.
+        let cap = MAX_SNAPSHOTS as u64;
+        assert_eq!(cap * 30, 4 * 3600);
         let mut long = MetricsHistory::default();
-        for i in 0..(MAX_SNAPSHOTS as u64 + 5) {
-            long.push(&snapshot(i * 10, i as f64, 0.0, 0.0, 0.0));
+        for i in 0..(cap + 5) {
+            long.push(&snapshot(i * 30, i as f64, 0.0, 0.0, 0.0));
         }
         let all = long.window(None, at(0));
         assert_eq!(all.len(), MAX_SNAPSHOTS);
         assert_eq!(value_of(&all[0], names::DISK_BYTES), Some(5.0));
+        assert_eq!(long.latest().map(|s| s.at), Some(at((cap + 4) * 30)));
+    }
+
+    /// Bugs-deferred row 16: the wall clock steps back 2 h. Every snapshot after the step was
+    /// dated before the newest kept and ignored, so the Disk tile, the ready peers and every
+    /// other figure read from the history stayed those from before the step, for 2 h.
+    #[test]
+    fn a_backward_step_does_not_freeze_the_metrics() {
+        let ready = |mut snapshot: MetricsSnapshot, peers: f64| {
+            for family in &mut snapshot.families {
+                if family.name == names::READY_PEERS {
+                    family.samples[0].value = peers;
+                }
+            }
+            snapshot
+        };
+        let mut history = history(&[
+            (7200, 1000.0, 1e6, 1e5, 10.0),
+            (7230, 1000.0, 2e6, 2e5, 20.0),
+        ]);
+        assert_eq!(history.ready_peers(), Some(11));
+        // The clock steps back 2 h; the state grew and fewer peers are ready.
+        history.push(&ready(snapshot(30, 2000.0, 3e6, 3e5, 30.0), 3.0));
+        assert_eq!(history.latest().map(|s| s.at), Some(at(30)));
+        assert_eq!(history.disk_bytes(), Some(2000));
+        assert_eq!(history.ready_peers(), Some(3));
+        history.push(&ready(snapshot(60, 2100.0, 6e6, 6e5, 60.0), 3.0));
+        let now = at(60);
+        let times: Vec<_> = history.window(None, now).iter().map(|s| s.at).collect();
+        assert_eq!(times, [at(30), at(60)], "only the snapshots after the step");
+        assert_eq!(history.disk_bytes(), Some(2100));
+        assert_eq!(history.disk_delta(None, now), Some(100));
+        let (rate_in, rate_out) = history.net_rate(None, now).unwrap();
+        assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
+        assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
+        assert_eq!(history.value_at(names::DISK_BYTES, at(45)), Some(2000.0));
+    }
+
+    /// Review of bugs-deferred row 16's fix: the wall clock steps back 1 h. The snapshots kept
+    /// that are dated before the first one after the step were read more than an hour before
+    /// it, so the pair across the join added an hour of network bytes in 10 s of dates, and the
+    /// disk delta an hour of growth, until the window moved past the
+    /// step. No rate or delta spans the step.
+    #[test]
+    fn no_rate_or_delta_spans_a_backward_step() {
+        // A snapshot every 30 s: 100 kB/s in, 10 kB/s out, a block and 1 kB of state each.
+        let read = |secs: u64, count: u32| {
+            let count = f64::from(count);
+            snapshot(secs, 1e3 * count, 3e6 * count, 3e5 * count, count)
+        };
+        let mut history = MetricsHistory::default();
+        for (secs, count) in (0..=7200).step_by(30).zip(0..) {
+            history.push(&read(secs, count));
+        }
+        let span = Some(Duration::from_secs(15 * 60));
+        let (rate_in, _) = history.net_rate(span, at(7200)).unwrap();
+        assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
+        // The clock steps back 1 h just before the next snapshot.
+        history.push(&read(3630, 241));
+        let now = at(3630);
+        assert_eq!(history.net_rate(span, now), None);
+        assert_eq!(history.disk_delta(span, now), None);
+        history.push(&read(3660, 242));
+        history.push(&read(3690, 243));
+        let now = at(3690);
+        let (rate_in, rate_out) = history.net_rate(span, now).unwrap();
+        assert!((rate_in - 1e5).abs() < 1e-6, "{rate_in}");
+        assert!((rate_out - 1e4).abs() < 1e-6, "{rate_out}");
+        assert_eq!(history.disk_delta(span, now), Some(2000));
     }
 
     #[test]
@@ -463,41 +484,6 @@ mod tests {
         assert!((rate_in - 1e6).abs() < 1e-6 && (rate_out - 0.1e6).abs() < 1e-6);
         // The window scopes it.
         assert_eq!(reset.net_rate(Some(Duration::from_secs(5)), at(30)), None);
-    }
-
-    #[test]
-    fn verified_block_rate_needs_thirty_seconds() {
-        let now = at(100);
-        assert_eq!(
-            MetricsHistory::default().verified_block_rate(None, now),
-            None
-        );
-        assert_eq!(
-            history(&[(0, 0.0, 0.0, 0.0, 100.0), (20, 0.0, 0.0, 0.0, 400.0)])
-                .verified_block_rate(None, now),
-            None,
-            "20 s is too short"
-        );
-        let rate = history(&[
-            (0, 0.0, 0.0, 0.0, 100.0),
-            (30, 0.0, 0.0, 0.0, 130.0),
-            (60, 0.0, 0.0, 0.0, 190.0),
-        ])
-        .verified_block_rate(None, now)
-        .unwrap();
-        assert!((rate - 90.0).abs() < 1e-9, "90 blocks in a minute: {rate}");
-        // A reset in the middle is skipped and the rest still needs the span.
-        let reset = history(&[
-            (0, 0.0, 0.0, 0.0, 1000.0),
-            (10, 0.0, 0.0, 0.0, 1100.0),
-            (20, 0.0, 0.0, 0.0, 5.0),
-            (30, 0.0, 0.0, 0.0, 105.0),
-        ]);
-        assert_eq!(reset.verified_block_rate(None, now), None, "20 s of rises");
-        let mut reset = reset;
-        reset.push(&snapshot(40, 0.0, 0.0, 0.0, 205.0));
-        let rate = reset.verified_block_rate(None, now).unwrap();
-        assert!((rate - 600.0).abs() < 1e-9, "100 blocks per 10 s: {rate}");
     }
 
     #[test]

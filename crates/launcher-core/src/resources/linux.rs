@@ -5,23 +5,34 @@
 //! picks the members ([`fold::select`]), then reads each member's `stat`, `status`, `io` and
 //! `fd` directory in tree order. Reading a parent before its children means a reap between the
 //! two reads can hide the child's time for one reading, which the fold absorbs, but never
-//! counts it twice.
+//! counts it twice. A [`Reader::trees`] call reads all its trees from one scan, and lists the
+//! `fd` directories only for the requests that ask for them.
+//!
+//! A member's start is dated from the boot time read when the reader was made, so a step of
+//! the wall clock, which moves the kernel's btime, never moves it. A new run's root is checked
+//! against btime as it reads at the scan, since the supervisor dated the spawn on the wall
+//! clock as it read then.
+//!
+//! Zeal's own tree, whose probe names this process, has a root no run spawned, taken as it
+//! is, and that root's I/O leaves out what Zeal's reaped children did ([`own_io`]).
 
 use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    slice,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use nix::{
     errno::Errno,
+    sys::resource::{UsageWho, getrusage},
     unistd::{SysconfVar, sysconf},
 };
 
 use super::{
     Denied, Identity, MachineCpu, MachineReader, MachineReading, MemberReading, Reader,
-    TreeReading, clean_name,
+    TreeReading, TreeRequest, clean_name,
     fold::{self, ProcEntry},
     procfs,
 };
@@ -35,17 +46,33 @@ const ROOT_START_TOLERANCE: Duration = Duration::from_secs(5);
 pub(super) struct LinuxReader {
     /// USER_HZ: the unit of the times in `stat`, 100 on the usual kernels.
     ticks_per_sec: u64,
+    /// The boot time on the wall clock, in whole seconds since 1970, from `/proc/stat` when the
+    /// reader was made: every member's `started_at` counts from it. `None` when it could not
+    /// be read then: no tree is read.
+    btime: Option<u64>,
+    /// The scans of `/proc` so far.
+    #[cfg(test)]
+    scans: std::sync::atomic::AtomicU32,
 }
 
 impl LinuxReader {
     pub(super) fn new() -> Self {
+        Self::with_boot(btime(&mut Vec::new()).ok())
+    }
+
+    fn with_boot(btime: Option<u64>) -> Self {
         let ticks_per_sec = sysconf(SysconfVar::CLK_TCK)
             .ok()
             .flatten()
             .and_then(|ticks| u64::try_from(ticks).ok())
             .filter(|&ticks| ticks > 0)
             .unwrap_or(100);
-        LinuxReader { ticks_per_sec }
+        LinuxReader {
+            ticks_per_sec,
+            btime,
+            #[cfg(test)]
+            scans: std::sync::atomic::AtomicU32::new(0),
+        }
     }
 
     fn secs(&self, ticks: u64) -> f64 {
@@ -78,13 +105,90 @@ impl LinuxReader {
         })
     }
 
-    /// Reads one member from `dir`, its `/proc/<pid>`. `None` when it is gone, or its pid names
-    /// another process now.
+    /// Every process on the computer, from one [`scan`]; tests count the scans.
+    fn processes(&self, buf: &mut Vec<u8>) -> io::Result<Vec<ProcEntry>> {
+        #[cfg(test)]
+        self.scans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        scan(buf)
+    }
+
+    /// Reads the tree `request` names among `entries`, the processes of one scan, counting the
+    /// open files when it asks. `btime_now` keeps btime as `/proc/stat` gives it at this scan,
+    /// read at most once for all its trees.
+    fn read_tree(
+        &self,
+        entries: &[ProcEntry],
+        request: &TreeRequest,
+        btime_now: &mut Option<u64>,
+        buf: &mut Vec<u8>,
+    ) -> io::Result<TreeReading> {
+        let TreeRequest {
+            probe,
+            sticky,
+            descriptors,
+        } = request;
+        // No node has Zeal's pid: nodes are its children.
+        let own_process = probe.pid == std::process::id();
+        let root = match sticky.iter().find(|id| id.pid == probe.pid) {
+            Some(&root) => Some(root),
+            // Zeal's own process was spawned by no run: it is the root as it is.
+            None if own_process => {
+                entries
+                    .iter()
+                    .find(|entry| entry.pid == probe.pid)
+                    .map(|entry| Identity {
+                        pid: entry.pid,
+                        start: entry.start,
+                    })
+            }
+            // A new run's root is checked against the spawn, which the supervisor dated on the
+            // wall clock as it read then: after a clock step only btime as it reads now agrees.
+            None => self.root_at_spawn(entries, probe, read_once(btime_now, buf)?),
+        };
+        // Members are dated from the boot time read when the reader was made, so a clock
+        // step does not move their start.
+        let btime = self.btime.ok_or_else(|| {
+            io::Error::other("/proc/stat's btime was unreadable when the reader was made")
+        })?;
+        let ids = fold::select(entries, probe.pid, root, sticky);
+        let at = SystemTime::now();
+        let mono = Instant::now();
+        let mut denied = Denied::default();
+        let mut members = Vec::with_capacity(ids.len());
+        for id in ids {
+            let dir = PathBuf::from(format!("/proc/{}", id.pid));
+            if let Some(member) =
+                self.read_member(&dir, id, btime, *descriptors, buf, &mut denied)?
+            {
+                members.push(member);
+            }
+        }
+        if own_process && let Some(own) = members.iter_mut().find(|member| Some(member.id) == root)
+        {
+            // Its `io` counts the reaped nodes' I/O too: read it again without theirs. `None`
+            // keeps the fold's last figures.
+            let io = own_io(buf);
+            own.read = io.map(|(read, _)| read);
+            own.written = io.map(|(_, written)| written);
+        }
+        Ok(TreeReading {
+            at,
+            mono,
+            members,
+            denied,
+            job: None,
+        })
+    }
+
+    /// Reads one member from `dir`, its `/proc/<pid>`, listing its `fd` directory only when
+    /// `descriptors` is set. `None` when it is gone, or its pid names another process now.
     fn read_member(
         &self,
         dir: &Path,
         id: Identity,
         btime: u64,
+        descriptors: bool,
         buf: &mut Vec<u8>,
         denied: &mut Denied,
     ) -> io::Result<Option<MemberReading>> {
@@ -125,10 +229,12 @@ impl LinuxReader {
             }
             Err(err) => return Err(err),
         };
-        let descriptors = match fs::read_dir(dir.join("fd")) {
-            Ok(entries) => Some(u32::try_from(entries.count()).unwrap_or(u32::MAX)),
-            Err(err) if gone(&err) => return Ok(None),
-            Err(err) if refused(&err) => {
+        // Not listed: no count, and no refusal either.
+        let descriptors = match descriptors.then(|| fs::read_dir(dir.join("fd"))) {
+            None => None,
+            Some(Ok(entries)) => Some(u32::try_from(entries.count()).unwrap_or(u32::MAX)),
+            Some(Err(err)) if gone(&err) => return Ok(None),
+            Some(Err(err)) if refused(&err) => {
                 if exiting(dir, buf) {
                     Some(0)
                 } else {
@@ -136,7 +242,7 @@ impl LinuxReader {
                     None
                 }
             }
-            Err(err) => return Err(err),
+            Some(Err(err)) => return Err(err),
         };
         let name = clean_name(name.as_deref().unwrap_or(&stat.comm));
         Ok(Some(MemberReading {
@@ -150,7 +256,11 @@ impl LinuxReader {
             peak,
             committed: None,
             read: io.map(|io| io.read_bytes),
-            written: io.map(|io| io.write_bytes),
+            // Net of the writes it cancelled. The kernel charges a cancel to the process that
+            // truncated, which may not be the writer, so this can fall or bottom out at 0; the
+            // fold's published total never falls.
+            written: io.map(|io| io.write_bytes.saturating_sub(io.cancelled_write_bytes)),
+            cancelled: io.map(|io| io.cancelled_write_bytes),
             threads: Some(stat.threads),
             descriptors,
         }))
@@ -202,6 +312,38 @@ fn btime(buf: &mut Vec<u8>) -> io::Result<u64> {
     procfs::parse_btime(buf).ok_or_else(|| malformed(Path::new("/proc"), "stat"))
 }
 
+/// Zeal's own bytes read and written, without its reaped children's: `None` when either read
+/// fails, or on a kernel without I/O accounting.
+///
+/// A reaped child's I/O counts in its parent's `/proc/<pid>/io`, and its blocks (bytes ÷ 512,
+/// gross of cancelled writes) in the parent's `getrusage(RUSAGE_CHILDREN)`. Zeal reaps every
+/// node, so this takes the blocks back out of `/proc/self/io`. It reads `io` first: a child
+/// reaped between the two reads then lowers this reading, which the fold's clamp hides, and
+/// never raises it. Written is gross too, to match the blocks; Zeal's own cancelled writes
+/// are about 0, since its logs are append-only.
+fn own_io(buf: &mut Vec<u8>) -> Option<(u64, u64)> {
+    read_into(Path::new("/proc/self/io"), buf).ok()?;
+    let io = procfs::parse_io(buf)?;
+    let children = getrusage(UsageWho::RUSAGE_CHILDREN).ok()?;
+    // A negative count, which the kernel never gives, subtracts nothing.
+    let bytes = |blocks| u64::try_from(blocks).unwrap_or(0).saturating_mul(512);
+    Some((
+        io.read_bytes.saturating_sub(bytes(children.block_reads())),
+        io.write_bytes
+            .saturating_sub(bytes(children.block_writes())),
+    ))
+}
+
+/// btime as `/proc/stat` gives it now, kept in `now` after the first read.
+fn read_once(now: &mut Option<u64>, buf: &mut Vec<u8>) -> io::Result<u64> {
+    if let Some(btime) = *now {
+        return Ok(btime);
+    }
+    let btime = btime(buf)?;
+    *now = Some(btime);
+    Ok(btime)
+}
+
 /// Every process's pid, parent, group and start time. A process that exits during the scan,
 /// or whose `stat` does not parse, is left out.
 fn scan(buf: &mut Vec<u8>) -> io::Result<Vec<ProcEntry>> {
@@ -231,32 +373,39 @@ fn scan(buf: &mut Vec<u8>) -> io::Result<Vec<ProcEntry>> {
 
 impl Reader for LinuxReader {
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading> {
-        let mut buf = Vec::with_capacity(4096);
-        let entries = scan(&mut buf)?;
-        let btime = btime(&mut buf)?;
-        let root = sticky
-            .iter()
-            .find(|id| id.pid == probe.pid)
-            .copied()
-            .or_else(|| self.root_at_spawn(&entries, probe, btime));
-        let ids = fold::select(&entries, probe.pid, root, sticky);
-        let at = SystemTime::now();
-        let mono = Instant::now();
-        let mut denied = Denied::default();
-        let mut members = Vec::with_capacity(ids.len());
-        for id in ids {
-            let dir = PathBuf::from(format!("/proc/{}", id.pid));
-            if let Some(member) = self.read_member(&dir, id, btime, &mut buf, &mut denied)? {
-                members.push(member);
-            }
+        let request = TreeRequest {
+            probe: probe.clone(),
+            sticky: sticky.to_vec(),
+            descriptors: true,
+        };
+        self.trees(slice::from_ref(&request))
+            .pop()
+            .expect("`trees` gives one reading per request, and there is one")
+    }
+
+    /// Every tree from one scan of `/proc`, which reads one `stat` per process on the
+    /// computer: the bulk of a reading's cost. A request's `fd` directories are listed only
+    /// when it asks for them. Zeal's own tree takes its root as it is, and its I/O without its
+    /// reaped children's ([`own_io`]).
+    fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>> {
+        if requests.is_empty() {
+            return Vec::new();
         }
-        Ok(TreeReading {
-            at,
-            mono,
-            members,
-            denied,
-            job: None,
-        })
+        let mut buf = Vec::with_capacity(4096);
+        let entries = match self.processes(&mut buf) {
+            Ok(entries) => entries,
+            Err(err) => {
+                return requests
+                    .iter()
+                    .map(|_| Err(io::Error::new(err.kind(), err.to_string())))
+                    .collect();
+            }
+        };
+        let mut btime_now = None;
+        requests
+            .iter()
+            .map(|request| self.read_tree(&entries, request, &mut btime_now, &mut buf))
+            .collect()
     }
 }
 
@@ -298,6 +447,8 @@ impl MachineReader for LinuxReader {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     /// This test process's identity.
@@ -371,7 +522,7 @@ mod tests {
         let btime = btime(&mut Vec::new()).expect("btime");
         let mut denied = Denied::default();
         let member = reader
-            .read_member(&dir, me, btime, &mut Vec::new(), &mut denied)
+            .read_member(&dir, me, btime, true, &mut Vec::new(), &mut denied)
             .expect("a reading")
             .expect("the member is alive");
         assert_eq!((member.read, member.written), (None, None), "{member:?}");
@@ -382,9 +533,61 @@ mod tests {
         // A process that has exited has no folder left: it is gone.
         fs::remove_dir_all(&dir).expect("remove the folder");
         let gone = reader
-            .read_member(&dir, me, btime, &mut Vec::new(), &mut Denied::default())
+            .read_member(
+                &dir,
+                me,
+                btime,
+                true,
+                &mut Vec::new(),
+                &mut Denied::default(),
+            )
             .expect("a reading");
         assert_eq!(gone, None);
+    }
+
+    #[test]
+    fn written_is_net_of_cancelled_writes() {
+        // Bytes dirtied in a file that is then deleted or truncated before writeback count in
+        // `write_bytes` and again in `cancelled_write_bytes`: they never reached the disk. The
+        // truncating process is the one charged, so a member's cancelled bytes may exceed its
+        // own writes, which must read as nothing written rather than wrap.
+        let tmp = tempfile::tempdir().expect("temp folder");
+        let me = me();
+        let dir = tmp.path().join(me.pid.to_string());
+        fs::create_dir_all(dir.join("fd")).expect("fd folder");
+        for file in ["stat", "status"] {
+            let copy = fs::read(Path::new("/proc/self").join(file)).expect("our own file");
+            fs::write(dir.join(file), copy).expect("copy");
+        }
+        let reader = LinuxReader::new();
+        let btime = btime(&mut Vec::new()).expect("btime");
+        let read_and_written = |io: &[u8]| {
+            fs::write(dir.join("io"), io).expect("io");
+            let member = reader
+                .read_member(
+                    &dir,
+                    me,
+                    btime,
+                    true,
+                    &mut Vec::new(),
+                    &mut Denied::default(),
+                )
+                .expect("a reading")
+                .expect("the member is alive");
+            (member.read, member.written)
+        };
+        assert_eq!(
+            read_and_written(b"read_bytes: 7\nwrite_bytes: 40960\ncancelled_write_bytes: 12288\n"),
+            (Some(7), Some(40_960 - 12_288))
+        );
+        assert_eq!(
+            read_and_written(b"read_bytes: 7\nwrite_bytes: 4096\ncancelled_write_bytes: 12288\n"),
+            (Some(7), Some(0))
+        );
+        assert_eq!(
+            read_and_written(b"read_bytes: 7\nwrite_bytes: 4096\n"),
+            (Some(7), Some(4096))
+        );
     }
 
     #[test]
@@ -466,6 +669,184 @@ mod tests {
             None
         );
         assert_eq!(reader.root_at_spawn(&[], &probe(spawned_at), btime), None);
+    }
+
+    /// A probe of `pid`, spawned now.
+    fn probe(pid: u32) -> TreeProbe {
+        TreeProbe {
+            run: 1,
+            pid,
+            spawned_at: SystemTime::now(),
+            spawned: Instant::now(),
+        }
+    }
+
+    fn request(probe: &TreeProbe, sticky: &[Identity]) -> TreeRequest {
+        TreeRequest {
+            probe: probe.clone(),
+            sticky: sticky.to_vec(),
+            descriptors: true,
+        }
+    }
+
+    /// A child of this process, in this process's group, that sleeps until it is killed.
+    struct Sleeper(std::process::Child);
+
+    impl Sleeper {
+        fn start() -> Self {
+            Sleeper(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .spawn()
+                    .expect("sleep starts"),
+            )
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The member of `reading` with the pid `pid`.
+    fn member(reading: &io::Result<TreeReading>, pid: u32) -> &MemberReading {
+        reading
+            .as_ref()
+            .expect("a reading")
+            .members
+            .iter()
+            .find(|member| member.id.pid == pid)
+            .expect("a member with the pid")
+    }
+
+    #[test]
+    fn trees_share_one_scan() {
+        // The scan reads one `stat` per process on the computer, the bulk of a reading: one
+        // scan serves every tree of a call. The second tree's root is new, so it is checked
+        // against the spawn.
+        let reader = LinuxReader::new();
+        let me = me();
+        let sleeper = Sleeper::start();
+        let (mine, its) = (probe(me.pid), probe(sleeper.pid()));
+        let readings = reader.trees(&[request(&mine, &[me]), request(&its, &[])]);
+        assert_eq!(
+            reader.scans.load(Ordering::Relaxed),
+            1,
+            "two trees, one scan"
+        );
+        assert_eq!(readings.len(), 2);
+        assert_eq!(member(&readings[0], me.pid).id, me);
+        assert_eq!(member(&readings[1], sleeper.pid()).ppid, me.pid);
+        assert!(reader.trees(&[]).is_empty());
+    }
+
+    #[test]
+    fn fd_folders_are_listed_only_when_asked() {
+        // Listing `/proc/<pid>/fd` is one directory read per member and an entry per open
+        // file: the hub asks for it every sixth tick. A tree read without it counts no member's
+        // open files, and that is no refusal.
+        let reader = LinuxReader::new();
+        let me = me();
+        let mine = probe(me.pid);
+        let unlisted = TreeRequest {
+            descriptors: false,
+            ..request(&mine, &[me])
+        };
+        let readings = reader.trees(&[unlisted, request(&mine, &[me])]);
+        let skipped = member(&readings[0], me.pid);
+        assert_eq!(skipped.descriptors, None, "{skipped:?}");
+        assert!(
+            skipped.threads.is_some() && skipped.memory.is_some(),
+            "{skipped:?}"
+        );
+        let denied = readings[0].as_ref().expect("a reading").denied;
+        assert!(!denied.descriptors, "{denied:?}");
+        let listed = member(&readings[1], me.pid);
+        assert!(listed.descriptors.unwrap_or(0) > 0, "{listed:?}");
+    }
+
+    #[test]
+    fn started_at_comes_from_the_btime_read_at_creation() {
+        // The kernel derives btime from the wall clock, so a clock step moves it. Read anew
+        // for each reading, it moved every member's `started_at` by the step, and the UI's
+        // per-process rates took each one for a new process (bugs-deferred row 9). The boot
+        // time read when the reader was made dates every reading.
+        let btime = btime(&mut Vec::new()).expect("btime");
+        let me = me();
+        let mine = probe(me.pid);
+        let started = |reader: &LinuxReader| member(&reader.tree(&mine, &[me]), me.pid).started_at;
+        let reader = LinuxReader::with_boot(Some(btime));
+        let first = started(&reader);
+        assert_eq!(
+            first,
+            UNIX_EPOCH + Duration::from_secs(btime) + reader.since_boot(me.start)
+        );
+        assert_eq!(started(&reader), first, "two reads by one reader");
+        let stepped = started(&LinuxReader::with_boot(Some(btime + 1000)));
+        assert_eq!(
+            stepped.duration_since(first).ok(),
+            Some(Duration::from_secs(1000))
+        );
+    }
+
+    #[test]
+    fn a_new_runs_root_is_found_after_a_clock_step() {
+        // The supervisor dates a spawn on the wall clock as it reads then. After a step, the
+        // boot time read when the reader was made is off by the step, so a new run's root is
+        // checked against btime as it reads now; with the old one, no run started after the
+        // step would find its root.
+        let now = btime(&mut Vec::new()).expect("btime");
+        let hour_early = now
+            .checked_sub(3600)
+            .expect("the computer booted after 1970");
+        let reader = LinuxReader::with_boot(Some(hour_early));
+        let sleeper = Sleeper::start();
+        let its = probe(sleeper.pid());
+        let me = me();
+        let together = reader.trees(&[request(&probe(me.pid), &[me]), request(&its, &[])]);
+        let root = member(&together[1], its.pid);
+        assert_eq!(root.ppid, me.pid, "{root:?}");
+        // Its start is dated from the boot time the reader keeps, like every member's.
+        let early = its.spawned_at.duration_since(root.started_at);
+        let early = early.expect("dated an hour before the spawn");
+        assert!(
+            early.abs_diff(Duration::from_secs(3600)) <= ROOT_START_TOLERANCE,
+            "{early:?}"
+        );
+    }
+
+    #[test]
+    fn zeals_own_root_needs_no_spawn() {
+        // Zeal's own process was spawned by no run. A probe dated 1970 fails the spawn check,
+        // and a request whose probe names this process still has it as its root, first in
+        // tree order, with its I/O read.
+        let reader = LinuxReader::new();
+        let me = me();
+        let mine = TreeProbe {
+            spawned_at: UNIX_EPOCH,
+            ..probe(me.pid)
+        };
+        let btime = btime(&mut Vec::new()).expect("btime");
+        let entries = [ProcEntry {
+            pid: me.pid,
+            ppid: 1,
+            pgrp: 1,
+            start: me.start,
+        }];
+        assert_eq!(reader.root_at_spawn(&entries, &mine, btime), None);
+        let readings = reader.trees(&[request(&mine, &[])]);
+        let root = &readings[0].as_ref().expect("a reading").members[0];
+        assert_eq!(root.id, me);
+        assert!(
+            root.read.is_some() && root.written.is_some(),
+            "our own io is readable: {root:?}"
+        );
     }
 
     #[test]

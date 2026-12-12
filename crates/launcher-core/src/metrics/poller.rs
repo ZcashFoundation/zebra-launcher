@@ -4,24 +4,28 @@
 //! The poller follows the supervisor's `watch<Status>` like the RPC monitor
 //! ([`crate::monitor`]): while the phase is [`Phase::Running`] and a metrics
 //! address is known, it reads the page every interval and publishes the parsed
-//! snapshot; otherwise it publishes `None`. [`FAILURE_LIMIT`] consecutive
+//! snapshot, reduced to the families in [`KEPT_FAMILIES`]; otherwise it
+//! publishes `None`. [`FAILURE_LIMIT`] consecutive
 //! failed reads also publish `None`, with one warning in the launcher log,
-//! until a read succeeds again. The task stops when the status sender or every
-//! snapshot receiver is dropped.
+//! until a read succeeds again. Each read is added to the node's request
+//! counter, which the node's RPC clients add to as well. The task stops when
+//! the status sender or every snapshot receiver is dropped.
 
 use std::{
     net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
-use launcher_types::{MetricsSnapshot, Phase, Status};
+use launcher_types::{MetricsSnapshot, Phase, Status, metrics::KEPT_FAMILIES};
 use tokio::sync::watch;
-use tracing::Instrument;
 
 use super::{ParseError, parse};
+use crate::log_span::LogSpan;
 
-/// The default polling interval.
-pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(10);
 /// How long one read may take. zebrad answers from memory, on loopback.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Consecutive failed reads after which the snapshot is withdrawn.
@@ -41,38 +45,35 @@ pub enum MetricsError {
     Parse(#[from] ParseError),
 }
 
-/// Starts the polling task.
-pub struct MetricsPoller;
-
-impl MetricsPoller {
-    /// Polls every [`DEFAULT_INTERVAL`] while zebrad runs. Must be called
-    /// inside a Tokio runtime.
-    pub fn spawn(status: watch::Receiver<Status>) -> watch::Receiver<Option<MetricsSnapshot>> {
-        Self::spawn_with(status, DEFAULT_INTERVAL)
-    }
-
-    /// Like [`MetricsPoller::spawn`], polling every `interval`. The task logs
-    /// inside the span that is current here.
-    pub fn spawn_with(
-        status: watch::Receiver<Status>,
-        interval: Duration,
-    ) -> watch::Receiver<Option<MetricsSnapshot>> {
-        let (tx, rx) = watch::channel(None);
-        tokio::spawn(run(status, interval, tx).in_current_span());
-        rx
-    }
+/// Starts the polling task, which reads the page every `interval` while zebrad runs, logging in
+/// `span` and adding each read to `requests`. A node's runtime gives the node's spec, so the
+/// lines of a renamed node name its new id, and the node's request counter, which its RPC
+/// clients add to as well. Must be called inside a Tokio runtime.
+pub fn spawn(
+    status: watch::Receiver<Status>,
+    interval: Duration,
+    span: LogSpan,
+    requests: Arc<AtomicU64>,
+) -> watch::Receiver<Option<MetricsSnapshot>> {
+    let (tx, rx) = watch::channel(None);
+    tokio::spawn(span.here().instrument(run(status, interval, tx, requests)));
+    rx
 }
 
-/// A client for zebrad's loopback endpoint: short timeout, no proxy.
-pub fn client() -> Result<reqwest::Client, reqwest::Error> {
+/// A client for zebrad's loopback endpoint: short timeout, no proxy. Its pool
+/// keeps the connection alive between reads where the node allows it.
+pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
         // zebrad is always on loopback; never route through a system proxy.
         .no_proxy()
         .build()
+        .expect(crate::rpc::BUILDS)
 }
 
-/// Reads and parses `http://<addr>/metrics` once.
+/// Reads and parses `http://<addr>/metrics` once, and keeps only the families
+/// in [`KEPT_FAMILIES`]: about 1 KB of the page's 17 KB as JSON, which every
+/// tick to the UI carries.
 pub async fn fetch(
     client: &reqwest::Client,
     addr: SocketAddr,
@@ -83,7 +84,11 @@ pub async fn fetch(
         return Err(MetricsError::Status(status.as_u16()));
     }
     let text = response.text().await?;
-    Ok(parse(&text, SystemTime::now())?)
+    let mut snapshot = parse(&text, SystemTime::now())?;
+    snapshot
+        .families
+        .retain(|family| KEPT_FAMILIES.contains(&family.name.as_str()));
+    Ok(snapshot)
 }
 
 /// The polling task.
@@ -91,14 +96,9 @@ async fn run(
     mut status: watch::Receiver<Status>,
     interval: Duration,
     tx: watch::Sender<Option<MetricsSnapshot>>,
+    requests: Arc<AtomicU64>,
 ) {
-    let client = match client() {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::error!(%err, "could not create the metrics HTTP client; metrics stay off");
-            return;
-        }
-    };
+    let client = client();
     let mut failures = 0u32;
     loop {
         let metrics_addr = {
@@ -118,6 +118,7 @@ async fn run(
             continue;
         };
 
+        requests.fetch_add(1, Ordering::Relaxed);
         let result = fetch(&client, addr).await;
         // A status change during the read makes the result stale: re-evaluate.
         if !status.has_changed().unwrap_or(true) {
@@ -165,7 +166,8 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_polled_until_running_with_an_address() {
         let (status_tx, status_rx) = watch::channel(Status::default());
-        let mut metrics = MetricsPoller::spawn_with(status_rx, Duration::from_millis(10));
+        let ten_ms = Duration::from_millis(10);
+        let mut metrics = spawn(status_rx, ten_ms, LogSpan::Current, Arc::default());
         assert_eq!(*metrics.borrow(), None);
 
         // Starting with the address known, then Running without it: still nothing.
@@ -199,7 +201,8 @@ mod tests {
             metrics_addr: Some(closed_port()),
             ..Status::default()
         });
-        let metrics = MetricsPoller::spawn_with(status_rx, Duration::from_millis(10));
+        let ten_ms = Duration::from_millis(10);
+        let metrics = spawn(status_rx, ten_ms, LogSpan::Current, Arc::default());
         // Well past FAILURE_LIMIT reads.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!metrics.has_changed().expect("the poller is alive"));
@@ -232,7 +235,7 @@ mod tests {
                 stream.shutdown().await.expect("shutdown");
             }
         });
-        let client = client().expect("client");
+        let client = client();
         let err = fetch(&client, addr).await.expect_err("404");
         assert!(matches!(err, MetricsError::Status(404)), "{err}");
         let err = fetch(&client, addr).await.expect_err("html");

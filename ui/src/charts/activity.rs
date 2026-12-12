@@ -92,6 +92,9 @@ pub struct Column {
     pub x: f32,
     pub width: f32,
     pub segments: Vec<Segment>,
+    /// The minute's lines were not received ([`MinuteBucket::unknown`]): drawn as a gap, not
+    /// as a quiet minute.
+    pub unknown: bool,
 }
 
 impl Column {
@@ -178,6 +181,7 @@ pub fn geometry(buckets: &[MinuteBucket]) -> Geometry {
             x,
             width,
             segments,
+            unknown: bucket.unknown,
         });
     }
     layout
@@ -231,6 +235,7 @@ mod tests {
             warn,
             error,
             other,
+            unknown: false,
         }
     }
 

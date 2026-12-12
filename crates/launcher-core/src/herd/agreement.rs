@@ -4,29 +4,36 @@
 //!
 //! ```text
 //!   registry ── watch<Vec<MemberInput>> ──▶ agreement[network] ── watch<HerdView> ──▶ `herd`
-//!   each node ── status, stats (best), spec ─▶ │ probes through TipSource
-//!                       a tip or phase changed  │ (a Semaphore per node, a timeout each)
+//!   each node ── status, stats (best), spec ─▶ │ probes through TipSource, over the
+//!                       a tip or phase changed  │ monitor's RpcClient of the run
+//!                                               │ (a Semaphore per node, a timeout each)
 //! ```
 //!
-//! A round runs when a node's tip or phase changes (changes within 250 ms make one round)
-//! and every 5 s for the engine's timers. Probes run concurrently, at most two per node, each
-//! with a 3 s timeout, and their answers reach the engine as they arrive, so a slow node does
-//! not hold up the others. A round whose tips moved while it ran runs once more before it is
-//! published. No locks: the actor owns the engine and the sources. A task beside each actor
-//! holds the view's sender and starts a new actor, with a fresh engine, when one panics.
+//! Rounds run only while two or more of the network's nodes with a vote are Running: then a
+//! round runs when a node's tip or phase changes (changes within 250 ms make one round) and
+//! every 10 s for the engine's timers. With fewer, there is nothing to compare: after one last
+//! round, unpublished, so the engine sees the node that left, the actor publishes
+//! [`HerdView::off`] and sleeps until a member or a phase changes, so a single node costs no
+//! probes and no timer. The engine keeps what it knew through the spell, and tells a node's
+//! runs apart by their start time (`Status::started_at`), so a node that stopped or restarted
+//! with no round to see it still goes through its probation again. Probes run concurrently,
+//! at most two per node, each with a 3 s timeout, and their answers reach the engine as they
+//! arrive, so a slow node does not hold up the others. A round whose tips moved while it ran
+//! runs once more before it is published. No locks: the actor owns the engine and the
+//! sources. A task beside each actor holds the view's sender and starts a new actor, with a
+//! fresh engine, when one panics.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
-    path::{Path, PathBuf},
+    ops::ControlFlow,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult};
+use launcher_herd::herd::{Engine, MemberFacts, Now, Probe, ProbeResult, roles::vote};
 use launcher_types::{
     Network, NodeId, NodeStats, Phase, Status,
-    herd::{BlockRef, HerdView},
+    herd::{BlockRef, HerdView, Vote},
 };
 use tokio::{
     sync::{Semaphore, mpsc, watch},
@@ -38,6 +45,7 @@ use super::tips::{RpcTipSource, TipSource};
 use crate::{
     nodes::NodeSpec,
     registry::{NodeHandle, RegistryHandle},
+    rpc::RpcClient,
 };
 
 /// The networks, each with a herd of its own.
@@ -46,7 +54,8 @@ pub const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
 /// How the actors run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HerdConfig {
-    /// A round at least this often, for the timers: the monitor's poll.
+    /// A round at least this often while the herd compares, for the timers: the monitor's
+    /// tip poll.
     pub every: Duration,
     /// Tip changes this close together make one round.
     pub coalesce: Duration,
@@ -59,7 +68,7 @@ pub struct HerdConfig {
 impl Default for HerdConfig {
     fn default() -> Self {
         HerdConfig {
-            every: Duration::from_secs(5),
+            every: Duration::from_secs(10),
             coalesce: Duration::from_millis(250),
             probe_timeout: Duration::from_secs(3),
             per_node: 2,
@@ -76,7 +85,8 @@ pub struct MemberInput {
     pub spec: watch::Receiver<NodeSpec>,
     pub status: watch::Receiver<Status>,
     pub stats: watch::Receiver<Option<NodeStats>>,
-    pub cookie_file: PathBuf,
+    /// The monitor's client of the node's current run, which the probes share.
+    pub rpc: watch::Receiver<Option<RpcClient>>,
 }
 
 impl MemberInput {
@@ -88,12 +98,17 @@ impl MemberInput {
             spec: node.watch_spec(),
             status: node.supervisor.watch_status(),
             stats: node.stats.clone(),
-            cookie_file: node.paths.rpc_cookie_file(),
+            rpc: node.rpc.clone(),
         }
     }
 
     fn network(&self) -> Network {
         self.spec.borrow().network
+    }
+
+    /// Whether it is Running and holds a chain the herd compares: not a service with no vote.
+    fn runs(&self) -> bool {
+        self.status.borrow().phase == Phase::Running && vote(self.spec.borrow().kind) != Vote::None
     }
 
     fn tip(&self) -> Option<BlockRef> {
@@ -105,12 +120,17 @@ impl MemberInput {
 
     fn facts(&self) -> MemberFacts {
         let spec = self.spec.borrow().clone();
+        let (phase, started_at) = {
+            let status = self.status.borrow();
+            (status.phase.clone(), status.started_at)
+        };
         MemberFacts {
             id: self.id.clone(),
             name: spec.name,
             kind: spec.kind,
             program: spec.program,
-            phase: self.status.borrow().phase.clone(),
+            phase,
+            started_at,
             stats: self.stats.borrow().clone(),
         }
     }
@@ -145,8 +165,8 @@ impl HerdHandle {
 /// Starts the actors over the registry's nodes and their RPC. Must be called inside a Tokio
 /// runtime.
 pub fn spawn(registry: &RegistryHandle, config: HerdConfig) -> HerdHandle {
-    spawn_with(members_of(registry), config, |addr, cookie: &Path| {
-        RpcTipSource::new(addr, cookie.to_path_buf()).ok()
+    spawn_with(members_of(registry), config, |client: &RpcClient| {
+        RpcTipSource::new(client.clone())
     })
 }
 
@@ -171,7 +191,7 @@ pub fn members_of(registry: &RegistryHandle) -> watch::Receiver<Vec<MemberInput>
 }
 
 /// Like [`spawn`], with the members and the sources given: `new_source` builds a node's
-/// source from the RPC address zebrad opened and its cookie file, for each run.
+/// source from the client its monitor made for the run, for each run.
 pub(crate) fn spawn_with<S, F>(
     members: watch::Receiver<Vec<MemberInput>>,
     config: HerdConfig,
@@ -179,7 +199,7 @@ pub(crate) fn spawn_with<S, F>(
 ) -> HerdHandle
 where
     S: TipSource,
-    F: Fn(SocketAddr, &Path) -> Option<S> + Send + Sync + 'static,
+    F: Fn(&RpcClient) -> S + Send + Sync + 'static,
 {
     let new_source = Arc::new(new_source);
     let views = NETWORKS
@@ -211,7 +231,7 @@ async fn supervise<S, F>(
     out: Arc<watch::Sender<HerdView>>,
 ) where
     S: TipSource,
-    F: Fn(SocketAddr, &Path) -> Option<S> + Send + Sync + 'static,
+    F: Fn(&RpcClient) -> S + Send + Sync + 'static,
 {
     loop {
         let (ticks_tx, ticks_rx) = mpsc::channel(1);
@@ -243,7 +263,8 @@ async fn supervise<S, F>(
 
 /// A node's source for its current run.
 struct Source<S> {
-    addr: SocketAddr,
+    /// The run's client the source was built from.
+    client: RpcClient,
     source: S,
     permits: Arc<Semaphore>,
 }
@@ -274,17 +295,43 @@ impl<S, F> Drop for Actor<S, F> {
 impl<S, F> Actor<S, F>
 where
     S: TipSource,
-    F: Fn(SocketAddr, &Path) -> Option<S> + Send + Sync + 'static,
+    F: Fn(&RpcClient) -> S + Send + Sync + 'static,
 {
     async fn run(mut self) {
+        self.follow();
+        loop {
+            let flow = if self.comparing() {
+                self.compare().await
+            } else {
+                self.idle().await
+            };
+            if flow.is_break() {
+                return;
+            }
+        }
+    }
+
+    /// Whether two or more of the network's members with a vote run: only then is there
+    /// something to compare.
+    fn comparing(&self) -> bool {
+        self.members
+            .borrow()
+            .iter()
+            .filter(|member| member.network() == self.network && member.runs())
+            .nth(1)
+            .is_some()
+    }
+
+    /// Runs a round at once, then when a tip or phase changes and every `every`, until fewer
+    /// than two members run. Breaks when the actor is to stop.
+    async fn compare(&mut self) -> ControlFlow<()> {
         let mut every = tokio::time::interval(self.config.every);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        self.follow();
         loop {
             tokio::select! {
                 changed = self.members.changed() => {
                     if changed.is_err() {
-                        return;
+                        return ControlFlow::Break(());
                     }
                     self.follow();
                 }
@@ -293,9 +340,41 @@ where
                     while self.ticks_rx.try_recv().is_ok() {}
                 }
                 _ = every.tick() => {}
-                () = self.out.closed() => return,
+                () = self.out.closed() => return ControlFlow::Break(()),
             }
-            self.round().await;
+            if !self.comparing() {
+                // One last round, unpublished, so the engine sees the node that left: back,
+                // it goes through its probation again.
+                self.round().await;
+                return ControlFlow::Continue(());
+            }
+            let view = self.round().await;
+            self.publish(view);
+        }
+    }
+
+    /// Publishes Off and waits, with no timer and no probes, until two members run. The
+    /// engine keeps what it knew: a spell Off longer than a minute restarts its timers and
+    /// the herd's grace, as a sleep does, so they never count time the herd did not watch,
+    /// and a member whose run changed meanwhile starts afresh, as the facts carry each run's
+    /// start time. Breaks when the actor is to stop.
+    async fn idle(&mut self) -> ControlFlow<()> {
+        self.sources.clear();
+        self.publish(HerdView::off(self.network, SystemTime::now()));
+        loop {
+            tokio::select! {
+                changed = self.members.changed() => {
+                    if changed.is_err() {
+                        return ControlFlow::Break(());
+                    }
+                    self.follow();
+                }
+                Some(()) = self.ticks_rx.recv() => {}
+                () = self.out.closed() => return ControlFlow::Break(()),
+            }
+            if self.comparing() {
+                return ControlFlow::Continue(());
+            }
         }
     }
 
@@ -324,9 +403,10 @@ where
         }
     }
 
-    /// One round, and once more if the tips moved meanwhile, then the view.
-    async fn round(&mut self) {
-        for pass in 0..2 {
+    /// One round, and once more if the tips moved meanwhile: the view it ends with.
+    async fn round(&mut self) -> HerdView {
+        let mut again = false;
+        loop {
             let members: Vec<MemberInput> = self
                 .members
                 .borrow()
@@ -351,10 +431,10 @@ where
                 .iter()
                 .zip(&tips)
                 .any(|(member, tip)| member.tip() != *tip);
-            if !moved || pass == 1 {
-                self.publish(view);
-                return;
+            if !moved || again {
+                return view;
             }
+            again = true;
         }
     }
 
@@ -411,41 +491,32 @@ where
         failed
     }
 
-    /// A source for each running member, rebuilt when the RPC address changes.
+    /// A source for each running member, rebuilt when its monitor makes a new client: a new
+    /// run.
     fn refresh_sources(&mut self, members: &[MemberInput]) {
         for member in members {
-            let addr = {
-                let status = member.status.borrow();
-                (status.phase == Phase::Running)
-                    .then_some(status.rpc_addr)
-                    .flatten()
-            };
-            let Some(addr) = addr else {
+            let running = member.status.borrow().phase == Phase::Running;
+            let client = running.then(|| member.rpc.borrow().clone()).flatten();
+            let Some(client) = client else {
                 self.sources.remove(&member.id);
                 continue;
             };
             if self
                 .sources
                 .get(&member.id)
-                .is_some_and(|source| source.addr == addr)
+                .is_some_and(|source| source.client.same_client(&client))
             {
                 continue;
             }
-            match (self.new_source)(addr, &member.cookie_file) {
-                Some(source) => {
-                    self.sources.insert(
-                        member.id.clone(),
-                        Source {
-                            addr,
-                            source,
-                            permits: Arc::new(Semaphore::new(self.config.per_node)),
-                        },
-                    );
-                }
-                None => {
-                    self.sources.remove(&member.id);
-                }
-            }
+            let source = (self.new_source)(&client);
+            self.sources.insert(
+                member.id.clone(),
+                Source {
+                    client,
+                    source,
+                    permits: Arc::new(Semaphore::new(self.config.per_node)),
+                },
+            );
         }
     }
 
@@ -463,47 +534,56 @@ where
 }
 
 /// Says when `member`'s tip, phase or spec changed, while it is on `network` (or its spec
-/// moved it), until its channels or the actor are gone.
-async fn forward(mut member: MemberInput, network: Network, ticks: mpsc::Sender<()>) {
+/// moved it), until its channels or the actor are gone. It reads what it compares against
+/// when it is called, not when its task first runs: the actor decides whether to compare
+/// right after it spawns the task, and with no herd it waits for a tick alone, so a change
+/// made in between must still be said.
+pub(super) fn forward(
+    mut member: MemberInput,
+    network: Network,
+    ticks: mpsc::Sender<()>,
+) -> impl Future<Output = ()> + Send + 'static {
     let tip_of = |stats: &Option<NodeStats>| stats.as_ref().and_then(|stats| stats.best.clone());
     let mut tip = tip_of(&member.stats.borrow_and_update());
     let mut phase = member.status.borrow_and_update().phase.clone();
     member.spec.borrow_and_update();
-    loop {
-        let changed = tokio::select! {
-            changed = member.stats.changed() => {
-                if changed.is_err() {
-                    return;
+    async move {
+        loop {
+            let changed = tokio::select! {
+                changed = member.stats.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let now = tip_of(&member.stats.borrow_and_update());
+                    let moved = now != tip;
+                    tip = now;
+                    moved && member.network() == network
                 }
-                let now = tip_of(&member.stats.borrow_and_update());
-                let moved = now != tip;
-                tip = now;
-                moved && member.network() == network
-            }
-            changed = member.status.changed() => {
-                if changed.is_err() {
-                    return;
+                changed = member.status.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let now = member.status.borrow_and_update().phase.clone();
+                    let moved = now != phase;
+                    phase = now;
+                    moved && member.network() == network
                 }
-                let now = member.status.borrow_and_update().phase.clone();
-                let moved = now != phase;
-                phase = now;
-                moved && member.network() == network
-            }
-            changed = member.spec.changed() => {
-                if changed.is_err() {
-                    return;
+                changed = member.spec.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    member.spec.borrow_and_update();
+                    true
                 }
-                member.spec.borrow_and_update();
-                true
+            };
+            if changed
+                && matches!(
+                    ticks.try_send(()),
+                    Err(mpsc::error::TrySendError::Closed(_))
+                )
+            {
+                return;
             }
-        };
-        if changed
-            && matches!(
-                ticks.try_send(()),
-                Err(mpsc::error::TrySendError::Closed(_))
-            )
-        {
-            return;
         }
     }
 }

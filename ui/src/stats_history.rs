@@ -3,10 +3,11 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{NodeDetails, NodeStats, PeerInfo};
+use launcher_types::{NodeStats, PeerInfo};
 
-/// How many samples are kept: four hours of the monitor's 5-second polls.
-pub const MAX_SAMPLES: usize = 4 * 60 * 60 / 5;
+/// How many samples are kept: four hours of the monitor's tips, every 10 s. A sample is filed
+/// per tip answer (`NodeStats::updated_at`), so a shorter poll would hold less than 4 h.
+pub const MAX_SAMPLES: usize = 4 * 60 * 60 / 10;
 
 /// A block rate needs at least this much time between the first and last sample of a window.
 pub const MIN_RATE_SPAN: Duration = Duration::from_secs(30);
@@ -14,6 +15,15 @@ pub const MIN_RATE_SPAN: Duration = Duration::from_secs(30);
 /// The window of the sync hero's rate and ETA, fixed so the figures do not move with the
 /// range control (the whole history while it is shorter).
 pub const HERO_RATE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// How long after a peer list its counts by direction still stand for a time
+/// ([`StatsHistory::peer_split_at`]): twice the 15 s between the Dashboard's asks, so each
+/// sample of a time the list was asked for gets them, and a sample long after the asks stopped
+/// does not.
+pub const PEER_LIST_REACH: Duration = Duration::from_secs(30);
+
+/// How many peer lists are kept: four hours of the Dashboard's asks every 15 s.
+pub const MAX_PEER_LISTS: usize = 4 * 60 * 60 / 15;
 
 /// One published statistics value, reduced to the fields the dashboard plots.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,11 +35,6 @@ pub struct Sample {
     pub peers: u32,
     pub mempool_transactions: u64,
     pub verification_progress: f64,
-    /// Peers that connected to us, from the peer list of the same poll
-    /// ([`StatsHistory::record_peers`]); `None` until a list landed.
-    pub peers_inbound: Option<u32>,
-    /// Peers we connected to, likewise.
-    pub peers_outbound: Option<u32>,
 }
 
 impl Sample {
@@ -41,8 +46,6 @@ impl Sample {
             peers: stats.peers,
             mempool_transactions: stats.mempool_transactions,
             verification_progress: stats.verification_progress,
-            peers_inbound: None,
-            peers_outbound: None,
         }
     }
 
@@ -60,22 +63,12 @@ impl Sample {
         )
     }
 
-    /// The peers by direction, `(inbound, outbound)`, when a peer list landed with the poll.
-    pub fn peer_split(&self) -> Option<(u32, u32)> {
-        Some((self.peers_inbound?, self.peers_outbound?))
-    }
-
-    /// A counted field's value, for deltas and charts. The directions read 0 while no peer
-    /// list landed; [`Sample::peer_split`] tells the two apart.
+    /// A counted field's value, for deltas and charts.
     pub fn get(&self, field: Field) -> u64 {
         match field {
             Field::Height => self.height,
-            Field::EstimatedHeight => self.estimated_height,
             Field::Peers => u64::from(self.peers),
             Field::Mempool => self.mempool_transactions,
-            Field::Behind => self.remaining(),
-            Field::PeersInbound => u64::from(self.peers_inbound.unwrap_or(0)),
-            Field::PeersOutbound => u64::from(self.peers_outbound.unwrap_or(0)),
         }
     }
 }
@@ -84,18 +77,11 @@ impl Sample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Height,
-    EstimatedHeight,
     Peers,
     Mempool,
-    /// The estimated tip minus the verified height ([`Sample::remaining`]).
-    Behind,
-    PeersInbound,
-    PeersOutbound,
 }
 
-/// The newest peer list's counts, stamped with the list's time. A list belongs to the sample
-/// with its time: the monitor stamps a poll's statistics and details with one `now`, whichever
-/// of the two lands first.
+/// A peer list's counts of connected peers by direction, and when the list was asked for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PeerSplit {
     inbound: u32,
@@ -111,85 +97,75 @@ pub fn is_connected(peer: &PeerInfo) -> bool {
     })
 }
 
-impl PeerSplit {
-    /// Counts the connected peers ([`is_connected`]) by direction.
-    fn of(details: &NodeDetails) -> Self {
-        let (inbound, outbound) = details.peers.iter().filter(|peer| is_connected(peer)).fold(
-            (0, 0),
-            |(inbound, outbound), peer| {
-                if peer.inbound {
-                    (inbound + 1, outbound)
-                } else {
-                    (inbound, outbound + 1)
-                }
-            },
-        );
-        PeerSplit {
-            inbound,
-            outbound,
-            at: details.updated_at,
-        }
-    }
-
-    /// Whether the list belongs to the poll of a sample taken at `at`: the two share one stamp.
-    fn fits(&self, at: SystemTime) -> bool {
-        self.at == at
-    }
-
-    fn apply(&self, sample: &mut Sample) {
-        sample.peers_inbound = Some(self.inbound);
-        sample.peers_outbound = Some(self.outbound);
-    }
+/// The connected peers of a list ([`is_connected`]) by direction: `(inbound, outbound)`.
+pub fn peer_split(peers: &[PeerInfo]) -> (u32, u32) {
+    peers.iter().filter(|peer| is_connected(peer)).fold(
+        (0u32, 0u32),
+        |(inbound, outbound), peer| {
+            if peer.inbound {
+                (inbound.saturating_add(1), outbound)
+            } else {
+                (inbound, outbound.saturating_add(1))
+            }
+        },
+    )
 }
 
-/// The samples kept since the launcher opened, oldest first.
+/// The samples kept since the launcher opened, oldest first, and the peer lists asked for since.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatsHistory {
     samples: Vec<Sample>,
-    peer_split: Option<PeerSplit>,
+    /// The peer lists' counts, oldest first ([`StatsHistory::record_peers`]).
+    peer_lists: Vec<PeerSplit>,
 }
 
 impl StatsHistory {
-    /// Records a published statistics value. A value with the newest sample's time is a repeat
-    /// and is ignored; an older time is filed in order; past [`MAX_SAMPLES`] the oldest go.
-    /// The newest peer list ([`StatsHistory::record_peers`]) is attached when it is from the
-    /// same poll.
+    /// Records a published statistics value. A value with the newest sample's time replaces it:
+    /// the monitor publishes the answers of `getinfo` and `getmempoolinfo` with the time of the
+    /// tip they followed, so the peers and the mempool of that round come that way, and a
+    /// repeat replaces the sample with itself. An older time means the wall clock stepped back: every sample kept was
+    /// taken before it, however it is dated, and how long before is not known, so the history
+    /// starts again from it and no rate, delta or change spans the step. Past [`MAX_SAMPLES`]
+    /// the oldest go.
     pub fn push(&mut self, stats: &NodeStats) {
-        let mut sample = Sample::from_stats(stats);
-        if self
-            .samples
-            .last()
-            .is_some_and(|newest| newest.at == sample.at)
-        {
-            return;
+        let sample = Sample::from_stats(stats);
+        match self.samples.last() {
+            Some(newest) if newest.at == sample.at => {
+                self.samples.pop();
+            }
+            Some(newest) if newest.at > sample.at => self.samples.clear(),
+            _ => {}
         }
-        if let Some(split) = self.peer_split.filter(|split| split.fits(sample.at)) {
-            split.apply(&mut sample);
-        }
-        let index = self.samples.partition_point(|s| s.at < sample.at);
-        match self.samples.get_mut(index) {
-            Some(existing) if existing.at == sample.at => *existing = sample,
-            _ => self.samples.insert(index, sample),
-        }
+        self.samples.push(sample);
         if self.samples.len() > MAX_SAMPLES {
             let excess = self.samples.len() - MAX_SAMPLES;
             self.samples.drain(..excess);
         }
     }
 
-    /// Records the peer list of a poll: its inbound and outbound counts go onto the sample with
-    /// its time, already filed or still to come. A neighbouring poll's sample is left alone.
-    pub fn record_peers(&mut self, details: &NodeDetails) {
-        let split = PeerSplit::of(details);
-        self.peer_split = Some(split);
-        let index = self.samples.partition_point(|s| s.at < split.at);
-        if let Some(sample) = self.samples.get_mut(index).filter(|s| split.fits(s.at)) {
-            split.apply(sample);
+    /// Records the counts by direction of a peer list asked for at `at`. A list for the newest
+    /// list's time replaces it. The Dashboard has one ask out at a time, so an older time means
+    /// the wall clock stepped back: the lists start again from it, as the samples do in
+    /// [`StatsHistory::push`]. Past [`MAX_PEER_LISTS`] the oldest go.
+    pub fn record_peers(&mut self, at: SystemTime, peers: &[PeerInfo]) {
+        let (inbound, outbound) = peer_split(peers);
+        let split = PeerSplit {
+            inbound,
+            outbound,
+            at,
+        };
+        match self.peer_lists.last() {
+            Some(newest) if newest.at == at => {
+                self.peer_lists.pop();
+            }
+            Some(newest) if newest.at > at => self.peer_lists.clear(),
+            _ => {}
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
+        self.peer_lists.push(split);
+        if self.peer_lists.len() > MAX_PEER_LISTS {
+            let excess = self.peer_lists.len() - MAX_PEER_LISTS;
+            self.peer_lists.drain(..excess);
+        }
     }
 
     /// The newest sample.
@@ -197,26 +173,28 @@ impl StatsHistory {
         self.samples.last()
     }
 
-    /// The newest numbers: the sample of the published `stats`, with the peer list's split
-    /// when one landed for the same poll, or the newest sample once zebrad stopped
-    /// publishing (`None` stats). The published value wins when the history has not filed
-    /// it yet.
+    /// The newest numbers: the sample of the published `stats`, or the newest sample once
+    /// zebrad stopped publishing (`None` stats).
     pub fn sample_for(&self, stats: Option<&NodeStats>) -> Option<Sample> {
-        match stats {
-            Some(stats) => Some(
-                self.latest()
-                    .filter(|sample| sample.at == stats.updated_at)
-                    .copied()
-                    .unwrap_or_else(|| Sample::from_stats(stats)),
-            ),
-            None => self.latest().copied(),
-        }
+        stats
+            .map(Sample::from_stats)
+            .or_else(|| self.latest().copied())
     }
 
     /// The oldest sample at or after `from` (the oldest of all for `None`).
     pub fn oldest_from(&self, from: Option<SystemTime>) -> Option<&Sample> {
         let start = from.map_or(0, |from| self.samples.partition_point(|s| s.at < from));
         self.samples.get(start)
+    }
+
+    /// The verified height at `at`, for a reading taken then: the newest sample's at or before
+    /// it, else the oldest sample's, the nearest after it. `None` without a sample.
+    pub fn height_at(&self, at: SystemTime) -> Option<u64> {
+        let newer = self.samples.partition_point(|s| s.at <= at);
+        self.samples[..newer]
+            .last()
+            .or_else(|| self.samples.first())
+            .map(|sample| sample.height)
     }
 
     /// The samples from `now - span` on, oldest first; all of them for `None`.
@@ -337,25 +315,49 @@ impl StatsHistory {
         Some(run[first_low].at)
     }
 
-    /// Whether any sample of the window carries a peer list's split, so the direction series
-    /// mean something.
-    pub fn has_peer_split(&self, span: Option<Duration>, now: SystemTime) -> bool {
-        self.window(span, now)
-            .iter()
-            .any(|s| s.peer_split().is_some())
+    /// The peers by direction, `(inbound, outbound)`, at a time `at`: those of the newest peer
+    /// list at or before it, at most [`PEER_LIST_REACH`] before; `None` when none is.
+    pub fn peer_split_at(&self, at: SystemTime) -> Option<(u32, u32)> {
+        let newer = self.peer_lists.partition_point(|list| list.at <= at);
+        let list = self.peer_lists[..newer].last()?;
+        at.duration_since(list.at)
+            .is_ok_and(|age| age <= PEER_LIST_REACH)
+            .then_some((list.inbound, list.outbound))
     }
 
-    /// Whether every peer list of the window counted no inbound peer (and there was one).
-    pub fn no_inbound_over(&self, span: Option<Duration>, now: SystemTime) -> bool {
-        let mut known = false;
-        for sample in self.window(span, now) {
-            match sample.peers_inbound {
-                Some(0) => known = true,
-                Some(_) => return false,
-                None => {}
+    /// Whether the peer lists of the run that began at `from` (every list for `None`) show no
+    /// inbound peer for `span` up to `now`. The lists must cover that time: the newest at most
+    /// [`PEER_LIST_REACH`] before `now`, each at most that long after the one before it, back
+    /// to one at or before `now - span`, and none of them with an inbound peer. One list, lists
+    /// of a shorter time, or lists with a gap between them (the Dashboard was not shown, an ask
+    /// failed) say nothing: inbound peers take minutes to find a node that just started, and
+    /// come and go meanwhile.
+    pub fn no_inbound_over(
+        &self,
+        span: Duration,
+        from: Option<SystemTime>,
+        now: SystemTime,
+    ) -> bool {
+        let Some(cutoff) = now.checked_sub(span) else {
+            return false;
+        };
+        let start = from.map_or(0, |from| self.peer_lists.partition_point(|l| l.at < from));
+        let end = self.peer_lists.partition_point(|l| l.at <= now);
+        let Some(run) = self.peer_lists.get(start..end) else {
+            return false;
+        };
+        let mut later = now;
+        for list in run.iter().rev() {
+            let gap = later.duration_since(list.at).unwrap_or(Duration::ZERO);
+            if gap > PEER_LIST_REACH || list.inbound > 0 {
+                return false;
             }
+            if list.at <= cutoff {
+                return true;
+            }
+            later = list.at;
         }
-        known
+        false
     }
 }
 
@@ -381,7 +383,8 @@ mod tests {
             mempool_transactions: secs,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: at(secs),
         }
@@ -414,22 +417,9 @@ mod tests {
         }
     }
 
-    fn details(secs: u64, peers: Vec<PeerInfo>) -> NodeDetails {
-        NodeDetails {
-            peers,
-            best_block_hash: None,
-            headers: None,
-            difficulty: None,
-            size_on_disk: None,
-            chain_supply_zec: None,
-            value_pools: Vec::new(),
-            active_upgrade: None,
-            subversion: None,
-            protocol_version: None,
-            mempool_bytes: None,
-            mempool_usage: None,
-            updated_at: at(secs),
-        }
+    /// `n` connected outbound peers.
+    fn outbound(n: usize) -> Vec<PeerInfo> {
+        (0..n).map(|_| peer(false, None)).collect()
     }
 
     #[test]
@@ -437,29 +427,188 @@ mod tests {
         let mut history = history(&[(0, 100), (5, 110), (10, 120)]);
         // The same event delivered twice.
         history.push(&stats(10, 120));
-        history.push(&stats(10, 999));
         assert_eq!(history.window(None, at(10)).len(), 3);
         assert_eq!(history.latest().unwrap().height, 120);
-        // A late sample is filed in order; one for a known older time replaces it.
-        history.push(&stats(7, 115));
+        // An older sample: the clock stepped back. The history starts again from it.
         history.push(&stats(5, 111));
         let heights: Vec<_> = history
             .window(None, at(10))
             .iter()
             .map(|s| (s.at, s.height))
             .collect();
+        assert_eq!(heights, vec![(at(5), 111)]);
+        assert_eq!(history.oldest_from(None).map(|s| s.height), Some(111));
         assert_eq!(
-            heights,
-            vec![(at(0), 100), (at(5), 111), (at(7), 115), (at(10), 120)]
+            history.oldest_from(Some(at(3))).map(|s| s.height),
+            Some(111)
         );
-        assert!(!history.is_empty());
-        assert!(StatsHistory::default().is_empty());
-        assert_eq!(history.oldest_from(None).map(|s| s.height), Some(100));
+        assert_eq!(history.oldest_from(Some(at(6))), None);
+    }
+
+    /// M3 review: the monitor's `getinfo` and `getmempoolinfo` tiers publish their answers with
+    /// the time of the tip they followed, and a value with the newest sample's time was dropped
+    /// as a repeat. A tick built between the tip's answer and theirs filed the round's old peer
+    /// and mempool counts, and the tiles, which prefer the filed sample of the published time,
+    /// kept them until the next tip. The value now replaces the sample of its time.
+    #[test]
+    fn a_later_answer_of_the_tips_round_replaces_its_sample() {
+        let mut history = history(&[(0, 100), (10, 110)]);
+        // The tip answered first, with the peers and mempool of the round before.
+        let tip = NodeStats {
+            peers: 8,
+            mempool_transactions: 3,
+            ..stats(20, 120)
+        };
+        history.push(&tip);
+        // `getinfo` and `getmempoolinfo` answer milliseconds later, with the tip's time.
+        let round = NodeStats {
+            peers: 12,
+            mempool_transactions: 7,
+            ..tip.clone()
+        };
+        history.push(&round);
+        let newest = history.latest().expect("a sample");
         assert_eq!(
-            history.oldest_from(Some(at(6))).map(|s| s.height),
-            Some(115)
+            (newest.at, newest.peers, newest.mempool_transactions),
+            (at(20), 12, 7)
         );
-        assert_eq!(history.oldest_from(Some(at(11))), None);
+        assert_eq!(history.window(None, at(20)).len(), 3, "replaced, not added");
+        let shown = history.sample_for(Some(&round)).expect("a sample");
+        assert_eq!((shown.peers, shown.mempool_transactions), (12, 7));
+    }
+
+    /// Bugs-deferred row 18: the wall clock steps back 5 h, as on a dual-boot computer whose
+    /// clock keeps local time. The samples after the step are dated before every kept one and
+    /// were filed first: the newest sample stayed the one from before the step, and the last
+    /// height change was 5 h in the future, so the stall rules could not fire for 5 h.
+    #[test]
+    fn a_backward_clock_step_keeps_the_newest_sample_latest() {
+        let mut history = StatsHistory::default();
+        for (secs, height) in (18_000..=18_060).step_by(5).zip(100..) {
+            history.push(&stats(secs, height));
+        }
+        history.record_peers(at(18_060), &outbound(8));
+        // The clock steps back 5 h.
+        history.push(&stats(65, 113));
+        assert_eq!(
+            history.latest().map(|s| (s.at, s.height)),
+            Some((at(65), 113))
+        );
+        assert!(
+            history
+                .last_height_change_at()
+                .is_none_or(|change| change <= at(65)),
+            "not in the future"
+        );
+        history.push(&stats(70, 114));
+        let now = at(70);
+        assert_eq!(history.latest().map(|s| s.height), Some(114));
+        assert_eq!(history.last_height_change_at(), Some(now));
+        let heights: Vec<_> = history.window(None, now).iter().map(|s| s.height).collect();
+        assert_eq!(heights, [113, 114], "only the samples after the step");
+        // The peer lists follow it too: the first list after the step drops the one before.
+        assert_eq!(history.peer_split_at(at(18_060)), Some((0, 8)));
+        history.record_peers(now, &[peer(true, None)]);
+        assert_eq!(history.peer_split_at(at(18_060)), None);
+        assert_eq!(history.peer_split_at(now), Some((1, 0)));
+
+        // A short step: the sample dated 30 s was taken before the one dated 60 s, so more
+        // than 10 s before the new one. No rate spans the step, until the samples after it
+        // span MIN_RATE_SPAN.
+        let mut short = self::history(&[(0, 100), (30, 130), (60, 190)]);
+        short.push(&stats(40, 200));
+        let now = at(40);
+        let samples: Vec<_> = short
+            .window(None, now)
+            .iter()
+            .map(|s| (s.at, s.height))
+            .collect();
+        assert_eq!(samples, [(at(40), 200)]);
+        assert_eq!(short.block_rate(None, now), None);
+        short.push(&stats(70, 230));
+        let rate = short.block_rate(None, at(70)).unwrap();
+        assert!((rate - 60.0).abs() < 1e-9, "30 blocks in 30 s: {rate}");
+    }
+
+    /// Review of bugs-deferred row 18's fix: a node syncs at 100 blocks a minute and the wall
+    /// clock steps back 1 h. The samples kept that are dated before the new one were taken more
+    /// than an hour before it, so the sync hero's rate over its 15 min window counted 1 h 15 min
+    /// of blocks as 15 min, about 500 blocks a minute, and its ETA was 5 times too short; the
+    /// Height delta over a range was inflated the same way. No rate or delta spans the step.
+    #[test]
+    fn no_rate_or_delta_spans_a_backward_step() {
+        // Two hours at 100 blocks a minute: 10 blocks every 6 s.
+        let mut history = StatsHistory::default();
+        for (secs, height) in (0..=7200).step_by(6).zip((1_000_000..).step_by(10)) {
+            history.push(&stats(secs, height));
+        }
+        let rate = history
+            .block_rate(Some(HERO_RATE_WINDOW), at(7200))
+            .unwrap();
+        assert!((rate - 100.0).abs() < 1e-9, "{rate}");
+        let top = history.latest().unwrap().height;
+        let hour = Some(Duration::from_secs(3600));
+        // The clock steps back 1 h; the node goes on at the same pace.
+        let push_from = |history: &mut StatsHistory, from: u64, to: u64| {
+            for secs in (from..=to).step_by(6) {
+                history.push(&stats(secs, top + (secs - 3600) / 6 * 10));
+            }
+        };
+        push_from(&mut history, 3606, 3606);
+        let now = at(3606);
+        assert_eq!(history.block_rate(Some(HERO_RATE_WINDOW), now), None);
+        assert_eq!(
+            history.eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now),
+            None
+        );
+        assert_eq!(history.delta(Field::Height, hour, now), None);
+        // Until the samples after the step span MIN_RATE_SPAN.
+        push_from(&mut history, 3612, 3630);
+        assert_eq!(history.block_rate(Some(HERO_RATE_WINDOW), at(3630)), None);
+        push_from(&mut history, 3636, 3636);
+        let now = at(3636);
+        let rate = history.block_rate(Some(HERO_RATE_WINDOW), now).unwrap();
+        assert!((rate - 100.0).abs() < 1e-9, "{rate}");
+        assert_eq!(history.delta(Field::Height, hour, now), Some(50));
+        let remaining = history.latest().unwrap().remaining();
+        let eta = history
+            .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now)
+            .unwrap();
+        let expected = remaining as f64 * 60.0 / 100.0;
+        assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
+    }
+
+    /// Review of bugs-deferred row 18's fix: the lists kept that are dated before the first one
+    /// after a step back were asked for before the lists it dropped, so they joined the lists
+    /// after it with no gap. Here the dropped lists had an inbound peer: the lists said 15
+    /// minutes without one after only 10. The lists start again from the step.
+    #[test]
+    fn peer_lists_from_before_a_backward_step_do_not_count() {
+        let mut history = StatsHistory::default();
+        for secs in (0..=600).step_by(15) {
+            let inbound = (450..=600).contains(&secs);
+            history.record_peers(at(secs), &[peer(inbound, None)]);
+        }
+        // The clock steps back 5 min.
+        for secs in (300..=900).step_by(15) {
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(!history.no_inbound_over(NO_INBOUND, None, at(900)));
+        for secs in (915..=1200).step_by(15) {
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(history.no_inbound_over(NO_INBOUND, None, at(1200)));
+    }
+
+    #[test]
+    fn height_at_is_the_newest_sample_up_to_the_time() {
+        let history = history(&[(10, 100), (20, 110), (30, 120)]);
+        assert_eq!(history.height_at(at(20)), Some(110), "a sample at the time");
+        assert_eq!(history.height_at(at(29)), Some(110), "the one before");
+        assert_eq!(history.height_at(at(90)), Some(120), "after the newest");
+        // Before every sample, the nearest is the oldest.
+        assert_eq!(history.height_at(at(0)), Some(100));
+        assert_eq!(StatsHistory::default().height_at(at(20)), None);
     }
 
     #[test]
@@ -615,7 +764,6 @@ mod tests {
         // Peers: 8 + secs % 3, so 8 then 8 then 8 here; make one differ.
         let mixed = self::history(&[(0, 1), (1, 1), (2, 1)]);
         assert_eq!(mixed.delta(Field::Peers, None, now), Some(2));
-        assert_eq!(mixed.delta(Field::EstimatedHeight, None, now), Some(0));
         assert_eq!(
             StatsHistory::default().delta(Field::Height, None, now),
             None
@@ -625,15 +773,8 @@ mod tests {
     #[test]
     fn behind_is_the_estimate_minus_the_height() {
         let sample = Sample::from_stats(&stats(0, 2_952_680));
-        assert_eq!(sample.get(Field::Behind), 167_320);
-        assert_eq!(sample.get(Field::Behind), sample.remaining());
-        assert_eq!(
-            Sample::from_stats(&stats(0, 3_130_000)).get(Field::Behind),
-            0
-        );
-        // Converging while syncing: the delta of the field is negative.
-        let history = history(&[(0, 100), (60, 1100)]);
-        assert_eq!(history.delta(Field::Behind, None, at(60)), Some(-1000));
+        assert_eq!(sample.remaining(), 167_320);
+        assert_eq!(Sample::from_stats(&stats(0, 3_130_000)).remaining(), 0);
     }
 
     #[test]
@@ -651,19 +792,15 @@ mod tests {
         // A fall is not a rise, a rise after it is.
         let fell = history(&[(0, 100), (5, 90), (10, 95), (15, 95)]);
         assert_eq!(fell.last_height_change_at(), Some(at(10)));
-        // Any change counts for the general accessor, the estimate included.
+        // Any change counts for the general accessor.
         assert_eq!(fell.last_change_at(Field::Height), Some(at(10)));
-        assert_eq!(fell.last_change_at(Field::EstimatedHeight), None);
-        let mut estimate_moved = fell.clone();
-        estimate_moved.push(&NodeStats {
-            estimated_height: 3_120_010,
+        let mut peers_moved = fell.clone();
+        peers_moved.push(&NodeStats {
+            peers: 30,
             ..stats(20, 95)
         });
-        assert_eq!(
-            estimate_moved.last_change_at(Field::EstimatedHeight),
-            Some(at(20))
-        );
-        assert_eq!(estimate_moved.last_height_change_at(), Some(at(10)));
+        assert_eq!(peers_moved.last_change_at(Field::Peers), Some(at(20)));
+        assert_eq!(peers_moved.last_height_change_at(), Some(at(10)));
         let _ = now;
     }
 
@@ -697,12 +834,9 @@ mod tests {
     }
 
     #[test]
-    fn peer_lists_split_the_sample_of_their_poll() {
-        let mut history = history(&[(0, 100), (5, 110)]);
-        assert_eq!(history.latest().unwrap().peer_split(), None);
-        assert!(!history.has_peer_split(None, at(5)));
-        assert!(!history.no_inbound_over(None, at(5)));
-        // The list of the same poll, landing after the stats: the sample of its time takes it.
+    fn peer_lists_split_the_times_they_reach() {
+        let mut history = history(&[(0, 100), (10, 110)]);
+        assert_eq!(history.peer_split_at(at(10)), None);
         let list = vec![
             peer(true, None),
             peer(false, None),
@@ -710,74 +844,139 @@ mod tests {
             peer(false, Some("failed")),
             peer(true, Some("Responded")),
         ];
-        history.record_peers(&details(5, list.clone()));
+        assert_eq!(peer_split(&list), (2, 2), "failed peers not counted");
+        assert_eq!(peer_split(&[]), (0, 0));
+        history.record_peers(at(12), &list);
+        assert_eq!(history.peer_split_at(at(11)), None, "before the list");
+        assert_eq!(history.peer_split_at(at(12)), Some((2, 2)));
+        assert_eq!(history.peer_split_at(at(42)), Some((2, 2)));
+        assert_eq!(history.peer_split_at(at(43)), None, "past PEER_LIST_REACH");
+        // The published stats are the newest numbers; without them, the newest sample.
+        history.push(&stats(20, 120));
         let newest = *history.latest().unwrap();
-        assert_eq!(
-            newest.peer_split(),
-            Some((2, 2)),
-            "failed peers not counted"
-        );
-        // The published stats of that poll read with the split; newer stats, not filed yet,
-        // without it; no stats at all gives the newest sample.
-        assert_eq!(history.sample_for(Some(&stats(5, 110))), Some(newest));
-        let unfiled = history.sample_for(Some(&stats(7, 111))).unwrap();
-        assert_eq!((unfiled.height, unfiled.peer_split()), (111, None));
+        assert_eq!(history.sample_for(Some(&stats(20, 120))), Some(newest));
+        let unfiled = history.sample_for(Some(&stats(25, 121))).unwrap();
+        assert_eq!(unfiled.height, 121);
         assert_eq!(history.sample_for(None), Some(newest));
         assert_eq!(StatsHistory::default().sample_for(None), None);
-        assert_eq!(newest.get(Field::PeersInbound), 2);
-        assert_eq!(newest.get(Field::PeersOutbound), 2);
-        assert_eq!(history.window(None, at(6))[0].peer_split(), None);
-        assert!(history.has_peer_split(None, at(6)));
-        // A list landing before its stats is attached when they come.
-        history.record_peers(&details(10, vec![peer(false, None)]));
-        history.push(&stats(10, 120));
-        assert_eq!(history.latest().unwrap().peer_split(), Some((0, 1)));
-        // The previous poll's list is not attached to the next poll's sample.
-        history.push(&stats(40, 130));
-        assert_eq!(history.latest().unwrap().peer_split(), None);
-        // The list goes to the sample of its time, not the newest one.
-        history.push(&stats(45, 131));
-        history.record_peers(&details(40, vec![peer(true, None)]));
-        let samples = history.window(None, at(45));
-        assert_eq!(samples[samples.len() - 2].peer_split(), Some((1, 0)));
-        assert_eq!(samples[samples.len() - 1].peer_split(), None);
-        // A list of a poll whose sample landed first, a neighbouring poll's sample already
-        // filed: neither neighbour takes it.
-        history.record_peers(&details(43, vec![peer(true, None), peer(true, None)]));
-        let samples = history.window(None, at(45));
-        assert_eq!(samples[samples.len() - 2].peer_split(), Some((1, 0)));
-        assert_eq!(samples[samples.len() - 1].peer_split(), None);
-        assert!(
-            !history.no_inbound_over(None, at(45)),
-            "one split has inbound"
-        );
-        // "No inbound peers" over a range needs every known split at zero inbound.
-        let mut quiet = StatsHistory::default();
-        quiet.push(&stats(0, 1));
-        quiet.push(&stats(5, 2));
-        assert!(!quiet.no_inbound_over(None, at(5)), "nothing known");
-        quiet.record_peers(&details(5, vec![peer(false, None)]));
-        assert!(quiet.no_inbound_over(None, at(5)));
-        quiet.push(&stats(30, 3));
-        assert!(
-            quiet.no_inbound_over(None, at(30)),
-            "unknown samples do not count"
-        );
-        quiet.record_peers(&details(30, vec![peer(true, None)]));
-        assert!(!quiet.no_inbound_over(None, at(30)));
-        assert!(!quiet.no_inbound_over(Some(Duration::from_secs(1)), at(30)));
-        // A list far from every sample is kept for the next push only.
-        let mut late = StatsHistory::default();
-        late.record_peers(&details(0, vec![peer(true, None)]));
-        late.push(&stats(100, 1));
-        assert_eq!(late.latest().unwrap().peer_split(), None);
-        assert_eq!(
-            PeerSplit::of(&details(0, Vec::new())),
-            PeerSplit {
-                inbound: 0,
-                outbound: 0,
-                at: at(0)
+
+        // A newer list takes over from its own time on, and a list for a known time replaces
+        // it.
+        let mut history = StatsHistory::default();
+        history.record_peers(at(55), &outbound(1));
+        history.record_peers(at(65), &[peer(true, None)]);
+        let splits =
+            |history: &StatsHistory| [50, 60, 70].map(|secs| history.peer_split_at(at(secs)));
+        assert_eq!(splits(&history), [None, Some((0, 1)), Some((1, 0))]);
+        history.record_peers(at(65), &outbound(3));
+        assert_eq!(splits(&history), [None, Some((0, 1)), Some((0, 3))]);
+    }
+
+    #[test]
+    fn the_oldest_peer_lists_go_past_the_cap() {
+        let mut history = StatsHistory::default();
+        for i in 0..(MAX_PEER_LISTS as u64 + 10) {
+            history.record_peers(at(i * 15), &outbound(8));
+        }
+        assert_eq!(history.peer_lists.len(), MAX_PEER_LISTS);
+        assert_eq!(history.peer_lists[0].at, at(150));
+    }
+
+    /// The caption's "not reachable" rule: no inbound peer over 15 minutes.
+    const NO_INBOUND: Duration = Duration::from_secs(15 * 60);
+
+    /// Bugs-deferred row 19: a node restarted at the tip lists its outbound peers first, and
+    /// inbound peers take minutes to come back. One list without them is no evidence that the
+    /// P2P port is unreachable. Before, `no_inbound_over` said it was from that first list on.
+    #[test]
+    fn one_list_without_inbound_peers_is_not_unreachable() {
+        let mut history = StatsHistory::default();
+        history.push(&stats(0, 3_120_000));
+        history.record_peers(at(0), &outbound(8));
+        assert!(!history.no_inbound_over(NO_INBOUND, Some(at(0)), at(5)));
+        assert!(!history.no_inbound_over(NO_INBOUND, None, at(5)));
+        assert!(!StatsHistory::default().no_inbound_over(NO_INBOUND, None, at(5)));
+    }
+
+    /// Bugs-deferred row 19: the lists must cover the whole span, the Dashboard's asks every
+    /// 15 s from the start of the run.
+    #[test]
+    fn lists_covering_fifteen_minutes_without_inbound_are_unreachable() {
+        let from = Some(at(0));
+        let mut history = StatsHistory::default();
+        for secs in (0..=885).step_by(15) {
+            history.push(&stats(secs, 3_120_000));
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(899)));
+        history.record_peers(at(900), &outbound(8));
+        assert!(history.no_inbound_over(NO_INBOUND, from, at(900)));
+        // A list with an inbound peer in the span says it is reachable, until the lists after
+        // it cover the span again.
+        history.record_peers(at(915), &[peer(true, None)]);
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(915)));
+        for secs in (930..=1815).step_by(15) {
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1814)));
+        assert!(history.no_inbound_over(NO_INBOUND, from, at(1830)));
+        // Lists that stopped (the Dashboard is not shown) say nothing of the time since.
+        assert!(history.no_inbound_over(NO_INBOUND, from, at(1845)));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(1846)));
+        // A gap between lists is no evidence either: inbound peers may have come and gone.
+        history.record_peers(at(3000), &outbound(8));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(3000)));
+        // One failed ask leaves two intervals between lists, which still count; two failed
+        // asks in a row do not.
+        let skipping = |missing: &[u64]| {
+            let mut history = StatsHistory::default();
+            for secs in (0..=900).step_by(15).filter(|secs| !missing.contains(secs)) {
+                history.record_peers(at(secs), &outbound(8));
             }
+            history
+        };
+        assert!(skipping(&[450]).no_inbound_over(NO_INBOUND, from, at(900)));
+        assert!(!skipping(&[450, 465]).no_inbound_over(NO_INBOUND, from, at(900)));
+    }
+
+    /// Review of bugs-deferred row 19's fix: two snapshots 20 minutes apart, the Dashboard
+    /// shown for a minute each time, both without an inbound peer at that moment, are not 15
+    /// minutes without one. Before, the older one "covered" the span and the caption said the
+    /// P2P port was not reachable.
+    #[test]
+    fn two_snapshots_far_apart_are_not_fifteen_minutes_without_inbound() {
+        let from = Some(at(0));
+        let mut history = StatsHistory::default();
+        for secs in (1200..=1260).step_by(15) {
+            history.push(&stats(secs, 3_120_000));
+            history.record_peers(at(secs), &outbound(8));
+        }
+        history.record_peers(at(2400), &outbound(8));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(2400)));
+        assert!(!history.no_inbound_over(NO_INBOUND, from, at(2410)));
+    }
+
+    /// Bugs-deferred row 19: a node started again has no inbound peers yet, so the lists of the
+    /// run before, however long without them, do not cover its first minutes.
+    #[test]
+    fn lists_from_an_earlier_run_do_not_count() {
+        let mut history = StatsHistory::default();
+        for secs in (0..=1200).step_by(15) {
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(history.no_inbound_over(NO_INBOUND, Some(at(0)), at(1200)));
+        // Restarted at 1210 s.
+        let run = Some(at(1210));
+        history.record_peers(at(1215), &outbound(8));
+        assert!(!history.no_inbound_over(NO_INBOUND, run, at(1220)));
+        assert!(
+            history.no_inbound_over(NO_INBOUND, None, at(1220)),
+            "every list counts without a run start"
         );
+        for secs in (1230..=2115).step_by(15) {
+            history.record_peers(at(secs), &outbound(8));
+        }
+        assert!(!history.no_inbound_over(NO_INBOUND, run, at(2114)));
+        assert!(history.no_inbound_over(NO_INBOUND, run, at(2115)));
     }
 }

@@ -12,7 +12,6 @@ use std::{
     fmt::Display,
     future::Future,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
     time::Duration,
 };
 
@@ -22,12 +21,14 @@ use launcher_core::{
     diagnostics,
     firstrun::{self, LegacyLocations},
     supervisor::StartOptions,
+    tick::Visibility,
 };
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft, NodeId,
-    NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, Settings, Status, ZebradChannel,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeUpdate, OpenTarget, PeerInfo,
+    Settings, Status, ZebradChannel,
     herd::HerdView,
+    history::{SeriesKind, SeriesReply, Span},
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
@@ -117,20 +118,37 @@ pub fn get_status(state: State<'_, AppState>, node: NodeId) -> Result<Status, St
     Ok(state.node(&node)?.supervisor.status())
 }
 
-/// Streams the node's output to `channel`: first the retained history, then
-/// live lines in batches every 100 ms. A newer subscription to the same node
-/// ends this one.
+/// Streams the node's output to `channel`: first the retained history (at
+/// most 2,000 lines, the supervisor's ring) from `since` on, the lines the UI
+/// does not hold yet ([`launcher_core::supervisor::LogSubscription::from_seq`];
+/// all of it without), then live lines in batches, each sent 100 ms after its
+/// first line or once it holds 1,000
+/// ([`launcher_core::stream::pump_logs`]). The window streams one node's log:
+/// a newer subscription, to any node, ends this one, and so does
+/// `unsubscribe_logs`. The subscription before this one ends even when this
+/// one fails: the UI no longer shows that node.
 #[tauri::command]
 pub async fn subscribe_logs(
     state: State<'_, AppState>,
     node: NodeId,
+    since: Option<u64>,
     channel: Channel<Vec<LogLine>>,
 ) -> Result<(), String> {
+    let turn = state.registry.new_log_subscription();
     let node = state.node(&node)?;
-    let mine = node.log_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    let subscription = node.supervisor.subscribe().await.map_err(message)?;
-    bridge::forward_logs(subscription, channel, node.log_generation.clone(), mine);
+    let mut subscription = node.supervisor.subscribe().await.map_err(message)?;
+    if let Some(since) = since {
+        subscription = subscription.from_seq(since);
+    }
+    bridge::forward_logs(subscription, channel, turn);
     Ok(())
+}
+
+/// Ends the window's log subscription: the UI shows no node's log (no
+/// Dashboard or Logs page, or a hidden window).
+#[tauri::command]
+pub fn unsubscribe_logs(state: State<'_, AppState>) {
+    state.registry.end_log_subscription();
 }
 
 /// The node's retained log lines with `seq >= since`, oldest first.
@@ -319,26 +337,16 @@ pub async fn set_settings(
         .map_err(message)
 }
 
-/// The node's latest statistics, `None` while it is not running or has not
-/// answered yet.
+/// The node's peers, asked of zebrad now (`getpeerinfo`) through its RPC
+/// client: nothing polls them, and the UI asks every 15 s while it shows the
+/// node's peer table. `None` while the node is not running.
 #[tauri::command]
-pub fn get_node_stats(
+pub async fn get_node_peers(
     state: State<'_, AppState>,
     node: NodeId,
-) -> Result<Option<NodeStats>, String> {
-    Ok(state.node(&node)?.stats.borrow().clone())
-}
-
-/// The details behind the node's statistics (peers, chain supply, the active
-/// network upgrade, ...), from the same poll; `None` whenever
-/// `get_node_stats` is. Every change is also sent as the `node_details`
-/// event.
-#[tauri::command]
-pub fn get_node_details(
-    state: State<'_, AppState>,
-    node: NodeId,
-) -> Result<Option<NodeDetails>, String> {
-    Ok(state.node(&node)?.details.borrow().clone())
+) -> Result<Option<Vec<PeerInfo>>, String> {
+    let handle = state.node(&node)?;
+    on_node(&node, handle.peers()).await.map_err(message)
 }
 
 /// The offline book, configuration and changes pages for the node's fixed
@@ -353,34 +361,28 @@ pub async fn get_node_docs<R: Runtime>(
     on_node(&node, blocking(move || docs::load(&app, channel))).await?
 }
 
-/// The latest read of the node's Prometheus metrics page, `None` while it is
-/// not running, has not answered yet, or stopped answering. Every change is
-/// also sent as the `metrics` event.
+/// The chart series of `nodes` from the stored history: each a node's id,
+/// `zeal` for Zeal's own processes or `machine` for the computer; a name
+/// with no history gets none. `span` reads the last 6 h of 10 s rows (1 h,
+/// 6 h), the minute rows (1 and 7 days) or the 10-minute rows (30 days,
+/// all), back from the newest row, whose time the answer carries (`at`).
+/// With `since` (Unix seconds), the `at` of the answer before, only the
+/// points of rows taken after it, so a chart that refreshes gets a few; a
+/// `since` past `at` (the clock stepped back) gets the whole span, and the
+/// answer's `since` is then empty.
 #[tauri::command]
-pub fn get_metrics(
+pub async fn get_series(
     state: State<'_, AppState>,
-    node: NodeId,
-) -> Result<Option<MetricsSnapshot>, String> {
-    Ok(state.node(&node)?.metrics.borrow().clone())
-}
-
-/// The newest sample of the node's process tree (CPU, memory, disk I/O and
-/// processes), `None` while it has no run or on a platform that is not
-/// measured yet. Every change is also sent as the `node_resources` event.
-#[tauri::command]
-pub fn get_node_resources(
-    state: State<'_, AppState>,
-    node: NodeId,
-) -> Result<Option<NodeResources>, String> {
-    Ok(state.node(&node)?.resources.borrow().clone())
-}
-
-/// The newest sample of the computer's CPU and memory, `None` before the
-/// first reading and on a platform that is not measured yet. Every change is
-/// also sent as the `machine_resources` event.
-#[tauri::command]
-pub fn get_machine_resources(state: State<'_, AppState>) -> Option<MachineResources> {
-    state.machine.borrow().clone()
+    nodes: Vec<String>,
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+) -> Result<SeriesReply, String> {
+    state
+        .recorder
+        .series(nodes, kind, span, since)
+        .await
+        .ok_or_else(|| "the history recorder did not answer".to_owned())
 }
 
 /// Each network's herd now, Mainnet first. Every change is also sent as the
@@ -388,6 +390,16 @@ pub fn get_machine_resources(state: State<'_, AppState>) -> Option<MachineResour
 #[tauri::command]
 pub fn get_herd(state: State<'_, AppState>) -> Vec<HerdView> {
     state.herd.views()
+}
+
+/// Whether the UI's page is shown, from its `visibilitychange` events and
+/// once as it starts ([`Visibility`]). While it is hidden no `tick` is built
+/// and the `herd` events wait; each call that says shown brings a `tick` with
+/// every current value at once and the latest `herd` of a network that
+/// changed while hidden.
+#[tauri::command]
+pub fn set_ui_visible(visibility: State<'_, Visibility>, visible: bool) {
+    visibility.set(visible);
 }
 
 fn path_arg(path: &Path) -> String {
@@ -560,35 +572,20 @@ pub async fn delete_legacy_state(state: State<'_, AppState>) -> Result<u64, Stri
     .await?
 }
 
-/// Deletes the node's chain state (config, logs and the RPC cookie stay) and
-/// returns the bytes freed. Only while the node is stopped; the UI asks for
-/// confirmation first.
-///
-/// The state is not walked just to count it: the bytes come from a size
-/// measured earlier this session ([`AppState::sizes`]), and are 0 when none
-/// was, which the UI should show as "unknown".
+/// Deletes the node's chain state and returns the bytes freed
+/// ([`launcher_core::registry::RegistryHandle::delete_data`]). Only while the
+/// node is stopped; the UI asks for confirmation first.
 #[tauri::command]
 pub async fn delete_node_data(state: State<'_, AppState>, node: NodeId) -> Result<u64, String> {
-    let handle = state.node(&node)?;
-    let _data = handle.gates.data_change_permit()?;
-    let roots = handle.data_roots();
-    let dir = handle.state_dir();
-    let sizes = state.sizes.clone();
-    on_node(
-        &node,
-        blocking(move || {
-            let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-            firstrun::delete_node_data(&dir, &roots, &sizes)
-        }),
-    )
-    .await?
-    .map_err(message)
+    on_node(&node, state.registry.delete_data(&node))
+        .await
+        .map_err(message)
 }
 
 /// The diagnostics text for a bug report ([`diagnostics::bundle`]): versions,
 /// OS, the stable zebrad binary, the settings, the updater's records and the
 /// launcher log, then for each node its spec, resolved channel binary, stop grace, status,
-/// statistics, newest process tree sample, `zebrad.toml` and the last lines
+/// statistics, RPC problem, newest process tree sample, `zebrad.toml` and the last lines
 /// of its log, and the computer's newest sample ([`diagnostics::machine_section`]).
 /// The UI copies it to the clipboard.
 #[tauri::command]
@@ -605,6 +602,7 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
                 node.paths.clone(),
                 node.supervisor.status(),
                 node.stats.borrow().clone(),
+                node.rpc_error.borrow().clone(),
                 node.resources.borrow().clone(),
                 node.supervisor.stop_grace(),
             )
@@ -616,14 +614,17 @@ pub async fn copy_diagnostics(state: State<'_, AppState>) -> Result<String, Stri
         let reports: Vec<diagnostics::NodeReport<'_>> = nodes
             .iter()
             .map(
-                |(info, files, status, stats, resources, stop_grace)| diagnostics::NodeReport {
-                    info,
-                    paths: files,
-                    sidecar: Some(sidecar::resolve(&paths, info.program.channel())),
-                    status,
-                    stats: stats.as_ref(),
-                    resources: resources.as_ref(),
-                    stop_grace: *stop_grace,
+                |(info, files, status, stats, rpc_error, resources, stop_grace)| {
+                    diagnostics::NodeReport {
+                        info,
+                        paths: files,
+                        sidecar: Some(sidecar::resolve(&paths, info.program.channel())),
+                        status,
+                        stats: stats.as_ref(),
+                        rpc_error: rpc_error.as_ref(),
+                        resources: resources.as_ref(),
+                        stop_grace: *stop_grace,
+                    }
                 },
             )
             .collect();

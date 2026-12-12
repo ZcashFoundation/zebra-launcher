@@ -999,7 +999,7 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
                 >
                     <p>
                         "This deletes the chain state in " <code>{state_folder}</code>
-                        " and nothing else: zebrad.toml, the launcher settings, the logs and the RPC cookie stay. The next start syncs the chain from scratch, which takes a day or more on Mainnet."
+                        " and the node's stored history: zebrad.toml, the launcher settings, the logs and the RPC cookie stay. The next start syncs the chain from scratch, which takes a day or more on Mainnet."
                     </p>
                 </TypedConfirm>
             </Show>

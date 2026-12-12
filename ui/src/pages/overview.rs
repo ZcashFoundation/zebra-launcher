@@ -7,6 +7,7 @@ use launcher_types::{NodeInfo, NodeKind, NodeRole, PortRole};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
+    api::ApiResult,
     app::{AppState, Tab},
     components::zebrad_channel::ZebradChannelChip,
     format::{controls, thousands},
@@ -44,6 +45,34 @@ fn order_for(nodes: &[NodeState], starting: bool) -> Vec<NodeState> {
     ordered
 }
 
+/// Starts (`starting`) or stops `nodes` one after the other through `act`, the node's start or
+/// stop call, each whose phase allows it; a failure goes to the banner (`backend_error`),
+/// named after its node.
+async fn run_each<Act: Future<Output = ApiResult<()>>>(
+    nodes: Vec<NodeState>,
+    starting: bool,
+    act: impl Fn(NodeState) -> Act,
+    backend_error: RwSignal<Option<String>>,
+) {
+    for node in nodes {
+        // A node removed while the ones before it started or stopped is skipped: its
+        // state went with it. Its name is read now for the same reason.
+        if node.is_disposed() {
+            continue;
+        }
+        let can = node.status.with_untracked(|status| controls(&status.phase));
+        let name = node.info.with_untracked(|info| info.name.clone());
+        let result = if (starting && can.start) || (!starting && can.stop) {
+            act(node).await
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
+            backend_error.set(Some(format!("{name}: {error}")));
+        }
+    }
+}
+
 #[component]
 pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
     let state = AppState::get();
@@ -57,22 +86,14 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
     };
     let run_all = move |starting: bool| {
         let nodes = order_for(&untrack(|| state.scoped_nodes()), starting);
-        spawn_local(async move {
-            for node in nodes {
-                let can = node.status.with_untracked(|status| controls(&status.phase));
-                let result = if starting && can.start {
-                    node.start().await
-                } else if !starting && can.stop {
-                    node.stop().await
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = result {
-                    let name = node.info.with_untracked(|info| info.name.clone());
-                    state.backend_error.set(Some(format!("{name}: {error}")));
-                }
+        let act = move |node: NodeState| async move {
+            if starting {
+                node.start().await
+            } else {
+                node.stop().await
             }
-        });
+        };
+        spawn_local(run_each(nodes, starting, act, state.backend_error));
     };
     view! {
         <div class="overview">
@@ -403,6 +424,68 @@ mod tests {
     use launcher_types::Phase;
 
     use super::*;
+
+    /// Bugs-deferred row 11 (S36 review): a node removed while Stop all waits on the nodes
+    /// before it (each stop waits out its node's grace period) is skipped. Its state went with
+    /// it, and a read of it panics, which in wasm stops the whole UI.
+    #[test]
+    fn stop_all_skips_a_node_removed_meanwhile() {
+        use std::{
+            cell::{Cell, RefCell},
+            future::poll_fn,
+            pin::pin,
+            rc::Rc,
+            task::{Context, Poll, Waker},
+            time::UNIX_EPOCH,
+        };
+
+        use launcher_types::{NodeId, Status};
+
+        let running = |id: &str| {
+            let info = NodeInfo {
+                id: NodeId::new(id).expect("the test's ids are valid slugs"),
+                name: id.to_owned(),
+                ..crate::node_state::placeholder()
+            };
+            let node = NodeState::new_at(info, UNIX_EPOCH);
+            node.status.set(Status {
+                phase: Phase::Running,
+                ..Status::default()
+            });
+            node
+        };
+        let (a, b) = (running("zebrad-mainnet"), running("zebrad-mainnet-2"));
+        // Each stop is answered once `stopped` is set.
+        let (asked, stopped) = (Rc::new(RefCell::new(Vec::new())), Rc::new(Cell::new(false)));
+        let act = {
+            let (asked, stopped) = (asked.clone(), stopped.clone());
+            move |node: NodeState| {
+                asked.borrow_mut().push(node.id());
+                let stopped = stopped.clone();
+                poll_fn(move |_| {
+                    if stopped.get() {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    }
+                })
+            }
+        };
+        let banner = RwSignal::new(None);
+        let mut run = pin!(run_each(vec![a, b], false, act, banner));
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(
+            run.as_mut().poll(&mut context).is_pending(),
+            "a is stopping"
+        );
+        b.dispose();
+        stopped.set(true);
+
+        assert!(run.as_mut().poll(&mut context).is_ready());
+        assert_eq!(*asked.borrow(), [a.id()], "b was skipped");
+        assert_eq!(banner.get_untracked(), None);
+    }
 
     #[test]
     fn the_line_counts_running_and_stopped_nodes() {

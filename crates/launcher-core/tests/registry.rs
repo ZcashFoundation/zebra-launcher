@@ -17,24 +17,34 @@ use std::{
 
 use launcher_core::{
     config,
+    monitor::Cadence,
     nodes::{NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::Paths,
     pidfile,
     policy::RestartPolicy,
+    process::TreeProbe,
+    recorder::{
+        self, Latest, RecorderConfig, Sources,
+        store::{self, ClosedRun, Counters, OpenRun, SeriesFiles, SeriesStore, Tier},
+    },
     registry::{self, RegistryConfig, RegistryHandle, StartError},
     resources,
     settings::{SettingsHandle, SettingsStore},
+    stream::pump_logs,
     supervisor::{Note, StartOptions, SupervisorError},
     updates::EosStats,
 };
 use launcher_types::{
-    ExitClass, LogLevel, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram,
-    NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
+    ExitClass, LogLevel, LogLine, MAX_NODES, Network, NodeDraft, NodeId, NodeKind, NodePort,
+    NodeProgram, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
 };
+use tokio::sync::{mpsc, watch};
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt;
 
 #[path = "support/helpers.rs"]
 mod support;
-use support::{LIMIT, contains, fake_zebrad, messages, within};
+use support::{LIMIT, Line, Lines, contains, fake_zebrad, messages, within};
 
 /// The ports [`free_ports`] has handed out in this test binary, a bit each: a
 /// port one test freed again is never another test's, as the system may hand
@@ -130,7 +140,7 @@ fn configure_fake(
             max_crashes: 3,
         };
     }));
-    config.monitor_interval = Duration::from_millis(200);
+    config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
     config.metrics_interval = Duration::from_millis(200);
     config.port_in_use = Arc::new(in_use);
     config
@@ -421,10 +431,43 @@ async fn two_nodes_run_side_by_side_on_their_own_ports_folders_and_cookies() {
     drop(fx.dir);
 }
 
-/// Each node's process tree is sampled on its own: the second node's fake
-/// zebrad holds 128 MiB, which shows in its samples only, and each node's
-/// samples name its own zebrad. A node that stops has no sample while the
-/// other's go on. On the platforms with resource readers.
+/// Every node's zebrad is spawned by the registry's one spawner thread, the thread each
+/// node's parent-death signal follows on Linux. It lives as long as the registry: a node
+/// removed takes nothing of it, and the next run of another node is spawned there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_registrys_nodes_spawn_through_one_thread() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("the first node");
+    let testnet = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add a Testnet node");
+    let second = fx.registry.node(&testnet.id).expect("lookup by id");
+    assert_eq!(fx.registry.spawner().spawned(), 0, "no node runs yet");
+
+    within(first.start(&done(), StartOptions::default()))
+        .await
+        .expect("start the first node");
+    within(second.start(&done(), StartOptions::default()))
+        .await
+        .expect("start the second node");
+    assert_eq!(
+        fx.registry.spawner().spawned(),
+        2,
+        "both zebrads came from the registry's thread"
+    );
+
+    assert_eq!(within(fx.registry.remove(&second.id, false)).await, Ok(0));
+    within(first.restart(&done())).await.expect("restart");
+    assert_eq!(first.supervisor.status().phase, Phase::Running);
+    assert_eq!(fx.registry.spawner().spawned(), 3);
+
+    within(fx.registry.shutdown()).await;
+}
+
+/// Each node's process tree is sampled on its own, by the registry's one hub:
+/// the second node's fake zebrad holds 128 MiB, which shows in its samples
+/// only, and each node's samples name its own zebrad. A node that stops has no
+/// sample while the other's go on. On the platforms with resource readers.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_node_samples_its_own_process_tree() {
@@ -471,14 +514,14 @@ async fn each_node_samples_its_own_process_tree() {
             .is_some_and(|sample| sample.memory_bytes >= 100 << 20)
     }))
     .await
-    .expect("the second node's sampler")
+    .expect("the hub runs while it tracks the node")
     .clone()
     .expect("a sample");
     assert_eq!(big.members[0].pid, pid_b, "{big:?}");
     let mut samples_a = first.resources.clone();
     let small = within(samples_a.wait_for(Option::is_some))
         .await
-        .expect("the first node's sampler")
+        .expect("the hub runs while it tracks the node")
         .clone()
         .expect("a sample");
     assert_eq!(small.members[0].pid, pid_a, "{small:?}");
@@ -500,7 +543,7 @@ async fn each_node_samples_its_own_process_tree() {
         .expect("stop the first");
     within(samples_a.wait_for(Option::is_none))
         .await
-        .expect("the first node's sampler");
+        .expect("the hub runs while it tracks the node");
     let seen = samples_b
         .borrow_and_update()
         .as_ref()
@@ -510,7 +553,7 @@ async fn each_node_samples_its_own_process_tree() {
         samples_b.wait_for(|sample| sample.as_ref().is_some_and(|sample| sample.run_secs > seen)),
     )
     .await
-    .expect("the second node's sampler")
+    .expect("the hub runs while it tracks the node")
     .clone()
     .expect("a sample");
     assert_eq!(later.members[0].pid, pid_b);
@@ -1274,6 +1317,393 @@ async fn removing_stops_the_node_and_keeps_or_deletes_its_data() {
     within(fx.registry.shutdown()).await;
 }
 
+/// The first node's data folder is the launcher's own, which stays when the
+/// node is removed with its data: its stored history goes on its own, so it
+/// neither stays there for good nor counts on in a first node made again
+/// later. Zeal's and the computer's histories, and the other node's, stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_the_first_node_with_its_data_deletes_its_history() {
+    let fx = fixture().await;
+    let first = fx.registry.first().expect("first");
+    let other = within(fx.registry.add(draft(Network::Testnet, "Other")))
+        .await
+        .expect("add");
+    let other = fx.registry.node(&other.id).expect("lookup");
+    let write = |dir: &std::path::Path, files: [std::path::PathBuf; 2]| {
+        fs::create_dir_all(dir).expect("a history folder");
+        fs::write(dir.join("10s-2026-12-09.jsonl"), b"{}\n").expect("a tier file");
+        for file in files {
+            fs::write(file, b"{}\n").expect("node.json or runs.jsonl");
+        }
+    };
+    for node in [&first, &other] {
+        write(
+            &node.paths.history_dir(),
+            [node.paths.node_json(), node.paths.runs_jsonl()],
+        );
+    }
+    for dir in [fx.paths.zeal_history_dir(), fx.paths.machine_history_dir()] {
+        write(&dir, [dir.join("node.json"), dir.join("runs.jsonl")]);
+    }
+    let chain = first.state_dir().join("v29").join("mainnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+
+    within(fx.registry.remove(&first.id, true))
+        .await
+        .expect("remove and delete");
+
+    for gone in [
+        first.state_dir(),
+        first.paths.history_dir(),
+        first.paths.node_json(),
+        first.paths.runs_jsonl(),
+    ] {
+        assert!(fs::symlink_metadata(&gone).is_err(), "{gone:?} stays");
+    }
+    assert!(
+        first.paths.zebrad_config().exists(),
+        "its zebrad.toml stays"
+    );
+    assert!(
+        fx.paths.data_dir().is_dir(),
+        "and the launcher's data folder"
+    );
+    for kept in [
+        other.paths.history_dir().join("10s-2026-12-09.jsonl"),
+        other.paths.node_json(),
+        other.paths.runs_jsonl(),
+        fx.paths.zeal_history_dir().join("node.json"),
+        fx.paths.machine_history_dir().join("runs.jsonl"),
+    ] {
+        assert!(kept.is_file(), "{kept:?} is gone");
+    }
+    within(fx.registry.shutdown()).await;
+}
+
+/// The CPU-seconds an earlier session of Zeal counted for each node in
+/// [`deleting_a_nodes_data_forgets_its_history`].
+const EARLIER_CPU: f64 = 100.0;
+
+/// Writes the history an earlier session of Zeal left for a node: one run of
+/// [`EARLIER_CPU`] CPU-seconds in `runs.jsonl` and `node.json`'s base, and a
+/// row in the 10 s tier.
+fn earlier_history(files: SeriesFiles) {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let (mut stored, _) = SeriesStore::open(files, now).expect("the history opens");
+    stored
+        .start_run(OpenRun {
+            started_at: now - 120,
+            h0: None,
+        })
+        .expect("node.json");
+    let totals = Counters {
+        cpu_secs: EARLIER_CPU,
+        up_secs: 60,
+        zeal_requests: 12,
+        ..Counters::default()
+    };
+    stored
+        .end_run(ClosedRun {
+            ended: now - 60,
+            class: None,
+            code: None,
+            h1: Some(10),
+            totals,
+            exact: true,
+        })
+        .expect("runs.jsonl");
+    let mut row = launcher_types::history::Row {
+        t: now - 60,
+        up: false,
+        height: Some(10),
+        cpu_secs: totals.cpu_secs,
+        up_secs: totals.up_secs,
+        zeal_requests: totals.zeal_requests,
+        ..Default::default()
+    };
+    stored.append(&row);
+    row.t = now - 50;
+    stored.append(&row);
+    stored.close().expect("the rows are written");
+}
+
+/// The rows a node's history holds in its 10 s tier.
+fn stored_rows(files: &SeriesFiles) -> Vec<launcher_types::history::Row> {
+    store::tier_files(&files.dir, Tier::TenSeconds)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|file| store::read_rows(file).unwrap_or_default())
+        .collect()
+}
+
+/// Waits until the Recorder published a row of `node` that `done` accepts.
+async fn recorded(
+    latest: &mut watch::Receiver<Arc<Latest>>,
+    node: &NodeId,
+    what: &str,
+    done: impl Fn(&launcher_types::history::Row) -> bool,
+) {
+    support::within_limit(LIMIT, what, async {
+        latest
+            .wait_for(|latest| {
+                latest
+                    .get(node.as_str())
+                    .is_some_and(|recent| done(&recent.now))
+            })
+            .await
+            .expect("the recorder publishes");
+    })
+    .await;
+}
+
+/// Deleting a node's chain state has the Recorder forget its history: its
+/// rows, `runs.jsonl` and the lifetime counters `node.json` holds. The node
+/// counts from 0 again. Removing the first node with its data, whose data
+/// folder is the launcher's and stays, deletes its new history, and the
+/// Recorder, which had it open, does not write it back. The other node's
+/// history stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_nodes_data_forgets_its_history() {
+    let (tx, rx) = recorder::channel();
+    let sender = tx.clone();
+    let fx = fixture_from(true, move |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.recorder = Some(sender);
+        config
+    })
+    .await;
+    let first = fx.registry.first().expect("first");
+    let other = within(fx.registry.add(draft(Network::Testnet, "Other")))
+        .await
+        .expect("add");
+    let other = fx.registry.node(&other.id).expect("lookup");
+    for node in [&first, &other] {
+        earlier_history(SeriesFiles::node(&node.paths));
+    }
+    let chain = first.state_dir().join("v29").join("mainnet");
+    fs::create_dir_all(&chain).expect("a chain");
+    fs::write(chain.join("000001.sst"), b"blocks").expect("a block file");
+
+    let config = RecorderConfig {
+        every: Duration::from_millis(50),
+        flush_ticks: 1,
+        ..RecorderConfig::new(fx.paths.clone())
+    };
+    let machine = watch::Sender::new(None);
+    let recorder = recorder::spawn(
+        config,
+        (tx, rx),
+        Sources::of(&fx.registry, machine.subscribe()),
+    )
+    .expect("the recorder's thread");
+    let mut latest = recorder.latest();
+    for node in [&first.id, &other.id] {
+        recorded(&mut latest, node, "a row from the earlier history", |row| {
+            row.cpu_secs == EARLIER_CPU
+        })
+        .await;
+    }
+
+    within(fx.registry.delete_data(&first.id))
+        .await
+        .expect("the chain state is deleted");
+    assert!(!first.state_dir().exists(), "the chain state is gone");
+    recorded(&mut latest, &first.id, "a row that counts from 0", |row| {
+        row.cpu_secs == 0.0 && row.up_secs == 0 && row.zeal_requests == 0
+    })
+    .await;
+    let files = SeriesFiles::node(&first.paths);
+    support::within_limit(LIMIT, "the new history on disk", async {
+        while stored_rows(&files).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let rows = stored_rows(&files);
+    assert!(
+        rows.iter()
+            .all(|row| row.cpu_secs == 0.0 && row.zeal_requests == 0),
+        "no row of the earlier history stays: {rows:?}"
+    );
+    let runs: Vec<store::RunRecord> = store::read_jsonl(&files.runs_jsonl).expect("runs.jsonl");
+    assert_eq!(runs, Vec::new(), "no run of the earlier history stays");
+    // The new series writes node.json at its first run; until then it has none.
+    let base = match fs::read(&files.node_json) {
+        Ok(bytes) => {
+            serde_json::from_slice::<store::NodeJson>(&bytes)
+                .expect("node.json parses")
+                .base
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Counters::default(),
+        Err(err) => panic!("node.json: {err}"),
+    };
+    assert_eq!(base, Counters::default(), "node.json counts from 0");
+    let kept = latest
+        .borrow()
+        .get(other.id.as_str())
+        .map(|recent| recent.now.cpu_secs);
+    assert_eq!(kept, Some(EARLIER_CPU), "the other node's history stays");
+
+    // The first node's data folder stays when it is removed with its data; the
+    // history the Recorder was writing there does not.
+    within(fx.registry.remove(&first.id, true))
+        .await
+        .expect("remove and delete");
+    support::within_limit(LIMIT, "two more ticks", async {
+        for _ in 0..2 {
+            latest.changed().await.expect("the recorder publishes");
+        }
+    })
+    .await;
+    for gone in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{gone:?} stays");
+    }
+    assert!(
+        fx.paths.data_dir().is_dir(),
+        "the launcher's data folder stays"
+    );
+    let other_files = SeriesFiles::node(&other.paths);
+    assert!(
+        stored_rows(&other_files)
+            .iter()
+            .any(|row| row.cpu_secs == EARLIER_CPU),
+        "the other node's rows stay"
+    );
+    assert!(recorder.flush().await, "the recorder writes its files");
+    within(fx.registry.shutdown()).await;
+}
+
+/// A deletion of the chain state cut short after the state was moved aside (a
+/// folder in it whose files cannot be removed) fails, but the chain is gone:
+/// zebrad makes a new one at its next start, so the node's history is
+/// forgotten all the same and its rows count from 0. A removal of the first
+/// node with its data, cut short the same way, leaves none of its history.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chain_state_deletion_cut_short_still_forgets_the_history() {
+    use std::{os::unix::fs::PermissionsExt, path::Path};
+
+    use launcher_core::firstrun;
+
+    /// The folder of the chain in `state` that [`lock_a_chain`] locks.
+    fn chain(state: &Path) -> std::path::PathBuf {
+        state.join("v29").join("mainnet")
+    }
+    /// Writes a chain into `state` whose folder's files cannot be removed.
+    /// False when permissions do not bind this user (root).
+    fn lock_a_chain(state: &Path) -> bool {
+        let locked = chain(state);
+        fs::create_dir_all(&locked).expect("a chain");
+        fs::write(locked.join("000001.sst"), b"blocks").expect("a block file");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("lock it");
+        let binds = fs::write(locked.join("probe"), b"").is_err();
+        if !binds {
+            unlock(state);
+        }
+        binds
+    }
+    /// Unlocks the chain [`lock_a_chain`] wrote, now in `state`.
+    fn unlock(state: &Path) {
+        fs::set_permissions(chain(state), fs::Permissions::from_mode(0o700)).expect("unlock");
+    }
+
+    let (tx, rx) = recorder::channel();
+    let sender = tx.clone();
+    let fx = fixture_from(true, move |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.recorder = Some(sender);
+        config
+    })
+    .await;
+    let first = fx.registry.first().expect("first");
+    // The first node is not the last, so it can be removed.
+    within(fx.registry.add(draft(Network::Testnet, "Other")))
+        .await
+        .expect("add");
+    earlier_history(SeriesFiles::node(&first.paths));
+    let state = first.state_dir();
+    let trash = firstrun::trash_dir(&state);
+    if !lock_a_chain(&state) {
+        within(fx.registry.shutdown()).await;
+        return;
+    }
+
+    let config = RecorderConfig {
+        every: Duration::from_millis(50),
+        flush_ticks: 1,
+        ..RecorderConfig::new(fx.paths.clone())
+    };
+    let machine = watch::Sender::new(None);
+    let recorder = recorder::spawn(
+        config,
+        (tx, rx),
+        Sources::of(&fx.registry, machine.subscribe()),
+    )
+    .expect("the recorder's thread");
+    let mut latest = recorder.latest();
+    recorded(
+        &mut latest,
+        &first.id,
+        "a row from the earlier history",
+        |row| row.cpu_secs == EARLIER_CPU,
+    )
+    .await;
+
+    let err = within(fx.registry.delete_data(&first.id))
+        .await
+        .expect_err("the locked folder stays");
+    unlock(&trash);
+    assert!(matches!(&err, NodeError::Failed(_)), "{err}");
+    assert!(
+        fs::symlink_metadata(&state).is_err(),
+        "the chain state was moved aside"
+    );
+    assert!(trash.is_dir(), "the rest of it waits in the trash");
+    recorded(&mut latest, &first.id, "a row that counts from 0", |row| {
+        row.cpu_secs == 0.0 && row.up_secs == 0 && row.zeal_requests == 0
+    })
+    .await;
+    let files = SeriesFiles::node(&first.paths);
+    let runs: Vec<store::RunRecord> = store::read_jsonl(&files.runs_jsonl).expect("runs.jsonl");
+    assert_eq!(runs, Vec::new(), "no run of the earlier history stays");
+
+    // The node's removal with its data stops at a locked folder too, once the
+    // chain state is in the trash.
+    assert!(lock_a_chain(&state), "permissions bind this user");
+    support::within_limit(LIMIT, "the new history on disk", async {
+        while stored_rows(&files).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let err = within(fx.registry.remove(&first.id, true))
+        .await
+        .expect_err("the locked folder stays");
+    unlock(&trash);
+    assert!(
+        matches!(
+            &err,
+            NodeError::LeftBehind { path, .. } if *path == trash.display().to_string()
+        ),
+        "{err}"
+    );
+    support::within_limit(LIMIT, "two more ticks", async {
+        for _ in 0..2 {
+            latest.changed().await.expect("the recorder publishes");
+        }
+    })
+    .await;
+    for gone in [&files.dir, &files.node_json, &files.runs_jsonl] {
+        assert!(fs::symlink_metadata(gone).is_err(), "{gone:?} stays");
+    }
+    assert!(recorder.flush().await, "the recorder writes its files");
+    within(fx.registry.shutdown()).await;
+}
+
 /// A removal saves the list before it deletes anything, so what cannot be
 /// deleted leaves the node off the list, named in the error, with its
 /// folder keeping its id from a new node.
@@ -1735,6 +2165,159 @@ async fn the_first_run_gives_the_first_node_its_networks_id_and_ports() {
     within(fx.registry.shutdown()).await;
 }
 
+/// A tree reader whose every read fails, as on malformed `/proc` text.
+struct Unreadable;
+
+impl resources::Reader for Unreadable {
+    fn tree(
+        &self,
+        _probe: &TreeProbe,
+        _sticky: &[resources::Identity],
+    ) -> std::io::Result<resources::TreeReading> {
+        Err(std::io::Error::other("malformed /proc text"))
+    }
+}
+
+/// bugs-deferred rows 21 and 22: the first run's switch to Testnet renames the first node from
+/// zebrad-mainnet to zebrad-testnet, and the node keeps its runtime: the ResourceHub's watch of
+/// it, its supervisor, the supervisor's log-file writer, its RPC monitor and its metrics poller.
+/// What they log then names zebrad-testnet: the app routes a line naming zebrad-mainnet to no
+/// node, so it never reaches the renamed node's log, and once a Mainnet node is added under that
+/// id it lands in that node's log and counts as its problem. Here the reader fails, and the pid
+/// file is a directory, which can be neither read nor written nor removed: each start and stop
+/// warns, in the hub and in the supervisor.
+#[tokio::test]
+async fn a_renamed_first_nodes_warnings_name_its_new_id() {
+    // The runtime has one thread, so this subscriber sees what every task logs.
+    let (tx, mut warnings) = mpsc::unbounded_channel();
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+        target: "launcher_core",
+        level: Level::WARN,
+        tx,
+    }));
+    let files = tempfile::tempdir().expect("tempdir");
+    let pidfile = files.path().join("pid");
+    fs::create_dir(&pidfile).expect("mkdir");
+    let fx = fixture_from(false, move |paths| {
+        let mut config = config(paths, nothing_in_use);
+        config.reader = Arc::new(Unreadable);
+        let fake = config.customize.take().expect("the fake's settings");
+        config.customize = Some(Arc::new(move |spec, supervisor| {
+            fake(spec, supervisor);
+            // Testnet's default ports may be another program's: the fake waits before it binds
+            // any, and the supervisor checks none.
+            supervisor
+                .command
+                .env
+                .push(("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS".into(), "60000".into()));
+            supervisor.listeners = watch::channel(Vec::new()).1;
+            supervisor.pidfile = Some(pidfile.clone());
+        }));
+        config
+    })
+    .await;
+    let first = fx.registry.first().expect("the first node");
+    assert_eq!(first.id.as_str(), "zebrad-mainnet");
+    let to_testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    let info = within(fx.registry.update(&first.id, to_testnet))
+        .await
+        .expect("the first run picks Testnet");
+    assert_eq!(info.id.as_str(), "zebrad-testnet");
+    let node = fx.registry.node(&info.id).expect("the new id");
+
+    // The hub's warnings about a node's process tree, and the supervisor's.
+    let in_hub = |line: &Line| line.target.starts_with("launcher_core::resources");
+    let in_supervisor = |line: &Line| line.target.starts_with("launcher_core::supervisor");
+    let both = |seen: &[Line]| {
+        seen.iter().any(|line| in_hub(line) && line.node.is_some())
+            && seen
+                .iter()
+                .any(|line| line.message.contains("could not read the zebrad pid file"))
+    };
+    // Other tests log from the same callsites on other threads, and one that registers a
+    // callsite while this subscriber is being set can leave it out of the callsite's interest:
+    // the line is lost. So the cache is rebuilt, and up to 3 runs are tried.
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        tracing::callsite::rebuild_interest_cache();
+        // The fake waits, so the run never reaches Running: the start is sent, not awaited.
+        // The pid file warns before the launch, and the run's first read fails after it.
+        drop(
+            within(node.supervisor.send_start(StartOptions::default()))
+                .await
+                .expect("the start is sent"),
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while !both(&seen) {
+                seen.push(warnings.recv().await.expect("the layer is alive"));
+            }
+        })
+        .await;
+        within(node.supervisor.stop()).await.expect("stop");
+        seen.extend(std::iter::from_fn(|| warnings.try_recv().ok()));
+        if both(&seen) {
+            break;
+        }
+    }
+    assert!(both(&seen), "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|line| in_hub(line) && line.node.as_deref() == Some("zebrad-testnet")),
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|line| in_hub(line) && line.node.as_deref() == Some("zebrad-mainnet")),
+        "a hub warning names the node's old id: {seen:?}"
+    );
+    for line in seen.iter().filter(|line| in_supervisor(line)) {
+        assert_eq!(
+            line.node.as_deref(),
+            Some("zebrad-testnet"),
+            "a supervisor warning names the node's old id, or none: {seen:?}"
+        );
+    }
+    within(fx.registry.shutdown()).await;
+}
+
+/// The first run's switch to Testnet renames the first node, and the launcher's line that
+/// says so is about the node, under its new id: a line about no node reaches no node's log,
+/// and one naming zebrad-mainnet would reach that of a Mainnet node added under the old id.
+#[tokio::test]
+async fn the_first_nodes_rename_is_logged_about_its_new_id() {
+    // The runtime has one thread, so this subscriber sees what the registry's actor logs.
+    let (tx, mut lines) = mpsc::unbounded_channel();
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+        target: "launcher_core::registry",
+        level: Level::INFO,
+        tx,
+    }));
+    // With one dispatcher registered, tracing-core asks only the default of the thread that
+    // first reaches a callsite whether it is interested, and keeps the answer. With a second
+    // dispatcher, idle, it asks every one registered.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let fx = fixture_from(false, |paths| config(paths, nothing_in_use)).await;
+    let first = fx.registry.first().expect("the first node");
+    let to_testnet = NodeUpdate {
+        network: Some(Network::Testnet),
+        ..NodeUpdate::default()
+    };
+    let info = within(fx.registry.update(&first.id, to_testnet))
+        .await
+        .expect("the first run picks Testnet");
+    assert_eq!(info.id.as_str(), "zebrad-testnet");
+    let renamed: Vec<Line> = std::iter::from_fn(|| lines.try_recv().ok())
+        .filter(|line| line.message.contains("takes its network's id"))
+        .collect();
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert_eq!(renamed[0].node.as_deref(), Some("zebrad-testnet"));
+    within(fx.registry.shutdown()).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_running_node_keeps_its_network_until_it_is_stopped() {
     let fx = fixture().await;
@@ -1993,39 +2576,156 @@ async fn an_update_stops_the_running_nodes_and_remembers_them_once() {
     within(fx.registry.shutdown()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_note_goes_to_the_node_it_names_or_to_every_node() {
-    let fx = fixture().await;
-    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
-        .await
-        .expect("add");
-    let note = |message: &str| Note {
+/// A launcher line, as the app's notes layer hands it to the registry.
+fn launcher_note(message: &str) -> Note {
+    Note {
         at: SystemTime::now(),
         level: LogLevel::Info,
         target: "zeal::test".into(),
         message: message.into(),
-    };
-    fx.registry
-        .note(Some(&second.id), note("about the second node"));
-    fx.registry.note(None, note("about every node"));
-    let first = fx.registry.first().expect("first");
-    let second = fx.registry.node(&second.id).expect("lookup");
-    let history_a = support::within_limit(LIMIT, "first history", async {
+    }
+}
+
+/// `node`'s ring once it holds `needle`. A supervisor takes notes in the
+/// order they were sent, so one sent before `needle` and missing by then
+/// never comes.
+async fn ring_once_noted(node: &registry::NodeHandle, needle: &str) -> Vec<Arc<LogLine>> {
+    support::within_limit(LIMIT, needle, async {
         loop {
-            let lines = first.supervisor.history_since(0).await.expect("history");
-            if contains(&lines, "about every node") {
+            let lines = node.supervisor.history_since(0).await.expect("history");
+            if contains(&lines, needle) {
                 return lines;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await;
-    assert!(!contains(&history_a, "about the second node"));
-    let history_b = within(second.supervisor.history_since(0))
+    .await
+}
+
+/// `node`'s zebrad.log, once the registry's shutdown closed it.
+fn log_file(node: &registry::NodeHandle) -> String {
+    fs::read_to_string(node.paths.zebrad_log()).expect("the supervisor wrote its notes there")
+}
+
+/// A launcher note about a node reaches that node's log and no other, and one about no node,
+/// about Zeal, reaches no node's log: the launcher log has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_note_for_a_node_reaches_only_its_log() {
+    let fx = fixture().await;
+    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
         .await
-        .expect("history");
-    assert!(contains(&history_b, "about the second node"));
-    assert!(contains(&history_b, "about every node"));
+        .expect("add");
+    let first = fx.registry.first().expect("first");
+    let second = fx.registry.node(&second.id).expect("lookup");
+    // Sent before the first node's own note: by the time its ring holds that, it would hold
+    // these too.
+    fx.registry.note(None, launcher_note("about no node"));
+    fx.registry
+        .note(Some(&second.id), launcher_note("about the second node"));
+    fx.registry
+        .note(Some(&first.id), launcher_note("about the first node"));
+    let ring = ring_once_noted(&first, "about the first node").await;
+    for other in ["about the second node", "about no node"] {
+        assert!(!contains(&ring, other), "{:#?}", messages(&ring));
+    }
+    let ring = ring_once_noted(&second, "about the second node").await;
+    assert!(!contains(&ring, "about no node"), "{:#?}", messages(&ring));
+    // The shutdown follows the notes, so the files hold every note they get.
+    within(fx.registry.shutdown()).await;
+    for (node, own, other) in [
+        (&first, "about the first node", "about the second node"),
+        (&second, "about the second node", "about the first node"),
+    ] {
+        let file = log_file(node);
+        assert!(file.contains(own), "{}: {file}", node.id);
+        for absent in [other, "about no node"] {
+            assert!(!file.contains(absent), "{}: {file}", node.id);
+        }
+    }
+}
+
+/// The bridge's log forwarder for `node`, as `subscribe_logs` starts it in a new subscription
+/// of the registry's: the messages of the lines it sends go to the receiver, and the task ends
+/// with its pump.
+fn forward_logs(
+    registry: &RegistryHandle,
+    node: &registry::NodeHandle,
+) -> (mpsc::UnboundedReceiver<String>, tokio::task::JoinHandle<()>) {
+    let turn = registry.new_log_subscription();
+    let supervisor = node.supervisor.clone();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let subscription = supervisor.subscribe().await.expect("the supervisor runs");
+        let send =
+            |batch: Vec<LogLine>| batch.into_iter().all(|line| tx.send(line.message).is_ok());
+        let replaced = turn.clone().replaced();
+        let current = move || turn.is_current();
+        pump_logs(subscription, send, current, replaced).await;
+    });
+    (rx, task)
+}
+
+/// The messages a forwarder that ended sent and were not received yet.
+async fn rest(lines: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    let mut rest = Vec::new();
+    // The forwarder's sender went with its task, so this ends once the queue is empty.
+    while let Some(message) = lines.recv().await {
+        rest.push(message);
+    }
+    rest
+}
+
+/// Waits until a line whose message contains `needle` comes out of a forwarder.
+async fn received(lines: &mut mpsc::UnboundedReceiver<String>, needle: &str) {
+    support::within_limit(LIMIT, needle, async {
+        while let Some(message) = lines.recv().await {
+            if message.contains(needle) {
+                return;
+            }
+        }
+        panic!("the forwarder ended before {needle:?}");
+    })
+    .await;
+}
+
+/// One window streams one node's log at a time (DESIGN-M3-M6 §2.4): a subscription to
+/// another node ends the one before, which sends nothing more, and ending the subscriptions
+/// ends the last one, each at once, though its node logs nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_subscription_ends_the_previous_one_for_another_node() {
+    let fx = fixture().await;
+    let second = within(fx.registry.add(draft(Network::Testnet, "Zebra · Testnet")))
+        .await
+        .expect("add");
+    let first = fx.registry.first().expect("first");
+    let second = fx.registry.node(&second.id).expect("lookup");
+
+    let (mut first_lines, first_task) = forward_logs(&fx.registry, &first);
+    fx.registry
+        .note(Some(&first.id), launcher_note("first, while shown"));
+    received(&mut first_lines, "first, while shown").await;
+
+    let (mut second_lines, second_task) = forward_logs(&fx.registry, &second);
+    // The first node logs nothing more: its forwarder ends anyway, and lets go of its channel
+    // with nothing more sent.
+    support::within_limit(LIMIT, "the first node's forwarder", first_task)
+        .await
+        .expect("the forwarder did not panic");
+    assert_eq!(rest(&mut first_lines).await, Vec::<String>::new());
+    fx.registry
+        .note(Some(&second.id), launcher_note("second, while shown"));
+    received(&mut second_lines, "second, while shown").await;
+    assert!(
+        !second_task.is_finished(),
+        "the shown node's forwarder goes on"
+    );
+
+    // No node page is shown: the last subscription ends too, with no line from its node.
+    fx.registry.end_log_subscription();
+    support::within_limit(LIMIT, "the second node's forwarder", second_task)
+        .await
+        .expect("the forwarder did not panic");
+    assert_eq!(rest(&mut second_lines).await, Vec::<String>::new());
     within(fx.registry.shutdown()).await;
 }
 

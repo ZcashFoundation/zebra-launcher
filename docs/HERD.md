@@ -102,18 +102,26 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   heavy-job gate or the local counts of conditions. Both networks' actors start at launch and
   follow the registry's node list as a `watch<Vec<MemberInput>>`, not `MemberAdded`,
   `MemberChanged` and `MemberRemoved` on an mpsc. A panicked actor is started again with a
-  fresh engine, and the launcher line "herd checks restarted", by a task beside it that holds
+  fresh engine, and the launcher log line "herd checks restarted", by a task beside it that holds
   the view's sender, not by the registry. The view is published when more than its time
-  changed; the `herd` event is throttled to once a second per network. The tests drive the
-  actors with a scripted `TipSource` over the simulated chain; fake-zebrad has no
-  `getblockhash` yet, and the Regtest contract test is not written.
+  changed; the `herd` event is throttled to once a second per network. Rounds run only while
+  two or more of the network's nodes with a vote are Running, every 10 s (the monitor's tip
+  poll) and when a tip or phase changes; with fewer the actor runs one last round,
+  unpublished, publishes Off, drops its sources, and waits with no timer for a member or
+  phase change ([A round](#a-round)). The tests drive the actors with a scripted `TipSource` over the simulated chain under a
+  paused clock, and pin that one running node gets no probes and an Off view, that a second
+  one starts the rounds, that they come every 10 s, that a quick restart of one node
+  finds the herd where it left it, and that a node stopped and started while the herd was
+  Off is checked again; fake-zebrad has no `getblockhash` yet, and the Regtest
+  contract test is not written.
 - The UI shows, for the network the window is scoped to, the herd's sentence at the top of the
   overview, each witness's word on its card ("In the herd: agrees"), a check, warning or cross
   mark on the network's tab with the sentence in its tooltip, and a node's state in its sidebar
   item's title. Not yet: the panel's three checks, the herd page, the alert bar, the sidebar
   word replacing "at tip", the tray line, the node page's card and the health verdict rules.
 - The mock runs the engine every 5 s per network over its nodes and answers from a scripted
-  chain (`ui/src/mock/agreement.rs`); ten minutes of rounds run before the first view. Its
+  chain (`ui/src/mock/agreement.rs`); ten minutes of rounds run before the first view. As in
+  the backend, a network with fewer than two running nodes with a vote is Off. Its
   scenarios are `?herd&agree` and `&agree=behind` (`lag` too), `stall`, `fork`, `race`,
   `split`, `impl`, `channels` (Zebra Stable against Zebra Beta), `restart`, `deepfork`,
   `silent`, `herdstall`, `replaced` (stuck on a block the others replaced), `pair` (zebrad and
@@ -344,10 +352,10 @@ Assumes 16 GB of memory, a 1 TB SSD, NAT (no inbound connections), and that it s
     node is right.
 - **macOS and Windows:** one archive zebrad, as today. Zeal can only run zebrad there, and
   zebrad 7.0.0 can't prune, so a second node means a second full copy of the same software.
-  No panel ("One node checks the chain"), and the setup flow says so: "On this Mac, a second
-  node means another 400 GB of the same software. Most people keep one node. Zeal will offer
-  pruned nodes when Zebra ships pruning." A zakurad the user built for macOS can be added by
-  hand (unconfirmed that it works).
+  No panel and no herd line (one node is Off), and the setup flow says so: "On this Mac, a
+  second node means another 400 GB of the same software. Most people keep one node. Zeal will
+  offer pruned nodes when Zebra ships pruning." A zakurad the user built for macOS can be
+  added by hand (unconfirmed that it works).
 
 ### Desktop
 
@@ -439,7 +447,7 @@ loopback RPC to the user's own nodes, and asks no outside service:
 
 ### Inputs
 
-- **The tip.** The monitor's 5 s poll already calls `getblockchaininfo`, which returns
+- **The tip.** The monitor's tip poll, every 10 s, already calls `getblockchaininfo`, which returns
   `blocks` and `bestblockhash` from one state read (`ReadRequest::TipPoolValues` in
   `zebra-rpc/src/methods.rs` at v7.0.0; Zakura 1.8.0's handler reads the same). The monitor
   publishes the two together as `NodeStats.best: Option<BlockRef>`, so the herd adds no tip
@@ -449,9 +457,12 @@ loopback RPC to the user's own nodes, and asks no outside service:
   state reports genesis too, and is catching up.
 - **Static facts** from the spec: kind, family, vote, role, network, P2P port.
 - **From the runtime's watches**: the phase, whether the stats are fresh (younger than
-  `STALE_AFTER`, 30 s), `verification_progress`, the peer count in `NodeStats.peers` every
-  round, and the peer list in `NodeDetails.peers` every 30 s for diversity. The monitor
-  already polls all of them.
+  `STALE_AFTER`, 45 s: three tips missed and 15 s to spare), `verification_progress` and the
+  peer count in `NodeStats.peers` (`getinfo.connections`, polled every minute) every round.
+  The monitor already polls all of them.
+- **On request**: the peer list, every 30 s for diversity, through `NodeHandle::peers()`
+  (`getpeerinfo` on the run's client). The monitor does not poll it; besides the census,
+  only the UI asks, while it shows the node's peer table.
 - **Probes**: `getblockhash(h)`, one index read on the node's best chain
   (`ReadRequest::BestChainBlockHash`). Above the node's tip it fails with −32602 ("Provided
   index is greater than the current tip"); a missing block is −8 ("Block not found").
@@ -465,8 +476,20 @@ loopback RPC to the user's own nodes, and asks no outside service:
 
 ### A round
 
-One actor per network. A round runs when a witness's tip changes (changes within 250 ms are
-taken together), and every 5 s for the timers.
+One actor per network. It runs rounds only while two or more of the network's nodes with a
+vote are Running: a round when a witness's tip or a phase changes (changes within 250 ms are
+taken together), and every 10 s for the timers. With fewer there is nothing to compare: the
+actor runs one last round, unpublished, so its engine sees the node that left (back, it goes
+through its probation again), then publishes Off and waits, with no timer and no probes,
+until a member or a phase changes. The engine keeps what it knew of the others, so a quick
+restart of one node of two does not send the herd back to "checking"; a spell Off longer
+than a minute restarts its timers and the startup grace, as a sleep does, so they never
+count time the herd did not watch. The engine tells a node's runs apart by their start time
+(`Status.started_at` in `MemberFacts`), so a node that stopped or restarted with no round to
+see it (while the herd was Off, or within one 250 ms batch) still goes through its probation
+again, with a new stall timer and no failed probes. A node alone on its network
+still has the dashboard's stall rules (rules 9 and 10 of the health verdict, from its own
+samples), which never read the herd.
 
 1. **Take this round's tips.** Equal hashes need no probe. If no tip changed and no fork is
    open, only the timers advance.
@@ -578,7 +601,7 @@ One per network:
 
 | State | When | Headline |
 | --- | --- | --- |
-| Off | fewer than 2 nodes with a vote | no panel |
+| Off | fewer than 2 running nodes with a vote, or fewer than 2 witnesses | no panel |
 | Checking | no witness through probation | "Checking your nodes…" |
 | Single | one witness at the tip | "One node checks the chain" |
 | Agreed | every running witness is InAgreement or Racing | "Your 3 nodes agree" |
@@ -625,7 +648,7 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 
 | Rule | Value | At S = 25 s | At S = 75 s | Basis |
 | --- | --- | --- | --- | --- |
-| Round | when a tip changes, and every 5 s | | | the monitor's 5 s poll |
+| Round | when a tip or phase changes, and every 10 s, while 2 nodes with a vote run | | | the monitor's tip poll, every 10 s |
 | Debounce | 10 s across 2 rounds | | | a reading taken while a block arrives must not flip a state |
 | Agreement tolerance | 2 blocks | | | zebrad's `ready_max_blocks_behind = 2` (fixture `zebrad-7.0.0-generate.toml`) |
 | Race | the longer side 1 block past the fork at any age; 2 blocks for less than 3 S | 75 s | 225 s | ZIP 218 puts the stale rate at 25 s at about 3.26 % in theory and 4.86 % on a 99-node devnet: a competing block every 20 to 30 blocks, settled by the next one. About 5 % of next blocks take longer than 3 S, so a single competing block never times out |
@@ -641,14 +664,18 @@ network may be slow, or every peer is holding blocks back. Zeal can't tell which
 Timing rules against false alarms:
 
 - A syncing node never raises herd lag or stall alarms; its own health rules cover it. Its
-  one placement read still answers "same chain or not".
+  one placement read still answers "same chain or not". The answer holds for 5 minutes while
+  its tip climbs (`CATCHING_CHECK_EVERY`): each new tip would otherwise cost the main
+  branch's top node a `getblockhash` every round, about six a minute for each syncing node.
+  A tip lower than the one checked, or a new run, is read again at once.
 - The top drops while the node holding it restarts or stops answering. When it comes back on
   the block it had, that block is not new: the herd's quiet time and S_eff count only blocks
   above the highest top seen, or a block a node at the top takes.
 - A node Zeal or the user is restarting is `Excluded { why: Restarting }` until its stats are
   fresh again: it is in no branch's support but still counts in n, so the herd shows Degraded
   ("2 of 3 nodes agree · 1 is restarting"), never Agreed or Split. Its new run starts its
-  stall timer and its count of failed probes afresh, even back on the block it had.
+  stall timer and its count of failed probes afresh, even back on the block it had, and also
+  when no round saw the restart: the engine knows a run by its start time.
 - A wake is a round that arrives more than 30 s late by the wall clock, or more than 60 s
   after the last one by the monotonic clock. Durations use the monotonic clock, which stops
   during suspend on Linux and macOS and keeps counting on Windows, where only the second rule
@@ -754,8 +781,9 @@ previous connection still counts. So:
 
 ### What Zeal measures
 
-Per witness, every 30 s, from `NodeDetails.peers`. That needs no new RPC: zebrad and Zakura
-return real addresses over RPC and redact them only in their logs.
+Per witness, every 30 s, from the peer list `NodeHandle::peers()` asks for (`getpeerinfo`,
+which the monitor does not poll). That needs no new RPC method: zebrad and Zakura return real
+addresses over RPC and redact them only in their logs.
 
 1. Set aside loopback, link-local, private (RFC 1918, ULA) and unspecified addresses. One that
    matches another herd node's P2P port raises PeeredWithHerd. `::ffff:a.b.c.d` counts as IPv4.
@@ -1111,7 +1139,7 @@ No locks: each actor owns its state, views travel on `watch`, slots are semaphor
 ```text
 registry ──── watch<Vec<NodeSummary>> ──────────┐
 node monitor ─ watch<Option<NodeStats>> (best) ─┼─▶ herd::Agreement[network] ─ watch<HerdView> ─▶ Tauri `herd`
-node monitor ─ watch<Option<NodeDetails>> ──────┘     │ probes through TipSource              ├─▶ registry: heavy-gate release,
+node monitor ─ NodeHandle::peers() every 30 s ──┘     │ probes through TipSource              ├─▶ registry: heavy-gate release,
 herd::Census[zeeder node] ─ watch<Option<Census>> ────┤ (a Semaphore(2) per node)             │   summaries, tray line
                                                       └─ broadcast<ChainEvent>(256) ─▶ Tauri `herd_event`
 HerdHandle ── mpsc<HerdCmd> ──▶ Events{since}, Report   (each with a oneshot reply)
@@ -1121,16 +1149,19 @@ HeavyGate: an Arc<Semaphore> in the registry; each NodeRuntime holds its OwnedSe
 
 - The registry starts an agreement actor for each network as nodes arrive (MULTI-NODE phase
   2) and sends it `MemberAdded { id, vote, family, p2p_port, status, stats, details, tips }`,
-  `MemberChanged` and `MemberRemoved` on a bounded mpsc. A network with fewer than two voting
-  nodes publishes `Off`.
+  `MemberChanged` and `MemberRemoved` on a bounded mpsc. A network with fewer than two running
+  voting nodes publishes `Off` and runs no rounds.
 - The actor `select!`s over the coalesced "a tip changed" (`watch::Receiver::changed` on each
-  node's stats), a 5 s interval, its commands and the registry's messages. Probes run
+  node's stats), a 10 s interval while it compares, its commands and the registry's messages.
+  Probes run
   concurrently in a `JoinSet`, each taking its node's permit, each with a 3 s timeout.
 - `TipSource` is a trait with three calls (`hash_at`, answering a hash, not found or above
   the tip; `chain_tips`, `None` where the kind has no `getchaintips`; `header_time`), so tests
-  use a scripted `FakeChain`, the way the monitor takes `new_client`. `RpcTipSource` wraps the
-  node's own `RpcClient`, which reads the cookie per session, and is rebuilt when
-  `Status.rpc_addr` changes. The tip itself comes from `NodeStats.best`, not from the trait.
+  use a scripted `FakeChain`. `RpcTipSource` wraps a
+  clone of the `RpcClient` the node's monitor made for its run (`NodeHandle.rpc`), so the
+  probes share its cookie, read once per run, its kept-alive connections and the node's
+  request counter, and is rebuilt when the monitor publishes a new client. The tip itself
+  comes from `NodeStats.best`, not from the trait.
 - A Tauri receiver that falls behind the `broadcast` gets `Lagged` and fetches the missed
   events through `HerdCmd::Events { since }`, the call behind `herd_events`. This is new: the
   log bridge only puts a gap marker in place of the lines it dropped.
@@ -1139,7 +1170,7 @@ HeavyGate: an Arc<Semaphore> in the registry; each NodeRuntime holds its OwnedSe
   servable peer; let it crawl until 15 min after the start; read `/metrics`; stop), and keeps
   the last result's counts and time in `<app data>/herd/census.json`. "Count the network now"
   uses the same 15-min run.
-- A panicked actor is started again by the registry, with the launcher line "herd checks
+- A panicked actor is started again by the registry, with the launcher log line "herd checks
   restarted".
 
 ### Types
@@ -1254,9 +1285,11 @@ Serde defaults mean files written before it load unchanged:
 
 ### The overview panel
 
-The panel shows for a network with two or more voting nodes. With one witness and other
-nodes on the network, it shrinks to one line: "One node checks the chain · [Add a pruned
-node]".
+The panel shows for a network with two or more running nodes with a vote. With fewer, a
+second node that is stopped included, the herd is Off and the network shows no panel, line
+or herd word ([A round](#a-round)). With two or more running and only one witness at the
+tip (Single), it shrinks to one line: "One node checks the chain · [Add a pruned node]"; so
+that line too needs two running nodes.
 
 ```text
 MAINNET · Your 3 nodes agree                                                   [Open herd]

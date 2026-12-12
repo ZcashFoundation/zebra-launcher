@@ -1,11 +1,14 @@
 //! The range row (specification 3.4): the range control and the freshness sentence; and the
 //! tile row (3.5): Height, Blocks per minute, Peers, Mempool, Disk and Uptime, each a
-//! [`StatTile`] with the tone the specification gives. The sentences are pure functions,
-//! tested natively.
+//! [`StatTile`] with the tone the specification gives. The Height and Peers sparklines and
+//! figures, and the Blocks per minute from the heights, come from the stored history
+//! ([`crate::series`]), which reaches past a start of Zeal or of the page; the rest from the
+//! page's own samples, whose words name when they start when that is after the range's start
+//! ([`Range::since`]). The sentences are pure functions, tested natively.
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{ExitInfo, Phase};
+use launcher_types::{ExitInfo, Phase, history::SeriesKind, metrics::METRICS_INTERVAL};
 use leptos::prelude::*;
 
 use crate::{
@@ -17,7 +20,8 @@ use crate::{
     format::{bytes, exit_class_text, exit_code_text, local_datetime_short, relative, thousands},
     health::STALE_AFTER,
     machine_history::volume_fresh,
-    stats_history::Field,
+    series::{self, Change, DashSeries},
+    stats_history::{Field, MIN_RATE_SPAN, StatsHistory},
 };
 
 use super::{Dash, Icon};
@@ -93,12 +97,44 @@ pub fn rate_text(rate: f64) -> String {
     }
 }
 
-/// `+2,640 in the last hour`, or an em dash without two samples.
-pub fn delta_text(delta: Option<i64>, range: Range) -> String {
+/// `+2,640 in the last hour`, or an em dash without two samples. `over` is the range's words
+/// ([`Range::phrase`]).
+pub fn delta_text(delta: Option<i64>, over: &str) -> String {
     delta.map_or_else(
         || "—".to_owned(),
-        |delta| format!("{} {}", signed(delta), range.phrase()),
+        |delta| format!("{} {over}", signed(delta)),
     )
+}
+
+/// How a count changed over `range`, and the start its words name ([`Range::since`]): from
+/// the stored history's series of `kind` when it has two points in the range, as the tile's
+/// sparkline, so the two agree and reach past a start of Zeal or of the page; otherwise from
+/// the page's own samples of `field`, which start with the page. `now` is the page's clock.
+pub fn count_change(
+    series: &DashSeries,
+    kind: Option<SeriesKind>,
+    history: &StatsHistory,
+    field: Field,
+    range: Range,
+    now: SystemTime,
+) -> (Option<i64>, Option<SystemTime>) {
+    if let Some(change) = kind.and_then(|kind| series.change(kind, range)) {
+        return (
+            Some(change.count()),
+            range.since(Some(change.since()), change.until()),
+        );
+    }
+    let first = history.window(range.span(), now).first().map(|s| s.at);
+    (
+        history.delta(field, range.span(), now),
+        range.since(first, now),
+    )
+}
+
+/// Blocks per minute over a change of the height; `None` until it spans [`MIN_RATE_SPAN`].
+pub fn rate_of(change: &Change) -> Option<f64> {
+    let secs = change.to - change.from;
+    (secs >= MIN_RATE_SPAN.as_secs_f64()).then(|| change.by / (secs / 60.0))
 }
 
 /// `last seen 12 min ago`: a tile's detail while zebrad is stopped.
@@ -106,13 +142,12 @@ pub fn last_seen_text(at: SystemTime, now: SystemTime) -> String {
     format!("last seen {}", relative(at, now))
 }
 
-/// The Blocks per minute tile's detail: the average's window, or the rate zebrad's own log
-/// reports while the window is too short to estimate.
-pub fn rate_detail(rate: Option<f64>, from_logs: Option<f64>, range: Range) -> String {
+/// The Blocks per minute tile's detail: the average's window (`over`, [`Range::phrase`]), or
+/// the rate zebrad's own log reports while the window is too short to estimate.
+pub fn rate_detail(rate: Option<f64>, from_logs: Option<f64>, over: &str) -> String {
     match (rate, from_logs) {
-        (Some(_), _) => format!("average {}", range.phrase()),
         (None, Some(logged)) => format!("from logs: {}", rate_text(logged)),
-        (None, None) => format!("average {}", range.phrase()),
+        _ => format!("average {over}"),
     }
 }
 
@@ -123,19 +158,23 @@ pub fn mempool_inactive(active_since: Option<SystemTime>, at_tip: bool, count: u
 }
 
 /// `1.2 MB · +14 in the last hour`.
-pub fn mempool_detail(size: Option<u64>, delta: Option<i64>, range: Range) -> String {
+pub fn mempool_detail(size: Option<u64>, delta: Option<i64>, over: &str) -> String {
     match size {
-        Some(size) => format!("{} · {}", bytes(size), delta_text(delta, range)),
-        None => delta_text(delta, range),
+        Some(size) => format!("{} · {}", bytes(size), delta_text(delta, over)),
+        None => delta_text(delta, over),
     }
 }
 
-/// `+1.1 GB in the last hour`; without a delta yet, how the number arrives. Then the free
-/// space on the node's data volume, when it is read: `· 212.4 GB free`.
-pub fn disk_detail(delta: Option<i64>, range: Range, free: Option<u64>) -> String {
+/// `+1.1 GB in the last hour`; without a delta yet, how the number arrives, every
+/// [`METRICS_INTERVAL`]. Then the free space on the node's data volume, when it is read:
+/// `· 212.4 GB free`.
+pub fn disk_detail(delta: Option<i64>, over: &str, free: Option<u64>) -> String {
     let growth = match delta {
-        Some(delta) => format!("{} {}", signed_bytes(delta), range.phrase()),
-        None => "from zebrad's metrics, every 10 s".to_owned(),
+        Some(delta) => format!("{} {over}", signed_bytes(delta)),
+        None => format!(
+            "from zebrad's metrics, every {} s",
+            METRICS_INTERVAL.as_secs()
+        ),
     };
     match free {
         Some(free) => format!("{growth} · {} free", bytes(free)),
@@ -145,10 +184,10 @@ pub fn disk_detail(delta: Option<i64>, range: Range, free: Option<u64>) -> Strin
 
 /// The Peers tile's detail: `8 outbound · 4 inbound` from the peer list of the newest poll,
 /// or the delta over the range until a list lands.
-pub fn peers_detail(split: Option<(u32, u32)>, delta: Option<i64>, range: Range) -> String {
+pub fn peers_detail(split: Option<(u32, u32)>, delta: Option<i64>, over: &str) -> String {
     match split {
         Some((inbound, outbound)) => format!("{outbound} outbound · {inbound} inbound"),
-        None => delta_text(delta, range),
+        None => delta_text(delta, over),
     }
 }
 
@@ -217,31 +256,61 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
     let running = Signal::derive(move || dash.running());
     let stopped_tone = move |tone: Tone| if running.get() { tone } else { Tone::Muted };
 
-    let delta = move |field: Field| {
+    // The words for a figure over the range, from the start `Range::since` names: over All
+    // since its first value, and over a shorter range since its first value when that came
+    // after the range's start.
+    let over = move |since: Option<SystemTime>| {
+        range
+            .get()
+            .phrase(since.map(local_datetime_short).as_deref())
+    };
+    // A count's change over the range, with its words: from the stored series for a count
+    // that has one, as its sparkline; otherwise the page's own samples.
+    let delta = move |field: Field| -> (Option<i64>, String) {
+        let kind = match field {
+            Field::Height => Some(SeriesKind::Height),
+            Field::Peers => Some(SeriesKind::Peers),
+            _ => None,
+        };
+        let range = range.get();
         let now = state.now.get();
-        state
-            .node()
-            .history
-            .with(|history| history.delta(field, dash.span(), now))
+        let (delta, since) = dash.series.with(|series| {
+            state
+                .node()
+                .history
+                .with(|history| count_change(series, kind, history, field, range, now))
+        });
+        (delta, over(since))
     };
     // A counted field's detail: the delta over the range while running, when the last sample
     // was taken once zebrad stopped.
     let counted_detail = move |field: Field| {
         Signal::derive(move || match latest.get() {
             Some(sample) if !running.get() => last_seen_text(sample.at, state.now.get()),
-            _ => delta_text(delta(field), range.get()),
+            _ => {
+                let (delta, over) = delta(field);
+                delta_text(delta, &over)
+            }
         })
     };
-    let spark = move |field: Field| {
-        Signal::derive(move || {
-            dash.window.with(|window| {
-                downsample(window, MAX_POINTS)
-                    .iter()
-                    .map(|s| s.get(field) as f64)
-                    .collect::<Vec<f64>>()
-            })
+    // From the stored history, as the charts: built again only with new points.
+    let spark = move |kind: SeriesKind| {
+        series::memo(dash.series, range, move |series, range| {
+            series.spark(kind, range)
         })
     };
+    // The mempool has no stored series: the page's own samples in the range. A memo, so the
+    // sparkline is drawn again only when they change, not with every second of the clock.
+    let mempool_spark = Memo::new(move |_| {
+        let (span, now) = (dash.span(), state.now.get());
+        state.node().history.with(|history| {
+            downsample(history.window(span, now), MAX_POINTS)
+                .iter()
+                // A count of transactions is far below 2^53, exact in an f64.
+                .map(|s| s.get(Field::Mempool) as f64)
+                .collect::<Vec<f64>>()
+        })
+    });
     let dash_or = move |pick: fn(&crate::stats_history::Sample) -> String| {
         Signal::derive(move || latest.get().map_or_else(|| "—".to_owned(), |s| pick(&s)))
     };
@@ -253,29 +322,34 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         }
     });
 
-    // Blocks per minute over the range, from zebrad's own verified-blocks counter when the
-    // metrics page gives one (gossiped blocks count too), else from the RPC heights; the
-    // hero's pace is the status card's.
-    let rate = Memo::new(move |_| {
-        let now = state.now.get();
-        let span = dash.span();
-        state
-            .node()
-            .metrics_history
-            .with(|metrics| metrics.verified_block_rate(span, now))
-            .or_else(|| {
-                state
-                    .node()
-                    .history
-                    .with(|history| history.block_rate(span, now))
+    // Blocks per minute over the range, with the start its words name: from the stored heights,
+    // as the Height tile, which reach past a start of Zeal or of the page; until they answer,
+    // from the page's samples. The hero's pace is the status card's.
+    let rate = Memo::new(move |_| -> Option<(f64, Option<SystemTime>)> {
+        let range = range.get();
+        let stored = dash
+            .series
+            .with(|series| series.change(SeriesKind::Height, range))
+            .and_then(|change| {
+                Some((
+                    rate_of(&change)?,
+                    range.since(Some(change.since()), change.until()),
+                ))
+            });
+        stored.or_else(|| {
+            let (span, now) = (dash.span(), state.now.get());
+            state.node().history.with(|history| {
+                let first = history.window(span, now).first().map(|s| s.at);
+                Some((history.block_rate(span, now)?, range.since(first, now)))
             })
+        })
     });
     let rate_value = Signal::derive(move || {
         if !running.get() {
             "—".to_owned()
         } else {
             rate.get()
-                .map_or_else(|| "estimating…".to_owned(), rate_text)
+                .map_or_else(|| "estimating…".to_owned(), |(rate, _)| rate_text(rate))
         }
     });
     let rate_tone = Signal::derive(move || {
@@ -296,15 +370,24 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         } else {
             None
         };
-        rate_detail(rate.get(), from_logs, range.get())
+        let rate = rate.get();
+        let since = rate.and_then(|(_, since)| since);
+        rate_detail(rate.map(|(rate, _)| rate), from_logs, &over(since))
     });
 
     // Peers: by direction once the peer list landed; the warning tone follows the verdict's
     // peer rules.
     let peers_detail = Signal::derive(move || match latest.get() {
         Some(sample) if !running.get() => last_seen_text(sample.at, state.now.get()),
-        Some(sample) => peers_detail(sample.peer_split(), delta(Field::Peers), range.get()),
-        None => delta_text(None, range.get()),
+        Some(sample) => {
+            let (delta, over) = delta(Field::Peers);
+            let split = state
+                .node()
+                .history
+                .with(|history| history.peer_split_at(sample.at));
+            peers_detail(split, delta, &over)
+        }
+        None => "—".to_owned(),
     });
     let peers_tone = Signal::derive(move || {
         if latest.get().is_none() {
@@ -346,7 +429,8 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                     .details
                     .with(|details| details.as_ref().and_then(|details| details.mempool_bytes))
                     .or_else(|| dash.metrics.get().and_then(|facts| facts.mempool_bytes));
-                mempool_detail(size, delta(Field::Mempool), range.get())
+                let (delta, over) = delta(Field::Mempool);
+                mempool_detail(size, delta, &over)
             }
         }
     });
@@ -385,11 +469,15 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
             };
         }
         let now = state.now.get();
-        let delta = state
-            .node()
-            .metrics_history
-            .with(|history| history.disk_delta(dash.span(), now));
-        disk_detail(delta, range.get(), free.get())
+        let span = dash.span();
+        let (delta, first) = state.node().metrics_history.with(|history| {
+            let first = history
+                .window(span, now)
+                .first()
+                .map(|snapshot| snapshot.at);
+            (history.disk_delta(span, now), first)
+        });
+        disk_detail(delta, &over(range.get().since(first, now)), free.get())
     });
 
     // Uptime: since the run was spawned; stopped, how the last run ended.
@@ -439,7 +527,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                 value=dash_or(|s| compact(s.height))
                 full_value=dash_or(|s| thousands(s.height))
                 detail=counted_detail(Field::Height)
-                spark=spark(Field::Height)
+                spark=spark(SeriesKind::Height)
                 tone=value_tone
             />
             <StatTile label="Blocks per minute" value=rate_value detail=rate_detail tone=rate_tone />
@@ -447,7 +535,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                 label="Peers"
                 value=dash_or(|s| s.peers.to_string())
                 detail=peers_detail
-                spark=spark(Field::Peers)
+                spark=spark(SeriesKind::Peers)
                 tone=peers_tone
             />
             <StatTile
@@ -455,7 +543,7 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                 value=dash_or(|s| compact(s.mempool_transactions))
                 full_value=dash_or(|s| thousands(s.mempool_transactions))
                 detail=mempool_detail
-                spark=spark(Field::Mempool)
+                spark=mempool_spark
                 tone=mempool_tone
             />
             <StatTile label="Disk" value=disk_value detail=disk_detail tone=disk_tone />
@@ -482,6 +570,99 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    /// M3 review: the Height and Peers sparklines came from the stored history, but their
+    /// figures over 15 min, 1 h and 4 h from the page's own samples, which start with the page,
+    /// and read "in the last 4 h" all the same: for the 4 h after each start of Zeal, a tile
+    /// showed a 4 h sparkline beside "+600 in the last 4 h" counted over 5 minutes. A count with
+    /// a stored series now reads it over every range; one without names when its samples start.
+    #[test]
+    fn a_count_over_a_range_comes_from_the_stored_history_and_says_since_when_it_does_not() {
+        use launcher_types::{
+            NodeStats,
+            history::{self, SeriesReply, Span},
+        };
+
+        use crate::format::datetime_short;
+
+        const NODE: &str = "zebrad-mainnet";
+        let t = 1_800_000_000;
+        let now = at(t);
+        // Six hours of stored rows, 10 s apart, a block each. Times and heights are below 2^53,
+        // exact in an f64.
+        let points = (0..=2_160u64)
+            .map(|i| ((t - 21_600 + 10 * i) as f64, Some((1_000_000 + i) as f64)))
+            .collect();
+        let mut stored = DashSeries::new(NODE, Span::H6);
+        stored.apply([(
+            SeriesKind::Height,
+            SeriesReply {
+                at: t,
+                since: None,
+                series: vec![history::Series {
+                    node: NODE.into(),
+                    name: "Zebra".into(),
+                    x_is_height: false,
+                    points,
+                }],
+            },
+        )]);
+        // The page opened 5 minutes ago.
+        let mut page = StatsHistory::default();
+        for i in 0..=30u64 {
+            page.push(&NodeStats {
+                height: 1_002_130 + i,
+                estimated_height: 3_000_000,
+                best: None,
+                verification_progress: 0.4,
+                peers: 8,
+                mempool_transactions: i,
+                chain: "main".into(),
+                zebrad_version: "7.3.0".into(),
+                warning: None,
+                ready: None,
+                eos: None,
+                updated_at: at(t - 300 + 10 * i),
+            });
+        }
+        let words = |range: Range, since: Option<SystemTime>| {
+            range.phrase(since.map(|since| datetime_short(since, 0)).as_deref())
+        };
+
+        // The stored history spans the range, as the sparkline: the whole 4 h.
+        let (delta, since) = count_change(
+            &stored,
+            Some(SeriesKind::Height),
+            &page,
+            Field::Height,
+            Range::Hour4,
+            now,
+        );
+        assert_eq!((delta, since), (Some(1_439), None));
+        assert_eq!(words(Range::Hour4, since), "in the last 4 h");
+
+        // Before the stored history answers, and for the mempool, which has none: the page's
+        // own samples, since when they start.
+        let empty = DashSeries::new(NODE, Span::H6);
+        let (delta, since) = count_change(
+            &empty,
+            Some(SeriesKind::Height),
+            &page,
+            Field::Height,
+            Range::Hour4,
+            now,
+        );
+        assert_eq!((delta, since), (Some(30), Some(at(t - 300))));
+        let (delta, since) = count_change(&stored, None, &page, Field::Mempool, Range::Hour4, now);
+        assert_eq!(delta, Some(30));
+        assert_eq!(
+            words(Range::Hour4, since),
+            format!("since {}", datetime_short(at(t - 300), 0))
+        );
+        // Five minutes of samples are late for 15 minutes too.
+        let (_, since) = count_change(&empty, None, &page, Field::Mempool, Range::Min15, now);
+        assert_eq!(since, Some(at(t - 300)));
+    }
+
     #[test]
     fn freshness_sentences() {
         let now = at(1000);
@@ -500,13 +681,13 @@ mod tests {
             freshness(&running, Some(at(997)), None, None, now).text,
             "RPC answered 3 s ago"
         );
-        let stale = freshness(&running, Some(at(958)), Some(at(995)), None, now);
+        let stale = freshness(&running, Some(at(950)), Some(at(995)), None, now);
         assert!(stale.warning);
         assert_eq!(stale.icon, Some(Icon::Warning));
-        assert_eq!(stale.text, "No RPC answer for 42 s");
+        assert_eq!(stale.text, "No RPC answer for 50 s");
         assert_eq!(
-            freshness(&running, Some(at(970)), None, None, now).text,
-            "RPC answered 30 s ago",
+            freshness(&running, Some(at(955)), None, None, now).text,
+            "RPC answered 45 s ago",
             "exactly the limit is not stale yet"
         );
         assert_eq!(
@@ -537,24 +718,44 @@ mod tests {
         assert_eq!(rate_text(9.96), "10");
         assert_eq!(rate_text(0.84), "0.8");
         assert_eq!(rate_text(-2.0), "0.0");
+        let words = |range: Range| range.phrase((range == Range::All).then_some("9 Dec, 12:09"));
         assert_eq!(
-            delta_text(Some(2_640), Range::Hour1),
+            delta_text(Some(2_640), &words(Range::Hour1)),
             "+2,640 in the last hour"
         );
-        assert_eq!(delta_text(Some(-3), Range::Min15), "-3 in the last 15 min");
-        assert_eq!(delta_text(None, Range::All), "—");
         assert_eq!(
-            rate_detail(Some(3_747.0), Some(997.0), Range::Hour1),
+            delta_text(Some(-3), &words(Range::Min15)),
+            "-3 in the last 15 min"
+        );
+        assert_eq!(
+            delta_text(Some(25_920), &words(Range::All)),
+            "+25,920 since 9 Dec, 12:09"
+        );
+        assert_eq!(delta_text(None, &words(Range::All)), "—");
+        assert_eq!(
+            rate_detail(Some(3_747.0), Some(997.0), &words(Range::Hour1)),
             "average in the last hour"
         );
         assert_eq!(
-            rate_detail(None, Some(997.4), Range::Hour1),
+            rate_detail(None, Some(997.4), &words(Range::Hour1)),
             "from logs: 997"
         );
         assert_eq!(
-            rate_detail(None, None, Range::Hour4),
+            rate_detail(None, None, &words(Range::Hour4)),
             "average in the last 4 h"
         );
+        assert_eq!(
+            rate_detail(Some(4.0), None, &words(Range::All)),
+            "average since 9 Dec, 12:09"
+        );
+        // Over the stored heights: 1,200 blocks in 2 h; nothing under 30 s.
+        let change = |secs: f64| Change {
+            from: 1_000.0,
+            to: 1_000.0 + secs,
+            by: 1_200.0,
+        };
+        assert_eq!(rate_of(&change(7_200.0)), Some(10.0));
+        assert_eq!(rate_of(&change(29.0)), None);
         assert_eq!(last_seen_text(at(280), at(1000)), "last seen 12 min ago");
     }
 
@@ -564,37 +765,34 @@ mod tests {
         assert!(!mempool_inactive(Some(at(0)), false, 0));
         assert!(!mempool_inactive(None, true, 0));
         assert!(!mempool_inactive(None, false, 3));
+        let hour = "in the last hour";
         assert_eq!(
-            mempool_detail(Some(1_234_000), Some(14), Range::Hour1),
+            mempool_detail(Some(1_234_000), Some(14), hour),
             "1.2 MB · +14 in the last hour"
         );
-        assert_eq!(
-            mempool_detail(None, Some(14), Range::Hour1),
-            "+14 in the last hour"
-        );
-        assert_eq!(mempool_detail(Some(0), None, Range::Hour1), "0 bytes · —");
+        assert_eq!(mempool_detail(None, Some(14), hour), "+14 in the last hour");
+        assert_eq!(mempool_detail(Some(0), None, hour), "0 bytes · —");
     }
 
     #[test]
     fn disk_and_uptime_words() {
+        let hour = "in the last hour";
         assert_eq!(
-            disk_detail(Some(1_100_000_000), Range::Hour1, None),
+            disk_detail(Some(1_100_000_000), hour, None),
             "+1.1 GB in the last hour"
         );
         assert_eq!(
-            disk_detail(Some(-200_000_000), Range::Min15, None),
-            "-200.0 MB in the last 15 min"
+            disk_detail(Some(-200_000_000), "since 9 Dec, 12:09", None),
+            "-200.0 MB since 9 Dec, 12:09"
         );
+        // Without two readings in the range: how often the backend reads them.
         assert_eq!(
-            disk_detail(None, Range::Hour1, None),
-            "from zebrad's metrics, every 10 s"
+            disk_detail(None, hour, None),
+            "from zebrad's metrics, every 30 s"
         );
+        assert_eq!(disk_detail(Some(0), hour, None), "0 bytes in the last hour");
         assert_eq!(
-            disk_detail(Some(0), Range::Hour1, None),
-            "0 bytes in the last hour"
-        );
-        assert_eq!(
-            disk_detail(Some(1_100_000_000), Range::Hour1, Some(212_400_000_000)),
+            disk_detail(Some(1_100_000_000), hour, Some(212_400_000_000)),
             "+1.1 GB in the last hour · 212.4 GB free"
         );
         // The tiles take their tones from the verdict's rules: the disk's and the memory's.
@@ -607,14 +805,11 @@ mod tests {
                 .all(|rule| !PEER_RULES.contains(rule))
         );
         assert_eq!(
-            peers_detail(Some((4, 8)), Some(6), Range::Hour1),
+            peers_detail(Some((4, 8)), Some(6), hour),
             "8 outbound · 4 inbound"
         );
-        assert_eq!(
-            peers_detail(None, Some(6), Range::Hour1),
-            "+6 in the last hour"
-        );
-        assert_eq!(peers_detail(None, None, Range::Hour1), "—");
+        assert_eq!(peers_detail(None, Some(6), hour), "+6 in the last hour");
+        assert_eq!(peers_detail(None, None, hour), "—");
         assert_eq!(uptime_detail("23 Oct, 21:13", 0), "since 23 Oct, 21:13");
         assert_eq!(
             uptime_detail("23 Oct, 21:13", 1),

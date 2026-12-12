@@ -38,6 +38,9 @@ const PROGRESS_POINTS_KEPT: usize = 240;
 /// How many runs are kept.
 const RUNS_KEPT: usize = 5;
 
+/// How many spans of minutes whose lines were left out are kept.
+const UNKNOWN_KEPT: usize = 32;
+
 /// How many characters [`pick_filter`] returns at most.
 const FILTER_CHARS: usize = 60;
 
@@ -47,8 +50,13 @@ const LAUNCHER_EVENTS_KEPT: usize = 40;
 /// How many status transitions the UI observed are kept.
 const SESSION_EVENTS_KEPT: usize = 40;
 
-/// A launcher start note this far from a run's first line belongs to that run.
+/// A launcher start note this far from a run's first line belongs to that run, and so does the
+/// status's spawn of a run this far before it.
 const START_NOTE_SLACK: Duration = Duration::from_secs(30);
+
+/// How far a run's first line may be dated before the status's spawn of it: the two clocks are
+/// the computer's, but zebrad stamps its lines with its own rounding.
+const SPAWN_SKEW: Duration = Duration::from_secs(1);
 
 /// Where zebrad's progress task logs.
 const PROGRESS_TARGET: &str = "zebrad::components::sync::progress";
@@ -61,10 +69,16 @@ pub struct Insights {
     /// The time of the last timestamped line. Continuation lines and stderr lines carry no
     /// timestamp and take it, since they follow the line they belong to.
     last_at: Option<SystemTime>,
-    dropped_lines: u64,
-    unseen_problems: u32,
     /// Oldest first, consecutive minutes, at most [`BUCKETS_KEPT`].
     buckets: VecDeque<MinuteBucket>,
+    /// The minutes whose lines were left out ([`MinuteBucket::unknown`]), as inclusive ranges
+    /// of epoch minutes, oldest first, at most [`UNKNOWN_KEPT`].
+    unknown_minutes: VecDeque<(u64, u64)>,
+    /// Lines were left out after the one taken in at this time (`Some(None)`: before the first
+    /// line taken in): the minutes from it to the next timestamped line are unknown. Left out:
+    /// a gap marker, or a `seq` that jumps past the line after the last one taken in, or, for
+    /// the first line taken in, past the supervisor's first.
+    left_out_after: Option<Option<SystemTime>>,
     problems: Vec<Problem>,
     sync: Option<SyncSnapshot>,
     /// `(time, height)` from progress lines, oldest first.
@@ -100,6 +114,11 @@ pub struct MinuteBucket {
     pub error: u32,
     /// TRACE, DEBUG and continuation lines, and launcher notes without a level.
     pub other: u32,
+    /// The minute's lines did not reach the analysis: the node's log was not streamed then
+    /// (another page or node was shown, or the window was hidden) and the backend no longer
+    /// kept them when it was again, or the backend dropped them. Its counts are not known, and
+    /// a chart shows it as a gap, not as a quiet minute.
+    pub unknown: bool,
 }
 
 impl MinuteBucket {
@@ -110,6 +129,14 @@ impl MinuteBucket {
             warn: 0,
             error: 0,
             other: 0,
+            unknown: false,
+        }
+    }
+
+    fn unknown(minute: u64) -> Self {
+        Self {
+            unknown: true,
+            ..Self::empty(minute)
         }
     }
 
@@ -375,6 +402,30 @@ pub struct Run {
 }
 
 impl Run {
+    /// A run that started at `at`: with zebrad's first line as its first milestone when
+    /// `first_line` (else the status started it, and the line comes later or never).
+    fn new(at: SystemTime, first_line: bool) -> Self {
+        Run {
+            started_at: at,
+            version: None,
+            network: None,
+            milestones: if first_line {
+                vec![(Milestone::Tracing, at)]
+            } else {
+                Vec::new()
+            },
+            shutdown_reason: None,
+            stopped_at: None,
+        }
+    }
+
+    /// zebrad's first line of the run came.
+    fn has_first_line(&self) -> bool {
+        self.milestones
+            .iter()
+            .any(|(m, _)| *m == Milestone::Tracing)
+    }
+
     fn reach(&mut self, milestone: Milestone, at: SystemTime) {
         if !self.milestones.iter().any(|(m, _)| *m == milestone) {
             self.milestones.push((milestone, at));
@@ -383,10 +434,14 @@ impl Run {
 }
 
 impl Insights {
-    /// Folds a batch of lines in. A line without a timestamp takes the time of the timestamped
-    /// line before it, in this batch or an earlier one, or else of the first timestamped line
-    /// in the batch; `now` stands in only when there is neither. A replayed history so keeps
-    /// its own times instead of the reload time, which would wipe the minute buckets.
+    /// Folds a batch of lines in: only the lines whose `seq` is above the last one folded in, so
+    /// a new subscription's replay of the lines the backend keeps, which the UI makes each time
+    /// the node is shown again, counts none twice, and lines a gap fill brings later are left
+    /// out. A gap marker counts nothing. A line without a timestamp takes the time of the
+    /// timestamped line before it, in this batch or an earlier one, or else of the first
+    /// timestamped line in the batch; `now` stands in only when there is neither. A replayed
+    /// history so keeps its own times instead of the reload time, which would wipe the minute
+    /// buckets.
     pub fn ingest(&mut self, lines: &[LogLine], now: SystemTime) {
         let first_stamp = lines
             .iter()
@@ -396,13 +451,23 @@ impl Insights {
             if self.last_seq.is_some_and(|seen| line.seq <= seen) {
                 continue;
             }
+            // The supervisor numbers its lines from 0 and its ring keeps the newest, so a first
+            // line past 0 (a node first shown after it logged more than the ring keeps) left
+            // the ones before it out too.
+            if line.is_gap_marker()
+                || line.seq > self.last_seq.map_or(0, |seen| seen.saturating_add(1))
+            {
+                self.left_out_after.get_or_insert(self.last_at);
+            }
             self.last_seq = Some(line.seq);
-            if let Some(dropped) = line.dropped {
-                self.dropped_lines += dropped;
+            if line.is_gap_marker() {
                 continue;
             }
             let at = match line.timestamp.as_deref().and_then(parse_timestamp) {
                 Some(stamp) => {
+                    if let Some(after) = self.left_out_after.take() {
+                        self.left_out(after, stamp);
+                    }
                     last_at = stamp;
                     self.last_at = Some(stamp);
                     stamp
@@ -412,6 +477,24 @@ impl Insights {
             self.count_line(line, at, now);
             self.note_problem(line, at);
             self.read_facts(line, at);
+        }
+    }
+
+    /// Notes that the lines between the one taken in at `after` (`None`: before the first) and
+    /// the one at `until` were left out: the minutes strictly between theirs are unknown. Their
+    /// own minutes hold lines that were taken in, and count those.
+    fn left_out(&mut self, after: Option<SystemTime>, until: SystemTime) {
+        let to = epoch_minute(until);
+        let from = after.map_or(0, |after| epoch_minute(after).saturating_add(1));
+        if to <= from {
+            return;
+        }
+        self.unknown_minutes.push_back((from, to - 1));
+        // BUCKETS_KEPT is small, so the cast is exact.
+        let kept_from = to.saturating_sub(BUCKETS_KEPT as u64);
+        self.unknown_minutes.retain(|&(_, last)| last >= kept_from);
+        while self.unknown_minutes.len() > UNKNOWN_KEPT {
+            self.unknown_minutes.pop_front();
         }
     }
 
@@ -449,7 +532,10 @@ impl Insights {
                         }
                     }
                 } else if minute < oldest_minute && minute >= shown_from {
+                    // The clock stepped back: the minutes kept, and those noted as left out,
+                    // are after the line now.
                     self.buckets.clear();
+                    self.unknown_minutes.clear();
                     self.buckets.push_back(MinuteBucket::empty(minute));
                 }
             }
@@ -467,7 +553,6 @@ impl Insights {
         let Some(level) = ProblemLevel::of(line) else {
             return;
         };
-        self.unseen_problems = self.unseen_problems.saturating_add(1);
         let pattern = pattern_of(&line.message);
         let run_start = self.runs.last().map(|run| run.started_at);
         if let Some(problem) = self.problems.iter_mut().find(|p| p.pattern == pattern) {
@@ -512,10 +597,27 @@ impl Insights {
 
     fn read_facts(&mut self, line: &LogLine, at: SystemTime) {
         let message = line.message.as_str();
+        // While the newest run is one the status started whose first line has not come
+        // ([`Self::run_spawned`]), a line from before its start belongs to an earlier run,
+        // which a replay that reaches back brings now: it tells nothing of the newest. Once
+        // the first line came, the lines after it are the run's, whatever their dates say (the
+        // clock may step back).
+        let current = self
+            .runs
+            .last()
+            .is_none_or(|newest| newest.has_first_line() || at >= newest.started_at);
         if line.stream == LogStream::Launcher {
-            // The launcher's own note that zebrad is gone, however it went.
+            // The launcher's own note that zebrad is gone, however it went: of the newest run,
+            // or of the one that started last by then.
+            let index = if current {
+                self.runs.len().checked_sub(1)
+            } else {
+                self.runs
+                    .partition_point(|run| run.started_at <= at)
+                    .checked_sub(1)
+            };
             if message.starts_with("zebrad exited")
-                && let Some(run) = self.runs.last_mut()
+                && let Some(run) = index.map(|index| &mut self.runs[index])
             {
                 run.stopped_at.get_or_insert(at);
                 run.shutdown_reason
@@ -531,6 +633,7 @@ impl Insights {
         }
         if line.level.is_none() {
             if self.in_metadata
+                && current
                 && line.stream == LogStream::Stdout
                 && let Some(run) = self.runs.last_mut()
             {
@@ -548,7 +651,10 @@ impl Insights {
         if target == "zebrad::components::tracing::component"
             && message.starts_with("started tracing component")
         {
-            self.start_run(at);
+            self.run_line(at);
+            return;
+        }
+        if !current {
             return;
         }
         if target == "zebrad::application" && message.starts_with("Diagnostic metadata:") {
@@ -643,23 +749,89 @@ impl Insights {
         }
     }
 
-    fn start_run(&mut self, at: SystemTime) {
-        // The launcher's start note is stamped when zebrad was spawned, a moment before
-        // zebrad's first line; the run begins at that line, so the note moves to it.
+    /// The supervisor's status shows a run spawned at `at`. A run whose first line the log
+    /// brings is counted from that line, but a run of a node whose log was not streamed (its
+    /// page not shown) may have left the backend's ring before the log is streamed again: the
+    /// status counts it, as a restart, and its facts start afresh, so the Uptime tile, the
+    /// version and the checkpoint facts are not the run's before. The run whose first line came,
+    /// or comes, within [`START_NOTE_SLACK`] after `at` is this one; a spawn older than the
+    /// newest run, from a status that came late, starts none.
+    pub fn run_spawned(&mut self, at: SystemTime) {
+        let from = at.checked_sub(SPAWN_SKEW).unwrap_or(at);
+        let until = at + START_NOTE_SLACK;
+        if self
+            .runs
+            .iter()
+            .any(|run| run.started_at >= from && run.started_at <= until)
+        {
+            return;
+        }
+        if self
+            .runs
+            .last()
+            .is_some_and(|newest| newest.started_at > at)
+        {
+            return;
+        }
+        self.begin_run(at, false);
+    }
+
+    /// zebrad's first line of a run, at `at`: the run the status started for its spawn
+    /// ([`Self::run_spawned`]) begins at it. Otherwise, before the newest run while that one
+    /// waits for its first line, it is an earlier run's, which a replay brought after the
+    /// status started the newest: counted, in its place, with no facts, unless runs were let
+    /// go already (it may be one of them). Otherwise a new run, also one dated before the
+    /// newest after the clock stepped back.
+    fn run_line(&mut self, at: SystemTime) {
+        let from = at.checked_sub(START_NOTE_SLACK).unwrap_or(at);
+        let until = at + SPAWN_SKEW;
+        if let Some(run) =
+            self.runs.iter_mut().rev().find(|run| {
+                run.started_at >= from && run.started_at <= until && !run.has_first_line()
+            })
+        {
+            run.started_at = at;
+            run.milestones.insert(0, (Milestone::Tracing, at));
+            self.move_start_note(at);
+            return;
+        }
+        if self
+            .runs
+            .last()
+            .is_some_and(|newest| !newest.has_first_line() && at < newest.started_at)
+        {
+            if self.runs_started > self.runs.len() {
+                return;
+            }
+            let index = self.runs.partition_point(|run| run.started_at < at);
+            self.runs.insert(index, Run::new(at, true));
+            self.runs_started = self.runs_started.saturating_add(1);
+            if self.runs.len() > RUNS_KEPT {
+                self.runs.remove(0);
+            }
+            return;
+        }
+        self.begin_run(at, true);
+    }
+
+    /// The launcher's start note is stamped when zebrad was spawned, a moment before zebrad's
+    /// first line; the run begins at that line, at `at`, so the note moves to it.
+    fn move_start_note(&mut self, at: SystemTime) {
         if let Some(note) = self.launcher_events.back_mut()
             && note.kind == EventKind::Started
             && note.at < at
         {
             note.at = at;
         }
-        self.runs.push(Run {
-            started_at: at,
-            version: None,
-            network: None,
-            milestones: vec![(Milestone::Tracing, at)],
-            shutdown_reason: None,
-            stopped_at: None,
-        });
+    }
+
+    /// A new run, the newest, at `at`: from zebrad's first line (`first_line`, its first
+    /// milestone), or from the status.
+    fn begin_run(&mut self, at: SystemTime, first_line: bool) {
+        if first_line {
+            self.move_start_note(at);
+        }
+        self.runs.push(Run::new(at, first_line));
         self.runs_started = self.runs_started.saturating_add(1);
         if self.runs.len() > RUNS_KEPT {
             self.runs.remove(0);
@@ -702,33 +874,29 @@ impl Insights {
         self.reach(Milestone::FirstProgress, at);
     }
 
-    /// Lines the backend reported as dropped.
-    pub fn dropped_lines(&self) -> u64 {
-        self.dropped_lines
-    }
-
-    /// WARN, ERROR and stderr lines since [`Insights::mark_seen`].
-    pub fn unseen_problems(&self) -> u32 {
-        self.unseen_problems
-    }
-
-    /// The user has looked at the problems.
-    pub fn mark_seen(&mut self) {
-        self.unseen_problems = 0;
-    }
-
-    /// Lines per minute for the 60 minutes ending at `now`'s minute, oldest first.
+    /// Lines per minute for the 60 minutes ending at `now`'s minute, oldest first. A minute
+    /// whose lines were left out and none taken in is [`MinuteBucket::unknown`].
     pub fn activity(&self, now: SystemTime) -> Vec<MinuteBucket> {
         let end = epoch_minute(now);
         let start = end.saturating_sub(ACTIVITY_MINUTES as u64 - 1);
         let oldest = self.buckets.front().map(|b| epoch_minute(b.minute_start));
         (start..=end)
             .map(|minute| {
-                oldest
+                let bucket = oldest
                     .and_then(|oldest| usize::try_from(minute.checked_sub(oldest)?).ok())
                     .and_then(|index| self.buckets.get(index))
-                    .copied()
-                    .unwrap_or_else(|| MinuteBucket::empty(minute))
+                    .copied();
+                match bucket {
+                    Some(bucket) if bucket.total() > 0 => bucket,
+                    _ if self
+                        .unknown_minutes
+                        .iter()
+                        .any(|&(first, last)| (first..=last).contains(&minute)) =>
+                    {
+                        MinuteBucket::unknown(minute)
+                    }
+                    bucket => bucket.unwrap_or_else(|| MinuteBucket::empty(minute)),
+                }
             })
             .collect()
     }
@@ -912,6 +1080,12 @@ impl Insights {
     /// When the newest timestamped line was logged.
     pub fn last_at(&self) -> Option<SystemTime> {
         self.last_at
+    }
+
+    /// The `seq` of the line after the last one taken in, from which a new subscription's
+    /// replay brings what is new; `None` before the first.
+    pub fn next_seq(&self) -> Option<u64> {
+        self.last_seq.map(|seq| seq.saturating_add(1))
     }
 }
 
@@ -1144,25 +1318,19 @@ mod tests {
                 })
         };
         assert_eq!(counted(&insights), (1, 1, 2, 1));
-        assert_eq!(insights.unseen_problems(), 3);
-        insights.mark_seen();
-        assert_eq!(insights.unseen_problems(), 0);
         // Older lines arriving late are duplicates too.
         insights.ingest(&[line(2, LogLevel::Info, "x", "late")], now);
         assert_eq!(counted(&insights), (1, 1, 2, 1));
     }
 
     #[test]
-    fn gap_markers_count_dropped_lines_and_are_not_analysed() {
+    fn gap_markers_are_not_analysed() {
         let mut insights = Insights::default();
         insights.ingest(&[LogLine::gap_marker(7, 9)], at(T0));
-        assert_eq!(insights.dropped_lines(), 7);
         assert!(insights.buckets.is_empty());
         assert!(insights.problems(10).is_empty());
-        assert_eq!(insights.unseen_problems(), 0);
         // A launcher note that reads like a marker is an ordinary line.
         insights.ingest(&[launcher(10, "7 lines dropped")], at(T0));
-        assert_eq!(insights.dropped_lines(), 7);
         assert_eq!(
             insights
                 .buckets
@@ -1171,6 +1339,188 @@ mod tests {
                 .sum::<u32>(),
             1
         );
+    }
+
+    /// M3 review: with the log streamed only for the node on screen, the minutes it was not
+    /// streamed, and whose lines the backend's ring no longer kept when it was again, read as
+    /// minutes with no line. They are now unknown, drawn as a gap.
+    #[test]
+    fn minutes_whose_lines_were_left_out_are_unknown_not_quiet() {
+        let info = |seq: u64, stamp: &str| stamped(seq, stamp, LogLevel::Info, "zebrad", "a line");
+        let mut insights = Insights::default();
+        // Streamed at 18:35; the page is left; shown again at 18:45, the replay starts at
+        // 18:42, the backend's ring having let the lines between go.
+        insights.ingest(
+            &[
+                info(0, "2026-10-23T18:35:01Z"),
+                info(1, "2026-10-23T18:35:30Z"),
+            ],
+            at("2026-10-23T18:35:31Z"),
+        );
+        insights.ingest(
+            &[
+                info(900, "2026-10-23T18:42:10Z"),
+                info(901, "2026-10-23T18:45:00Z"),
+            ],
+            at("2026-10-23T18:45:01Z"),
+        );
+        let activity = insights.activity(at("2026-10-23T18:45:01Z"));
+        let minute = |hhmm: &str| {
+            let start = at(&format!("2026-10-23T{hhmm}:00Z"));
+            *activity
+                .iter()
+                .find(|bucket| bucket.minute_start == start)
+                .expect("the minute is shown")
+        };
+        assert_eq!((minute("18:35").info, minute("18:35").unknown), (2, false));
+        for hhmm in ["18:36", "18:38", "18:41"] {
+            assert!(minute(hhmm).unknown, "{hhmm}");
+            assert_eq!(minute(hhmm).total(), 0);
+        }
+        assert_eq!((minute("18:42").info, minute("18:42").unknown), (1, false));
+        // Streamed from 18:42 on: a minute with no line is a quiet one.
+        assert!(!minute("18:43").unknown);
+        assert_eq!((minute("18:45").info, minute("18:45").unknown), (1, false));
+        // Before the first line taken in, which was the supervisor's first: quiet too.
+        assert!(!minute("18:30").unknown);
+
+        // A duplicate is no jump: the next line after it leaves nothing out. A gap marker
+        // stands for lines left out.
+        insights.ingest(
+            &[info(1, "2026-10-23T18:35:30Z")],
+            at("2026-10-23T18:46:01Z"),
+        );
+        insights.ingest(
+            &[info(902, "2026-10-23T18:47:00Z")],
+            at("2026-10-23T18:47:01Z"),
+        );
+        insights.ingest(
+            &[
+                LogLine::gap_marker(3, 905),
+                info(906, "2026-10-23T18:50:00Z"),
+            ],
+            at("2026-10-23T18:50:01Z"),
+        );
+        let activity = insights.activity(at("2026-10-23T18:50:01Z"));
+        let unknown = |hhmm: &str| {
+            let start = at(&format!("2026-10-23T{hhmm}:00Z"));
+            activity
+                .iter()
+                .find(|bucket| bucket.minute_start == start)
+                .expect("the minute is shown")
+                .unknown
+        };
+        assert!(!unknown("18:46"), "after the duplicate");
+        assert!(unknown("18:48") && unknown("18:49"), "in the gap");
+
+        // A first replay that starts past the supervisor's first line: unknown before it.
+        let mut late = Insights::default();
+        late.ingest(
+            &[info(500, "2026-10-23T18:40:00Z")],
+            at("2026-10-23T18:45:01Z"),
+        );
+        let activity = late.activity(at("2026-10-23T18:45:01Z"));
+        assert!(activity[0].unknown, "{:?}", activity[0]);
+        assert!(!activity.last().unwrap().unknown);
+    }
+
+    /// M3 review: the restarts and the run's facts (the version, the final checkpoint) came only
+    /// from zebrad's lines, so a node whose log was not streamed while it restarted, and whose
+    /// first lines left the ring before it was again, kept the run before's: "1 restart" and
+    /// the old version and checkpoint. The status's spawns count the runs too.
+    #[test]
+    fn the_status_counts_runs_whose_first_lines_the_log_missed() {
+        let mut insights = Insights::default();
+        let spawn_1 = at("2026-10-23T18:35:01.500Z");
+        insights.run_spawned(spawn_1);
+        // Run 1, streamed: its startup and the final checkpoint.
+        let mut lines = startup(0, "2026-10-23T18:35:01.937583Z");
+        // A handful of lines: the count fits a u64.
+        let next = lines.len() as u64;
+        lines.push(stamped(
+            next,
+            "2026-10-23T18:36:00Z",
+            LogLevel::Info,
+            "zebra_consensus::checkpoint",
+            "verified final checkpoint height=Height(1000)",
+        ));
+        insights.ingest(&lines, at("2026-10-23T18:36:01Z"));
+        assert_eq!(
+            insights.earlier_runs(),
+            0,
+            "the status's spawn is the log's run"
+        );
+        assert!(insights.checkpoints().final_reached.is_some());
+        assert!(insights.current_run().unwrap().version.is_some());
+
+        // Not streamed: two restarts, which only the status shows.
+        insights.run_spawned(at("2026-10-23T19:00:00Z"));
+        insights.run_spawned(at("2026-10-23T19:10:00Z"));
+        assert_eq!(insights.earlier_runs(), 2);
+        assert_eq!(insights.checkpoints().final_reached, None, "run 3's own");
+        assert_eq!(insights.current_run().unwrap().version, None);
+
+        // Streamed again: the replay reaches back into run 2, whose lines are not run 3's,
+        // then brings run 3's first lines, which are the run the status counted.
+        let run_2 = stamped(
+            5_000,
+            "2026-10-23T19:05:00Z",
+            LogLevel::Info,
+            "zebra_consensus::checkpoint",
+            "verified final checkpoint height=Height(1000)",
+        );
+        insights.ingest(&[run_2], at("2026-10-23T19:12:00Z"));
+        assert_eq!(insights.checkpoints().final_reached, None);
+        insights.ingest(
+            &startup(5_001, "2026-10-23T19:10:00.400Z"),
+            at("2026-10-23T19:12:00Z"),
+        );
+        assert_eq!(insights.earlier_runs(), 2, "no run counted twice");
+        let run = insights.current_run().unwrap();
+        assert_eq!(run.started_at, at("2026-10-23T19:10:00.400Z"));
+        assert!(run.version.is_some());
+
+        // A status that came late, of a spawn before the newest run, starts none.
+        insights.run_spawned(at("2026-10-23T19:00:00Z"));
+        assert_eq!(insights.earlier_runs(), 2);
+    }
+
+    /// A UI opened while a node runs gets its status first, then a replay that may hold the
+    /// runs before: they count as restarts, as they did from the log alone.
+    #[test]
+    fn a_replay_counts_the_runs_before_the_one_the_status_started() {
+        let mut insights = Insights::default();
+        insights.run_spawned(at("2026-10-23T19:10:00Z"));
+        let mut lines = startup(0, "2026-10-23T18:35:01.937583Z");
+        // A handful of lines: the count fits a u64.
+        let next = lines.len() as u64;
+        lines.extend(startup(next, "2026-10-23T19:10:00.300Z"));
+        insights.ingest(&lines, at("2026-10-23T19:12:00Z"));
+        assert_eq!(insights.earlier_runs(), 1);
+        assert_eq!(
+            insights.current_run().unwrap().started_at,
+            at("2026-10-23T19:10:00.300Z")
+        );
+    }
+
+    #[test]
+    fn a_new_subscription_asks_for_the_lines_after_the_last_taken_in() {
+        let mut insights = Insights::default();
+        assert_eq!(insights.next_seq(), None, "nothing held: the whole ring");
+        let lines: Vec<LogLine> = (0..100)
+            .map(|seq| LogLine {
+                seq,
+                stream: LogStream::Stdout,
+                timestamp: None,
+                level: Some(LogLevel::Info),
+                spans: None,
+                target: None,
+                message: format!("line {seq}"),
+                dropped: None,
+            })
+            .collect();
+        insights.ingest(&lines, SystemTime::UNIX_EPOCH);
+        assert_eq!(insights.next_seq(), Some(100));
     }
 
     #[test]
@@ -1379,7 +1729,6 @@ mod tests {
         );
         assert_eq!(problems[2].level, ProblemLevel::Error);
         assert_eq!(insights.problems(1).len(), 1);
-        assert_eq!(insights.unseen_problems(), 4);
         assert_eq!(
             pick_filter(&problems[1]),
             "dropping stalled peer: exceeded FindBlocks/FindHeaders stall"

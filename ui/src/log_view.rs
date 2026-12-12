@@ -122,6 +122,20 @@ impl LogBuffer {
     }
 }
 
+/// Where `log_history` starts to fill the gaps the markers in a streamed `batch` stand for: the
+/// seq of the first line the earliest one stands for (a marker takes the seq of the last of its
+/// `dropped` lines). `None` without a marker. One call from there brings every line the backend
+/// still keeps, for all of the batch's markers.
+pub fn gap_start(batch: &[LogLine]) -> Option<u64> {
+    batch
+        .iter()
+        .filter_map(|line| {
+            let dropped = line.dropped?;
+            Some(line.seq.saturating_add(1).saturating_sub(dropped))
+        })
+        .min()
+}
+
 /// Which lines pass a filter, asked line by line in `seq` order.
 struct Shown<'a> {
     filter: &'a LogFilter,

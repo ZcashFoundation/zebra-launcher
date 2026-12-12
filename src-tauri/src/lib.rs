@@ -4,10 +4,13 @@
 //! start the launcher log, make sure no other Zeal runs on them
 //! ([`launcher_core::instance`]), roll back an interrupted config change of the
 //! first node, load the settings and the node list, start the node registry
-//! (each node's supervisor, RPC monitor, metrics poller and resource sampler,
-//! with its managed `zebrad.toml` keys brought up to date) and the computer's
-//! sampler, forward their state to the UI, and start the nodes that start at
-//! launch. Quitting stops every node first; see [`exit`].
+//! (each node's supervisor, RPC monitor and metrics poller, with its managed
+//! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
+//! every node's process tree), the computer's sampler and the history
+//! recorder, forward their state to the UI (each change of the node list and
+//! of a node's status at once, the other values in a tick every 5 s; see
+//! [`bridge`]), and start the nodes that start at launch. Quitting stops
+//! every node first; see [`exit`].
 
 pub mod app_state;
 pub mod bridge;
@@ -23,15 +26,17 @@ pub mod updater;
 use std::{sync::Arc, time::Duration};
 
 use launcher_core::{
-    config,
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
     instance::{self, ClaimError},
     pidfile::StaleProcess,
+    recorder::{self, RecorderConfig, Sources},
     registry::{self, NodeHandle, RegistryConfig, StartError},
     resources::MachineSampler,
-    settings::SettingsStore,
+    runtime,
+    settings::{SettingsHandle, SettingsStore},
     supervisor::{StartOptions, SupervisorError},
+    tick::Visibility,
 };
 use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
 use tauri::{AppHandle, Emitter, Manager};
@@ -55,6 +60,8 @@ enum StartupError {
     Settings(#[from] launcher_core::settings::SettingsError),
     #[error("could not start the nodes' supervisors: {0}")]
     Supervisor(#[from] std::io::Error),
+    #[error("could not start the history recorder: {0}")]
+    Recorder(std::io::Error),
 }
 
 impl StartupError {
@@ -67,6 +74,10 @@ impl StartupError {
 
 /// Builds and runs the app. Returns when the app exits.
 pub fn run() {
+    // Whether the window is shown, for the ticks and the herd events. Managed
+    // from the start: `set_ui_visible` and the window's hides and shows reach it whether startup
+    // succeeded or not.
+    let visibility = Visibility::default();
     let app = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses this window and exits.
         // Without a session D-Bus on Linux it lets the second launch run, and the
@@ -88,6 +99,7 @@ pub fn run() {
             commands::remove_node,
             commands::get_status,
             commands::subscribe_logs,
+            commands::unsubscribe_logs,
             commands::log_history,
             commands::start_node,
             commands::start_node_killing_stale,
@@ -98,13 +110,11 @@ pub fn run() {
             commands::reset_config,
             commands::get_settings,
             commands::set_settings,
-            commands::get_node_stats,
-            commands::get_node_details,
+            commands::get_node_peers,
             commands::get_node_docs,
-            commands::get_metrics,
-            commands::get_node_resources,
-            commands::get_machine_resources,
+            commands::get_series,
             commands::get_herd,
+            commands::set_ui_visible,
             commands::open_path,
             commands::get_first_run_info,
             commands::pick_data_dir,
@@ -121,8 +131,9 @@ pub fn run() {
             commands::install_update,
             commands::cancel_update,
         ])
-        .setup(|app| {
-            setup(app.handle());
+        .manage(visibility.clone())
+        .setup(move |app| {
+            setup(app.handle(), &visibility);
             Ok(())
         })
         .build(tauri::generate_context!());
@@ -143,6 +154,21 @@ pub(crate) fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+        window_shown(app, true);
+    }
+}
+
+/// Notes that Zeal itself showed or hid the main window, for the ticks and
+/// the herd events ([`Visibility`]), and tells the UI
+/// ([`events::WINDOW_SHOWN`]), whose own asks on a timer (the Dashboard's
+/// peer lists), log subscription and 1 Hz clock wait while it is hidden: a
+/// webview may not report it to the page.
+pub(crate) fn window_shown<R: tauri::Runtime>(app: &AppHandle<R>, shown: bool) {
+    if let Some(visibility) = app.try_state::<Visibility>() {
+        visibility.set(shown);
+    }
+    if let Err(err) = app.emit(events::WINDOW_SHOWN, shown) {
+        tracing::warn!(%err, "could not emit window_shown");
     }
 }
 
@@ -154,7 +180,7 @@ pub(crate) fn try_state<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<AppStat
 
 /// Starts everything. A failure is logged, shown in an error dialog, and ends
 /// the app with exit code 1 rather than panicking inside the event loop.
-fn setup(app: &AppHandle) {
+fn setup(app: &AppHandle, visibility: &Visibility) {
     match tauri::async_runtime::block_on(start(app)) {
         Ok(state) => {
             app.manage(state.clone());
@@ -163,8 +189,8 @@ fn setup(app: &AppHandle) {
             let plan = launch_plan(&state.settings.current(), &state.registry.infos());
             app.manage(updater::start(app, &state, &plan));
             bridge::forward_nodes(app.clone(), state.registry.clone());
-            bridge::forward_machine_resources(app.clone(), state.machine.clone());
-            bridge::forward_herd(app.clone(), &state.herd);
+            bridge::forward_ticks(app.clone(), &state, visibility);
+            bridge::forward_herd(app.clone(), &state.herd, visibility);
             tray::install(app, &state);
             for id in &plan.start_now {
                 if let Ok(node) = state.node(id) {
@@ -199,6 +225,7 @@ const STARTUP_ERROR_DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
 fn show_startup_error(app: &AppHandle, err: &StartupError) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
+        window_shown(app, false);
     }
     let log_hint = match app.path().app_log_dir() {
         Ok(dir) if err.after_the_log_opened() => {
@@ -277,20 +304,19 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // Before the settings are read: migrating a single-node launcher's
     // settings reads the P2P port from the first node's zebrad.toml. The
     // registry checks every node again.
-    match config::recover(&paths.launcher_node()) {
-        Ok(Some(recovered)) => tracing::warn!("{recovered}"),
-        Ok(None) => {}
-        Err(err) => {
-            tracing::error!(%err, "could not check for an interrupted configuration change")
-        }
-    }
+    let recovered = runtime::recover_launcher_node(&paths);
 
     // A node saved before Zeal gave each node its own peer cache starts from
     // a copy of zebrad's shared one.
     let settings = SettingsStore::open_with(
         &paths,
         LegacyLocations::current().zebra_cache_dir.as_deref(),
-    )?;
+    );
+    // Logged about the node in those files, which the list names, so the
+    // line reaches that node's log; logged even when the list is unreadable.
+    let nodes = settings.as_ref().map(SettingsHandle::nodes);
+    recovered.log(nodes.as_deref().unwrap_or_default());
+    let settings = settings?;
 
     let sizes = Arc::new(SizeCache::default());
     let stdin_close = std::env::var_os(STDIN_CLOSE_ENV).is_some_and(|v| v == "1");
@@ -302,18 +328,29 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         supervisor.command.shutdown_on_stdin_close = stdin_close;
     }));
     config.sizes = sizes.clone();
+    // Made first, so the registry's hub can tell the recorder of each run's end.
+    let (recorder_tx, recorder_rx) = recorder::channel();
+    config.recorder = Some(recorder_tx.clone());
     let registry = registry::spawn(config, settings.clone())?;
     // From here on the launcher's own events show in the Logs tab too.
     if let Some(notes) = notes {
         logging::forward_notes(notes, registry.clone());
     }
-    // Each node's runtime samples its own process tree; the computer is the
-    // app's, with the volumes of the nodes' data folders.
+    // The registry's ResourceHub samples every node's process tree and Zeal's
+    // own in one pass; the MachineSampler samples the computer and the volumes
+    // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
+    // A row of every node, of Zeal and of the computer every 10 s, on disk.
+    let recorder = recorder::spawn(
+        RecorderConfig::new(paths.clone()),
+        (recorder_tx, recorder_rx),
+        Sources::of(&registry, machine.clone()),
+    )
+    .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
     let herd = launcher_core::herd::spawn(&registry, HerdConfig::default());
     Ok(AppState::new(
-        paths, registry, settings, sizes, machine, herd, instance,
+        paths, registry, settings, sizes, machine, herd, recorder, instance,
     ))
 }
 

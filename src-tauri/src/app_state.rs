@@ -15,10 +15,11 @@ use launcher_core::{
     herd::HerdHandle,
     instance::InstanceLock,
     paths::Paths,
+    recorder::RecorderHandle,
     registry::{NodeHandle, RegistryHandle},
     settings::SettingsHandle,
 };
-use launcher_types::{MachineResources, NodeId};
+use launcher_types::{MachineResources, NodeId, NodeResources};
 use tokio::sync::watch;
 
 /// Managed with `app.manage` once startup succeeds.
@@ -34,16 +35,23 @@ pub struct AppState {
     /// first reading and on a platform that is not measured yet. Each node's
     /// process tree is in the registry, with its other handles.
     pub machine: watch::Receiver<Option<MachineResources>>,
+    /// Zeal's own row from the ResourceHub
+    /// ([`HubHandle::zeal`](launcher_core::resources::HubHandle::zeal)), for
+    /// the bridge's ticks.
+    pub zeal: watch::Receiver<Option<NodeResources>>,
     /// Each network's herd: whether the nodes agree on one chain.
     pub herd: HerdHandle,
+    /// The history recorder: a row of every node, of Zeal and of the computer every 10 s.
+    /// The exit flow flushes it once the nodes stopped.
+    pub recorder: RecorderHandle,
     /// Makes the exit flow run once.
     pub exit: Arc<ExitGuard>,
     /// Set once the tray icon exists, so closing the window may hide it
     /// instead of quitting.
     pub tray_ready: Arc<AtomicBool>,
     /// The alpha.4 state size, measured once per launcher session by
-    /// `get_first_run_info` and reused by `delete_node_data` and
-    /// `delete_legacy_state`; the registry shares it for removals.
+    /// `get_first_run_info` and reused by `delete_legacy_state`; the registry
+    /// shares it for removals and `delete_node_data`.
     pub sizes: Arc<SizeCache>,
     /// Held for as long as Zeal runs, so a second Zeal refuses to start;
     /// `None` when the lock file could not be used.
@@ -51,7 +59,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Bundles the handles.
+    /// Bundles the handles. Zeal's row comes from the registry's hub.
+    // One argument per handle `start` makes, in the order it makes them.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         paths: Paths,
         registry: RegistryHandle,
@@ -59,14 +69,18 @@ impl AppState {
         sizes: Arc<SizeCache>,
         machine: watch::Receiver<Option<MachineResources>>,
         herd: HerdHandle,
+        recorder: RecorderHandle,
         instance: Option<InstanceLock>,
     ) -> Self {
+        let zeal = registry.hub().zeal();
         Self {
             paths,
             registry,
             settings,
             machine,
+            zeal,
             herd,
+            recorder,
             exit: Arc::new(ExitGuard::default()),
             tray_ready: Arc::new(AtomicBool::new(false)),
             sizes,

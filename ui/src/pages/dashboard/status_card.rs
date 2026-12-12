@@ -5,7 +5,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::OpenTarget;
+use launcher_types::{NodeId, OpenTarget};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
         updates::CheckForUpdate,
     },
     format::thousands,
-    health::{Action, CHECKPOINT_NEAR_BLOCKS, Level, last_block_text, summary_text},
+    health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
     stats_history::{HERO_RATE_WINDOW, StatsHistory},
 };
@@ -138,23 +138,35 @@ pub fn hero_line(
 }
 
 /// The hero's muted second line: `Checkpoints · verified to 2,500,000` while the checkpoint
-/// verifier is within [`CHECKPOINT_NEAR_BLOCKS`] of the height, else `Full validation since
-/// 14:02` when the log said so, else nothing.
-pub fn verification_note(
-    checkpoint_height: Option<u64>,
-    height: u64,
-    full_since: Option<&str>,
-) -> Option<String> {
-    match checkpoint_height {
-        Some(checkpoint) if height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS => Some(
-            format!("Checkpoints · verified to {}", thousands(checkpoint)),
-        ),
-        _ => full_since.map(|since| format!("Full validation since {since}")),
+/// verifier is at work (`checkpoint`, from [`super::MetricsFacts::checkpoint_at_work`]), else
+/// `Full validation since 14:02` when the log said so, else nothing.
+pub fn verification_note(checkpoint: Option<u64>, full_since: Option<&str>) -> Option<String> {
+    match checkpoint {
+        Some(checkpoint) => Some(format!(
+            "Checkpoints · verified to {}",
+            thousands(checkpoint)
+        )),
+        None => full_since.map(|since| format!("Full validation since {since}")),
     }
 }
 
+/// Ends `id`'s command in the card's `commands`, with `failure` as its outcome. The card may
+/// have gone while the command was under way (the Dashboard is mounted only while it is shown,
+/// M3 §2.7), and `commands` with it: the failure is then handed back, to be shown elsewhere.
+fn end_command(
+    commands: RwSignal<NodeCommands<String>>,
+    id: &NodeId,
+    failure: Option<String>,
+) -> Option<String> {
+    if commands.is_disposed() {
+        return failure;
+    }
+    commands.update(|commands| commands.end(id, failure));
+    None
+}
+
 /// Runs an action: the tab switches at once, the backend calls as a command of the selected
-/// node in `commands`, a failure as its outcome.
+/// node in `commands`, a failure as its outcome, or in the banner once the card went.
 fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String>>) {
     let state = dash.state;
     match &action {
@@ -190,7 +202,9 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
         let failure = result
             .err()
             .map(|error| format!("Could not {}: {error}", action_verb(&action)));
-        commands.update(|commands| commands.end(&id, failure));
+        if let Some(failure) = end_command(commands, &id, failure) {
+            state.backend_error.set(Some(failure));
+        }
     });
 }
 
@@ -302,12 +316,17 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
     });
     let note = Memo::new(move |_| {
         let height = dash.latest.get()?.height;
-        let checkpoint = dash.metrics.get().and_then(|facts| facts.checkpoint_height);
+        let checkpoint = dash.metrics.get().and_then(|facts| {
+            state
+                .node()
+                .history
+                .with(|history| facts.checkpoint_at_work(history, height))
+        });
         let full_since = state
             .node()
             .insights
             .with(|insights| insights.checkpoints().final_reached.map(local_hhmm));
-        verification_note(checkpoint, height, full_since.as_deref())
+        verification_note(checkpoint, full_since.as_deref())
     });
     let muted_hero = move || hero.with(|hero| hero.waiting) || !dash.running();
 
@@ -393,6 +412,26 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    /// A command's failure is the card's outcome while the card is there; once the Dashboard
+    /// went (it is mounted only while shown), it is handed back for the banner, not lost.
+    #[test]
+    fn a_failure_after_the_card_went_is_handed_back() {
+        let id = NodeId::new("zebrad-mainnet").expect("a lowercase slug is a node id");
+        let failure = || Some("Could not restart: the node did not stop".to_owned());
+        let card = Owner::new();
+        let commands = card.with(|| RwSignal::new(NodeCommands::<String>::default()));
+        commands.update(|commands| commands.begin(&id));
+        assert_eq!(end_command(commands, &id, failure()), None);
+        assert_eq!(
+            commands
+                .with_untracked(|commands| (commands.is_busy(&id), commands.outcome(&id).cloned())),
+            (false, failure())
+        );
+        card.cleanup();
+        assert_eq!(end_command(commands, &id, failure()), failure());
+        assert_eq!(end_command(commands, &id, None), None);
+    }
+
     #[test]
     fn chip_words_and_classes() {
         assert_eq!(chip_word(Level::Healthy, "At the chain tip"), "Healthy");
@@ -442,7 +481,8 @@ mod tests {
             mempool_transactions: 0,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: at(secs),
         };
@@ -547,28 +587,15 @@ mod tests {
 
     #[test]
     fn verification_notes() {
+        // The verifier at work: its height, whatever the log said.
         assert_eq!(
-            verification_note(Some(2_500_000), 2_501_000, Some("14:02")),
+            verification_note(Some(2_500_000), Some("14:02")),
             Some("Checkpoints · verified to 2,500,000".into())
         );
         assert_eq!(
-            verification_note(Some(2_500_000), 2_500_000 + CHECKPOINT_NEAR_BLOCKS, None),
-            Some("Checkpoints · verified to 2,500,000".into())
-        );
-        assert_eq!(
-            verification_note(Some(2_500_000), 2_952_680, Some("14:02")),
+            verification_note(None, Some("14:02")),
             Some("Full validation since 14:02".into())
         );
-        assert_eq!(verification_note(Some(2_500_000), 2_952_680, None), None);
-        assert_eq!(
-            verification_note(None, 2_952_680, Some("14:02")),
-            Some("Full validation since 14:02".into())
-        );
-        assert_eq!(verification_note(None, 10, None), None);
-        // A checkpoint height ahead of the verified height is still the verifier at work.
-        assert_eq!(
-            verification_note(Some(2_500_400), 2_500_000, None),
-            Some("Checkpoints · verified to 2,500,400".into())
-        );
+        assert_eq!(verification_note(None, None), None);
     }
 }

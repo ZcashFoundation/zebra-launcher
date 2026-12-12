@@ -1,13 +1,12 @@
 //! Where the agreement actor asks its probes: a closed set of one call, `getblockhash`, over
 //! each node's own RPC. Tests use a scripted source instead.
 
-use std::{future::Future, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{future::Future, time::Duration};
 
 use launcher_herd::herd::ProbeResult;
 use serde_json::json;
-use tokio::sync::OnceCell;
 
-use crate::rpc::{OwnedSession, RpcClient, RpcError};
+use crate::rpc::{RpcClient, RpcError};
 
 /// zebrad's code for a height above its tip ("Provided index is greater than the current
 /// tip").
@@ -21,38 +20,24 @@ pub trait TipSource: Clone + Send + Sync + 'static {
     fn hash_at(&self, height: u32, timeout: Duration) -> impl Future<Output = ProbeResult> + Send;
 }
 
-/// A [`TipSource`] over zebrad's cookie-authenticated RPC. The cookie is read on the first
-/// probe and again whenever zebrad refuses it.
+/// A [`TipSource`] over the client the node's monitor made for its run, so the probes share
+/// its cookie, its connections and its request counter.
 #[derive(Clone, Debug)]
 pub struct RpcTipSource {
     client: RpcClient,
-    session: Arc<OnceCell<OwnedSession>>,
 }
 
 impl RpcTipSource {
-    pub fn new(addr: SocketAddr, cookie_file: PathBuf) -> Result<Self, RpcError> {
-        Ok(Self {
-            client: RpcClient::new(addr, cookie_file)?,
-            session: Arc::new(OnceCell::new()),
-        })
+    /// Probes through `client`.
+    pub fn new(client: RpcClient) -> Self {
+        Self { client }
     }
 }
 
 impl TipSource for RpcTipSource {
     async fn hash_at(&self, height: u32, timeout: Duration) -> ProbeResult {
-        let session = match self
-            .session
-            .get_or_try_init(|| self.client.owned_session())
-            .await
-        {
-            Ok(session) => session,
-            Err(err) => {
-                tracing::debug!(%err, "the herd's probe could not read the RPC cookie");
-                return ProbeResult::Failed;
-            }
-        };
         result_of(
-            session
+            self.client
                 .call_timeout::<String>("getblockhash", json!([height]), timeout)
                 .await,
         )

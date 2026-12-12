@@ -5,9 +5,11 @@ use std::{cell::Cell, fmt};
 
 use launcher_types::{
     ApplyError, ApplyErrorKind, ApplyOutcome, ConfigDocument, FirstRunInfo, ImportOutcome, LogLine,
-    MachineResources, MetricsSnapshot, NodeDataDirChoice, NodeDetails, NodeDocs, NodeDraft,
-    NodeEvent, NodeId, NodeInfo, NodeResources, NodeStats, NodeUpdate, OpenTarget, Settings,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateState, events, herd::HerdView,
+    NodeDataDirChoice, NodeDocs, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeUpdate, OpenTarget,
+    PeerInfo, Settings, StaleProcessInfo, Status, Tick, UpdateHealthFailure, UpdateInfo,
+    UpdateState, events,
+    herd::HerdView,
+    history::{SeriesKind, SeriesReply, Span},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -239,78 +241,18 @@ pub async fn on_stale_process(
     Ok(tauri::listen(events::STALE_PROCESS, on_stale, on_error).await?)
 }
 
-/// Calls `on_stats` with every `node_stats` event for the rest of the page's life.
-pub async fn on_node_stats(
-    on_stats: impl Fn(NodeEvent<Option<NodeStats>>) + 'static,
+/// Calls `on_tick` with every `tick` event for the rest of the page's life: every 5 s, what
+/// changed of each node's statistics, details, metrics and resources, and of the computer's
+/// resources, when anything did.
+pub async fn on_tick(
+    on_tick: impl Fn(Tick) + 'static,
     on_error: impl Fn(String) + 'static,
 ) -> ApiResult<()> {
     if !is_tauri() {
-        mock::nodes::on_node_stats(mock_handler("`node_stats` event", on_stats, on_error));
+        mock::nodes::on_tick(mock_handler("`tick` event", on_tick, on_error));
         return Ok(());
     }
-    Ok(tauri::listen(events::NODE_STATS, on_stats, on_error).await?)
-}
-
-/// Calls `on_details` with every `node_details` event: the details behind a node's statistics
-/// (the peer list, the chain's supply, the best block), from the same RPC poll, `None` while it
-/// does not run.
-pub async fn on_node_details(
-    on_details: impl Fn(NodeEvent<Option<NodeDetails>>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::nodes::on_node_details(mock_handler("`node_details` event", on_details, on_error));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::NODE_DETAILS, on_details, on_error).await?)
-}
-
-/// Calls `on_metrics` with every `metrics` event: a node's metrics page, read every 10 s while
-/// it runs, `None` while it does not.
-pub async fn on_metrics(
-    on_metrics: impl Fn(NodeEvent<Option<MetricsSnapshot>>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::nodes::on_metrics(mock_handler("`metrics` event", on_metrics, on_error));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::METRICS, on_metrics, on_error).await?)
-}
-
-/// Calls `on_resources` with every `node_resources` event: what a node's processes use, read
-/// every 5 s from the spawn until the run ends, `None` while the node has no run and on a
-/// platform the backend does not measure yet.
-pub async fn on_node_resources(
-    on_resources: impl Fn(NodeEvent<Option<NodeResources>>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::nodes::on_node_resources(mock_handler(
-            "`node_resources` event",
-            on_resources,
-            on_error,
-        ));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::NODE_RESOURCES, on_resources, on_error).await?)
-}
-
-/// Calls `on_machine` with every `machine_resources` event: the computer's CPU and memory, read
-/// every 5 s. The event is about no node, so it carries no id.
-pub async fn on_machine_resources(
-    on_machine: impl Fn(Option<MachineResources>) + 'static,
-    on_error: impl Fn(String) + 'static,
-) -> ApiResult<()> {
-    if !is_tauri() {
-        mock::on_machine_resources(mock_handler(
-            "`machine_resources` event",
-            on_machine,
-            on_error,
-        ));
-        return Ok(());
-    }
-    Ok(tauri::listen(events::MACHINE_RESOURCES, on_machine, on_error).await?)
+    Ok(tauri::listen(events::TICK, on_tick, on_error).await?)
 }
 
 /// Calls `on_view` with every `herd` event: one network's herd, whenever it changes.
@@ -325,6 +267,19 @@ pub async fn on_herd(
     Ok(tauri::listen(events::HERD, on_view, on_error).await?)
 }
 
+/// Calls `on_shown` with every `window_shown` event: Zeal itself hid (`false`) or showed
+/// (`true`) its window, which a webview may not report to the page. The mock's window is the
+/// browser tab, whose `visibilitychange` says it all, so it sends none.
+pub async fn on_window_shown(
+    on_shown: impl Fn(bool) + 'static,
+    on_error: impl Fn(String) + 'static,
+) -> ApiResult<()> {
+    if !is_tauri() {
+        return Ok(());
+    }
+    Ok(tauri::listen(events::WINDOW_SHOWN, on_shown, on_error).await?)
+}
+
 /// Each network's herd now, Mainnet first.
 pub async fn get_herd() -> ApiResult<Vec<HerdView>> {
     if !is_tauri() {
@@ -333,24 +288,76 @@ pub async fn get_herd() -> ApiResult<Vec<HerdView>> {
     Ok(tauri::invoke0("get_herd").await?)
 }
 
-/// Streams a node's log batches to `on_batch` for the rest of the page's life. When the
-/// backend fell behind, a gap marker (`LogLine::gap_marker`, with `dropped` set) takes the
-/// place of the lost lines.
+#[derive(Serialize)]
+struct VisibleArgs {
+    visible: bool,
+}
+
+/// Tells the backend whether the page is shown. While it is hidden no `tick` comes and the
+/// `herd` events wait; each call that says shown brings a `tick` with every current value at
+/// once, and the latest `herd` of a network that changed meanwhile. The mock ignores it.
+pub async fn set_ui_visible(visible: bool) -> ApiResult<()> {
+    if !is_tauri() {
+        mock::set_ui_visible(visible);
+        return Ok(());
+    }
+    Ok(tauri::invoke("set_ui_visible", &VisibleArgs { visible }).await?)
+}
+
+/// Streams a node's log batches to `on_batch`: its retained lines (at most 2,000) from `since`
+/// on, the page holding those before (all of them without), then live ones, until the page
+/// subscribes again, to any node, or calls [`unsubscribe_logs`]: the window streams one node's
+/// log. When the backend fell behind, a gap marker (`LogLine::gap_marker`, with `dropped` set)
+/// takes the place of those lines, which [`log_history`] returns while the backend keeps them.
 pub async fn subscribe_logs(
     node: &NodeId,
+    since: Option<u64>,
     on_batch: impl Fn(Vec<LogLine>) + 'static,
     on_error: impl Fn(String) + 'static,
 ) -> ApiResult<()> {
     if !is_tauri() {
-        mock::nodes::subscribe_logs(node, mock_handler("log batch", on_batch, on_error));
-        return Ok(());
+        return mock::nodes::subscribe_logs(
+            node,
+            since,
+            mock_handler("log batch", on_batch, on_error),
+        )
+        .map_err(ApiError);
     }
     let channel = tauri::channel("log batch", on_batch, on_error);
     let args = js_sys::Object::new();
     js_sys::Reflect::set(&args, &JsValue::from_str("node"), &tauri::to_js(node)?)?;
+    js_sys::Reflect::set(&args, &JsValue::from_str("since"), &tauri::to_js(&since)?)?;
     js_sys::Reflect::set(&args, &JsValue::from_str("channel"), &channel)?;
     tauri::invoke_js("subscribe_logs", &args).await?;
     Ok(())
+}
+
+/// Ends the page's log subscription: it shows no node's log.
+pub async fn unsubscribe_logs() -> ApiResult<()> {
+    if !is_tauri() {
+        mock::nodes::unsubscribe_logs();
+        return Ok(());
+    }
+    Ok(tauri::invoke0("unsubscribe_logs").await?)
+}
+
+#[derive(Serialize)]
+struct HistoryArgs<'a> {
+    node: &'a NodeId,
+    since: u64,
+}
+
+/// The lines the backend keeps of a node's log with `seq >= since`, oldest first: what a gap
+/// marker stood for, while it keeps them.
+pub async fn log_history(node: &NodeId, since: u64) -> ApiResult<Vec<LogLine>> {
+    if !is_tauri() {
+        return Ok(wire(
+            mock::nodes::log_history(node, since)
+                .await
+                .map_err(ApiError)?,
+        )?);
+    }
+    Ok(tauri::invoke("log_history", &HistoryArgs { node, since }).await?)
 }
 
 /// The offline book, configuration reference and release notes for a node's fixed Zebra channel.
@@ -455,55 +462,48 @@ pub async fn set_settings(settings: Settings) -> ApiResult<Settings> {
     .await?)
 }
 
-pub async fn get_node_stats(node: &NodeId) -> ApiResult<Option<NodeStats>> {
+/// A node's peers, asked of zebrad now: `None` while it does not run. Nothing else asks for
+/// them, and no event brings them.
+pub async fn get_node_peers(node: &NodeId) -> ApiResult<Option<Vec<PeerInfo>>> {
     if !is_tauri() {
         return Ok(wire(
-            mock::nodes::get_node_stats(node).await.map_err(ApiError)?,
+            mock::nodes::get_node_peers(node).await.map_err(ApiError)?,
         )?);
     }
-    Ok(tauri::invoke("get_node_stats", &NodeArgs { node }).await?)
+    Ok(tauri::invoke("get_node_peers", &NodeArgs { node }).await?)
 }
 
-/// The details behind a node's statistics, `None` whenever `get_node_stats` is.
-pub async fn get_node_details(node: &NodeId) -> ApiResult<Option<NodeDetails>> {
-    if !is_tauri() {
-        return Ok(wire(
-            mock::nodes::get_node_details(node)
-                .await
-                .map_err(ApiError)?,
-        )?);
-    }
-    Ok(tauri::invoke("get_node_details", &NodeArgs { node }).await?)
+#[derive(Serialize)]
+struct SeriesArgs<'a> {
+    nodes: &'a [String],
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
 }
 
-/// The newest reading of a node's metrics page, if it runs and answered.
-pub async fn get_metrics(node: &NodeId) -> ApiResult<Option<MetricsSnapshot>> {
+/// The chart series of `nodes` from the backend's stored history: each a node's id, `zeal`
+/// for Zeal's own processes or `machine` for the computer; a name with no history gets none.
+/// Each has at most 720 points, a gap where nothing was recorded. The answer's `at` is the
+/// time of the newest row: a chart that refreshes passes it as the next `since` (Unix
+/// seconds) and gets only the points of rows taken after it, which it adds to its own, or,
+/// when the answer's `since` is empty (the clock stepped back), the whole span, which
+/// replaces them ([`SeriesReply`]).
+pub async fn get_series(
+    nodes: &[String],
+    kind: SeriesKind,
+    span: Span,
+    since: Option<u64>,
+) -> ApiResult<SeriesReply> {
     if !is_tauri() {
-        return Ok(wire(
-            mock::nodes::get_metrics(node).await.map_err(ApiError)?,
-        )?);
+        return Ok(wire(mock::get_series(nodes, kind, span, since).await)?);
     }
-    Ok(tauri::invoke("get_metrics", &NodeArgs { node }).await?)
-}
-
-/// The newest sample of a node's processes, `None` while it has no run.
-pub async fn get_node_resources(node: &NodeId) -> ApiResult<Option<NodeResources>> {
-    if !is_tauri() {
-        return Ok(wire(
-            mock::nodes::get_node_resources(node)
-                .await
-                .map_err(ApiError)?,
-        )?);
-    }
-    Ok(tauri::invoke("get_node_resources", &NodeArgs { node }).await?)
-}
-
-/// The newest sample of the computer's CPU and memory, `None` before the first one.
-pub async fn get_machine_resources() -> ApiResult<Option<MachineResources>> {
-    if !is_tauri() {
-        return Ok(wire(mock::get_machine_resources().await)?);
-    }
-    Ok(tauri::invoke0("get_machine_resources").await?)
+    let args = SeriesArgs {
+        nodes,
+        kind,
+        span,
+        since,
+    };
+    Ok(tauri::invoke("get_series", &args).await?)
 }
 
 /// What the first-run flow shows: the default data directory, its free space and any alpha.4

@@ -1,7 +1,8 @@
 //! The Resources card (docs/RESOURCES.md): what the node's process tree uses, from the samples
 //! the backend takes every 5 s from the spawn to the end of the run. Four tiles (CPU, Memory,
-//! Disk or I/O, Processes) with one-minute rates, three charts over the dashboard's range, the
-//! table of the tree's processes, and a line about the computer. The card stays hidden until
+//! Disk or I/O, Processes) with one-minute rates, sparklines and three charts of the stored
+//! history over the dashboard's range ([`crate::series`]), the table of the tree's processes,
+//! and a line about the computer. The card stays hidden until
 //! the node's first sample; a stopped node shows its last run, never live-looking numbers, and
 //! a running node whose sampler stopped says it is not measured until the next run. Only the
 //! Memory tile takes a tone: the warning while the verdict's memory rule holds
@@ -9,7 +10,9 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{MachineResources, NodeId, NodeInfo, NodeResources, Platform};
+use launcher_types::{
+    MachineResources, NodeId, NodeInfo, NodeResources, Platform, history::SeriesKind,
+};
 use leptos::prelude::*;
 
 use crate::{
@@ -22,7 +25,8 @@ use crate::{
     format::{bytes, cores, cores_number, mem_bytes, mem_of, share, thousands},
     insights::SyncStage,
     machine_history::volume_fresh,
-    resource_history::{ChartKind, ProcessRate, RATE_WINDOW, RunSummary, SparkKind},
+    resource_history::{ProcessRate, RATE_WINDOW, RunSummary},
+    series::{self, DashSeries, Line, Of},
 };
 
 use super::{Dash, tiles::MEMORY_RULES};
@@ -160,7 +164,8 @@ pub fn descriptors_detail(descriptors: Option<u32>, platform: Platform) -> Strin
 }
 
 /// What a stopped node's card says about its last run: `last run: average 2.1 cores · peak
-/// 6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min`.
+/// 6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min`, the run's length on the wall
+/// clock ([`RunSummary::length`]). The copied summary has the same line.
 pub fn last_run_text(summary: &RunSummary) -> String {
     let mut parts = Vec::with_capacity(4);
     if let Some(average) = summary.avg_cores {
@@ -266,23 +271,59 @@ pub fn machine_text(
     format!("This computer: {}", parts.join(" · "))
 }
 
-/// What a chart's frame says with fewer than two samples: the history has slid past the
-/// range, or the samples are still coming.
-pub fn chart_empty_text(has_history: bool, window_empty: bool, range: Range) -> String {
-    if has_history && window_empty {
-        format!("No samples {}", range.phrase())
-    } else {
-        "Measuring… every 5 s".to_owned()
+/// One of the card's charts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartKind {
+    /// Cores: this node's tree, and the whole computer.
+    Cpu,
+    /// Bytes: this node's tree, and what is in use on the computer.
+    Memory,
+    /// Bytes per second read and written by this node's tree.
+    Io,
+}
+
+impl ChartKind {
+    /// The chart's lines, from the stored history.
+    fn lines(self) -> [Line; 2] {
+        let node = |kind, label, class| Line {
+            kind,
+            of: Of::Node,
+            label,
+            class,
+        };
+        let machine = |kind, label| Line {
+            kind,
+            of: Of::Machine,
+            label,
+            class: "chart-series-muted",
+        };
+        match self {
+            ChartKind::Cpu => [
+                node(SeriesKind::CpuCores, "This node", "chart-series-1"),
+                machine(SeriesKind::CpuCores, "Whole computer"),
+            ],
+            ChartKind::Memory => [
+                node(SeriesKind::Memory, "This node", "chart-series-1"),
+                machine(SeriesKind::Memory, "In use on this computer"),
+            ],
+            ChartKind::Io => [
+                node(SeriesKind::ReadRate, "Read", "chart-series-1"),
+                node(SeriesKind::WriteRate, "Written", "chart-series-2"),
+            ],
+        }
     }
 }
 
 /// What one of the card's charts says while it has fewer than two points to draw: that the
 /// system does not report what it plots (the newest sample has no CPU figure and the chart no
-/// computer line either, or no I/O counters at all), and otherwise [`chart_empty_text`].
+/// computer line either, or no I/O counters at all), and otherwise what the chart's node lines
+/// in the stored `series` say ([`DashSeries::empty_text`]), "Measuring" while they come.
 pub fn resource_chart_empty_text(
     kind: ChartKind,
     latest: Option<&NodeResources>,
+    live: bool,
     data: &ChartData,
+    series: &DashSeries,
     range: Range,
 ) -> String {
     match (kind, latest) {
@@ -299,7 +340,15 @@ pub fn resource_chart_empty_text(
                 Platform::Windows => "The system does not report I/O".to_owned(),
             }
         }
-        _ => chart_empty_text(latest.is_some(), data.len() == 0, range),
+        _ => {
+            let node: Vec<SeriesKind> = kind
+                .lines()
+                .into_iter()
+                .filter(|line| line.of == Of::Node)
+                .map(|line| line.kind)
+                .collect();
+            series.empty_text(&node, live, range, "Measuring")
+        }
     }
 }
 
@@ -423,10 +472,18 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
             Tone::Muted
         }
     });
-    let spark = move |kind: SparkKind| {
+    // From the stored history: each value its own interval's. Nothing to plot while the OS
+    // does not report what it plots: a flat line would read as zero.
+    let spark = move |kind: SeriesKind, reads: fn(&NodeResources) -> bool| {
+        let values = series::memo(dash.series, dash.range, move |series, range| {
+            series.spark(kind, range)
+        });
         Signal::derive(move || {
-            let now = state.now.get();
-            history().with(|history| history.spark(kind, dash.span(), now))
+            if latest.with(|sample| sample.as_ref().is_some_and(|sample| !reads(sample))) {
+                Vec::new()
+            } else {
+                values.get()
+            }
         })
     };
 
@@ -541,13 +598,11 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
     });
     let more = Memo::new(move |_| latest.with(|sample| sample.as_ref().and_then(more_text)));
 
-    // The charts: every sample in the range, with the computer's figures beside the node's.
+    // The charts: the stored history in the range, with the computer's figures beside the
+    // node's; built again only with new points or another range.
     let chart = move |kind: ChartKind| {
-        Memo::new(move |_| {
-            let now = state.now.get();
-            state.machine_history.with(|machine| {
-                history().with(|history| history.chart(kind, dash.span(), now, machine))
-            })
+        series::memo(dash.series, dash.range, move |series, range| {
+            series.chart(range, &kind.lines())
         })
     };
     let (cpu_chart, memory_chart, io_chart) = (
@@ -555,12 +610,18 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
         chart(ChartKind::Memory),
         chart(ChartKind::Io),
     );
-    // Each chart says why it is empty: CPU or I/O the system does not report, or no samples.
+    // Each chart says why it is empty: CPU or I/O the system does not report, no samples in
+    // the stored history, or still measuring.
     let chart_empty = move |kind: ChartKind, data: Memo<ChartData>| {
         Signal::derive(move || {
             let range = dash.range.get();
+            let live = live.get();
             latest.with(|sample| {
-                data.with(|data| resource_chart_empty_text(kind, sample.as_ref(), data, range))
+                data.with(|data| {
+                    dash.series.with(|series| {
+                        resource_chart_empty_text(kind, sample.as_ref(), live, data, series, range)
+                    })
+                })
             })
         })
     };
@@ -615,21 +676,21 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
                                 label="CPU"
                                 value=cpu_value
                                 detail=cpu_detail
-                                spark=spark(SparkKind::Cpu)
+                                spark=spark(SeriesKind::CpuCores, |sample| sample.cpu_cores.is_some())
                                 tone=cpu_tone
                             />
                             <StatTile
                                 label="Memory"
                                 value=memory_value
                                 detail=memory_detail
-                                spark=spark(SparkKind::Memory)
+                                spark=spark(SeriesKind::Memory, |_| true)
                                 tone=memory_tone
                             />
                             <StatTile
                                 label=platform.io_label()
                                 value=io_value
                                 detail=io_detail
-                                spark=spark(SparkKind::Written)
+                                spark=spark(SeriesKind::WriteRate, |sample| sample.written_bytes.is_some())
                                 tone=tone
                             />
                             <StatTile
@@ -743,7 +804,10 @@ pub(super) fn ResourcesCard(dash: Dash) -> impl IntoView {
 mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
-    use launcher_types::{MemoryPressure, ProcessUsage};
+    use launcher_types::{
+        MemoryPressure, ProcessUsage,
+        history::{SeriesReply, Span},
+    };
 
     use super::*;
 
@@ -896,6 +960,7 @@ mod tests {
         let last = NodeResources {
             run: 1,
             at: at(1600),
+            spawned_at: at(1000),
             run_secs: 600.0,
             platform: Platform::Linux,
             cpu_secs: 1200.0,
@@ -960,10 +1025,15 @@ mod tests {
         );
         let other = NodeId::new("zebrad-testnet").unwrap();
         assert!(!machine_text(&with_disk, None, &other, now).contains("data disk"));
-        // A reading that stopped coming, as from a folder whose read hangs, says nothing.
+        // A reading stands for three of the sampler's 60 s intervals; one that stopped coming,
+        // as from a folder whose read hangs, says nothing after that.
         assert!(
-            !machine_text(&with_disk, None, &node, at(91)).contains("data disk"),
-            "a reading 91 s old"
+            machine_text(&with_disk, None, &node, at(180)).contains("data disk"),
+            "a reading 180 s old"
+        );
+        assert!(
+            !machine_text(&with_disk, None, &node, at(181)).contains("data disk"),
+            "a reading 181 s old"
         );
         let first = MachineResources {
             cpu_busy_cores: None,
@@ -1017,6 +1087,7 @@ mod tests {
         let sample = NodeResources {
             run: 1,
             at: at(2000),
+            spawned_at: at(1000),
             run_secs: 1000.0,
             platform: Platform::Linux,
             cpu_secs: 10.0,
@@ -1074,31 +1145,11 @@ mod tests {
     }
 
     #[test]
-    fn chart_frames_say_why_they_are_empty() {
-        assert_eq!(
-            chart_empty_text(false, true, Range::Hour1),
-            "Measuring… every 5 s"
-        );
-        assert_eq!(
-            chart_empty_text(true, true, Range::Min15),
-            "No samples in the last 15 min"
-        );
-        assert_eq!(
-            chart_empty_text(true, false, Range::Hour1),
-            "Measuring… every 5 s",
-            "one sample in the range is still measuring"
-        );
-        assert_eq!(
-            io_chart_subtitle(Platform::Windows),
-            "Read and written per second: files, network and devices"
-        );
-    }
-
-    #[test]
     fn a_chart_of_what_the_system_does_not_report_says_so() {
         let sample = NodeResources {
             run: 1,
             at: at(1000),
+            spawned_at: at(400),
             run_secs: 600.0,
             platform: Platform::Linux,
             cpu_secs: 0.0,
@@ -1114,8 +1165,10 @@ mod tests {
             members: vec![member(4242, None, "zebrad")],
         };
         let empty = ChartData::default();
+        // A node stopped for the whole hour: its rows have no value.
+        let stopped = stored(&[(1500.0, None), (4600.0, None)]);
         let text = |kind, sample: &NodeResources, data: &ChartData| {
-            resource_chart_empty_text(kind, Some(sample), data, Range::Hour1)
+            resource_chart_empty_text(kind, Some(sample), false, data, &stopped, Range::Hour1)
         };
         assert_eq!(
             text(ChartKind::Io, &sample, &empty),
@@ -1129,6 +1182,10 @@ mod tests {
             text(ChartKind::Io, &windows, &empty),
             "The system does not report I/O"
         );
+        assert_eq!(
+            io_chart_subtitle(Platform::Windows),
+            "Read and written per second: files, network and devices"
+        );
         // No CPU and no computer line: nothing will come.
         assert_eq!(text(ChartKind::Cpu, &sample, &empty), "CPU not available");
         // The computer's line alone, still gathering its second point: it is coming.
@@ -1141,8 +1198,15 @@ mod tests {
             }],
         };
         assert_eq!(
-            text(ChartKind::Cpu, &sample, &computer),
-            "Measuring… every 5 s"
+            resource_chart_empty_text(
+                ChartKind::Cpu,
+                Some(&sample),
+                true,
+                &computer,
+                &stopped,
+                Range::Hour1
+            ),
+            "Measuring… updates every 30 s"
         );
         // Memory is always read.
         assert_eq!(
@@ -1163,10 +1227,84 @@ mod tests {
             text(ChartKind::Cpu, &read, &empty),
             "No samples in the last hour"
         );
+        // No sample and no answer yet.
+        let unanswered = DashSeries::new("zebrad-mainnet", Span::H1);
         assert_eq!(
-            resource_chart_empty_text(ChartKind::Io, None, &empty, Range::Hour1),
-            "Measuring… every 5 s"
+            resource_chart_empty_text(
+                ChartKind::Io,
+                None,
+                false,
+                &empty,
+                &unanswered,
+                Range::Hour1
+            ),
+            "Measuring… updates every 30 s"
         );
+    }
+
+    /// The node's stored series of every kind the Dashboard asks for, each with `points`, the
+    /// newest row taken at 4600 s.
+    fn stored(points: &[crate::series::Point]) -> DashSeries {
+        let mut series = DashSeries::new("zebrad-mainnet", Span::H1);
+        series.apply(crate::series::KINDS.map(|kind| {
+            let reply = SeriesReply {
+                at: 4600,
+                since: None,
+                series: vec![launcher_types::history::Series {
+                    node: "zebrad-mainnet".to_owned(),
+                    name: "zebrad-mainnet".to_owned(),
+                    x_is_height: false,
+                    points: points.to_vec(),
+                }],
+            };
+            (kind, reply)
+        }));
+        series
+    }
+
+    /// A running node's charts measure until the stored history has a point to draw: before
+    /// the Dashboard's first answer, and while a new run has only its first row, whose rates
+    /// are a gap. Only a node with no live run has no samples in the range.
+    #[test]
+    fn a_resource_chart_measures_until_the_stored_rows_come() {
+        let sample = NodeResources {
+            run: 1,
+            at: at(4600),
+            spawned_at: at(4595),
+            run_secs: 5.0,
+            platform: Platform::Linux,
+            cpu_secs: 1.0,
+            cpu_cores: Some(1.0),
+            memory_bytes: GIB,
+            peak_memory_bytes: GIB,
+            committed_bytes: None,
+            read_bytes: Some(0),
+            written_bytes: Some(0),
+            processes: 1,
+            threads: None,
+            descriptors: None,
+            members: vec![member(4242, None, "zebrad")],
+        };
+        let empty = ChartData::default();
+        let measuring = "Measuring… updates every 30 s";
+        let text = |kind, live, series: &DashSeries| {
+            resource_chart_empty_text(kind, Some(&sample), live, &empty, series, Range::Hour1)
+        };
+        let unanswered = DashSeries::new("zebrad-mainnet", Span::H1);
+        // Stopped before the run, then its first row.
+        let first_row = stored(&[(1500.0, None), (4600.0, None)]);
+        let one_point = stored(&[(4590.0, None), (4600.0, Some(1.0))]);
+        for kind in [ChartKind::Cpu, ChartKind::Memory, ChartKind::Io] {
+            assert_eq!(text(kind, true, &unanswered), measuring, "{kind:?}");
+            assert_eq!(text(kind, false, &unanswered), measuring, "{kind:?}");
+            assert_eq!(text(kind, true, &first_row), measuring, "{kind:?}");
+            assert_eq!(
+                text(kind, false, &first_row),
+                "No samples in the last hour",
+                "{kind:?}"
+            );
+            assert_eq!(text(kind, false, &one_point), measuring, "{kind:?}");
+        }
     }
 
     #[test]

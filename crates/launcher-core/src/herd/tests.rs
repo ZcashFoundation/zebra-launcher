@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -16,28 +16,34 @@ use launcher_types::{
     Network, NodeId, NodeStats, Phase, Status,
     herd::{HerdState, HerdView, Relation},
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::{
-    agreement::{HerdConfig, MemberInput, spawn_with},
+    agreement::{HerdConfig, MemberInput, forward, spawn_with},
     tips::TipSource,
 };
-use crate::nodes::{NodeLayout, NodeSpec};
+use crate::{
+    nodes::{NodeLayout, NodeSpec},
+    rpc::RpcClient,
+};
 
 const H: u32 = 3_551_204;
 
-/// Answers from the shared simulated chain, after `delay`, counting the probes in flight.
+/// Answers from the shared simulated chain, after `delay`, counting the probes asked and
+/// those in flight.
 #[derive(Clone)]
 struct FakeTips {
     node: NodeId,
     chain: watch::Receiver<SimChain>,
     delay: Duration,
+    asked: Arc<AtomicUsize>,
     in_flight: Arc<AtomicUsize>,
     most: Arc<AtomicUsize>,
 }
 
 impl TipSource for FakeTips {
     async fn hash_at(&self, height: u32, _timeout: Duration) -> ProbeResult {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(now, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
@@ -54,6 +60,9 @@ struct Node {
     spec: watch::Sender<NodeSpec>,
     status: watch::Sender<Status>,
     stats: watch::Sender<Option<NodeStats>>,
+    rpc: watch::Sender<Option<RpcClient>>,
+    /// The probes asked of it so far.
+    asked: Arc<AtomicUsize>,
     most: Arc<AtomicUsize>,
 }
 
@@ -61,6 +70,10 @@ struct Fixture {
     chain: watch::Sender<SimChain>,
     nodes: Vec<Node>,
     members: watch::Sender<Vec<MemberInput>>,
+    /// The sources built so far.
+    builds: Arc<AtomicUsize>,
+    /// The runs started so far, each with a spawn time of its own.
+    runs: AtomicU64,
 }
 
 fn id(index: usize) -> NodeId {
@@ -69,6 +82,17 @@ fn id(index: usize) -> NodeId {
 
 fn addr(index: usize) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, 20_000 + index as u16))
+}
+
+/// A new run's client for the node at `index`, as its monitor makes one. The fixture's sources
+/// answer instead of it, so it never calls the node.
+fn client(index: usize) -> RpcClient {
+    RpcClient::new(addr(index), PathBuf::from("/nonexistent/.cookie"))
+}
+
+/// The spawn time of the fixture's run number `run`, as the supervisor stamps a run.
+fn spawned_at(run: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(run)
 }
 
 impl Fixture {
@@ -102,10 +126,14 @@ impl Fixture {
             let (spec_tx, spec_rx) = watch::channel(spec);
             let (status_tx, status_rx) = watch::channel(Status {
                 phase: Phase::Running,
+                // A fixture has a few nodes, so the index fits in a u64.
+                started_at: Some(spawned_at(index as u64)),
                 rpc_addr: Some(addr(index)),
                 ..Status::default()
             });
             let (stats_tx, stats_rx) = watch::channel(None);
+            let (rpc_tx, rpc_rx) = watch::channel(Some(client(index)));
+            let asked = Arc::new(AtomicUsize::new(0));
             let most = Arc::new(AtomicUsize::new(0));
             sources.insert(
                 addr(index),
@@ -117,6 +145,7 @@ impl Fixture {
                     } else {
                         Duration::from_millis(20)
                     },
+                    asked: asked.clone(),
                     in_flight: Arc::new(AtomicUsize::new(0)),
                     most: most.clone(),
                 },
@@ -127,29 +156,39 @@ impl Fixture {
                 spec: spec_rx,
                 status: status_rx,
                 stats: stats_rx,
-                cookie_file: PathBuf::from("/nonexistent/.cookie"),
+                rpc: rpc_rx,
             });
             nodes.push(Node {
                 id: id(index),
                 spec: spec_tx,
                 status: status_tx,
                 stats: stats_tx,
+                rpc: rpc_tx,
+                asked,
                 most,
             });
         }
         let (members_tx, members_rx) = watch::channel(members);
+        let builds = Arc::new(AtomicUsize::new(0));
         let fixture = Fixture {
             chain: chain_tx,
             nodes,
             members: members_tx,
+            builds: builds.clone(),
+            // A fixture has a few nodes, so their count fits in a u64.
+            runs: AtomicU64::new(networks.len() as u64),
         };
         fixture.publish();
         let panicked = AtomicBool::new(false);
-        let handle = spawn_with(members_rx, HerdConfig::default(), move |addr, _| {
+        let handle = spawn_with(members_rx, HerdConfig::default(), move |client| {
             if panic_once && !panicked.swap(true, Ordering::SeqCst) {
                 panic!("a source that fails once");
             }
-            sources.get(&addr).cloned()
+            builds.fetch_add(1, Ordering::SeqCst);
+            sources
+                .get(&client.addr())
+                .cloned()
+                .expect("every node's address has a source")
         });
         (fixture, handle)
     }
@@ -174,12 +213,62 @@ impl Fixture {
                     Network::Testnet => "test".into(),
                 },
                 zebrad_version: "7.0.0".into(),
-                last_error: None,
+                warning: None,
+                ready: None,
                 eos: None,
                 updated_at: SystemTime::now(),
             }));
         }
     }
+
+    /// The node at `index` stops, and its monitor drops the run's client.
+    fn stop(&self, index: usize) {
+        self.nodes[index].status.send_modify(|status| {
+            status.phase = Phase::Stopped;
+            status.started_at = None;
+            status.rpc_addr = None;
+        });
+        self.nodes[index].rpc.send_replace(None);
+    }
+
+    /// The node at `index` runs again, with a new run's spawn time and client.
+    fn run(&self, index: usize) {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst);
+        self.nodes[index].status.send_modify(|status| {
+            status.phase = Phase::Running;
+            status.started_at = Some(spawned_at(run));
+            status.rpc_addr = Some(addr(index));
+        });
+        self.nodes[index].rpc.send_replace(Some(client(index)));
+    }
+
+    /// The probes asked of every node so far.
+    fn asked(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|node| node.asked.load(Ordering::SeqCst))
+            .sum()
+    }
+}
+
+/// The seconds on the paused clock, from now, at which `view` showed a new round over the
+/// next `span`. Every round publishes the view with its own time, so the view changes at
+/// each round even when nothing else does. It looks every second, half a second off the
+/// rounds' grid, so it never races a round for the same instant.
+async fn rounds_seen(view: &watch::Receiver<HerdView>, span: Duration) -> Vec<u64> {
+    let start = tokio::time::Instant::now();
+    let mut last = view.borrow().updated_at;
+    let mut seen = Vec::new();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while start.elapsed() < span {
+        let now = view.borrow().updated_at;
+        if now != last {
+            last = now;
+            seen.push(start.elapsed().as_secs());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    seen
 }
 
 async fn until(
@@ -314,27 +403,18 @@ async fn each_network_has_its_own_herd_and_follows_the_node_list() {
         "the Testnet node is not in the Mainnet herd"
     );
     assert_eq!(herd.watch(Network::Testnet).borrow().state, HerdState::Off);
-    // A stopped node leaves the count at once.
-    fixture.nodes[1].status.send_modify(|status| {
-        status.phase = Phase::Stopped;
-        status.rpc_addr = None;
-    });
+    // A stopped node leaves one running: nothing to compare.
+    fixture.stop(1);
     let view = until(&mut mainnet, "the stop", |view| {
-        matches!(
-            view.node(&id(1)).map(|node| &node.relation),
-            Some(Relation::Excluded { .. })
-        )
+        view.state == HerdState::Off
     })
     .await;
-    assert_eq!(view.state, HerdState::Single, "one node checks the chain");
+    assert!(view.nodes.is_empty(), "{view:?}");
     // A node moved to Testnet joins that herd; the Mainnet one has a single node left.
     fixture.nodes[1]
         .spec
         .send_modify(|spec| spec.network = Network::Testnet);
-    fixture.nodes[1].status.send_modify(|status| {
-        status.phase = Phase::Running;
-        status.rpc_addr = Some(addr(1));
-    });
+    fixture.run(1);
     fixture.publish();
     let mut testnet = herd.watch(Network::Testnet);
     until(&mut testnet, "a Testnet herd", |view| {
@@ -345,11 +425,14 @@ async fn each_network_has_its_own_herd_and_follows_the_node_list() {
         view.state == HerdState::Off
     })
     .await;
-    // A node that leaves the list leaves its herd.
+    // A node that leaves the list leaves its herd, here with one node: no herd.
     fixture
         .members
         .send_modify(|members| members.retain(|member| member.id != id(2)));
-    until(&mut testnet, "the removal", |view| view.nodes.len() == 1).await;
+    until(&mut testnet, "the removal", |view| {
+        view.state == HerdState::Off
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -364,5 +447,183 @@ async fn an_actor_that_panics_is_started_again() {
     assert_eq!(
         agreed.headline,
         "Your 3 Mainnet nodes agree on block 3,551,204"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_nodes_source_is_built_once_for_each_client_its_monitor_makes() {
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    let mut view = herd.watch(Network::Mainnet);
+    until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    assert_eq!(fixture.builds.load(Ordering::SeqCst), 2);
+    // Rounds every 10 s with the same clients build nothing.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(fixture.builds.load(Ordering::SeqCst), 2);
+    // A new run of the second node: its monitor makes a new client, on the same address. The
+    // next round, within 10 s, builds its source.
+    fixture.nodes[1].rpc.send_replace(Some(client(1)));
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(fixture.builds.load(Ordering::SeqCst), 3);
+    assert_eq!(view.borrow().state, HerdState::Agreed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_running_node_gets_no_probes_and_an_off_view() {
+    // Two Mainnet nodes, one of them stopped: nothing to compare.
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    fixture.stop(1);
+    let view = herd.watch(Network::Mainnet);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // No rounds: the view keeps the time it was published at.
+    let rounds = rounds_seen(&view, Duration::from_secs(60)).await;
+    assert!(rounds.is_empty(), "rounds at {rounds:?} s");
+    let shown = view.borrow().clone();
+    assert_eq!(
+        shown,
+        HerdView::off(Network::Mainnet, shown.updated_at),
+        "a network with one running node shows no herd"
+    );
+    assert_eq!(fixture.asked(), 0);
+    assert_eq!(
+        fixture.builds.load(Ordering::SeqCst),
+        0,
+        "no source is even built"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_running_node_starts_the_rounds() {
+    // The second node, one block behind on the same chain, is stopped: the first runs alone.
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    fixture.stop(1);
+    fixture
+        .chain
+        .send_modify(|chain| chain.put(&id(1), 0, H - 1));
+    fixture.publish();
+    let mut view = herd.watch(Network::Mainnet);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(view.borrow().state, HerdState::Off);
+    assert_eq!(fixture.asked(), 0);
+    // It starts: the rounds begin, and place its tip with a probe of the first node.
+    fixture.run(1);
+    let agreed = until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    assert_eq!(agreed.nodes.len(), 2);
+    assert!(fixture.nodes[0].asked.load(Ordering::SeqCst) > 0);
+    // It stops again: no herd, and no more rounds.
+    fixture.stop(1);
+    until(&mut view, "no herd", |view| view.state == HerdState::Off).await;
+    let asked = fixture.asked();
+    let rounds = rounds_seen(&view, Duration::from_secs(60)).await;
+    assert!(rounds.is_empty(), "rounds at {rounds:?} s");
+    assert_eq!(fixture.asked(), asked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quick_restart_finds_the_herd_where_it_left_it() {
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    let mut view = herd.watch(Network::Mainnet);
+    until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    // The second node restarts: no herd while it is down.
+    fixture.stop(1);
+    until(&mut view, "no herd", |view| view.state == HerdState::Off).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    fixture.run(1);
+    let mut states = vec![view.borrow_and_update().state];
+    while states.last() != Some(&HerdState::Agreed) {
+        tokio::time::timeout(Duration::from_secs(600), view.changed())
+            .await
+            .expect("agreement again in time")
+            .expect("the actor runs");
+        let state = view.borrow_and_update().state;
+        if states.last() != Some(&state) {
+            states.push(state);
+        }
+    }
+    // The first node is still through its probation, so one node checks the chain at once,
+    // not "checking" again; the herd saw the second stop, so it goes through its own first.
+    assert_eq!(
+        states,
+        [HerdState::Off, HerdState::Single, HerdState::Agreed]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_stops_and_starts_while_the_herd_is_off_is_checked_again() {
+    let (fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    let mut view = herd.watch(Network::Mainnet);
+    until(&mut view, "agreement", |view| {
+        view.state == HerdState::Agreed
+    })
+    .await;
+    // The second node stops, and the herd's last round sees it go. Then the first stops too,
+    // with no round to see it, and both stay stopped for an hour.
+    fixture.stop(1);
+    until(&mut view, "no herd", |view| view.state == HerdState::Off).await;
+    fixture.stop(0);
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    // The first starts again far behind and syncing, alone: still no herd.
+    fixture
+        .chain
+        .send_modify(|chain| chain.put(&id(0), 0, H - 5_000));
+    fixture.run(0);
+    fixture.publish();
+    fixture.nodes[0].stats.send_modify(|stats| {
+        if let Some(stats) = stats {
+            stats.verification_progress = 0.5;
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(view.borrow_and_update().state, HerdState::Off);
+    // The second starts: the first round knows the first node's run is a new one, so it is
+    // catching up, not one node checking the chain at its old height.
+    fixture.run(1);
+    let back = until(&mut view, "a herd again", |view| {
+        view.state != HerdState::Off
+    })
+    .await;
+    assert!(
+        matches!(
+            back.node(&id(0)).map(|node| &node.relation),
+            Some(Relation::CatchingUp { .. })
+        ),
+        "{back:?}"
+    );
+    assert_eq!(back.state, HerdState::Checking, "{}", back.headline);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forwarder_says_when_a_phase_changed_before_its_task_first_ran() {
+    // The actor decides whether to compare right after it spawns a member's forwarder, and
+    // waits with no timer when it does not: a change between the two must still wake it.
+    let (fixture, _herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    fixture.stop(1);
+    let member = fixture.members.borrow()[1].clone();
+    let (ticks_tx, mut ticks_rx) = mpsc::channel(1);
+    let forwarder = forward(member, Network::Mainnet, ticks_tx);
+    fixture.run(1);
+    tokio::spawn(forwarder);
+    tokio::time::timeout(Duration::from_secs(1), ticks_rx.recv())
+        .await
+        .expect("the start is said")
+        .expect("the forwarder runs");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rounds_run_every_ten_seconds() {
+    // Two running nodes that agree, and no tip that moves: only the timer starts rounds.
+    let (_fixture, herd) = Fixture::start(&[Network::Mainnet; 2], None);
+    let view = herd.watch(Network::Mainnet);
+    assert_eq!(
+        rounds_seen(&view, Duration::from_secs(60)).await,
+        vec![0, 10, 20, 30, 40, 50]
     );
 }

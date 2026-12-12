@@ -13,7 +13,14 @@ The app identifier is `org.zfnd.zeal`.
 | RPC cookie | `<app_local_data_dir>/rpc` |
 | `zebrad.toml`, `launcher.json`, `zeal.lock` (held while Zeal runs) | `<app_config_dir>` |
 | Logs (`launcher.<date>.log`, `zebrad.log`) | `<app_log_dir>` |
-| Each node added later: its `zebrad.toml`, cookie, `zebrad.log` and default chain state | `<app_local_data_dir>/nodes/<id>` |
+| Each node added later: its `zebrad.toml`, cookie, `zebrad.log`, default chain state and stored history | `<app_local_data_dir>/nodes/<id>` |
+| The first node's stored history (`history/`, `node.json`, `runs.jsonl`) | `<app_local_data_dir>` |
+| Zeal's own history and the computer's | `<app_local_data_dir>/zeal/history`, `<app_local_data_dir>/zeal/machine` |
+
+A stored history holds a node's resources, heights and peers (Zeal's and the computer's
+resources): a row every 10 seconds for 2 days, every minute for 31 days and every 10 minutes
+for 2 years, about 33 MB each, up to about 53 MB just before its oldest files go; all of them
+together stay under 1 GiB.
 
 | OS | `app_local_data_dir` / `app_config_dir` |
 | --- | --- |
@@ -41,15 +48,19 @@ existing state; the old directory stays until you delete it.
 ### Delete node data
 
 **Settings → Delete node data…** (only while zebrad is stopped or failed, after you type
-`delete` to confirm) removes the current chain state directory, `<data dir>/state`, and
-nothing else: `zebrad.toml`, `launcher.json` (the launcher settings), the logs and the RPC
-cookie stay, and the next start syncs from scratch. It shows how much space was freed. It refuses to delete anything that is not a `state` directory inside
+`delete` to confirm) removes the current chain state directory, `<data dir>/state`, and the
+node's stored history (`history/`, `node.json` and `runs.jsonl`, in `<app_local_data_dir>`
+for the first node and in `nodes/<id>` for the others), which starts again from nothing:
+`zebrad.toml`, `launcher.json` (the launcher settings), the logs
+and the RPC cookie stay, and the next start syncs from scratch. It shows how much space was freed. It refuses to delete anything that is not a `state` directory inside
 the launcher's data dir or the data dir chosen in the settings. A data dir you chose
 yourself is never removed by an uninstaller; delete it by hand if you no longer want it.
 
 With several nodes, a node's **Node settings → Remove** asks whether to keep its data or
 delete it. Deleting removes its chain state with the same rules and then, for a node added
-later, the rest of its `nodes/<id>` folder; the first node's `zebrad.toml` and logs stay.
+later, the rest of its `nodes/<id>` folder. For the first node, whose files sit in the
+launcher's own folders, its stored history goes too (`history/`, `node.json` and `runs.jsonl`
+in the data dir); its `zebrad.toml` and logs stay.
 Kept data stays where it is; delete it by hand if you no longer want it.
 
 ## Linux

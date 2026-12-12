@@ -3,7 +3,8 @@
 > **Status, 2026-11-16: phases 1 to 5 are built (the Resources card, live on Linux, macOS and
 > Windows, with its history charts; the data volumes' free space and the disk and memory
 > verdicts), and of phase 7 the parts the node registry of MULTI-NODE phase 2a makes possible
-> (a sampler per node, the node-scoped event and command, the herd's figures in the mock,
+> (a sampler per node, since replaced by one [ResourceHub](#the-resourcehub) for every node,
+> the node-scoped event and command, the herd's figures in the mock,
 > the machine sampler fed the registry's data folders); phase 6 and the rest of phase 7 are
 > the design.** Phase 3 was built on Linux, where the
 > macOS and Windows code is only type-checked; its tests run on CI's macos-15 and windows-2025
@@ -24,9 +25,9 @@ Nothing reads the OS's counters for that tree today. zebrad 7.0.0 exports no pro
 metrics, which is why the Grafana overview's CPU, memory and file-descriptor panels are
 empty ([observability/README.md](observability/README.md)).
 
-This design measures each tree with small per-OS readers in `launcher-core`. It reads every
-5 s from the spawn until the supervisor finalizes the run, and a second sampler reads the
-computer's totals. It adds no crate. The UI gains:
+This design measures each tree with small per-OS readers in `launcher-core`. One hub reads
+every node's tree every 5 s, from the spawn until the supervisor finalizes the run, and a
+second sampler reads the computer's totals. It adds no crate. The UI gains:
 
 - a Resources card on each node's page;
 - a resources table and sparklines on the overview;
@@ -41,7 +42,7 @@ the sysinfo crate. In short:
 - **Zeal's own readers and the job's accounting** report the figures the OS's own monitors
   show, and keep the CPU time of children that have already exited. sysinfo can do neither.
 - **A quiet UI:** few verdicts, readable chart units, a mock flag per OS.
-- **One sampler per node.**
+- **One sampler for every node**, the ResourceHub: one `/proc` scan per tick on Linux.
 
 ## Goals and non-goals
 
@@ -78,9 +79,13 @@ Non-goals:
   `smaps_rollup` is slow and takes the target's memory-map lock.
 - **Limits and priorities:** no job limits, cgroups or nice. This design never changes how
   a node is started or stopped.
-- **Zeal itself and its webviews.** They count under "Other programs" (open question 2).
-- **History across launcher restarts.** Histories stay in the UI's memory for 4 h, like
-  statistics and metrics (open question 1).
+- **Zeal itself and its webviews in the UI.** The hub measures them as
+  [Zeal's own row](#zeals-own-row), but nothing shows it yet: they count under "Other
+  programs".
+- **A history of each sample in the UI.** The card's tiles and process table read the
+  samples the UI keeps in its memory (4 h); its charts and sparklines read the
+  [history on disk](#history-on-disk) through `get_series`, one row every 10 s, so they
+  reach across launcher restarts but not below 10 s.
 
 ## What is measured
 
@@ -116,13 +121,13 @@ Gauges (memory, counts, free space) are the value at the sample.
 
 | | |
 | --- | --- |
-| Meaning | Bytes the tree read from and wrote to storage since the spawn. |
+| Meaning | Bytes the tree read from and wrote to storage since the spawn. On Linux, written is net of cancelled writes, subtracted process by process: bytes that never reached the disk because their file was deleted or truncated first come off the written count of the process that deleted or truncated it, down to 0 (see Caveats). |
 | Unit | Bytes. Rates are shown in decimal MB/s, like the other disk figures. |
-| Linux | `read_bytes` and `write_bytes` from `/proc/<pid>/io`. These count the storage layer. `rchar` and `wchar` are not used: they count every read and write call, sockets and pipes included. A process's counts include the children it waited for (`kernel/exit.c` adds a reaped child's counts to its parent). |
+| Linux | `read_bytes`, and `write_bytes` less `cancelled_write_bytes` (never below 0), from `/proc/<pid>/io`; a kernel that prints no `cancelled_write_bytes` line counts as nothing cancelled. These count the storage layer. `rchar` and `wchar` are not used: they count every read and write call, sockets and pipes included. A process's counts include the children it waited for (`kernel/exit.c` adds a reaped child's counts to its parent). An exited root's `io` file is root's to read (a zombie has no memory map, so `/proc` gives its files to root), so its run's final reading takes the root's bytes from the rusage `waitid` reports for it before it is reaped: blocks of 512 bytes, written gross. The rusage also holds the gross writes of the members the root reaped after its last reading, whose cancels no reading of the root saw, so the figure is made net with the cancelled writes last seen of the root and of each member that is gone from the final reading and whose nearest ancestor left in it is the root. Only cancels in the last interval stay in. A member orphaned in that interval and reaped by init has its cancels taken off too, which can only make the figure low, and the published maximum hides a low figure. |
 | macOS | `ri_diskio_bytesread` and `ri_diskio_byteswritten` from the same call. Reaped children are not rolled up: XNU's child rollup holds only times, wakeups and pageins. |
 | Windows | The job's `IoInfo.ReadTransferCount` and `WriteTransferCount`. They cover every process ever in the job, but they count all I/O (files, network and devices), so Zeal labels them "I/O", not "Disk". For each process: `GetProcessIoCounters`. |
 | Cost | Linux: one read per member. macOS and Windows: no extra call. |
-| Caveats | Linux allows the read only for the same user's dumpable processes (`PTRACE_MODE_READ_FSCREDS`); otherwise the field is absent. A Linux kernel built without `CONFIG_TASK_IO_ACCOUNTING` has no `io` file: a member whose `stat` still reads with the same start time keeps its other fields, and the I/O is absent. Linux counts a write when the page is dirtied, so a file written and then deleted still counts. On macOS an exiting member keeps the bytes last seen, so a child that lives less than one interval is missed. Windows figures cannot be compared with the other two. |
+| Caveats | Linux allows the read only for the same user's dumpable processes (`PTRACE_MODE_READ_FSCREDS`); otherwise the field is absent. A Linux kernel built without `CONFIG_TASK_IO_ACCOUNTING` has no `io` file: a member whose `stat` still reads with the same start time keeps its other fields, and the I/O is absent. Linux counts a write when the page is dirtied, and a dirty page that a delete or truncate drops before writeback as cancelled; a file written back before its delete still counts. The kernel charges a cancel to the process that deleted or truncated, which may not be the one that wrote, so one member's written figure can fall, or read 0 where its cancels pass its own writes. Cancels a process makes beyond its own writes are not subtracted, so those bytes still count in the tree's total. The tree's total never falls: it keeps the highest value it has published this run, even when a later reap folds the writer into the canceller and the sum drops. For example, a child writes 10 MB and its parent, which has written 1 MB, deletes that file before writeback: the parent reads 0 and the child 10 MB, so the tree shows 10 MB where 1 MB reached the disk, and still shows 10 MB after the parent reaps the child and reads 1 MB. On macOS an exiting member keeps the bytes last seen, so a child that lives less than one interval is missed. Windows figures cannot be compared with the other two. |
 
 ### Processes, threads and open files
 
@@ -130,10 +135,10 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | The tree's live processes, their threads, and their open files (Unix) or handles (Windows). |
 | Unit | Counts. |
-| Linux | The members come from the tree scan. Threads: `stat` field 20. Open files: the number of entries in `/proc/<pid>/fd`. |
+| Linux | The members come from the tree scan. Threads: `stat` field 20. Open files: the number of entries in `/proc/<pid>/fd`, listed only for a `Reader::trees` request that asks for them (`TreeRequest::descriptors`; `tree` always lists them). A reading without them carries no count, and the tree keeps the count it last published. |
 | macOS | `proc_pidinfo(PROC_PIDTASKALLINFO)` gives `pti_threadnum`, and also the name, parent, process group and start time. Open files: the bytes `proc_pidinfo(PROC_PIDLISTFDS)` fills ÷ `size_of::<proc_fdinfo>()`. |
 | Windows | The members come from the job's process list. Threads are not read, because that needs a machine-wide Toolhelp snapshot. Handles: `GetProcessHandleCount`. |
-| Cost | Linux: one directory listing per member (zebrad holds a few hundred files). macOS and Windows: one call per member. |
+| Cost | Linux: one directory listing per member (zebrad holds a few hundred files), on the readings that ask for it. macOS and Windows: one call per member. |
 | Caveats | Shown only, never used by a rule. zebrad manages its own file limit: it raises it to 1024 and gives RocksDB (limit − 48) / 2. |
 
 ### The computer's CPU and memory
@@ -157,7 +162,7 @@ Gauges (memory, counts, free space) are the value at the sample.
 | Linux | `statvfs` through nix, as `firstrun::free_space` does today: `f_bavail × f_frsize` and `f_blocks × f_frsize`. Volumes are grouped by `MetadataExt::dev()`. A volume's label is the folder's topmost ancestor on the same device. |
 | macOS | The same as Linux. The label of the data volume can read `/Users`. |
 | Windows | `GetDiskFreeSpaceExW` with its total out-parameter, which `firstrun.rs` passes as null today. Volumes are grouped and labelled by `GetVolumePathNameW` (for example `D:\`). Both are given the folder with its links resolved (`dunce::canonicalize`): `GetVolumePathNameW` does not follow a symbolic link or a junction that `GetDiskFreeSpaceExW` follows, so a `state` linked to another disk would get that disk's numbers under the data folder's name. A folder that cannot be resolved is read as written. |
-| Cost | One call per volume every 30 s, on its own blocking task, because `statvfs` on a dead network mount can hang. |
+| Cost | One call per volume every 60 s, on its own blocking task, because `statvfs` on a dead network mount can hang. |
 | Caveats | Before the chain exists, the nearest existing folder above it is measured, but never a folder above the data folder: a data folder that cannot be read (its disk unplugged, its mount point gone, a network mount that dropped), or a link in it to such a disk, gives no reading rather than the space of the disk the folder above it is on. The first run still measures the nearest existing ancestor of a folder that does not exist yet. |
 
 ### Chain data size
@@ -166,9 +171,9 @@ Gauges (memory, counts, free space) are the value at the sample.
 | --- | --- |
 | Meaning | How much space the node's chain data takes. |
 | Unit | Bytes, decimal. |
-| Linux, macOS, Windows | zebrad: its own gauge, `zebra_state_rocksdb_total_disk_size_bytes`, which the Disk tile already shows. Other kinds (phase 7): `firstrun::dir_size` capped at `SIZE_WALK_LIMIT` (50,000 entries), shown as "at least" when the cap is hit. |
-| Cost | zebrad: none (it is on the metrics page). Other kinds: one walk in `spawn_blocking`, after a stop and at most every 15 minutes while running, cached per node with its time. |
-| Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. A running zebrad's folder is never walked: a Mainnet state holds about 16,000 SST files (estimate). |
+| Linux, macOS, Windows | The Disk tile: zebrad's own gauge, `zebra_state_rocksdb_total_disk_size_bytes`. The [history](#history-on-disk)'s `d`, for every node, running or not: the space the files of its state folder take, `firstrun::dir_size` with `Measure::Allocated` (`st_blocks × 512` on Linux and macOS, so a sparse file counts only its written blocks; the files' length on Windows), up to `SIZE_WALK_LIMIT` (50,000) entries. A walk that reaches the limit gives a lower bound, which leaves `d` empty, and so does a state folder that cannot be read (no permission, a network mount that dropped); a missing one is 0. |
+| Cost | The gauge: none (it is on the metrics page). `d`: a walk of each node's state folder every 10 minutes (`recorder::SIZE_TICKS`), the first when Zeal starts, each on its own thread; a node whose walk still runs skips the next. A Mainnet state holds about 16,000 SST files (estimate). |
+| Caveats | zebrad refreshes its gauge every 30 s. It counts SST files only (no WAL, MANIFEST, logs or non-finalized-state backup), so it reads a little below the folder's size. `d` is up to 10 minutes old, and empty until the first walk ends. |
 
 ## Process trees
 
@@ -251,10 +256,22 @@ The root's identity is checked once, at the run's first reading: btime +
 starttime ÷ CLK_TCK must be within 5 s of the spawn time. After that the root is known by
 (pid, starttime).
 
+**Boot time.** The kernel derives `/proc/stat`'s btime from the wall clock, so a clock step
+moves it. The reader reads btime once, when it is made, and dates every member's
+`started_at` from that value (if it cannot be read then, no tree is read), so a step
+never moves a member's start. The UI's per-process rates match a process by pid and
+start: a moved start would make a process look new for one sample, rated by its lifetime
+total. The root check is the exception: the supervisor
+dates the spawn on the wall clock as it reads at the spawn, so a run whose root is still
+unknown is checked against btime as it reads at that scan. With the stored value, no run
+started after a step would find its root.
+
 **Cost.** The scan reads one `stat` per process on the computer. A Python scan of 146
 processes took 0.84 ms. A Rust scan of a few hundred should take under 5 ms (unconfirmed;
 phase 2 logs each tick's time). If hosts with thousands of processes prove slow, the
-fallback is a full scan every 30 s and reads of known members in between.
+fallback is a full scan every 30 s and reads of known members in between. `Reader::trees`
+reads several trees from one scan, so a tick's cost does not grow with the number of nodes:
+the [ResourceHub](#the-resourcehub) calls `trees` once per tick for every node.
 
 `/proc/<pid>/task/<tid>/children` is not used: proc_tid_children(5) says it is reliable
 only when the children are frozen.
@@ -303,7 +320,9 @@ total(t) = Σ over live members (own + rollup) + lost(t)
   `SIGCHLD`; a child reaped that way is never folded into its parent.
 - **A member with no live parent in the tree disappears.** This is the root, reaped by
   Zeal, or an orphan reaped by init. Its last-seen total moves to `lost`, and at most its
-  last 5 s are missed.
+  last 5 s are missed. The root's are not on Linux: its run's final reading, taken after it
+  exits and before Zeal reaps it, is its last-seen total ([The ResourceHub](#the-resourcehub),
+  "Final reading").
 - **macOS I/O.** macOS does not roll up I/O, so every departed member moves its last-seen
   bytes to `lost`.
 - **Never decreasing.** The published total is `max(previous, total(t))`, so it never falls
@@ -340,23 +359,28 @@ Windows needs none of this: the job keeps the totals.
 
 | File | What it holds |
 | --- | --- |
-| `resources.rs` | `ResourceSampler` (one per node), `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `INTERVAL` (5 s), `VOLUME_INTERVAL` (30 s). |
-| `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks. Tested on literal process tables. |
+| `resources.rs` | `MachineSampler` (one per app), the `Reader` and `MachineReader` traits, `TreeRequest`, `ExitIo`, `platform_reader`, `INTERVAL` (5 s), `VOLUME_INTERVAL` (60 s). |
+| `resources/hub.rs` | The ResourceHub (one per registry): `spawn_hub` (with the history Recorder's sender, when it is set), `HubHandle::track` (a node's samples and `ended`), `FinalReadings` and `FinalReq`, `HubHandle::zeal`, `DESCRIPTORS_EVERY` (6). One actor and one `trees` call per tick for every tracked node and Zeal's own process, and a run's final reading on request; each run's close and every sample's memory to the Recorder; the pure filter of Zeal's reading (`without_nodes`). |
+| `registry.rs` | `RegistryConfig.reader` (this platform's by default), `RegistryConfig.hub` and `RegistryConfig.recorder`; `spawn` starts a hub when none is given, with the Recorder's sender; `RegistryHandle::hub`. |
+| `runtime.rs` | `spawn` gives a new `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe on the hub with the node's spec watch and that channel's requests. |
+| `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs` and nix's `sysconf`, no `unsafe`. |
+| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree, by its pid, without the spawn check, and its I/O without its reaped children's. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
 | `process/windows.rs` | `Job::accounting`, `Job::process_ids` and `Job::contains`, next to `Job::terminate`. |
-| `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. |
+| `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `rows_back_to`. |
+| `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
 reuses the image-name code in `executable_of`, the extraction lands first, as a pure-move
 commit of its own.
 
-### The probe: from the supervisor to the sampler
+### The probe: from the supervisor to the hub
 
 `Status` cannot carry a handle, so the supervisor publishes a second watch:
 
@@ -365,9 +389,12 @@ commit of its own.
 - `install_run` (`actor.rs:448`) reads `SystemTime::now()` and `Instant::now()` once. It
   uses them for `Status.started_at` (l.491) and `Run.started_at` (l.485), and sends
   `Some(handle.probe(id, wall, mono))`.
-- `finalize` (`actor.rs:657`) sends `None` right after `self.run.take()`.
+- `finalize` (`actor.rs`) sends `None` once it has published the run's exit in the status
+  (`last_exit`, with `pid` and the addresses cleared): a reader of the probe and then the
+  status, as the Recorder is, that finds the probe gone finds the exit too.
 
-**What is measured.** A node is measured from its spawn to the end of its exit drain:
+**What is measured.** A node is measured from its spawn to the end of its exit drain, and
+on Linux through its exit (the hub's "Final reading"):
 
 - Starting: the database open, and the start-up scan of an `indexer` build (zebra#11090).
 - Running and Stopping.
@@ -382,50 +409,219 @@ after it clears the probe, before it answers the run's callers or spawns the nex
 in flight holds the job open to the end of that read, so dropping the handle terminates a
 kill-on-close job itself.
 
-### The node sampler
+### The ResourceHub
+
+The ResourceHub (`resources/hub.rs`) samples the trees of every node it tracks from one
+actor, with one `Reader::trees` call per tick, so on Linux one `/proc` scan serves every
+node. It replaced a `ResourceSampler` per node, which read each tree with a `/proc` scan of
+its own, on ticks that were not aligned.
+
+**Wiring.** `registry::spawn` starts a hub with `RegistryConfig::reader` (`platform_reader()` unless a test injects one) every
+`RegistryConfig::resource_interval` (5 s); `RegistryHandle::hub` returns it. For each node,
+`Actor::new_runtime` makes the node's spec watch first. `runtime::spawn` makes a
+`FinalReadings::channel()` before it starts the supervisor, sets
+`SupervisorConfig::final_readings` to its sender, and once the supervisor exists calls
+`hub.track(spec_rx, supervisor.watch_probe(), Some(final_requests))`.
+`NodeHandle.resources` and `NodeHandle.ended` are the two receivers that returns. A
+request sent before the track waits in the channel.
 
 ```rust
-impl ResourceSampler {
-    /// Samples the probe's tree every INTERVAL while the probe is `Some`. Must be called
-    /// inside a Tokio runtime.
-    pub fn spawn(probe: watch::Receiver<Option<TreeProbe>>) -> watch::Receiver<Option<NodeResources>>;
-    /// Like `spawn`, with another interval or reader (tests).
-    pub fn spawn_with(
+/// Starts the hub, which reads with `reader` every `every` (5 s), and Zeal's own process.
+pub fn spawn_hub(
+    reader: Arc<dyn Reader>,
+    every: Duration,
+    recorder: Option<RecorderSender>,
+) -> HubHandle;
+
+impl HubHandle {
+    /// Sync: one command over an unbounded channel. Returns the samples, and the last
+    /// sample of the newest run whose sample was withdrawn or replaced (`ended`).
+    pub fn track(
+        &self,
+        spec: watch::Receiver<NodeSpec>,
         probe: watch::Receiver<Option<TreeProbe>>,
-        interval: Duration,
-        reader: Arc<dyn Reader>,
-    ) -> watch::Receiver<Option<NodeResources>>;
+        finals: Option<mpsc::Receiver<FinalReq>>,
+    ) -> (watch::Receiver<Option<NodeResources>>, watch::Receiver<Option<NodeResources>>);
+    /// Zeal's own row (see below).
+    pub fn zeal(&self) -> watch::Receiver<Option<NodeResources>>;
+}
+
+impl FinalReadings {
+    /// A sender, for `SupervisorConfig::final_readings` (cheap to clone), and its requests.
+    pub fn channel() -> (Self, mpsc::Receiver<FinalReq>);
+    /// Sends `FinalReq { run, io, ack }` and waits at most `limit` for the ack.
+    pub async fn read(&self, run: u64, io: Option<ExitIo>, limit: Duration) -> bool;
 }
 ```
 
-Its lifecycle follows the metrics poller (`metrics/poller.rs`):
+1. **Track.** `track` sends the node to the actor and returns the receivers of its samples
+   and of `ended`.
+   The channel is unbounded, so `track` needs no await: each node's runtime tracks its node
+   once and the actor takes each track as it comes, so at most `MAX_NODES` + 1 wait (the
+   nodes, and Zeal's own row, which `spawn_hub` tracks first).
+2. **A new run is read at once.** When a node's probe names a new run, at its track or on a
+   probe change, the hub starts a new `Fold` and reads that tree alone, with its open files.
+   A probe that becomes `None` publishes `None`.
+3. **The shared tick.** Every 5 s, starting one interval after the hub, the hub builds a
+   `TreeRequest` for each node whose run is read, runs one `spawn_blocking(reader.trees(..))`,
+   folds each reading into its run's `Fold` and publishes it. The actor awaits each read
+   before it takes anything else. A slow reader delays the next tick
+   (`MissedTickBehavior::Delay`) instead of piling reads up, and a track or a probe change
+   waits for the read in flight.
+   A tick leaves out a run whose last reading was read (counted from the read's start)
+   less than half an interval before it: a new run read at once just before the tick, or
+   while the tick was due, joins the following tick. Read on that tick, its second reading
+   would come a few milliseconds after its first, and the fold's rate and the UI's
+   per-interval rates would divide a clock tick or two of CPU (Linux counts in 10 ms
+   steps), or a burst of I/O, by those milliseconds: 0 or several cores, and a spike that
+   would set the CPU and Written charts' scale for 4 h.
+4. **Open files.** Every 6th tick (`DESCRIPTORS_EVERY`, every 30 s) and the first read of
+   each run ask for the open files. The Linux reader lists the `fd` folders only then, and on
+   the other ticks the fold keeps the last count. A refusal is not hidden that way: it shows.
+   macOS and Windows count the open files on every read.
+5. **A probe change during a read.** A reading whose node's probe names another run, or
+   none, when the read ends belongs to a run that is over, and is dropped. The actor then
+   follows the change.
+6. **Failures.**
+   - A reader error logs one warning per run, then debug lines, and the node is read again
+     on the next tick.
+   - A reader panic is a bug, which the panic hook logs. It stops that node's reads, and
+     withdraws its sample, until its next run. A panic in a call for several nodes does not
+     say whose tree it was on, so each of those nodes is then read alone: only a node whose
+     own read panics stops, and the other readings are folded as usual.
+7. **Final reading (Linux).** The last seconds of a run, after its last tick, used to go
+   unread (bugs-deferred row 8): a run that burned CPU or wrote a file in its last 5 s, or
+   lived less than 5 s, showed none of it. Now the supervisor's exit waiter waits for the
+   exit in `waitid(P_PID, pid, WEXITED | WNOWAIT)` on a thread of its own (not
+   `spawn_blocking`, so a runtime dropped while zebrad runs never waits for zebrad), which
+   leaves zebrad a zombie and reports its rusage. It sends `FinalReq { run, io, ack }` to the
+   hub over the node's `FinalReadings` and waits at most 2 s for the ack, then
+   `child.wait()` reaps.
+   - On a request the hub reads that node's tree at once, alone and without the open files.
+     The zombie root keeps its `stat`, so its final CPU times are read as usual, and its
+     memory reads 0. Its `io` is root's to read by then, so the hub gives the root the bytes
+     of `io` (`ExitIo`: the rusage's blocks × 512, written made net with the cancelled
+     writes last seen of the root and of the members it reaped after its last reading,
+     whose gross writes the rusage holds: see [Disk I/O](#disk-io)) before the fold. Members still alive come with the reading, and the
+     fold settles departures as on a tick. The hub publishes the reading, then acks.
+   - A final reading less than half an interval after the run's last reading keeps that
+     reading's rate, as a tick would not read it so soon. The UI's sparklines and charts
+     take their rates from the stored history's rows, 10 s apart, so a final reading
+     milliseconds after a tick's adds to the next row's interval instead of making one of
+     its own.
+   - The hub closes each run at most once: a second request for it, or a request for a run
+     the probe no longer names, is acked without a read. A run that ends before the hub
+     followed its probe gets one read, its final one. The closed run is still read on the
+     ticks until its probe changes, for descendants that outlive the root.
+   - Without an ack within 2 s, when the read fails, or without a `FinalReadings`, the run
+     ends with its last published counters, as before. So do runs on macOS and Windows,
+     which still miss up to their last 5 s.
+   - **The run's last sample.** The supervisor finalizes the run milliseconds after the ack,
+     and the hub then publishes `None`, so the final reading and the `None` fall within one
+     interval of the bridge's tick, which reads only the newest value: it would carry only
+     the `None`. So whenever the hub withdraws a node's sample (the run ended, or its reader
+     panicked) or replaces it with a newer run's, it first publishes that
+     sample on the node's `ended` watch (`HubHandle::track`, `NodeHandle.ended`). The tick
+     carries it as `NodeTick::ended`, read after `resources`, and the UI files it in the
+     node's history before the tick's `resources` (`ResourceHistory::push_ended`, which
+     skips the sample it took last, since a tick with every value carries it again). A run
+     shorter than one tick, whose every sample falls between two ticks, is filed by its last
+     sample too. If two runs end within one tick, only the second's last sample arrives.
+8. **Drop.** A node is dropped when its probe's sender (its supervisor) closes, or when
+   every receiver of its samples is gone. The hub ends when no handle and no node are left.
+9. **Logs.** What the hub logs about a node goes in the node's span
+   (`log_span::node_span(id)`, `info_span!("node", node = %id)` with no parent), built when
+   it logs from the node's spec watch as it is then. A node that the first run's network
+   switch renames (bugs-deferred row 21) logs under its new id; the registry's
+   `a_renamed_first_nodes_warnings_name_its_new_id` checks it. The node's other
+   actors follow its spec the same way (docs/ARCHITECTURE.md, "Launcher lines"). Zeal's own lines go
+   in no span, so they reach the launcher's log. The hub logs in no span of its caller.
+10. **The history Recorder.** With the Recorder's sender (`spawn_hub`, which
+    `registry::spawn` calls with `RegistryConfig::recorder`), the hub tells the
+    [Recorder](#the-recorder-thread) of each node's runs:
+    - `RecMsg::RunClosed { node, run, spawned_at, totals, exact }`, once per run, with the
+      run's last published sample as `totals`. `exact: true` once its final reading is
+      published, before the ack; `exact: false` when the run ends without one: its probe
+      changes or closes first, the final read fails, the platform takes none, or the node is
+      dropped. It is sent before any reading of the node's next run is
+      published, so the Recorder, which reads its channel after the samples, finds the close
+      of a run before any sample of the next one. Zeal's own row has no runs to close.
+    - `RecMsg::Memory`, after each read that publishes samples (a tick, a new run's first
+      read, a final reading): the memory of each, so the Recorder's `mx` is the highest of
+      every 5 s sample, not only of those it borrows every 10 s.
 
-1. While the probe is `None`, the sampler publishes `None` and waits for a change.
-2. When the probe becomes `Some` with a new run id, it starts a new `Fold`. It reads at
-   once, then every 5 s (`tokio::time::interval`, `MissedTickBehavior::Delay`).
-3. Each tick moves three things into `spawn_blocking`: a clone of the probe, the fold's
-   sticky identities and the reader (an `Arc`). The blocking task returns an owned
-   `TreeReading`. If the probe changed during the read, the reading is dropped, as the
-   metrics poller drops a read that spans a status change. Otherwise the actor folds the
-   reading and calls `send_replace(Some(sample))`.
-4. Failures never end the task:
-   - Malformed `/proc` text or an unexpected OS answer is an `Err` from `tree`, never a
-     panic. The first one in a run logs one warning, and later ones log at debug, as the
-     metrics poller does after `FAILURE_LIMIT`.
-   - A reader panic is a bug. It arrives as a `JoinError`, and the launcher's panic hook
-     (`logging.rs`) has already logged it as an ERROR, which reaches the node's log and
-     rule 14 (errors in the log). So the sampler logs one warning, publishes `None` and
-     reads nothing more until the next run.
-   - EACCES, EPERM or ERROR_ACCESS_DENIED on a field makes that field `None`, with one
-     debug line per node and field.
-   - A process that has vanished simply drops out of the tick.
-5. The task ends when the probe's sender (the supervisor) or every receiver is dropped.
+**One task for all nodes.** The actor waits on each node's probe, and on the receivers of
+its samples, without a task per node. Each node keeps one boxed future that owns clones of
+its probe receiver and its sender; the actor arms it when it polls it, and it is spent when
+it wakes.
 
 **Why 5 s:**
 
 - It is the RPC monitor's cadence, so the card moves with the statistics beside it.
 - A 10 ms CPU tick is 0.2 % of an interval.
 - The cost stays negligible.
+
+### Zeal's own row
+
+The hub also measures Zeal itself, so Zeal's cost can be set beside the nodes'.
+`HubHandle::zeal()` returns its `watch<Option<NodeResources>>`. The bridge's tick carries it,
+and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
+
+- **Probe.** `spawn_hub` tracks Zeal before any node, as run 0 of `std::process::id()`,
+  dated at the hub's start. Zeal is read at once, then on every tick in the same `trees`
+  call as the nodes. No run spawned it, so its root is taken as it is: the Linux and macOS
+  readers skip the spawn check for a probe that names their own pid, which no node has.
+  The group passed to `fold::select` is Zeal's pid; the nodes lead groups of
+  their own, so none is selected by group.
+- **Without the nodes.** Before the fold, on every platform, the hub drops from Zeal's
+  reading each node's process, and that process's descendants. It knows a node's process by
+  the pid of its run, or of the run its probe names now. The reading is in tree order, so a
+  parent comes before its children. Then the hub sets the rollup of Zeal's own process to
+  0: Zeal reaps every node, and the kernel then adds the node's whole CPU time to Zeal's
+  `cutime` and `cstime` (`ri_child_*` on macOS). A descendant that is no node's, such as a
+  WebKitGTK helper, counts while it lives. When it exits, its departure finds no growth in
+  that rollup and settles as lost, as last seen, so only its last interval is missed.
+- **I/O on Linux.** The kernel also adds a reaped child's I/O to its parent's
+  `/proc/<pid>/io`, and the child's blocks to the parent's `getrusage(RUSAGE_CHILDREN)`.
+  For Zeal's own process the reader reads `/proc/self/io` first, then that `getrusage`, and
+  takes, saturating:
+  - read = `read_bytes` − `ru_inblock` × 512;
+  - written = `write_bytes` − `ru_oublock` × 512.
+
+  Both are gross, as the blocks are: unlike a node's, Zeal's written is not net of cancelled
+  writes, which are about 0 for its append-only logs. With that order, a child reaped
+  between the two reads only lowers that reading, which the fold's clamp hides, and never
+  raises the row. When either read fails, the reading carries no I/O for Zeal's process,
+  and the fold keeps its last figures. macOS does not add a reaped child's I/O to its
+  parent, so there is nothing to take out.
+- **First sample.** It has no `cpu_cores`: Zeal's CPU before the hub started is not one
+  interval. `cpu_secs` counts from Zeal's start, and `run_secs` from the hub's.
+- **Coverage.**
+
+  | OS | Zeal's row counts |
+  | --- | --- |
+  | Linux | Zeal and its descendants that belong to no node: its WebKitGTK processes |
+  | macOS | Zeal's main process only. WebKit's XPC services are launchd's children, so they are not counted |
+  | Windows | Nothing: "not measured". The reader reads a node's job, and Zeal is in none. The probe is compiled out, and `zeal()` holds `None` |
+
+- **Failures.** The same rules as a node's, except that a reader panic withdraws the row
+  for good, since Zeal has no next run.
+- **Lifetime.** The row is tracked while any receiver of it lives, and each `HubHandle`
+  holds one.
+- **Tests.**
+  - `zeals_row_drops_node_subtrees_and_their_rollup` runs the filter on a crafted reading.
+  - `zeals_row_is_read_with_the_nodes_and_its_first_sample_has_no_rate` checks the hub.
+  - `a_reaped_child_does_not_count_in_zeals_row` runs on Linux, in `tests/zeal_row.rs`. It is
+    alone in its test binary, so other tests' fakes are not this process's children. A
+    fake-zebrad that spins 1.5 s of CPU time and writes 64 MiB is tracked as a node and reaped by the
+    test. Over its life, Zeal's row must gain less than 1 CPU-second and less than 16 MiB
+    written.
+  - The footprint test (`tests/footprint.rs`, [DEVELOPMENT.md](DEVELOPMENT.md#footprint))
+    reads `getrusage(RUSAGE_SELF)` right after each publication of the row it waits for,
+    and checks the row's CPU-seconds and bytes written over its window, minutes long with
+    four fake nodes, against `ru_utime + ru_stime` and `ru_oublock × 512`: within 10 %. Not
+    its memory: on Linux `ru_maxrss` keeps the peak of the image a process replaced at
+    `exec` (cargo's, for a test), so it is no measure of Zeal's.
 
 ### The machine sampler
 
@@ -450,7 +646,7 @@ impl MachineSampler {
 
 - **One per app.** Each tick reads the CPU counters and memory in `spawn_blocking`. Busy
   cores are the growth of the counters over the interval.
-- **Volumes.** Every 30 s, and when the folders change, each folder's volume is read on a
+- **Volumes.** Every 60 s, and when the folders change, each folder's volume is read on a
   blocking task of its own. The actor keeps at most one read in flight per folder, so a hung
   network mount delays only the folders on it: they keep their last reading, with its time,
   while the others' readings go on. A folder that leaves the list is forgotten; its stuck
@@ -469,48 +665,301 @@ impl MachineSampler {
 | Snapshot command | `get_node_resources()` | `get_node_resources(node)` |
 | Snapshot command | `get_machine_resources()` | unchanged |
 
-- **Bridge.** `bridge::forward_node_resources` and `forward_machine_resources` are thin
-  wrappers over `forward_watch` (`bridge.rs`). `forward_watch` emits once at start and then
-  on every change. That makes one event per node and one machine event every 5 s. A zebrad
-  sample is about 0.6 kB, a three-process tree about 1 kB.
-- **Command lists.** The commands go into three lists: `COMMANDS` in `build.rs`,
-  `generate_handler!` in `lib.rs`, and `capabilities/main.json` (`allow-get-node-resources`,
-  `allow-get-machine-resources`). `check_command_lists` fails the build if they disagree.
-- **App state.** `AppState` gains `node_resources` and `machine` receivers.
-- **UI subscription.** The UI uses `subscribe_then_fetch` (`app.rs`), so an event that
-  arrives while the snapshot is in flight wins.
-- **Wiring in `start`**, next to `MetricsPoller::spawn` (`lib.rs:266`):
+- **Bridge.** The `node_resources` and `machine_resources` events above are gone: each
+  node's resources and the computer's travel in the `tick` event every 5 s, when they
+  changed, beside the nodes' other values (`bridge::forward_ticks`, see
+  [ARCHITECTURE.md](ARCHITECTURE.md#ui-and-backend-ipc)), with the last sample of each
+  node's newest run that ended (`NodeTick::ended`, see "The run's last sample" under
+  [The ResourceHub](#the-resourcehub)). The snapshot commands are gone too: the full tick
+  the UI asks for as it starts, and for each new node, brings every value. A zebrad sample is about 0.6 kB, a three-process tree about 1 kB.
+- **App state.** `AppState` holds the `machine` receiver and Zeal's row (`zeal`, from the
+  hub); each node's receiver is in the registry, with its other handles.
+- **Wiring in `start`** (`src-tauri/src/lib.rs`): the registry tracks every node on its hub
+  ([The ResourceHub](#the-resourcehub)), and `start` starts the machine sampler on the
+  registry's data folders:
 
   ```rust
-  let node_resources = ResourceSampler::spawn(supervisor.watch_probe());
-  let machine = MachineSampler::spawn(data_dirs(settings.watch(), paths.clone()));
+  let machine = MachineSampler::spawn(registry.watch_data_dirs());
   ```
 
-  `data_dirs` is a few lines in src-tauri. It maps the settings watch to
-  `[DataDir { node, path: state_dir(..) }]`. `node` is
-  `NodeId::suggest(NodeKind::Zebrad, settings.network, &[])`, the id
-  `node_state::primary_info` gives the UI's primary node (`zebrad-mainnet` or
-  `zebrad-testnet`), so the UI finds the node's volume. It is recomputed on every settings
-  change, so it follows a change of network as the UI's does, and `choose_data_dir` needs
-  no extra call. A unit test of `data_dirs` checks the id on Mainnet and after a change to
-  Testnet.
+  `watch_data_dirs` follows the node list: each node's id and its chain's folder, so a node
+  added, removed, renamed or given another folder needs no extra call.
 - **Diagnostics.** `copy_diagnostics` appends `diagnostics::resources_section(..)`.
 
 ### Several nodes
 
-- **Samplers.** Each `NodeRuntime` gets one `ResourceSampler`, next to its supervisor, RPC
-  monitor and metrics poller. The sampler takes that runtime's probe watch and is dropped
-  with it. The app has one `MachineSampler`, which takes the registry's data folders.
+- **Sampling.** The registry has one ResourceHub. Each node's runtime tracks the node on it,
+  next to its supervisor, RPC monitor and metrics poller, with the node's spec watch and its
+  supervisor's probe; the hub drops the node when the supervisor or every receiver of its
+  samples is gone. The app has one `MachineSampler`, which takes the registry's data folders.
 - **Summaries.** `NodeSummary`, planned in MULTI-NODE.md, gains `cpu_cores: Option<f64>`
   and `memory_bytes: Option<u64>` for the tray; the overview's card lines and table read
   the UI's histories.
-- **Why one sampler per node** rather than one actor for all (where both alternatives started):
-  - The sampler's lifecycle is the runtime's, so no add-and-remove protocol is needed.
-  - A slow or failing read of one node never delays another.
-  - Tests stay per node.
+- **Why one hub for all nodes.** A sampler per node came first: its lifecycle was the
+  runtime's, so it needed no add-and-remove protocol, and a slow read of one node never
+  delayed another. But on Linux it cost one `/proc` scan per node per tick, about a
+  millisecond each on a busy host, and the nodes' ticks were not aligned. The hub reads every
+  node from one scan on one tick. Its add-and-remove protocol is small: a track when the
+  runtime starts, and a drop when the probe's sender or the samples' receivers are gone. A
+  slow read now delays every node's next tick, never piling reads up; a failing read stays
+  that node's.
 
-  The cost: on Linux, one `/proc` scan per node per tick, about a millisecond each. The
-  samplers' ticks are not aligned; the overview absorbs that by using one-minute averages.
+### What the monitoring costs Zeal
+
+`tests/footprint.rs` ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)) measured it on
+2026-12-09, with four fake zebrads on a 32-CPU WSL2 host running about 120 processes, beside
+the same harness run before the hub and the Recorder existed. The rest of Zeal's footprint is
+in [ARCHITECTURE.md](ARCHITECTURE.md#footprint).
+
+| | Now | Before |
+| --- | --- | --- |
+| `/proc` reads | one scan per 5 s for every node and Zeal: 1.5 ms | a scan per node: four per 5 s, 2.9 ms |
+| Zeal's row against `getrusage(RUSAGE_SELF)` over 605 s | 3.79 against 3.79 CPU-seconds; 13,107 KB written against 13,107 KB | no row |
+| History files, six series (four nodes, Zeal, the computer) | 5.6 to 5.7 KB a minute in all; 136 to 137 B a row on average and 155 to 161 B in the largest series, so 1.4 MB a day per series and 1.6 MB for the largest, at 10,224 rows a day | none |
+| Storage the history dirties (the Recorder thread's `write_bytes`, quiet nodes) | 16.4 KB a minute for the six series, about 3.9 MB a day each: an append dirties a 4 KiB page of each tier file again, so it is about three times the rows' bytes with appends every 5 minutes (about twelve times when they came every minute) | none |
+
+These are from the M3 review's runs (2026-12-09, 600 s each), after the rows lost their empty
+fields and the appends went to every 5 minutes; the first runs measured 181 to 195 B a row,
+larger than the 170 B the 1.8 MB a day estimate assumed. On a host with
+2,600 processes one scan took 11 ms ([Open questions](#open-questions), phase 2), so the hub's
+one scan per tick stays near that there, where a scan per node would cost it once per node.
+
+### History on disk
+
+`recorder/store.rs` keeps the history of each node, of Zeal and of the computer on disk, as
+`launcher_types::history::Row`s. A row's counters are lifetime totals, so what was used over
+any window is one row minus another. [The Recorder thread](#the-recorder-thread) takes a row
+of every series every 10 s; the UI's histories stay in its memory until it reads the stored
+rows.
+
+| Series | Folder | `node.json` and `runs.jsonl` |
+| --- | --- | --- |
+| A node | `<node data>/history/` (`NodePaths::history_dir`) | beside the folder (`NodePaths::node_json`, `runs_jsonl`). Deleting the node's chain state, or removing the node with its data, deletes all of it (the Recorder forgets it first, below), and the rest of the node's `nodes/<id>` folder goes with a removal; the first node's data folder is the launcher's and stays |
+| Zeal | `<data>/zeal/history/` (`Paths::zeal_history_dir`) | in the folder |
+| The computer | `<data>/zeal/machine/` (`Paths::machine_history_dir`) | in the folder |
+
+| Tier | File (UTC dates) | Rows | Kept |
+| --- | --- | --- | --- |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured) | 2 days |
+| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute; `mx` is the most memory of the minute's rows | 31 days |
+| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
+
+- **Rows.** One JSON line each. A field with no value (Zeal's and the computer's rows have
+  no height, peers, network or data size) is left out rather than written as `null`, and
+  reads back as none; `c` is written to the hundredth of a CPU-second.
+- **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
+  write, opening and closing the file, so no handle stays open on a node's folder.
+  `close` also writes the coarse rows of the minute and the 10 minutes still open, and
+  syncs the files it appends to and those the last `flush` appended to. So the current file
+  of each tier is synced even when the last flush took every 10 s row, and so is a file a
+  tier left for a new one in that flush. Files appended to before had 5 minutes or more
+  for the system to write them, and a sync of each at every exit would cost a flush of the
+  disk's cache apiece. A file deleted since needs no sync. A file whose write fails loses
+  its buffered rows, and the error goes to the caller.
+- **Bounds.** A file goes once every row it can hold is older than its tier keeps
+  (`prune`). A series keeps 167,040 rows (17,280 of 10 s, 44,640 of 1 min and 105,120 of
+  10 min); at the measured 137 to 161 B a row that is about 23 to 27 MB per series, and 230 to
+  270 MB for 8 nodes, Zeal and the computer. Since a file goes whole, a series holds up to a
+  day, a month and a year of rows more just before its oldest files go: about 44 MB at 161 B a
+  row, 440 MB for the 10 series. Over `CAP_BYTES` (1 GiB) for every series together, `prune`
+  deletes the oldest files first, by the day their period starts and a coarser tier first on
+  the same day, but never the newest file of a tier, which rows go to. Only file names of a
+  tier's shape are touched. A series writes its 10,224 rows a day, about 1.4 to 1.65 MB
+  ([What the monitoring costs Zeal](#what-the-monitoring-costs-zeal)).
+- **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null}`: the
+  lifetime counters before the open run (under the row's keys), and the run while it is
+  live. It is replaced through a temporary file and a rename when a run starts and when it
+  ends.
+- **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
+  class and code, CPU-seconds, bytes read and written, heights at the start and the end,
+  and `exact`. Runs leave it 2 years after their end.
+- **A run's start and end** (`start_run`, `end_run`) change the store's base and open run
+  first, whatever the writes of `node.json` and `runs.jsonl` do, so the rows (the base plus
+  the open run) never fall and the line keeps the run's start and `h0`. A line that could
+  not be appended is kept, and appended before the rows at the next `flush`; a `node.json`
+  whose write failed is written again then. The error goes to the caller.
+- **Torn lines.** Reading skips a line that does not parse, such as the torn last line of
+  a crash. An append after a torn line starts a new line, so the next row is whole.
+- **After a crash of Zeal.** `SeriesStore::open` takes each counter's base as the larger of
+  `node.json`'s and the newest stored row's. That row already counts the run that was live,
+  so no counter goes back. A run `node.json` still holds open is closed with a line built
+  from that row and marked `exact: false`, unless its line was written before the crash.
+  The crash loses the rows not flushed yet, at most 5 minutes of them, and the coarse rows
+  still open.
+
+#### The Recorder thread
+
+`recorder.rs` runs one OS thread, `zeal-recorder`, that owns every series' files and
+publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
+
+- **Wiring** (`start` in `src-tauri/src/lib.rs`, and the footprint test): `recorder::channel()`
+  makes the std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
+  registry's hub can hold it. After the registry and the machine sampler, `recorder::spawn`
+  starts the thread on the receiver with `Sources::of(&registry, machine)`: the node list
+  (a `NodeFeed` per node, made from its handle every tick), the hub's row of Zeal and the
+  computer's samples. `AppState::recorder` keeps the `RecorderHandle`.
+- **The loop.** The thread waits on `recv_timeout` until its next tick, every 10 s
+  (`recorder::EVERY`), the first at once, and keeps the messages that come meanwhile.
+- **Each tick:**
+  1. It borrows every node's probe, status, statistics, details, samples (`resources` and
+     `ended`), metrics and request counter, Zeal's row and the computer's.
+  2. It takes the kept messages and those still in the channel: after the borrow, since a
+     borrowed sample of a node's next run then always finds the hub's close of the run
+     before it.
+  3. It builds one `Row` per series. A node's counters are its base (the lifetime totals
+     before its open run, in `node.json`) plus that run's own: CPU, read and written from the
+     run's samples, up seconds on the wall clock from its spawn, the network bytes from its
+     metrics page (`zcash_net_{in,out}_bytes_total`, taken only from a page read after the
+     run's spawn), and Zeal's requests from `NodeHandle.requests`. `up` is whether the probe
+     names a run. `m`, `f` and `th` come from the live run's sample, and `mx` is the most
+     memory of every sample the hub sent since the last row. Zeal's row counts from its
+     base plus this session's, and the computer's busy CPU-seconds add up the busy cores over
+     the time between its samples (not across a gap of more than 3 ticks). A node's `d` is
+     the newest size of its chain state (below).
+  4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
+     both filled from the files when the series opens, and buffers it for the tiers. The
+     buffers are appended every 30 ticks (5 minutes: the system writes a file a 4 KiB page at
+     a time, and every append dirties again the page the last one left, which was written
+     already, so appending every minute cost the disk about 12 times the rows' bytes), and
+     the tier files past their retention or
+     over the cap are pruned every 10 minutes.
+  5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
+     day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
+     writes, for an alert. The rows from before are picked by their times, and only among
+     those taken since the clock last stepped back: after a step back the older rows'
+     times no longer tell their age, so each is empty until the rows since reach that far.
+     A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
+     it counts the jump.
+- **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the
+  thread starts a walk of each node's state folder, each on a thread of its own
+  (`zeal-sizer`), and goes on ticking. A folder that hangs, on
+  a network mount that dropped, so holds up only its node's size; a node whose walk still
+  runs skips the next. A walk measures the space the files take
+  ([chain data size](#chain-data-size)) and sends the size on a channel of its own, which
+  the next tick reads: from then on every row of the node repeats it as `d`, until the next
+  walk. A size is dropped when the node's history
+  or state folder moved since the walk started. A walk that reaches
+  `RecorderConfig::size_limit` (`SIZE_WALK_LIMIT`) entries leaves `d` empty, logged once
+  until a walk fits again; a state folder that cannot be read (`firstrun::dir_size`'s
+  error, anything but not found) leaves it empty too, logged once until a walk reads it, while
+  a missing one, as after Delete node data, is 0. `Recorder::wait_for_sizes` lets a test that drives the ticks
+  wait for a walk.
+- **A node's runs.** A run opens with the first sample the hub publishes of it:
+  `node.json` notes it, with the height the node last had. It closes when the hub's
+  `RunClosed` came, the probe moved on and the status shows the run's exit (at once when a
+  newer run's sample shows): its
+  totals, which never fall below what its samples showed, join the base, and its line,
+  with the exit class and code of the supervisor's status, goes to `runs.jsonl`. A run whose
+  close came and whose exit does not show within 3 ticks closes without them. From the
+  `RunClosed` on, the run's counters stay as they are, so the row does not move when they
+  join the base. A close of a run no sample of reached the Recorder counts that run at once;
+  a duplicate, or a close of a run older than the one counted, is ignored. A run whose
+  probe moved on and whose close has not come within 3 ticks (a hub with no sender) is
+  closed with the last counters seen, `exact: false`. A node removed with its data kept and
+  added again since the last tick runs under another runtime on the same folder, whose runs
+  are numbered from 1 again: the old runtime's open run closes at once, with the totals of
+  the hub's close of it when the channel holds it (the tick reads the channel before it
+  follows the list, and handles what it took after its borrow), and a close of a run the
+  old runtime spawned no later than that run is ignored, whenever it comes.
+- **Zeal's series** has one run per session of Zeal, from the hub's row; the flush at exit
+  closes it with `exact: true`, and after a crash the next start closes it with
+  `exact: false`. **The computer's** has no runs.
+- **Exit.** Once the nodes stopped, the exit flow calls `RecorderHandle::flush`, which sends
+  `RecMsg::Flush` and waits at most 10 s (`FLUSH_WAIT`). The thread takes a last row of
+  every series, closes the runs whose probe moved on and Zeal's, writes the coarse rows still
+  open, appends every file and syncs those of the last minute (`close` above), answers and
+  ends. `flush` is true once the Recorder has flushed (`Recorder::finish` sets a shared
+  flag before it answers), so a second shutdown, which the end of the event loop runs
+  beside the exit flow's, finds the flush done even though the thread ended and dropped
+  its message. It is false only when the Recorder did not answer in time, or ended without
+  a flush (its thread panicked): the exit flow then warns that history may be lost.
+- **Chart series.** `RecorderHandle::series(nodes, kind, span, since)`, for the app's
+  `get_series` command (`src-tauri/src/commands.rs`), sends `RecMsg::Series` and waits at
+  most 10 s (`SERIES_WAIT`) for the answer on a oneshot; the thread answers as the message
+  comes, between ticks or within one, and skips a request whose asker stopped waiting. A name is a node's id, `zeal` or
+  `machine`; a name with no series gets none. Each series is
+  `launcher_types::history::series_from_rows` over the rows its span reads
+  (`Series::rows`): the 6 h ring for 1 and 6 hours; the 1-minute tier for 1 and 7 days and
+  the 10-minute tier for 30 days and all, from the tier's files (`store::rows_back_to`)
+  and then its rows not written yet, those buffered and the minute or 10 minutes still open
+  (`SeriesStore::unwritten`), so a chart has the last tick's row. A span reaches back from
+  the last tick, whose time the answer carries (`SeriesReply::at`): asked within a tick, the
+  thread answers after the tick's borrow and before its rows, so `at` is the tick before,
+  whose rows are the newest the answer reads. With `since`, only the points of rows taken
+  after it; the rows read start 3 steps before the first point (`GAP_STEPS`), so its rate
+  counts from the row before it. A chart passes the last answer's `at` as `since`, which
+  loses no row, for the by-height kinds too, whose x is no time. A `since` later than `at`
+  comes from before a backward step of the clock: it gets the whole span, and the answer's
+  `since` is `None`, so the chart replaces its points instead of waiting, empty, until the
+  clock passes it again. A span reads the rows counting back from the newest, through the
+  rows not written yet and then each file from its end, until the first row taken before
+  its start: rows before that one are older, or from before a backward step of the clock,
+  which a chart does not show (below). `rows_back_to` reads a file in chunks from its end,
+  8 KiB first and twice as many each time up to 1 MiB, so a refresh every 30 s reads a few
+  KiB of the month's file of minute rows (up to about 7.6 MB) or of the year's file of
+  10-minute rows, not all of it; it does not read a file of a period after the newest
+  row's (rows from before a backward step) or before the span's start. A series carries the node's name for a legend, "Zeal" or "Whole computer", and at
+  most 720 points. The Dashboard reads it (`ui/src/series.rs`): the node's CPU, memory,
+  read and write rates, height, blocks behind and peers, and the computer's CPU and memory,
+  at once and every 30 s while it is on screen, each time from where the last answers
+  reached. A range reads a span: 15 min and 1 h the last hour, 4 h the last 6 hours, each
+  cut back from the newest row, and All all of it. For a span read from a coarser tier it
+  asks from the start of the step that held the last answer's `at`, as that step's row
+  stood for it while it was open, and replaces its points from there.
+- **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
+  time), the rows are still read in the order they were taken, but `series_from_rows`
+  gives a point only to a row taken at or before the time of every row after it. The rows
+  from before the step whose times the new rows reach again give none, so no point sits
+  after the newest row or between the new ones; the rows older than the step keep theirs,
+  and the first row after the step starts with a gap, so no rate spans it. A step of less
+  than a tick (10 s) moves no row behind another.
+- **Failures.** A series whose files cannot be opened records nothing and is tried again
+  every tick. A failed write (open, append, `node.json`, `runs.jsonl`) is logged once per
+  streak for each series (`logfile::FailureStreak`). A run closes once even when its line or
+  `node.json` cannot be written: its totals join the base at once, and the store writes
+  both at its next flush.
+- **Nodes that leave the list** are dropped without a write, since a removal may be
+  deleting their folders: their rows not flushed yet are lost, and a run left open is
+  closed when their history is opened again.
+- **Forgetting a node's history.** `RegistryHandle::delete_data` (Delete node data) and a
+  removal with the node's data, once the chain state is gone, send `RecMsg::Forget` with the
+  node's files through the registry's sender (`recorder::forget`)
+  and wait at most 10 s (`FORGET_WAIT`) for the answer. The thread handles it as it comes,
+  between ticks or within one: the node's series starts again from nothing, with no write
+  (its rings, base, failures and size go; the run open then, its late `RunClosed` and the
+  requests Zeal sent so far are not counted again), a tick that borrowed the node before
+  the forget takes no row of it, and `store::forget` deletes `node.json`, `runs.jsonl` and
+  the history folder. A node still listed opens new files at the next tick and counts from
+  0; between ticks, a node removed has left the list already, which the next tick follows.
+  `Recorder::receive_between_ticks` lets a test that drives the ticks take the messages as
+  the thread does between them. Without a Recorder, or when it does not answer or cannot delete them, the registry
+  deletes the files itself, retrying for a moment. A history that cannot be deleted fails
+  Delete node data (after the state went) and names its path in a removal's error. For a
+  node with a folder of its own, the folder's removal takes what the forget left. A
+  deletion cut short once the state was moved aside to `state.deleting` (a file there that
+  cannot be removed) still forgets the history, since the chain is gone, and then fails.
+- **Tests** (`crates/launcher-core/tests/recorder.rs`): rows follow fake watches on a short
+  tick, and a second flush finds the first done, while a Recorder whose thread ended
+  without one reports no flush; counters never fall across runs, closes and their races; the hub closes each run
+  once and before the next run's readings, also when the probe names the next run with no
+  final reading of the last, and when the final reading of a run comes before the hub
+  followed its probe; a close the hub sends between a tick's start and its borrow reaches
+  that tick, so the run closes exactly; `mx` is the highest of the hub's samples; the
+  chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
+  not recorded, nor is an unreadable state folder's (a missing one is 0); a node forgotten within a tick gets no row and its files do not come back,
+  then it counts from 0, while one forgotten between ticks gets its row, from 0, at the next; `Latest`'s rows from a minute, 10 minutes and a day before after a
+  restart, and none from before a backward step of the clock; one warning per streak of failed writes; each span reads its
+  ring or tier with the rows not written yet and reaches back its length from the last
+  tick; `since` gives only the points of newer rows, the first a rate from the row before
+  them; a series has at most 720 points, each still the run's rate; `zeal` and `machine`
+  read their folders, through the thread's oneshot; and a crash: the test binary runs
+  itself as a child that records a running node, is killed with `SIGKILL` after two ticks,
+  and a Recorder started on the same folder lowers no counter and writes one `exact: false`
+  line to `runs.jsonl`. `tests/registry.rs` (`deleting_a_nodes_data_forgets_its_history`):
+  Delete node data has a running Recorder forget the node's earlier history, which counts
+  from 0 again, and removing the first node with its data leaves none of it behind;
+  (`a_chain_state_deletion_cut_short_still_forgets_the_history`) both do so too when a
+  locked folder in the moved-aside state makes them fail.
 
 ## Types
 
@@ -531,7 +980,7 @@ use crate::NodeId;
 pub const MAX_MEMBERS: usize = 32;
 
 /// A node's process tree, read every 5 s from the spawn until the run is finalized or a
-/// reader panics (the node sampler, step 4); the `node_resources` event and
+/// reader panics (the ResourceHub, step 6); the `node_resources` event and
 /// `get_node_resources` carry it. `None` on the wire while the node has no run, and after a
 /// reader panic until the next run. Counters are cumulative since the spawn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -539,7 +988,11 @@ pub struct NodeResources {
     /// The supervisor's run id: counters restart when it changes.
     pub run: u64,
     pub at: SystemTime,
-    /// Monotonic seconds since the spawn: the base of every rate.
+    /// The probe's `spawned_at`: when the supervisor saw the spawn, on the wall clock. The run
+    /// has lasted `at − spawned_at`, a sleep of the computer included.
+    pub spawned_at: SystemTime,
+    /// Monotonic seconds since the spawn: the base of every rate. It stops while Linux or
+    /// macOS sleeps, so it is the run's awake time, not its length.
     pub run_secs: f64,
     /// What the figures mean (the UI's labels).
     pub platform: Platform,
@@ -644,7 +1097,7 @@ pub struct MachineResources {
     /// macOS only.
     #[serde(default)]
     pub pressure: Option<MemoryPressure>,
-    /// The volumes that hold a node's data folder, read every 30 s.
+    /// The volumes that hold a node's data folder, read every minute.
     #[serde(default)]
     pub volumes: Vec<VolumeUsage>,
 }
@@ -739,8 +1192,15 @@ pub struct Identity {
 
 /// One member as a reader saw it: `id`, `ppid`, `name`, `started_at`, `cpu_own_secs`,
 /// `cpu_rollup_secs` (Linux cutime + cstime, macOS ri_child_*, 0 on Windows), and the
-/// optional memory, peak, committed, read, written, threads and descriptors.
+/// optional memory, peak, committed, read, written, cancelled (Linux: the cancelled writes
+/// already taken off written), threads and descriptors.
 pub struct MemberReading { /* the fields above */ }
+
+/// Linux: a run's root's bytes read and written (gross) until its exit, from `waitid`'s rusage.
+pub struct ExitIo {
+    pub read: u64,
+    pub written: u64,
+}
 
 /// One tick's reading of a tree, before the fold.
 pub struct TreeReading {
@@ -751,9 +1211,21 @@ pub struct TreeReading {
     pub job: Option<JobAccounting>,
 }
 
+/// One tree to read in a `Reader::trees` call.
+pub struct TreeRequest {
+    pub probe: TreeProbe,
+    pub sticky: Vec<Identity>,
+    /// Whether to count the open files: the Linux reader lists the `fd` folders only when it
+    /// is set, and its members then carry no count; the other readers count them every time.
+    pub descriptors: bool,
+}
+
 pub trait Reader: Send + Sync + 'static {
     /// Reads the probe's tree. `sticky` holds the identities seen as members before.
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading>;
+    /// Every tree of one tick, one result per request in order. The default calls `tree`
+    /// for each (macOS, Windows, test fakes); the Linux reader serves them from one scan.
+    fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>>;
 }
 
 pub trait MachineReader: Send + Sync + 'static {
@@ -797,8 +1269,9 @@ pub struct Volume {
 ### What the UI shows, and what it leaves out
 
 - **Smoothed values.** Tiles and tables show rates over the last minute, the average
-  Resource Monitor uses. Charts plot every 5 s point in the range, as the existing charts
-  do; the sparklines and the charts' Table view thin to `charts::MAX_POINTS` (60), as today.
+  Resource Monitor uses. Charts plot the stored history's points in the range: a row every
+  10 s up to 6 h, one every 10 minutes for All, at most 720 an answer; the sparklines and
+  the charts' Table view thin to `charts::MAX_POINTS` (60).
 - **Stable order.** The process table is in tree order (the root, then children by start
   time) and is never re-sorted by load.
 - **Tones.** Only the Memory tile and the existing Disk tile take a tone, and only from the
@@ -867,8 +1340,17 @@ keeps working while a node's RPC is silent.
   | Memory | "This node", "In use on this computer" (total − available, muted) | GiB |
   | Disk or I/O | "Read" (series 1), "Written" (series 2) | MB/s |
 
-  A restart, or a gap of more than 15 s between two samples, leaves a gap in the line. The empty text
-  reads "Measuring… every 5 s"; `chart_empty_text` hard-codes the RPC's wording.
+  The lines come from the stored history (`get_series`): a stop, or no row for more than 3
+  of its steps (Zeal closed, the computer asleep), leaves a gap, and a rate is never taken
+  across one, so the first point after it is a gap too. Each rate is over its own row's
+  interval, never a run's lifetime average, also where the range begins mid-run. The two
+  lines of a chart share one time axis, from the first drawn point; a line with no point at
+  a time the other has is drawn through it, and a line with fewer than two drawn points is
+  left out. A chart is built again only when the Dashboard's answers bring new
+  points or the range changes. The empty text reads "Measuring… updates every 30 s" until
+  the Dashboard's first answer and while the node runs (a run's first rate is a gap, so its
+  rows take 20 s or more to draw); a node with no live run whose lines have no point in the
+  range reads "No samples in the last hour" (`resource_chart_empty_text`).
 - **Process table** (`chart-table`, captioned "Processes of this node").
   - Columns: Process (indented under its parent), PID, CPU (cores over the last minute),
     Memory, Read and Written (over the last minute), Threads, Started.
@@ -878,7 +1360,9 @@ keeps working while a node's RPC is silent.
   - It is hidden while the node is stopped.
 - **Stopped.**
   - The tiles go muted and show "—" with the last run: "last run: average 2.1 cores · peak
-    6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min".
+    6.8 GiB · read 1,234.5 GB, wrote 340.2 GB · 3 h 12 min". The length is on the wall
+    clock, from the spawn (`spawned_at`) to the last sample, so a run that spanned a sleep
+    reads as long as it lasted; the average cores are over `run_secs`, the time it was awake.
   - The charts keep the history, with a gap at the stop.
 - **Footer.** The machine summary for a single node, as in the sketch. On Windows it adds
   "committed 14.1 of 24 GiB"; on macOS "memory pressure normal".
@@ -915,25 +1399,37 @@ New format helpers: `format::mem_bytes` ("6.1 GiB"), `format::cores` ("2.4 cores
 
 - **`NodeState`** (`node_state.rs`) gains `resources: RwSignal<Option<NodeResources>>`,
   `resource_history: RwSignal<ResourceHistory>` and `record_resources`, which pushes and
-  then sets, like `record_metrics`.
+  then sets, like `record_metrics`. `apply_tick` files a tick's `ended` sample with
+  `ResourceHistory::push_ended` before it records the tick's `resources`.
 - **`AppState`** (`app.rs`) gains `machine: RwSignal<Option<MachineResources>>` and
   `machine_history: RwSignal<MachineHistory>`.
 - **Subscriptions.** Two more `subscribe_then_fetch` blocks feed these signals, and
   `subscribe_extra` adds `on_extra_node_resources` for the mock's `?herd` and `?tree`
   nodes.
 - **`ui/src/resource_history.rs`:**
-  - **Size.** `MAX_SAMPLES = 2880`, which is 4 h of 5 s samples, like
-    `stats_history::MAX_SAMPLES`. The last 12 samples (one minute) keep their member
+  - **Size.** `MAX_SAMPLES = 180`, which is 15 min of 5 s samples (4 h until the charts
+    moved to the stored history), counted rather than aged out, so a stopped node keeps its
+    last run's. The last 12 samples (one minute) keep their member
     lists. Older ones shrink to `Point { at, run, run_secs, cpu_secs, memory, peak, read,
-    written, processes }`, as `MetricsHistory` keeps only its newest snapshot whole.
+    written, processes }`, as `MetricsHistory` reduces every snapshot to `KEPT_FAMILIES`.
   - **Rates.** `cpu_cores(span, now)` is ΣΔcpu ÷ ΣΔrun_secs within runs, and
-    `io_rates(span, now)` gives bytes per second.
+    `io_rates(span, now)` gives bytes per second. An interval longer than `GAP` (15 s) of
+    the run's time is left out (`spans_gap`): the UI missed the samples in it, as a hidden
+    page gets no tick, and its earlier end may lie long before the minute. Without another
+    interval, CPU is the newest sample's own `cpu_cores` and I/O has no rate until the next
+    sample. A sleep of the computer on Linux or macOS is no gap, since `run_secs` stops
+    with it.
   - **Charts.** `chart(kind, span, now, &MachineHistory) -> ChartData` puts NaN at a run
-    boundary or a gap of more than 15 s. `spark(kind, span, now)` covers the current run
-    only.
+    boundary or a gap of more than 15 s, and gives the sample after a gap no rate.
+    `spark(kind, span, now)` covers the current run only, and leaves out a rate over a gap,
+    which it cannot draw. Both take each rate over the interval that ends at its sample, and join an
+    interval under `MIN_INTERVAL_SECS` (2.5 s) to the one before it: a run's final reading
+    can come milliseconds after a tick's.
   - **Table and summary.** `process_rates()` gives cores and bytes per second per
     identity over the kept minute. `last_run()` gives
-    `RunSummary { started_at, ended_at, avg_cores, peak, read, written }`.
+    `RunSummary { started_at, ended_at, length, avg_cores, peak, read, written }`:
+    `started_at` is the newest sample's `spawned_at`, and `length` is `at − spawned_at`, at
+    least the run's `run_secs` (a wall clock stepped back since the spawn).
 - **`ui/src/machine_history.rs`** follows the same pattern, with `busy_cores(span, now)`
   and the sustain helpers the rules need: `available_below_for`, `pressure_at_least_for`,
   `commit_above_for`, and an `Episode` type for the leave margins.
@@ -1096,8 +1592,8 @@ gains their rows.
     hide a running problem such as "No peers" and its actions.
   - Rule 21 is forward-looking, like the end-of-support warning, so it runs after rule 15
     and before rule 16.
-- **Staleness.** Rule 20 needs a computer sample younger than `STALE_AFTER` (30 s), and
-  rules 19 and 21 a volume reading younger than three of its 30 s intervals.
+- **Staleness.** Rule 20 needs a computer sample younger than `STALE_AFTER` (45 s), and
+  rules 19 and 21 a volume reading younger than three of its 60 s intervals.
 - **A moved data folder.** Rules 19 and 21 read only the volume the node's data is on now:
   the newest run of its readings with the newest one's label. After the data folder moves
   to another volume, their episodes start afresh there; the old volume's readings would
@@ -1205,21 +1701,29 @@ timebase path runs) and windows-2025 (`ci.yml`).
     what it claimed, and what went to `lost` beneath it while it was missing are given back.
   - Windows job totals pass through.
   - A new run resets the counters.
+  - Every sample carries the probe's `spawned_at`, across a sleep that `run_secs` misses.
   - An unreadable field keeps its last value in the totals.
+  - A reading that lists no member's open files, with none refused, keeps the last count.
   - The peak follows its rule.
-- **`resources.rs`, the actors with a scripted `Reader`.**
-  - A `None` probe publishes `None`.
-  - Samples arrive every interval, and the first comes at once.
-  - A run change resets the fold, and its first rate is the average since the spawn.
-  - A slow reader does not pile up ticks.
-  - A read that spans a probe change is dropped.
-  - A reader panic stops sampling until the next run, and repeated reader errors log one
-    warning per run.
-  - Dropping the probe's sender ends the task.
+- **`resources.rs`, the machine sampler with a scripted `MachineReader`.**
   - The machine's busy cores come from two readings.
   - A hung volume read does not block the CPU and memory ticks, nor the other folders'
     volumes, also after its folder leaves the list.
   - Volumes are grouped by device and list their nodes.
+- **`resources/hub.rs`, the hub with a fake `Reader`.**
+  - A node without a run has no sample and is not read; a run that ends before the hub
+    follows it is read once, by its final reading.
+  - A new run is read at once, alone, then on the shared tick, where three nodes cost one
+    `trees` call. A hub without Zeal's row closes it.
+  - A run read a millisecond before a tick waits for the next one: its first two readings
+    are at least half an interval apart.
+  - A new run starts a new fold.
+  - A read that spans a probe change is dropped.
+  - A slow reader does not pile up reads.
+  - Errors do not end sampling; a panic stops only its node, until the node's next run.
+  - The open files are listed every 6th tick (the fold's tests keep the count between).
+  - A node whose probe closes, or whose receivers are gone, is dropped.
+  - The hub's warnings name the node's current id.
 - **Supervisor** (`tests/supervisor.rs`).
   - `watch_probe()` is `Some`, with the same pid as `Status.pid`, from Starting until
     `finalize`, and then `None`.
@@ -1232,19 +1736,23 @@ timebase path runs) and windows-2025 (`ci.yml`).
 
 ### Live tests (`crates/launcher-core/tests/resources.rs`)
 
-They use `support/helpers.rs`, a 200 ms interval and `watch::Receiver::wait_for`.
+They use `support/helpers.rs`, a 200 ms interval and `watch::Receiver::wait_for`. Each test
+samples its fake-zebrad through a hub of its own (`spawn_hub` with `platform_reader()`),
+with a `FinalReadings` channel made before the supervisor, as a node's runtime does it, so
+the hub takes each run's final reading.
 
 New fake-zebrad modes, documented in its mode table:
 
 | Variable | Effect | Test |
 | --- | --- | --- |
-| `FAKE_ZEBRAD_BURN_MS=1500` | One thread spins after `Starting zebrad`. | `cpu_secs` ≥ 0.8; some sample has `cpu_cores` > 0.3. |
+| `FAKE_ZEBRAD_BURN_MS=1500` | One thread spins after `Starting zebrad` until it has used 1.5 s of CPU time, however loaded the computer is. | `cpu_secs` ≥ 0.8; some sample has `cpu_cores` of at least half the run's average, `cpu_secs / run_secs`. |
 | `FAKE_ZEBRAD_ALLOC_MB=128` | Allocates, touches every page, holds until exit. | Memory ≥ 100 MiB; peak ≥ memory. |
 | `FAKE_ZEBRAD_WRITE_MB=32` | Writes under `CARGO_TARGET_TMPDIR`, on a real disk rather than a tmpfs `/tmp`, then `sync_all`. | `written_bytes` ≥ 32 MB (lenient on Windows, where pipes count). |
-| `FAKE_ZEBRAD_CHILD=busy` | A `fake-zebrad child` that spins 500 ms and lives 10 s, waited for. | 2 processes while it lives; `cpu_secs` does not drop after it exits (Linux `cutime`, macOS `ri_child_*`, Windows job). |
+| `FAKE_ZEBRAD_CHILD=busy` | A `fake-zebrad child` that spins 500 ms of CPU time and lives 10 s, waited for. | 2 processes while it lives; `cpu_secs` does not drop after it exits (Linux `cutime`, macOS `ri_child_*`, Windows job). |
 | `FAKE_ZEBRAD_CHILD=session` | The child calls `setsid()` first, like Zebend's services. | It is a member: by parent link on Unix, by the job on Windows. |
-| `FAKE_ZEBRAD_CHILD=short` | A child that spins 100 ms and exits; this test samples every 1 s, so the child falls between two samples. | Its CPU is still counted; it is never listed. |
-| `FAKE_ZEBRAD_CHILD=late` | A child that spins 500 ms and exits; fake-zebrad reaps it 15 s later. | `cpu_secs` counts the child's CPU once on every OS. |
+| `FAKE_ZEBRAD_CHILD=short` | A child that spins 100 ms of CPU time and exits; this test samples every 3 s, so the child falls between the spawn's sample and the first tick, with seconds to spare. | Its CPU is still counted; it is never listed. |
+| `FAKE_ZEBRAD_CHILD=late` | A child that spins 500 ms of CPU time and exits; fake-zebrad reaps it 15 s later. | `cpu_secs` counts the child's CPU once on every OS. |
+| `FAKE_ZEBRAD_EXIT_AFTER_MS=2500`, with `BURN_MS=1500` and `WRITE_MB=32` | Exits 0 that long after `Starting zebrad`, once the burn and the write are done: between the spawn's reading and the first tick at the real 5 s interval. | Linux (`the_tick_after_a_run_ended_carries_its_final_reading`, bugs-deferred row 8): a `TickBuilder` over the node's watches, built after the spawn's reading and again after the run's end, carries `resources: None` and the run's last sample, its final reading, in `ended`, with `cpu_secs` ≥ 1.4 and `written_bytes` ≥ 32 MiB. |
 
 The ignored real-zebrad contract job (`tests/real_zebrad.rs`) gains one check: on Regtest,
 the pinned zebrad's memory is at least its own state memory, it is one process (its Regtest
@@ -1255,8 +1763,9 @@ config sets no `block_notify_command`), and its descriptor count is above zero.
 - **`resource_history`:**
   - rates over windows;
   - NaN at run boundaries and gaps;
+  - an interval of a few milliseconds (a final reading) joined to the one before it;
   - `process_rates`;
-  - `last_run`.
+  - `last_run`, whose length counts a sleep and survives a clock stepped back.
 - **`machine_history`:** episodes with their leave margins, and a stale sample; the
   episodes it follows past the samples it lets go are the ones over every sample, and a
   moved data folder starts its volume's afresh.
@@ -1372,7 +1881,9 @@ libc 0.2.191 binds the first two but marks them deprecated
 
 ### No mutexes
 
-- Each sampler is an actor that owns its state; the fold never leaves it.
+- The ResourceHub is one actor that owns every tracked node's fold; tracks reach it over a
+  channel, and the folds never leave it.
+- The machine sampler is an actor that owns its state.
 - A blocking read takes its inputs by value and returns owned output.
 - Outputs are `watch` channels.
 - `Arc<Job>` and `Weak<Job>` (reference counts, not locks) are the only shared ownership,
@@ -1501,7 +2012,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
    - The root's identity stays among the sticky ids after the root exits, so its start
      time is checked once per run.
    - The first reading comes within milliseconds of the spawn, so a run's first rate is
-     averaged over at least 1 s.
+     averaged over at least 1 s. The second comes at least half an interval after the
+     first (the ResourceHub, step 3).
    - On a platform without a reader, each sampler publishes `None` after its first attempt
      and stops for good.
    - After a reader panic the sampler publishes `None` while zebrad keeps running, until
@@ -1676,8 +2188,8 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      under. Each chart's empty frame has its own text (`resource_chart_empty_text`): "CPU
      not available" when the newest sample has no CPU and the chart no computer line, "The
      system does not report disk I/O" ("I/O" on Windows) when it has neither I/O counter,
-     as the tiles above say; otherwise "Measuring… every 5 s" (`chart_empty_text` in
-     `resources.rs`, beside the dashboard's own). One text for the three, read from the
+     as the tiles above say; otherwise "Measuring… every 5 s" (now `DashSeries::empty_text`,
+     shared with the dashboard's charts). One text for the three, read from the
      Memory chart, left the Disk chart "Measuring…" for good under `?unreadable`.
    - `MachineHistory` keeps every sample whole for 4 h; a sample published again with the
      same time replaces the newest. `busy_cores(span, now)` is the mean of the samples'
@@ -1699,7 +2211,7 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      at the load. The 40 minutes of samples reach each new listener before the live ones. With
      `?herd` the backfilled computer counts the main zebrad only.
 5. **Free space and verdicts.**
-   - `firstrun::volume`, and volumes in `MachineResources` every 30 s.
+   - `firstrun::volume`, and volumes in `MachineResources` every 60 s.
    - Rules 19–21, `DISK_RULES` and `MEMORY_RULES`, and `Action::OpenDataFolder`.
    - The sustain helpers (`available_below_for`, `pressure_at_least_for`,
      `commit_above_for`) and `Episode` in `machine_history.rs`.
@@ -1764,7 +2276,7 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      `GAP` (15 s). Rule 19's are `FreeBelow`s (under so many bytes, or a share of the volume
      where that is less, with a margin), on the readings of the volume a node's data is on
      now (`free_episode(node, condition)`, each reading against its own volume's size); they
-     and rule 21 pass `VOLUME_GAP` (90 s, three of the volume sampler's 30 s intervals), as
+     and rule 21 pass `VOLUME_GAP` (180 s, three of the volume sampler's 60 s intervals), as
      `VOLUME_INTERVAL` is in launcher-core. The app's history is
      `MachineHistory::following(memory, free)` with rules 19 and 20's conditions
      (`health::resources::machine_history`): each sample it lets go past `MAX_SAMPLES` goes
@@ -1774,8 +2286,13 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      and go once none of them is in a run or an episode, as the readings kept then say all
      there is.
      `MachineHistory` also gains `latest`, `volume_readings(node)` (one per reading, though
-     the samples carry each for 30 s), `current_volume_readings(node)` (the newest run of
-     them with one label, for rules 19 and 21) and `any_between` for the exit sentences.
+     the samples carry each for 60 s; a reading of the same volume less than 60 s older than
+     the one before is that reading again, as a shared volume falls back to another folder's
+     read of the same round when a folder leaves the list or its read fails, and only one
+     further back is a clock step, which the episodes take for a gap),
+     `current_volume_readings(node)` (the newest run of them with one label, for rules 19
+     and 21) and `any_between` for the exit sentences. The folds carried past the samples let
+     go count a reading once by the same rule.
    - Rule 20 checks the computer sample's age, as designed. Rules 19 and 21, the Disk tile,
      the card's footer (and Copy summary's computer line) and the exit's disk sentence leave
      out a volume reading more than `VOLUME_GAP` (90 s) old (`volume_fresh`), since a folder
@@ -1837,12 +2354,17 @@ Each phase is one pull request that ships on its own, with screenshots from the 
      receiver, and the sampler ends with the node's supervisor. `RegistryConfig` gains
      `resource_interval` (5 s) for the tests. The sampler is started in the node's tracing
      span and its task runs in the span current at its spawn, so what it logs goes to that
-     node's log, not to every node's.
+     node's log, not to every node's. M3 replaced these samplers with one
+     [ResourceHub](#the-resourcehub), which names each line's node from its spec watch, so a
+     rename by the first run no longer leaves the lines under the old id (bugs-deferred row 21).
    - `node_resources` carries a `NodeEvent { node, value }`, like every other node event
      (MULTI-NODE.md, "Built differently"), not the `NodeResourcesEvent { node, resources }`
      of [Types](#types), which is not added. `get_node_resources` takes the node's id;
      `machine_resources` and `get_machine_resources` are unchanged. The bridge starts and
-     stops a node's resource forwarder with its other forwarders.
+     stops a node's resource forwarder with its other forwarders. M3 replaced the
+     `node_resources` and `machine_resources` events with the `tick` event, every 5 s with
+     what changed, so the bridge has no resource forwarder any more, and the M3
+     simplification dropped the snapshot commands, which a full tick replaces.
    - The app keeps one `MachineSampler`, and `AppState` only its receiver: each node's
      samples are in the registry. Since phase 5 it is fed the registry's data folders.
    - Copy diagnostics gives each node's newest sample, with one line per process, in a
@@ -1876,11 +2398,11 @@ Through every phase:
 
 ## Open questions
 
-1. **Disk history.** Should Zeal persist a coarse disk history (say every 10 minutes for
-   30 days) so a "disk fills in N days" projection can work? That breaks "nothing is
-   persisted".
-2. **Zeal's own use.** Should Zeal and its webviews get a row of their own, or stay in
-   "Other programs"?
+1. **Disk history.** Answered: Zeal keeps a row every 10 minutes for 2 years
+   ([History on disk](#history-on-disk)), with each node's state size in it. The "disk
+   fills in N days" projection is still to be designed.
+2. **Zeal's own use.** Answered: Zeal gets a row of its own, which the hub measures
+   ([Zeal's own row](#zeals-own-row)); the UI does not show it yet.
 3. **Exit classes.** Add `ExitClass::DiskFull` (from "No space left on device" or "There is
    not enough space on the disk") and `ExitClass::OutOfMemory` (from "memory allocation of
    N bytes failed")? Should a full disk stop the restarts? This design adds only reason

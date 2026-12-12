@@ -1,22 +1,29 @@
 //! One node's runtime: its files brought up to date, then the zebrad
-//! supervisor, the RPC monitor, the metrics poller and the resource sampler
-//! that run it.
+//! supervisor, the RPC monitor and the metrics poller that run it, and its
+//! track on the ResourceHub, which samples its process tree and takes each
+//! run's final reading when the supervisor asks.
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
+};
 
-use launcher_types::{MetricsSnapshot, NodeDetails, NodeResources, NodeStats};
+use launcher_types::{MetricsSnapshot, NodeDetails, NodeId, NodeResources, NodeStats, RpcProblem};
 use tokio::sync::watch;
 
 use crate::{
-    config,
+    config::{self, ConfigError, Recovered},
+    log_span::{self, LogSpan},
     logfile::RotatingLogConfig,
-    metrics::poller::MetricsPoller,
-    monitor::{Monitor, MonitorOutput},
-    nodes::NodeSpec,
+    metrics::poller,
+    monitor::{self, MonitorConfig, MonitorOutput},
+    nodes::{NodeLayout, NodeSpec},
     paths::Paths,
-    process::ZebradCommand,
+    process::{Spawner, ZebradCommand},
     registry::RegistryConfig,
-    resources::{self, ResourceSampler},
+    resources::{FinalReadings, HubHandle},
+    rpc::RpcClient,
     supervisor::{self, Listener, SupervisorConfig, SupervisorHandle},
 };
 
@@ -27,14 +34,71 @@ pub struct NodeActors {
     pub supervisor: SupervisorHandle,
     /// The latest RPC poll, `None` while zebrad is not running.
     pub stats: watch::Receiver<Option<NodeStats>>,
-    /// The details behind `stats`, from the same poll.
+    /// The details behind `stats`, from the same polls.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// Zeal's RPC calls to the node are failing: from the first failure,
+    /// until the tip answers again.
+    pub rpc_error: watch::Receiver<Option<RpcProblem>>,
+    /// The RPC client the monitor made for the current run, `None` while
+    /// zebrad is not running: the node's other callers use its clones.
+    pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// Every request Zeal sent to the node since this runtime started, over
+    /// RPC and to its metrics page.
+    pub requests: Arc<AtomicU64>,
     /// The latest read of zebrad's Prometheus metrics page, `None` while
     /// zebrad is not running or the page stopped answering.
     pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
-    /// The newest sample of the node's process tree, `None` while it has no
-    /// run or on a platform that is not measured yet.
+    /// The newest sample of the node's process tree from the hub, `None`
+    /// while it has no run or on a platform that is not measured yet.
     pub resources: watch::Receiver<Option<NodeResources>>,
+    /// The last sample of the node's newest run whose sample the hub
+    /// withdrew (`ended`, [`HubHandle::track`]).
+    pub ended: watch::Receiver<Option<NodeResources>>,
+}
+
+/// Logs what [`config::recover`] found for `node`'s files: the rollback,
+/// which is the only place that says where the interrupted edit went, or why
+/// the files could not be checked. About no node when `node` is `None`.
+fn log_recovery(node: Option<&NodeId>, recovered: Result<Option<Recovered>, ConfigError>) {
+    let node = node.map(tracing::field::display);
+    match recovered {
+        Ok(Some(recovered)) => tracing::warn!(node, "{recovered}"),
+        Ok(None) => {}
+        Err(err) => tracing::error!(
+            node,
+            %err,
+            "could not check for an interrupted configuration change"
+        ),
+    }
+}
+
+/// What [`recover_launcher_node`] found, for [`LauncherRecovery::log`].
+#[derive(Debug)]
+#[must_use = "log it with `log` once the node list is read"]
+pub struct LauncherRecovery(Result<Option<Recovered>, ConfigError>);
+
+/// Rolls back an interrupted configuration change in the launcher's own node
+/// files ([`Paths::launcher_node`]), as [`prepare_files`] does for each node,
+/// but before the settings are read: migrating a single-node launcher's
+/// settings reads the P2P port from that `zebrad.toml`. The rollback clears
+/// its marker, so [`prepare_files`] finds nothing to log for that node later:
+/// log the result with [`LauncherRecovery::log`] once the node list is read.
+pub fn recover_launcher_node(paths: &Paths) -> LauncherRecovery {
+    LauncherRecovery(config::recover(&paths.launcher_node()))
+}
+
+impl LauncherRecovery {
+    /// Logs the result about the node of `nodes` in the launcher's own files
+    /// ([`NodeLayout::Launcher`]), so it reaches that node's log as the
+    /// rollback of any other node does, or about no node when none is there
+    /// (the list could not be read).
+    pub fn log(self, nodes: &[NodeSpec]) {
+        let node = nodes
+            .iter()
+            .find(|spec| spec.layout == NodeLayout::Launcher)
+            .map(|spec| &spec.id);
+        log_recovery(node, self.0);
+    }
 }
 
 /// Rolls back an interrupted configuration change of `spec`'s node, then
@@ -42,15 +106,7 @@ pub struct NodeActors {
 /// to date. What fails is logged.
 pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
     let files = spec.paths(paths);
-    match config::recover(&files) {
-        Ok(Some(recovered)) => tracing::warn!(node = %spec.id, "{recovered}"),
-        Ok(None) => {}
-        Err(err) => tracing::error!(
-            node = %spec.id,
-            %err,
-            "could not check for an interrupted configuration change"
-        ),
-    }
+    log_recovery(Some(&spec.id), config::recover(&files));
     // A broken zebrad.toml is not fatal: zebrad reports it, and the user can
     // fix it in the editor.
     if let Err(err) = files
@@ -62,52 +118,79 @@ pub fn prepare_files(paths: &Paths, spec: &NodeSpec) {
     }
 }
 
-/// Starts the actors of `spec`'s node as `config` says: its supervisor, which
-/// runs the zebrad in `config`, checks `listeners` before every start and
-/// kills zebrad when a stop takes longer than the node's stop grace, its RPC
-/// monitor, its metrics poller and its resource sampler, which reads the
-/// process tree of each of the supervisor's runs. Fails only when the
-/// supervisor cannot start.
+/// Starts the actors of the node whose spec `spec` follows, as `config` says:
+/// its supervisor, which runs the zebrad in `config` from `spawner`'s thread,
+/// checks `listeners` before every start and kills zebrad when a stop takes
+/// longer than the node's stop grace, its RPC monitor and its metrics poller,
+/// which count their requests on one counter for the node; and tracks the
+/// node on `hub`, which reads the process tree of each of the supervisor's
+/// runs. The node is registered on the hub before its supervisor exists, so
+/// the supervisor asks the hub for each run's final reading. Fails only when
+/// the supervisor cannot start.
 ///
-/// The actors run in the node's span, so what they log goes to this node's
-/// log only, not to every node's.
+/// The actors log in the node's span, so what they log goes to this node's
+/// log, not only to the launcher's. Each of them, and the hub, builds that span
+/// from `spec` when the node's id changed, so its lines name the node's id
+/// as it is then: the first run renames the first node and keeps its runtime.
 pub fn spawn(
     config: &RegistryConfig,
-    spec: &NodeSpec,
+    hub: &HubHandle,
+    spawner: &Spawner,
+    spec: watch::Receiver<NodeSpec>,
     listeners: watch::Receiver<Vec<Listener>>,
 ) -> io::Result<NodeActors> {
-    let span = tracing::info_span!("node", node = %spec.id);
-    let _entered = span.enter();
-    let node = spec.paths(&config.paths);
-    let zebrad = config.zebrad_for(&spec.program)?;
+    let current = spec.borrow().clone();
+    // What is logged before this returns is about the node as it is now.
+    let _entered = log_span::node_span(&current.id).entered();
+    let log_span = LogSpan::Node(spec.clone());
+    let node = current.paths(&config.paths);
+    let zebrad = config.zebrad_for(&current.program)?;
     let command = ZebradCommand::new(zebrad, node.zebrad_config());
     let mut supervisor_config = SupervisorConfig::new(command);
-    supervisor_config.stop_grace = Duration::from_secs(spec.stop_grace_secs);
+    supervisor_config.stop_grace = Duration::from_secs(current.stop_grace_secs);
     supervisor_config.pidfile = Some(node.pidfile());
     supervisor_config.log_file = Some(RotatingLogConfig::new(node.zebrad_log()));
     supervisor_config.listeners = listeners;
+    supervisor_config.log_span = log_span.clone();
+    let (finals, final_requests) = FinalReadings::channel();
+    supervisor_config.final_readings = Some(finals);
+    supervisor_config.spawner = Some(spawner.clone());
     if let Some(customize) = &config.customize {
-        customize(spec, &mut supervisor_config);
+        customize(&current, &mut supervisor_config);
     }
     let supervisor = supervisor::spawn(supervisor_config)?;
 
-    let MonitorOutput { stats, details } = Monitor::spawn(
+    let requests = Arc::new(AtomicU64::new(0));
+    let MonitorOutput {
+        stats,
+        details,
+        rpc_error,
+        rpc,
+    } = monitor::spawn(
         supervisor.watch_status(),
-        node.rpc_cookie_file(),
-        config.monitor_interval,
+        MonitorConfig {
+            requests: Arc::clone(&requests),
+            span: log_span.clone(),
+            ..MonitorConfig::new(node.rpc_cookie_file(), config.monitor_cadence)
+        },
     );
-    let metrics = MetricsPoller::spawn_with(supervisor.watch_status(), config.metrics_interval);
-    let resources = ResourceSampler::spawn_with(
-        supervisor.watch_probe(),
-        config.resource_interval,
-        resources::platform_reader(),
+    let metrics = poller::spawn(
+        supervisor.watch_status(),
+        config.metrics_interval,
+        log_span,
+        Arc::clone(&requests),
     );
+    let (resources, ended) = hub.track(spec, supervisor.watch_probe(), Some(final_requests));
     Ok(NodeActors {
         supervisor,
         stats,
         details,
+        rpc_error,
+        rpc,
+        requests,
         metrics,
         resources,
+        ended,
     })
 }
 
@@ -119,10 +202,10 @@ mod tests {
         sync::Arc,
     };
 
-    use launcher_types::{LogLevel, Network, Phase, Status};
+    use launcher_types::{LogLevel, Network, NodeId, Phase, Status};
     use tokio::sync::mpsc;
     use tracing::{
-        Event, Subscriber,
+        Event, Level, Subscriber,
         field::{Field, Visit},
         span,
     };
@@ -133,7 +216,11 @@ mod tests {
     };
 
     use super::*;
-    use crate::monitor::MonitorConfig;
+    use crate::{
+        log_span::testing::{capture, received},
+        monitor::Cadence,
+        resources,
+    };
 
     /// An event: its message and the node of the span it is in, if any.
     #[derive(Debug)]
@@ -218,9 +305,11 @@ mod tests {
     }
 
     /// With several nodes, a warning that is not in its node's span goes to
-    /// every node's log, and none of these warnings names the node.
+    /// every node's log, and none of these warnings names the node. The
+    /// span names the node's id as it is when they log: the first run renames
+    /// the first node and keeps its runtime (bugs-deferred row 22).
     #[tokio::test]
-    async fn the_supervisor_and_its_log_writer_log_in_the_node_span() {
+    async fn the_supervisor_and_its_log_writer_log_in_the_span_of_the_nodes_id_now() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = Paths::under(dir.path().join("app"));
         let mut config = RegistryConfig::new(paths, dir.path().join("no-zebrad"));
@@ -246,12 +335,18 @@ mod tests {
         let _default =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
         let (_listeners, listeners) = watch::channel(Vec::new());
-        let actors = spawn(&config, &spec, listeners).expect("spawn");
+        let hub = resources::spawn_hub(Arc::clone(&config.reader), config.resource_interval, None);
+        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("a spawner");
+        let (spec_tx, spec_rx) = watch::channel(spec.clone());
+        let actors = spawn(&config, &hub, &spawner, spec_rx, listeners).expect("spawn");
+        spec_tx.send_replace(NodeSpec {
+            id: NodeId::new("zebrad-testnet").expect("a valid id"),
+            ..spec
+        });
         let _ = actors.supervisor.start().await;
         actors.supervisor.note(LogLevel::Info, "test", "one");
         actors.supervisor.note(LogLevel::Info, "test", "two");
 
-        let id = spec.id.to_string();
         for seen in wait_for(
             &mut events,
             &[
@@ -261,7 +356,7 @@ mod tests {
         )
         .await
         {
-            assert_eq!(seen.node.as_deref(), Some(id.as_str()), "{seen:?}");
+            assert_eq!(seen.node.as_deref(), Some("zebrad-testnet"), "{seen:?}");
         }
     }
 
@@ -282,12 +377,13 @@ mod tests {
         let interval = Duration::from_millis(10);
         let span = tracing::info_span!("node", node = "zebrad-mainnet");
         let _stats = span.in_scope(|| {
-            Monitor::spawn_with(
+            monitor::spawn(
                 status.clone(),
-                MonitorConfig::new(dir.path().join(".cookie"), interval),
+                MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval)),
             )
         });
-        let _metrics = span.in_scope(|| MetricsPoller::spawn_with(status, interval));
+        let _metrics =
+            span.in_scope(|| poller::spawn(status, interval, LogSpan::Current, Arc::default()));
 
         for seen in wait_for(
             &mut events,
@@ -297,5 +393,102 @@ mod tests {
         {
             assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
         }
+    }
+
+    /// Given the node's spec, as [`spawn`] gives it, the RPC monitor and the
+    /// metrics poller log in the span of the node's id as it is when they
+    /// log: the first run renames the first node and keeps its runtime
+    /// (bugs-deferred row 22).
+    #[tokio::test]
+    async fn the_monitor_and_the_metrics_poller_log_under_a_renamed_nodes_new_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let _default =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(NodeOfEvents(tx)));
+        let (_status, status) = watch::channel(Status {
+            phase: Phase::Running,
+            rpc_addr: Some(closed_port()),
+            metrics_addr: Some(closed_port()),
+            ..Status::default()
+        });
+        let first = NodeSpec::first(Network::Mainnet);
+        let (spec_tx, spec) = watch::channel(first.clone());
+        let interval = Duration::from_millis(10);
+        let _stats = monitor::spawn(
+            status.clone(),
+            MonitorConfig {
+                span: LogSpan::Node(spec.clone()),
+                ..MonitorConfig::new(dir.path().join(".cookie"), Cadence::uniform(interval))
+            },
+        );
+        let _metrics = poller::spawn(status, interval, LogSpan::Node(spec), Arc::default());
+        let needles = ["polling zebrad failed", "reading zebrad's metrics failed"];
+        for seen in wait_for(&mut events, &needles).await {
+            assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
+        }
+
+        spec_tx.send_replace(NodeSpec {
+            id: NodeId::new("zebrad-testnet").expect("a valid id"),
+            ..first
+        });
+        // The runtime has one thread, and nothing ran since the last await:
+        // every queued event is from before the rename.
+        while events.try_recv().is_ok() {}
+        for seen in wait_for(&mut events, &needles).await {
+            assert_eq!(seen.node.as_deref(), Some("zebrad-testnet"), "{seen:?}");
+        }
+    }
+
+    /// A configuration change of the node in the launcher's own files that a launcher exit
+    /// interrupted: the edit as `zebrad.toml`, the file before it as the backup, the marker.
+    fn interrupt_an_apply(paths: &Paths) {
+        let files = paths.launcher_node();
+        files.ensure_dirs().expect("dirs");
+        fs::write(files.zebrad_config(), "# the edit\n").expect("write the edit");
+        fs::write(files.zebrad_config_backup(), "# before\n").expect("write the backup");
+        fs::write(files.pending_apply_marker(), b"").expect("write the marker");
+    }
+
+    /// The rollback of the launcher's own files runs before the node list is read, and clears
+    /// the marker the runtime would log it from. Logged once the list is read, it names the
+    /// node in those files, so it reaches that node's log: a line about no node reaches none,
+    /// and this one is all that says where the edit went.
+    #[test]
+    fn the_rollback_of_the_launchers_own_files_names_the_node_in_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        let first = NodeSpec::first(Network::Testnet);
+        let other = NodeSpec {
+            id: NodeId::new("zebrad-mainnet-2").expect("a valid id"),
+            layout: NodeLayout::Folder,
+            ..NodeSpec::first(Network::Mainnet)
+        };
+        let (_guard, mut events) = capture();
+
+        interrupt_an_apply(&paths);
+        let recovered = recover_launcher_node(&paths);
+        let files = paths.launcher_node();
+        assert_eq!(
+            fs::read_to_string(files.zebrad_config()).expect("read"),
+            "# before\n"
+        );
+        assert!(!files.pending_apply_marker().exists());
+        recovered.log(&[other.clone(), first]);
+        let lines = received(&mut events, "restored the previous zebrad.toml");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].level, Level::WARN);
+        assert_eq!(lines[0].node.as_deref(), Some("zebrad-testnet"));
+        let abandoned = files.zebrad_config_abandoned();
+        assert!(
+            lines[0].message.contains(&abandoned.display().to_string()),
+            "{lines:?}"
+        );
+
+        // No node in the launcher's own files: the line is about none.
+        interrupt_an_apply(&paths);
+        recover_launcher_node(&paths).log(&[other]);
+        let lines = received(&mut events, "restored the previous zebrad.toml");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].node, None);
     }
 }

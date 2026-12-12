@@ -25,14 +25,23 @@ trunk serve        # http://localhost:1420, rebuilds and reloads on save
 Outside Tauri there is no `window.__TAURI__`, so `api.rs` routes every command to `mock.rs`, a fake
 backend that makes every page demoable. Its node-scoped API is the backend's (`mock/nodes.rs`):
 every node command and event carries a node's id, and the mock's zebrad below is the first node.
+Like the backend, the mock sends a status change at once and the other values (statistics,
+details, metrics, resources, log counts, the computer's) in a tick every 5 s, so they show up to
+5 s after they change; every node counts the lines it logs as the supervisor does, from 0 again
+at each start, and keeps its newest 2,000 lines whether or not the page streams them, which a
+subscription replays from its `since` and `log_history` reads; the page streams one node's log at a time, a new
+subscription or `unsubscribe_logs` ending the last; a run's last sample goes in the tick that brings the run's end, as `ended`. Unlike the backend, it ignores `set_ui_visible`: its ticks go on while the page is
+hidden.
 
 - zebrad "starts" on load (Starting, then Running) and Start / Stop / Restart change the phase
   after short delays;
 - the Logs page receives batches of real zebrad 7.0.0 lines (from
   `crates/launcher-core/tests/fixtures`), and now and then a `Launcher` line "7 lines dropped"
-  stands in for skipped lines, as the Tauri bridge sends when the UI falls behind; the page shows
-  it as the "… N lines dropped" marker;
-- node stats tick while Running, with an end-of-support date 41 days away so the EOS banner
+  stands in for skipped lines, as the Tauri bridge sends when the UI falls behind; those lines
+  were never logged, so `log_history` cannot fill them, and the page shows the "… N lines
+  dropped" marker;
+- node stats tick while Running, with zebrad's own warning, which the Node card shows as
+  "zebrad reports: …", and an end-of-support date 41 days away so the EOS banner
   shows; `?eos=soon` moves it to 10 days (the banner then offers "Check for updates"), and
   `?eos=halt` makes zebrad halt at its end of support (Failed, with the halt banner);
 - Configure: a config containing `bogus` is "rejected" and rolled back with zebrad's real error
@@ -41,6 +50,10 @@ every node command and event carries a node's id, and the mock's zebrad below is
   see a rollback followed by a failed reload). "Reset to managed defaults…" works once the node is
   stopped and replaces the text with the launcher's minimal file for the network and data folder in
   the settings. `?configfail` makes the first read of the config fail, as for an unreadable file; Reset stays available then;
+- open `http://localhost:1420/?rpcfail` to see Zeal fail to read zebrad's RPC cookie: no
+  statistics come, the status strip shows the RPC error with its count of failed calls, and
+  the verdict reads "Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC not
+  answering" after a minute;
 - open `http://localhost:1420/?stale` to simulate a zebrad left behind by an earlier launcher run:
   the stale-process banner shows, Start fails, and "Stop it and start" clears it;
 - open `http://localhost:1420/?firstrun` for the first-run wizard: zebrad stays stopped until
@@ -97,10 +110,14 @@ every node command and event carries a node's id, and the mock's zebrad below is
   panic 30 s into the first run, as the backend's can: the samples stop while zebrad keeps
   running, and the card says it is not measured until zebrad's next run, which Restart
   starts. The card's three charts (CPU, memory and disk I/O, beside the computer's CPU and
-  memory in use) follow the range control; `?backfill` starts zebrad's run 45 minutes before
-  the page loaded and hands the page its resource samples and the computer's of the 40
-  minutes before the load at once, so the charts have history from the start. The
-  computer's samples list the volumes of the nodes' data folders: `/` with the launcher's
+  memory in use), the Blocks behind and Peers charts and the tiles' sparklines draw the
+  stored history `get_series` gives, over the range control: every 10 s the mock stores a row
+  of every node and of the computer from its samples and statistics, as the backend's
+  Recorder does (the last 6 h, which All reads at one row per 10 minutes), and the Dashboard
+  asks for them at once and every 30 s. `?backfill` starts zebrad's run 45 minutes before the
+  page loaded and hands the page its resource samples and the computer's of the 40 minutes
+  before the load at once, stored as rows too, so the resource charts have history from the
+  start. The computer's samples list the volumes of the nodes' data folders: `/` with the launcher's
   data folder has 212.4 GB free, which the Disk tile and the card's last line show. Three
   flags put the dashboard's verdict into its resource rules: `?lowdisk` leaves 1.4 GB free on
   the main node's volume ("Disk almost full", with the Disk tile in the warning tone), and
@@ -146,15 +163,16 @@ every node command and event carries a node's id, and the mock's zebrad below is
   started (0.2 cores, 2.4 GiB); a zebrad the dialog adds uses what the mock's zebrad does at
   the tip. With `?herd` the computer has 16 CPUs and 32 GiB, and its figures count every
   node. The real backend has the same API and rules; there every node is a zebrad for now.
-- the herd's agreement (docs/HERD.md): with several nodes, the overview starts with one
-  sentence about the network shown ("Your 3 Mainnet nodes agree on block 3,551,204", or who is
-  behind, stuck or on another chain, with the fork's height), each counted node's card says
-  where it stands ("In the herd: agrees"), the network's tab in the sidebar has a check, a
-  warning mark or a cross for a problem, with the sentence in its tooltip, and a node's sidebar
-  item has its state in its title. The mock runs launcher-herd's real engine every 5 s over
-  its nodes' tips, answering the engine's `getblockhash` probes from a scripted chain
-  (`src/mock/agreement.rs`). With `?herd` alone the Testnet nodes agree and the Mainnet nodes
-  are still catching up.
+- the herd's agreement (docs/HERD.md): with two or more running nodes with a vote on the
+  network shown, the overview starts with one sentence about it ("Your 3 Mainnet nodes agree
+  on block 3,551,204", or who is behind, stuck or on another chain, with the fork's height),
+  each counted node's card says where it stands ("In the herd: agrees"), the network's tab in
+  the sidebar has a check, a warning mark or a cross for a problem, with the sentence in its
+  tooltip, and a node's sidebar item has its state in its title. With fewer, a second node
+  that is stopped included, the herd is off and none of these show. The mock runs
+  launcher-herd's real engine every 5 s over its nodes' tips, answering the engine's
+  `getblockhash` probes from a scripted chain (`src/mock/agreement.rs`). With `?herd` alone
+  the Testnet nodes agree and the Mainnet nodes are still catching up.
   `?herd&agree` adds Zebra · Mainnet 2, puts the mock's zebrad and Zakura · Mainnet at the tip
   (it implies `?attip`), and the three agree; ten minutes of rounds run before the first view,
   so each scenario shows its state at once. `&agree=` picks a scenario:
@@ -268,10 +286,10 @@ to the CSP when it serves the bundled assets.
 | --- | --- |
 | `src/main.rs` | Entry point: mounts the app in the browser; the native build only prints a hint |
 | `src/tauri.rs` | `#[wasm_bindgen]` externs to `window.__TAURI__`, JSON-compatible (de)serialization |
-| `src/api.rs` | One typed function per backend command or event, Tauri or mock; the node commands and events carry the node's id |
-| `src/mock.rs`, `src/mock/` | The fake backend for `trunk serve`; its values go through the same JSON round trip as Tauri payloads. `nodes.rs` is the node-scoped API and the node list's rules, `herd.rs` the light simulation of every node but the first, and `resources.rs` the resource samples, pure and tested natively |
-| `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions, the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, and the first-run wizard |
-| `src/node_state.rs` | One node's state: what the backend reports about it and the histories and log analysis the UI keeps for it |
+| `src/api.rs` | One typed function per backend command or event, Tauri or mock; the node commands and events carry the node's id, and the `tick` event (`on_tick`), every 5 s, each changed node's statistics, details, metrics and resources under its id, and the computer's resources |
+| `src/mock.rs`, `src/mock/` | The fake backend for `trunk serve`; its values go through the same JSON round trip as Tauri payloads. `nodes.rs` is the node-scoped API, the node list's rules and the ticks (every 5 s, and at once on `set_ui_visible`: what changed, like the backend's), `herd.rs` the light simulation of every node but the first, and `resources.rs` the resource samples and the rows `get_series` reads, pure and tested natively |
+| `src/app.rs` | Shared state (`AppState`: the node list from `list_nodes` and the `nodes` event, matched by id, the selected node and `open_docs(DocsSection)`), backend subscriptions (each tick's node values go to the node with their id, dropped before the list arrives), `set_ui_visible` from `visibilitychange`, once the list is in and for each new node, `shown` from `visibilitychange` and Zeal's own `window_shown`, the log subscription of the one node whose Dashboard or Logs page is shown while the page is (`log_target`, `LogStreams`), with a gap marker's lines asked of `log_history`, the 1 Hz clock (`now`, still while the page is hidden, and shown again until the tick it asks for lands), the shell with `Tab::Docs`: header, the tab bar for one node or the sidebar for several, the pages and the first-run wizard. Only the page on screen is mounted (Overview, Dashboard, Logs, Grafana with its frame, Docs), except the pages that hold an unsaved draft, Configure, Node settings and Settings, which stay mounted and are hidden instead (`Tab::stays_mounted`); a page's late answers land after it went (the node's state outlives it), and a command's failure then goes to the banner. A node that leaves the list takes its state with it (`NodeState::dispose`), once the list, the selection and the tab no longer name it |
+| `src/node_state.rs` | One node's state: what the backend reports about it and the histories and log analysis the UI keeps for it. A tick's values and the first status read go through it: the read is not applied over a `status` event that came meanwhile. It keeps its log and analysis while another node is shown, and its next subscription's replay adds to them, counting no line twice. It keeps its last details once they go (`last_details`) for the Dashboard's Chain card, and where the Dashboard's asks for its peer list stand (`peer_ask`: one out, the last one failed): the page is mounted only while it is shown, and the node outlives it. Its log badge counts the warnings and errors of the backend's counts since its Logs page was looked at, whatever run logged them (the counts' total of every run, which a new run carries on), streamed or not. Its signals live under a reactive owner of its own, a root that no view's cleanup reaches wherever the node was made, and so do its config effect and its status read (`NodeState::within`): the shell disposes of them all when the node leaves the list (`NodeState::dispose`); a status read still out then stops, and a log batch or a gap's lines that land later are dropped |
 | `src/node_summary.rs` | A node's state in a few words, for the sidebar and the overview. Pure, tested natively |
 | `src/herd_view.rs` | The herd as the window shows it: the overview's sentence, a node's state on its card, the network tab's mark and the words a sidebar item's title gains, from the `herd` event's `HerdView`. Pure, tested natively |
 | `src/mock/agreement.rs` | The mock's herd: launcher-herd's engine every 5 s per network over the mock's nodes, with the `agree=` scenarios' scripted chain |
@@ -279,16 +297,21 @@ to the CSP when it serves the bundled assets.
 | `src/clock.rs` | The current time from JavaScript's `Date` (`SystemTime::now()` panics on wasm) |
 | `src/clipboard.rs` | Copying text to the system clipboard |
 | `src/format.rs` | Display helpers: numbers, durations, relative times, exit classes. Pure, tested natively |
-| `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers, level and text filters. Pure, tested natively |
+| `src/log_view.rs` | The Logs page's data model: a capped, de-duplicated buffer in `seq` order, dropped-line markers and where `log_history` starts to fill them (`gap_start`), level and text filters. Pure, tested natively |
 | `src/insights.rs`, `src/insights/fields.rs` | Log analysis: sync stage, problems, startup milestones and activity counts folded from the log stream; tolerant readers for the fields of a zebrad line. Pure, tested natively |
-| `src/stats_history.rs` | The `NodeStats` samples since the launcher opened, for the dashboard's charts and rates. Pure, tested natively |
-| `src/resource_history.rs` | The samples of the node's process tree since the launcher opened, for the Resources card's one-minute rates, sparklines and last-run line. Pure, tested natively |
+| `src/series.rs` | The Dashboard's series of the stored history (`get_series`): what it asks for every 30 s and from where, the points it keeps of the range's span, and the charts, sparklines and changes over a range built from them, in memos built again only when an answer brings new points. Pure, tested natively |
+| `src/stats_history.rs` | The `NodeStats` samples since the launcher opened (4 h), for the dashboard's rates, its tile deltas over up to 4 h, the Mempool sparkline and the verdict. Pure, tested natively |
+| `src/metrics_history.rs` | The metrics snapshots since the launcher opened, each reduced to `KEPT_FAMILIES` (4 h of the backend's 30 s reads), for the dashboard's derived series and the gauges it shows. Pure, tested natively |
+| `src/resource_history.rs` | The newest 15 minutes of samples of the node's process tree (180, counted, so a stopped node keeps its last run's), for the Resources card's one-minute rates, process table and last-run line, and the resource rules. Pure, tested natively |
+| `src/machine_history.rs` | The computer's samples (4 h), for the Resources card's CPU busy over the last minute and the episodes of the disk and memory rules, carried past the samples it lets go. Pure, tested natively |
 | `src/charts.rs`, `src/charts/line_chart.rs`, `src/charts/widgets.rs` | Inline SVG line charts (crosshair, keyboard navigation, table view), stat tiles with sparklines, the sync meter and the range control; the geometry is pure and tested natively |
 | `src/grafana_url.rs` | Builds the URL the Grafana tab embeds from the saved Grafana URL, the picked dashboard, time range, refresh and theme. Pure, tested natively |
 | `src/config_form.rs`, `src/config_form/schema.rs` | zebrad's configuration as a form: the schema of every key the bundled zebrad accepts, values read from `zebrad.toml` with `toml_edit`, validation, and edits written back into the same document. Pure, tested natively; a test pins the schema to the `zebrad generate` fixture |
 | `src/config_view.rs` | Helpers for the Configure page's file pane: changed lines, where a key is written, how far to scroll. Pure, tested natively |
 | `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
 | `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs` with several nodes, `settings.rs`) and the first-run wizard (`first_run.rs`) |
+
+Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back, and every sample kept was taken before it by a time not known: the statistics, metrics and computer histories start again from it, so no rate, delta or episode spans the step. The resource history, whose rates measure the run's own clock, drops only the samples dated after it.
 
 The crate also compiles natively so `cargo clippy --workspace --all-targets` and
 `cargo test --workspace` cover it; the native binary only prints a hint. Check the wasm build with

@@ -32,7 +32,9 @@ tracing = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
-nix = { workspace = true, features = ["signal", "process", "fs", "feature"] }
+# "resource": getrusage(RUSAGE_CHILDREN), so Zeal's own row leaves out its reaped nodes' I/O.
+# "time": the thread's CPU clock, so fake-zebrad's spins use the CPU time they are asked for.
+nix = { workspace = true, features = ["signal", "process", "fs", "feature", "resource", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already in the tree through tokio; used for `proc_pidpath`.

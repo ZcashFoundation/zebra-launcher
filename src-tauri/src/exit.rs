@@ -3,8 +3,9 @@
 //! On [`RunEvent::ExitRequested`] the exit is prevented, an update install
 //! that is replacing the launcher's files is waited for (and none begins any
 //! more), every node's supervisor is shut down side by side (graceful stop,
-//! then kill after that node's grace period) with an overall cap, and the app
-//! exits again with the requested code. The second request
+//! then kill after that node's grace period) with an overall cap, the history
+//! recorder writes and syncs its files, and the app exits again with the
+//! requested code. The second request
 //! passes through because the guard records that the shutdown finished.
 //! [`RunEvent::Exit`] is the last resort when the event loop ends before
 //! that (on macOS, Cmd+Q and the Dock's Quit always do): it blocks the main
@@ -19,7 +20,9 @@
 //! Closing the main window hides it instead when `close_to_tray` is on and
 //! the tray icon exists, so the nodes keep running; without a tray (Linux
 //! without libappindicator) closing the window quits as above. The tray's
-//! Show item, a second launch and the macOS dock icon show it again. A
+//! Show item, a second launch and the macOS dock icon show it again. Each
+//! hide and show is also noted for the ticks and the herd events
+//! ([`crate::window_shown`]), which wait while the window is hidden. A
 //! second launch or a dock click while Zeal is quitting asks for a restart
 //! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped.
 
@@ -27,6 +30,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 
 use launcher_core::{
     exit::{Ending, OnExitRequest, OnLoopEnd, OnRestart, Relaunch},
+    recorder,
     updates::UpdaterHandle,
 };
 use tauri::{AppHandle, Manager, RunEvent, Runtime, WindowEvent};
@@ -103,10 +107,13 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
                 && state.settings.current().close_to_tray;
             if hide && let Some(window) = app.get_webview_window(&label) {
                 api.prevent_close();
-                if let Err(err) = window.hide() {
-                    tracing::warn!(%err, "could not hide the window");
+                match window.hide() {
+                    Ok(()) => {
+                        crate::window_shown(app, false);
+                        tracing::info!("window hidden to the tray; the nodes keep running");
+                    }
+                    Err(err) => tracing::warn!(%err, "could not hide the window"),
                 }
-                tracing::info!("window hidden to the tray; the nodes keep running");
             }
         }
         #[cfg(target_os = "macos")]
@@ -180,7 +187,10 @@ fn updater<R: Runtime>(app: &AppHandle<R>) -> Option<UpdaterHandle> {
 
 /// Waits for an update install under way, up to `install_cap`, and keeps any
 /// other from beginning, then stops every node and its supervisor, giving up
-/// after the nodes' cap.
+/// after the nodes' cap, then has the history recorder take its last rows and
+/// write and sync its files ([`recorder::RecorderHandle::flush`], at most
+/// [`recorder::FLUSH_WAIT`]). When this runs twice (the end of the event loop
+/// waits for the exit flow's), the second flush finds the first done.
 ///
 /// The nodes' cap is the longest of the supervisors' (they stop side by
 /// side): each grace is fixed at launch, while the settings may have changed
@@ -204,5 +214,12 @@ async fn shutdown(state: &AppState, updater: Option<&UpdaterHandle>, install_cap
             cap_secs = cap.as_secs(),
             "the nodes did not stop in time; exiting anyway"
         ),
+    }
+    // After the nodes, so their runs' ends are in the history.
+    if !state.recorder.flush().await {
+        tracing::warn!(
+            wait_secs = recorder::FLUSH_WAIT.as_secs(),
+            "the history recorder did not write its files in time; up to 5 minutes of history may be lost"
+        );
     }
 }

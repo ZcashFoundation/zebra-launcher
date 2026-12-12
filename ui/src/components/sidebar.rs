@@ -228,7 +228,7 @@ fn NodeItem(node: NodeState) -> impl IntoView {
             state.tab.set(Tab::Dashboard);
         }
     };
-    let unseen = move || node.insights.with(|insights| insights.unseen_problems());
+    let unseen = move || node.unseen_problems();
     // The name with the state and any new problems: what the folded rail, which shows only
     // the dot, offers as the item's name and tooltip.
     let described = move || {
@@ -244,10 +244,12 @@ fn NodeItem(node: NodeState) -> impl IntoView {
         if let Some(part) = herd_view::title_part(state.herd_of(network).as_ref(), &id) {
             text.push_str(&format!(" · {part}"));
         }
+        // The warnings and errors since its Logs page was looked at
+        // ([`NodeState::unseen_problems`]).
         match unseen() {
             0 => {}
-            1 => text.push_str(" · 1 new problem in the log"),
-            count => text.push_str(&format!(" · {count} new problems in the log")),
+            1 => text.push_str(" · 1 warning or error since you looked"),
+            count => text.push_str(&format!(" · {count} warnings or errors since you looked")),
         }
         text
     };

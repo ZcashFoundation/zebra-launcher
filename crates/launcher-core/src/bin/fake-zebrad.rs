@@ -39,18 +39,19 @@
 //! also shuts down when stdin reaches EOF, mirroring the flag proposed for
 //! zebrad.
 //!
-//! These give the process tree something for the resource sampler to measure,
+//! These give the process tree something for the ResourceHub to measure,
 //! right after `Starting zebrad`:
 //!
 //! | variable | effect |
 //! |---|---|
-//! | `FAKE_ZEBRAD_BURN_MS=1500` | one thread spins for that long |
+//! | `FAKE_ZEBRAD_BURN_MS=1500` | one thread spins until it has used that much CPU time |
 //! | `FAKE_ZEBRAD_ALLOC_MB=128` | allocates that much, touches every page, and holds it until exit |
 //! | `FAKE_ZEBRAD_WRITE_MB=32` | writes that much to a file next to the `-c` config, then `sync_all`, then removes the file |
-//! | `FAKE_ZEBRAD_CHILD=busy` | starts a `fake-zebrad child` that spins 500 ms and lives 10 s, and waits for it |
+//! | `FAKE_ZEBRAD_CHILD=busy` | starts a `fake-zebrad child` that spins 500 ms of CPU time and lives 10 s, and waits for it |
 //! | `FAKE_ZEBRAD_CHILD=session` | the same child, which calls `setsid()` first, like Zebend's services |
-//! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms and exits, waited for at once |
-//! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms and exits; the fake reaps it 15 s later |
+//! | `FAKE_ZEBRAD_CHILD=short` | 300 ms later, a child that spins 100 ms of CPU time and exits, waited for at once |
+//! | `FAKE_ZEBRAD_CHILD=late` | a child that spins 500 ms of CPU time and exits; the fake reaps it 15 s later |
+//! | `FAKE_ZEBRAD_EXIT_AFTER_MS=300` | exits 0 that long after `Starting zebrad`, once the burn and the write are done |
 //!
 //! The children's stdio is null, so they never hold the supervisor's pipes.
 //!
@@ -62,14 +63,28 @@
 //! without the matching Basic credentials. It answers `getblockchaininfo`,
 //! `getinfo`, `getmempoolinfo`, `getpeerinfo` and `getdeprecationinfo` with
 //! canned values in zebrad's shapes (see [`canned`]: supply and value pools,
-//! network upgrades, eight peers with user agents and ping times),
+//! network upgrades, eight peers with user agents and ping times, and an end
+//! of support dated from its tip as zebrad dates it, see [`end_of_service`]),
 //! `getblockhash` with a hash derived from the height up to its tip
 //! (`fake/chain.rs`) and zebrad's `-8` above it,
-//! `fakegetcallcounts` with the number of calls per method so far, and
+//! `fakegetcallcounts` with what the fake counted so far (below), and
 //! `-32601` to anything else.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
 //! calls fail with the JSON-RPC error code in
 //! `FAKE_ZEBRAD_DEPRECATION_ERROR_CODE` (default `-32000`).
+//! `FAKE_ZEBRAD_NO_TIP_ANSWERS=N` makes the fake answer as zebrad 7.0.0 does
+//! before its state has a block, until its tip comes with its `N + 1`th
+//! `getblockchaininfo`: that gives height 0, the genesis hash and an
+//! estimated height of 0, and `getdeprecationinfo` dates the end of support
+//! from the highest checkpoint (see [`end_of_service`]).
+//! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
+//! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
+//! warning reports `no errors`.
+//! `FAKE_ZEBRAD_SLOW_METHOD=<method>:<ms>` makes every call of that method
+//! wait that long before its answer (the connection is closed after 10 s),
+//! and `FAKE_ZEBRAD_FAIL_METHOD=<method>` makes every call of it fail with
+//! the JSON-RPC error `-32000`; several methods are separated by commas. Such
+//! a call is counted as it arrives.
 //!
 //! When the config sets `metrics.endpoint_addr`, the fake binds a metrics
 //! listener there too (port 0 picks a free port; the bound address is printed
@@ -78,6 +93,16 @@
 //! key it only prints the line, with zebrad's default address. When the
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
+//!
+//! `fakegetcallcounts` answers an object with one count per key, since the
+//! start; its own calls are not counted:
+//!
+//! | key | counts |
+//! |---|---|
+//! | `getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`, `getdeprecationinfo`, `getblockhash` | the calls of that method |
+//! | `metrics` | `GET /metrics` requests on the metrics endpoint |
+//! | `unauthorized` | requests refused for a wrong or missing cookie, answered `401` or closed |
+//! | `unknown` | calls of any other method, answered `-32601` |
 //!
 //! When the config sets `rpc.lightwalletd_listen_addr`, the fake binds it as
 //! zebrad's light wallet endpoint, prints the `Opened lightwalletd gRPC
@@ -325,8 +350,14 @@ async fn run(
         &format!("Opened metrics endpoint at {metrics_addr}"),
     );
     log("INFO", None, "zebrad::commands::start", "Starting zebrad");
-    // Held until the fake exits.
-    let _memory = start_resource_modes(config.as_deref());
+    let started = Instant::now();
+    // The memory is held until the fake exits.
+    let Load {
+        memory: _memory,
+        burn,
+    } = start_resource_modes(config.as_deref());
+    let exit_after = env_millis("FAKE_ZEBRAD_EXIT_AFTER_MS", 0);
+    let exit_at = (!exit_after.is_zero()).then(|| started + exit_after);
     log(
         "INFO",
         None,
@@ -462,6 +493,23 @@ async fn run(
 
     let mut height: u64 = 1_000;
     loop {
+        let left = exit_at.map(|at| at.saturating_duration_since(Instant::now()));
+        if let Some(left) = left.filter(|&left| left < heartbeat) {
+            if sleep_unless_shutdown(left, &mut shutdown, &mode).await {
+                return shutdown_exit_code(&mode);
+            }
+            // `FAKE_ZEBRAD_EXIT_AFTER_MS`: done, once the burn is.
+            if let Some(burn) = burn {
+                let _ = burn.join();
+            }
+            log(
+                "INFO",
+                None,
+                "zebrad::commands::start",
+                "exiting: FAKE_ZEBRAD_EXIT_AFTER_MS has passed",
+            );
+            return ExitCode::SUCCESS;
+        }
         if sleep_unless_shutdown(heartbeat, &mut shutdown, &mode).await {
             return shutdown_exit_code(&mode);
         }
@@ -485,14 +533,20 @@ async fn run(
     }
 }
 
+/// What [`start_resource_modes`] started.
+struct Load {
+    /// The allocated memory, which the caller holds.
+    memory: Vec<u8>,
+    /// The thread that spins, if any.
+    burn: Option<std::thread::JoinHandle<()>>,
+}
+
 /// Starts what `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_ALLOC_MB`,
-/// `FAKE_ZEBRAD_WRITE_MB` and `FAKE_ZEBRAD_CHILD` ask for, and returns the
-/// allocated memory, which the caller holds.
-fn start_resource_modes(config: Option<&Path>) -> Vec<u8> {
+/// `FAKE_ZEBRAD_WRITE_MB` and `FAKE_ZEBRAD_CHILD` ask for. The write is done
+/// when it returns.
+fn start_resource_modes(config: Option<&Path>) -> Load {
     let burn = env_millis("FAKE_ZEBRAD_BURN_MS", 0);
-    if !burn.is_zero() {
-        std::thread::spawn(move || spin_for(burn));
-    }
+    let burn = (!burn.is_zero()).then(|| std::thread::spawn(move || spin_for(burn)));
     let bytes = usize::try_from(env_u64("FAKE_ZEBRAD_ALLOC_MB", 0)).unwrap_or(0) * 1024 * 1024;
     let mut memory = vec![0u8; bytes];
     // One write per page makes every page resident.
@@ -515,16 +569,80 @@ fn start_resource_modes(config: Option<&Path>) -> Vec<u8> {
     if let Ok(child) = std::env::var("FAKE_ZEBRAD_CHILD") {
         spawn_child(&child);
     }
-    memory
+    Load { memory, burn }
 }
 
-/// Keeps one CPU busy for `duration`.
+/// Keeps one CPU busy until this thread has used `duration` of CPU time, so a loaded computer
+/// makes the spin last longer, never use less. Where the thread's CPU time cannot be read it
+/// spins for `duration` of wall time. It stops after 10 times `duration` of wall time all the
+/// same, so a starved spin still ends.
 fn spin_for(duration: Duration) {
-    let end = Instant::now() + duration;
+    let started = Instant::now();
+    let cap = duration.saturating_mul(10);
+    let cpu_at_start = thread_cpu_time();
     let mut x = 1u64;
-    while Instant::now() < end {
-        x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+    loop {
+        let wall = started.elapsed();
+        let used = match (cpu_at_start, thread_cpu_time()) {
+            (Some(start), Some(now)) => now.saturating_sub(start),
+            _ => wall,
+        };
+        if used >= duration || wall >= cap {
+            return;
+        }
+        // A few microseconds of work between two reads of the clock.
+        for _ in 0..1_000 {
+            x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+        }
     }
+}
+
+/// The CPU time the calling thread has used.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn thread_cpu_time() -> Option<Duration> {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
+        .ok()
+        .map(Duration::from)
+}
+
+/// The CPU time the calling thread has used: its kernel plus user time.
+#[cfg(windows)]
+fn thread_cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentThread, GetThreadTimes},
+    };
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread and needs no closing,
+    // and the four FILETIMEs are writable for the duration of the call.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    // FILETIME durations are in 100 ns units.
+    let units =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (ok != 0).then(|| {
+        Duration::from_nanos(
+            units(kernel)
+                .saturating_add(units(user))
+                .saturating_mul(100),
+        )
+    })
+}
+
+/// The CPU time the calling thread has used: not read here, so the spin keeps wall time.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
 }
 
 /// Writes `megabytes` MiB to `path`, syncs them to the disk and removes the file: the bytes
@@ -769,6 +887,7 @@ async fn serve_metrics(stream: TcpStream) -> std::io::Result<()> {
         }
     }
     let (status, body) = if is_metrics {
+        METRICS_PAGES.fetch_add(1, Ordering::Relaxed);
         ("200 OK", METRICS_PAGE)
     } else {
         ("404 Not Found", "")
@@ -876,17 +995,19 @@ async fn serve_connection(
 
     let wrong_cookie = expected_auth.is_some() && authorization != expected_auth;
     if wrong_cookie && close_on_wrong_cookie {
+        UNAUTHORIZED.fetch_add(1, Ordering::Relaxed);
         // zebrad 7.0.0 drops the connection without an HTTP answer.
         return Ok(());
     }
     let (status, body) = if content_length > MAX_BODY {
         ("413 Payload Too Large", String::new())
     } else if wrong_cookie {
+        UNAUTHORIZED.fetch_add(1, Ordering::Relaxed);
         ("401 Unauthorized", String::new())
     } else {
         let mut body = vec![0; content_length];
         reader.read_exact(&mut body).await?;
-        ("200 OK", handle_rpc(&body).to_string())
+        ("200 OK", handle_rpc(&body).await.to_string())
     };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -908,18 +1029,31 @@ const METHODS: [&str; 6] = [
 
 /// How often each of [`METHODS`] was called.
 static CALL_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// `GET /metrics` requests on the metrics endpoint.
+static METRICS_PAGES: AtomicU64 = AtomicU64::new(0);
+/// Requests refused for a wrong or missing cookie, by a `401` or by closing the connection.
+static UNAUTHORIZED: AtomicU64 = AtomicU64::new(0);
+/// Calls of a method the fake does not answer.
+static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 
-/// Answers one JSON-RPC request body.
-fn handle_rpc(body: &[u8]) -> Value {
+/// Answers one JSON-RPC request body, as late as `FAKE_ZEBRAD_SLOW_METHOD` says.
+async fn handle_rpc(body: &[u8]) -> Value {
     let Ok(request) = serde_json::from_slice::<Value>(body) else {
         return json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "Parse error" } });
     };
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "fakegetcallcounts" {
+        let others = [
+            ("metrics", &METRICS_PAGES),
+            ("unauthorized", &UNAUTHORIZED),
+            ("unknown", &UNKNOWN),
+        ];
         let counts: serde_json::Map<String, Value> = METHODS
             .iter()
+            .copied()
             .zip(&CALL_COUNTS)
+            .chain(others)
             .map(|(m, c)| (m.to_string(), json!(c.load(Ordering::Relaxed))))
             .collect();
         return json!({ "jsonrpc": "2.0", "id": id, "result": counts });
@@ -927,6 +1061,16 @@ fn handle_rpc(body: &[u8]) -> Value {
     match METHODS.iter().position(|m| *m == method) {
         Some(i) => {
             let previous = CALL_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+            if let Some(delay) = slow_method_delay(method) {
+                tokio::time::sleep(delay).await;
+            }
+            if named_in("FAKE_ZEBRAD_FAIL_METHOD", method) {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32000, "message": "simulated failure" },
+                });
+            }
             if method == "getdeprecationinfo"
                 && previous < env_u64("FAKE_ZEBRAD_DEPRECATION_FAILURES", 0)
             {
@@ -943,14 +1087,36 @@ fn handle_rpc(body: &[u8]) -> Value {
             if method == "getblockhash" {
                 return block_hash_answer(id, request.get("params"));
             }
-            json!({ "jsonrpc": "2.0", "id": id, "result": canned(method) })
+            let result = match canned(method) {
+                info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
+                result => result,
+            };
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
         }
-        None => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": "Method not found" },
-        }),
+        None => {
+            UNKNOWN.fetch_add(1, Ordering::Relaxed);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": "Method not found" },
+            })
+        }
     }
+}
+
+/// How long a call of `method` waits before its answer: the `<ms>` of a
+/// `<method>:<ms>` in `FAKE_ZEBRAD_SLOW_METHOD` that names it.
+fn slow_method_delay(method: &str) -> Option<Duration> {
+    let slow = std::env::var("FAKE_ZEBRAD_SLOW_METHOD").ok()?;
+    slow.split(',').find_map(|entry| {
+        let (name, millis) = entry.trim().split_once(':')?;
+        (name == method).then(|| Duration::from_millis(millis.parse().unwrap_or(0)))
+    })
+}
+
+/// Whether the comma-separated list in the variable `name` names `method`.
+fn named_in(name: &str, method: &str) -> bool {
+    std::env::var(name).is_ok_and(|list| list.split(',').any(|entry| entry.trim() == method))
 }
 
 /// `getblockhash [height]`: the hash of a block up to the tip, and zebrad's
@@ -969,6 +1135,82 @@ fn block_hash_answer(id: Value, params: Option<&Value>) -> Value {
             "error": { "code": -8, "message": "Provided index is greater than the current tip" },
         }),
     }
+}
+
+/// `getinfo`'s `errors` and `errorstimestamp` (unix seconds): the warning in
+/// `FAKE_ZEBRAD_GETINFO_ERRORS`, logged 3 hours ago, or zebrad's `no errors`.
+fn getinfo_errors() -> (String, u64) {
+    const AGE: Duration = Duration::from_secs(3 * 60 * 60);
+    match std::env::var("FAKE_ZEBRAD_GETINFO_ERRORS") {
+        Ok(warning) => {
+            let at = SystemTime::now()
+                .checked_sub(AGE)
+                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |at| at.as_secs());
+            (warning, at)
+        }
+        Err(_) => ("no errors".to_string(), 0),
+    }
+}
+
+/// When the fake was first asked its end of support, in Unix seconds; 0 before then.
+static EOS_ASKED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the fake has its tip: from its `FAKE_ZEBRAD_NO_TIP_ANSWERS + 1`th `getblockchaininfo`
+/// on, that call included (it is counted as it arrives); from the start without the variable.
+fn has_tip() -> bool {
+    let no_tip_answers = env_u64("FAKE_ZEBRAD_NO_TIP_ANSWERS", 0);
+    // The count of `getblockchaininfo`, first in `METHODS`.
+    no_tip_answers == 0 || CALL_COUNTS[0].load(Ordering::Relaxed) > no_tip_answers
+}
+
+/// `getdeprecationinfo`'s `end_of_service`, dated the way zebrad 7.0.0 dates it: from its own
+/// tip ([`chain::TIP`]), the time of the first ask plus the target spacing of the blocks after
+/// the tip up to the end of support, less a day (zebrad's
+/// `END_OF_SERVICE_ESTIMATE_SAFETY_MARGIN`). Later asks give the same date, as zebrad does while
+/// its tip keeps pace with the clock, so a test can compare two answers. Before the fake has
+/// its tip ([`has_tip`]) the date is counted from its highest checkpoint, 2,900,000, as zebrad
+/// counts it before its state has a block.
+fn end_of_service() -> Value {
+    const HEIGHT: u64 = 3_706_000;
+    // 1,043,404 blocks up to 3,543,404 at 75 s, then 162,596 blocks from NU7 at 25 s.
+    const TIP_TO_HEIGHT_SECS: u64 = 1_043_404 * 75 + 162_596 * 25;
+    // From the highest checkpoint: 643,404 blocks at 75 s, then the same 162,596 at 25 s.
+    const CHECKPOINT_TO_HEIGHT_SECS: u64 = 643_404 * 75 + 162_596 * 25;
+    const MARGIN_SECS: u64 = 24 * 60 * 60;
+    let to_height = match has_tip() {
+        true => TIP_TO_HEIGHT_SECS,
+        false => CHECKPOINT_TO_HEIGHT_SECS,
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs());
+    let asked_at = match EOS_ASKED_AT.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed)
+    {
+        Ok(_) => now,
+        Err(first) => first,
+    };
+    json!({
+        "block_height": HEIGHT,
+        "estimated_time": asked_at.saturating_add(to_height).saturating_sub(MARGIN_SECS),
+    })
+}
+
+/// `getblockchaininfo` as zebrad 7.0.0 answers it before its state has a block: height 0 with
+/// the Mainnet genesis hash, and an estimated height of 0, which it can estimate only from a
+/// tip.
+fn without_a_tip(mut info: Value) -> Value {
+    const GENESIS: &str = "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08";
+    for (key, value) in [
+        ("blocks", json!(0)),
+        ("headers", json!(0)),
+        ("estimatedheight", json!(0)),
+        ("verificationprogress", json!(0.0)),
+        ("bestblockhash", json!(GENESIS)),
+    ] {
+        info[key] = value;
+    }
+    info
 }
 
 /// zebrad-shaped responses, trimmed to a plausible subset of fields.
@@ -1008,20 +1250,23 @@ fn canned(method: &str) -> Value {
             },
             "consensus": { "chaintip": "c8e71055", "nextblock": "c8e71055" },
         }),
-        "getinfo" => json!({
-            "version": 7_000_050,
-            "build": format!("v{}", reported_version()),
-            "subversion": format!("/Zebra:{}/", reported_version()),
-            "protocolversion": 170_140,
-            "blocks": 2_500_000,
-            "connections": 8,
-            "difficulty": 1.0,
-            "testnet": false,
-            "paytxfee": 0.0,
-            "relayfee": 0.000001,
-            "errors": "no errors",
-            "errorstimestamp": 0,
-        }),
+        "getinfo" => {
+            let (errors, errors_at) = getinfo_errors();
+            json!({
+                "version": 7_000_050,
+                "build": format!("v{}", reported_version()),
+                "subversion": format!("/Zebra:{}/", reported_version()),
+                "protocolversion": 170_140,
+                "blocks": 2_500_000,
+                "connections": 8,
+                "difficulty": 1.0,
+                "testnet": false,
+                "paytxfee": 0.0,
+                "relayfee": 0.000001,
+                "errors": errors,
+                "errorstimestamp": errors_at,
+            })
+        }
         "getmempoolinfo" => json!({ "size": 42, "bytes": 32_500, "usage": 41_000 }),
         "getpeerinfo" => Value::Array(
             (0..8)
@@ -1045,9 +1290,7 @@ fn canned(method: &str) -> Value {
                 })
                 .collect(),
         ),
-        "getdeprecationinfo" => json!({
-            "end_of_service": { "block_height": 3_706_000, "estimated_time": 1_800_000_000 },
-        }),
+        "getdeprecationinfo" => json!({ "end_of_service": end_of_service() }),
         _ => Value::Null,
     }
 }

@@ -4,7 +4,9 @@
 //! Spawning happens on one long-lived thread, the [`Spawner`]: on Linux the
 //! child's parent-death signal is tied to the thread that forked it, and on
 //! Windows the child is created suspended, put in its own job object, and
-//! resumed, which is simplest done synchronously. The supervisor keeps a
+//! resumed, which is simplest done synchronously. The registry starts one
+//! spawner for all its nodes, so every node's parent-death signal follows the
+//! same thread, which lives as long as the registry. The supervisor keeps a
 //! [`ChildHandle`] to stop the process and moves the `Child` itself into a
 //! task that waits for it.
 //!
@@ -12,13 +14,16 @@
 //! offer the same functions so they can be read side by side.
 
 #[cfg(windows)]
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 use std::{
     ffi::OsString,
     io,
     path::PathBuf,
     process::Stdio,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::{Instant, SystemTime},
 };
 
@@ -325,10 +330,15 @@ struct SpawnRequest {
     reply: oneshot::Sender<io::Result<SpawnedChild>>,
 }
 
-/// Spawns zebrad processes from one dedicated thread.
+/// Spawns zebrad processes from one dedicated thread, which ends when the last clone is
+/// dropped. The registry starts one and gives it to every node's supervisor, so the
+/// parent-death signal of every node follows that thread, which lives as long as the
+/// registry.
 #[derive(Clone, Debug)]
 pub struct Spawner {
     tx: std::sync::mpsc::Sender<SpawnRequest>,
+    /// How many processes the thread spawned.
+    spawned: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for SpawnRequest {
@@ -344,6 +354,8 @@ impl Spawner {
     /// pipes and exit notifications are registered with.
     pub fn new(runtime: Handle) -> io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<SpawnRequest>();
+        let spawned = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&spawned);
         std::thread::Builder::new()
             .name("zebrad-spawner".into())
             .spawn(move || {
@@ -351,10 +363,20 @@ impl Spawner {
                 // Ends when the last Spawner is dropped.
                 while let Ok(request) = rx.recv() {
                     let result = spawn_here(&request.command);
+                    if result.is_ok() {
+                        // Counted before the reply, which orders it before what the caller
+                        // reads next.
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
                     let _ = request.reply.send(result);
                 }
             })?;
-        Ok(Self { tx })
+        Ok(Self { tx, spawned })
+    }
+
+    /// How many processes this spawner's thread has spawned, for every supervisor it serves.
+    pub fn spawned(&self) -> u64 {
+        self.spawned.load(Ordering::Relaxed)
     }
 
     /// Spawns `command` and returns its parts.
@@ -460,6 +482,27 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{Launched, ZebradCommand, is_zebra_env_var, launched_here};
+
+    /// The spawner counts the processes its thread spawned, for every clone, and not a
+    /// spawn that failed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_spawner_counts_the_processes_its_thread_spawned() {
+        let spawner = super::Spawner::new(tokio::runtime::Handle::current())
+            .expect("the spawner thread starts");
+        let missing = ZebradCommand::new("/nonexistent/zebrad", "zebrad.toml");
+        assert!(spawner.spawn(missing).await.is_err());
+        assert_eq!(spawner.spawned(), 0, "a spawn that failed is not counted");
+
+        // `true` ignores `-c zebrad.toml start` and exits.
+        let mut spawned = spawner
+            .clone()
+            .spawn(ZebradCommand::new("true", "zebrad.toml"))
+            .await
+            .expect("true spawns");
+        spawned.child.wait().await.expect("true exits");
+        assert_eq!(spawner.spawned(), 1, "a clone spawns on the same thread");
+    }
 
     #[test]
     fn a_launched_pid_is_known_until_its_handle_goes() {

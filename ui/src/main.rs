@@ -29,6 +29,7 @@ mod mock;
 mod node_state;
 mod node_summary;
 mod resource_history;
+mod series;
 mod stats_history;
 mod tauri;
 mod theme;

@@ -7,14 +7,18 @@
 //!        │                    ▼
 //!        │          SettingsHandle::save_nodes (launcher.json)
 //!        ▼
-//!   NodeHandle ──▶ the node's supervisor, RPC monitor, metrics poller,
-//!                  resource sampler and gates
+//!   NodeHandle ──▶ the node's supervisor, RPC monitor (and its client of
+//!                  the run), metrics poller, request counter, gates, and its
+//!                  samples from the ResourceHub
 //! ```
 //!
 //! Each node runs on its own actors, as the single node did: its supervisor
 //! (with its log ring, log file, pid file and restart policy), its RPC
-//! monitor, its metrics poller and its resource sampler, which reads the
-//! process tree of the supervisor's runs, created from the node's spec. The
+//! monitor and its metrics poller, created from the node's spec. One
+//! ResourceHub, shared by every node, reads the process trees of the
+//! supervisors' runs, and one spawner thread spawns every node's zebrad, so
+//! each node's parent-death signal follows that thread, which lives as long as
+//! the registry. The
 //! registry actor only changes the list and saves it; starting, stopping and
 //! the node's files go straight to the node's actors through its
 //! [`NodeHandle`], which callers look up by id in the published list without
@@ -32,8 +36,9 @@ use std::{
 };
 
 use launcher_types::{
-    ConfigDocument, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo, NodeProgram,
-    NodeResources, NodeStats, NodeUpdate, Phase, PortRole, Settings, ZebradChannel,
+    ConfigDocument, LogCounts, MetricsSnapshot, NodeDetails, NodeDraft, NodeId, NodeInfo,
+    NodeProgram, NodeResources, NodeStats, NodeUpdate, PeerInfo, Phase, PortRole, RpcProblem,
+    Settings, ZebradChannel,
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, mpsc, oneshot, watch},
@@ -45,11 +50,14 @@ use crate::{
     config,
     firstrun::{self, SizeCache},
     gates::NodeGates,
-    metrics::poller,
-    monitor,
+    monitor::{self, Cadence},
     nodes::{self, NodeError, NodeLayout, NodeSpec, PeerCache},
     paths::{NodePaths, Paths},
-    pidfile, resources,
+    pidfile,
+    process::Spawner,
+    recorder::{self, RecorderSender, store::SeriesFiles},
+    resources::{self, HubHandle, Reader},
+    rpc::{RpcClient, RpcError},
     runtime::{self, NodeActors},
     settings::SettingsHandle,
     supervisor::{self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError},
@@ -86,12 +94,18 @@ pub struct RegistryConfig {
     resolver: Option<ZebradResolver>,
     /// Applied to every node's supervisor configuration.
     pub customize: Option<Customize>,
-    /// How often each node's RPC is polled.
-    pub monitor_interval: Duration,
+    /// How often each node's RPC monitor polls each of its tiers.
+    pub monitor_cadence: Cadence,
     /// How often each node's metrics page is read.
     pub metrics_interval: Duration,
-    /// How often each node's process tree is read while it has a run.
+    /// How often the hub [`spawn`] starts reads the nodes' process trees.
     pub resource_interval: Duration,
+    /// What the hub [`spawn`] starts reads the trees with: this platform's reader
+    /// ([`resources::platform_reader`]), or a test's.
+    pub reader: Arc<dyn Reader>,
+    /// The history Recorder's sender ([`crate::recorder::channel`]), which the hub [`spawn`] starts
+    /// tells of each node's closed runs and of the memory it reads. `None` records nothing.
+    pub recorder: Option<RecorderSender>,
     /// Whether another program holds a port, for a new node's ports.
     pub port_in_use: PortProbe,
     /// The sizes measured this session, so a deleted state reports what it held.
@@ -103,20 +117,23 @@ pub struct RegistryConfig {
 }
 
 impl RegistryConfig {
-    /// The single-stable-path configuration: zebrad's polling intervals, the
-    /// resource samplers' [`resources::INTERVAL`], a port counts as in use
-    /// when binding it fails ([`port_in_use`]), and folders are resolved with
-    /// [`firstrun::resolve`] within [`FOLDER_READ_LIMIT`]. Use
-    /// [`Self::with_resolver`] to run beta or nightly nodes.
+    /// The single-stable-path configuration: zebrad's polling intervals, a
+    /// hub of its own that reads this platform's trees every
+    /// [`resources::INTERVAL`], a port counts as in use when binding it fails
+    /// ([`port_in_use`]), and folders are resolved with [`firstrun::resolve`]
+    /// within [`FOLDER_READ_LIMIT`]. Use [`Self::with_resolver`] to run beta
+    /// or nightly nodes.
     pub fn new(paths: Paths, zebrad: impl Into<PathBuf>) -> Self {
         Self {
             paths,
             zebrad: zebrad.into(),
             resolver: None,
             customize: None,
-            monitor_interval: monitor::DEFAULT_INTERVAL,
-            metrics_interval: poller::DEFAULT_INTERVAL,
+            monitor_cadence: Cadence::default(),
+            metrics_interval: launcher_types::metrics::METRICS_INTERVAL,
             resource_interval: resources::INTERVAL,
+            reader: resources::platform_reader(),
+            recorder: None,
             port_in_use: Arc::new(port_in_use),
             sizes: Arc::new(SizeCache::default()),
             resolve_links: Arc::new(firstrun::resolve),
@@ -219,7 +236,7 @@ fn eos_of(sources: &[watch::Receiver<Option<NodeStats>>]) -> EosStats {
     if sources.is_empty() {
         EosStats::NoMainnetNode
     } else {
-        EosStats::Mainnet(earliest_eos(sources))
+        EosStats::Mainnet(earliest_eos(sources).map(Box::new))
     }
 }
 
@@ -259,18 +276,34 @@ pub struct NodeHandle {
     pub supervisor: supervisor::SupervisorHandle,
     /// The latest RPC poll, `None` while the node is not running.
     pub stats: watch::Receiver<Option<NodeStats>>,
-    /// The details behind [`NodeHandle::stats`], from the same poll.
+    /// The details behind [`NodeHandle::stats`], from the same polls.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// Zeal's RPC calls to the node are failing: set by the first failure,
+    /// before the first statistics too, and cleared by the next answer of the
+    /// tip. `None` while they succeed or the node is not running.
+    pub rpc_error: watch::Receiver<Option<RpcProblem>>,
+    /// The RPC client the monitor made for the node's current run, `None`
+    /// while it is not running. Its clones share its cookie, its connections
+    /// and [`NodeHandle::requests`].
+    pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// Every request Zeal sent to the node, over RPC and to its metrics page,
+    /// since the node's runtime started: kept across its runs.
+    pub requests: Arc<AtomicU64>,
     /// The latest read of the node's metrics page.
     pub metrics: watch::Receiver<Option<MetricsSnapshot>>,
     /// The newest sample of the node's process tree, `None` while it has no
     /// run or on a platform without a resource reader.
     pub resources: watch::Receiver<Option<NodeResources>>,
+    /// The last sample of the node's newest run whose sample was withdrawn:
+    /// on Linux its final reading, which `resources` turns into `None`
+    /// milliseconds later (`ended`, [`resources::HubHandle::track`]).
+    pub ended: watch::Receiver<Option<NodeResources>>,
+    /// How many WARN, ERROR and stderr lines the node's current run logged, and WARN and ERROR
+    /// lines all its runs logged, from its supervisor
+    /// ([`supervisor::SupervisorHandle::watch_log_counts`]).
+    pub log_counts: watch::Receiver<LogCounts>,
     /// Keeps the node's starts, data changes and config writes apart.
     pub gates: NodeGates,
-    /// Bumped by every log subscription to the node; an older forwarder
-    /// stops when it changes, so a reloaded UI leaves none behind.
-    pub log_generation: Arc<AtomicU64>,
 }
 
 /// Why a node did not start.
@@ -346,6 +379,14 @@ impl NodeHandle {
     pub fn will_run(&self) -> bool {
         let phase = self.supervisor.status().phase;
         phase.is_active() || (phase == Phase::Stopping && self.gates.start_in_flight())
+    }
+
+    /// The node's peers, asked of zebrad now through the run's shared client
+    /// ([`NodeHandle::rpc`]), which counts the call on [`NodeHandle::requests`];
+    /// `None` while the node is not running ([`monitor::peers`]). Nothing polls
+    /// them: the UI asks while it shows the node's peer table.
+    pub async fn peers(&self) -> Result<Option<Vec<PeerInfo>>, RpcError> {
+        monitor::peers(&self.supervisor.watch_status(), &self.rpc).await
     }
 
     /// Stops the node, then starts it again, under the same rules as
@@ -441,6 +482,47 @@ pub struct RegistryHandle {
     nodes: watch::Receiver<Arc<Vec<NodeHandle>>>,
     summaries: watch::Receiver<Vec<NodeSummary>>,
     links: LinkCheck,
+    hub: HubHandle,
+    spawner: Spawner,
+    /// The sizes measured this session ([`RegistryConfig::sizes`]).
+    sizes: Arc<SizeCache>,
+    /// The history Recorder's sender ([`RegistryConfig::recorder`]).
+    recorder: Option<RecorderSender>,
+    /// Bumped by every log subscription, to any node, and when the window shows no node's
+    /// log ([`RegistryHandle::new_log_subscription`]); a watch, so a replaced forwarder hears
+    /// of it at once ([`LogTurn::replaced`]).
+    log_generation: Arc<watch::Sender<u64>>,
+}
+
+/// One log subscription's place among the window's: the newest is the only one that sends
+/// ([`RegistryHandle::new_log_subscription`]).
+#[derive(Clone, Debug)]
+pub struct LogTurn {
+    generation: watch::Receiver<u64>,
+    mine: u64,
+}
+
+impl LogTurn {
+    /// Whether no newer subscription replaced this one and the window still shows its node's
+    /// log.
+    pub fn is_current(&self) -> bool {
+        *self.generation.borrow() == self.mine
+    }
+
+    /// Returns once the turn is no longer current, at once if it is not now: a forwarder that
+    /// waits for it ends as it is replaced, with no line to send too. A turn still current when
+    /// every [`RegistryHandle`] is gone stays so, and this never returns.
+    pub async fn replaced(mut self) {
+        let mine = self.mine;
+        if self
+            .generation
+            .wait_for(|generation| *generation != mine)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 /// The check that a data folder the user chose is no other node's with links
@@ -502,7 +584,9 @@ impl LinkCheck {
 }
 
 /// Starts a runtime for every node in `settings` and the registry actor.
-/// Must be called inside a Tokio runtime.
+/// Must be called inside a Tokio runtime. Every node is tracked on a hub
+/// started here ([`RegistryHandle::hub`]), and spawns its zebrad from the one spawner
+/// thread started here ([`RegistryHandle::spawner`]).
 ///
 /// Before a node's runtime starts, a configuration change that a launcher
 /// exit interrupted is rolled back ([`config::recover`]) and the managed keys
@@ -514,8 +598,16 @@ impl LinkCheck {
 pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<RegistryHandle> {
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let (events_tx, events_rx) = mpsc::channel(64);
+    let hub = resources::spawn_hub(
+        Arc::clone(&config.reader),
+        config.resource_interval,
+        config.recorder.clone(),
+    );
+    let spawner = Spawner::new(tokio::runtime::Handle::current())?;
     let mut actor = Actor {
         config,
+        hub,
+        spawner,
         settings,
         nodes: Vec::new(),
         adding: Vec::new(),
@@ -541,6 +633,11 @@ pub fn spawn(config: RegistryConfig, settings: SettingsHandle) -> io::Result<Reg
         nodes: actor.nodes_tx.subscribe(),
         summaries: actor.summaries_tx.subscribe(),
         links: LinkCheck::new(&actor.config),
+        hub: actor.hub.clone(),
+        spawner: actor.spawner.clone(),
+        sizes: actor.config.sizes.clone(),
+        recorder: actor.config.recorder.clone(),
+        log_generation: Arc::new(watch::Sender::new(0)),
     };
     tokio::spawn(actor.run());
     Ok(handle)
@@ -606,6 +703,42 @@ impl RegistryHandle {
     /// the list.
     pub fn watch_summaries(&self) -> watch::Receiver<Vec<NodeSummary>> {
         self.summaries.clone()
+    }
+
+    /// The ResourceHub that samples the nodes' process trees.
+    pub fn hub(&self) -> &HubHandle {
+        &self.hub
+    }
+
+    /// The thread that spawns every node's zebrad.
+    pub fn spawner(&self) -> &Spawner {
+        &self.spawner
+    }
+
+    /// Starts the window's next log subscription, to any node, and ends the one before: the
+    /// window streams the log of the one node it shows (DESIGN-M3-M6 §2.4). The forwarder of
+    /// the subscription ends as soon as the turn is not current ([`LogTurn::replaced`]), and
+    /// asks it before each send, so a node switched away from leaves no stream behind, quiet or
+    /// not, nor does a reloaded UI, whose first call (`unsubscribe_logs` when it shows no
+    /// node's log) ends the earlier page's.
+    pub fn new_log_subscription(&self) -> LogTurn {
+        let mut mine = 0;
+        // One modification, so no other subscription can take the same turn.
+        self.log_generation.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+            mine = *generation;
+        });
+        // A subscription made since then replaced this one already: the turn is not current.
+        LogTurn {
+            generation: self.log_generation.subscribe(),
+            mine,
+        }
+    }
+
+    /// Ends the window's log subscription without starting another: it shows no node's log.
+    pub fn end_log_subscription(&self) {
+        self.log_generation
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// The folder each node's chain database is in, in the list's order,
@@ -789,6 +922,51 @@ impl RegistryHandle {
         .await
     }
 
+    /// Deletes the node's chain state with [`firstrun::delete_node_data`]'s
+    /// rules (its config, logs and RPC cookie stay), then has the history
+    /// Recorder forget the node's history ([`forget_history`]), and returns
+    /// the bytes freed. Only while the node is stopped. A history that cannot
+    /// be deleted fails the call, after the chain state went. A deletion that
+    /// fails once it moved the state aside (the rest of it waits in the
+    /// trash) forgets the history all the same, then fails
+    /// ([`forget_if_moved_aside`]).
+    ///
+    /// The state is not walked just to count it: the bytes come from a size
+    /// measured earlier this session ([`RegistryConfig::sizes`]), and are 0
+    /// when none was, which the UI should show as "unknown".
+    pub async fn delete_data(&self, id: &NodeId) -> Result<u64, NodeError> {
+        let handle = self.node(id)?;
+        let _data = handle
+            .gates
+            .data_change_permit()
+            .map_err(NodeError::Failed)?;
+        let roots = handle.data_roots();
+        let state = handle.state_dir();
+        let dir = state.clone();
+        let sizes = self.sizes.clone();
+        let deleted = blocking(move || {
+            let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+            firstrun::delete_node_data(&dir, &roots, &sizes)
+        })
+        .await;
+        let freed = match deleted {
+            Ok(freed) => freed,
+            Err(err) => {
+                forget_if_moved_aside(&state, self.recorder.as_ref(), &handle.paths).await;
+                return Err(NodeError::Failed(err.to_string()));
+            }
+        };
+        forget_history(self.recorder.as_ref(), &handle.paths)
+            .await
+            .map_err(|(path, err)| {
+                NodeError::Failed(format!(
+                    "the chain state was deleted, but its history in {} could not be: {err}",
+                    path.display()
+                ))
+            })?;
+        Ok(freed)
+    }
+
     /// Stops every node that is not stopped, side by side, and remembers the
     /// ones that were running, for [`Self::take_stopped_for_update`]. Each
     /// stop waits for its node's exit (a kill after its grace period).
@@ -947,13 +1125,16 @@ impl RegistryHandle {
         rx
     }
 
-    /// Adds a launcher line to the log of `node`, or of every node: what the
-    /// launcher did or decided. Never waits ([`supervisor::SupervisorHandle::note_at`]).
+    /// Adds a launcher line to the log of `node`: what the launcher did or
+    /// decided about it. A line about no node goes to no node's log, ring or
+    /// file: it is about Zeal, and the launcher log has it. Never waits
+    /// ([`supervisor::SupervisorHandle::note_at`]).
     pub fn note(&self, node: Option<&NodeId>, note: Note) {
-        for handle in self.nodes.borrow().iter() {
-            if node.is_none_or(|id| &handle.id == id) {
-                handle.supervisor.note_at(note.clone());
-            }
+        let Some(node) = node else {
+            return;
+        };
+        if let Some(handle) = self.nodes.borrow().iter().find(|handle| &handle.id == node) {
+            handle.supervisor.note_at(note);
         }
     }
 
@@ -989,6 +1170,10 @@ async fn stop_each(nodes: Vec<NodeHandle>) -> Result<(), NodeError> {
 
 struct Actor {
     config: RegistryConfig,
+    /// Samples every node's process tree.
+    hub: HubHandle,
+    /// Spawns every node's zebrad.
+    spawner: Spawner,
     settings: SettingsHandle,
     nodes: Vec<Runtime>,
     /// Nodes planned by an add that waits for its check of the data folder
@@ -1026,18 +1211,30 @@ impl Actor {
         }
     }
 
-    /// The runtime for `spec`: its supervisor, monitor, poller, sampler and
-    /// gates.
+    /// The runtime for `spec`: its spec watch, its supervisor (on the shared
+    /// spawner), monitor and poller, its track on the hub, and its gates.
     fn new_runtime(&mut self, spec: NodeSpec) -> io::Result<Runtime> {
         let paths = spec.paths(&self.config.paths);
         let (listeners_tx, listeners_rx) = watch::channel(listeners(&spec));
+        // Made first: the hub names the node from it, so a rename reaches its lines.
+        let (spec_tx, spec_rx) = watch::channel(spec.clone());
         let NodeActors {
             supervisor,
             stats,
             details,
+            rpc_error,
+            rpc,
+            requests,
             metrics,
             resources,
-        } = runtime::spawn(&self.config, &spec, listeners_rx)?;
+            ended,
+        } = runtime::spawn(
+            &self.config,
+            &self.hub,
+            &self.spawner,
+            spec_rx.clone(),
+            listeners_rx,
+        )?;
         // Phase changes reach the summaries through the actor.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();
@@ -1053,7 +1250,6 @@ impl Actor {
                 }
             }
         });
-        let (spec_tx, spec_rx) = watch::channel(spec.clone());
         let serial = self.next_serial;
         self.next_serial += 1;
         Ok(Runtime {
@@ -1063,13 +1259,17 @@ impl Actor {
                 spec: spec_rx,
                 launcher: self.config.paths.clone(),
                 gates: NodeGates::new(supervisor.watch_status()),
+                log_counts: supervisor.watch_log_counts(),
                 paths,
                 supervisor,
                 stats,
                 details,
+                rpc_error,
+                rpc,
+                requests,
                 metrics,
                 resources,
-                log_generation: Arc::new(AtomicU64::new(0)),
+                ended,
             },
             spec: spec_tx,
             listeners: listeners_tx,
@@ -1306,8 +1506,8 @@ impl Actor {
         let mut next = specs;
         next.push(spec);
         if let Err(err) = self.save(next).await {
-            // The node's log file is closed by its writer thread a moment after
-            // the supervisor has ended, and Windows (or a virus scan of the new
+            // The supervisor closes the node's log file before it answers,
+            // unless the disk stalls, and Windows (or a virus scan of the new
             // files) keeps a folder with an open file: `remove_folder` retries
             // meanwhile.
             let _ = runtime.handle.supervisor.shutdown().await;
@@ -1390,7 +1590,8 @@ impl Actor {
             runtime.handle.id = next.id.clone();
             runtime.handle.serial = self.next_serial;
             self.next_serial += 1;
-            tracing::info!(from = %current.id, to = %next.id, "the first node takes its network's id");
+            // About the node, under the id its log is found by now.
+            tracing::info!(node = %next.id, from = %current.id, "the first node takes its network's id");
         }
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, "changed a node");
@@ -1596,17 +1797,25 @@ impl Actor {
         }
         self.publish();
         let sizes = self.config.sizes.clone();
+        let recorder = self.config.recorder.clone();
         let nodes_dir = self.config.paths.nodes_dir();
         let events = self.events_tx.clone();
         let span = tracing::info_span!("node", node = %spec.id);
         tokio::spawn(
             async move {
-                // The supervisor closes the node's log file when it ends; only
-                // then can the rest of its own folder go (Windows keeps open
-                // files).
+                // The supervisor closes the node's log file before it answers
+                // the shutdown; only then can the rest of its own folder go
+                // (Windows keeps open files).
                 let _ = runtime.handle.supervisor.shutdown().await;
                 if delete_data {
-                    let result = delete_files(&runtime.handle, &spec, &nodes_dir, &sizes).await;
+                    let result = delete_files(
+                        &runtime.handle,
+                        &spec,
+                        &nodes_dir,
+                        &sizes,
+                        recorder.as_ref(),
+                    )
+                    .await;
                     drop(permits);
                     // The actor frees the folders, then answers.
                     let _ = events
@@ -1670,15 +1879,21 @@ async fn stop_for_removal(node: &NodeHandle) -> Result<(), NodeError> {
 
 /// Deletes the files of `node`, which has left the list: its chain state
 /// with [`firstrun::delete_node_data`]'s rules (only a `state` folder inside
-/// the launcher's data directory or the node's data folder), then, for a
-/// node in a folder of its own under `nodes_dir`, the rest of that folder.
-/// Returns the bytes freed as far as they are known; what could not be
-/// deleted is named in the error, and the rest stays.
+/// the launcher's data directory or the node's data folder), then its stored
+/// history, which the Recorder on `recorder` forgets first so it writes none
+/// of it again, then, for a node in a folder of its own under `nodes_dir`,
+/// the rest of that folder. For the first node, whose data folder is the
+/// launcher's own and stays, the history goes on its own
+/// ([`forget_history`]). Returns the bytes freed as far as they are known;
+/// what could not be deleted is named in the error, and the rest stays. A
+/// deletion of the state that fails once it moved the state aside still
+/// forgets the history ([`forget_if_moved_aside`]).
 async fn delete_files(
     node: &NodeHandle,
     spec: &NodeSpec,
     nodes_dir: &Path,
     sizes: &Arc<SizeCache>,
+    recorder: Option<&RecorderSender>,
 ) -> Result<u64, NodeError> {
     let left_behind = |path: &Path, err: io::Error| {
         tracing::warn!(%err, path = %path.display(), "could not delete a removed node's files");
@@ -1692,32 +1907,114 @@ async fn delete_files(
     let roots = node.data_roots();
     let sizes = sizes.clone();
     let target = state.clone();
-    let freed = blocking(move || {
+    let deleted = blocking(move || {
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         firstrun::delete_node_data(&target, &roots, &sizes)
     })
-    .await
-    .map_err(|err| {
-        // Once the state was moved aside, the rest is in the trash. Until
-        // then (a leftover of an earlier deletion that cannot be removed
-        // stops it before the state is touched) the whole state stays.
-        let trash = firstrun::trash_dir(&state);
-        let left = if std::fs::symlink_metadata(&state).is_err()
-            && std::fs::symlink_metadata(&trash).is_ok()
-        {
-            trash
-        } else {
-            state.clone()
-        };
-        left_behind(&left, err)
-    })?;
+    .await;
+    let freed = match deleted {
+        Ok(freed) => freed,
+        Err(err) => {
+            // Once the state was moved aside, the rest is in the trash. Until
+            // then (a leftover of an earlier deletion that cannot be removed
+            // stops it before the state is touched) the whole state stays.
+            let trash = firstrun::trash_dir(&state);
+            let left = if forget_if_moved_aside(&state, recorder, &node.paths).await
+                && std::fs::symlink_metadata(&trash).is_ok()
+            {
+                trash
+            } else {
+                state.clone()
+            };
+            return Err(left_behind(&left, err));
+        }
+    };
     let folder = node.paths.data_dir();
     if spec.layout == NodeLayout::Folder && folder.starts_with(nodes_dir) {
+        // What the Recorder could not delete goes with the folder.
+        if let Some(recorder) = recorder {
+            recorder::forget(recorder, SeriesFiles::node(&node.paths)).await;
+        }
         remove_folder(folder.to_path_buf())
             .await
             .map_err(|err| left_behind(folder, err))?;
+    } else {
+        forget_history(recorder, &node.paths)
+            .await
+            .map_err(|(path, err)| left_behind(&path, err))?;
     }
     Ok(freed)
+}
+
+/// After a deletion of the chain state `state` failed: whether it had moved
+/// the state aside ([`firstrun::trash_dir`]) first. The chain is gone then,
+/// though the rest of it waits in the trash, and zebrad makes a new one at its
+/// next start, so the node's history is forgotten all the same
+/// ([`forget_history`]), as after a deletion that ended. What of the history
+/// cannot be deleted is logged: the deletion's own error is the one reported.
+async fn forget_if_moved_aside(
+    state: &Path,
+    recorder: Option<&RecorderSender>,
+    paths: &NodePaths,
+) -> bool {
+    let target = state.to_path_buf();
+    let moved = blocking(move || {
+        Ok(matches!(
+            std::fs::symlink_metadata(&target),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        ))
+    })
+    .await
+    // The check panicked: the state may still be there.
+    .unwrap_or(false);
+    if moved && let Err((path, err)) = forget_history(recorder, paths).await {
+        tracing::warn!(
+            %err,
+            path = %path.display(),
+            "the chain state was moved aside to be deleted, but its history could not be deleted"
+        );
+    }
+    moved
+}
+
+/// Has the history Recorder on `recorder` forget a node's history: it deletes
+/// the files ([`recorder::forget`]) and drops the base its rows count from,
+/// so it writes none of the history again, and a node still listed counts
+/// from 0. Without a Recorder, or when it does not answer or cannot delete
+/// them, the files are deleted here ([`remove_history`]), which retries for a
+/// moment. Returns the path that could not be deleted with its error.
+async fn forget_history(
+    recorder: Option<&RecorderSender>,
+    paths: &NodePaths,
+) -> Result<(), (PathBuf, io::Error)> {
+    if let Some(recorder) = recorder {
+        match recorder::forget(recorder, SeriesFiles::node(paths)).await {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(_)) => {}
+            None => tracing::warn!(
+                "the history recorder did not answer; the node's history files are deleted without it"
+            ),
+        }
+    }
+    remove_history(paths).await
+}
+
+/// Deletes a node's stored history ([`NodePaths::history_dir`],
+/// [`NodePaths::node_json`] and [`NodePaths::runs_jsonl`]) when its data
+/// folder stays, as the first node's does: it is the launcher's own data
+/// folder. Otherwise the history would stay there for good, outside any
+/// series the Recorder prunes, and a first node made again later would
+/// count on from the removed one's. Returns the path that could not be
+/// deleted with its error.
+async fn remove_history(paths: &NodePaths) -> Result<(), (PathBuf, io::Error)> {
+    for file in [paths.node_json(), paths.runs_jsonl()] {
+        let target = file.clone();
+        blocking(move || crate::fsutil::remove_if_exists(&target))
+            .await
+            .map_err(|err| (file, err))?;
+    }
+    let dir = paths.history_dir();
+    remove_folder(dir.clone()).await.map_err(|err| (dir, err))
 }
 
 /// Deletes, in a blocking task off the launch, what chain state deletions
@@ -1773,7 +2070,8 @@ fn sweep_trash(paths: &Paths, nodes: &[Runtime]) {
 }
 
 /// Removes a node's own folder, of a removed node or of one whose add failed,
-/// retrying for a moment while its log file is still being closed.
+/// or a removed first node's history folder, retrying for a moment while a
+/// file in it is still being closed.
 async fn remove_folder(folder: PathBuf) -> io::Result<()> {
     let mut attempt = 0;
     loop {
@@ -1844,7 +2142,8 @@ mod tests {
             mempool_transactions: 0,
             chain: "main".into(),
             zebrad_version: version.into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: eos_in_days.map(|days| launcher_types::EosInfo {
                 block_height: 9,
                 estimated_time: now + Duration::from_secs(days * 86_400),

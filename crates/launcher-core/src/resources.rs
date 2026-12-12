@@ -1,9 +1,8 @@
 //! Resource monitoring (docs/RESOURCES.md): what each node's process tree uses, and what the
 //! computer has.
 //!
-//! - [`ResourceSampler`] follows the supervisor's [`TreeProbe`] watch: from the spawn until
-//!   the run is finalized it reads the tree every [`INTERVAL`] and publishes
-//!   `watch<Option<NodeResources>>`; between runs it publishes `None`.
+//! - [`spawn_hub`] starts the ResourceHub (`resources/hub.rs`), one actor that reads every
+//!   node's process tree, and Zeal's own, in one [`Reader::trees`] call every [`INTERVAL`].
 //! - [`MachineSampler`] reads the computer's CPU and memory every [`INTERVAL`], and the volumes
 //!   that hold the nodes' data folders every [`VOLUME_INTERVAL`], and publishes
 //!   `watch<Option<MachineResources>>`.
@@ -12,14 +11,15 @@
 //! by value and returning an owned reading; each actor keeps its own state, and nothing is
 //! shared. The per-OS readers implement [`Reader`] and [`MachineReader`]: the Linux one reads
 //! `/proc`, the macOS one libproc and Mach's host statistics, and the Windows one the node's
-//! job and a few calls per process. On other platforms reading is not supported, and the
-//! samplers publish `None` and stop.
+//! job and a few calls per process. [`Reader::trees`] reads several trees in one call, which
+//! the Linux reader serves from one scan of `/proc`. On other platforms reading is not
+//! supported, and the hub and the machine sampler publish `None` and stop.
 //!
 //! ```text
-//!   watch<Option<TreeProbe>> ──▶ ResourceSampler ──spawn_blocking──▶ Reader::tree
-//!                                     │ Fold
-//!                                     ▼
-//!                            watch<Option<NodeResources>>
+//!   watch<Option<TreeProbe>> per node ──▶ ResourceHub ──spawn_blocking──▶ Reader::trees
+//!                                            │ a Fold per node run
+//!                                            ▼
+//!                            watch<Option<NodeResources>> per node
 //!
 //!   watch<Vec<DataDir>> ──▶ MachineSampler ──spawn_blocking──▶ MachineReader::machine
 //!                                │          ──spawn_blocking──▶ MachineReader::volume
@@ -35,15 +35,12 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use launcher_types::{
-    MachineResources, MemoryPressure, NodeId, NodeResources, Platform, VolumeUsage,
-};
+use launcher_types::{MachineResources, MemoryPressure, NodeId, Platform, VolumeUsage};
 use tokio::{
     sync::watch,
     task::{self, JoinError, JoinSet},
     time::MissedTickBehavior,
 };
-use tracing::Instrument;
 
 use crate::{
     firstrun::{self, Volume},
@@ -51,6 +48,7 @@ use crate::{
 };
 
 mod fold;
+mod hub;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -60,13 +58,15 @@ mod procfs;
 #[cfg(windows)]
 mod windows;
 
-use fold::Fold;
+pub use hub::{DESCRIPTORS_EVERY, FinalReadings, FinalReq, HubHandle, spawn_hub};
 
-/// How often both samplers read: the RPC monitor's cadence.
+/// How often the hub and the machine sampler read: the RPC monitor's cadence.
 pub const INTERVAL: Duration = Duration::from_secs(5);
 
-/// How often the machine sampler reads the volumes that hold the nodes' data folders.
-pub const VOLUME_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the machine sampler reads the volumes that hold the nodes' data folders: free
+/// space moves slowly. The UI mirrors it in `ui/src/machine_history.rs` (`VOLUME_INTERVAL`,
+/// `VOLUME_GAP`).
+pub const VOLUME_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The folder of a node's chain database, in its data folder, whose volume the machine
 /// sampler reads ([`crate::registry::RegistryHandle::watch_data_dirs`]).
@@ -109,10 +109,14 @@ pub struct MemberReading {
     pub peak: Option<u64>,
     /// Windows only: its commit charge (`PrivateUsage`).
     pub committed: Option<u64>,
-    /// Bytes read and written: from storage on Linux, the children it reaped included; from
-    /// storage on macOS; all I/O on Windows.
+    /// Bytes read and written: from storage on Linux, the children it reaped included, and
+    /// written net of cancelled writes; from storage on macOS; all I/O on Windows.
     pub read: Option<u64>,
     pub written: Option<u64>,
+    /// Linux: the bytes of the writes it cancelled, already taken off `written`. The fold keeps
+    /// them, to take the root's, and those of the members the root reaped after its last
+    /// reading, off the gross figure its exit gives ([`ExitIo`]). `None` elsewhere.
+    pub cancelled: Option<u64>,
     /// `None` on Windows.
     pub threads: Option<u32>,
     /// Open files, or handles on Windows.
@@ -141,6 +145,16 @@ pub struct JobTotals {
     pub written: u64,
 }
 
+/// Linux: what a run's root, its reaped children included, read from and wrote to storage
+/// until it exited, from the rusage `waitid` gives for the exited process before it is
+/// reaped. Its `/proc/<pid>/io` is root's to read by then. Both are gross: blocks of 512 bytes,
+/// written with the cancelled writes in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExitIo {
+    pub read: u64,
+    pub written: u64,
+}
+
 /// One reading of a tree, before the fold.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeReading {
@@ -155,12 +169,34 @@ pub struct TreeReading {
     pub job: Option<JobTotals>,
 }
 
+/// One tree to read in a [`Reader::trees`] call.
+#[derive(Clone, Debug)]
+pub struct TreeRequest {
+    /// The run whose tree to read.
+    pub probe: TreeProbe,
+    /// The identities seen as members before, as [`Reader::tree`] takes them.
+    pub sticky: Vec<Identity>,
+    /// Whether to count the open files. The Linux reader lists the `fd` folders only when it
+    /// is set, and its members then carry no count; the other readers count them every time.
+    pub descriptors: bool,
+}
+
 /// Reads a node's process tree.
 pub trait Reader: Send + Sync + 'static {
     /// Reads the tree of `probe`. `sticky` holds the identities seen as members before, the
     /// root's included once it was found. Malformed OS text or an unexpected answer is an
     /// error, never a panic; [`io::ErrorKind::Unsupported`] means this platform has no reader.
     fn tree(&self, probe: &TreeProbe, sticky: &[Identity]) -> io::Result<TreeReading>;
+
+    /// Reads every tree of one tick: one result per request, in the requests' order, each as
+    /// [`Reader::tree`] gives it. This default reads each request with `tree` (macOS, Windows);
+    /// the Linux reader serves them all from one scan of `/proc`.
+    fn trees(&self, requests: &[TreeRequest]) -> Vec<io::Result<TreeReading>> {
+        requests
+            .iter()
+            .map(|request| self.tree(&request.probe, &request.sticky))
+            .collect()
+    }
 }
 
 /// The computer's cumulative CPU time spent busy and idle, in the OS's unit.
@@ -292,171 +328,7 @@ pub fn clean_name(raw: &[u8]) -> String {
         .collect()
 }
 
-/// Starts the sampling of a node's process tree.
-pub struct ResourceSampler;
-
-impl ResourceSampler {
-    /// Samples the probe's tree every [`INTERVAL`] while the probe is `Some`, with this
-    /// platform's reader. Must be called inside a Tokio runtime. The sampler logs inside the
-    /// span that is current here, so a node's sampler started in the node's span logs to that
-    /// node.
-    pub fn spawn(
-        probe: watch::Receiver<Option<TreeProbe>>,
-    ) -> watch::Receiver<Option<NodeResources>> {
-        Self::spawn_with(probe, INTERVAL, platform_reader())
-    }
-
-    /// Like [`ResourceSampler::spawn`], with another interval or reader (tests).
-    pub fn spawn_with(
-        probe: watch::Receiver<Option<TreeProbe>>,
-        interval: Duration,
-        reader: Arc<dyn Reader>,
-    ) -> watch::Receiver<Option<NodeResources>> {
-        let (tx, rx) = watch::channel(None);
-        tokio::spawn(sample_trees(probe, interval, reader, tx).in_current_span());
-        rx
-    }
-}
-
-/// How sampling one run ended.
-enum RunEnd {
-    /// The probe changed: a new run, or none.
-    ProbeChanged,
-    /// The reader panicked: nothing more is read until the next run.
-    Stopped,
-    /// This platform has no reader: nothing more is read at all.
-    Unsupported,
-    /// The probe's sender or every receiver is gone.
-    Closed,
-}
-
-/// The node sampler's task. It ends when the probe's sender (the supervisor) or every
-/// receiver is dropped, or when the platform has no reader.
-async fn sample_trees(
-    mut probe: watch::Receiver<Option<TreeProbe>>,
-    interval: Duration,
-    reader: Arc<dyn Reader>,
-    tx: watch::Sender<Option<NodeResources>>,
-) {
-    let mut logged = Denied::default();
-    loop {
-        let current = probe.borrow_and_update().clone();
-        let Some(current) = current else {
-            tx.send_if_modified(|sample| sample.take().is_some());
-            tokio::select! {
-                changed = probe.changed() => if changed.is_err() { return },
-                () = tx.closed() => return,
-            }
-            continue;
-        };
-        match sample_run(&mut probe, &current, interval, &reader, &tx, &mut logged).await {
-            RunEnd::ProbeChanged => {}
-            RunEnd::Closed => return,
-            RunEnd::Unsupported => {
-                tx.send_if_modified(|sample| sample.take().is_some());
-                return;
-            }
-            RunEnd::Stopped => {
-                tx.send_if_modified(|sample| sample.take().is_some());
-                // Wait for the next run.
-                loop {
-                    tokio::select! {
-                        changed = probe.changed() => if changed.is_err() { return },
-                        () = tx.closed() => return,
-                    }
-                    let run = probe.borrow().as_ref().map(|probe| probe.run);
-                    if run != Some(current.run) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Samples one run until its probe changes: a reading at once, then every `interval`.
-async fn sample_run(
-    probe_rx: &mut watch::Receiver<Option<TreeProbe>>,
-    probe: &TreeProbe,
-    interval: Duration,
-    reader: &Arc<dyn Reader>,
-    tx: &watch::Sender<Option<NodeResources>>,
-    logged: &mut Denied,
-) -> RunEnd {
-    let mut fold = Fold::new(probe, platform());
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut warned = false;
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            changed = probe_rx.changed() => {
-                return if changed.is_err() { RunEnd::Closed } else { RunEnd::ProbeChanged };
-            }
-            () = tx.closed() => return RunEnd::Closed,
-        }
-        let job = {
-            let probe = probe.clone();
-            let sticky = fold.sticky();
-            let reader = Arc::clone(reader);
-            tokio::task::spawn_blocking(move || {
-                let started = Instant::now();
-                let reading = reader.tree(&probe, &sticky);
-                (reading, started.elapsed())
-            })
-        };
-        let joined = job.await;
-        // A read that spans a probe change belongs to a run that is over.
-        match probe_rx.has_changed() {
-            Ok(false) => {}
-            Ok(true) => return RunEnd::ProbeChanged,
-            Err(_) => return RunEnd::Closed,
-        }
-        match joined {
-            Ok((Ok(reading), took)) => {
-                tracing::debug!(
-                    run = probe.run,
-                    members = reading.members.len(),
-                    ms = took.as_secs_f64() * 1000.0,
-                    "read the node's process tree"
-                );
-                log_denied(logged, reading.denied);
-                tx.send_replace(Some(fold.fold(reading)));
-            }
-            Ok((Err(err), _)) if err.kind() == io::ErrorKind::Unsupported => {
-                tracing::debug!(%err, "the node's resources are not read on this platform");
-                return RunEnd::Unsupported;
-            }
-            Ok((Err(err), _)) => {
-                if warned {
-                    tracing::debug!(
-                        %err,
-                        run = probe.run,
-                        "reading the node's process tree failed"
-                    );
-                } else {
-                    warned = true;
-                    tracing::warn!(
-                        %err,
-                        run = probe.run,
-                        "reading the node's process tree failed; trying again every interval"
-                    );
-                }
-            }
-            Err(err) => {
-                // A panic in the reader is a bug; the panic hook has logged it already.
-                tracing::warn!(
-                    %err,
-                    run = probe.run,
-                    "the resource reader failed; the node's resources are not read until its next run"
-                );
-                return RunEnd::Stopped;
-            }
-        }
-    }
-}
-
-/// Logs each field the OS refused, and CPU not read under Rosetta, once per sampler.
+/// Logs each field the OS refused, and CPU not read under Rosetta, once per node.
 fn log_denied(logged: &mut Denied, denied: Denied) {
     if denied.cpu && !logged.cpu {
         logged.cpu = true;
@@ -611,7 +483,7 @@ impl VolumeReads {
                 tracing::debug!(%err, "reading a data folder's volume failed");
             } else {
                 self.warned = true;
-                tracing::warn!(%err, "reading a data folder's volume failed; trying again every 30 s");
+                tracing::warn!(%err, "reading a data folder's volume failed; trying again every minute");
             }
         }
     }
@@ -769,231 +641,12 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(10);
 
-    type Script = dyn Fn(u32, &TreeProbe) -> io::Result<TreeReading> + Send + Sync;
-
-    /// A reader that answers from a script, counting its calls.
-    struct Scripted {
-        calls: AtomicU32,
-        script: Box<Script>,
-    }
-
-    impl Scripted {
-        fn new(
-            script: impl Fn(u32, &TreeProbe) -> io::Result<TreeReading> + Send + Sync + 'static,
-        ) -> Arc<Self> {
-            Arc::new(Scripted {
-                calls: AtomicU32::new(0),
-                script: Box::new(script),
-            })
-        }
-
-        fn calls(&self) -> u32 {
-            self.calls.load(Ordering::SeqCst)
-        }
-    }
-
-    impl Reader for Scripted {
-        fn tree(&self, probe: &TreeProbe, _sticky: &[Identity]) -> io::Result<TreeReading> {
-            let call = self.calls.fetch_add(1, Ordering::SeqCst);
-            (self.script)(call, probe)
-        }
-    }
-
-    fn probe(run: u64, spawned: Instant) -> TreeProbe {
-        TreeProbe {
-            run,
-            pid: 100,
-            spawned_at: SystemTime::now(),
-            spawned,
-            #[cfg(windows)]
-            job: std::sync::Weak::new(),
-        }
-    }
-
-    /// The root alone, `5 × (call + 1)` seconds into the run with 2 cores' worth of CPU. The
-    /// job's totals match it, since the fold takes those on Windows and ignores them elsewhere.
-    fn steady(call: u32, probe: &TreeProbe) -> io::Result<TreeReading> {
-        let secs = 5 * (u64::from(call) + 1);
-        let cpu = 2.0 * secs as f64;
-        Ok(TreeReading {
-            at: SystemTime::now(),
-            mono: probe.spawned + Duration::from_secs(secs),
-            members: vec![MemberReading {
-                id: Identity {
-                    pid: probe.pid,
-                    start: 7,
-                },
-                ppid: 1,
-                name: "zebrad".into(),
-                started_at: probe.spawned_at,
-                cpu_own: cpu,
-                cpu_rollup: 0.0,
-                memory: Some(1 << 30),
-                peak: Some(1 << 30),
-                committed: None,
-                read: Some(0),
-                written: Some(0),
-                threads: Some(68),
-                descriptors: Some(412),
-            }],
-            denied: Denied::default(),
-            job: Some(JobTotals {
-                cpu,
-                read: 0,
-                written: 0,
-            }),
-        })
-    }
-
-    async fn next(rx: &mut watch::Receiver<Option<NodeResources>>) -> Option<NodeResources> {
-        tokio::time::timeout(LIMIT, rx.changed())
-            .await
-            .expect("a sample in time")
-            .expect("the sampler is alive");
-        rx.borrow_and_update().clone()
-    }
-
     #[test]
     fn names_are_one_line_of_plain_text() {
         assert_eq!(clean_name(b"zebrad"), "zebrad");
         assert_eq!(clean_name(b"a\nb\tc"), "a\u{FFFD}b\u{FFFD}c");
         assert_eq!(clean_name(b"cut\xe2\x82"), "cut\u{FFFD}");
         assert_eq!(clean_name("zéro".as_bytes()), "zéro");
-    }
-
-    #[tokio::test]
-    async fn no_probe_means_no_sample_and_no_read() {
-        let (_probe_tx, probe_rx) = watch::channel(None);
-        let reader = Scripted::new(steady);
-        let rx = ResourceSampler::spawn_with(probe_rx, Duration::from_millis(10), reader.clone());
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(*rx.borrow(), None);
-        assert_eq!(reader.calls(), 0);
-    }
-
-    #[tokio::test]
-    async fn samples_come_at_once_then_every_interval() {
-        let spawned = Instant::now();
-        let (probe_tx, probe_rx) = watch::channel(Some(probe(1, spawned)));
-        let reader = Scripted::new(steady);
-        let mut rx =
-            ResourceSampler::spawn_with(probe_rx, Duration::from_millis(40), reader.clone());
-        let first = next(&mut rx).await.expect("a sample");
-        assert_eq!(first.run, 1);
-        assert_eq!(first.cpu_cores, Some(2.0), "since the spawn");
-        assert_eq!(first.members[0].name, "zebrad");
-        let second = next(&mut rx).await.expect("a sample");
-        assert_eq!(second.cpu_cores, Some(2.0), "over the interval");
-        assert!(second.cpu_secs > first.cpu_secs);
-        drop(probe_tx);
-        // Dropping the probe's sender ends the task.
-        tokio::time::timeout(LIMIT, async { while rx.changed().await.is_ok() {} })
-            .await
-            .expect("the sampler ended");
-    }
-
-    #[tokio::test]
-    async fn a_new_run_starts_a_new_fold() {
-        let spawned = Instant::now();
-        let (probe_tx, probe_rx) = watch::channel(Some(probe(1, spawned)));
-        let reader = Scripted::new(steady);
-        let mut rx =
-            ResourceSampler::spawn_with(probe_rx, Duration::from_millis(20), reader.clone());
-        let first = next(&mut rx).await.expect("run 1");
-        next(&mut rx).await.expect("run 1 again");
-        probe_tx.send_replace(None);
-        // The run is over: `None`, then the next run from zero.
-        loop {
-            if next(&mut rx).await.is_none() {
-                break;
-            }
-        }
-        probe_tx.send_replace(Some(probe(2, Instant::now())));
-        let second = loop {
-            if let Some(sample) = next(&mut rx).await {
-                break sample;
-            }
-        };
-        assert_eq!(second.run, 2);
-        assert!(second.cpu_secs <= first.cpu_secs * 20.0);
-        assert_eq!(
-            second.cpu_cores,
-            Some(2.0),
-            "its first rate is the average since the spawn"
-        );
-        assert_eq!(second.peak_memory_bytes, 1 << 30);
-    }
-
-    #[tokio::test]
-    async fn a_slow_reader_does_not_pile_up_reads() {
-        let (_probe_tx, probe_rx) = watch::channel(Some(probe(1, Instant::now())));
-        let reader = Scripted::new(|call, probe| {
-            std::thread::sleep(Duration::from_millis(100));
-            steady(call, probe)
-        });
-        let _rx = ResourceSampler::spawn_with(probe_rx, Duration::from_millis(10), reader.clone());
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        let calls = reader.calls();
-        assert!((2..=6).contains(&calls), "one read at a time: {calls}");
-    }
-
-    #[tokio::test]
-    async fn a_read_that_spans_a_probe_change_is_dropped() {
-        let (probe_tx, probe_rx) = watch::channel(Some(probe(1, Instant::now())));
-        let reader = Scripted::new(|call, probe| {
-            if probe.run == 1 {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            steady(call, probe)
-        });
-        let mut rx = ResourceSampler::spawn_with(probe_rx, Duration::from_millis(20), reader);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        probe_tx.send_replace(Some(probe(2, Instant::now())));
-        let sample = loop {
-            if let Some(sample) = next(&mut rx).await {
-                break sample;
-            }
-        };
-        assert_eq!(
-            sample.run, 2,
-            "run 1's reading finished after its run ended"
-        );
-    }
-
-    #[tokio::test]
-    async fn errors_do_not_end_sampling_and_a_panic_waits_for_the_next_run() {
-        let (probe_tx, probe_rx) = watch::channel(Some(probe(1, Instant::now())));
-        let reader = Scripted::new(|call, probe| match call {
-            0..3 => Err(io::Error::other("malformed /proc text")),
-            3 => steady(call, probe),
-            4 => panic!("a reader bug"),
-            _ => steady(call, probe),
-        });
-        let mut rx =
-            ResourceSampler::spawn_with(probe_rx, Duration::from_millis(10), reader.clone());
-        let sample = next(&mut rx).await.expect("a sample after the errors");
-        assert_eq!(sample.run, 1);
-        // The panic withdraws the sample, and nothing more is read in this run.
-        assert_eq!(next(&mut rx).await, None);
-        let calls = reader.calls();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert_eq!(reader.calls(), calls, "no reads until the next run");
-        probe_tx.send_replace(Some(probe(2, Instant::now())));
-        let sample = next(&mut rx).await.expect("the next run is read");
-        assert_eq!(sample.run, 2);
-    }
-
-    #[tokio::test]
-    async fn an_unsupported_platform_stops_sampling() {
-        let (_probe_tx, probe_rx) = watch::channel(Some(probe(1, Instant::now())));
-        let reader = Scripted::new(|_, _| Err(io::Error::from(io::ErrorKind::Unsupported)));
-        let mut rx =
-            ResourceSampler::spawn_with(probe_rx, Duration::from_millis(10), reader.clone());
-        tokio::time::timeout(LIMIT, async { while rx.changed().await.is_ok() {} })
-            .await
-            .expect("the sampler ended");
-        assert_eq!(*rx.borrow(), None);
-        assert_eq!(reader.calls(), 1);
     }
 
     struct Machine {

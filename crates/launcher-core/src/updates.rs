@@ -33,8 +33,9 @@ use launcher_types::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time::Instant};
+use tracing::Instrument;
 
-use crate::{fsutil, paths::Paths, supervisor::SupervisorHandle};
+use crate::{fsutil, log_span, paths::Paths, supervisor::SupervisorHandle};
 
 mod actor;
 
@@ -160,8 +161,9 @@ pub enum EosStats {
     NoMainnetNode,
     /// The statistics of the running Mainnet zebrad node whose end of
     /// support comes first; `None` while none of them runs, when the last
-    /// estimate seen still holds.
-    Mainnet(Option<NodeStats>),
+    /// estimate seen still holds. Boxed: the statistics are large next to the
+    /// other variant.
+    Mainnet(Option<Box<NodeStats>>),
 }
 
 /// Auto mode downloads a found update in the background.
@@ -770,7 +772,9 @@ pub struct GateNode<N> {
 /// including each program channel's expected zebrad version when RPC stats are
 /// available. The first failure is the result, with the node's id and its
 /// message led by the node's name when there is one, unless the update itself
-/// did not complete. Without a node to check, only the version is.
+/// did not complete. Without a node to check, only the version is. What
+/// it logs about one node (a refused start, the user's stop, the failure)
+/// names that node, so it reaches the node's log.
 /// Returns `None` when there was no marker.
 pub async fn run_health_gate<N: NodeControl>(
     marker: &Path,
@@ -814,14 +818,21 @@ pub async fn run_health_gate<N: NodeControl>(
             name,
         } in nodes
         {
+            // What the gate logs about the node goes to its log: a refused
+            // start (the first run not done, the node's data being changed)
+            // adds no line of its supervisor.
+            let span = log_span::node_span(&id);
             if start && pending.zebrad_was_running {
                 // The gate below reports a failure to reach Running.
                 let node = node.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = node.start().await {
-                        tracing::warn!(%err, "zebrad did not start after the update");
+                tokio::spawn(
+                    async move {
+                        if let Err(err) = node.start().await {
+                            tracing::warn!(%err, "zebrad did not start after the update");
+                        }
                     }
-                });
+                    .instrument(span.clone()),
+                );
             }
             let zebrad = node.watch_stats().map(|stats| (program.channel(), stats));
             let (pending, version, url) = (
@@ -829,26 +840,29 @@ pub async fn run_health_gate<N: NodeControl>(
                 current_version.to_string(),
                 releases_url.to_string(),
             );
-            gates.spawn(async move {
-                health_gate_inner(
-                    &pending,
-                    &version,
-                    node.watch_status(),
-                    zebrad,
-                    timeout,
-                    &url,
-                )
-                .await
-                .map_err(|mut failure| {
-                    if completed {
-                        if let Some(name) = name {
-                            failure.message = format!("{name}: {}", failure.message);
+            gates.spawn(
+                async move {
+                    health_gate_inner(
+                        &pending,
+                        &version,
+                        node.watch_status(),
+                        zebrad,
+                        timeout,
+                        &url,
+                    )
+                    .await
+                    .map_err(|mut failure| {
+                        if completed {
+                            if let Some(name) = name {
+                                failure.message = format!("{name}: {}", failure.message);
+                            }
+                            failure.node = Some(id);
                         }
-                        failure.node = Some(id);
-                    }
-                    failure
-                })
-            });
+                        failure
+                    })
+                }
+                .instrument(span),
+            );
         }
         let mut result = Ok(());
         while let Some(gate) = gates.join_next().await {
@@ -869,9 +883,12 @@ pub async fn run_health_gate<N: NodeControl>(
     }
     match &result {
         Ok(()) => tracing::info!(version = %current_version, "the update came back healthy"),
-        Err(failure) => {
-            tracing::error!(message = %failure.message, "the update did not come back healthy")
-        }
+        // About the node that failed, if one did.
+        Err(failure) => tracing::error!(
+            node = failure.node.as_ref().map(tracing::field::display),
+            message = %failure.message,
+            "the update did not come back healthy"
+        ),
     }
     Some(result)
 }
@@ -883,6 +900,7 @@ mod tests {
     use launcher_types::ExitInfo;
 
     use super::*;
+    use crate::log_span::testing::{Routed, capture, received};
 
     const T: Duration = Duration::from_secs(10);
 
@@ -1099,7 +1117,8 @@ mod tests {
             mempool_transactions: 0,
             chain: "main".into(),
             zebrad_version: version.into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: SystemTime::UNIX_EPOCH,
         }
@@ -1763,6 +1782,107 @@ mod tests {
                 name: None,
             }]
         }
+    }
+
+    /// A node the gate starts that never runs: its start is refused at once, as the start
+    /// permit refuses one while the node's data is being changed, or, with `user_stops`, the
+    /// user stops it 50 ms into the start.
+    #[derive(Clone)]
+    struct UnstartedNode {
+        status: Arc<watch::Sender<Status>>,
+        user_stops: bool,
+    }
+
+    impl NodeControl for UnstartedNode {
+        fn watch_status(&self) -> watch::Receiver<Status> {
+            self.status.subscribe()
+        }
+        fn shutdown_cap(&self) -> Duration {
+            crate::supervisor::shutdown_cap(Duration::from_secs(60))
+        }
+        async fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn start(&self) -> Result<(), String> {
+            if self.user_stops {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.status.send_replace(stopped_by_the_user());
+                return Err("zebrad was stopped while it started".into());
+            }
+            Err("the node data is being changed".into())
+        }
+    }
+
+    /// The nodes of the events in `lines` whose message contains `needle`.
+    fn nodes_of<'a>(lines: &'a [Routed], needle: &str) -> Vec<Option<&'a str>> {
+        lines
+            .iter()
+            .filter(|line| line.message.contains(needle))
+            .map(|line| line.node.as_deref())
+            .collect()
+    }
+
+    /// What the gate logs about a node names it, so it reaches that node's log: a refused
+    /// start adds no line of the node's supervisor, so the gate's warning is all its log says
+    /// of why the node did not come back. The gate's verdicts about the node name it too.
+    #[tokio::test(start_paused = true)]
+    async fn the_health_gate_logs_what_concerns_a_node_in_its_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join(PENDING_UPDATE_MARKER);
+        let id = NodeId::new("zebrad-testnet").expect("a valid id");
+        let nodes = |user_stops: bool| {
+            let gate = GateNode {
+                node: UnstartedNode {
+                    status: Arc::new(watch::channel(Status::default()).0),
+                    user_stops,
+                },
+                id: id.clone(),
+                program: NodeProgram::Bundled,
+                start: true,
+                name: None,
+            };
+            move |_: &PendingUpdate| vec![gate]
+        };
+        let wait = Duration::from_millis(200);
+        let (_guard, mut events) = capture();
+
+        write_marker(&marker, &pending("0.2.0", true)).expect("write");
+        let result = tokio::time::timeout(
+            T,
+            run_health_gate(&marker, "0.2.0", nodes(false), wait, "u"),
+        )
+        .await
+        .expect("in time");
+        assert!(
+            matches!(&result, Some(Err(failure)) if failure.node.as_ref() == Some(&id)),
+            "{result:?}"
+        );
+        let lines = received(&mut events, "");
+        let testnet = [Some("zebrad-testnet")];
+        assert_eq!(
+            nodes_of(&lines, "zebrad did not start after the update"),
+            testnet,
+            "{lines:#?}"
+        );
+        // The failure, whose `message` field the event's text gives way to.
+        assert_eq!(
+            nodes_of(&lines, "did not reach Running with RPC"),
+            testnet,
+            "{lines:#?}"
+        );
+
+        write_marker(&marker, &pending("0.2.0", true)).expect("write");
+        let result =
+            tokio::time::timeout(T, run_health_gate(&marker, "0.2.0", nodes(true), wait, "u"))
+                .await
+                .expect("in time");
+        assert_eq!(result, Some(Ok(())));
+        let lines = received(&mut events, "");
+        assert_eq!(
+            nodes_of(&lines, "zebrad was stopped during the post-update check"),
+            testnet,
+            "{lines:#?}"
+        );
     }
 
     #[tokio::test]

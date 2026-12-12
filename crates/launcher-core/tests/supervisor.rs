@@ -18,14 +18,14 @@ use launcher_core::{
         self, Listener, Note, StartOptions, SupervisorConfig, SupervisorError, SupervisorHandle,
     },
 };
-use launcher_types::{ExitClass, LogEvent, LogLevel, LogStream, Phase, PortRole};
+use launcher_types::{ExitClass, LogCounts, LogEvent, LogLevel, LogStream, Phase, PortRole};
 use tokio::time::timeout;
 
 #[path = "support/helpers.rs"]
 mod support;
 use support::{
     LIMIT, contains, fake_zebrad, fake_zebrad_command, fast_supervisor_config, messages,
-    wait_status, within,
+    wait_status, within, within_limit,
 };
 
 struct Fixture {
@@ -132,9 +132,12 @@ async fn starts_streams_logs_and_stops_cleanly() {
     );
 
     within(handle.shutdown()).await.expect("shutdown");
+    // Read once, without waiting: the shutdown is answered once the last
+    // line, the exit note, is on disk.
     let log = std::fs::read_to_string(fx.config.log_file.as_ref().unwrap().path.clone())
         .unwrap_or_default();
     assert!(log.contains("Starting zebrad"), "log file: {log:?}");
+    assert!(log.contains("zebrad exited"), "log file: {log:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -533,6 +536,167 @@ async fn zebrad_stopping_at_its_configured_height_leaves_the_node_stopped() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// The state letter of `/proc/<pid>/stat`, `None` once the process is gone.
+#[cfg(target_os = "linux")]
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?.1.chars().next()
+}
+
+/// Linux: once zebrad exits, the exit waiter asks the ResourceHub for the run's final reading
+/// while zebrad is a zombie, with the I/O its exit reported, and reaps it once the hub answers.
+/// A hub that never answers holds the exit for at most 2 s. The exit waiter is a task of its
+/// own, which does not inherit the actor's span: it runs in the node's, so its line about the
+/// hub that never answered names the node, as the actor's lines do (bugs-deferred rows 21 and
+/// 22). zebrad exits on the test's SIGTERM, so the hold is measured from a moment before its
+/// 2 s began.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hub_that_never_acks_holds_the_exit_for_at_most_two_seconds() {
+    use launcher_core::{log_span::LogSpan, nodes::NodeSpec, resources::FinalReadings};
+    use launcher_types::Network;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use crate::support::Lines;
+
+    // The runtime has one thread, so this subscriber sees what every task logs.
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let _default = tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines {
+        target: "launcher_core::supervisor",
+        level: tracing::Level::DEBUG,
+        tx,
+    }));
+    // With one dispatcher registered, tracing-core asks only the default of the thread that
+    // first reaches a callsite whether it is interested, and keeps the answer. Another test
+    // reaches the line this test waits for, on a thread without a subscriber, which would leave
+    // it out. With a second dispatcher, idle, it asks every one registered.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let mut fx = fixture("ok");
+    let (finals, mut requests) = FinalReadings::channel();
+    fx.config.final_readings = Some(finals);
+    let (_spec, spec) = tokio::sync::watch::channel(NodeSpec::first(Network::Mainnet));
+    fx.config.log_span = LogSpan::Node(spec);
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    within(handle.start()).await.expect("start");
+    let pid = handle.status().pid.expect("zebrad runs");
+    let run = handle
+        .watch_probe()
+        .borrow()
+        .as_ref()
+        .expect("the run's probe")
+        .run;
+    // zebrad handles SIGTERM only from just after `Starting zebrad`: signal it once it runs.
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    while !contains(&sub.history, "estimated progress to chain tip") {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    // Before the exit, so before the exit waiter's 2 s begin.
+    let signalled = std::time::Instant::now();
+    let zebrad = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    nix::sys::signal::kill(zebrad, nix::sys::signal::Signal::SIGTERM).expect("signal zebrad");
+
+    // Kept and never answered.
+    let request = within(requests.recv()).await.expect("the final request");
+    let asked = std::time::Instant::now();
+    assert_eq!(request.run, run);
+    assert!(request.io.is_some(), "waitid reported the I/O");
+    assert_eq!(proc_state(pid), Some('Z'), "held unreaped");
+    assert_eq!(
+        handle.status().last_exit,
+        None,
+        "the exit waits for the hub"
+    );
+
+    let status = wait_status(&handle, LIMIT, "the exit", |s| s.last_exit.is_some()).await;
+    // A timer never fires early, so the whole 2 s lie between the signal and the exit.
+    let held = signalled.elapsed();
+    assert!(
+        held >= supervisor::FINAL_READING_WAIT,
+        "held {held:?} from the signal"
+    );
+    let held = asked.elapsed();
+    assert!(
+        held < Duration::from_millis(3500),
+        "held {held:?} from the request"
+    );
+    assert_eq!(proc_state(pid), None, "reaped");
+    let exit = status.last_exit.expect("exit recorded");
+    assert_eq!(exit.code, Some(0), "{exit:?}");
+    assert_eq!(exit.class, ExitClass::Clean);
+    assert!(
+        request.ack.is_closed(),
+        "the supervisor stopped waiting for the answer"
+    );
+    // Logged before the reaping.
+    let seen = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|line| line.message.contains("no final reading of the run"))
+        .expect("the exit waiter's line");
+    assert_eq!(seen.node.as_deref(), Some("zebrad-mainnet"), "{seen:?}");
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// Linux: a stop whose grace period ends while the exit waiter holds the exited zebrad for the
+/// hub's final reading is not escalated. zebrad stopped in time, so nothing is killed, the stop
+/// is not forced, and an exit during the stop keeps its class: a crash is not made clean.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_whose_grace_ends_while_zebrad_is_held_is_not_forced() {
+    for (mode, code, class) in [
+        ("ok", 0, ExitClass::Clean),
+        ("crash-on-stop", 3, ExitClass::Crash),
+    ] {
+        let mut fx = fixture(mode);
+        // The graceful path, and a grace period that ends inside the 2 s hold. The hold begins
+        // at the exit, after the stop, so a grace under 2 s ends inside it whenever zebrad
+        // exits within the grace: 1.8 s gives a loaded runner that long to stop it.
+        fx.config.command.shutdown_on_stdin_close = true;
+        let grace = supervisor::FINAL_READING_WAIT - Duration::from_millis(200);
+        fx.config.stop_grace = grace;
+        let (finals, mut requests) = launcher_core::resources::FinalReadings::channel();
+        fx.config.final_readings = Some(finals);
+        let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+        within(handle.start()).await.expect("start");
+
+        let asked = std::time::Instant::now();
+        let stop = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.stop().await }
+        });
+        // Kept and never answered: zebrad is held for 2 s, past the grace period.
+        let request = within(requests.recv()).await.expect("the final request");
+        within(stop).await.expect("the stop task").expect("stop");
+        let took = asked.elapsed();
+        assert!(
+            took >= grace,
+            "{mode}: the stop took {took:?}, so its grace period did not end during the hold"
+        );
+        drop(request);
+
+        let status = handle.status();
+        let exit = status.last_exit.expect("exit recorded");
+        assert_eq!(
+            (exit.code, exit.class),
+            (Some(code), class),
+            "{mode}: {exit:?}"
+        );
+        assert!(exit.requested, "{mode}: {exit:?}");
+        assert_eq!(
+            exit.detail, None,
+            "{mode}: not killed by the launcher: {exit:?}"
+        );
+        let report = status.last_stop.expect("the stop is reported");
+        assert!(!report.forced, "{mode}: {report:?}");
+        let history = within(handle.history_since(0)).await.expect("history");
+        assert!(
+            !contains(&history, "did not stop within"),
+            "{mode}: {:#?}",
+            messages(&history)
+        );
+        within(handle.shutdown()).await.expect("shutdown");
+    }
+}
+
 /// A `kill <pid>` from outside Zeal (or Activity Monitor's Quit) ends zebrad
 /// gracefully with exit code 0: Zeal does not start it again a second later.
 #[cfg(unix)]
@@ -746,6 +910,7 @@ async fn stderr_flood_does_not_block_and_history_is_bounded() {
     let mut fx = fixture("stderr-flood");
     fx.config.history_capacity = 500;
     let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let mut counts = handle.watch_log_counts();
     let started = std::time::Instant::now();
     within(handle.start()).await.expect("start");
     // Wait until the flood has been drained: the heartbeat after it shows up.
@@ -767,7 +932,82 @@ async fn stderr_flood_does_not_block_and_history_is_bounded() {
             .iter()
             .any(|l| l.stream == LogStream::Stderr && l.message.starts_with("flood line"))
     );
+    // All 20 000 lines are counted, though the ring keeps 500.
+    let flooded = wait_counts(&mut counts, "the flood", |c| c.stderr >= 20_000).await;
+    assert_eq!(
+        flooded,
+        LogCounts {
+            stderr: 20_000,
+            ..LogCounts::new(1)
+        }
+    );
     within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// The run's counts once `predicate` holds for them.
+async fn wait_counts(
+    counts: &mut tokio::sync::watch::Receiver<LogCounts>,
+    what: &str,
+    predicate: impl FnMut(&LogCounts) -> bool,
+) -> LogCounts {
+    *within_limit(LIMIT, what, counts.wait_for(predicate))
+        .await
+        .expect("the supervisor is alive")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn log_counts_follow_a_run() {
+    // eos-warn: zebrad's end-of-support WARN on every 50 ms heartbeat, nothing on stderr.
+    let fx = fixture("eos-warn");
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let mut counts = handle.watch_log_counts();
+    assert_eq!(
+        *counts.borrow(),
+        LogCounts::default(),
+        "run 0, before the first"
+    );
+    within(handle.start()).await.expect("start");
+    let first = wait_counts(&mut counts, "40 warnings", |c| c.warn >= 40).await;
+    assert_eq!(
+        (first.run, first.error, first.stderr),
+        (1, 0, 0),
+        "{first:?}"
+    );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A run that crashes and restarts: the next run counts from 0, and its total keeps the crashed
+/// run's warnings, so the UI's badge does not lose them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_run_counts_from_0_and_keeps_the_crashed_runs_total() {
+    let mut fx = fixture("crash");
+    // Each run lives through the startup delay, then crashes. The first crash restarts zebrad
+    // after 50 ms; the second gives up.
+    fx.config.command.env.push((
+        "FAKE_ZEBRAD_STARTUP_DELAY_MS".into(),
+        "1500".to_string().into(),
+    ));
+    fx.config.restart.max_crashes = 2;
+    let handle = supervisor::spawn(fx.config.clone()).expect("spawn supervisor");
+    let counts = handle.watch_log_counts();
+    within(handle.start()).await.expect("start");
+    assert!(
+        handle.note(LogLevel::Warn, "zeal::test", "a warning of run 1"),
+        "queued"
+    );
+
+    let status = wait_phase(&handle, |p| matches!(p, Phase::Failed { .. })).await;
+    assert_eq!(status.restarts, 1, "{status:?}");
+    // Run 2's counts: its crash's stderr line, with run 1's WARN in their total.
+    within(handle.shutdown()).await.expect("shutdown");
+    assert_eq!(
+        *counts.borrow(),
+        LogCounts {
+            stderr: 1,
+            problems_total: 1,
+            ..LogCounts::new(2)
+        }
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

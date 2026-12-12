@@ -33,12 +33,17 @@ pub const MAX_PROBES: usize = 64;
 /// A round this much later by the wall clock than by the monotonic one followed a sleep.
 const WAKE_SLACK: Duration = Duration::from_secs(30);
 
-/// Rounds come every 5 s: one this long after the last by the monotonic clock followed a
+/// Rounds come every 10 s: one this long after the last by the monotonic clock followed a
 /// time nobody looked, such as a sleep where that clock counts it (Windows).
 const WAKE_GAP: Duration = Duration::from_secs(60);
 
 /// A node not answering this long wants a look.
 const UNKNOWN_ATTENTION: Duration = Duration::from_secs(30);
+
+/// How long a catching-up node's check against the main branch holds while its tip moves up:
+/// each new tip would otherwise cost the main branch's top node a `getblockhash` every round,
+/// about six a minute for each node that syncs, on top of Zeal's own polls of it.
+pub const CATCHING_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// A node whose probes failed for two rounds is set aside this long, so the others are
 /// placed without it, and then asked again.
@@ -52,6 +57,9 @@ pub struct MemberFacts {
     pub kind: NodeKind,
     pub program: NodeProgram,
     pub phase: Phase,
+    /// When its current run was spawned ([`launcher_types::Status::started_at`]): another
+    /// time is another run, also one whose start and end no round saw.
+    pub started_at: Option<SystemTime>,
     /// Its newest statistics, with [`NodeStats::best`].
     pub stats: Option<NodeStats>,
 }
@@ -84,15 +92,39 @@ struct Memory {
     through: bool,
     /// It ran with fresh statistics this session: a start is then a restart.
     ran: bool,
+    /// The run it was last seen in, by [`MemberFacts::started_at`].
+    run: Option<SystemTime>,
     /// It has had fresh statistics in its current run.
     in_run: bool,
     failed_rounds: u32,
     /// Not placed until then: its probes kept failing.
     aside_until: Option<Duration>,
+    /// While catching up: when its tip was last checked against the main branch, the tip's
+    /// height then, and whether it was on it ([`CATCHING_CHECK_EVERY`]).
+    checked: Option<(Duration, u32, bool)>,
     unknown_since: Option<Duration>,
     shown: Option<Relation>,
     /// A state waiting for the debounce: its kind, since when, and in how many rounds.
     pending: Option<(&'static str, Duration, u32)>,
+}
+
+impl Memory {
+    /// Ends a run no round saw stop, as a round that saw it would have: the next run starts
+    /// its probation, its stall timer, its count of failed probes and the state it shows
+    /// afresh.
+    fn end_unseen_run(&mut self) {
+        self.in_run = false;
+        self.failed_rounds = 0;
+        self.aside_until = None;
+        self.checked = None;
+        self.seen_at = None;
+        self.near_since = None;
+        self.through = false;
+        self.behind_since = None;
+        self.unknown_since = None;
+        self.shown = None;
+        self.pending = None;
+    }
 }
 
 /// Where a node goes this round, before placement.
@@ -137,6 +169,8 @@ struct Analysis {
     forks: Vec<Option<Fork>>,
     /// For each catching-up node, whether its tip is on the main branch.
     checks: BTreeMap<NodeId, Option<bool>>,
+    /// The checks this round made, by node, with the height checked: not those it kept.
+    checked: Vec<(NodeId, u32, bool)>,
     needs: Vec<Probe>,
 }
 
@@ -191,6 +225,15 @@ impl Engine {
             .filter(|fact| vote(fact.kind) != Vote::None)
             .map(|fact| {
                 let memory = self.memory.entry(fact.id.clone()).or_default();
+                // Another run than the last round saw: the one before ended with no round to
+                // see it, while the network had too few running nodes for rounds or within
+                // one round's coalescing. It ends now.
+                if memory.run != fact.started_at {
+                    if memory.run.is_some() {
+                        memory.end_unseen_run();
+                    }
+                    memory.run = fact.started_at;
+                }
                 let lane = lane_of(&fact, memory, network, now);
                 let lane = match lane {
                     Lane::Near(..) if memory.aside_until.is_some_and(|until| now.mono < until) => {
@@ -226,6 +269,7 @@ impl Engine {
                             memory.in_run = false;
                             memory.failed_rounds = 0;
                             memory.aside_until = None;
+                            memory.checked = None;
                         }
                         memory.seen_at = None;
                         memory.near_since = None;
@@ -373,13 +417,30 @@ impl Engine {
                 Outcome::Failed => analysis.forks.push(None),
             }
         }
+        let now = self.round.now.map(|now| now.mono);
         for member in &self.round.members {
             if let Lane::Catching(tip, _) = &member.lane {
+                // A check of a lower tip within CATCHING_CHECK_EVERY holds: the node climbs
+                // the chain it was on. A tip lower than the one checked is a new look.
+                let kept = self
+                    .memory
+                    .get(&member.id)
+                    .and_then(|memory| memory.checked)
+                    .filter(|&(at, height, _)| {
+                        tip.height >= height
+                            && now.is_some_and(|now| now.saturating_sub(at) < CATCHING_CHECK_EVERY)
+                    })
+                    .map(|(_, _, same)| same);
                 let same = if tip.height > main.top.height {
                     None
+                } else if kept.is_some() {
+                    kept
                 } else {
                     match self.answers.holds(&main.top_node, tip) {
-                        Outcome::Done(same) => Some(same),
+                        Outcome::Done(same) => {
+                            analysis.checked.push((member.id.clone(), tip.height, same));
+                            Some(same)
+                        }
                         Outcome::Need(probes) => {
                             analysis.needs.extend(probes);
                             None
@@ -399,6 +460,11 @@ impl Engine {
             return HerdView::off(self.network, SystemTime::UNIX_EPOCH);
         };
         let analysis = self.analyse();
+        for (id, height, same) in &analysis.checked {
+            if let Some(memory) = self.memory.get_mut(id) {
+                memory.checked = Some((now.mono, *height, *same));
+            }
+        }
         let branches = &analysis.placement.branches;
         let main = branches.first();
 

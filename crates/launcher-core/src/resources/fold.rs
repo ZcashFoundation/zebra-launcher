@@ -54,12 +54,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 
 use launcher_types::{MAX_MEMBERS, NodeResources, Platform, ProcessUsage};
 
-use super::{Identity, JobTotals, MemberReading, TreeReading};
+use super::{ExitIo, Identity, JobTotals, MemberReading, TreeReading};
 use crate::process::TreeProbe;
 
 /// CPU seconds below which two figures count as equal: under one clock tick.
@@ -230,6 +230,8 @@ struct Seen {
     rollup: f64,
     read: Option<u64>,
     written: Option<u64>,
+    /// Linux: the writes it cancelled ([`MemberReading::cancelled`]).
+    cancelled: Option<u64>,
     memory: Option<u64>,
     committed: Option<u64>,
 }
@@ -282,6 +284,8 @@ struct Claim {
 pub(crate) struct Fold {
     run: u64,
     root_pid: u32,
+    /// The probe's spawn time on the wall clock, published with every sample.
+    spawned_at: SystemTime,
     spawned: Instant,
     platform: Platform,
     /// Where a departed member's CPU time and I/O go.
@@ -307,6 +311,8 @@ pub(crate) struct Fold {
     /// Whether any member's I/O was readable this run.
     io_seen: bool,
     peak: u64,
+    /// The open files last published: a reading that lists none keeps them.
+    descriptors: Option<u32>,
     /// The previous reading's time and CPU total, for the rate.
     previous: Option<(Instant, f64)>,
     rate: Option<f64>,
@@ -318,6 +324,7 @@ impl Fold {
         Fold {
             run: probe.run,
             root_pid: probe.pid,
+            spawned_at: probe.spawned_at,
             spawned: probe.spawned,
             platform,
             cpu_rollup,
@@ -334,6 +341,7 @@ impl Fold {
             published: Counters::default(),
             io_seen: false,
             peak: 0,
+            descriptors: None,
             previous: None,
             rate: None,
         }
@@ -353,6 +361,60 @@ impl Fold {
         sticky.sort_by_key(|id| (id.pid, id.start));
         sticky.dedup();
         sticky
+    }
+
+    /// Gives the root of `reading`, a reading taken after the root exited and before it was
+    /// reaped, what it read and wrote until its exit ([`ExitIo`]), where the reading has no
+    /// figure for it: a zombie's `/proc/<pid>/io` is root's to read.
+    ///
+    /// The exit's written figure is gross, and it holds the gross writes of the members the
+    /// root reaped after its last reading, whose cancels no reading of the root saw. So it is
+    /// made net with the cancelled writes last seen of the root and of each of those members:
+    /// a member of the last reading that is missing from this one and whose nearest ancestor
+    /// in it is the root, reaped by the root itself or by a member that left with it. Only
+    /// cancels in the last interval stay in. A member that left another way (orphaned after
+    /// the last reading, and reaped by init) has its cancels taken off too, which can only
+    /// make the figure low: the fold's published maximum hides that, where a figure left high
+    /// would stay for the rest of the run.
+    pub(crate) fn exit_io(&self, reading: &mut TreeReading, io: ExitIo) {
+        let is_root = |member: &MemberReading| match self.root {
+            Some(root) => member.id == root,
+            None => member.id.pid == self.root_pid,
+        };
+        let present: HashSet<Identity> = reading.members.iter().map(|member| member.id).collect();
+        let Some(root) = reading.members.iter_mut().find(|member| is_root(member)) else {
+            return;
+        };
+        let cancelled = root
+            .cancelled
+            .or_else(|| self.last.get(&root.id).and_then(|seen| seen.cancelled))
+            .unwrap_or(0)
+            .saturating_add(self.reaped_cancels(root.id, &present));
+        root.read = root.read.or(Some(io.read));
+        root.written = root.written.or(Some(io.written.saturating_sub(cancelled)));
+    }
+
+    /// The cancelled writes, as last seen, of the members of the last reading that are not
+    /// `present` now and whose nearest present ancestor is `root`: those `root` reaped since
+    /// its last reading, itself or through a member that left with them.
+    fn reaped_cancels(&self, root: Identity, present: &HashSet<Identity>) -> u64 {
+        // The nearest present ancestor up the parents last seen, within `MAX_CHAIN` steps.
+        let anchor = |mut up: Option<Identity>| {
+            for _ in 0..MAX_CHAIN {
+                let id = up?;
+                if present.contains(&id) {
+                    return Some(id);
+                }
+                up = self.last.get(&id)?.parent;
+            }
+            None
+        };
+        self.last
+            .iter()
+            .filter(|(id, seen)| !present.contains(id) && anchor(seen.parent) == Some(root))
+            .fold(0u64, |sum, (_, seen)| {
+                sum.saturating_add(seen.cancelled.unwrap_or(0))
+            })
     }
 
     /// Folds a reading into the run's totals and returns the sample to publish.
@@ -398,6 +460,9 @@ impl Fold {
             let written = member
                 .written
                 .or_else(|| before.and_then(|seen| seen.written));
+            let cancelled = member
+                .cancelled
+                .or_else(|| before.and_then(|seen| seen.cancelled));
             let member_memory = member
                 .memory
                 .or_else(|| before.and_then(|seen| seen.memory));
@@ -428,12 +493,19 @@ impl Fold {
                     rollup: member.cpu_rollup,
                     read,
                     written,
+                    cancelled,
                     memory: member_memory,
                     committed: member_committed,
                 },
             );
         }
         self.last = last;
+        // A reading whose members' open files were not listed (the hub lists them every sixth
+        // tick) keeps the last count. A refusal or an empty tree is no such gap.
+        if descriptors.is_none() && !denied.descriptors && !members.is_empty() {
+            descriptors = self.descriptors;
+        }
+        self.descriptors = descriptors;
         if self.cpu_rollup == Rollup::JobTotal {
             // The members' sum misses the processes that exited; a reading without the job's
             // totals keeps the last ones.
@@ -488,6 +560,7 @@ impl Fold {
         NodeResources {
             run: self.run,
             at,
+            spawned_at: self.spawned_at,
             run_secs,
             platform: self.platform,
             cpu_secs: self.published.cpu,
@@ -924,6 +997,7 @@ mod tests {
             committed: None,
             read: Some(read),
             written: Some(read * 2),
+            cancelled: Some(0),
             threads: Some(2),
             descriptors: Some(10),
         }
@@ -947,6 +1021,129 @@ mod tests {
             last = Some(fold.fold(clock.reading(tick, members)));
         }
         (last.expect("a reading"), fold)
+    }
+
+    #[test]
+    fn spawned_at_is_the_probes() {
+        // The computer sleeps 9 h between the run's two readings: the wall clock runs on, and
+        // the monotonic clock of `run_secs` does not.
+        let clock = clock();
+        let probe = clock.probe(1);
+        let mut fold = Fold::new(&probe, Platform::Linux);
+        let first = fold.fold(clock.reading(1, vec![member(100, 1, 1.0, 0.0, 0)]));
+        let mut asleep = clock.reading(2, vec![member(100, 1, 2.0, 0.0, 0)]);
+        asleep.at += Duration::from_secs(9 * 3600);
+        let after = fold.fold(asleep);
+        for sample in [&first, &after] {
+            assert_eq!(sample.spawned_at, probe.spawned_at);
+        }
+        assert!(close(after.run_secs, 10.0), "{}", after.run_secs);
+    }
+
+    #[test]
+    fn a_zombie_roots_exit_io_counts_net_of_the_cancels_last_seen() {
+        // By its last reading the root wrote 3 MB and cancelled 1 MB of it: 2 MB net. It then
+        // exits, and its exit gives 9 MB written, gross. Read as a zombie, its `io` is root's,
+        // so the reading has no I/O for it; its child's is read as usual.
+        let clock = clock();
+        let mut fold = Fold::new(&clock.probe(1), Platform::Linux);
+        let root = MemberReading {
+            written: Some(2_000_000),
+            cancelled: Some(1_000_000),
+            ..member(100, 1, 5.0, 0.0, 100)
+        };
+        let first = fold.fold(clock.reading(1, vec![root, member(101, 100, 1.0, 0.0, 50)]));
+        assert_eq!(first.written_bytes, Some(2_000_100));
+        let zombie = MemberReading {
+            read: None,
+            written: None,
+            cancelled: None,
+            memory: Some(0),
+            ..member(100, 1, 7.0, 0.0, 0)
+        };
+        let mut reading = clock.reading(2, vec![zombie, member(101, 100, 1.0, 0.0, 60)]);
+        fold.exit_io(
+            &mut reading,
+            ExitIo {
+                read: 4_000,
+                written: 9_000_000,
+            },
+        );
+        let last = fold.fold(reading);
+        assert_eq!(last.read_bytes, Some(4_060));
+        assert_eq!(
+            last.written_bytes,
+            Some(8_000_120),
+            "9 MB less the 1 MB cancelled, and the child's"
+        );
+        assert!(close(last.cpu_secs, 8.0));
+        // A root whose `io` was read (Zeal run by root) keeps its own figures.
+        let mut read = clock.reading(3, vec![member(100, 1, 7.0, 0.0, 300)]);
+        fold.exit_io(
+            &mut read,
+            ExitIo {
+                read: 1,
+                written: 1,
+            },
+        );
+        assert_eq!(read.members[0].written, Some(600));
+    }
+
+    #[test]
+    fn a_zombie_roots_exit_io_is_net_of_the_cancels_of_the_members_it_reaped_last() {
+        // The root's children D (102) and C (101) live through reading 1, and so do D's child
+        // E (104) and C's child G (103). D wrote 1 GB to a file it deleted before writeback,
+        // and E 3 MB: both read 0 net. G cancelled 7 MB the same way. After reading 1, D reaps
+        // E, the root reaps D and exits, and C reaps G and lives on.
+        let clock = clock();
+        let mut fold = Fold::new(&clock.probe(1), Platform::Linux);
+        let with = |pid, ppid, own, written, cancelled| MemberReading {
+            written: Some(written),
+            cancelled: Some(cancelled),
+            ..member(pid, ppid, own, 0.0, 0)
+        };
+        let first = fold.fold(clock.reading(
+            1,
+            vec![
+                with(100, 1, 5.0, 1_000_000, 0),
+                with(101, 100, 1.0, 2_000_000, 0),
+                with(102, 100, 2.0, 0, 1_000_000_000),
+                with(103, 101, 0.5, 0, 7_000_000),
+                with(104, 102, 1.0, 0, 3_000_000),
+            ],
+        ));
+        assert_eq!(first.written_bytes, Some(3_000_000));
+        let zombie = MemberReading {
+            read: None,
+            written: None,
+            cancelled: None,
+            memory: Some(0),
+            ..member(100, 1, 6.0, 3.0, 0)
+        };
+        // C's own `io` holds G's writes and cancels, as C reaped G.
+        let c = MemberReading {
+            written: Some(2_500_000),
+            cancelled: Some(7_000_000),
+            ..member(101, 100, 1.0, 0.5, 0)
+        };
+        let mut reading = clock.reading(2, vec![zombie, c]);
+        // Gross: the root's 1.4 MB, D's 1 GB and E's 3 MB, which D's reap folded into D's.
+        fold.exit_io(
+            &mut reading,
+            ExitIo {
+                read: 0,
+                written: 1_400_000 + 1_000_000_000 + 3_000_000,
+            },
+        );
+        assert_eq!(
+            reading.members[0].written,
+            Some(1_400_000),
+            "less D's and E's cancels, which no reading of the root saw, and not G's, which C's \
+             reading holds"
+        );
+        let last = fold.fold(reading);
+        assert_eq!(last.written_bytes, Some(3_900_000));
+        assert!(close(last.cpu_secs, 10.5), "{}", last.cpu_secs);
     }
 
     #[test]
@@ -1787,6 +1984,35 @@ mod tests {
         );
         assert_eq!(second.threads, Some(2));
         assert_eq!(second.descriptors, Some(10));
+    }
+
+    #[test]
+    fn the_open_files_are_kept_when_a_reading_lists_none() {
+        // The hub lists the fd folders every sixth tick only: the readings between count no
+        // member's open files, and the last count stands for them. A refusal is no such gap,
+        // and neither is a tree with no member left.
+        let clock = clock();
+        let mut fold = Fold::new(&clock.probe(1), Platform::Linux);
+        let unlisted = |pid, ppid| MemberReading {
+            descriptors: None,
+            ..member(pid, ppid, 1.0, 0.0, 0)
+        };
+        let listed = fold.fold(clock.reading(
+            1,
+            vec![member(100, 1, 1.0, 0.0, 0), member(101, 100, 1.0, 0.0, 0)],
+        ));
+        assert_eq!(listed.descriptors, Some(20));
+        let between = fold.fold(clock.reading(2, vec![unlisted(100, 1), unlisted(101, 100)]));
+        assert_eq!(between.descriptors, Some(20), "the last count is kept");
+        assert_eq!(between.threads, Some(4), "the other counts are read");
+        let mut refused = clock.reading(3, vec![unlisted(100, 1), unlisted(101, 100)]);
+        refused.denied.descriptors = true;
+        assert_eq!(fold.fold(refused).descriptors, None, "a refusal is shown");
+        let after = fold.fold(clock.reading(4, vec![unlisted(100, 1)]));
+        assert_eq!(after.descriptors, None, "kept as the refusal left it");
+        let relisted = fold.fold(clock.reading(5, vec![member(100, 1, 1.0, 0.0, 0)]));
+        assert_eq!(relisted.descriptors, Some(10));
+        assert_eq!(fold.fold(clock.reading(6, Vec::new())).descriptors, None);
     }
 
     #[test]

@@ -115,14 +115,20 @@ pub fn parse_status(bytes: &[u8]) -> Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Io {
     pub read_bytes: u64,
+    /// Counted when a page is dirtied, so it includes writes that never reach storage.
     pub write_bytes: u64,
+    /// Dirty page cache this process dropped before writeback, by deleting or truncating a
+    /// file: bytes counted in some process's `write_bytes`, maybe another's.
+    pub cancelled_write_bytes: u64,
 }
 
-/// Parses `/proc/<pid>/io`: its `read_bytes` and `write_bytes`. `rchar` and `wchar` count
-/// every read and write call, sockets and pipes included, so they are not used.
+/// Parses `/proc/<pid>/io`: its `read_bytes`, `write_bytes` and `cancelled_write_bytes` (0
+/// when the line is absent). `rchar` and `wchar` count every read and write call, sockets and
+/// pipes included, so they are not used.
 pub fn parse_io(bytes: &[u8]) -> Option<Io> {
     let mut read = None;
     let mut write = None;
+    let mut cancelled = Some(0);
     for line in bytes.split(|&b| b == b'\n') {
         let Some((key, value)) = key_value(line) else {
             continue;
@@ -131,12 +137,14 @@ pub fn parse_io(bytes: &[u8]) -> Option<Io> {
         match key {
             b"read_bytes" => read = number(),
             b"write_bytes" => write = number(),
+            b"cancelled_write_bytes" => cancelled = number(),
             _ => {}
         }
     }
     Some(Io {
         read_bytes: read?,
         write_bytes: write?,
+        cancelled_write_bytes: cancelled?,
     })
 }
 
@@ -297,12 +305,18 @@ mod tests {
     fn io_gives_the_storage_bytes() {
         let io = parse_io(
             b"rchar: 5000000000\nwchar: 7000000000\nsyscr: 1\nsyscw: 2\n\
-              read_bytes: 12300000000\nwrite_bytes: 40100000000\ncancelled_write_bytes: 0\n",
+              read_bytes: 12300000000\nwrite_bytes: 40100000000\ncancelled_write_bytes: 12288\n",
         )
         .expect("an io file");
         assert_eq!(io.read_bytes, 12_300_000_000);
         assert_eq!(io.write_bytes, 40_100_000_000);
+        assert_eq!(io.cancelled_write_bytes, 12_288);
         assert_eq!(parse_io(b"rchar: 1\nwchar: 2\n"), None);
+        // A cancelled line that is there must be a number.
+        assert_eq!(
+            parse_io(b"read_bytes: 1\nwrite_bytes: 2\ncancelled_write_bytes: many\n"),
+            None
+        );
     }
 
     #[test]

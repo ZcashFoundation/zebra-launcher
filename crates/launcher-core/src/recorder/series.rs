@@ -1,0 +1,978 @@
+//! What the Recorder keeps for each series between its ticks, and how it turns the borrowed
+//! watches into one [`Row`] per tick: a node's ([`NodeSeries`]), Zeal's ([`ZealSeries`]) and
+//! the computer's ([`MachineSeries`]).
+//!
+//! A row's counters are the series' base, the lifetime totals before its open run, plus that
+//! run's own ([`Live`]). A node's run opens with the first sample the hub publishes of it, and
+//! closes when the hub's [`RunClosed`](super::RecMsg::RunClosed) for it has come and its probe
+//! has moved on: its totals then join the base in `node.json`, and its line goes to
+//! `runs.jsonl`. From the close on, the run's counters stay as they were, so the row does
+//! not move when they join the base.
+
+use std::{
+    collections::VecDeque,
+    io,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use launcher_types::{
+    ExitClass, MachineResources, NodeResources,
+    history::{Row, Span},
+    metrics::names,
+};
+
+use super::{
+    NodeFeed, RecMsg, Recent,
+    store::{self, ClosedRun, Counters, OpenRun, SeriesFiles, SeriesStore, Tier},
+};
+use crate::logfile::FailureStreak;
+
+/// The rows the in-memory ring keeps per series: 6 h of 10 s rows.
+pub const RING_ROWS: usize = 2_160;
+
+/// How many ticks a node's run whose probe moved on waits for the hub's `RunClosed` before
+/// the Recorder closes it with the last counters it saw, `exact: false`. The hub's final
+/// reading waits at most 2 s, so the message is late only when no hub tells the Recorder.
+pub const CLOSE_AFTER: u32 = 3;
+
+/// The 10-minute rows the day ring keeps: a day of them and the one before.
+const DAY_ROWS: usize = 146;
+
+const DAY_SECS: u64 = 86_400;
+
+/// The seconds the ring spans.
+const RING_SECS: u64 = 6 * 3_600;
+
+/// Unix seconds of `at`; 0 before the epoch.
+pub(crate) fn unix(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+/// A height or a count from a node, which fits a `u32` on every real chain.
+fn small(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// A counter from a metrics page as bytes: `None` unless finite and not negative.
+fn bytes(value: f64) -> Option<u64> {
+    // Used only when finite and not negative: `as` rounds toward zero and saturates at
+    // u64::MAX.
+    (value.is_finite() && value >= 0.0).then_some(value as u64)
+}
+
+/// The newest row of `rows`, oldest first, taken at `t` or before, counting back from a row
+/// taken at `now` after them. The rows are in the order they were taken, so after the clock
+/// stepped back the rows from before the step have later times than those after it: their
+/// times no longer tell how long ago they were taken, and a rate over one would divide by the
+/// wrong seconds. The count stops at the first row whose time is past that of the row after
+/// it, and finds none.
+fn at_or_before(rows: &VecDeque<Row>, now: u64, t: u64) -> Option<Row> {
+    let mut after = now;
+    for row in rows.iter().rev() {
+        if row.t > after {
+            return None;
+        }
+        if row.t <= t {
+            return Some(*row);
+        }
+        after = row.t;
+    }
+    None
+}
+
+/// One series' files, rings and write failures.
+#[derive(Debug)]
+pub struct Series {
+    /// The name `Latest` files it under: a node's id, `zeal` or `machine`.
+    pub name: String,
+    pub files: SeriesFiles,
+    /// `None` until the files open; tried again every tick.
+    pub store: Option<SeriesStore>,
+    /// The last 6 h of rows, oldest first.
+    ring: VecDeque<Row>,
+    /// The last row of each 10 minutes over the last day, oldest first.
+    day: VecDeque<Row>,
+    /// The most memory of the hub's samples since the last row.
+    memory: u64,
+    streak: FailureStreak,
+    /// When the current streak of failed writes began, in Unix seconds.
+    pub failing_since: Option<u64>,
+}
+
+impl Series {
+    pub fn new(name: String, files: SeriesFiles, what: String) -> Self {
+        Self {
+            name,
+            files,
+            store: None,
+            ring: VecDeque::new(),
+            day: VecDeque::new(),
+            memory: 0,
+            streak: FailureStreak::new(what),
+            failing_since: None,
+        }
+    }
+
+    /// Opens the files when they are not open yet, recovering from a crash of Zeal, and fills
+    /// the rings from them. Whether they are open.
+    fn open(&mut self, now: u64) -> bool {
+        if self.store.is_some() {
+            return true;
+        }
+        match SeriesStore::open(self.files.clone(), now) {
+            Ok((store, closed)) => {
+                if let Some(closed) = closed {
+                    tracing::info!(
+                        series = %self.name,
+                        started = closed.started,
+                        ended = closed.ended,
+                        "a run Zeal did not see end is closed from the newest stored row"
+                    );
+                }
+                self.store = Some(store);
+                self.fill(now);
+                self.wrote(Ok(()), now);
+                true
+            }
+            Err(err) => {
+                self.failed(err, now);
+                false
+            }
+        }
+    }
+
+    /// Fills the rings from the stored rows of the last 6 h and the last day.
+    fn fill(&mut self, now: u64) {
+        let read = |tier, since| {
+            store::rows_back_to(&self.files.dir, tier, since, now).unwrap_or_else(|err| {
+                tracing::debug!(%err, series = %self.name, "could not read the stored rows");
+                Vec::new()
+            })
+        };
+        let ring = read(Tier::TenSeconds, now.saturating_sub(RING_SECS));
+        let day = read(
+            Tier::TenMinutes,
+            now.saturating_sub(DAY_SECS + Tier::TenMinutes.step_secs()),
+        );
+        for row in ring {
+            push_ring(&mut self.ring, row);
+        }
+        for row in day {
+            push_day(&mut self.day, row);
+        }
+    }
+
+    /// Notes how a write went: a failure starts a streak, logged once; a success ends it.
+    pub fn wrote(&mut self, result: io::Result<()>, now: u64) {
+        match result {
+            Ok(()) => {
+                self.streak.flushed(Ok(()));
+                self.failing_since = None;
+            }
+            Err(err) => self.failed(err, now),
+        }
+    }
+
+    fn failed(&mut self, err: io::Error, now: u64) {
+        self.streak.write_failed(err);
+        self.failing_since.get_or_insert(now);
+    }
+
+    /// Takes a memory reading of the hub's.
+    pub fn memory(&mut self, bytes: u64) {
+        self.memory = self.memory.max(bytes);
+    }
+
+    /// The most memory since the last row, `rss` included, and starts again.
+    fn take_memory(&mut self, rss: u64) -> u64 {
+        std::mem::take(&mut self.memory).max(rss)
+    }
+
+    /// Keeps `row`: in the rings, and buffered for the files. Returns it with the rows from
+    /// 1 minute, 10 minutes and a day before, none from before a backward step of the clock.
+    pub fn push(&mut self, row: Row) -> Recent {
+        let recent = Recent {
+            now: row,
+            min1: at_or_before(&self.ring, row.t, row.t.saturating_sub(60)),
+            min10: at_or_before(&self.ring, row.t, row.t.saturating_sub(600)),
+            day: at_or_before(&self.day, row.t, row.t.saturating_sub(DAY_SECS)),
+        };
+        push_ring(&mut self.ring, row);
+        push_day(&mut self.day, row);
+        if let Some(store) = &mut self.store {
+            store.append(&row);
+        }
+        recent
+    }
+
+    /// The rows a chart over `span` from `from` on reads, in the order they were stored:
+    /// counting back from the newest, every row until the first taken before `from`. They
+    /// come from the 6 h ring for 1 and 6 hours, and for 1 and 7 days from the 1-minute tier,
+    /// for 30 days and all from the 10-minute tier: its rows not written yet, then its files
+    /// read from their ends ([`store::rows_back_to`]), none of a period after `until`'s. Files
+    /// that cannot be read give only the rows not written yet.
+    pub fn rows(&self, span: Span, from: u64, until: u64) -> Vec<Row> {
+        let tier = match span {
+            Span::H1 | Span::H6 => return back_to(self.ring.iter().copied(), from).0,
+            Span::D1 | Span::D7 => Tier::Minute,
+            Span::D30 | Span::All => Tier::TenMinutes,
+        };
+        let unwritten = self
+            .store
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.unwritten(tier));
+        let (newer, reached) = back_to(unwritten.into_iter(), from);
+        if reached {
+            return newer;
+        }
+        let mut rows =
+            store::rows_back_to(&self.files.dir, tier, from, until).unwrap_or_else(|err| {
+                tracing::debug!(%err, series = %self.name, "could not read the stored rows");
+                Vec::new()
+            });
+        rows.extend(newer);
+        rows
+    }
+
+    /// Appends the buffered rows to the files.
+    pub fn flush(&mut self, now: u64) {
+        if let Some(store) = &mut self.store {
+            let result = store.flush();
+            self.wrote(result, now);
+        }
+    }
+
+    /// Writes the rows still open and syncs the files of the last flush interval, for a clean
+    /// exit.
+    pub fn close(&mut self, now: u64) {
+        if let Some(store) = self.store.take() {
+            let result = store.close();
+            self.wrote(result, now);
+        }
+    }
+}
+
+/// Of `rows`, oldest first, those after the newest taken before `from`, oldest first, and
+/// whether there is one.
+fn back_to(rows: impl DoubleEndedIterator<Item = Row>, from: u64) -> (Vec<Row>, bool) {
+    let mut reached = false;
+    let mut newer: Vec<Row> = rows
+        .rev()
+        .take_while(|row| {
+            reached = row.t < from;
+            !reached
+        })
+        .collect();
+    newer.reverse();
+    (newer, reached)
+}
+
+fn push_ring(ring: &mut VecDeque<Row>, row: Row) {
+    ring.push_back(row);
+    while ring.len() > RING_ROWS {
+        ring.pop_front();
+    }
+}
+
+/// Keeps the last row of each 10 minutes.
+fn push_day(day: &mut VecDeque<Row>, row: Row) {
+    let bucket = |row: &Row| row.t / Tier::TenMinutes.step_secs();
+    match day.back_mut() {
+        Some(last) if bucket(last) == bucket(&row) => *last = row,
+        _ => day.push_back(row),
+    }
+    while day.len() > DAY_ROWS {
+        day.pop_front();
+    }
+}
+
+/// A run a series counts: a node's, or Zeal's own process.
+#[derive(Clone, Copy, Debug)]
+pub struct Live {
+    pub run: u64,
+    pub spawned_at: SystemTime,
+    /// What the run added to each counter so far. Zeal's requests are counted apart.
+    pub counters: Counters,
+    /// A network counter came from the node's metrics.
+    net_seen: bool,
+    /// The node's newest height in the run.
+    h1: Option<u32>,
+    /// The newest time the run was seen live.
+    last_seen: SystemTime,
+    /// The hub's `RunClosed` came, with `exact`: the counters stay as they are.
+    pub closing: Option<bool>,
+    /// Ticks since its probe moved on.
+    over: u32,
+}
+
+impl Live {
+    pub fn new(run: u64, spawned_at: SystemTime) -> Self {
+        Self {
+            run,
+            spawned_at,
+            counters: Counters::default(),
+            net_seen: false,
+            h1: None,
+            last_seen: spawned_at,
+            closing: None,
+            over: 0,
+        }
+    }
+
+    /// Takes a sample of the run: no counter falls.
+    pub fn absorb(&mut self, sample: &NodeResources) {
+        let counters = &mut self.counters;
+        if sample.cpu_secs.is_finite() {
+            counters.cpu_secs = counters.cpu_secs.max(sample.cpu_secs);
+        }
+        counters.read = counters.read.max(sample.read_bytes.unwrap_or(0));
+        counters.written = counters.written.max(sample.written_bytes.unwrap_or(0));
+        self.saw(sample.at);
+    }
+
+    /// The run was live at `at`: it has lasted at least until then, on the wall clock.
+    fn saw(&mut self, at: SystemTime) {
+        let secs = at
+            .duration_since(self.spawned_at)
+            .map_or(0, |lasted| lasted.as_secs());
+        self.counters.up_secs = self.counters.up_secs.max(secs);
+        self.last_seen = self.last_seen.max(at);
+    }
+}
+
+/// A node's run's end as the hub reported it.
+#[derive(Clone, Debug)]
+pub struct Closed {
+    pub run: u64,
+    pub spawned_at: SystemTime,
+    pub totals: Option<Box<NodeResources>>,
+    pub exact: bool,
+}
+
+/// What a node's metrics page says of its network bytes.
+#[derive(Clone, Copy, Debug)]
+struct Net {
+    at: SystemTime,
+    net_in: Option<u64>,
+    net_out: Option<u64>,
+}
+
+/// What the Recorder borrowed of a node at a tick.
+#[derive(Clone, Debug, Default)]
+pub struct NodeView {
+    /// The run the supervisor's probe names, and its spawn.
+    probe: Option<(u64, SystemTime)>,
+    /// How the newest run that ended ended: when, its class and its code.
+    exit: Option<(SystemTime, ExitClass, Option<i32>)>,
+    height: Option<u32>,
+    estimated: Option<u32>,
+    peers: Option<u16>,
+    headers: Option<u32>,
+    resources: Option<NodeResources>,
+    ended: Option<NodeResources>,
+    net: Option<Net>,
+    requests: u64,
+}
+
+impl NodeView {
+    pub fn of(feed: &NodeFeed) -> Self {
+        let stats = feed.stats.borrow().as_ref().map(|stats| {
+            (
+                small(stats.height),
+                small(stats.estimated_height),
+                u16::try_from(stats.peers).unwrap_or(u16::MAX),
+            )
+        });
+        Self {
+            probe: feed
+                .probe
+                .borrow()
+                .as_ref()
+                .map(|probe| (probe.run, probe.spawned_at)),
+            exit: feed
+                .status
+                .borrow()
+                .last_exit
+                .as_ref()
+                .map(|exit| (exit.at, exit.class, exit.code)),
+            height: stats.map(|stats| stats.0),
+            estimated: stats.map(|stats| stats.1),
+            peers: stats.map(|stats| stats.2),
+            headers: feed
+                .details
+                .borrow()
+                .as_ref()
+                .and_then(|details| details.headers)
+                .map(small),
+            resources: feed.resources.borrow().clone(),
+            ended: feed.ended.borrow().clone(),
+            net: feed.metrics.borrow().as_ref().map(|metrics| Net {
+                at: metrics.at,
+                net_in: metrics.total(names::NET_IN_BYTES).and_then(bytes),
+                net_out: metrics.total(names::NET_OUT_BYTES).and_then(bytes),
+            }),
+            requests: feed.requests.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    fn live(&self, run: u64) -> bool {
+        self.probe.is_some_and(|(live, _)| live == run)
+    }
+}
+
+/// Why a sizing of a node's chain state gave no size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoSize {
+    /// The walk stopped at its entry limit: a lower bound.
+    Partial,
+    /// The state folder could not be read.
+    Unreadable,
+}
+
+/// A node's series.
+#[derive(Debug)]
+pub struct NodeSeries {
+    pub series: Series,
+    pub feed: NodeFeed,
+    pub live: Option<Live>,
+    /// The newest run closed: a later message about it, or about an older run, is late.
+    last_closed: Option<u64>,
+    /// When the newest run closed was spawned, on the wall clock.
+    last_closed_spawn: Option<SystemTime>,
+    /// When the newest run the node's earlier runtimes ran that this series closed was
+    /// spawned ([`Self::follow`]): a close of a run spawned then or before is theirs, and late.
+    /// A runtime's run numbers start again from 1, so only the spawn tells its runs apart.
+    earlier_runtimes: Option<SystemTime>,
+    /// The node's request counter up to which its requests are in the base.
+    rq_mark: u64,
+    /// The node's newest height, the next run's start.
+    last_height: Option<u32>,
+    /// The newest size of its chain state, which every row repeats until the next.
+    data: Option<u64>,
+    /// Why the newest sizing gave no size, which was logged: the sizings after it that give
+    /// none for the same reason are not.
+    no_size: Option<NoSize>,
+    /// How many times the history was forgotten: a size measured before is stale.
+    pub generation: u64,
+    /// Forgotten within the tick that runs, after its borrow: it takes no row of it.
+    pub forgotten: bool,
+    /// What the last tick borrowed.
+    pub view: NodeView,
+}
+
+impl NodeSeries {
+    pub fn new(feed: NodeFeed) -> Self {
+        let what = format!("node {}'s history", feed.id);
+        Self {
+            series: Series::new(feed.id.to_string(), feed.files.clone(), what),
+            feed,
+            live: None,
+            last_closed: None,
+            last_closed_spawn: None,
+            earlier_runtimes: None,
+            rq_mark: 0,
+            last_height: None,
+            data: None,
+            no_size: None,
+            generation: 0,
+            forgotten: false,
+            view: NodeView::default(),
+        }
+    }
+
+    /// Forgets the node's history with no write: its rows, rings, base, failures and size, as
+    /// a new series has them. The run open now is not counted again, nor are the requests Zeal
+    /// sent so far: the next row counts from 0, and the next tick opens new files.
+    pub fn forget(&mut self) {
+        let what = format!("node {}'s history", self.feed.id);
+        self.series = Series::new(self.series.name.clone(), self.series.files.clone(), what);
+        if let Some(live) = self.live.take() {
+            self.last_closed = Some(self.last_closed.map_or(live.run, |last| last.max(live.run)));
+        }
+        self.rq_mark = self
+            .feed
+            .requests
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.last_height = None;
+        self.data = None;
+        self.no_size = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Takes the node's feed as the list has it now. Another runtime in the same folder (a
+    /// node removed with its data kept and added again) counts its runs and requests from
+    /// the start. The open run of the old one is closed at once: with the totals of the hub's
+    /// close of that run among the messages `pending`, which the old one sent as it stopped,
+    /// else with what was seen of it. Every close of a run of the old one is then late
+    /// ([`Self::on_closed`]), however its run is numbered, so none counts twice.
+    pub fn follow(&mut self, feed: NodeFeed, now: u64, pending: &[RecMsg]) {
+        if !Arc::ptr_eq(&feed.requests, &self.feed.requests) {
+            if let Some(live) = &mut self.live {
+                // The same run: its number and its spawn.
+                let close = pending.iter().find_map(|message| match message {
+                    RecMsg::RunClosed {
+                        node,
+                        run,
+                        spawned_at,
+                        totals,
+                        exact,
+                    } if *node == self.feed.id
+                        && *run == live.run
+                        && *spawned_at == live.spawned_at =>
+                    {
+                        Some((totals, *exact))
+                    }
+                    _ => None,
+                });
+                if let Some((totals, exact)) = close
+                    && live.closing.is_none()
+                {
+                    if let Some(totals) = totals {
+                        live.absorb(totals);
+                    }
+                    live.closing = Some(exact);
+                }
+                live.closing.get_or_insert(false);
+                // How the old one's run ended and what it was asked, as its watches last had
+                // them: it stopped after the last tick borrowed them.
+                self.view = NodeView::of(&self.feed);
+                self.finish(now);
+            }
+            self.live = None;
+            self.last_closed = None;
+            self.earlier_runtimes = self.earlier_runtimes.max(self.last_closed_spawn);
+            self.rq_mark = 0;
+        }
+        if feed.state != self.feed.state {
+            // The size was another folder's.
+            self.data = None;
+        }
+        self.series.name = feed.id.to_string();
+        self.feed = feed;
+    }
+
+    /// Takes a size of the node's chain state, which the rows repeat until the next. A
+    /// partial one, from a walk that stopped at its entry limit, is a lower bound, and a
+    /// state folder that cannot be read has none: the rows then have none either.
+    pub fn sized(&mut self, size: io::Result<(u64, bool)>) {
+        let (data, no_size) = match &size {
+            Ok((bytes, false)) => (Some(*bytes), None),
+            Ok((_, true)) => (None, Some(NoSize::Partial)),
+            Err(_) => (None, Some(NoSize::Unreadable)),
+        };
+        if no_size.is_some() && no_size != self.no_size {
+            let series = &self.series.name;
+            let state = self.feed.state.display();
+            match &size {
+                Err(err) => tracing::warn!(
+                    %err,
+                    %series,
+                    %state,
+                    "could not read the chain state's folder, so its size is not recorded"
+                ),
+                Ok(_) => tracing::info!(
+                    %series,
+                    %state,
+                    "the chain state holds more files than a sizing counts, so its size is not recorded"
+                ),
+            }
+        }
+        self.no_size = no_size;
+        self.data = data;
+    }
+
+    /// The row of this tick, from `view` and the hub's `closed` messages; `None` while the
+    /// files cannot be opened.
+    pub fn tick(&mut self, view: NodeView, closed: Vec<Closed>, now: SystemTime) -> Option<Row> {
+        let t = unix(now);
+        self.view = view;
+        if !self.series.open(t) {
+            self.series.memory = 0;
+            return None;
+        }
+        for message in closed {
+            self.on_closed(message, t);
+        }
+        let view = &self.view;
+
+        // The open run's samples, until its close came.
+        if let Some(live) = self.live.as_mut().filter(|live| live.closing.is_none()) {
+            for sample in [&view.resources, &view.ended].into_iter().flatten() {
+                if sample.run == live.run {
+                    live.absorb(sample);
+                }
+            }
+            if view.live(live.run) {
+                live.saw(now);
+            }
+            if let Some(net) = view.net.filter(|net| net.at >= live.spawned_at) {
+                for (counter, value) in [
+                    (&mut live.counters.net_in, net.net_in),
+                    (&mut live.counters.net_out, net.net_out),
+                ] {
+                    if let Some(value) = value {
+                        *counter = (*counter).max(value);
+                        live.net_seen = true;
+                    }
+                }
+            }
+            if view.height.is_some() {
+                live.h1 = view.height;
+            }
+        }
+        if view.height.is_some() {
+            self.last_height = view.height;
+        }
+
+        // The open run ends once its probe moved on: at once when a newer run's sample shows,
+        // or when its close came and the status tells how it ended, else after CLOSE_AFTER
+        // ticks. The supervisor publishes the exit before it withdraws the probe, and the
+        // probe is borrowed first, so the exit shows by then; a run closed without it would
+        // keep no class or code in `runs.jsonl`.
+        if let Some(live) = &mut self.live {
+            let newer = view
+                .resources
+                .as_ref()
+                .is_some_and(|sample| sample.run > live.run);
+            let exited = view.exit.is_some_and(|exit| exit.0 >= live.spawned_at);
+            if newer || !view.live(live.run) {
+                live.over = live.over.saturating_add(1);
+                if newer || (live.closing.is_some() && exited) || live.over >= CLOSE_AFTER {
+                    live.closing.get_or_insert(false);
+                    self.finish(t);
+                }
+            } else if live.closing.is_some() {
+                // Its process exited and its probe still names it: the supervisor finalizes
+                // it soon, with its exit.
+                live.over = live.over.saturating_add(1);
+                if live.over >= CLOSE_AFTER {
+                    self.finish(t);
+                }
+            }
+        }
+
+        // A run the series does not count yet opens with its first sample.
+        if self.live.is_none()
+            && let Some(sample) = self.view.resources.clone().filter(|sample| {
+                self.last_closed
+                    .is_none_or(|last_closed| sample.run > last_closed)
+            })
+        {
+            let mut live = Live::new(sample.run, sample.spawned_at);
+            live.absorb(&sample);
+            self.start(&live, t);
+            self.live = Some(live);
+        }
+
+        Some(self.row(t))
+    }
+
+    /// Takes the hub's word that a run closed.
+    fn on_closed(&mut self, message: Closed, now: u64) {
+        if self
+            .last_closed
+            .is_some_and(|last_closed| message.run <= last_closed)
+        {
+            return;
+        }
+        if self
+            .earlier_runtimes
+            .is_some_and(|spawned| message.spawned_at <= spawned)
+        {
+            tracing::debug!(
+                series = %self.series.name,
+                run = message.run,
+                "the hub closed a run of the node's earlier runtime, counted already"
+            );
+            return;
+        }
+        match &mut self.live {
+            Some(live) if live.run == message.run => {
+                if live.closing.is_none() {
+                    if let Some(totals) = &message.totals {
+                        live.absorb(totals);
+                    }
+                    live.closing = Some(message.exact);
+                }
+                return;
+            }
+            Some(live) if live.run > message.run => {
+                tracing::debug!(
+                    series = %self.series.name,
+                    run = message.run,
+                    counting = live.run,
+                    "the hub closed a run older than the one counted; it is not counted"
+                );
+                return;
+            }
+            Some(live) => {
+                // An older run whose close never came.
+                live.closing.get_or_insert(false);
+                self.finish(now);
+                if self.live.is_some() {
+                    return;
+                }
+            }
+            None => {}
+        }
+        // A run no sample of reached the Recorder: counted and closed at once.
+        let mut live = Live::new(message.run, message.spawned_at);
+        if let Some(totals) = &message.totals {
+            live.absorb(totals);
+        }
+        live.closing = Some(message.exact);
+        self.start(&live, now);
+        self.live = Some(live);
+        self.finish(now);
+    }
+
+    /// Notes in `node.json` that `live` started.
+    fn start(&mut self, live: &Live, now: u64) {
+        if let Some(store) = &mut self.series.store {
+            let result = store.start_run(OpenRun {
+                started_at: unix(live.spawned_at),
+                h0: self.last_height,
+            });
+            self.series.wrote(result, now);
+        }
+    }
+
+    /// Ends the open run: its totals into the base, its line in `runs.jsonl`. The store counts
+    /// the run even when a file cannot be written, and writes it again later, so the run
+    /// closes here once.
+    pub fn finish(&mut self, now: u64) {
+        let (Some(live), Some(store)) = (self.live, self.series.store.as_mut()) else {
+            return;
+        };
+        let exit = self.view.exit.filter(|exit| exit.0 >= live.spawned_at);
+        let requests = self.view.requests.saturating_sub(self.rq_mark);
+        let ended = store.end_run(ClosedRun {
+            ended: unix(live.last_seen),
+            class: exit.map(|exit| exit.1),
+            code: exit.and_then(|exit| exit.2),
+            h1: live.h1,
+            totals: Counters {
+                zeal_requests: requests,
+                ..live.counters
+            },
+            exact: live.closing.unwrap_or(false),
+        });
+        self.series.wrote(ended.map(|_| ()), now);
+        self.last_closed = Some(live.run);
+        self.last_closed_spawn = self.last_closed_spawn.max(Some(live.spawned_at));
+        self.rq_mark = self.view.requests;
+        self.live = None;
+    }
+
+    /// Ends the open run at a clean exit, if its probe moved on: the hub's close may not have
+    /// come yet. A run still live stays open in `node.json`, and the next start closes it.
+    pub fn finish_at_exit(&mut self, now: u64) {
+        if let Some(live) = &mut self.live
+            && !self.view.live(live.run)
+        {
+            live.closing.get_or_insert(false);
+            self.finish(now);
+        }
+    }
+
+    fn row(&mut self, t: u64) -> Row {
+        let view = &self.view;
+        let base = self
+            .series
+            .store
+            .as_ref()
+            .map_or_else(Counters::default, SeriesStore::base);
+        let run = self
+            .live
+            .map_or_else(Counters::default, |live| live.counters);
+        let total = base.plus(run);
+        let sample = view
+            .resources
+            .as_ref()
+            .filter(|sample| view.live(sample.run));
+        let rss = sample.map_or(0, |sample| sample.memory_bytes);
+        let net_seen =
+            self.live.is_some_and(|live| live.net_seen) || base.net_in > 0 || base.net_out > 0;
+        Row {
+            t,
+            up: view.probe.is_some(),
+            height: view.height,
+            headers: view.headers,
+            peers: view.peers,
+            cpu_secs: total.cpu_secs,
+            rss,
+            rss_max: self.series.take_memory(rss),
+            read: total.read,
+            written: total.written,
+            net_in: net_seen.then_some(total.net_in),
+            net_out: net_seen.then_some(total.net_out),
+            up_secs: total.up_secs,
+            data: self.data,
+            fds: sample.and_then(|sample| sample.descriptors),
+            threads: sample.and_then(|sample| sample.threads),
+            zeal_requests: total
+                .zeal_requests
+                .saturating_add(view.requests.saturating_sub(self.rq_mark)),
+            estimated_height: view.estimated,
+        }
+    }
+}
+
+/// Zeal's own series: one run per session of Zeal, from the hub's row.
+#[derive(Debug)]
+pub struct ZealSeries {
+    pub series: Series,
+    /// This session, once its start is noted.
+    live: Option<Live>,
+}
+
+impl ZealSeries {
+    pub fn new(files: SeriesFiles) -> Self {
+        Self {
+            series: Series::new(super::ZEAL.into(), files, "Zeal's own history".into()),
+            live: None,
+        }
+    }
+
+    pub fn tick(&mut self, sample: Option<NodeResources>, now: SystemTime) -> Option<Row> {
+        let t = unix(now);
+        if !self.series.open(t) {
+            self.series.memory = 0;
+            return None;
+        }
+        let mut live = match self.live {
+            Some(live) => live,
+            None => {
+                // This session's run starts with the hub's row of Zeal.
+                let started = sample.as_ref().map_or(now, |sample| sample.spawned_at);
+                if let Some(store) = &mut self.series.store {
+                    let result = store.start_run(OpenRun {
+                        started_at: unix(started),
+                        h0: None,
+                    });
+                    self.series.wrote(result, t);
+                }
+                Live::new(0, started)
+            }
+        };
+        if let Some(sample) = &sample {
+            live.absorb(sample);
+        }
+        self.live = Some(live);
+        let total = self
+            .series
+            .store
+            .as_ref()
+            .map_or_else(Counters::default, SeriesStore::base)
+            .plus(live.counters);
+        let rss = sample.as_ref().map_or(0, |sample| sample.memory_bytes);
+        Some(Row {
+            t,
+            up: true,
+            cpu_secs: total.cpu_secs,
+            rss,
+            rss_max: self.series.take_memory(rss),
+            read: total.read,
+            written: total.written,
+            up_secs: total.up_secs,
+            fds: sample.as_ref().and_then(|sample| sample.descriptors),
+            threads: sample.as_ref().and_then(|sample| sample.threads),
+            zeal_requests: total.zeal_requests,
+            ..Row::default()
+        })
+    }
+
+    /// Ends this session's run at a clean exit, `exact: true`.
+    pub fn finish(&mut self, now: u64) {
+        let (Some(live), Some(store)) = (self.live, self.series.store.as_mut()) else {
+            return;
+        };
+        let result = store.end_run(ClosedRun {
+            ended: now,
+            class: None,
+            code: None,
+            h1: None,
+            totals: live.counters,
+            exact: true,
+        });
+        self.series.wrote(result.map(|_| ()), now);
+        self.live = None;
+    }
+}
+
+/// The computer's series: its busy CPU-seconds add up the busy cores over the time between
+/// its samples, as the Recorder sees them.
+#[derive(Debug)]
+pub struct MachineSeries {
+    pub series: Series,
+    /// Busy CPU-seconds and recorded seconds this session.
+    cpu_secs: f64,
+    up_secs: f64,
+    /// The sample the last tick took.
+    last_at: Option<SystemTime>,
+    /// The longest time between two samples that is counted: a longer one is a gap (a sleep
+    /// of the computer), not busy time.
+    gap: Duration,
+}
+
+impl MachineSeries {
+    pub fn new(files: SeriesFiles, every: Duration) -> Self {
+        Self {
+            series: Series::new(
+                super::MACHINE.into(),
+                files,
+                "the computer's history".into(),
+            ),
+            cpu_secs: 0.0,
+            up_secs: 0.0,
+            last_at: None,
+            gap: every.saturating_mul(3),
+        }
+    }
+
+    pub fn tick(&mut self, sample: Option<MachineResources>, now: SystemTime) -> Option<Row> {
+        let t = unix(now);
+        if !self.series.open(t) {
+            return None;
+        }
+        if let Some(sample) = &sample {
+            if let Some(last) = self.last_at
+                && let Ok(between) = sample.at.duration_since(last)
+                && between <= self.gap
+            {
+                let secs = between.as_secs_f64();
+                let busy = sample
+                    .cpu_busy_cores
+                    .filter(|busy| busy.is_finite() && *busy >= 0.0);
+                self.cpu_secs += busy.unwrap_or(0.0) * secs;
+                self.up_secs += secs;
+            }
+            self.last_at = Some(sample.at);
+        }
+        let base = self
+            .series
+            .store
+            .as_ref()
+            .map_or_else(Counters::default, SeriesStore::base);
+        let rss = sample.as_ref().map_or(0, |sample| {
+            sample.memory_available_bytes.map_or(0, |available| {
+                sample.memory_total_bytes.saturating_sub(available)
+            })
+        });
+        Some(Row {
+            t,
+            up: true,
+            cpu_secs: base.cpu_secs + self.cpu_secs,
+            rss,
+            rss_max: self.series.take_memory(rss),
+            read: base.read,
+            written: base.written,
+            // Finite and not negative: `as` rounds the seconds down.
+            up_secs: base.up_secs.saturating_add(self.up_secs as u64),
+            zeal_requests: base.zeal_requests,
+            ..Row::default()
+        })
+    }
+}

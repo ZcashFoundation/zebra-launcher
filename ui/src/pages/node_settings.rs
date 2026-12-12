@@ -310,20 +310,24 @@ fn RemoveNode() -> impl IntoView {
         if removing.get_untracked() {
             return;
         }
-        let target = state.node_untracked();
+        // The id, read now: the `nodes` event the removal sends may dispose of the node's
+        // state before the answer lands.
+        let (target, name) = state
+            .node_untracked()
+            .info
+            .with_untracked(|info| (info.id.clone(), info.name.clone()));
         let delete = keep.get_untracked() == Keep::Nothing;
-        let name = target.info.with_untracked(|info| info.name.clone());
         removing.set(true);
         outcome.clear();
         spawn_local(async move {
-            let result = api::remove_node(&target.id(), delete).await;
+            let result = api::remove_node(&target, delete).await;
             // A removal that could not delete all of the node's files has still taken the node
             // off the list: the backend saves the list first. Its error says so.
             let gone = match &result {
                 Ok(_) => true,
                 Err(_) => api::list_nodes()
                     .await
-                    .is_ok_and(|list| list.iter().all(|info| info.id != target.id())),
+                    .is_ok_and(|list| list.iter().all(|info| info.id != target)),
             };
             if gone {
                 // The page goes with the node; the overview shows the nodes left, and what
@@ -427,7 +431,7 @@ fn RemoveNode() -> impl IntoView {
                         {move || {
                             // A node added later has a folder of its own, which goes too; the
                             // first node keeps its files in the launcher's own folders, which
-                            // stay.
+                            // stay but for its stored history.
                             match node().info.with(|info| info.own_folder.clone()) {
                                 Some(folder) => view! {
                                     ", then its folder "
@@ -435,7 +439,7 @@ fn RemoveNode() -> impl IntoView {
                                     ". The node leaves the list."
                                 }
                                 .into_any(),
-                                None => "; its data folder and the launcher's own files stay. The node leaves the list."
+                                None => "; its stored history goes too, and the rest of its data folder and the launcher's own files stay. The node leaves the list."
                                     .into_any(),
                             }
                         }}

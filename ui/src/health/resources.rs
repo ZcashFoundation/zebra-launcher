@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     ExitClass, ExitInfo, MachineResources, MemoryPressure, Network, NodeId, NodeInfo, NodeKind,
-    NodeResources, VolumeUsage,
+    NodeResources, VolumeUsage, metrics::names,
 };
 
 use super::{Action, Facts, Level, STALE_AFTER, Verdict, for_text};
@@ -21,7 +21,6 @@ use crate::{
         Episode, FreeBelow, MachineHistory, MemoryCondition, VOLUME_GAP, available_share,
         commit_share, volume_fresh,
     },
-    metrics_history::names,
     pages::dashboard::resources::{idle_line, machine_text, root_name},
     resource_history::{RATE_WINDOW, ResourceHistory},
 };

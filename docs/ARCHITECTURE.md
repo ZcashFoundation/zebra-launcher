@@ -26,13 +26,13 @@ kept as the historical design record; where the two differ, this file describes 
 |        | log ring + broadcast<LogLine>       config, RPC monitor, metrics poller   |
 |        |                                                                           |
 |        v                                                                           |
-|      spawner thread (std::process::Command, PDEATHSIG / Job Object)                |
+|      one spawner thread for every node (PDEATHSIG / Job Object)                    |
 +--------|---------------------------------------------------------------------------+
          | stdin pipe (closed = stop), stdout/stderr drained
          v
    zebrad (sidecar "zeal-zebrad[-beta|-nightly]"), one process per node;
    the first node's ports:
-       RPC      127.0.0.1:8232  <-- cookie-auth JSON-RPC poll every 5 s (status strip)
+       RPC      127.0.0.1:8232  <-- cookie-auth JSON-RPC polls: the tip every 10 s, the rest every minute
        metrics  127.0.0.1:9999  <-- Prometheus <-- Grafana 127.0.0.1:3000 (optional)
        P2P      [::]:8233
 ```
@@ -41,8 +41,8 @@ kept as the historical design record; where the two differ, this file describes 
 
 | Path | Role |
 | --- | --- |
-| `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, resource samplers, paths, end-of-support and install kind. |
+| `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors), and the stored history's rows and the chart series built from them (`history`: rates with gaps, by-height lines, at most 720 points). Builds natively and to wasm; no tokio, no Tauri. |
+| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, paths, end-of-support and install kind. |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
 | `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
 | `src-tauri` | Thin Tauri 2.12 app: commands, the `Channel` bridge, per-channel sidecar and offline documentation resources, tray, updater, exit flow, capabilities. |
@@ -53,14 +53,38 @@ for the launcher version; `ZEBRAD_VERSION`/`ZEBRAD_COMMIT`/`ZEBRAD_DATE` for Sta
 the `ZEBRAD_BETA_*` and `ZEBRAD_NIGHTLY_*` root pins for the other channels; and
 [`rust-toolchain.toml`](../rust-toolchain.toml) for the toolchain.
 
+## Actors
+
+Each piece of state has one writer: an actor owns it, and the others read what it publishes
+over `watch`, `broadcast` or `mpsc` channels. An actor is a task, or a thread of its own
+where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMENT.md#no-mutexes)).
+
+| Actor | Runs as | Owns (single writer of) | Publishes | Read by |
+| --- | --- | --- | --- | --- |
+| Registry, one | a task | the node list and each node's runtime | `watch<Arc<Vec<NodeHandle>>>`, `watch<Vec<NodeSummary>>` | commands, the bridge, the herd, the Recorder, the machine sampler |
+| Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, commands |
+| Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the bridge |
+| Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
+| Spawner, one | the thread `zebrad-spawner` | every node's spawn; on Linux `PDEATHSIG` follows that thread, which lives as long as the registry | — | the supervisors |
+| RPC monitor, one per node | a task | the run's `RpcClient` (its cookie and connections) and the tiers' timers | `stats`, `details`, `rpc_error` and `rpc` (the client); every request adds to `NodeHandle.requests` | the herd, the Recorder, the bridge's tick, `get_node_peers` |
+| Metrics poller, one per node | a task | the `/metrics` reads, every 30 s | `watch<Option<MetricsSnapshot>>` | the Recorder, the bridge's tick |
+| ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the bridge's tick |
+| Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the bridge's tick |
+| Herd, one per network | a task, started again by the task beside it after a panic | its agreement engine | `watch<HerdView>` | the bridge, `get_herd` |
+| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl` | `watch<Arc<Latest>>`; series answers | `get_series` |
+| Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
+| Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
+
+What this costs Zeal, measured: [Footprint](#footprint).
+
 ## Nodes
 
 Zeal runs a list of nodes, each a zebrad with its own files, ports, configuration, log
 and restart policy ([MULTI-NODE.md](MULTI-NODE.md) is the design, phases 1 and 2a the
 part built so far). The node registry (`crates/launcher-core/src/registry.rs`) is an
-actor that owns the list and a runtime per node: the node's supervisor, RPC monitor,
-metrics poller, gates (the semaphores below, per node) and log subscription counter,
-created from the node's spec (`NodeSpec`, `crates/launcher-core/src/nodes.rs`); the node's
+actor that owns the list and a runtime per node: the node's supervisor, RPC monitor (and
+the RPC client of its run), metrics poller, request counter, gates (the semaphores below,
+per node) and log subscription counter, created from the node's spec (`NodeSpec`, `crates/launcher-core/src/nodes.rs`); the node's
 files are brought up to date and its actors started in
 `crates/launcher-core/src/runtime.rs`.
 
@@ -71,7 +95,8 @@ files are brought up to date and its actors started in
        │                    ▼
        │          settings actor: launcher.json, settings and node list
        ▼
-  NodeHandle ──▶ the node's supervisor, RPC monitor, metrics poller and gates
+  NodeHandle ──▶ the node's supervisor, RPC monitor and client, metrics poller, requests
+                 and gates
 ```
 
 - **Commands by id.** Callers look a node up by id in the published handles (no round
@@ -127,8 +152,10 @@ files are brought up to date and its actors started in
   zebrad there is one an earlier launcher run left, and the removal fails naming its pid
   (the user stops it, or starts the node and lets Zeal stop it). Then the node leaves the
   list, which is saved, and only then, in a task, its supervisor ends and its chain state
-  is deleted with `delete_node_data`'s rules when asked, then the rest of a folder node's
-  own folder (once the supervisor has closed the log file). Until that deletion ends, a new
+  is deleted with `delete_node_data`'s rules when asked, then its stored history, which the
+  history recorder forgets first so it writes none of it back (`RecMsg::Forget`; also when
+  the state was renamed to `state.deleting` but the rest of it could not be deleted), then the
+  rest of a folder node's own folder (once the supervisor has closed the log file). Until that deletion ends, a new
   node or a new data folder that reaches the removed node's folders is refused
   (`NodeError::DataDirDeleting`). A quit during a long deletion
   so never leaves the node listed with part of its state gone; what cannot be deleted
@@ -161,9 +188,15 @@ files are brought up to date and its actors started in
   which the UI merges by).
 - **Launcher lines** go to the node they are about: an event with a `node` field, or
   inside a tracing span that has one (each node command that changes something runs in
-  one, blocking work and a removal's task included, and so do the node's supervisor, its
-  log-file writer, RPC monitor, metrics poller and resource sampler), goes to that node's
-  log; any other to every node's.
+  one, blocking work and a removal's task included), goes to that node's log; any other
+  is about Zeal (an update check, startup) and stays in the launcher log, out of every
+  node's ring and file. The node's long-lived actors (its supervisor, the supervisor's
+  log-file writer and the exit waiter of each run, its RPC monitor and metrics poller, and
+  the ResourceHub for its tree)
+  outlive a rename by the first run, and the app reads a span's `node` once, when the
+  span is made. So they do not keep a span made when they start: each builds the node's
+  span again from its spec watch when the id changed (`log_span::LogSpan::Node`; the hub
+  each time it logs), and a renamed node's lines name its new id.
 - **The updater** sees the nodes as one: `herd_phase` folds their phases (halted at the
   end of support when any node is, running while any is active), the end-of-support
   estimate is the earliest of the running Mainnet zebrad nodes' (kept while they are
@@ -232,66 +265,162 @@ Each node has one actor task that owns its zebrad child. Nothing else touches it
 | `mpsc<Cmd>` | in | `Start{options}`, `Stop`, `Shutdown`, `Subscribe`, `History{since}`, `Note` (a launcher line for the ring, sent with `try_send`) (`crates/launcher-core/src/supervisor.rs`). `SupervisorHandle::restart` is a `Stop` followed by a `Start`; `send_start` sends a `Start` and returns its answer to wait for, so a command sent after it is handled after the start; a `Start` sent while a stop is under way waits for zebrad to exit, and a `Stop` sent after it cancels it (`SupervisorError::Cancelled`), so the last command wins; applying a config is the `apply_config` Tauri command, built on the same handle. |
 | `watch<Vec<Listener>>` | in | the addresses zebrad will listen on, tried before every spawn (`SupervisorConfig::listeners`) |
 | `watch<Status>` | out | `phase` (`Stopped`, `Starting`, `Running`, `Stopping`, `Backoff{until, crashes}`, `Failed{class}`), `pid`, `started_at`, the `rpc_addr` and `metrics_addr` zebrad logged as opened, `last_exit` (`ExitInfo{code, class, detail, requested}`), `stale`, `restarts` (automatic restarts this launcher session) and `last_stop` (`StopReport{requested_at, exited_at, forced}` for the last requested stop) (`crates/launcher-types/src/lib.rs`) |
-| `watch<Option<TreeProbe>>` | out | the current run's process tree for the resource sampler (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
+| `watch<Option<TreeProbe>>` | out | the current run's process tree for the ResourceHub (`SupervisorHandle::watch_probe`): run id, pid, and the spawn on the wall and monotonic clocks, read once in `install_run` with `Status.started_at`; on Windows also a `Weak` of the run's job, whose only strong reference is the run's `ChildHandle`. `Some` from the spawn until `finalize`, after the exit drain |
+| `mpsc<FinalReq>` | out | Linux, with `SupervisorConfig::final_readings` (a `FinalReadings` whose requests the hub takes): once zebrad exits, the exit waiter, which waits in `waitid(WNOWAIT)` on a thread of its own, sends the run id and the I/O the rusage reports while zebrad is held unreaped, and reaps it once the hub acks or 2 s have passed. It tells the actor first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated: zebrad stopped in time, nothing is killed and the stop is not forced |
 | `broadcast<LogLine>` | out | live log lines, each with a monotonic `seq` |
-| `oneshot` | reply | each command's answer; `History{since}` returns lines from the 10 000-line `VecDeque` ring, for late subscribers |
+| `watch<LogCounts>` | out | the current run's WARN and ERROR lines by level and its stderr lines by stream, with the WARN and ERROR lines of every run (`LogCounts{run, warn, error, stderr, problems_total}`, `SupervisorHandle::watch_log_counts`, `NodeHandle.log_counts`), the launcher's notes included: counted in `record` as each line is kept, the run's counts started again from 0 under the new run's id in `install_run` while `problems_total` carries on, and published as they move; the tick carries them at most every 5 s. The UI badges every node from them (**Log analysis** under [Status and metrics](#status-and-metrics)) |
+| `oneshot` | reply | each command's answer; `History{since}` returns lines from the 2,000-line `VecDeque` ring (`SupervisorConfig::history_capacity`), for late subscribers; a `Subscribe` replays the whole ring, so the replay is at most 2,000 lines too; `LogSubscription::from_seq` keeps of it the lines a subscriber does not hold yet |
 
-The actor also writes a rotating `zebrad.log` for post-crash support. When the file's
-writer falls behind, lines are dropped and the next line written is preceded by
-`[launcher] N lines dropped`. The Tauri side
-(`src-tauri/src/bridge.rs`) sends the retained history, then batches live lines every
-100 ms (or every 1 000 lines) into a `tauri::ipc::Channel<Vec<LogLine>>`. When the
+The actor also writes a rotating `zebrad.log` for post-crash support
+(`crates/launcher-core/src/logfile.rs`), on a thread of its own (`zebrad-log-writer`)
+through a 64 KiB buffer. When the queue to that thread empties, the buffer goes to disk if
+a second has passed since the last such flush, and otherwise once it has, so no line
+waits more than about a second. A buffer that fills goes to disk by itself: at most one
+write a second per node, plus one for each 64 KiB of output beyond that. A rotation
+writes the buffer out first. The queue holds at most 1 MiB of lines (counted in
+an `AtomicUsize`), each charged 64 bytes on top of its own for its channel slot and heap
+block, so short lines cannot make it hold more memory than that: when the writer falls
+behind, a line that would take it past that is dropped, and the next line written is
+preceded by `[launcher] N lines dropped`. Before it
+answers a `Shutdown`, the actor closes the file
+(`LogFileWriter::close`): it waits, at most 2 s, until the writer thread has put the
+queued lines on disk and closed it, so Zeal can exit or delete the node's folder. The Tauri side
+(`src-tauri/src/bridge.rs`) streams one node's log, the one whose Dashboard or Logs page the
+window shows: `subscribe_logs {node}` takes a new turn of the registry's
+(`RegistryHandle::new_log_subscription`, one generation counter for the window in a `watch`,
+not one per node), which ends the previous subscription, to whichever node, and
+`unsubscribe_logs` ends it without another, when no node's page is shown or the window is
+hidden. A forwarder ends as soon as it has been replaced (`LogTurn::replaced`), also when its
+node logs nothing, and lets go of its feed and its channel; it asks its turn
+(`LogTurn::is_current`) before each send too, so nothing goes out after. A node switched away
+from so leaves none behind. A reloaded page's forwarder would go on, since a
+send to its channel still succeeds while the webview lives, but the new page's first call
+replaces it: the UI makes one even when its first page shows no node's log
+(`unsubscribe_logs`, `LogStreams` in `ui/src/app.rs`). It sends the retained history
+(at most 2,000 lines, the ring), then live lines in batches into a
+`tauri::ipc::Channel<Vec<LogLine>>`: a line that finds no batch pending starts one and arms
+a one-shot deadline 100 ms away, and the batch goes out at that deadline, or at once at
+1,000 lines. With no batch pending no deadline is armed, so a quiet node's log wakes
+nothing (`stream::pump_logs`). When the
 bridge lags behind the broadcast, the dropped lines are replaced by one synthetic line
 with `stream: Launcher`, level `WARN`, no timestamp and the message `N lines dropped`,
-which takes the `seq` of the last dropped line. The UI shows that marker, together with
-any `seq` jump before it, as one "… N lines dropped" row; a real line with the same
-`seq` arriving later (the `log_history` command exists for that) replaces the marker.
+which takes the `seq` of the last dropped line. On a marker the UI asks `log_history {node,
+since}` for the lines from the first one it stands for, and `LogBuffer::merge` puts those
+the ring still keeps in their places, a real line with the marker's `seq` replacing the
+marker. What stays missing, together with any `seq` jump before a marker, shows as one
+"… N lines dropped" row. The bridge's batching loop and its marker are in
+`crates/launcher-core/src/stream.rs`.
 
 ## UI and backend IPC
 
 Commands (`src-tauri/src/commands.rs`) return `launcher-types` structs; errors are strings,
 except `apply_config`, which rejects with an `ApplyError {kind, message}`. Every command
 about one node takes its id as `node`: `start_node`, `start_node_killing_stale`,
-`stop_node`, `restart_node`, `read_config`, `apply_config`, `reset_config`, the snapshot
-commands `get_status`, `get_node_stats`, `get_node_details` and `get_metrics`,
-`subscribe_logs`, `log_history`, `choose_data_dir`, `delete_node_data`, and `open_path`
-for a node's folders and metrics page. `list_nodes`, `add_node` (a `NodeDraft`),
+`stop_node`, `restart_node`, `read_config`, `apply_config`, `reset_config`, `get_status`,
+`subscribe_logs`, `log_history`, `get_node_peers` (the node's peer list, asked of zebrad
+now), `choose_data_dir`, `delete_node_data`, and `open_path` for a node's folders and
+metrics page; `unsubscribe_logs` ends the window's log subscription, whichever node it
+streams. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list.
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
-herd](#the-herd).
+herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
+`get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
+Zeal (`zeal`) or of the computer (`machine`) from the stored history
+(`history::SeriesReply`: `series`, at most 720 points each, and `at`, the time of the last
+tick's rows; see "History" in [Status and metrics](#status-and-metrics)). A chart that
+refreshes passes the last answer's `at` as `since` and gets only the points of rows taken
+after it, which it adds to its own; a `since` past `at` (the clock stepped back) gets the
+whole span, which replaces them, and the answer's `since` is then empty. For a span read
+from a coarser tier the Dashboard asks from the start of the step that held `at`, whose
+row stood for the step while it was open, and replaces its points from there. The mock
+answers from rows it keeps of its own samples.
 
-Events carry changes the UI did not ask for: `nodes` (the list, a `Vec<NodeInfo>`,
-whenever a node's info changes), and for each node, as a `NodeEvent {node, value}`,
-`status` (every `Status` change), `node_stats` (every `Option<NodeStats>` change),
-`node_details` (every `Option<NodeDetails>` change: the details behind the stats, from
-the same RPC poll), `metrics` (every `Option<MetricsSnapshot>` change: zebrad's
-Prometheus page, read every 10 s while it runs) and `stale_process` (a zebrad from an
-earlier launcher run blocked the start at launch). The bridge starts a node's forwarders
-when it appears and stops them when it leaves (by handle serial, so a node that gets a
-new id during the first run gets new ones). `node_resources` carries each node's `Option<NodeResources>` the same way (its process
-tree, read every 5 s from the spawn until the run is finalized), with the snapshot
-`get_node_resources {node}`; `machine_resources` carries no node id (every
-`Option<MachineResources>` change: the computer's CPU and memory every 5 s, with the volumes
-that hold the nodes' data folders, read every 30 s), with the
-snapshot `get_machine_resources`. For the updater there are
-`update_info` (every `UpdateInfo` change), `update_state` (its `UpdateState`, when that
-changed) and `update_health_failed` (an `UpdateHealthFailure` after an update that did not
-come back healthy), with the snapshot `get_update_info`.
+Events carry changes the UI did not ask for:
 
-At startup the UI subscribes to every event first and then fetches the node list
-(`list_nodes`), `get_machine_resources` and `get_update_info`, so no
-change falls between the two; each node, once
-the list brings it, fetches its own snapshots (`get_status`, `get_node_stats`,
-`get_node_details`, `get_metrics`, `get_node_resources`) and subscribes to its log, which streams the retained
-history before live lines, so logs need no snapshot request. An event for a node the list
-has not brought yet is dropped; that node's snapshots cover it.
-An event that arrives while a snapshot request is in flight is newer than the snapshot,
-so the UI drops a node's snapshot once an event of the same kind has arrived for that
-node, the list snapshot once a `nodes` event has, and the resource snapshots once an event
-of their kind has (for the updater: `update_info`; an `update_state` that arrives before
-any `update_info` replaces the snapshot's state).
-Log batches are merged by `seq`, so their order does not matter.
+| Event | Payload | When |
+|---|---|---|
+| `nodes` | the list, a `Vec<NodeInfo>` | whenever a node's info changes |
+| `status` | `NodeEvent {node, value: Status}` | every `Status` change of a node, at once: phase changes drive the buttons |
+| `stale_process` | `NodeEvent {node, value: StaleProcessInfo}` | a zebrad from an earlier launcher run blocked the start at launch |
+| `tick` | `Tick {at_ms, nodes, machine, zeal}` | every 5 s while the page is shown, with what changed since the previous tick, and none when nothing did; with every value at once each time the page is said to be shown |
+| `herd` | one network's `HerdView` | whenever it changes, at most once a second per network; a change while the page is hidden waits, and the latest goes out at once on show |
+| `update_info`, `update_state`, `update_health_failed` | `UpdateInfo`, its `UpdateState`, an `UpdateHealthFailure` | every `UpdateInfo` change; its state when that changed; an update that did not come back healthy |
+| `window_shown` | a `bool` | Zeal itself hid (`false`) or showed (`true`) its window, which a webview may not report to the page (below) |
+
+A tick (`launcher_core::tick`) carries, for each node whose values changed, a `NodeTick`
+with its id and each of `stats` (`Option<NodeStats>`, the RPC polls), `details`
+(`Option<NodeDetails>`, the details behind the stats from the same polls), `rpc_error`
+(`Option<RpcProblem>`: Zeal's RPC calls to the node are failing; the UI's `NodeState.rpc_error`
+has it only from ticks, seeded by the full tick its `set_ui_visible(true)` brings at start),
+`metrics`
+(`Option<MetricsSnapshot>`: the families in `KEPT_FAMILIES` of zebrad's Prometheus page, read
+every 30 s while it runs) and
+`resources` (`Option<NodeResources>`: its process tree, read every 5 s from the spawn until
+the run is finalized), `ended` (`Option<NodeResources>`: the last sample of its newest run
+whose sample was withdrawn) and `logs` (`LogCounts`, never `None`: its run's WARN, ERROR and
+stderr lines and the WARN and ERROR lines of all its runs) that changed; then `machine`
+(`Option<MachineResources>`: the computer's CPU and memory every 5 s, with the volumes that hold the nodes' data folders,
+read every 60 s) and `zeal` (Zeal's own row, which the UI does not show yet). A value left
+out is unchanged; on the wire it has no key, while a `None` is `null`. On Linux a run's final
+reading is followed within milliseconds by the run's `None`, so a tick usually finds only the
+`None` in `resources`: `ended` carries the final reading, and the UI files it in the node's
+history before it applies `resources`, skipping one it filed already (a tick with every value
+carries it again). The bridge
+(`src-tauri/src/bridge.rs`) runs one status forwarder per node, started when the node
+appears and stopped when it leaves (by handle serial, so a node that gets a new id during
+the first run gets a new one), and one task that builds a tick every 5 s with a
+`TickBuilder` over the registry's node list, the computer's sampler and the hub's Zeal row
+(`emit_every`). A node new to the builder is carried whole, and a node that left is
+dropped. The values a tick carries have no snapshot command: a full tick brings them (below).
+The others have one: `get_status {node}`, `get_herd` and `get_update_info`.
+
+A hidden page shows nothing, so the ticks and the herd events wait while it is hidden
+(`launcher_core::tick::Visibility`, a `watch<bool>` that is shown at start). The UI sets it
+with `set_ui_visible` on each `visibilitychange` and `window_shown` and once at startup, one
+call at a time so two cannot arrive out of order. Zeal sets it too when it hides its window (to the tray, or
+for the startup error) and shows it (`show_main_window`: the tray's Show, a second launch,
+the macOS dock), since a webview may not report that, and tells the UI with the
+`window_shown` event: `AppState.shown`, which gates what the UI asks for on a timer, is false
+while either the page or Zeal says hidden. While hidden, `tick::emit_every`
+builds nothing. Each time the page is said to be shown, even when it already was, a tick
+with every current value goes out at once and the 5 s interval starts again from it, so the
+UI's call at startup brings every value. `stream::throttle` holds a network's herd change while hidden and sends the latest
+at once on show; a show with nothing changed sends nothing. The UI ends its log subscription
+while hidden and subscribes again with `since` on show. The UI's 1 Hz clock
+(`AppState::now`, `PageClock`) stands still while `AppState.shown` is false: the page hidden
+by the webview, or the window hidden by Zeal, which a webview may not tell the page. Shown
+again, by either, it waits for the tick the show asks for and moves with it, or after 2 s
+without one (the mock, a failed call): moved first, it would read the values from before
+the hide as old as the hide was long, and a node that is fine would read "RPC not answering"
+until the tick landed. `set_ui_visible` carries `AppState.shown` too, from the page's
+`visibilitychange` and from Zeal's `window_shown`, so a stray `visibilitychange` while the
+window is in the tray does not start the ticks, and the last call has the state of now.
+
+At startup the UI listens first and then fetches the node list (`list_nodes`) and
+`get_update_info`, so no change falls between the two, and calls `set_ui_visible`; each
+node, once the list brings it, fetches its status (`get_status`) and calls `set_ui_visible`
+again, since a tick that came before the list was dropped. A node that leaves the list takes
+its UI state with it: its signals, its effect and its status read still out live under a
+reactive owner of its own, a root that no view's cleanup reaches, wherever the node was made
+(a Leptos `on:` handler runs under its view's owner), and `AppState::apply_nodes` disposes of
+it once the list, the selection and the tab no longer name the node (`NodeState::dispose`);
+a log batch or a gap's lines that land later are dropped. The UI subscribes to the log of the
+node whose Dashboard or Logs page is shown while the page is (`log_target`, `LogStreams` in
+`ui/src/app.rs`, one call at a time, the last target winning), and of no other; the
+subscription streams the retained history before live lines, so logs need no snapshot
+request. A node switched away from keeps the lines and the analysis it received, and its
+next subscription asks only for the lines after the last one it took in (`subscribe_logs`'
+`since`, `Insights::next_seq`; `LogSubscription::from_seq` in the backend), so a show or a
+return to its page does not bring the whole ring again; the analysis takes in only lines with
+a `seq` above the last one it took in (`Insights::ingest`), so none counts twice. Once the
+list is in, the UI calls `set_ui_visible` with whether the page is shown, which, shown, brings a tick
+with every value. A status or a tick for a node the list has not brought yet is dropped;
+that node's status read and its `set_ui_visible` cover it. A value that arrives while a
+snapshot request is in flight is newer than the snapshot, so the UI drops a node's status
+read once a `status` event has come for that node, and the list snapshot once a `nodes`
+event has (for the updater: `update_info`; an `update_state` that arrives before any `update_info`
+replaces the snapshot's state). Log batches are merged by `seq`, so their order does not matter.
 `stale_process` may be emitted before the UI listens, so the stale-process banner is
 driven by `status.stale`, which the snapshot carries; likewise `update_health_failed`
 is also in `UpdateInfo.health_failure`. A payload that does not deserialize is shown in
@@ -302,11 +431,14 @@ stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `LogLine`s with `stream: launcher`: the supervisor's notes
 (`zebrad started (pid N)`, `stop requested (stdin closed)`, `restarting zebrad in 4s`,
 `not restarting zebrad (ConfigError)`) and every `tracing` event at INFO or louder from
-the rest of the launcher (a configuration applied or rolled back, an update check, a
-stale process handled, startup), which the layer in `src-tauri/src/logging.rs` forwards
-through `RegistryHandle::note` to the node's `SupervisorHandle::note`. Such a line has a `timestamp` from the launcher's clock
+the rest of the launcher about the node (a configuration applied or rolled back, a
+stale process handled, its post-update check), which the layer in `src-tauri/src/logging.rs` forwards
+through `RegistryHandle::note` to the node's `SupervisorHandle::note`. An event about no
+node (an update check, startup) is left out by `RegistryHandle::note`: the launcher log
+has it, and a copy in every node's ring and file would only crowd out the nodes' own
+lines. Such a line has a `timestamp` from the launcher's clock
 in zebrad's RFC 3339 UTC format, a `level`, the `tracing` `target`
-(`launcher_core::supervisor` for the supervisor's notes, `zeal::updater` and so
+(`launcher_core::supervisor` for the supervisor's notes, `launcher_core::apply` and so
 on for the rest) and the `message` with the event's fields appended as `key=value`;
 `spans` is empty. Forwarding never blocks a logging call: the layer puts the event on a
 bounded queue with `try_send` and the queue feeds the actor the same way, so a flood
@@ -328,10 +460,14 @@ releases page); and "Check for updates" on the dashboard's end-of-support banner
 halt is under 14 days away or zebrad halted. Where `UpdateInfo.can_install` is false
 (`.deb`, development builds) the UI offers "Open releases page" instead of Install.
 
-**Spawning** happens on one dedicated, long-lived OS thread (the spawner) with
-`std::process::Command`, then `tokio::process::Child::from_std`. It must not be a tokio
-blocking-pool thread, because Linux `PR_SET_PDEATHSIG` fires when the spawning *thread*
-exits.
+**Spawning** happens on one dedicated, long-lived OS thread (the spawner,
+`process::Spawner`) with `tokio::process::Command`, inside the runtime the pipes and exit
+notifications are registered with. It must not be a tokio blocking-pool thread, because
+Linux `PR_SET_PDEATHSIG` fires when the spawning *thread* exits. The registry starts one
+spawner and gives it to every node's supervisor (`SupervisorConfig::spawner`), so every
+node's parent-death signal follows that one thread, which lives as long as the registry;
+a supervisor given none (the tests) starts a thread of its own. `Spawner::spawned`
+counts the processes the thread spawned.
 
 **Exit classification.** Reader tasks drain stdout and stderr to EOF before an exit is
 classified (`logs::classify_exit`, then `finalize` in `supervisor/actor.rs`). The
@@ -372,7 +508,7 @@ zebrad; see
 | Launcher exits | the exit flow stops zebrad first; `PR_SET_PDEATHSIG(SIGTERM)` covers a crash | the exit flow stops zebrad first; after a crash zebrad runs on until the next launch finds it through the pidfile | `KILL_ON_JOB_CLOSE` on the per-zebrad Job Object |
 | Stale zebrad on start | pidfile | pidfile | pidfile |
 | Process tree for resource monitoring ([RESOURCES.md](RESOURCES.md)) | from a `/proc` scan every 5 s: the root (checked once against the spawn time), its process group, children of members by parent link (started no earlier than the parent) and members seen before; read parent first | the same rules through libproc: the root, its process group (`proc_listpgrppids`), children of members by parent link (`proc_listchildpids`) and members seen before; `proc_pidinfo(PROC_PIDTASKALLINFO)` for the parent, group and start time, `PROC_PIDTBSDINFO` for a zombie | the job: its process list (`JobObjectBasicProcessIdList`, nested jobs included), each pid checked with `IsProcessInJob` and a zero wait; no parent links. The probe holds the job through a `Weak` for one read at a time, and dropping the run's handle terminates a kill-on-close job, so what is left in it dies at `finalize` even while a read holds the job |
-| CPU, memory, disk I/O and counts of the tree | `stat` (utime + stime, and cutime + cstime of the reaped children), `status` (VmRSS, VmHWM), `io` (read_bytes, write_bytes), the entries of `fd`; the computer from `/proc/stat` and `/proc/meminfo` | `proc_pid_rusage(RUSAGE_INFO_V4)`: user + system time and the reaped children's (Mach ticks × `mach_timebase_info`; not read under Rosetta), the physical footprint and its lifetime peak, disk bytes (a departed member's are lost with it, as XNU rolls up none); threads from `PROC_PIDTASKALLINFO`, open files from `PROC_PIDLISTFDS`; the computer from `HOST_CPU_LOAD_INFO`, `HOST_VM_INFO64`, `hw.memsize`, `vm.swapusage` and `kern.memorystatus_vm_pressure_level` | CPU and all I/O from the job's `JobObjectBasicAndIoAccountingInformation`, exited processes included; per process `GetProcessTimes`, `K32GetProcessMemoryInfo` (working set, its peak, `PrivateUsage`), `GetProcessIoCounters` and `GetProcessHandleCount`, no threads; the computer from `GetSystemTimes` (one processor group only: above one, the computer's CPU is not read), `GetActiveProcessorCount` and `K32GetPerformanceInfo` (memory and commit) |
+| CPU, memory, disk I/O and counts of the tree | `stat` (utime + stime, and cutime + cstime of the reaped children), `status` (VmRSS, VmHWM), `io` (read_bytes, and write_bytes less cancelled_write_bytes, floored at 0: see [Disk I/O](RESOURCES.md#disk-io)), the entries of `fd`; the computer from `/proc/stat` and `/proc/meminfo` | `proc_pid_rusage(RUSAGE_INFO_V4)`: user + system time and the reaped children's (Mach ticks × `mach_timebase_info`; not read under Rosetta), the physical footprint and its lifetime peak, disk bytes (a departed member's are lost with it, as XNU rolls up none); threads from `PROC_PIDTASKALLINFO`, open files from `PROC_PIDLISTFDS`; the computer from `HOST_CPU_LOAD_INFO`, `HOST_VM_INFO64`, `hw.memsize`, `vm.swapusage` and `kern.memorystatus_vm_pressure_level` | CPU and all I/O from the job's `JobObjectBasicAndIoAccountingInformation`, exited processes included; per process `GetProcessTimes`, `K32GetProcessMemoryInfo` (working set, its peak, `PrivateUsage`), `GetProcessIoCounters` and `GetProcessHandleCount`, no threads; the computer from `GetSystemTimes` (one processor group only: above one, the computer's CPU is not read), `GetActiveProcessorCount` and `K32GetPerformanceInfo` (memory and commit) |
 
 - **Stdin-close shutdown** is a proposed upstream, opt-in zebrad flag: zebrad shuts down
   when its stdin reaches EOF and logs `stdin closed, starting shutdown` (target
@@ -471,7 +607,9 @@ Applying an edit:
    stderr plus "rolled back". A launcher exit during the restart restores the `.bak` too,
    since zebrad never loaded the new file. A crash mid-apply rolls back on the next
    launch via the marker. Both ways the interrupted file is kept as
-   `zebrad.toml.abandoned`, and the launcher log names it.
+   `zebrad.toml.abandoned`, and a line in the node's log names it (the first node's
+   rollback runs before the node list is read, and is logged once the list says which
+   node uses the launcher's own files: `runtime::recover_launcher_node`).
 
 `reset_config` (Configure → "Reset to managed defaults", and the post-update recovery
 panel; `RegistryHandle::reset_config`) replaces the file with the minimal one
@@ -518,14 +656,14 @@ directories; the commands in `src-tauri/src/commands.rs` call it off the async r
 
 | Command | Returns | Does |
 | --- | --- | --- |
-| `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor); alpha.4 leftovers with the state size from a walk capped at 50k entries (then a lower bound), done once per session |
+| `get_first_run_info` | `FirstRunInfo` | first run until `settings.first_run_done`; the default data dir and its free space (`statvfs` / `GetDiskFreeSpaceExW`, at the nearest existing ancestor); alpha.4 leftovers with the state size from a walk capped at 50k entries (then a lower bound; 0 as a lower bound when the state folder cannot be read), done once per session |
 | `pick_data_dir` | `Option<String>` | the native folder picker |
 | `choose_data_dir(node, path)` | `NodeDataDirChoice` | checks `path` is absolute and writable and not another node's, saves it as the node's data folder (its default restores the default), rewrites its `state.cache_dir`; returns the node and the free space, the UI decides whether to warn |
 | `free_space(path)` | `Option<u64>` | read-only: the free space at `path` or its nearest existing ancestor; `None` for a relative path, when nothing of it exists, or when it cannot be read. Never creates or saves anything; the wizard and Settings use it for a folder chosen earlier |
 | `import_legacy_state` | `ImportOutcome` | renames `dirs::cache_dir()/zebra/state` into the first node's state dir; across volumes it fails and asks the user to move it by hand, never copying |
 | `delete_legacy_state` | `u64` (bytes freed) | removes `dirs::cache_dir()/zebra/state` only (the peer cache stays), with the rules of `delete_node_data` and the zebra cache dir as the only root; refuses when a node's own state dir is inside that cache dir |
-| `delete_node_data(node)` | `u64` (bytes freed) | removes the node's `<data folder>/state` only (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own and those in every folder under `<app data>/nodes`) or the next deletion removes what was left there; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state |
-| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, `zebrad.toml` and the last 200 lines of its log, then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
+| `delete_node_data(node)` | `u64` (bytes freed) | through `RegistryHandle::delete_data`: removes the node's `<data folder>/state` (a `state` link with the folder it leads to, or alone when that folder is gone), and only inside the launcher's data dir or the node's data folder; the state is renamed to `state.deleting` next to it first, so a quit, a crash or a file that cannot be removed leaves no partly deleted state for zebrad, and the next launch (in the background, next to every node's state, the launcher's own and those in every folder under `<app data>/nodes`) or the next deletion removes what was left there; the bytes come from a size measured earlier in the session, 0 (unknown) otherwise, never from a walk of the whole state. Then the history recorder forgets the node's stored history (`history/`, `node.json`, `runs.jsonl`; `RecMsg::Forget`), so its counters start again from 0; a history that cannot be deleted fails the call after the state went. A deletion that fails once the state was renamed (the rest stays in `state.deleting`) forgets the history all the same, then fails |
+| `copy_diagnostics` | `String` | versions, OS, the resolved zebrad binary, settings (URL credentials redacted), the updater record and pending-update marker, the launcher log, and for every node its spec, the stop grace in effect and in its settings, status and any stale zebrad, node statistics, the problem of Zeal's RPC calls to it, `zebrad.toml` and the last 200 lines of its log, then the newest resource samples of the first node, with one line per process, and of the computer with a line per data volume; never the RPC cookie |
 | `complete_first_run` | `()` | sets `first_run_done`; from then on the nodes that start at launch do |
 
 No node is started before the first run is complete: `firstrun::start_allowed` is the
@@ -543,12 +681,13 @@ the node while it is stopped and removed.
 ```text
 tray menu: Show | Start zebrad | Stop zebrad | Quit      tooltip: "Zeal: zebrad running"
   (several nodes: Show | Start all | Stop all | Quit     tooltip: "Zeal: 2 running, 1 stopped")
-window close --(close_to_tray && tray exists)--> hide; the nodes keep running
+window close --(close_to_tray && tray exists)--> hide; the nodes keep running, and the
+  ticks and herd events wait until the window is shown again
             '--(otherwise)--> last window closed -> ExitRequested
 Quit / ExitRequested -> prevent_exit -> wait for an update install that is replacing the
   launcher's files, capped at 120 s (no install begins any more) -> registry.shutdown():
   every node side by side, each within its own stop grace, capped at the longest
-  max(grace + 10 s, 70 s) -> exit
+  max(grace + 10 s, 70 s) -> the history recorder's flush, capped at 10 s -> exit
 Show / second launch (single-instance) / macOS dock -> show + focus the window
 second launch / macOS dock while quitting -> exit::restart: Zeal starts again after the exit
 ```
@@ -588,19 +727,37 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
 ## Status and metrics
 
 Each node has its own RPC monitor and metrics poller, which follow its supervisor's
-status. `rpc.rs` and `monitor.rs` poll zebrad's cookie-authenticated RPC every 5 s
-(`getblockchaininfo`, `getinfo`, `getmempoolinfo`, `getpeerinfo`; hourly
-`getdeprecationinfo` on Mainnet only) and publish `watch<Option<NodeStats>>` (with
-`best`, the best block's height and hash from the same `getblockchaininfo` state read,
-which the herd compares) and, from
-the same calls, `watch<Option<NodeDetails>>`: the peer list (address, direction, user
-agent, protocol version, state, last seen, ping), the best block hash, headers,
-difficulty, size on disk, the chain supply and value pools in ZEC, the active network
-upgrade, zebrad's user agent and protocol version, and the mempool's bytes and memory.
+status. The monitor makes one `RpcClient` for each run and publishes it as
+`NodeHandle.rpc` (`watch<Option<RpcClient>>`, `None` while the node is not running); the
+herd's probes use its clones. Every request Zeal sends a node, the metrics poller's reads
+included, adds to `NodeHandle.requests`, an `AtomicU64` kept across the node's runs.
+`monitor.rs` polls zebrad's RPC in tiers, each on its own `Cadence` and time limit and apart
+from the others, so a slow or failing call holds up no other tier (`Cadence::default`: the
+tip every 10 s, every 2 s early in a start; `getinfo` and `getmempoolinfo` every minute;
+`getdeprecationinfo` hourly, on Mainnet only). zebrad dates its end of support from its own
+tip, so `eos_from` moves the date earlier by the node's lag, and a node with no tip yet gets
+no date (`end_of_support`); the dashboard's countdown, the health verdict and the updater's
+`eos_within` read the corrected date. The monitor publishes `watch<Option<NodeStats>>`
+(`best`, the best block's height and hash from one state read, which the herd compares;
+`warning`, zebrad's own `getinfo.errors`; `ready`, `None` until Zeal asks zebrad's `/ready`)
+and `watch<Option<NodeDetails>>`. Only the tip is asked until it answers; both appear once
+`getinfo` and `getmempoolinfo`, asked then, have come back. A tier that fails keeps the
+values it last answered, and only the tip's answers refresh `updated_at`. The first failed
+call of any tier sets `watch<Option<RpcProblem>>` (`NodeHandle.rpc_error`: the newest error's
+text and kind, since when, and how many calls failed), which the next answer of the tip
+clears. The status strip, the verdict's RPC rules, the summary and the diagnostics read the
+problem, while zebrad's `warning` shows as zebrad's own, never as an RPC error.
+`monitor::peers`, which `NodeHandle::peers` and the `get_node_peers` command call, asks a
+running node for its peer list now, through the run's client: `None` while the node is not
+`Running`. Nothing polls it, and no tick carries it: the Dashboard asks every 15 s while it
+shows a running node in a visible window (below).
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
-zebrad's `/metrics` page every 10 s while it runs, publishing
-`watch<Option<MetricsSnapshot>>` with the families and samples as exported
-(`zcash_net_peers`; zebrad registers dotted names and its exporter writes underscores);
+zebrad's `/metrics` page every 30 s while it runs (`METRICS_INTERVAL` in
+`launcher_types::metrics`, which the Disk tile's "every 30 s" is built from), publishing
+`watch<Option<MetricsSnapshot>>` with the families in `KEPT_FAMILIES`
+(`launcher_types::metrics`), the ones the UI reads, and their samples as exported
+(`pool_num_ready`; zebrad registers dotted names and its exporter writes underscores): about
+1 KB as JSON where the whole page is 17 KB;
 the snapshot is `None` while zebrad is not running and after three failed reads in a
 row. That feeds the status strip and the dashboard, the primary metrics view;
 `OpenTarget::MetricsEndpoint` opens the raw page in the browser. Grafana is optional and
@@ -608,33 +765,48 @@ run by the user, embedded in its own tab; see [GRAFANA.md](GRAFANA.md).
 
 **RPC client.** `rpc.rs` decodes each response in one typed pass (`Envelope<T>`; a null
 result decodes into an `Option`). Every request carries its own timeout: `REQUEST_TIMEOUT`
-(10 s), or another one through `call_timeout`. When
-zebrad answers with an HTTP status or an empty body (`RpcError::EmptyResponse`), or the
-request fails other than by timing out, the client reads the cookie file again and repeats
-the call once if the cookie changed. `RpcClient::owned_session` reads the cookie once for
-spawned tasks: an `OwnedSession` is `Clone` and `'static`, and a cookie one clone reads
-again reaches the others.
+(10 s), or another one through `call_timeout`. An `RpcClient` is `Clone` and `'static`, and
+its clones share one reqwest client, whose pool keeps connections alive between calls, and
+the `Authorization` header in a `watch`: the cookie file is read on the first call that
+needs it (calls that need it at once share that read) and again when zebrad answers `401`
+or an empty body (`RpcError::EmptyResponse`), or the request fails other than by timing
+out; the call is then repeated once if the cookie changed, and every clone sends the new
+one. `cookie_reads()` counts the reads, for tests.
 
 **Resources.** `resources.rs` measures zebrad's process tree and the computer
-([RESOURCES.md](RESOURCES.md)). `ResourceSampler` follows a supervisor's probe watch (each
-node's runtime runs one, on its own supervisor's): from the spawn until the run is finalized it reads the
-tree at once and then every 5 s, and publishes `watch<Option<NodeResources>>` (`None`
-between runs); unlike the RPC monitor and the metrics poller it does not wait for
-`Running`. `MachineSampler` reads the computer's CPU and memory every 5 s into
-`watch<Option<MachineResources>>`, and every 30 s, and whenever the registry's data folders
+([RESOURCES.md](RESOURCES.md)). One ResourceHub (`resources/hub.rs`) samples every node: the
+registry starts it (`RegistryHandle::hub` returns it), and
+each node's runtime tracks the node on it with the node's spec watch and its supervisor's
+probe watch. From a run's spawn until the run is finalized, the hub reads that tree at once,
+then on its shared tick every 5 s, when one `Reader::trees` call reads every node's tree (on
+Linux from one `/proc` scan, listing the `fd` folders every 6th tick), and publishes each
+node's `watch<Option<NodeResources>>` (`None` between runs); unlike the RPC monitor and the
+metrics poller it does not wait for `Running`. On Linux it also takes each run's final
+reading, when the supervisor asks while it holds the exited zebrad unreaped: the zombie's
+CPU times and the I/O its exit reported, so a run's last seconds count (RESOURCES.md, "Final
+reading"); `runtime::spawn` makes that channel before the supervisor exists, and gives the hub
+its requests when it tracks the node. When the hub withdraws a node's sample, or replaces it with
+a newer run's, it first publishes that sample as the run's last
+(`watch<Option<NodeResources>>`, `NodeHandle.ended`), for the tick, which reads the samples
+only every 5 s. It names the node in what it logs from the
+spec watch, so a node the first run renames logs under its new id. In the same call it reads
+Zeal's own process, from the hub's start, into `HubHandle::zeal` (RESOURCES.md, "Zeal's own
+row"): without the nodes' trees and Zeal's rollup on every platform, and on Linux without
+the I/O of the nodes Zeal reaped; not measured on Windows. `MachineSampler` reads the computer's CPU and memory every 5 s into
+`watch<Option<MachineResources>>`, and every 60 s, and whenever the registry's data folders
 change (`RegistryHandle::watch_data_dirs`), the volumes that hold them (`firstrun::volume`:
 `statvfs` and the mount point on Unix, `GetDiskFreeSpaceExW` and `GetVolumePathNameW` of
 the folder with its links resolved on Windows), one read at a time for each folder, each on a task of its own, since a dead
 network mount can hang it: a hung folder keeps its last reading, with its time, and the
 other folders' readings go on.
 Each read is a
-`spawn_blocking` task that takes its inputs by value and returns an owned reading, and each
-sampler is an actor that owns its state. `resources/fold.rs` keeps the tree's totals
+`spawn_blocking` task that takes its inputs by value and returns an owned reading, and the
+hub and the machine sampler are actors that own their state. `resources/fold.rs` keeps the tree's totals
 continuous across exits: each live process counts its own CPU and its reaped children's,
 and a process that left without reaching a live member's rollup moves its last-seen
 counters to a lost total; the published totals never fall within a run. A read that spans
 a probe change is dropped, failures are logged once per run, and a reader panic stops
-sampling until the next run; each tick logs its read time at debug (about 4 µs per process
+sampling that node until its next run; each tick logs its read time at debug (about 4 µs per process
 on the computer: 0.6 ms for 150 processes, 11 ms for 2,600). Linux reads `/proc`
 (`resources/linux.rs`, no `unsafe`), macOS libproc and Mach's host statistics
 (`resources/macos.rs`), and Windows the node's job and a few calls per process
@@ -642,26 +814,85 @@ on the computer: 0.6 ms for 150 processes, 11 ms for 2,600). Linux reads `/proc`
 around those OS calls. The fold's rule for a departed member follows the OS: Linux rolls a
 reaped child's CPU and I/O into its parent, macOS only its CPU, and on Windows the job's
 totals replace the sum; a member missing from readings and back within a minute (XNU may
-refuse an exiting process while it tears it down) had not left. On other platforms the samplers publish `None` and the dashboard's
+refuse an exiting process while it tears it down) had not left. On other platforms the hub and the machine sampler publish `None` and the dashboard's
 Resources card stays hidden.
 
-**Dashboard.** The UI keeps three histories since the launcher opened; nothing is persisted.
+**History.** The history recorder (`crates/launcher-core/src/recorder.rs`, RESOURCES.md, "The
+Recorder thread") is one OS thread, `zeal-recorder`, that every 10 s borrows every node's
+watches (`recorder::NodeFeed`), Zeal's row and the computer's, and stores one row of each,
+with lifetime counters, in tier files in the node's data folder (`<data>/zeal/history` and
+`<data>/zeal/machine` for Zeal and the computer), with `node.json` and `runs.jsonl` per
+series. `start` makes its std `mpsc` channel before the registry, whose hub
+(`RegistryConfig::recorder`) sends it each run's close (`RecMsg::RunClosed`, once per run,
+`exact` after the run's final reading, and before any sample of the next run) and the memory
+of every sample (`RecMsg::Memory`). The thread publishes `watch<Arc<Latest>>`: each series'
+row and its rows from 1 minute, 10 minutes and a day before, and since when a write has
+been failing. It appends its buffered rows every 5 minutes (each append dirties a page of
+each tier file again, so appending every minute cost the disk about 12 times the rows' bytes);
+the exit flow flushes it once the nodes stopped (`RecorderHandle::flush`: a last row, the
+closed runs, every file written, those of the last 5 minutes synced). It answers chart series as they are asked for
+(`RecorderHandle::series` sends `RecMsg::Series`, the answer comes on a oneshot): a node's,
+Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hours, the
+1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
+`history::series_from_rows`, for the `get_series` command. `AppState::recorder` keeps its
+handle. The Dashboard's charts and sparklines read it (below).
+
+**Dashboard.** The Dashboard's charts and sparklines draw the stored history.
+`ui/src/series.rs` keeps what `get_series` gave for the shown node and the computer: CPU,
+memory, read and write rates, height, blocks behind and peers (the count; the directions
+come only from the peer lists). The page asks for them at once and every 30 s while it is
+on screen in a shown window, each time with `since` from where the last answers reached,
+and takes the answers of all kinds together, one ask at a time. Answers that land after the
+series started over, for another node or span or for the same one picked again (the series'
+version moved), are dropped: they follow points the series no longer has. A node or range
+picked, or the page shown again, while an ask is out is asked for as soon as that ask
+lands, not 30 s later; the interval's own asks do not queue behind it. A range reads a span: 15 min and 1 h the
+last hour, 4 h the last 6 hours, each cut to the range back from the newest row, and All
+all of the stored history. The Height and Peers tiles' deltas come from it over every
+range, as their sparklines do, and so does the Blocks per minute, so they reach past a start
+of Zeal or of the page; over All they say since when they count (`since 23 Oct, 21:13`). The points' times are the backend's,
+so a chart is built again only when an answer brings new points (the series' version) or
+the range changes, never on the page's 1 s clock: a chart's data holds NaN at its
+gaps, and a memo compared by value would tell its readers it changed every time it ran.
+Besides, the UI keeps four histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
-monitor's 5 s polls; the peer list of the same poll adds the inbound and outbound counts)
-and answers, over a window, the block rate, the ETA to the tip, the last height change and
-how long the peer count has been low. `ui/src/metrics_history.rs` holds every
-`MetricsSnapshot` reduced to the families the page derives series from (`KEPT_FAMILIES`:
-disk and memory bytes, the network byte counters, ready and unready peers, downloads in
-flight, the checkpoint height and so on; 4 h of 10 s snapshots), the newest kept whole for
-the one-off gauges. `ui/src/resource_history.rs` holds the samples of the node's process tree
-(4 h of 5 s samples, the newest minute with their process lists) and answers the one-minute
-rates of CPU and disk I/O, each process's rates, the sparklines of the current run, the
-charts of every sample in a range (with a gap at a restart or after 15 s without samples) and
-the last run's summary. `ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s
-samples) and answers its CPU busy over a span, its figures beside a node's sample, and the
-episodes of the disk and memory verdicts, which it carries past the samples it lets go. Tiles
-and charts read them over the range the user picks (15 min, 1 h, 4 h, all); the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`), so
-they do not move with the range control.
+monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
+was asked for (up to 4 h of the Dashboard's asks every 15 s; a time reads the counts of the
+newest list at most 30 s before it). It answers, over a window, the block rate, the ETA to
+the tip, the last height change and how long the peer count has been low, and whether the
+lists of the current run cover the last 15 minutes without an inbound peer: lists at most
+30 s apart from one at or before that time up to now, none with an inbound peer (two lists
+far apart, from two visits to the Dashboard, cover nothing between them). `ui/src/metrics_history.rs` holds every
+`MetricsSnapshot` reduced to the families the page reads (`KEPT_FAMILIES` in
+`launcher_types::metrics`: disk and memory bytes, the network byte counters, ready and unready peers, downloads in
+flight, the checkpoint height and so on; 4 h of 30 s snapshots), the newest one included.
+`ui/src/resource_history.rs` holds the samples of the node's process tree
+(the newest 180 of 5 s samples, 15 minutes, the newest minute with their process lists;
+counted, not aged out, so a stopped node keeps its last run's) and answers the one-minute
+rates of CPU and disk I/O, each process's rates and the last run's summary. No rate is taken
+over more than 15 s of a run without samples, such as a hidden page's.
+`ui/src/machine_history.rs` holds the computer's samples (4 h of 5 s samples) and answers its
+CPU busy over a span and the episodes of the disk and memory verdicts, which it carries past
+the samples it lets go. The tiles read them over the range the user picks up to 4 h (the
+Mempool sparkline and the Mempool and Disk deltas over All too). A figure from them whose
+samples start after the range does, as in the hours after Zeal or the page starts, says
+since when (`Range::since`: more than a minute late), not `in the last 4 h`; the sync hero's rate and ETA use a fixed 15 min window (`HERO_RATE_WINDOW`),
+so they do not move with the range control.
+The four histories keep their samples in the order of their dates, which their windows
+search by, and a sample dated before the newest one kept means the wall clock stepped back
+(an NTP step, a dual-boot computer whose clock keeps local time). Every sample kept was then
+taken before the new one, however it is dated, and how long before is not known: the
+statistics, metrics and computer histories start again from the new sample, so no rate,
+delta or episode spans the step, as in the stored history, whose first row after a step
+starts with a gap. The peer lists, which the Dashboard asks for one at a time, start again
+from a list asked for before the newest. The computer's history first lets its samples go
+into the episodes it carries, which take a reading dated before the one before it for a gap,
+as they take a sleep; a volume reading only when it is a read interval (60 s) or more
+before, since a volume that holds several nodes' folders falls back to another folder's
+slightly older read when a folder leaves the list or its read fails. The resource history
+drops only the samples dated after the new one: its rates take no interval, and its memory
+mean no sample, from more than their span of the run's own clock before the newest sample,
+so a minute after a step is still one minute.
 
 **Health verdict.** `ui/src/health.rs` folds the status, the latest statistics, both
 histories, the log analysis and the updater state (`HealthInput`) into one `Verdict`: a
@@ -683,7 +914,7 @@ syncing Mainnet zebrad whose chain may not fit its disk (21),
 then the end-of-support warning (16); then syncing (17) and healthy at the tip (18). The resource rules (`ui/src/health/resources.rs`, docs/RESOURCES.md) each have
 a sustain time and a leave margin (`machine_history::Episode`), and rules 2, 3 and 15 add a
 sentence when the memory or the disk had run short in the minute before an exit. Rule 0, `Verdict::connecting`, stands in before the first status. The thresholds
-are the named constants at the top of the file (`STALE_AFTER` 30 s, `RPC_FIRST_ANSWER`
+are the named constants at the top of the file (`STALE_AFTER` 45 s: three tips missed and 15 s to spare, `RPC_FIRST_ANSWER`
 60 s, `RPC_SILENT_PROBLEM` and `SLOW_START` 5 min, `NO_PEERS_FOR` 2 min, `FEW_PEERS` 3 for
 `FEW_PEERS_FOR` 5 min, `STALL_ATTENTION` 2 min and `STALL_PROBLEM` 10 min behind the tip,
 `STALL_AT_TIP` 10 min, `RECENT_ERRORS` 10 min, `RECENT_CRASH` 1 h, `CRASH_LOOP` 3,
@@ -701,28 +932,46 @@ shows the verdict with its actions and the Copy summary button beside the sync h
 (figure, meter, rate, ETA, last block, and the checkpoint or full-validation line from the
 metrics and the log). `tiles.rs` holds the range row with its freshness sentence and the
 six stat tiles with sparklines (Height, Blocks per minute, Peers, Mempool, Disk, Uptime)
-from the statistics history, the metrics and the free space on the node's data volume
-(Disk) and the status (Uptime); the Peers and Disk tiles take the warning tone while the
-verdict's peer or disk rules hold. The page itself
+from the stored history (the Height and Peers sparklines and deltas, and the Blocks per
+minute from the heights; `count_change`), the statistics history, the metrics and the free space on
+the node's data volume (Disk) and the status (Uptime); the Peers and Disk tiles take the
+warning tone while the verdict's peer or disk rules hold. The page itself
 mounts the two inline SVG line charts (`ui/src/charts.rs`, no chart library; hover
-crosshair, keyboard navigation and a table view): "Blocks behind the tip" and "Peers" by
-direction, whose table adds the peer set's ready and unready counts from the metrics. A
+crosshair, keyboard navigation and a table view) of the stored history: "Blocks behind the
+tip", whose table adds the height and the estimated tip, and "Peers", the count, whose table
+adds the Outbound and Inbound counts where a peer list reaches (a dash elsewhere: lists come
+only while the page is shown) and the peer set's ready and unready counts from the metrics. A
 chart's `Unit` (counts, the default; cores; memory in binary units with ticks on whole GiB;
 bytes per second) writes its axis, end label, tooltip, table and summary, and a non-finite
 value is a gap in its line. `resources.rs` is the Resources card under the charts (see
 [RESOURCES.md](RESOURCES.md)): four tiles (CPU, Memory, Disk or I/O, Processes) with rates
-over the last minute, three charts on the range control (CPU and memory beside the
-computer's, and disk I/O read and written), the table of the node's processes in tree order,
+over the last minute and sparklines and three charts of the stored history on the range
+control (CPU and memory beside the computer's, and disk I/O read and written), the table of
+the node's processes in tree order,
 and a line about the computer's CPUs (busy over the last minute), memory and swap (commit on
 Windows, memory pressure on macOS). It stays
 hidden until the node's first sample, a stopped node shows its last run instead of live
-values, and a running node whose sampler stopped after a panic says it is not measured until
+values, and a running node whose sampling stopped after a reader panic says it is not measured until
 the next run; only its Memory tile takes a tone, the warning while the verdict's memory rule
 holds. `activity.rs` is the activity row: Recent problems and This run (views from
 `ui/src/components/log_insights.rs`) and the Peers card with its caption, the table of
-connected peers from `NodeDetails` and the handshake and obsolete-peer counters from the
-metrics. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
-statistics, the details, the settings, the metrics and the log facts. Every other slot
+connected peers and the handshake and obsolete-peer counters from the metrics. The table and
+the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
+page asks for it with `get_node_peers` at once and every 15 s (`PEERS_INTERVAL`) while it is
+the shown tab, the window is visible (`AppState.shown`, from `visibilitychange` and
+`window_shown`) and the node
+is `Running` and has answered in this run (it has statistics), one ask at a time per node
+(a node selected again while its ask is out gets no second one), each list filed as of the
+time it was asked for. A list that lands once the node no longer runs is
+dropped, and a node that stops loses its list. A failed ask keeps the last list, and the
+first failure of each node's streak shows in the error banner. The node keeps where its asks
+stand (`NodeState.peer_ask`), not the page, so a visit while its ask is out sends no second
+one and a streak's banner shows once, however often the page is left. The caption says the P2P port is not
+reachable only at the tip and when the lists of the run cover the last 15 minutes without
+an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
+statistics, the details, the settings, the metrics and the log facts. A stopped node's Chain
+card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
+outlive the page, which is mounted only while it is shown. Every other slot
 renders in every state: loading, running, stopped and refetching replace values in place.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
@@ -730,10 +979,28 @@ summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing
 the tip, at the tip, slow, stalled, waiting for genesis), deduplicated warnings, errors
 and stderr lines with counts, lines per minute by level over the last hour, and the
 startup milestones of the current run (state opened, peers, RPC, first progress report)
-with the peer, checkpoint and mempool facts. The Logs page shows these cards in a
+with the peer, checkpoint and mempool facts. The log is streamed only while the node's
+page is shown, so two things do not rest on its lines alone. A minute whose lines never
+reached the analysis (a replay or a batch that starts past the line after the last one it
+took in, or a gap marker: the ring let them go before the log was streamed again) is
+unknown, not quiet: the activity chart draws it as a dashed outline whose tooltip says it
+was not received, and its table row has dashes. And the runs follow the status too: each
+spawn the status shows (`Status.started_at`) starts a run, its facts afresh, even when its
+first lines never came (`Insights::run_spawned`); zebrad's first line of a run, when it
+comes, belongs to the run the status started for it, and while that line has not come,
+the lines from before the run's spawn, which a replay brings, tell nothing of it (an earlier
+run's start line among them counts as an earlier run). The Logs page shows these cards in a
 collapsible analysis panel, with the stage card and the activity chart; the dashboard
 shows the recent problems and This run; picking a problem filters the Logs page to it. The
-Logs tab carries a count of problems that arrived while the page was not shown.
+Logs tab and the node's sidebar item carry a count of the problems that came since the node's
+Logs page was last looked at (`NodeState::unseen_problems`): the growth of `problems_total` in
+the backend's `LogCounts`, which the ticks bring, since the counts taken when the page was
+looked at ("N warnings or errors since you looked"). The backend counts every line it records,
+so lines the stream left out (a gap marker, a replay past what the ring kept) keep their
+problems on the badge; the badge moves with the ticks. That total counts the WARN and ERROR lines of every run
+and a new run carries it on, so a run that ended since the look keeps its problems on the badge,
+even when its last counts never arrived (ticks coalesce, and none go out while the window is
+hidden); counts that went back, from a new supervisor, are all unseen.
 
 **Run events.** This run lists the newest events of the current run, newest first, from two
 sources (`Insights::events`, `ui/src/insights/events.rs`). The log gives the run's
@@ -757,7 +1024,9 @@ lists every flag, and [ui/README.md](../ui/README.md#develop-in-a-browser-mock-m
 describes the states. The dashboard's verdicts come from `?running` (zebrad is already
 running when the page loads), `?stalled` (the height stops while the tip estimate creeps
 on: "Sync stalled"), `?nopeers` (0 peers everywhere and an empty peer list: "No peers" once
-two minutes of samples agree), `?crashloop` (zebrad panics about 15 s after every start and
+two minutes of samples agree), `?rpcfail` (Zeal cannot read the RPC cookie: no statistics,
+the strip's "RPC error" and "Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC
+not answering" after a minute), `?crashloop` (zebrad panics about 15 s after every start and
 is restarted after 5, 10 and 20 s: "zebrad crashed", then "Crash loop", with the exits and
 restarts on This run), `?eos=soon` and `?eos=halt` (the end-of-support warning and halt),
 `?stale` (an earlier zebrad still running), and `?update=countdown` and `?update=health`
@@ -812,7 +1081,8 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   statistics, not counted), catching up (syncing, or in its probation of 2 minutes, 10 s for
   one already at the tip), in agreement (within 2 blocks), racing, lagging, stalled, forked
   or unknown (probes failed twice; it is set aside for 30 s so it holds up no one), with a
-  10 s debounce across two rounds. The herd is off (fewer than two witnesses), checking,
+  10 s debounce across two rounds. The herd is off (fewer than two witnesses, or fewer than
+  two running nodes with a vote, when the actor runs no rounds at all), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
   NU7, 25 s from it, from zebrad 7.0.0's activation heights in `herd/upgrades.rs`),
@@ -822,10 +1092,17 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   (zebrad's channels count as families) reads as implementations that disagree. A round asks
   at most 64 probes; answers more than 1,000 blocks below a tip outlive it.
 - **The actors** (`crates/launcher-core/src/herd/agreement.rs`), one per network, own their
-  engine. A small task per node says when its tip, phase or spec changed; a round runs then
-  (changes within 250 ms make one) and every 5 s, and once more if the tips moved while it ran.
-  Probes run on the node's own cookie-authenticated RPC (`tips::RpcTipSource`, rebuilt when the
-  RPC address changes), at most two in flight per node, each within 3 s, and reach the engine
+  engine. A small task per node says when its tip, phase or spec changed. While two or more of
+  the network's nodes with a vote are Running, a round runs then (changes within 250 ms make
+  one) and every 10 s, and once more if the tips moved while it ran. With fewer, the actor
+  runs one last round, unpublished, so the engine sees the node that left, publishes Off,
+  drops its sources, and waits with no timer until a member or a phase changes; the engine
+  keeps what it knew, and a spell Off longer than a minute restarts its timers as a sleep
+  does. A node's facts carry its run's start time (`Status.started_at`), so a node that
+  stopped or restarted with no round to see it goes through its probation again.
+  Probes run on the node's own cookie-authenticated RPC (`tips::RpcTipSource`, over a clone of
+  the client its monitor made for the run, `MemberInput.rpc`, rebuilt when the monitor makes
+  a new one), at most two in flight per node, each within 3 s, and reach the engine
   as they arrive. The view is published on a `watch` when more than its time changed. A task
   beside each actor holds that `watch`'s sender and starts a new actor, with a fresh engine,
   when one panics, logging "herd checks restarted".
@@ -1018,6 +1295,57 @@ shellcheck and actionlint over the scripts and workflows; clippy and tests on
 the stable zebrad pin, the real-zebrad contract tests against the verified release binary.
 `bundle.yml` builds unsigned bundles with all three real zebrad sidecars and their offline
 documentation for all five targets.
+
+## Footprint
+
+Zeal measures its nodes, so its own cost must stay too small to skew theirs. It polls each
+node's RPC in tiers and its metrics every 30 s, reads every node's process tree and its own
+in one `/proc` scan every 5 s, sends the UI one `tick` of what changed every 5 s and nothing
+while the window is hidden, streams the log of the one node the UI shows, and writes each
+node's log file at most once a second ([Actors](#actors)).
+`crates/launcher-core/tests/footprint.rs` measures the backend with four fake zebrads, the
+window shown for half the time and hidden for the other half, and fails when a check that
+depends only on that cadence is missed ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)).
+Measured on 2026-12-09 on a 32-CPU WSL2 host running about 120 processes, beside the same
+harness run on the code before this work. Busy nodes log 20 lines a second each, quiet ones
+one every 10 s:
+
+| Cost | Before | Now | Target |
+| --- | --- | --- | --- |
+| Backend CPU, quiet nodes | 0.32 % of a core | 0.07 % | ≤0.3 %: met |
+| Backend CPU, busy nodes | 0.93 % | 0.63 % (0.65 % shown, 0.60 % hidden) | ≤0.3 %: **missed** |
+| Backend RSS, busy nodes | 28.6 MB | 13.6 MB, the launcher core alone: a test process without Tauri, GTK or the webview | ≤60 MB: not measured here |
+| Requests to each node | 53.7 a minute | 10.0; the node on screen 14.0 while its Dashboard is shown (its peer list, 4 a minute); the main branch's top node one `getblockhash` per syncing node every 5 minutes, for the herd (not in the harness, whose fakes share one tip); all counted on `NodeHandle.requests` | ≤16 syncing: met; ≤11 synced: the node on screen, at 14, would miss it while shown |
+| `/proc` reads every 5 s | 4 scans, 2.9 ms | 1 scan, 1.5 ms | 1 scan |
+| Events and replies to the UI while shown, log batches left out | 181.6 a minute, 0.59 MB | 11.4 ticks, 3.9 peer lists and 13.8 series replies a minute, 0.08 MB | 12 ticks a minute plus phase changes; ≤0.2 MB a minute |
+| Anything to the UI while hidden | as when shown | nothing | nothing |
+| Log lines to the UI, busy nodes | every node's, 4,694 a minute | the shown node's, 1,116 a minute | one node's |
+| Log batcher wakeups with nothing to send, quiet nodes | 2,376 a minute | 0, by construction: the deadline is polled only while a batch waits | 0 |
+| Write syscalls to the node log files, busy nodes | 4,695 a minute, one per line | 240 a minute, one a second per node | ≤1 a second per node |
+| Write syscalls in all, quiet nodes | 384 a minute | 110 a minute | — |
+| History files | none | 1.4 MB a day per series, 1.65 MB for the largest (rows of 136 to 161 B) | ≤1.8 MB a day per series: met |
+| Storage the history dirties, quiet nodes | none | 16.4 KB a minute for six series, about 3.9 MB a day each (appends every 5 minutes) | — |
+
+The busy nodes are the fakes of the workload the target is set for (a 50 ms heartbeat), and
+there the backend takes twice the ≤0.3 % target. Hiding the window barely lowers it, and the
+quiet run, whose nodes differ only in how much they log, takes 0.07 %: the cost is in each log
+line's way through the backend, from the node's pipe to its ring and its file, about 65 µs a
+line at 80 lines a second, not in what reaches the UI. The hour beside a real zebrad adds to
+that load, so the target is likely missed there too.
+
+The Dashboard asks for the node it shows: its peer list every 15 s and its stored history
+every 30 s. The peer list takes that node from Zeal's 10 requests a minute to 14 while the
+page is shown, above the ≤11 a synced node is allowed: the target's arithmetic counts only
+the polls. The busy nodes' log, at 20 lines a second, adds 0.36 MB a minute to the UI while
+its page is shown. The fakes share one tip, so the herd's block hash probes of nodes at
+different heights are not in these figures. The history's rows came out larger than the
+170 B its target assumed ([RESOURCES.md](RESOURCES.md#what-the-monitoring-costs-zeal)).
+
+Not measured here: the webview (no WebKitGTK on the host; its target is ≤1 % of a core on
+the Overview and ≤0.1 % hidden), the backend over an hour beside a real zebrad, the share of
+the backend's CPU and memory that Tauri, GTK, the tray and the updater take, which the test
+process does not load (the ≤60 MB target is for Zeal's row of the real app, which on Linux
+counts the WebKitGTK helpers too), and the scan on a host with thousands of processes.
 
 ## Decisions
 

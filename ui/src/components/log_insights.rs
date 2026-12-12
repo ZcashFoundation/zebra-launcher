@@ -107,6 +107,9 @@ fn tone_icon(tone: Tone) -> AnyView {
     }
 }
 
+/// What a minute whose lines were not received says: the log was not streamed then.
+const UNKNOWN_MINUTE: &str = "Not received: the log was not shown then";
+
 /// A column chart of the lines per minute over the last hour: INFO, WARN, ERROR (with
 /// stderr) and other lines stacked, with a tooltip per column, keyboard Left and Right, and
 /// a table view.
@@ -177,8 +180,21 @@ pub fn LogActivityChart() -> impl IntoView {
                         }
                     })
                     .collect_view();
+                // A minute whose lines were not received: a faint outline, not an empty column.
+                let unknown = column.unknown.then(|| {
+                    view! {
+                        <rect
+                            class="insight-unknown"
+                            x=column.x
+                            y=PLOT_TOP
+                            width=column.width
+                            height=PLOT_BOTTOM - PLOT_TOP
+                        />
+                    }
+                });
                 view! {
                     <g class="insight-column" class:insight-picked=move || picked.get() == Some(index)>
+                        {unknown}
                         {segments}
                         <rect
                             class="insight-hit"
@@ -231,6 +247,17 @@ pub fn LogActivityChart() -> impl IntoView {
         // A fraction of the tooltip layer, which is exactly as wide as the svg.
         let left = format!("{:.1}%", center / VIEW_WIDTH * 100.0);
         let class = tooltip_class(center);
+        if bucket.unknown {
+            return Some(
+                view! {
+                    <div class=class style:left=left>
+                        <div class="chart-tooltip-time">{local_hhmm(bucket.minute_start)}</div>
+                        <div>{UNKNOWN_MINUTE}</div>
+                    </div>
+                }
+                .into_any(),
+            );
+        }
         let rows = Kind::LEGEND
             .into_iter()
             .map(|kind| {
@@ -243,33 +270,44 @@ pub fn LogActivityChart() -> impl IntoView {
                 }
             })
             .collect_view();
-        Some(view! {
-            <div class=class style:left=left>
-                <div class="chart-tooltip-time">
-                    {local_hhmm(bucket.minute_start)}
-                    " · "
-                    {bucket.total().to_string()}
-                    " lines"
+        Some(
+            view! {
+                <div class=class style:left=left>
+                    <div class="chart-tooltip-time">
+                        {local_hhmm(bucket.minute_start)}
+                        " · "
+                        {bucket.total().to_string()}
+                        " lines"
+                    </div>
+                    {rows}
                 </div>
-                {rows}
-            </div>
-        })
+            }
+            .into_any(),
+        )
     };
 
     let table = move || {
         let buckets = buckets.get();
         let rows = buckets
             .iter()
-            .filter(|bucket| bucket.total() > 0)
+            .filter(|bucket| bucket.total() > 0 || bucket.unknown)
             .map(|bucket| {
+                // A minute whose lines were not received: its counts are not known.
+                let count = |count: u32| {
+                    if bucket.unknown {
+                        "—".to_owned()
+                    } else {
+                        count.to_string()
+                    }
+                };
                 view! {
                     <tr>
                         <th scope="row">{local_hhmm(bucket.minute_start)}</th>
-                        <td>{bucket.info.to_string()}</td>
-                        <td>{bucket.warn.to_string()}</td>
-                        <td>{bucket.error.to_string()}</td>
-                        <td>{bucket.other.to_string()}</td>
-                        <td>{bucket.total().to_string()}</td>
+                        <td>{count(bucket.info)}</td>
+                        <td>{count(bucket.warn)}</td>
+                        <td>{count(bucket.error)}</td>
+                        <td>{count(bucket.other)}</td>
+                        <td>{count(bucket.total())}</td>
                     </tr>
                 }
             })

@@ -3,8 +3,8 @@
 //!
 //! The fake state lives in reference-counted signals; commands change it after short delays to
 //! mimic zebrad starting and stopping. The log corpus is in [`log_lines`], the updater in
-//! [`updates`], the `zebrad.toml` simulation in [`config`] and the resource samples in
-//! [`resources`].
+//! [`updates`], the `zebrad.toml` simulation in [`config`], and the resource samples and the
+//! stored history `get_series` reads in [`resources`].
 //!
 //! # URL flags
 //!
@@ -26,6 +26,7 @@
 //! | `?stalecheck` | No successful update check for 20 days: the stale-check warning. |
 //! | `?stalled` | The sync stalls: the height stops moving while the tip estimate creeps on, no blocks are committed, and zebrad's progress lines report the stall (the verdict's "Sync stalled"). |
 //! | `?nopeers` | zebrad finds no peers: 0 peers in every sample and gauge, an empty peer list, the initial connections fail and the log waits for ready peers (the verdict's "No peers" once two minutes of samples agree). |
+//! | `?rpcfail` | Zeal cannot read zebrad's RPC cookie: every poll of the tip fails, 10 s apart, so no statistics, details or metrics come, and the RPC problem counts up from the first failure ("Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC not answering" after a minute). |
 //! | `?crashloop` | zebrad panics about 15 s after every start and the launcher restarts it after a backoff that doubles (5, 10, 20 s): "zebrad crashed", then "Crash loop" from the third crash, with the exits and restarts in the log and on the timeline. |
 //! | `?os=macos`, `?os=windows` | The resource samples report that platform's figures: memory pressure on macOS; commit, handles, and no thread counts or parent links on Windows ([`resources`]). Linux is the default. |
 //! | `?children` | zebrad runs a `block_notify_command` in cycles of three resource samples: an `sh` with `notify-block` under it, then also 40 `curl`s, more than a sample lists ("and 11 more"), then `notify-block` alone, orphaned ([`resources::block_notify`]). |
@@ -73,9 +74,10 @@ use std::{
 
 use launcher_types::{
     ConfigDocument, EosInfo, ExitClass, ExitInfo, FirstRunInfo, ImportOutcome, LegacyInstall,
-    LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network, NodeDataDirChoice,
-    NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase, Settings,
-    StaleProcessInfo, Status, UpdateHealthFailure, UpdateInfo, UpdateMode, UpdateState,
+    LogCounts, LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network,
+    NodeDataDirChoice, NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase,
+    RpcProblem, RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure,
+    UpdateInfo, UpdateMode, UpdateState, metrics::METRICS_INTERVAL,
 };
 use leptos::prelude::*;
 
@@ -84,8 +86,8 @@ use crate::{clock, format};
 use config::SAMPLE_CONFIG;
 use log_lines::{sample_line, startup_left};
 use metrics::MetricsInput;
+pub use resources::get_series;
 use resources::{LowDisk, LowMemory, MockTree, OsFlag};
-pub use resources::{get_machine_resources, on_machine_resources};
 use updates::{MOCK_RELEASES_URL, MOCK_VERSION, UpdateFlag, health_failure};
 pub use updates::{
     cancel_update, check_for_update, get_update_info, install_update, on_update_health_failed,
@@ -120,12 +122,30 @@ const FIRST_HEIGHT: u64 = 2_950_000;
 /// zebrad's estimate of the chain tip when the mock starts.
 const FIRST_TIP: u64 = 3_120_000;
 
+/// The warning the mock's zebrad reports in `getinfo.errors`.
+const MOCK_WARNING: &str = "(mock) no initial peers in the network config";
+
+/// What `?rpcfail`'s failed polls say, as the backend's cookie error does.
+const MOCK_COOKIE_ERROR: &str = "could not read the RPC cookie \
+    /home/user/.local/share/org.zfnd.zeal/zebrad-mainnet/.cookie: (mock) Permission denied";
+
 /// Where `?attip` puts zebrad: past NU7 (3,543,405), so Ironwood, the burn and the shielded
 /// budget show.
 const AT_TIP_HEIGHT: u64 = 3_551_000;
 
 /// How long a `?crashloop` run lives before it panics.
 const CRASH_AFTER: Duration = Duration::from_secs(15);
+
+/// Stats ticks, one a second, from one metrics snapshot to the next: the backend reads the
+/// page every [`METRICS_INTERVAL`], and the UI's metrics history is sized for that.
+const METRICS_TICKS: u64 = METRICS_INTERVAL.as_secs();
+
+/// The metrics snapshot stats tick `tick` publishes, counted from the first: one every
+/// [`METRICS_TICKS`].
+fn metrics_tick(tick: u64) -> Option<u64> {
+    tick.is_multiple_of(METRICS_TICKS)
+        .then_some(tick / METRICS_TICKS)
+}
 
 /// The first restart delay of `?crashloop`; it doubles with every crash up to [`MAX_BACKOFF`].
 const FIRST_BACKOFF: Duration = Duration::from_secs(5);
@@ -184,6 +204,8 @@ struct Flags {
     stalled: bool,
     /// `?nopeers`.
     no_peers: bool,
+    /// `?rpcfail`.
+    rpc_fail: bool,
     /// `?crashloop`.
     crash_loop: bool,
     /// `?attip` or `?tip=<h>`: zebrad at the tip at that height.
@@ -246,6 +268,7 @@ impl Flags {
             stale_check: flag("stalecheck"),
             stalled: flag("stalled"),
             no_peers: flag("nopeers"),
+            rpc_fail: flag("rpcfail"),
             crash_loop: flag("crashloop"),
             // `?lowmem=commit` is about Windows' commit charge.
             os: match value("os") {
@@ -324,8 +347,11 @@ struct Mock {
     info: ArcRwSignal<NodeInfo>,
     status: ArcRwSignal<Status>,
     stats: ArcRwSignal<Option<NodeStats>>,
-    /// The details behind the statistics, published with every stats tick.
+    /// The details behind the statistics, published with every stats tick. The peer list is
+    /// not among them: `get_node_peers` builds it from the statistics when asked.
     details: ArcRwSignal<Option<NodeDetails>>,
+    /// Why Zeal's calls to the RPC fail, with `?rpcfail`.
+    rpc_error: ArcRwSignal<Option<RpcProblem>>,
     /// zebrad's metrics page, refreshed every tenth stats tick while running.
     metrics: ArcRwSignal<Option<MetricsSnapshot>>,
     /// zebrad's process tree, every 5 s while it has a pid ([`resources`]).
@@ -347,9 +373,12 @@ struct Mock {
     run_first_seq: Arc<AtomicU64>,
     /// The height the current run started at: a run continues where the last one stopped.
     height_base: Arc<AtomicU64>,
-    /// Lines waiting for the next log batch: the launcher's notes and zebrad's shutdown and
-    /// panic lines, which happen between the generated lines.
-    notes: ArcRwSignal<Vec<LogLine>>,
+    /// The lines the main node logged, as its supervisor keeps them: the generated lines, and
+    /// the launcher's notes and zebrad's shutdown and panic lines between them.
+    log: nodes::LogRing,
+    /// The current run's counts of the lines the mock logged, as the supervisor keeps them:
+    /// every line counted as it is made, and 0 again under the next run's id at each start.
+    log_counts: ArcRwSignal<LogCounts>,
     /// Crashes so far, for `?crashloop`'s backoff and `Phase::Backoff::crashes`.
     crashes: Arc<AtomicU32>,
     /// Bumped by every command, so a delayed transition from an older command is skipped.
@@ -405,6 +434,7 @@ impl Mock {
             status: ArcRwSignal::new(Status::default()),
             stats: ArcRwSignal::new(None),
             details: ArcRwSignal::new(None),
+            rpc_error: ArcRwSignal::new(None),
             metrics: ArcRwSignal::new(None),
             resources: ArcRwSignal::new(None),
             tree: ArcRwSignal::new(None),
@@ -424,7 +454,8 @@ impl Mock {
             next_seq: Arc::new(AtomicU64::new(0)),
             run_first_seq: Arc::new(AtomicU64::new(0)),
             height_base: Arc::new(AtomicU64::new(flags.tip.unwrap_or(FIRST_HEIGHT))),
-            notes: ArcRwSignal::new(Vec::new()),
+            log: nodes::LogRing::new(),
+            log_counts: ArcRwSignal::new(LogCounts::default()),
             crashes: Arc::new(AtomicU32::new(0)),
             generation: Arc::new(AtomicU64::new(0)),
             next_pid: Arc::new(AtomicU32::new(4242)),
@@ -476,9 +507,11 @@ impl Mock {
         }
         let ticker = mock.clone();
         set_interval(move || ticker.tick_stats(), Duration::from_secs(1));
+        log_lines(mock.clone());
         mock.tick_resources();
         let ticker = mock.clone();
         set_interval(move || ticker.tick_resources(), Duration::from_secs(1));
+        set_interval(resources::record_rows, resources::ROW_INTERVAL);
         match flags.update {
             Some(UpdateFlag::Downloading) => mock.download(),
             Some(UpdateFlag::Countdown) => mock.count_down(),
@@ -567,7 +600,16 @@ impl Mock {
             message,
             dropped: None,
         };
-        self.notes.update(|notes| notes.push(line));
+        self.count_line(&line);
+        self.log.push(line);
+    }
+
+    /// Counts `line` in the run's counts, as the supervisor counts every line it records.
+    fn count_line(&self, line: &LogLine) {
+        let mut counts = self.log_counts.get_untracked();
+        if counts.count(line) {
+            self.log_counts.set(counts);
+        }
     }
 
     /// Adds a launcher note to the log stream, as the supervisor's `note` does: stamped now,
@@ -613,6 +655,8 @@ impl Mock {
             status.rpc_addr = None;
             status.metrics_addr = None;
         });
+        self.log_counts
+            .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
         self.note_at(started_at, format!("zebrad started (pid {pid})"));
         // The run's own lines start after the note, from the startup sequence.
         self.run_first_seq
@@ -662,7 +706,31 @@ impl Mock {
         }
         self.stats.set(None);
         self.details.set(None);
+        self.rpc_error.set(None);
         self.metrics.set(None);
+    }
+
+    /// `?rpcfail`: a poll of the tip every 10 s fails; the first failure starts the problem
+    /// and the others count on it.
+    fn fail_rpc(&self) {
+        if !self
+            .ticks
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(10)
+        {
+            return;
+        }
+        self.rpc_error.update(|problem| match problem {
+            Some(problem) => problem.failures = problem.failures.saturating_add(1),
+            None => {
+                *problem = Some(RpcProblem {
+                    message: MOCK_COOKIE_ERROR.into(),
+                    since: clock::now(),
+                    failures: 1,
+                    kind: RpcProblemKind::Cookie,
+                });
+            }
+        });
     }
 
     fn stop(&self, then_start: bool) {
@@ -752,6 +820,10 @@ impl Mock {
         if self.phase() != Phase::Running {
             return;
         }
+        if self.flags.rpc_fail {
+            self.fail_rpc();
+            return;
+        }
         let scenario = self.flags.scenario();
         let jitter = (js_sys::Math::random() * 3.0) as u64;
         let eos_days = if self.flags.eos == EosFlag::Soon {
@@ -779,7 +851,9 @@ impl Mock {
                 Network::Testnet => "test".into(),
             },
             zebrad_version: "7.0.0".into(),
-            last_error: Some("(mock) no initial peers in the network config".into()),
+            // zebrad's own warning, as `getinfo.errors` reports it.
+            warning: Some(MOCK_WARNING.into()),
+            ready: None,
             eos: Some(EosInfo {
                 // At the tip, the end of support keeps its distance: that many days of
                 // blocks above it.
@@ -837,23 +911,18 @@ impl Mock {
             .with_untracked(|info| agreement::best(&info.id, info.network, stats.height));
         stats.updated_at = clock::now();
         let state_bytes = self.state_bytes.load(Ordering::Relaxed);
-        if tick.is_multiple_of(10) {
+        if let Some(metrics_tick) = metrics_tick(tick) {
             self.metrics.set(Some(metrics::snapshot(&MetricsInput {
                 stats: &stats,
-                tick: tick / 10,
+                tick: metrics_tick,
                 run_height_base: height_base,
                 state_bytes,
                 scenario,
                 at: clock::now(),
             })));
         }
-        self.details.set(Some(details::details(
-            &stats,
-            network,
-            tick,
-            state_bytes,
-            scenario,
-        )));
+        self.details
+            .set(Some(details::details(&stats, network, tick, state_bytes)));
         self.stats.set(Some(stats));
     }
 
@@ -920,11 +989,6 @@ async fn sleep(millis: i32) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
-async fn get_node_details() -> Option<NodeDetails> {
-    sleep(50).await;
-    mock().details.get_untracked()
-}
-
 async fn get_status() -> Status {
     sleep(50).await;
     mock().status.get_untracked()
@@ -967,40 +1031,43 @@ async fn restart_zebrad() {
     mock().stop(true);
 }
 
-/// Streams batches of sample lines while zebrad is "running", skipping a few sequence numbers
-/// now and then to show the dropped-lines marker. The launcher's notes and zebrad's shutdown
-/// and panic lines, queued by the commands, go out with the next batch, whatever the phase.
-fn subscribe_logs(on_batch: impl Fn(Vec<LogLine>) + 'static) {
-    let mock = mock();
-    let batches = AtomicU64::new(0);
+/// Logs sample lines every 400 ms while zebrad is "running", whether or not the page
+/// streams them, skipping a few sequence numbers now and then to show the dropped-lines
+/// marker. The launcher's notes and zebrad's shutdown and panic lines join the log as the
+/// commands make them, whatever the phase.
+fn log_lines(mock: Mock) {
+    let rounds = AtomicU64::new(0);
     set_interval(
         move || {
-            let mut batch = mock.notes.try_update(std::mem::take).unwrap_or_default();
             if !mock.zebrad_logs() {
-                if !batch.is_empty() {
-                    on_batch(batch);
-                }
                 return;
             }
-            let batch_number = batches.fetch_add(1, Ordering::Relaxed);
-            if batch_number % 60 == 59 {
-                // Like the bridge after lagging: the lost lines are replaced by one gap marker
-                // that takes the seq of the last of them.
+            let round = rounds.fetch_add(1, Ordering::Relaxed);
+            if round % 60 == 59 {
+                // Like the bridge after lagging: the lost lines are replaced by one gap
+                // marker that takes the seq of the last of them. They were never logged, so
+                // `log_history` cannot fill the gap.
                 const DROPPED: u64 = 7;
                 let first_dropped = mock.next_seq.fetch_add(DROPPED, Ordering::Relaxed);
-                batch.push(LogLine::gap_marker(DROPPED, first_dropped + DROPPED - 1));
+                mock.log
+                    .push(LogLine::gap_marker(DROPPED, first_dropped + DROPPED - 1));
             }
-            // A backfilled run's startup happened before the page loaded: it goes in one batch.
+            // A backfilled run's startup happened before the page loaded: it is logged at
+            // once.
             let next = mock.next_seq.load(Ordering::Relaxed);
             let seq_in_run = next.saturating_sub(mock.run_first_seq.load(Ordering::Relaxed));
             let count = if mock.backfilled_at(seq_in_run).is_some() {
                 startup_left(seq_in_run)
             } else {
+                // `random()` is below 1, so this is 1 to 3.
                 1 + (js_sys::Math::random() * 3.0) as u64
             };
             let first = mock.next_seq.fetch_add(count, Ordering::Relaxed);
-            batch.extend((first..first + count).map(|seq| mock.line(seq)));
-            on_batch(batch);
+            for seq in first..first + count {
+                let line = mock.line(seq);
+                mock.count_line(&line);
+                mock.log.push(line);
+            }
         },
         Duration::from_millis(400),
     );
@@ -1033,11 +1100,6 @@ pub async fn set_settings(settings: Settings) -> Settings {
         mock.update.update(|info| info.mode = mode);
     }
     stored
-}
-
-async fn get_node_stats() -> Option<NodeStats> {
-    sleep(50).await;
-    mock().stats.get_untracked()
 }
 
 pub async fn get_first_run_info() -> FirstRunInfo {
@@ -1153,6 +1215,7 @@ pub async fn copy_diagnostics() -> String {
         .and_then(|window| window.navigator().user_agent().ok())
         .unwrap_or_default();
     let config = mock.config.with_untracked(|config| config.text.clone());
+    let rpc_error = mock.rpc_error.get_untracked();
     let nodes: Vec<String> = nodes::list_nodes()
         .await
         .into_iter()
@@ -1166,6 +1229,8 @@ pub async fn copy_diagnostics() -> String {
          \n\
          --- {}: phase ---\n\
          {phase:?}\n\
+         --- {}: RPC problem ---\n\
+         {rpc_error:?}\n\
          --- {}: zebrad.toml ---\n\
          {config}\n\
          --- launcher log (last lines) ---\n\
@@ -1173,6 +1238,7 @@ pub async fn copy_diagnostics() -> String {
          --- zebrad log (last lines) ---\n\
          (mock) INFO zebrad::commands::start: Starting zebrad\n",
         nodes.join(", "),
+        nodes.first().map_or("", String::as_str),
         nodes.first().map_or("", String::as_str),
         nodes.first().map_or("", String::as_str),
     )
@@ -1190,9 +1256,30 @@ pub async fn open_path(target: OpenTarget, node: Option<&NodeId>) {
     leptos::logging::log!("(mock) open_path({target:?}, {node:?})");
 }
 
+/// Shown, the page gets what changed since the last tick at once, as the backend sends a full
+/// tick then: a value's first state is queued as the value starts, a new node's included. The
+/// mock sends its ticks and herd events whether the page is shown or not.
+pub fn set_ui_visible(visible: bool) {
+    if visible {
+        nodes::send_tick();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics_history::MAX_SNAPSHOTS;
+
+    #[test]
+    fn metrics_come_as_often_as_the_backend_reads_them() {
+        assert_eq!(metrics_tick(0), Some(0));
+        assert_eq!(metrics_tick(29), None);
+        assert_eq!(metrics_tick(30), Some(1));
+        assert_eq!(metrics_tick(31), None);
+        // So the metrics history's cap holds the 4 h range of the mock's snapshots too.
+        let ticks = usize::try_from(METRICS_TICKS).expect("30 fits a usize");
+        assert_eq!(MAX_SNAPSHOTS * ticks, 4 * 60 * 60);
+    }
 
     #[test]
     fn flags_are_read_from_the_query() {
@@ -1208,7 +1295,7 @@ mod tests {
         // Every flag in the module doc's table, combined.
         assert_eq!(
             Flags::parse(
-                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable"
+                "?firstrun&storeddir&running&stale&configfail&eos=halt&update=countdown&deb&stalecheck&stalled&nopeers&rpcfail&crashloop&attip&os=windows&children&unreadable&readerpanic&backfill&lowdisk&lowmem&nofit&leftover&herd&agree=fork&beta=unavailable"
             ),
             Flags {
                 first_run: true,
@@ -1222,6 +1309,7 @@ mod tests {
                 stale_check: true,
                 stalled: true,
                 no_peers: true,
+                rpc_fail: true,
                 crash_loop: true,
                 tip: Some(AT_TIP_HEIGHT),
                 os: OsFlag::Windows,

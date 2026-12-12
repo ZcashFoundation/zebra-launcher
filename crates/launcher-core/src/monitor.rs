@@ -1,143 +1,599 @@
-//! Polls zebrad's RPC interface while it runs and publishes [`NodeStats`] and
-//! [`NodeDetails`].
+//! Polls zebrad's RPC interface in tiers while it runs, and publishes [`NodeStats`],
+//! [`NodeDetails`], the [`RpcProblem`] of its failing calls, and the run's [`RpcClient`] for
+//! the node's other callers. It polls while the supervisor's status is [`Phase::Starting`] or
+//! [`Phase::Running`] with an RPC address, publishes `None` on every output otherwise, and
+//! stops when the status sender or every receiver of every output is dropped.
 //!
-//! The monitor follows the supervisor's `watch<Status>`: while the phase is
-//! [`Phase::Running`] and an RPC address is known, it polls every interval;
-//! otherwise it publishes `None` on both outputs and waits for the next status
-//! change. It stops when the status sender is dropped, or when every receiver
-//! of both outputs is.
+//! Each [`Tier`] runs apart, on its own [`Cadence`] and time limit, and keeps what it last
+//! answered when it fails. Only the tip is asked until it answers; the statistics and details
+//! appear once `getinfo` and `getmempoolinfo` have then come back, and only the tip's answers
+//! refresh their `updated_at`. The first failed call of any tier sets the RPC problem, which
+//! the next answer of the tip clears. The end of support is dated by the node's lag
+//! (`end_of_support`); the peer list is no tier ([`peers`]).
 
 use std::{
-    net::SocketAddr,
+    future::Future,
     path::PathBuf,
+    pin::Pin,
+    sync::{Arc, atomic::AtomicU64},
+    task::Poll,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use launcher_herd::herd::spacing;
 use launcher_types::{
-    EosInfo, NodeDetails, NodeStats, PeerInfo, Phase, Status, ValuePool, herd::BlockRef,
+    EosInfo, Network, NodeDetails, NodeStats, PeerInfo, Phase, RpcProblem, Status, ValuePool,
+    herd::BlockRef,
 };
+use serde_json::json;
 use tokio::sync::watch;
-use tracing::Instrument;
 
-use crate::rpc::{RpcClient, RpcError, active_upgrade, zat_to_zec};
+use crate::{
+    log_span::LogSpan,
+    rpc::{
+        BlockchainInfo, DeprecationInfo, EndOfService, Info, MempoolInfo, RpcClient, RpcError,
+        active_upgrade, zat_to_zec,
+    },
+};
 
-/// The default polling interval.
-pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 /// The JSON-RPC error code for an unknown method.
 const METHOD_NOT_FOUND: i64 = -32601;
 
-/// The default interval between `getdeprecationinfo` calls.
-pub const DEFAULT_EOS_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How many tiers there are.
+const TIERS: usize = 4;
+/// How long a call of the tip may take.
+const TIP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a call of any other tier may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How the monitor polls.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MonitorConfig {
-    /// zebrad's RPC cookie file.
-    pub cookie_file: PathBuf,
-    /// Time between polls.
-    pub interval: Duration,
-    /// Time between end-of-support checks, which only run on Mainnet.
-    pub eos_interval: Duration,
+/// The kinds of polls, each on its own schedule ([`Cadence`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tier {
+    /// `getblockchaininfo`: the tip, the sync progress and the chain's figures.
+    Tip,
+    /// `getinfo`: the version, the peer count (`connections`) and zebrad's own warning.
+    Info,
+    /// `getmempoolinfo`.
+    Mempool,
+    /// Once the tip says the node is on Mainnet: `getblockchaininfo` for the heights zebrad
+    /// dates its end of support from, then, once they show a tip, `getdeprecationinfo`, its date
+    /// corrected by them ([`eos_from`]).
+    Eos,
 }
 
-impl MonitorConfig {
-    /// Polls every `interval` and checks end of support hourly.
-    pub fn new(cookie_file: PathBuf, interval: Duration) -> Self {
-        Self {
-            cookie_file,
-            interval,
-            eos_interval: DEFAULT_EOS_INTERVAL,
+impl Tier {
+    /// Every tier.
+    pub const ALL: [Tier; TIERS] = [Tier::Tip, Tier::Info, Tier::Mempool, Tier::Eos];
+
+    /// Its place in [`Tier::ALL`].
+    fn index(self) -> usize {
+        match self {
+            Tier::Tip => 0,
+            Tier::Info => 1,
+            Tier::Mempool => 2,
+            Tier::Eos => 3,
+        }
+    }
+
+    /// The time limit of one of its calls.
+    pub fn timeout(self) -> Duration {
+        match self {
+            Tier::Tip => TIP_TIMEOUT,
+            Tier::Info | Tier::Mempool | Tier::Eos => CALL_TIMEOUT,
         }
     }
 }
 
-/// The monitor's outputs, both `None` while zebrad is not running and both
-/// refreshed by every poll.
+/// How often each tier is polled. A tier is due its interval after its last call started,
+/// however long that call took; a tier whose call is still in flight is not called again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cadence {
+    /// Between two calls of the tip.
+    pub tip: Duration,
+    /// Between two calls of the tip in the first [`Cadence::starting_for`] of
+    /// [`Phase::Starting`] with an RPC address, while the node finds its feet.
+    pub starting: Duration,
+    /// How long from when the monitor first sees the run starting the tip uses
+    /// [`Cadence::starting`].
+    pub starting_for: Duration,
+    /// Between two `getinfo` calls.
+    pub info: Duration,
+    /// Between two `getmempoolinfo` calls.
+    pub mempool: Duration,
+    /// Between two end-of-support checks, on Mainnet only. A check that failed in a way that
+    /// may pass next time, or found no tip to date from, is due again after [`Cadence::tip`].
+    pub eos: Duration,
+}
+
+impl Default for Cadence {
+    /// The tip every 10 s (every 2 s for the first 2 minutes of a start), `getinfo` and
+    /// `getmempoolinfo` every minute, end of support hourly.
+    fn default() -> Self {
+        Cadence {
+            tip: Duration::from_secs(10),
+            starting: Duration::from_secs(2),
+            starting_for: Duration::from_secs(2 * 60),
+            info: Duration::from_secs(60),
+            mempool: Duration::from_secs(60),
+            eos: Duration::from_secs(60 * 60),
+        }
+    }
+}
+
+impl Cadence {
+    /// Every tier but end of support every `every`, a start included, with the default
+    /// hourly end-of-support checks.
+    pub fn uniform(every: Duration) -> Self {
+        Cadence {
+            tip: every,
+            starting: every,
+            info: every,
+            mempool: every,
+            ..Self::default()
+        }
+    }
+
+    /// The time between two calls of `tier`, given the calls so far and whether the run is in
+    /// its first [`Cadence::starting_for`] of starting.
+    pub fn interval(&self, tier: Tier, polled: &Polled, starting: bool) -> Duration {
+        match tier {
+            Tier::Tip if starting => self.starting,
+            Tier::Tip => self.tip,
+            Tier::Info => self.info,
+            Tier::Mempool => self.mempool,
+            Tier::Eos if polled.eos_retry => self.tip,
+            Tier::Eos => self.eos,
+        }
+    }
+
+    /// How long from `now` until `tier` is due: zero when it is due, as it is when it was not
+    /// called yet in this run.
+    pub fn until_due(&self, tier: Tier, polled: &Polled, now: Instant, starting: bool) -> Duration {
+        match polled.started[tier.index()] {
+            Some(last) => self
+                .interval(tier, polled, starting)
+                .saturating_sub(now.saturating_duration_since(last)),
+            None => Duration::ZERO,
+        }
+    }
+
+    /// Whether `tier` is due at `now`.
+    pub fn due(&self, tier: Tier, polled: &Polled, now: Instant, starting: bool) -> bool {
+        self.until_due(tier, polled, now, starting).is_zero()
+    }
+}
+
+/// When each tier of one run last started a call, for [`Cadence::due`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Polled {
+    started: [Option<Instant>; TIERS],
+    /// The last end-of-support check failed in a way that may pass next time, or found no tip.
+    eos_retry: bool,
+}
+
+impl Polled {
+    /// Notes that a call of `tier` started at `at`.
+    pub fn start(&mut self, tier: Tier, at: Instant) {
+        self.started[tier.index()] = Some(at);
+    }
+
+    /// Notes whether the last end-of-support check failed in a way that may pass next time, or
+    /// found no tip: it is then due again after the tip's interval instead of the hour.
+    pub fn retry_eos(&mut self, retry: bool) {
+        self.eos_retry = retry;
+    }
+}
+
+/// How the monitor polls, and where it logs.
+#[derive(Clone, Debug)]
+pub struct MonitorConfig {
+    /// zebrad's RPC cookie file.
+    pub cookie_file: PathBuf,
+    /// How often each tier is polled.
+    pub cadence: Cadence,
+    /// The node's request counter, kept across its runs: every request of
+    /// the clients the monitor makes adds to it.
+    pub requests: Arc<AtomicU64>,
+    /// Where the task logs: a node's runtime gives the node's spec, so the lines of a renamed
+    /// node name its new id.
+    pub span: LogSpan,
+}
+
+impl MonitorConfig {
+    /// Polls on `cadence`, counting the requests on a counter of its own and logging in the
+    /// span current where it starts.
+    pub fn new(cookie_file: PathBuf, cadence: Cadence) -> Self {
+        Self {
+            cookie_file,
+            cadence,
+            requests: Arc::default(),
+            span: LogSpan::Current,
+        }
+    }
+}
+
+/// The monitor's outputs, all `None` while zebrad is not running.
 #[derive(Clone, Debug)]
 pub struct MonitorOutput {
-    /// The statistics for the status strip and the dashboard: the
-    /// `node_stats` event.
+    /// The statistics for the status strip and the dashboard, sent to the UI
+    /// in its ticks. Published once the tip, `getinfo` and `getmempoolinfo`
+    /// have come back, and refreshed by each answer that changes them.
     pub stats: watch::Receiver<Option<NodeStats>>,
-    /// The details behind them, from the same RPC calls: the `node_details`
-    /// event.
+    /// The details behind them, sent to the UI in its ticks. Published and
+    /// refreshed with the statistics.
     pub details: watch::Receiver<Option<NodeDetails>>,
+    /// Zeal's calls to the node are failing: set by the first failed call of
+    /// any tier, before the first answer too, and cleared by the next answer
+    /// of the tip.
+    pub rpc_error: watch::Receiver<Option<RpcProblem>>,
+    /// The client of the current run, for the node's other callers: its
+    /// clones share its cookie, its connections and its request counter.
+    pub rpc: watch::Receiver<Option<RpcClient>>,
 }
 
 /// The sending halves of a [`MonitorOutput`].
 struct Outputs {
     stats: watch::Sender<Option<NodeStats>>,
     details: watch::Sender<Option<NodeDetails>>,
+    rpc_error: watch::Sender<Option<RpcProblem>>,
+    rpc: watch::Sender<Option<RpcClient>>,
 }
 
 impl Outputs {
-    /// Publishes `None` on both outputs, where that is a change.
+    /// Publishes `None` on every output, where that is a change.
     fn clear(&self) {
         self.stats.send_if_modified(|stats| stats.take().is_some());
         self.details
             .send_if_modified(|details| details.take().is_some());
+        self.rpc_error
+            .send_if_modified(|problem| problem.take().is_some());
+        self.rpc.send_if_modified(|rpc| rpc.take().is_some());
     }
 
-    /// Resolves once every receiver of both outputs is gone.
+    /// Resolves once every receiver of every output is gone.
     async fn closed(&self) {
-        tokio::join!(self.stats.closed(), self.details.closed());
+        tokio::join!(
+            self.stats.closed(),
+            self.details.closed(),
+            self.rpc_error.closed(),
+            self.rpc.closed()
+        );
+    }
+
+    /// Notes a failed call of `tier`: the first starts the problem, the others count on it
+    /// and give it their error.
+    fn failed(&self, tier: Tier, err: &RpcError, problem: &mut Option<RpcProblem>) {
+        tracing::debug!(%err, ?tier, "polling zebrad failed");
+        let (message, kind) = (err.to_string(), err.kind());
+        match problem {
+            Some(problem) => {
+                problem.failures = problem.failures.saturating_add(1);
+                problem.message = message;
+                problem.kind = kind;
+            }
+            None => {
+                *problem = Some(RpcProblem {
+                    message,
+                    since: SystemTime::now(),
+                    failures: 1,
+                    kind,
+                });
+            }
+        }
+        self.rpc_error.send_replace(problem.clone());
     }
 }
 
-/// Starts the polling task.
-pub struct Monitor;
-
-impl Monitor {
-    /// Polls every `interval` while zebrad runs, with hourly end-of-support
-    /// checks. Must be called inside a Tokio runtime.
-    pub fn spawn(
-        status: watch::Receiver<Status>,
-        cookie_file: PathBuf,
-        interval: Duration,
-    ) -> MonitorOutput {
-        Self::spawn_with(status, MonitorConfig::new(cookie_file, interval))
-    }
-
-    /// Like [`Monitor::spawn`], with every parameter configurable. The task
-    /// logs inside the span that is current here.
-    pub fn spawn_with(status: watch::Receiver<Status>, config: MonitorConfig) -> MonitorOutput {
-        let (stats_tx, stats) = watch::channel(None);
-        let (details_tx, details) = watch::channel(None);
-        let outputs = Outputs {
-            stats: stats_tx,
-            details: details_tx,
-        };
-        tokio::spawn(run(status, config, outputs, RpcClient::new).in_current_span());
-        MonitorOutput { stats, details }
+/// Starts the polling task, which polls while zebrad runs. Must be called inside a Tokio
+/// runtime.
+pub fn spawn(status: watch::Receiver<Status>, mut config: MonitorConfig) -> MonitorOutput {
+    let (stats_tx, stats) = watch::channel(None);
+    let (details_tx, details) = watch::channel(None);
+    let (rpc_error_tx, rpc_error) = watch::channel(None);
+    let (rpc_tx, rpc) = watch::channel(None);
+    let outputs = Outputs {
+        stats: stats_tx,
+        details: details_tx,
+        rpc_error: rpc_error_tx,
+        rpc: rpc_tx,
+    };
+    let span = std::mem::take(&mut config.span).here();
+    tokio::spawn(span.instrument(run(status, config, outputs)));
+    MonitorOutput {
+        stats,
+        details,
+        rpc_error,
+        rpc,
     }
 }
 
-/// The state of one zebrad run.
+/// One call of a tier, in flight.
+type Call = Pin<Box<dyn Future<Output = Answer> + Send>>;
+
+/// What a call of a tier got.
+enum Answer {
+    Tip(Result<BlockchainInfo, RpcError>),
+    Info(Result<Info, RpcError>),
+    Mempool(Result<MempoolInfo, RpcError>),
+    Eos(Result<EosCheck, RpcError>),
+}
+
+/// What an end-of-support check found.
+enum EosCheck {
+    /// The end of support, dated by the node's lag; `None` without one.
+    Dated(Option<EosInfo>),
+    /// The node has no tip yet, so zebrad dates its end of support from its highest checkpoint,
+    /// which says nothing of when the node halts.
+    NoTip,
+}
+
+impl Answer {
+    /// The tier of the call.
+    fn tier(&self) -> Tier {
+        match self {
+            Answer::Tip(_) => Tier::Tip,
+            Answer::Info(_) => Tier::Info,
+            Answer::Mempool(_) => Tier::Mempool,
+            Answer::Eos(_) => Tier::Eos,
+        }
+    }
+}
+
+/// The state of one zebrad run: its calls, and what each tier last answered, kept while it
+/// fails.
 struct Run {
-    addr: SocketAddr,
     client: RpcClient,
+    /// When the monitor first saw this run starting.
+    starting_since: Option<Instant>,
+    polled: Polled,
+    /// Each tier's call in flight, by [`Tier::index`].
+    calls: [Option<Call>; TIERS],
+    /// Whether a call of each tier came back in this run, answered or failed, by
+    /// [`Tier::index`].
+    heard: [bool; TIERS],
+    /// The tip's last answer, and when it came.
+    tip: Option<(BlockchainInfo, SystemTime)>,
+    info: Option<Info>,
+    mempool: Option<MempoolInfo>,
+    /// The end of support, dated by the node's lag when it was asked.
     eos: Option<EosInfo>,
-    eos_checked: Option<Instant>,
 }
 
-/// The monitor task. `new_client` builds the client for each run; it is a
-/// parameter so tests can make it fail.
-async fn run(
-    mut status: watch::Receiver<Status>,
-    config: MonitorConfig,
-    out: Outputs,
-    new_client: impl Fn(SocketAddr, PathBuf) -> Result<RpcClient, RpcError>,
-) {
+impl Run {
+    fn new(client: RpcClient) -> Self {
+        Run {
+            client,
+            starting_since: None,
+            polled: Polled::default(),
+            calls: Default::default(),
+            heard: [false; TIERS],
+            tip: None,
+            info: None,
+            mempool: None,
+            eos: None,
+        }
+    }
+
+    /// The tiers this run polls: only the tip until it has answered, so no other call fails
+    /// while the node does not answer yet, and end of support only once the tip says Mainnet,
+    /// where it is enforced.
+    fn tiers(&self) -> impl Iterator<Item = Tier> + use<> {
+        let answered = self.tip.is_some();
+        let mainnet = self
+            .tip
+            .as_ref()
+            .is_some_and(|(chain, _)| chain.chain == "main");
+        Tier::ALL.into_iter().filter(move |tier| match tier {
+            Tier::Tip => true,
+            Tier::Info | Tier::Mempool => answered,
+            Tier::Eos => mainnet,
+        })
+    }
+
+    /// Starts a call of each tier that is due at `now` and has none in flight.
+    fn start_due(&mut self, cadence: &Cadence, now: Instant, starting: bool) {
+        for tier in self.tiers() {
+            if self.calls[tier.index()].is_none() && cadence.due(tier, &self.polled, now, starting)
+            {
+                self.polled.start(tier, now);
+                self.calls[tier.index()] = Some(self.call(tier, tier.timeout()));
+            }
+        }
+    }
+
+    /// How long from `now` until a tier with no call in flight is due. With every tier in
+    /// flight, their answers wake the monitor first.
+    fn until_next(&self, cadence: &Cadence, now: Instant, starting: bool) -> Duration {
+        self.tiers()
+            .filter(|tier| self.calls[tier.index()].is_none())
+            .map(|tier| cadence.until_due(tier, &self.polled, now, starting))
+            .min()
+            .unwrap_or(cadence.tip)
+    }
+
+    /// A call of `tier` within `timeout`, on a clone of the run's client.
+    fn call(&self, tier: Tier, timeout: Duration) -> Call {
+        let client = self.client.clone();
+        match tier {
+            Tier::Tip => Box::pin(async move {
+                Answer::Tip(
+                    client
+                        .call_timeout("getblockchaininfo", json!([]), timeout)
+                        .await,
+                )
+            }),
+            Tier::Info => Box::pin(async move {
+                Answer::Info(client.call_timeout("getinfo", json!([]), timeout).await)
+            }),
+            Tier::Mempool => Box::pin(async move {
+                Answer::Mempool(
+                    client
+                        .call_timeout("getmempoolinfo", json!([]), timeout)
+                        .await,
+                )
+            }),
+            Tier::Eos => {
+                Box::pin(async move { Answer::Eos(end_of_support(&client, timeout).await) })
+            }
+        }
+    }
+
+    /// Keeps what `answer` brought, or notes its failure, then publishes what changed.
+    ///
+    /// The statistics and details are first published once `getinfo` and `getmempoolinfo`,
+    /// asked once the tip answered, have come back: so they do not show 0 peers for the
+    /// moment before `getinfo` answers. End of support comes when it comes.
+    fn apply(&mut self, answer: Answer, problem: &mut Option<RpcProblem>, out: &Outputs) {
+        self.heard[answer.tier().index()] = true;
+        match answer {
+            Answer::Tip(Ok(chain)) => {
+                self.tip = Some((chain, SystemTime::now()));
+                if problem.take().is_some() {
+                    out.rpc_error.send_replace(None);
+                }
+            }
+            Answer::Info(Ok(info)) => self.info = Some(info),
+            Answer::Mempool(Ok(mempool)) => self.mempool = Some(mempool),
+            Answer::Eos(Ok(EosCheck::Dated(eos))) => {
+                self.polled.retry_eos(false);
+                self.eos = eos;
+            }
+            // No date to keep for an hour, and nothing wrong: asked again after the tip's
+            // interval, and the run keeps what it had.
+            Answer::Eos(Ok(EosCheck::NoTip)) => self.polled.retry_eos(true),
+            // An older zebrad without the method: no countdown, and no point asking again
+            // before the next interval.
+            Answer::Eos(Err(
+                err @ RpcError::Rpc {
+                    code: METHOD_NOT_FOUND,
+                    ..
+                },
+            )) => {
+                self.polled.retry_eos(false);
+                tracing::debug!(%err, "zebrad has no getdeprecationinfo");
+            }
+            // Anything else may be transient: asked again after the tip's interval.
+            Answer::Eos(Err(err)) => {
+                self.polled.retry_eos(true);
+                out.failed(Tier::Eos, &err, problem);
+            }
+            Answer::Tip(Err(err)) => out.failed(Tier::Tip, &err, problem),
+            Answer::Info(Err(err)) => out.failed(Tier::Info, &err, problem),
+            Answer::Mempool(Err(err)) => out.failed(Tier::Mempool, &err, problem),
+        }
+        if !(self.heard[Tier::Info.index()] && self.heard[Tier::Mempool.index()]) {
+            return;
+        }
+        let stats = self.stats();
+        out.stats
+            .send_if_modified(|current| replace(current, stats));
+        let details = self.details();
+        out.details
+            .send_if_modified(|current| replace(current, details));
+    }
+
+    /// The statistics from each tier's last answer, once the tip has answered. A tier that
+    /// has not answered yet counts nothing.
+    fn stats(&self) -> Option<NodeStats> {
+        let (chain, at) = self.tip.as_ref()?;
+        let info = self.info.as_ref();
+        Some(NodeStats {
+            height: chain.blocks,
+            estimated_height: chain.estimated_height,
+            best: best_block(chain.blocks, chain.best_block_hash.as_deref()),
+            verification_progress: chain.verification_progress,
+            peers: info.map_or(0, |info| {
+                u32::try_from(info.connections).unwrap_or(u32::MAX)
+            }),
+            mempool_transactions: self.mempool.as_ref().map_or(0, |mempool| mempool.size),
+            chain: chain.chain.clone(),
+            zebrad_version: info.map(Info::release).unwrap_or_default(),
+            warning: info.and_then(Info::last_error).map(str::to_string),
+            ready: None,
+            eos: self.eos.clone(),
+            updated_at: *at,
+        })
+    }
+
+    /// The details from each tier's last answer, once the tip has answered.
+    fn details(&self) -> Option<NodeDetails> {
+        let (chain, at) = self.tip.as_ref()?;
+        let info = self.info.as_ref();
+        let mempool = self.mempool.as_ref();
+        Some(NodeDetails {
+            best_block_hash: chain.best_block_hash.clone(),
+            headers: chain.headers,
+            difficulty: chain.difficulty,
+            size_on_disk: chain.size_on_disk,
+            chain_supply_zec: chain
+                .chain_supply
+                .as_ref()
+                .and_then(|pool| pool.chain_value_zat)
+                .map(zat_to_zec),
+            value_pools: chain
+                .value_pools
+                .iter()
+                .filter_map(|pool| {
+                    Some(ValuePool {
+                        id: pool.id.clone(),
+                        zec: zat_to_zec(pool.chain_value_zat?),
+                    })
+                })
+                .collect(),
+            active_upgrade: active_upgrade(&chain.upgrades),
+            subversion: info
+                .filter(|info| !info.subversion.is_empty())
+                .map(|info| info.subversion.clone()),
+            protocol_version: info.and_then(|info| info.protocol_version),
+            mempool_bytes: mempool.and_then(|mempool| mempool.bytes),
+            mempool_usage: mempool.and_then(|mempool| mempool.usage),
+            updated_at: *at,
+        })
+    }
+}
+
+/// Puts `new` in `current` when they differ; whether it did.
+fn replace<T: PartialEq>(current: &mut T, new: T) -> bool {
+    let changed = *current != new;
+    if changed {
+        *current = new;
+    }
+    changed
+}
+
+/// The next answer of a call in flight, whose slot it empties. Never resolves while no call
+/// is in flight.
+fn next_answer(calls: &mut [Option<Call>; TIERS]) -> impl Future<Output = Answer> + '_ {
+    std::future::poll_fn(move |cx| {
+        for slot in calls.iter_mut() {
+            if let Some(call) = slot
+                && let Poll::Ready(answer) = call.as_mut().poll(cx)
+            {
+                *slot = None;
+                return Poll::Ready(answer);
+            }
+        }
+        Poll::Pending
+    })
+}
+
+/// The monitor task.
+async fn run(mut status: watch::Receiver<Status>, config: MonitorConfig, out: Outputs) {
+    let cadence = config.cadence;
     let mut current: Option<Run> = None;
+    let mut problem: Option<RpcProblem> = None;
     loop {
-        let rpc_addr = {
+        let (rpc_addr, starting) = {
             let status = status.borrow_and_update();
             match status.phase {
-                Phase::Running => status.rpc_addr,
-                _ => None,
+                Phase::Starting => (status.rpc_addr, true),
+                Phase::Running => (status.rpc_addr, false),
+                _ => (None, false),
             }
         };
         let Some(addr) = rpc_addr else {
             current = None;
+            problem = None;
             out.clear();
             tokio::select! {
                 changed = status.changed() => if changed.is_err() { return },
@@ -148,154 +604,101 @@ async fn run(
 
         // Keep the run for the same address; a new address is a new run.
         let run = match current.take() {
-            Some(run) if run.addr == addr => current.insert(run),
+            Some(run) if run.client.addr() == addr => current.insert(run),
             _ => {
-                let client = match new_client(addr, config.cookie_file.clone()) {
-                    Ok(client) => client,
-                    Err(err) => {
-                        // Keep the task (and the outputs) alive; try again
-                        // after the interval.
-                        tracing::warn!(%err, "could not create the RPC client");
-                        if !wait_for_next_poll(&mut status, &out, config.interval).await {
-                            return;
-                        }
-                        continue;
-                    }
-                };
-                current.insert(Run {
-                    addr,
-                    client,
-                    eos: None,
-                    eos_checked: None,
-                })
+                let requests = Arc::clone(&config.requests);
+                let client = RpcClient::counted(addr, config.cookie_file.clone(), requests);
+                out.rpc.send_replace(Some(client.clone()));
+                current.insert(Run::new(client))
             }
         };
 
-        let result = poll(run, config.eos_interval).await;
-        // A status change during the poll makes the result stale: re-evaluate.
-        if !status.has_changed().unwrap_or(true) {
-            match result {
-                Ok((stats, details)) => {
-                    out.stats.send_replace(Some(stats));
-                    out.details.send_replace(Some(details));
-                }
-                Err(err) => {
-                    tracing::debug!(%err, "polling zebrad failed");
-                    out.stats.send_if_modified(|stats| match stats {
-                        Some(stats) => {
-                            stats.last_error = Some(err.to_string());
-                            true
-                        }
-                        None => false,
-                    });
-                }
-            }
-        }
-
-        if !wait_for_next_poll(&mut status, &out, config.interval).await {
-            return;
+        let now = Instant::now();
+        // The tip is polled more often in the first moments of a start, from when the monitor
+        // first sees the run starting.
+        let starting = starting && {
+            let since = *run.starting_since.get_or_insert(now);
+            now.saturating_duration_since(since) < cadence.starting_for
+        };
+        run.start_due(&cadence, now, starting);
+        let wait = run.until_next(&cadence, now, starting);
+        tokio::select! {
+            answer = next_answer(&mut run.calls) => run.apply(answer, &mut problem, &out),
+            () = tokio::time::sleep(wait) => {}
+            changed = status.changed() => if changed.is_err() { return },
+            () = out.closed() => return,
         }
     }
 }
 
-/// Waits for the interval or a status change. False when the monitor should
-/// stop: the status sender or every output receiver is gone.
-async fn wait_for_next_poll(
-    status: &mut watch::Receiver<Status>,
-    out: &Outputs,
-    interval: Duration,
-) -> bool {
-    tokio::select! {
-        () = tokio::time::sleep(interval) => true,
-        changed = status.changed() => changed.is_ok(),
-        () = out.closed() => false,
+/// The node's peers, asked of zebrad now (`getpeerinfo`) through the client the monitor made for
+/// the run (`rpc`), so the call shares its cookie, its connections and its request counter.
+/// Zeal never polls them: the UI asks while it shows the node's peer table. `None` while the
+/// node is not [`Phase::Running`], and when it stopped running while the call was out.
+pub async fn peers(
+    status: &watch::Receiver<Status>,
+    rpc: &watch::Receiver<Option<RpcClient>>,
+) -> Result<Option<Vec<PeerInfo>>, RpcError> {
+    let running = || status.borrow().phase == Phase::Running;
+    if !running() {
+        return Ok(None);
+    }
+    let Some(client) = rpc.borrow().clone() else {
+        return Ok(None);
+    };
+    match client.get_peer_info().await {
+        Ok(peers) => Ok(Some(peers.into_iter().map(PeerInfo::from).collect())),
+        Err(_) if !running() => Ok(None),
+        Err(err) => {
+            tracing::debug!(%err, "asking zebrad for its peers failed");
+            Err(err)
+        }
     }
 }
 
-/// Polls zebrad once: the statistics and the details behind them, from the
-/// same calls.
-async fn poll(run: &mut Run, eos_interval: Duration) -> Result<(NodeStats, NodeDetails), RpcError> {
-    // One cookie read for the whole poll.
-    let client = run.client.session().await?;
-    let (chain, info, mempool, peers) = tokio::join!(
-        client.get_blockchain_info(),
-        client.get_info(),
-        client.get_mempool_info(),
-        client.get_peer_info(),
-    );
-    let (chain, info, mempool, peers) = (chain?, info?, mempool?, peers?);
-
-    // End of support is only enforced (and reported) on Mainnet.
-    let eos_due = run
-        .eos_checked
-        .is_none_or(|checked| checked.elapsed() >= eos_interval);
-    if chain.chain == "main" && eos_due {
-        match client.get_deprecation_info().await {
-            Ok(info) => {
-                run.eos_checked = Some(Instant::now());
-                run.eos = info.end_of_service.map(|eos| EosInfo {
-                    block_height: eos.block_height,
-                    estimated_time: unix_time(eos.estimated_time),
-                });
-            }
-            // An older zebrad without the method: no countdown, and no point
-            // asking again before the next interval.
-            Err(
-                err @ RpcError::Rpc {
-                    code: METHOD_NOT_FOUND,
-                    ..
-                },
-            ) => {
-                run.eos_checked = Some(Instant::now());
-                tracing::debug!(%err, "zebrad has no getdeprecationinfo");
-            }
-            // Anything else may be transient: retry on the next poll.
-            Err(err) => tracing::debug!(%err, "getdeprecationinfo failed"),
-        }
+/// The node's end of support: `getdeprecationinfo` dated by the node's lag ([`eos_from`]) from
+/// the heights of a `getblockchaininfo` asked right before, so zebrad dates from that tip or a
+/// later one and the date is at worst a few blocks early. Without a tip (an estimated height of
+/// 0) zebrad dates from its highest checkpoint, a height Zeal does not know: [`EosCheck::NoTip`],
+/// without asking. Asked the other way round, a tip that came between the calls would have had
+/// the checkpoint's date corrected from height 0, years early.
+async fn end_of_support(client: &RpcClient, timeout: Duration) -> Result<EosCheck, RpcError> {
+    let chain: BlockchainInfo = client
+        .call_timeout("getblockchaininfo", json!([]), timeout)
+        .await?;
+    if chain.estimated_height == 0 {
+        return Ok(EosCheck::NoTip);
     }
+    let info: DeprecationInfo = client
+        .call_timeout("getdeprecationinfo", json!([]), timeout)
+        .await?;
+    let at = SystemTime::now();
+    Ok(EosCheck::Dated(info.end_of_service.map(|end_of_service| {
+        eos_from(&end_of_service, chain.blocks, chain.estimated_height, at)
+    })))
+}
 
-    let now = SystemTime::now();
-    let stats = NodeStats {
-        height: chain.blocks,
-        estimated_height: chain.estimated_height,
-        best: best_block(chain.blocks, chain.best_block_hash.as_deref()),
-        verification_progress: chain.verification_progress,
-        peers: u32::try_from(peers.len()).unwrap_or(u32::MAX),
-        mempool_transactions: mempool.size,
-        chain: chain.chain,
-        zebrad_version: info.release(),
-        last_error: info.last_error().map(str::to_string),
-        eos: run.eos.clone(),
-        updated_at: now,
-    };
-    let details = NodeDetails {
-        peers: peers.into_iter().map(PeerInfo::from).collect(),
-        best_block_hash: chain.best_block_hash,
-        headers: chain.headers,
-        difficulty: chain.difficulty,
-        size_on_disk: chain.size_on_disk,
-        chain_supply_zec: chain
-            .chain_supply
-            .and_then(|pool| pool.chain_value_zat)
-            .map(zat_to_zec),
-        value_pools: chain
-            .value_pools
-            .into_iter()
-            .filter_map(|pool| {
-                Some(ValuePool {
-                    id: pool.id,
-                    zec: zat_to_zec(pool.chain_value_zat?),
-                })
-            })
-            .collect(),
-        active_upgrade: active_upgrade(&chain.upgrades),
-        subversion: (!info.subversion.is_empty()).then_some(info.subversion),
-        protocol_version: info.protocol_version,
-        mempool_bytes: mempool.bytes,
-        mempool_usage: mempool.usage,
-        updated_at: now,
-    };
-    Ok((stats, details))
+/// zebrad's end of support, dated from its own tip `blocks`, moved earlier by the Mainnet
+/// target spacing of the blocks up to `estimated_height`, where the network already is. The
+/// correction never moves the date before `at`, when zebrad answered; a date zebrad itself
+/// gives before then stays.
+fn eos_from(
+    end_of_service: &EndOfService,
+    blocks: u64,
+    estimated_height: u64,
+    at: SystemTime,
+) -> EosInfo {
+    // zebrad's heights are u32s; a larger one is no height of a real chain.
+    let height = |height: u64| u32::try_from(height).unwrap_or(u32::MAX);
+    let lag = spacing::duration_between(Network::Mainnet, height(blocks), height(estimated_height));
+    let zebrads = unix_time(end_of_service.estimated_time);
+    let earliest = zebrads.min(at);
+    EosInfo {
+        block_height: end_of_service.block_height,
+        estimated_time: zebrads
+            .checked_sub(lag)
+            .map_or(earliest, |date| date.max(earliest)),
+    }
 }
 
 /// The best block of one `getblockchaininfo` answer: `blocks` and `bestblockhash` come from
@@ -319,11 +722,8 @@ fn unix_time(secs: i64) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use std::{
-        net::Ipv4Addr,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        collections::HashMap,
+        net::{Ipv4Addr, SocketAddr},
     };
 
     use super::*;
@@ -342,68 +742,310 @@ mod tests {
         assert_eq!(best_block(u64::MAX, Some("00ab")), None);
     }
 
-    #[tokio::test]
-    async fn a_failing_client_is_retried_and_the_outputs_stay_open() {
-        let (status_tx, status_rx) = watch::channel(Status::default());
-        let (stats_tx, mut stats) = watch::channel(None);
-        let (details_tx, mut details) = watch::channel(None);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let config = MonitorConfig {
-            cookie_file: PathBuf::from("/nonexistent/.cookie"),
-            interval: Duration::from_millis(10),
-            eos_interval: DEFAULT_EOS_INTERVAL,
-        };
-        let counter = attempts.clone();
-        let outputs = Outputs {
-            stats: stats_tx,
-            details: details_tx,
-        };
-        let task = tokio::spawn(run(status_rx, config, outputs, move |_, _| {
-            counter.fetch_add(1, Ordering::Relaxed);
-            Err(RpcError::InvalidResponse("no client".to_string()))
-        }));
-        status_tx.send_modify(|s| {
-            s.phase = Phase::Running;
-            s.rpc_addr = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
-        });
+    const DAY: u64 = 24 * 60 * 60;
 
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while attempts.load(Ordering::Relaxed) < 3 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the client is retried");
-        assert!(!task.is_finished());
-        assert!(stats.has_changed().is_ok(), "the stats sender is alive");
-        assert!(details.has_changed().is_ok(), "the details sender is alive");
-
-        drop(status_tx);
-        tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("the monitor stops in time")
-            .expect("the monitor task did not panic");
-        for closed in [
-            stats.changed().await.is_err(),
-            details.changed().await.is_err(),
-        ] {
-            assert!(closed, "both outputs close with the monitor");
+    /// zebrad's end of support at `height`, dated `secs` after `now`.
+    fn end_of_service(height: u64, now: SystemTime, secs: u64) -> EndOfService {
+        let now = now
+            .duration_since(UNIX_EPOCH)
+            .expect("the tests' clocks are past 1970")
+            .as_secs();
+        EndOfService {
+            block_height: height,
+            estimated_time: i64::try_from(now + secs).expect("a test time fits"),
         }
     }
 
+    /// A node 4 weeks behind: zebrad dates the halt from its own tip, 43,776 blocks of 75 s
+    /// before the end of support, less a day. The network is 32,256 blocks further on, so the
+    /// halt comes 11,520 blocks from now. Before, the date shown was zebrad's, 4 weeks late.
+    #[test]
+    fn a_lagging_nodes_end_of_support_date_is_moved_by_its_lag() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let zebrads = end_of_service(3_043_776, now, 43_776 * 75 - DAY);
+        assert_eq!(
+            eos_from(&zebrads, 3_000_000, 3_032_256, now),
+            EosInfo {
+                block_height: 3_043_776,
+                estimated_time: now + Duration::from_secs(11_520 * 75 - DAY),
+            }
+        );
+
+        // Across NU7 each block counts at its own spacing: 4 blocks at 75 s, then 6 at 25 s.
+        let zebrads = end_of_service(3_600_000, now, 30 * DAY);
+        assert_eq!(
+            eos_from(&zebrads, 3_543_400, 3_543_410, now).estimated_time,
+            now + Duration::from_secs(30 * DAY - 4 * 75 - 6 * 25)
+        );
+
+        // A node so far behind that the network passed the end of support: the date moves no
+        // earlier than zebrad's answer.
+        let zebrads = end_of_service(3_043_776, now, 43_776 * 75 - DAY);
+        let answered = now + Duration::from_secs(5);
+        assert_eq!(
+            eos_from(&zebrads, 3_000_000, 3_100_000, answered).estimated_time,
+            answered
+        );
+        // A height too large for a chain counts as the largest one: no overflow.
+        assert_eq!(
+            eos_from(&zebrads, 0, u64::MAX, answered).estimated_time,
+            answered
+        );
+    }
+
+    #[test]
+    fn a_synced_node_keeps_zebrads_date() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let zebrads = end_of_service(3_043_776, now, 11_520 * 75 - DAY);
+        let date = now + Duration::from_secs(11_520 * 75 - DAY);
+        for (blocks, estimated_height) in [(3_032_256, 3_032_256), (3_032_257, 3_032_256)] {
+            assert_eq!(
+                eos_from(&zebrads, blocks, estimated_height, now),
+                EosInfo {
+                    block_height: 3_043_776,
+                    estimated_time: date,
+                },
+                "{blocks} of {estimated_height}"
+            );
+        }
+        // In zebrad's last day its date is before its answer, and stays, lag or none.
+        let zebrads = end_of_service(3_043_776, now, 600);
+        let answered = now + Duration::from_secs(DAY);
+        for estimated_height in [3_043_000, 3_043_100] {
+            assert_eq!(
+                eos_from(&zebrads, 3_043_000, estimated_height, answered).estimated_time,
+                now + Duration::from_secs(600)
+            );
+        }
+    }
+
+    /// The calls of each tier over `secs` seconds from `start`, stepping 100 ms and starting
+    /// each tier as soon as it is due, as the monitor does with no call in flight.
+    fn calls_over(
+        cadence: &Cadence,
+        polled: &mut Polled,
+        start: Instant,
+        secs: u64,
+        starting: bool,
+    ) -> HashMap<Tier, u32> {
+        let mut calls = HashMap::new();
+        for step in 0..secs * 10 {
+            let now = start + Duration::from_millis(100 * step);
+            for tier in Tier::ALL {
+                if cadence.due(tier, polled, now, starting) {
+                    polled.start(tier, now);
+                    *calls.entry(tier).or_default() += 1;
+                }
+            }
+        }
+        calls
+    }
+
+    #[test]
+    fn the_cadence_gives_six_tips_and_one_info_and_mempool_a_minute() {
+        let cadence = Cadence::default();
+        let start = Instant::now();
+        let mut polled = Polled::default();
+        let minute = calls_over(&cadence, &mut polled, start, 60, false);
+        assert_eq!(minute[&Tier::Tip], 6);
+        assert_eq!(minute[&Tier::Info], 1);
+        assert_eq!(minute[&Tier::Mempool], 1);
+        assert_eq!(minute[&Tier::Eos], 1);
+        // The next minute of the same run: the same, but end of support, once an hour.
+        let next = calls_over(
+            &cadence,
+            &mut polled,
+            start + Duration::from_secs(60),
+            60,
+            false,
+        );
+        assert_eq!(next[&Tier::Tip], 6);
+        assert_eq!(next[&Tier::Info], 1);
+        assert_eq!(next.get(&Tier::Eos), None);
+
+        // In the first 2 minutes of a start the tip is asked every 2 s.
+        let mut polled = Polled::default();
+        let starting = calls_over(&cadence, &mut polled, start, 60, true);
+        assert_eq!(starting[&Tier::Tip], 30);
+        assert_eq!(starting[&Tier::Info], 1);
+
+        // A failed end-of-support check is asked again with the tip, until one passes.
+        let mut polled = Polled::default();
+        polled.start(Tier::Eos, start);
+        polled.retry_eos(true);
+        let later = start + cadence.tip;
+        assert!(cadence.due(Tier::Eos, &polled, later, false));
+        polled.retry_eos(false);
+        assert!(!cadence.due(Tier::Eos, &polled, later, false));
+        assert_eq!(
+            cadence.until_due(Tier::Eos, &polled, later, false),
+            cadence.eos - cadence.tip
+        );
+
+        // A tier not asked yet is due at once; a clock read before the last start is not.
+        assert!(cadence.due(Tier::Info, &Polled::default(), start, false));
+        let mut polled = Polled::default();
+        polled.start(Tier::Info, start + Duration::from_secs(1));
+        assert_eq!(
+            cadence.until_due(Tier::Info, &polled, start, false),
+            cadence.info
+        );
+    }
+
+    /// A run of a node at a made-up address, and the receiver of its statistics.
+    fn run_and_outputs() -> (Run, Outputs, watch::Receiver<Option<NodeStats>>) {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+        let client = RpcClient::new(addr, PathBuf::from("/nonexistent/.cookie"));
+        let (stats, stats_rx) = watch::channel(None);
+        let outputs = Outputs {
+            stats,
+            details: watch::channel(None).0,
+            rpc_error: watch::channel(None).0,
+            rpc: watch::channel(None).0,
+        };
+        (Run::new(client), outputs, stats_rx)
+    }
+
+    /// The call in flight of `answer`'s tier comes back with it, as from `next_answer`.
+    fn come_back(run: &mut Run, answer: Answer, problem: &mut Option<RpcProblem>, out: &Outputs) {
+        let tier = answer.tier();
+        let call = run.calls[tier.index()].take();
+        assert!(call.is_some(), "{tier:?} has a call in flight");
+        run.apply(answer, problem, out);
+    }
+
+    fn tip() -> Answer {
+        Answer::Tip(Ok(serde_json::from_value(json!({
+            "blocks": 100,
+            "estimatedheight": 100,
+            "verificationprogress": 1.0,
+            "chain": "test",
+        }))
+        .expect("the fields getblockchaininfo needs")))
+    }
+
+    fn info() -> Answer {
+        Answer::Info(Ok(serde_json::from_value(
+            json!({"build": "v7.0.0", "connections": 8}),
+        )
+        .expect("getinfo's fields are all optional")))
+    }
+
+    fn mempool() -> Answer {
+        Answer::Mempool(Ok(
+            serde_json::from_value(json!({"size": 42})).expect("the mempool's size")
+        ))
+    }
+
+    /// Only the tip is asked until it answers, as before zebrad writes its cookie; then
+    /// `getinfo` and `getmempoolinfo` are asked at once, and the first statistics wait for both
+    /// to come back. Before, a cookie written late gave 0 peers and no version until `getinfo`
+    /// was asked again a minute later.
+    #[test]
+    fn the_first_statistics_wait_for_getinfo_and_getmempoolinfo_once_the_tip_answers() {
+        let cadence = Cadence::default();
+        let t0 = Instant::now();
+        let later = t0 + cadence.tip;
+        let p = &mut None;
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        for tier in [Tier::Info, Tier::Mempool, Tier::Eos] {
+            assert!(run.calls[tier.index()].is_none(), "{tier:?} is not asked");
+        }
+        let no_cookie = RpcError::Cookie {
+            path: PathBuf::from("/nonexistent/.cookie"),
+            source: std::io::ErrorKind::NotFound.into(),
+        };
+        come_back(&mut run, Answer::Tip(Err(no_cookie)), p, &out);
+        run.start_due(&cadence, later, false);
+        come_back(&mut run, tip(), p, &out);
+        assert_eq!(*stats.borrow(), None, "getinfo has not answered");
+        run.start_due(&cadence, later, false);
+        come_back(&mut run, info(), p, &out);
+        assert_eq!(*stats.borrow(), None, "getmempoolinfo has not come back");
+        let not_ready = RpcError::Rpc {
+            code: -32000,
+            message: "not ready".into(),
+        };
+        come_back(&mut run, Answer::Mempool(Err(not_ready)), p, &out);
+        let first = stats.borrow().clone().expect("both came back");
+        assert_eq!(first.peers, 8);
+        assert_eq!(first.zebrad_version, "7.0.0");
+        assert_eq!(first.mempool_transactions, 0, "the mempool failed");
+    }
+
+    /// A tip on Mainnet, where end of support is checked.
+    fn mainnet_tip() -> Answer {
+        Answer::Tip(Ok(serde_json::from_value(json!({
+            "blocks": 3_000_000,
+            "estimatedheight": 3_032_256,
+            "verificationprogress": 0.99,
+            "chain": "main",
+        }))
+        .expect("the fields getblockchaininfo needs")))
+    }
+
+    /// An end-of-support check that finds no tip (zebrad then dates the halt from its highest
+    /// checkpoint) publishes no date and no problem, and is made again after the tip's interval
+    /// instead of the hour; the date of the next check is kept for the hour (bugs-deferred row
+    /// 15). Before, zebrad's checkpoint date was kept for the hour as if it was corrected.
+    #[test]
+    fn an_end_of_support_check_without_a_tip_is_made_again_with_the_tip() {
+        let cadence = Cadence::default();
+        let t0 = Instant::now();
+        let p = &mut None;
+        let (mut run, out, stats) = run_and_outputs();
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, mainnet_tip(), p, &out);
+        // The tip says Mainnet: the check is due at once, with getinfo and getmempoolinfo.
+        run.start_due(&cadence, t0, false);
+        come_back(&mut run, info(), p, &out);
+        come_back(&mut run, mempool(), p, &out);
+        come_back(&mut run, Answer::Eos(Ok(EosCheck::NoTip)), p, &out);
+        assert!(p.is_none(), "no RPC problem: {p:?}");
+        let published = stats.borrow().clone().expect("every gated tier answered");
+        assert_eq!(published.eos, None);
+        let soon = t0 + cadence.tip;
+        let just_before = soon - Duration::from_millis(1);
+        assert!(!cadence.due(Tier::Eos, &run.polled, just_before, false));
+        assert!(cadence.due(Tier::Eos, &run.polled, soon, false));
+
+        let eos = EosInfo {
+            block_height: 3_043_776,
+            estimated_time: UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        };
+        run.start_due(&cadence, soon, false);
+        let dated = Answer::Eos(Ok(EosCheck::Dated(Some(eos.clone()))));
+        come_back(&mut run, dated, p, &out);
+        let published = stats.borrow().clone().expect("published");
+        assert_eq!(published.eos, Some(eos));
+        assert_eq!(
+            cadence.until_due(Tier::Eos, &run.polled, soon, false),
+            cadence.eos,
+            "then hourly"
+        );
+    }
+
     #[tokio::test]
-    async fn the_monitor_runs_until_both_outputs_are_dropped() {
+    async fn the_monitor_runs_until_every_output_is_dropped() {
         let (_status_tx, status_rx) = watch::channel(Status::default());
-        let MonitorOutput { stats, details } = Monitor::spawn_with(
+        let MonitorOutput {
+            stats,
+            details,
+            rpc_error,
+            rpc,
+        } = spawn(
             status_rx,
             MonitorConfig::new(
                 PathBuf::from("/nonexistent/.cookie"),
-                Duration::from_millis(10),
+                Cadence::uniform(Duration::from_millis(10)),
             ),
         );
-        // One receiver left: the task keeps the other output alive.
+        // One receiver left: the task keeps the other outputs alive.
         drop(stats);
+        drop(details);
+        drop(rpc_error);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        assert!(details.has_changed().is_ok(), "the details sender is alive");
+        assert!(rpc.has_changed().is_ok(), "the client's sender is alive");
     }
 }

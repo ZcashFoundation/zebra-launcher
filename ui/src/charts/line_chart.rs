@@ -1,4 +1,4 @@
-//! A chart card: one or two lines over time, with a hover crosshair, keyboard navigation and
+//! A chart card: one or more lines over time, with a hover crosshair, keyboard navigation and
 //! a table view. The geometry comes from [`crate::charts::geometry`]; a non-finite value is a
 //! gap in its line, and a dash in the tooltip and the table.
 
@@ -60,6 +60,8 @@ pub fn LineChart(
     #[prop(optional)]
     separate: bool,
 ) -> impl IntoView {
+    // Lines of one quantity (bytes read and written) add up in the tooltip.
+    let sums = !separate;
     let table = RwSignal::new(false);
     let table_data = table_data.unwrap_or(data);
     let note_text = move || note.and_then(|note| note.get());
@@ -129,7 +131,7 @@ pub fn LineChart(
                                     }
                                 }
                             >
-                                <Plot layout data label hover width area unit separate />
+                                <Plot layout data label hover width area unit sums />
                             </Show>
                         }
                     }
@@ -151,7 +153,7 @@ fn Plot(
     width: RwSignal<f64>,
     area: bool,
     unit: Unit,
-    separate: bool,
+    sums: bool,
 ) -> impl IntoView {
     let plot_ref = NodeRef::<leptos::html::Div>::new();
     let count = move || layout.with(|l| l.as_ref().map_or(0, |g| g.xs.len()));
@@ -340,9 +342,9 @@ fn Plot(
                     )
                 })
                 .collect();
-            // Two lines of one quantity (peers by direction, bytes read and written): their
-            // sum too, a dash unless both have a reading.
-            if d.series.len() >= 2 && !separate {
+            // Two lines of one quantity (bytes read and written): their sum too, a dash unless
+            // both have a reading.
+            if d.series.len() >= 2 && sums {
                 rows.push(("chart-series-muted", "Total", unit.full(d.total_at(index))));
             }
             (d.times.get(index).copied(), rows)

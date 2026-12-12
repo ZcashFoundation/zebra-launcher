@@ -17,7 +17,8 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, NodeInfo, NodeResources, NodeStats, Settings, Status, ZebradChannel,
+    MachineResources, NodeInfo, NodeResources, NodeStats, RpcProblem, Settings, Status,
+    ZebradChannel,
 };
 
 use crate::{
@@ -244,6 +245,8 @@ pub struct NodeReport<'a> {
     pub status: &'a Status,
     /// Its last statistics, if zebrad has answered.
     pub stats: Option<&'a NodeStats>,
+    /// Why Zeal's calls to it are failing, if they are.
+    pub rpc_error: Option<&'a RpcProblem>,
     /// The newest sample of its process tree, if it has a run that is
     /// measured.
     pub resources: Option<&'a NodeResources>,
@@ -385,6 +388,12 @@ pub fn bundle(
         match node.stats {
             Some(stats) => out.push_str(&to_json(stats)),
             None => out.push_str("(none: zebrad is not running or has not answered yet)\n"),
+        }
+
+        section(&mut out, &format!("{name}: RPC problem"));
+        match node.rpc_error {
+            Some(problem) => out.push_str(&to_json(problem)),
+            None => out.push_str("(none: Zeal's calls to zebrad answer, or it is not running)\n"),
         }
 
         section(&mut out, &format!("{name}: resources"));
@@ -569,7 +578,8 @@ fn push_block(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use launcher_types::{
-        EosInfo, Network, NodeId, NodeProgram, Platform, ProcessUsage, StaleProcessInfo,
+        EosInfo, Network, NodeId, NodeProgram, Platform, ProcessUsage, RpcProblemKind,
+        StaleProcessInfo,
     };
 
     use super::*;
@@ -761,7 +771,8 @@ mod tests {
             mempool_transactions: 42,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: Some(EosInfo {
                 block_height: 3_706_000,
                 estimated_time: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
@@ -786,6 +797,7 @@ mod tests {
         NodeResources {
             run: 2,
             at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            spawned_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_799_996_400),
             run_secs: 3600.0,
             platform: Platform::Linux,
             cpu_secs: 7200.0,
@@ -881,6 +893,7 @@ mod tests {
                     sidecar: Some(sidecar.clone()),
                     status: &status,
                     stats: Some(&stats),
+                    rpc_error: None,
                     resources: Some(&resources),
                     stop_grace: Duration::from_secs(60),
                 },
@@ -890,6 +903,7 @@ mod tests {
                     sidecar: Some(beta_sidecar.clone()),
                     status: &idle,
                     stats: None,
+                    rpc_error: None,
                     resources: None,
                     stop_grace: Duration::from_secs(60),
                 },
@@ -1009,6 +1023,62 @@ mod tests {
         );
     }
 
+    /// Zeal's failing calls to a node are named apart from zebrad's own warning, which stays
+    /// in the stats; a node whose calls answer says so.
+    #[test]
+    fn the_report_names_the_rpc_problem() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        let spec = NodeSpec::first(Network::Mainnet);
+        let (info, node) = (spec.info(&paths), spec.paths(&paths));
+        let status = Status::default();
+        let stats = NodeStats {
+            warning: Some("some old warning".into()),
+            ..stats()
+        };
+        let problem = RpcProblem {
+            message: "could not read the RPC cookie /data/.cookie: permission denied".into(),
+            since: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            failures: 3,
+            kind: RpcProblemKind::Cookie,
+        };
+        let text = |rpc_error| {
+            let report = NodeReport {
+                info: &info,
+                paths: &node,
+                sidecar: None,
+                status: &status,
+                stats: Some(&stats),
+                rpc_error,
+                resources: None,
+                stop_grace: Duration::from_secs(60),
+            };
+            bundle(&paths, &Settings::default(), &[report], None, None)
+        };
+        let title = "Zebra · Mainnet (zebrad-mainnet): RPC problem";
+
+        let failing = text(Some(&problem));
+        let section = section_lines(&failing, title).join("\n");
+        for needle in [
+            "\"kind\": \"cookie\"",
+            "\"failures\": 3",
+            "could not read the RPC cookie /data/.cookie: permission denied",
+        ] {
+            assert!(
+                section.contains(needle),
+                "missing {needle:?} in:\n{section}"
+            );
+        }
+        assert!(!section.contains("some old warning"), "{section}");
+        let stats_section = section_lines(&failing, "Zebra · Mainnet (zebrad-mainnet): node stats");
+        assert!(stats_section.contains(&"  \"warning\": \"some old warning\","));
+
+        assert_eq!(
+            section_lines(&text(None), title),
+            ["(none: Zeal's calls to zebrad answer, or it is not running)"]
+        );
+    }
+
     /// The lines of the bundle section titled `title`.
     fn section_lines<'a>(text: &'a str, title: &str) -> Vec<&'a str> {
         let start = text
@@ -1066,6 +1136,7 @@ mod tests {
                 sidecar: None,
                 status: &status,
                 stats: None,
+                rpc_error: None,
                 resources: None,
                 stop_grace: Duration::from_secs(60),
             }],
@@ -1106,6 +1177,7 @@ mod tests {
             sidecar,
             status: &status,
             stats: None,
+            rpc_error: None,
             resources: None,
             stop_grace: Duration::from_secs(60),
         };

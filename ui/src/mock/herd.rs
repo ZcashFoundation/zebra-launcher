@@ -28,9 +28,9 @@ use std::{
 };
 
 use launcher_types::{
-    ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass, ExitInfo, LogLevel, LogLine,
-    LogStream, Network, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram, NodeResources,
-    NodeStats, Phase, PortRole, Status,
+    ApplyOutcome, ConfigDocument, DEFAULT_STOP_GRACE_SECS, ExitClass, ExitInfo, LogCounts,
+    LogLevel, LogLine, LogStream, Network, NodeId, NodeInfo, NodeKind, NodePort, NodeProgram,
+    NodeResources, NodeStats, Phase, PortRole, Status,
 };
 use leptos::prelude::*;
 
@@ -68,8 +68,10 @@ struct HerdNode {
     config: ArcRwSignal<Option<ConfigDocument>>,
     status: ArcRwSignal<Status>,
     stats: ArcRwSignal<Option<NodeStats>>,
-    /// Lines waiting for the next log batch.
-    pending: ArcRwSignal<Vec<LogLine>>,
+    /// The lines the node logged, as its supervisor keeps them.
+    log: nodes::LogRing,
+    /// The current run's counts of its lines, as the supervisor keeps them.
+    log_counts: ArcRwSignal<LogCounts>,
     next_seq: Arc<AtomicU64>,
     height: Arc<AtomicU64>,
     next_pid: Arc<AtomicU32>,
@@ -260,12 +262,15 @@ fn herd(agree: Option<Agree>) -> Vec<HerdNode> {
 
 impl HerdNode {
     fn new(info: NodeInfo, height: u64, status: Status, pid: u32) -> Self {
+        // A node that runs as the page loads is on its first run.
+        let run = u64::from(status.pid.is_some());
         HerdNode {
             info: ArcRwSignal::new(info),
             config: ArcRwSignal::new(None),
             status: ArcRwSignal::new(status),
             stats: ArcRwSignal::new(None),
-            pending: ArcRwSignal::new(Vec::new()),
+            log: nodes::LogRing::new(),
+            log_counts: ArcRwSignal::new(LogCounts::new(run)),
             next_seq: Arc::new(AtomicU64::new(0)),
             height: Arc::new(AtomicU64::new(height)),
             next_pid: Arc::new(AtomicU32::new(pid)),
@@ -316,14 +321,21 @@ impl HerdNode {
         self.info.with_untracked(|info| info.network)
     }
 
-    /// Sends every change of the node's status, statistics and resources to the UI's handlers.
+    /// Sends every change of the node's status to the UI's handlers, and queues every change of
+    /// its statistics, log counts and resources for the next tick.
     fn report(&self) {
         let (node, status) = (self.clone(), self.status.clone());
         Effect::new(move |_| nodes::emit_status(&node.id(), status.get()));
         let (node, stats) = (self.clone(), self.stats.clone());
-        Effect::new(move |_| nodes::emit_stats(&node.id(), stats.get()));
+        Effect::new(move |_| nodes::queue_stats(&node.id(), stats.get()));
+        let (node, logs) = (self.clone(), self.log_counts.clone());
+        Effect::new(move |_| nodes::queue_logs(&node.id(), logs.get()));
         let (node, resources) = (self.clone(), self.samples.resources.clone());
-        Effect::new(move |_| nodes::emit_resources(&node.id(), resources.get()));
+        Effect::new(move |replaced: Option<Option<NodeResources>>| {
+            let sample = resources.get();
+            nodes::queue_resources(&node.id(), replaced.flatten(), sample.clone());
+            sample
+        });
     }
 
     /// The tip this node's network is at: the mock's Mainnet tip moves with the main node.
@@ -421,7 +433,8 @@ impl HerdNode {
                 Network::Testnet => "test".into(),
             },
             zebrad_version: self.info.with_untracked(version).into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: clock::now(),
         };
@@ -458,7 +471,7 @@ impl HerdNode {
             message: message.to_owned(),
             dropped: None,
         };
-        self.pending.update(|pending| pending.push(line));
+        self.push(line);
     }
 
     fn note(&self, message: &str) {
@@ -472,7 +485,17 @@ impl HerdNode {
             message: message.to_owned(),
             dropped: None,
         };
-        self.pending.update(|pending| pending.push(line));
+        self.push(line);
+    }
+
+    /// Keeps `line` in the node's log and counts it, as the supervisor counts every line it
+    /// records.
+    fn push(&self, line: LogLine) {
+        let mut counts = self.log_counts.get_untracked();
+        if counts.count(&line) {
+            self.log_counts.set(counts);
+        }
+        self.log.push(line);
     }
 
     async fn start(self) {
@@ -486,6 +509,8 @@ impl HerdNode {
             status.pid = Some(pid);
             status.started_at = Some(clock::now());
         });
+        self.log_counts
+            .update(|counts| *counts = counts.next_run(counts.run.saturating_add(1)));
         self.note(&format!("{} started (pid {pid})", program(self.kind())));
         super::sleep(1500).await;
         if self.generation.load(Ordering::Relaxed) == generation {
@@ -619,19 +644,9 @@ pub fn resources(node: &NodeId) -> Option<Option<NodeResources>> {
     find(node).map(|node| node.samples.resources.get_untracked())
 }
 
-/// Sends `node`'s log lines in batches, as the bridge does.
-pub fn subscribe_node_logs(node: &NodeId, on_batch: impl Fn(Vec<LogLine>) + 'static) {
-    if let Some(node) = find(node) {
-        set_interval(
-            move || {
-                let batch = node.pending.try_update(std::mem::take).unwrap_or_default();
-                if !batch.is_empty() {
-                    on_batch(batch);
-                }
-            },
-            Duration::from_millis(400),
-        );
-    }
+/// The kept lines of `node`, if it is one of the herd.
+pub(super) fn log_ring(node: &NodeId) -> Option<nodes::LogRing> {
+    find(node).map(|node| node.log)
 }
 
 pub async fn start_node(node: &NodeId) -> Option<()> {

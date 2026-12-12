@@ -22,8 +22,8 @@ use crate::{
         bytes, exit_class_text, exit_code_text, local_date_short, local_datetime_short, pools_text,
         relative, rough_duration, short_hash, thousands, zec_text,
     },
-    health::CHECKPOINT_NEAR_BLOCKS,
-    stats_history::Sample,
+    health::warning_text,
+    stats_history::{Sample, StatsHistory},
 };
 
 /// How long "Copied" stays beside the best block's Copy button.
@@ -126,8 +126,9 @@ pub fn mempool_text(transactions: u64, size: Option<u64>) -> String {
     }
 }
 
-/// The newest minute of snapshots gives the Network row its rate.
-pub const NETWORK_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// The snapshots of the newest 90 s give the Network row its rate: at least two of the
+/// backend's 30 s reads, even while the next one is still on its way in a tick.
+pub const NETWORK_RATE_WINDOW: Duration = Duration::from_secs(90);
 
 /// One row of the Chain card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,30 +152,29 @@ fn chain_row(label: &'static str, text: String) -> ChainRow {
 }
 
 /// The Verification row: `checkpoints to 2,500,000, then full` while the checkpoint verifier
-/// is within [`CHECKPOINT_NEAR_BLOCKS`] of the height, else `full validation since 14:02`
-/// when the log said so.
-pub fn verification_text(
-    checkpoint_height: Option<u64>,
-    height: u64,
-    full_since: Option<&str>,
-) -> Option<String> {
-    match checkpoint_height {
-        Some(checkpoint) if height.saturating_sub(checkpoint) <= CHECKPOINT_NEAR_BLOCKS => Some(
-            format!("checkpoints to {}, then full", thousands(checkpoint)),
-        ),
-        _ => full_since.map(|since| format!("full validation since {since}")),
+/// is at work (`checkpoint`, from [`MetricsFacts::checkpoint_at_work`]), else `full
+/// validation since 14:02` when the log said so.
+pub fn verification_text(checkpoint: Option<u64>, full_since: Option<&str>) -> Option<String> {
+    match checkpoint {
+        Some(checkpoint) => Some(format!(
+            "checkpoints to {}, then full",
+            thousands(checkpoint)
+        )),
+        None => full_since.map(|since| format!("full validation since {since}")),
     }
 }
 
 /// The Chain card's rows from the published stats, or from the last sample once zebrad
 /// stopped (no chain name then); empty without either. The details behind the stats add the
 /// headers, the best block, the difficulty, the size on disk, the mempool's bytes, the
-/// supply and the pools, each left out while absent.
+/// supply and the pools, each left out while absent. `history` holds the verified heights
+/// the metrics' checkpoint height is compared with.
 pub fn chain_rows(
     stats: Option<&NodeStats>,
     latest: Option<&Sample>,
     details: Option<&NodeDetails>,
     facts: Option<&MetricsFacts>,
+    history: &StatsHistory,
     full_since: Option<&str>,
 ) -> Vec<ChainRow> {
     let mut rows = Vec::new();
@@ -210,8 +210,8 @@ pub fn chain_rows(
     if let Some(difficulty) = details.and_then(|details| details.difficulty) {
         rows.push(chain_row("Difficulty", difficulty_text(difficulty)));
     }
-    let checkpoint = facts.and_then(|facts| facts.checkpoint_height);
-    if let Some(text) = verification_text(checkpoint, height, full_since) {
+    let checkpoint = facts.and_then(|facts| facts.checkpoint_at_work(history, height));
+    if let Some(text) = verification_text(checkpoint, full_since) {
         rows.push(chain_row("Verification", text));
     }
     if let Some(count) = facts.and_then(|facts| facts.chain_count) {
@@ -329,6 +329,14 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                     text_cell(zebrad_text(&version, subversion.as_deref())),
                 ));
             }
+            // zebrad's own newest warning, which it keeps for the run: not an RPC error.
+            let warning = state
+                .node()
+                .stats
+                .with(|stats| stats.as_ref().and_then(|stats| stats.warning.clone()));
+            if let Some(warning) = warning {
+                rows.push(("Warning", text_cell(warning_text(&warning))));
+            }
             // The active upgrade from the RPC, else the one zebrad's progress log names.
             let upgrade = dash
                 .details
@@ -424,15 +432,19 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             .insights
             .with(|insights| insights.checkpoints().final_reached.map(local_hhmm));
         let facts = dash.metrics.get();
-        state.node().stats.with(|stats| {
+        let node = state.node();
+        node.stats.with(|stats| {
             dash.details.with(|details| {
-                chain_rows(
-                    stats.as_ref(),
-                    dash.latest.get().as_ref(),
-                    details.as_ref(),
-                    facts.as_ref(),
-                    full_since.as_deref(),
-                )
+                node.history.with(|history| {
+                    chain_rows(
+                        stats.as_ref(),
+                        dash.latest.get().as_ref(),
+                        details.as_ref(),
+                        facts.as_ref(),
+                        history,
+                        full_since.as_deref(),
+                    )
+                })
             })
         })
     });
@@ -481,7 +493,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
         <div class="cards dash-details">
             <div class="card dash-node">
                 <h3>"Node"</h3>
-                {move || view! { <Rows rows=node_rows() wide=&["Exit detail"] /> }}
+                {move || view! { <Rows rows=node_rows() wide=&["Warning", "Exit detail"] /> }}
             </div>
             <div
                 class="card dash-chain"
@@ -533,6 +545,44 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    /// The backend reads the metrics page every 30 s, and a tick brings each read to the UI up
+    /// to 5 s later: until the next read arrives, the window still holds two of them.
+    #[test]
+    fn the_network_rate_lasts_until_the_next_metrics_read_arrives() {
+        use launcher_types::{
+            MetricFamily, MetricKind, MetricSample, MetricsSnapshot, metrics::names,
+        };
+
+        use crate::metrics_history::MetricsHistory;
+
+        let counter = |name: &str, value: f64| MetricFamily {
+            name: name.into(),
+            kind: MetricKind::Counter,
+            help: None,
+            samples: vec![MetricSample {
+                name: name.into(),
+                labels: Vec::new(),
+                value,
+            }],
+        };
+        let mut history = MetricsHistory::default();
+        for (secs, received) in [(0, 0.0), (30, 30e6), (60, 60e6)] {
+            history.push(&MetricsSnapshot {
+                at: at(secs),
+                families: vec![
+                    counter(names::NET_IN_BYTES, received),
+                    counter(names::NET_OUT_BYTES, received / 4.0),
+                ],
+            });
+        }
+        // The read due at 90 s is still on its way at 95 s.
+        let (rate_in, rate_out) = history
+            .net_rate(Some(NETWORK_RATE_WINDOW), at(95))
+            .expect("two reads in the window");
+        assert!((rate_in - 1e6).abs() < 1e-6, "{rate_in}");
+        assert!((rate_out - 0.25e6).abs() < 1e-6, "{rate_out}");
+    }
+
     fn status(phase: Phase, started_secs: Option<u64>) -> Status {
         Status {
             phase,
@@ -551,7 +601,8 @@ mod tests {
             mempool_transactions: 24,
             chain: "main".into(),
             zebrad_version: "7.0.0".into(),
-            last_error: None,
+            warning: None,
+            ready: None,
             eos: None,
             updated_at: at(0),
         }
@@ -679,20 +730,18 @@ mod tests {
     #[test]
     fn verification_rows() {
         assert_eq!(
-            verification_text(Some(2_500_000), 2_502_000, Some("14:02")),
+            verification_text(Some(2_500_000), Some("14:02")),
             Some("checkpoints to 2,500,000, then full".into())
         );
         assert_eq!(
-            verification_text(Some(2_500_000), 2_952_680, Some("14:02")),
+            verification_text(None, Some("14:02")),
             Some("full validation since 14:02".into())
         );
-        assert_eq!(verification_text(Some(2_500_000), 2_952_680, None), None);
-        assert_eq!(verification_text(None, 10, None), None);
+        assert_eq!(verification_text(None, None), None);
     }
 
     fn details() -> NodeDetails {
         NodeDetails {
-            peers: Vec::new(),
             best_block_hash: Some(
                 "00000000012d1f2a7b4e7a0d0ffb3a2b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0a3f1".into(),
             ),
@@ -751,11 +800,13 @@ mod tests {
 
     #[test]
     fn chain_rows_from_stats_or_the_last_sample() {
+        let none = StatsHistory::default();
         let rows = chain_rows(
             Some(&stats(2_952_680)),
             None,
             None,
             Some(&facts(Some(2_500_000), Some(1))),
+            &none,
             Some("14:02"),
         );
         let texts: Vec<_> = rows.iter().map(|r| (r.label, r.text.as_str())).collect();
@@ -776,6 +827,7 @@ mod tests {
             None,
             None,
             Some(&facts(None, Some(2))),
+            &none,
             None,
         );
         let forked = fork.iter().find(|r| r.label == "Chains in memory").unwrap();
@@ -783,7 +835,14 @@ mod tests {
         assert!(forked.warning);
         // With the details: the whole card, in the specification's order.
         let details = details();
-        let rows = chain_rows(Some(&stats(2_952_680)), None, Some(&details), None, None);
+        let rows = chain_rows(
+            Some(&stats(2_952_680)),
+            None,
+            Some(&details),
+            None,
+            &none,
+            None,
+        );
         let texts: Vec<_> = rows.iter().map(|r| (r.label, r.text.as_str())).collect();
         assert_eq!(
             texts,
@@ -807,9 +866,48 @@ mod tests {
         assert_eq!(best.full.as_deref(), details.best_block_hash.as_deref());
         // Stopped: the last sample, without a chain name.
         let sample = Sample::from_stats(&stats(2_952_680));
-        let rows = chain_rows(None, Some(&sample), None, None, None);
+        let rows = chain_rows(None, Some(&sample), None, None, &none, None);
         let labels: Vec<_> = rows.iter().map(|r| r.label).collect();
         assert_eq!(labels, vec!["Height", "Estimated tip", "Mempool"]);
-        assert!(chain_rows(None, None, None, None, None).is_empty());
+        assert!(chain_rows(None, None, None, None, &none, None).is_empty());
+    }
+
+    #[test]
+    fn the_verification_row_compares_the_checkpoint_with_the_height_at_its_read() {
+        // A checkpoint sync at 250 blocks/s, the tip read every 10 s. The metrics were read
+        // at 1,200 s, 1,000 blocks behind the height then; the newest tip, 30 s later, is
+        // 8,500 blocks ahead of the checkpoint height, as the next metrics read is not in yet.
+        let height = |secs: u64| 2_000_000 + 250 * secs;
+        let mut history = StatsHistory::default();
+        for secs in (900..=1_230).step_by(10) {
+            history.push(&NodeStats {
+                updated_at: at(secs),
+                ..stats(height(secs))
+            });
+        }
+        let checkpoint = height(1_200) - 1_000;
+        let read = MetricsFacts {
+            at: at(1_200),
+            ..facts(Some(checkpoint), None)
+        };
+        let row = |history: &StatsHistory| {
+            chain_rows(
+                Some(&stats(height(1_230))),
+                None,
+                None,
+                Some(&read),
+                history,
+                None,
+            )
+            .into_iter()
+            .find(|row| row.label == "Verification")
+            .map(|row| row.text)
+        };
+        assert_eq!(
+            row(&history),
+            Some("checkpoints to 2,299,000, then full".into())
+        );
+        // Without the heights, the newest stands in.
+        assert_eq!(row(&StatsHistory::default()), None);
     }
 }

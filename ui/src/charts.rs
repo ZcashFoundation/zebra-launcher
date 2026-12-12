@@ -18,7 +18,7 @@ use launcher_types::Phase;
 
 use crate::{
     format::{bytes, cores, cores_number, mem_bytes, rough_duration, thousands},
-    stats_history::{Field, Sample},
+    stats_history::Sample,
 };
 
 /// The chart's drawing surface: one `viewBox` unit per CSS pixel, as wide as the card gives
@@ -42,6 +42,11 @@ pub const SPARK_H: f64 = 32.0;
 /// At most this many sparkline points and table rows.
 pub const MAX_POINTS: usize = 60;
 
+/// How long after a range's start its first value may come and still stand for the whole
+/// range ([`Range::since`]): a few of the steps between the values, which are 10 s for the
+/// statistics and the stored rows, 30 s for the metrics.
+pub const LATE_START: Duration = Duration::from_secs(60);
+
 /// The time range the dashboard's rates, tiles and charts cover.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
@@ -64,7 +69,7 @@ impl Range {
         }
     }
 
-    /// How far back the range reaches; `None` is everything since the launcher opened.
+    /// How far back the range reaches; `None` is all of the stored history.
     pub fn span(self) -> Option<Duration> {
         match self {
             Range::Min15 => Some(Duration::from_secs(15 * 60)),
@@ -74,13 +79,37 @@ impl Range {
         }
     }
 
-    /// Words for a delta or an average: `+1,240 in the last hour`.
-    pub fn phrase(self) -> &'static str {
-        match self {
-            Range::Min15 => "in the last 15 min",
-            Range::Hour1 => "in the last hour",
-            Range::Hour4 => "in the last 4 h",
-            Range::All => "since the launcher opened",
+    /// Words for a delta or an average: `+1,240 in the last hour`. A figure whose values start
+    /// at `first` reads from then, `since 23 Oct, 21:13` (as [`crate::format::datetime_short`]
+    /// writes it): over All, which can reach days back, and over a shorter range whose values
+    /// start after it does ([`Range::since`] gives which). All without one is `in the stored
+    /// history`.
+    pub fn phrase(self, first: Option<&str>) -> String {
+        match (self, first) {
+            (_, Some(first)) => format!("since {first}"),
+            (Range::Min15, None) => "in the last 15 min".to_owned(),
+            (Range::Hour1, None) => "in the last hour".to_owned(),
+            (Range::Hour4, None) => "in the last 4 h".to_owned(),
+            (Range::All, None) => "in the stored history".to_owned(),
+        }
+    }
+
+    /// The start a figure over the range names ([`Range::phrase`]'s `first`) when its first
+    /// value was taken at `first` and the range reaches back from `end`: over All always, and
+    /// over a shorter range when the value came more than [`LATE_START`] after the range's
+    /// start, as the page's own samples do for the hours after Zeal or the page starts. A
+    /// figure over minutes then does not read as the whole range's.
+    pub fn since(self, first: Option<SystemTime>, end: SystemTime) -> Option<SystemTime> {
+        let first = first?;
+        match self.span() {
+            None => Some(first),
+            Some(span) => {
+                let start = end.checked_sub(span)?;
+                first
+                    .duration_since(start)
+                    .is_ok_and(|late| late > LATE_START)
+                    .then_some(first)
+            }
         }
     }
 
@@ -711,10 +740,15 @@ pub fn spark_paths(values: &[f64]) -> Option<(String, String, (f64, f64))> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     pub name: &'static str,
-    /// The CSS class that sets `--series`: `chart-series-1` or `chart-series-muted`.
+    /// The CSS class that sets `--series`: `chart-series-1` to `chart-series-3`, or
+    /// `chart-series-muted`.
     pub class: &'static str,
     pub values: Vec<f64>,
 }
+
+/// A line of a chart of samples, for the tests: its name, class and the field it reads.
+#[cfg(test)]
+pub type SampleLine = (&'static str, &'static str, fn(&Sample) -> u64);
 
 /// What a chart plots: sample times and one value per series per time.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -724,11 +758,10 @@ pub struct ChartData {
 }
 
 impl ChartData {
-    /// The window's samples as series, one per `(name, class, field)`.
-    pub fn from_samples(
-        samples: &[Sample],
-        fields: &[(&'static str, &'static str, Field)],
-    ) -> Self {
+    /// The window's samples as series, one per `(name, class, field)`, each field read from a
+    /// sample by its function.
+    #[cfg(test)]
+    pub fn from_samples(samples: &[Sample], fields: &[SampleLine]) -> Self {
         ChartData {
             times: samples.iter().map(|s| s.at).collect(),
             series: fields
@@ -736,7 +769,8 @@ impl ChartData {
                 .map(|&(name, class, field)| Series {
                     name,
                     class,
-                    values: samples.iter().map(|s| s.get(field) as f64).collect(),
+                    // The tests' counts are far below 2^53, exact in an f64.
+                    values: samples.iter().map(|s| field(s) as f64).collect(),
                 })
                 .collect(),
         }
@@ -924,6 +958,23 @@ pub fn summary(
 mod tests {
     use super::*;
 
+    /// The fields the charts' tests draw.
+    fn height(sample: &Sample) -> u64 {
+        sample.height
+    }
+
+    fn estimated(sample: &Sample) -> u64 {
+        sample.estimated_height
+    }
+
+    fn behind(sample: &Sample) -> u64 {
+        sample.remaining()
+    }
+
+    fn peer_count(sample: &Sample) -> u64 {
+        u64::from(sample.peers)
+    }
+
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
@@ -936,8 +987,6 @@ mod tests {
             peers,
             mempool_transactions: 10,
             verification_progress: height as f64 / 3_120_000.0,
-            peers_inbound: None,
-            peers_outbound: None,
         }
     }
 
@@ -950,7 +999,39 @@ mod tests {
         assert_eq!(Range::Hour4.span(), Some(Duration::from_secs(14_400)));
         assert_eq!(Range::All.span(), None);
         assert_eq!(Range::Min15.label(), "15 min");
-        assert_eq!(Range::Hour1.phrase(), "in the last hour");
+        assert_eq!(Range::Hour1.phrase(None), "in the last hour");
+        assert_eq!(
+            Range::Hour1.phrase(Some("9 Dec, 12:09")),
+            "since 9 Dec, 12:09"
+        );
+        assert_eq!(
+            Range::All.phrase(Some("9 Dec, 12:09")),
+            "since 9 Dec, 12:09"
+        );
+    }
+
+    /// M3 review: the tiles' figures from the page's own samples, which start when the page
+    /// does, read "in the last 4 h" for the 4 h after each start of Zeal, while they spanned a
+    /// few minutes. A figure over a range whose values start late names when they start.
+    #[test]
+    fn a_figure_whose_values_start_after_its_range_says_since_when() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let end = at(100_000);
+        // Values from the range's start, or a step or two after it: the whole range.
+        assert_eq!(Range::Hour4.since(Some(at(100_000 - 14_400)), end), None);
+        assert_eq!(Range::Hour4.since(Some(at(100_000 - 14_370)), end), None);
+        // Values from 5 minutes ago: since then.
+        assert_eq!(
+            Range::Hour4.since(Some(at(100_000 - 300)), end),
+            Some(at(100_000 - 300))
+        );
+        assert_eq!(
+            Range::Min15.since(Some(at(100_000 - 300)), end),
+            Some(at(100_000 - 300))
+        );
+        // All always names its start; nothing has none.
+        assert_eq!(Range::All.since(Some(at(5)), end), Some(at(5)));
+        assert_eq!(Range::Hour1.since(None, end), None);
     }
 
     #[test]
@@ -1218,13 +1299,9 @@ mod tests {
         let samples: Vec<Sample> = (0..4)
             .map(|i| sample(i * 5, 2_950_000 + i * 100, 8))
             .collect();
-        let fields = [
-            ("Height", "chart-series-1", Field::Height),
-            (
-                "Estimated height",
-                "chart-series-muted",
-                Field::EstimatedHeight,
-            ),
+        let fields: [SampleLine; 2] = [
+            ("Height", "chart-series-1", height),
+            ("Estimated height", "chart-series-muted", estimated),
         ];
         let data = ChartData::from_samples(&samples, &fields);
         assert_eq!(data.len(), 4);
@@ -1251,7 +1328,7 @@ mod tests {
         assert_eq!(g.x_ticks[0].0, PAD_L);
 
         // From zero for a count.
-        let peers = ChartData::from_samples(&samples, &[("Peers", "chart-series-1", Field::Peers)]);
+        let peers = ChartData::from_samples(&samples, &[("Peers", "chart-series-1", peer_count)]);
         let g = geometry(&peers, true, Unit::Count, |_| 0, 1000.0).unwrap();
         assert_eq!(g.y_ticks[0].1, "0");
         assert_eq!(g.y_ticks[0].0, VIEW_H - PAD_B);
@@ -1261,8 +1338,8 @@ mod tests {
         let twin = ChartData::from_samples(
             &samples,
             &[
-                ("Peers", "chart-series-1", Field::Peers),
-                ("Also", "chart-series-2", Field::Peers),
+                ("Peers", "chart-series-1", peer_count),
+                ("Also", "chart-series-2", peer_count),
             ],
         );
         assert_eq!(
@@ -1274,7 +1351,7 @@ mod tests {
         // A count that is zero for the whole range: the line sits on the baseline, the area
         // wash is empty and no two gridlines read the same.
         let idle: Vec<Sample> = (0..4).map(|i| sample(i * 5, 2_950_000, 0)).collect();
-        let idle = ChartData::from_samples(&idle, &[("Peers", "chart-series-1", Field::Peers)]);
+        let idle = ChartData::from_samples(&idle, &[("Peers", "chart-series-1", peer_count)]);
         let g = geometry(&idle, true, Unit::Count, |_| 0, VIEW_W).unwrap();
         let labels: Vec<_> = g.y_ticks.iter().map(|(_, label)| label.as_str()).collect();
         assert_eq!(labels, vec!["0", "1", "2"]);
@@ -1286,8 +1363,7 @@ mod tests {
         );
         assert_eq!(g.end_label, "0");
         // A count in the thousands from zero: the zero tick is plain.
-        let behind =
-            ChartData::from_samples(&samples, &[("Behind", "chart-series-1", Field::Behind)]);
+        let behind = ChartData::from_samples(&samples, &[("Behind", "chart-series-1", behind)]);
         let g = geometry(&behind, true, Unit::Count, |_| 0, VIEW_W).unwrap();
         assert_eq!(g.y_ticks[0].1, "0");
         // A useless width falls back to the default.
@@ -1330,34 +1406,38 @@ mod tests {
         );
     }
 
-    /// Two of the dashboard's charts drawn in full: the Blocks behind the tip chart and the
-    /// Peers chart by direction, at two widths. Every path, tick and label is written out, so
-    /// a change to the chart code that moves any of them shows here.
+    /// Two of the dashboard's charts drawn in full: the Blocks behind the tip chart and a
+    /// chart of two lines of counts (the peers by direction, as the Peers chart once drew
+    /// them), at two widths. Every path, tick and label is written out, so a change to the
+    /// chart code that moves any of them shows here.
     #[test]
     fn the_dashboards_charts_keep_their_drawing() {
         let samples: Vec<Sample> = [
-            (0, 2_950_000, 8, 5, 3),
-            (5, 2_950_120, 9, 6, 3),
-            (10, 2_950_260, 9, 6, 3),
-            (15, 2_950_300, 11, 7, 4),
-            (20, 2_950_480, 12, 8, 4),
+            (0, 2_950_000, 8),
+            (5, 2_950_120, 9),
+            (10, 2_950_260, 9),
+            (15, 2_950_300, 11),
+            (20, 2_950_480, 12),
         ]
         .into_iter()
-        .map(|(secs, height, peers, outbound, inbound)| Sample {
-            peers_outbound: Some(outbound),
-            peers_inbound: Some(inbound),
-            ..sample(secs, height, peers)
-        })
+        .map(|(secs, height, peers)| sample(secs, height, peers))
         .collect();
-        let behind =
-            ChartData::from_samples(&samples, &[("Behind", "chart-series-1", Field::Behind)]);
-        let peers = ChartData::from_samples(
-            &samples,
-            &[
-                ("Outbound", "chart-series-1", Field::PeersOutbound),
-                ("Inbound", "chart-series-2", Field::PeersInbound),
+        let behind = ChartData::from_samples(&samples, &[("Behind", "chart-series-1", behind)]);
+        let peers = ChartData {
+            times: behind.times.clone(),
+            series: vec![
+                Series {
+                    name: "Outbound",
+                    class: "chart-series-1",
+                    values: vec![5.0, 6.0, 6.0, 7.0, 8.0],
+                },
+                Series {
+                    name: "Inbound",
+                    class: "chart-series-2",
+                    values: vec![3.0, 3.0, 3.0, 4.0, 4.0],
+                },
             ],
-        );
+        };
         let owned = |pairs: &[(f64, &str)]| -> Vec<(f64, String)> {
             pairs
                 .iter()
@@ -1482,7 +1562,7 @@ mod tests {
             .zip(0..)
             .map(|(peers, i)| sample(i * 5, 2_950_000, *peers))
             .collect();
-        let peers = ChartData::from_samples(&peers, &[("Peers", "chart-series-1", Field::Peers)]);
+        let peers = ChartData::from_samples(&peers, &[("Peers", "chart-series-1", peer_count)]);
         let g = geometry(&peers, true, Unit::Count, |_| 0, VIEW_W).unwrap();
         let labels: Vec<_> = g.y_ticks.iter().map(|(_, label)| label.as_str()).collect();
         assert_eq!(labels, vec!["0", "1"]);
@@ -1580,7 +1660,7 @@ mod tests {
         let samples: Vec<Sample> = (0..13)
             .map(|i| sample(1_000_000_800 - 1800 + i * 300, 2_950_000 + i, 8))
             .collect();
-        let data = ChartData::from_samples(&samples, &[("Peers", "chart-series-1", Field::Peers)]);
+        let data = ChartData::from_samples(&samples, &[("Peers", "chart-series-1", peer_count)]);
         let g = geometry(&data, true, Unit::Count, tz_at, VIEW_W).unwrap();
         let labels: Vec<_> = g.x_ticks.iter().map(|(_, label)| label.as_str()).collect();
         // The wall clock read 03:30, then 03:00 at the switch, then 03:30 again. One offset

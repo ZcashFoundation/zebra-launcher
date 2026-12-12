@@ -1,13 +1,14 @@
 //! The metrics poller against fake-zebrad's `/metrics` endpoint, which serves
 //! the `zebrad-7.0.0-metrics.txt` fixture.
 
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{net::SocketAddr, process::Stdio, sync::Arc, time::Duration};
 
 use launcher_core::{
-    metrics::poller::{FAILURE_LIMIT, MetricsPoller},
+    log_span::LogSpan,
+    metrics::poller::{self, FAILURE_LIMIT},
     supervisor,
 };
-use launcher_types::{MetricsSnapshot, Phase, Status};
+use launcher_types::{MetricsSnapshot, Phase, Status, metrics::names};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
@@ -46,7 +47,12 @@ async fn a_snapshot_appears_while_running_and_clears_on_stop() {
     std::fs::write(&config_path, METRICS_CONFIG).expect("write config");
     let config = fast_supervisor_config(fake_zebrad_command("ok", &config_path));
     let handle = supervisor::spawn(config).expect("spawn supervisor");
-    let mut metrics = MetricsPoller::spawn_with(handle.watch_status(), Duration::from_millis(200));
+    let mut metrics = poller::spawn(
+        handle.watch_status(),
+        Duration::from_millis(200),
+        LogSpan::Current,
+        Arc::default(),
+    );
     assert_eq!(*metrics.borrow(), None);
 
     within(handle.start()).await.expect("start");
@@ -60,12 +66,8 @@ async fn a_snapshot_appears_while_running_and_clears_on_stop() {
     .expect("some");
     let addr = handle.status().metrics_addr.expect("metrics address");
     assert_ne!(addr.port(), 0, "the fake printed its bound port");
-    assert_eq!(snapshot.families.len(), 57);
-    assert_eq!(snapshot.gauge("zcash_net_peers"), Some(0.0));
-    assert_eq!(
-        snapshot.counter("zcash_chain_verified_block_total"),
-        Some(1.0)
-    );
+    assert_eq!(snapshot.gauge(names::READY_PEERS), Some(0.0));
+    assert_eq!(snapshot.counter(names::VERIFIED_BLOCKS), Some(1.0));
     assert!(snapshot.at <= std::time::SystemTime::now());
 
     // The next poll is a fresh read.
@@ -132,8 +134,10 @@ async fn spawn_fake() -> Fake {
     }
 }
 
+/// The published snapshot holds only the families the UI reads, and consecutive failed reads
+/// withdraw it.
 #[tokio::test]
-async fn consecutive_failed_reads_withdraw_the_snapshot() {
+async fn the_snapshot_holds_only_the_kept_families_until_reads_fail() {
     let mut fake = spawn_fake().await;
     let (status_tx, status_rx) = watch::channel(Status {
         phase: Phase::Running,
@@ -141,11 +145,35 @@ async fn consecutive_failed_reads_withdraw_the_snapshot() {
         ..Status::default()
     });
     let interval = Duration::from_millis(100);
-    let mut metrics = MetricsPoller::spawn_with(status_rx, interval);
+    let mut metrics = poller::spawn(status_rx, interval, LogSpan::Current, Arc::default());
     let snapshot = wait_for(&mut metrics, LIMIT, "the first snapshot", Option::is_some)
         .await
         .expect("some");
-    assert_eq!(snapshot.gauge("zcash_net_peers"), Some(0.0));
+
+    // Only the families the UI derives its series from, each whole: the seven of them on the
+    // fixture's page of 57.
+    let kept: Vec<&str> = snapshot.families.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        kept,
+        [
+            names::VERIFIED_BLOCKS,
+            names::READY_PEERS,
+            names::BLOCK_CACHE_BYTES,
+            names::UNREADY_PEERS,
+            names::CHECKPOINT_HEIGHT,
+            names::DISK_BYTES,
+            names::MEMORY_BYTES,
+        ]
+    );
+    assert_eq!(snapshot.gauge(names::MEMORY_BYTES), Some(61_440.0));
+    let peers = snapshot.family(names::READY_PEERS).expect("ready peers");
+    assert_eq!(
+        peers.samples[0].labels,
+        [("network".to_owned(), "regtest".to_owned())]
+    );
+    // What the UI gets every read: under 2 KB of JSON.
+    let json = serde_json::to_vec(&snapshot).expect("a snapshot serializes");
+    assert!(json.len() < 2048, "{} bytes", json.len());
 
     // The endpoint goes away while the status still says Running: the
     // snapshot is kept through the first failures, then withdrawn.

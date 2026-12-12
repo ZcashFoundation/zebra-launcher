@@ -1,16 +1,12 @@
 //! The selected Zebra node's offline documentation: its book, configuration reference and
-//! release notes. Nothing is read until the tab's first visit; after that the frame stays loaded
-//! while the page is hidden, like the other tabs' state.
+//! release notes. The page exists only while its tab is shown (M3 §2.7): each visit reads the
+//! node's documents again, and the frame goes with the page.
 
 use launcher_types::{NodeDocs, ZebradChannel};
 use leptos::{prelude::*, task::spawn_local};
 use wasm_bindgen::JsCast;
 
-use crate::{
-    api,
-    app::{AppState, Tab},
-    tauri::is_tauri,
-};
+use crate::{api, app::AppState, tauri::is_tauri};
 
 /// The three documents shipped for each Zebra channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,27 +139,25 @@ fn channel_warning(channel: ZebradChannel) -> Option<&'static str> {
     }
 }
 
+/// Whether the read numbered `mine` may publish: it is still the newest of `request`, and the
+/// page that made it has not gone (it goes when another tab is shown, M3 §2.7, and `request`
+/// with it).
+fn newest(request: RwSignal<u64>, mine: u64) -> bool {
+    request.try_get_untracked() == Some(mine)
+}
+
 #[component]
 pub fn Docs() -> impl IntoView {
     let state = AppState::get();
     let docs = RwSignal::new(None::<NodeDocs>);
     let loading = RwSignal::new(false);
     let load_error = RwSignal::new(None::<String>);
-    let visited = RwSignal::new(false);
     let reloads = RwSignal::new(0u64);
     // Only the newest node request may publish. Picking another node while a read is in flight
     // must not briefly show the previous node's channel or release.
     let request = RwSignal::new(0u64);
 
     Effect::new(move |_| {
-        if state.tab.get() == Tab::Docs {
-            visited.set(true);
-        }
-    });
-    Effect::new(move |_| {
-        if !visited.get() {
-            return;
-        }
         reloads.get();
         let id = state.node().info.with(|info| info.id.clone());
         let mine = request.get_untracked().saturating_add(1);
@@ -173,7 +167,7 @@ pub fn Docs() -> impl IntoView {
         load_error.set(None);
         spawn_local(async move {
             let result = api::get_node_docs(&id).await;
-            if request.get_untracked() != mine {
+            if !newest(request, mine) {
                 return;
             }
             match result {
@@ -271,42 +265,40 @@ pub fn Docs() -> impl IntoView {
                         ().into_any()
                     }
                 }}
-                <Show when=move || visited.get()>
-                    <iframe
-                        class="docs-frame"
-                        title=move || {
-                            let section = state.docs_section.get();
-                            docs.get().map_or_else(
-                                || section.title().to_owned(),
-                                |found| format!("{} {}", found.channel.label(), section.title()),
-                            )
-                        }
-                        src=move || {
-                            (!browser).then(|| {
-                                docs.get().map(|found| {
-                                    themed_url(
-                                        state.docs_section.get().path(&found),
-                                        state.resolved_dark.get(),
-                                    )
-                                })
-                            }).flatten()
-                        }
-                        srcdoc=move || {
-                            browser.then(|| {
-                                docs.get().map(|found| {
-                                    crate::mock::docs::srcdoc(
-                                        found.channel,
-                                        state.docs_section.get(),
-                                        state.resolved_dark.get(),
-                                    )
-                                })
-                            }).flatten()
-                        }
-                        hidden=move || docs.with(Option::is_none)
-                        sandbox="allow-scripts"
-                        referrerpolicy="no-referrer"
-                    ></iframe>
-                </Show>
+                <iframe
+                    class="docs-frame"
+                    title=move || {
+                        let section = state.docs_section.get();
+                        docs.get().map_or_else(
+                            || section.title().to_owned(),
+                            |found| format!("{} {}", found.channel.label(), section.title()),
+                        )
+                    }
+                    src=move || {
+                        (!browser).then(|| {
+                            docs.get().map(|found| {
+                                themed_url(
+                                    state.docs_section.get().path(&found),
+                                    state.resolved_dark.get(),
+                                )
+                            })
+                        }).flatten()
+                    }
+                    srcdoc=move || {
+                        browser.then(|| {
+                            docs.get().map(|found| {
+                                crate::mock::docs::srcdoc(
+                                    found.channel,
+                                    state.docs_section.get(),
+                                    state.resolved_dark.get(),
+                                )
+                            })
+                        }).flatten()
+                    }
+                    hidden=move || docs.with(Option::is_none)
+                    sandbox="allow-scripts"
+                    referrerpolicy="no-referrer"
+                ></iframe>
             </div>
         </div>
     }
@@ -323,6 +315,18 @@ mod tests {
             config: "/converted/beta/config.html".into(),
             changes: "/converted/beta/changes.html".into(),
         }
+    }
+
+    /// Only the newest read publishes, and none once the page went: its `request` read
+    /// panicked then.
+    #[test]
+    fn only_the_newest_read_of_a_page_still_there_publishes() {
+        let page = Owner::new();
+        let request = page.with(|| RwSignal::new(2u64));
+        assert!(newest(request, 2));
+        assert!(!newest(request, 1), "an older read");
+        page.cleanup();
+        assert!(!newest(request, 2), "the page went");
     }
 
     #[test]

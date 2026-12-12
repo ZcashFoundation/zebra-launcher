@@ -225,15 +225,8 @@ fn Embedded(url: String) -> impl IntoView {
     // Bumped by Reload: the frame is re-created with the same src.
     let reloads = RwSignal::new(0u64);
     let open_error = RwSignal::new(None::<String>);
-    // The frame loads on the tab's first visit, not at startup, and stays loaded after: pages
-    // stay mounted while hidden, and a hidden frame would still run Grafana and its refresh loop
-    // (and reload on every theme change) for a user who never opens the tab.
-    let shown = RwSignal::new(false);
-    Effect::new(move |_| {
-        if state.tab.get() == Tab::Grafana {
-            shown.set(true);
-        }
-    });
+    // The page, and its frame with it, exists only while the tab is shown (M3 §2.7): a hidden
+    // frame would still run Grafana and its refresh loop, and reload on every theme change.
 
     let selected = {
         let url = url.clone();
@@ -323,8 +316,7 @@ fn Embedded(url: String) -> impl IntoView {
             <code>{REPO_URL}</code> ")."
         </p>
         // Keyed on the reload counter, so Reload replaces the frame (a rebuilt frame with the
-        // same src would be left alone); a pick or theme change updates the src in place. Without
-        // a src (before the first visit) the frame is about:blank and loads nothing.
+        // same src would be left alone); a pick or theme change updates the src in place.
         <For
             each=move || [reloads.get()]
             key=|generation| *generation
@@ -333,7 +325,7 @@ fn Embedded(url: String) -> impl IntoView {
                     <iframe
                         class="grafana-frame"
                         title="Grafana dashboard"
-                        src=move || shown.get().then(|| src.get())
+                        src=move || src.get()
                         sandbox="allow-scripts allow-same-origin allow-forms"
                         referrerpolicy="no-referrer"
                     ></iframe>

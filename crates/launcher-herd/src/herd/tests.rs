@@ -1,10 +1,10 @@
 //! The engine's cases as scripted rounds over a simulated chain, with a fake clock: rounds
-//! every 5 s, as the actor runs them.
+//! every 5 s. The actor runs one on every tip change and every 10 s.
 
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase,
+    Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, STALE_AFTER,
     herd::{ExcludedWhy, HerdState, HerdView, Relation, Side},
 };
 
@@ -19,6 +19,8 @@ struct Node {
     kind: NodeKind,
     program: NodeProgram,
     phase: Phase,
+    /// When its run was spawned: unset unless a test follows its runs.
+    started_at: Option<SystemTime>,
     progress: f64,
     /// When its statistics stopped being updated: its RPC hangs.
     stats_at: Option<SystemTime>,
@@ -62,6 +64,7 @@ impl Harness {
                     kind: NodeKind::Zebrad,
                     program: NodeProgram::Bundled,
                     phase: Phase::Running,
+                    started_at: None,
                     progress: 1.0,
                     stats_at: None,
                     chain: match network {
@@ -96,7 +99,8 @@ impl Harness {
                         mempool_transactions: 0,
                         chain: node.chain.into(),
                         zebrad_version: "7.0.0".into(),
-                        last_error: None,
+                        warning: None,
+                        ready: None,
                         eos: None,
                         updated_at: node.stats_at.unwrap_or(self.wall),
                     });
@@ -106,6 +110,7 @@ impl Harness {
                     kind: node.kind,
                     program: node.program,
                     phase: node.phase.clone(),
+                    started_at: node.started_at,
                     stats,
                 }
             })
@@ -293,8 +298,8 @@ fn past_probation_a_falling_progress_changes_no_state() {
 
 #[test]
 fn a_node_far_behind_whose_tip_moves_between_rounds_is_catching_up() {
-    // The actor runs a round on every tip change and every 5 s: a syncing node's tip changes
-    // at its own 5 s poll, so it is unchanged in every other round.
+    // The actor runs a round on every tip change and every 10 s: a syncing node's tip changes
+    // only when the monitor polls it, so it is unchanged in some rounds.
     let grow_far = |herd: &mut Harness, elapsed: u64| {
         if (elapsed / 5).is_multiple_of(2) {
             let height = herd.height(2);
@@ -1092,7 +1097,7 @@ fn a_node_whose_rpc_hangs_is_not_answering_and_the_herd_does_not_agree() {
     // The third node's RPC hangs: its statistics stop where they were, and it stays Running.
     herd.nodes[2].stats_at = Some(herd.wall);
     herd.chain.fail(&id(2), true);
-    let view = herd.run(45);
+    let view = herd.run(STALE_AFTER.as_secs() + 15);
     assert_eq!(
         relation(&view, 2),
         Relation::Excluded {
@@ -1429,6 +1434,48 @@ fn a_node_back_from_a_restart_starts_with_no_failed_probes() {
 }
 
 #[test]
+fn a_run_whose_start_no_round_saw_starts_afresh() {
+    // A node can stop and start again between two rounds: while its network has fewer than
+    // two running nodes the actor runs none, and changes within 250 ms make one round. Its
+    // start time tells the engine it is another run.
+    let step = |herd: &mut Harness| {
+        let view = herd.round();
+        herd.mono += Duration::from_secs(5);
+        herd.wall += Duration::from_secs(5);
+        view
+    };
+    // Through probation at the tip, then back far behind and syncing: catching up at once,
+    // not a node at the tip that keeps its old state.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    for node in &mut herd.nodes {
+        node.started_at = Some(herd.wall);
+    }
+    assert_eq!(herd.run(10).state, HerdState::Agreed);
+    herd.chain.put(&id(0), 0, H - 5_000);
+    herd.nodes[0].progress = 0.5;
+    herd.nodes[0].started_at = Some(herd.wall);
+    let view = step(&mut herd);
+    assert!(
+        matches!(relation(&view, 0), Relation::CatchingUp { .. }),
+        "{:?}",
+        relation(&view, 0)
+    );
+    assert_eq!(view.state, HerdState::Single, "{}", view.headline);
+    assert_eq!(view.top.as_ref().map(|top| top.height), Some(H));
+
+    // One failed round before such a restart, one after: not two in a row.
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.nodes[2].started_at = Some(herd.wall);
+    herd.run(10);
+    herd.grow(&[2]);
+    herd.chain.fail(&id(2), true);
+    step(&mut herd);
+    herd.nodes[2].started_at = Some(herd.wall);
+    let view = step(&mut herd);
+    assert_ne!(relation(&view, 2), Relation::Unknown);
+}
+
+#[test]
 fn the_nodes_order_does_not_matter() {
     let build = |reverse: bool| {
         let mut herd = Harness::new(Network::Mainnet, 4, H);
@@ -1494,5 +1541,97 @@ fn a_round_asks_at_most_its_budget_and_the_next_round_goes_on() {
         view.branches[1..]
             .iter()
             .all(|branch| branch.fork_at.is_some())
+    );
+}
+
+/// M3 review: each new tip of a node catching up cost the main branch's top node a
+/// `getblockhash` in every round, so a synced node beside three syncing ones got about 18 of
+/// them a minute on top of Zeal's 10 polls. A catching-up node's check now holds while its tip
+/// climbs, for `CATCHING_CHECK_EVERY`, and is made again past it or when its tip falls.
+#[test]
+fn a_catching_up_nodes_chain_check_asks_the_top_node_once_every_five_minutes() {
+    use super::engine::CATCHING_CHECK_EVERY;
+
+    let mut herd = Harness::new(Network::Mainnet, 4, H);
+    for index in 1..4 {
+        herd.chain.put(&id(index), 0, H - 400_000);
+        herd.nodes[index].progress = 0.5;
+    }
+    // Ten minutes of rounds every 10 s; every syncing node's tip climbs in each, as at each of
+    // the monitor's polls.
+    let mut asked_top = 0u32;
+    let mut round = |herd: &mut Harness| {
+        for index in 1..4 {
+            let height = herd.height(index);
+            herd.chain.put(&id(index), 0, height + 300);
+        }
+        let facts = herd.facts();
+        let now = Now {
+            mono: herd.mono,
+            wall: herd.wall,
+        };
+        let chain = &herd.chain;
+        let view = herd.engine.round(facts, now, |probe| {
+            if probe.node == id(0) {
+                asked_top += 1;
+            }
+            chain.answer(probe)
+        });
+        herd.mono += Duration::from_secs(10);
+        herd.wall += Duration::from_secs(10);
+        view
+    };
+    let mut views = Vec::new();
+    for _ in 0..60 {
+        views.push(round(&mut herd));
+    }
+    for (index, view) in views.iter().enumerate().skip(1) {
+        for node in 1..4 {
+            assert!(
+                matches!(
+                    relation(view, node),
+                    Relation::CatchingUp {
+                        same_chain: Some(true),
+                        ..
+                    }
+                ),
+                "round {index}, node {node}: {:?}",
+                relation(view, node)
+            );
+        }
+    }
+    let checks_each = 600 / CATCHING_CHECK_EVERY.as_secs();
+    assert!(
+        u64::from(asked_top) <= 3 * (checks_each + 1),
+        "the top node got {asked_top} getblockhash in 10 minutes"
+    );
+
+    // A node whose tip falls (its state replaced) is checked again at once, on another chain.
+    let branch = herd.chain.branch(H - 500_000);
+    herd.chain.put(&id(1), branch, H - 450_000);
+    let before = asked_top;
+    let facts = herd.facts();
+    let now = Now {
+        mono: herd.mono,
+        wall: herd.wall,
+    };
+    let chain = &herd.chain;
+    let view = herd.engine.round(facts, now, |probe| {
+        if probe.node == id(0) {
+            asked_top += 1;
+        }
+        chain.answer(probe)
+    });
+    assert!(asked_top > before, "asked again");
+    assert!(
+        matches!(
+            relation(&view, 1),
+            Relation::CatchingUp {
+                same_chain: Some(false),
+                ..
+            }
+        ),
+        "{:?}",
+        relation(&view, 1)
     );
 }

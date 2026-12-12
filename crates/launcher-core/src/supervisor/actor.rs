@@ -8,8 +8,8 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, ExitInfo, LogEvent, LogLevel, LogLine, LogStream, Phase, StaleProcessInfo, Status,
-    StopReport,
+    ExitClass, ExitInfo, LogCounts, LogEvent, LogLevel, LogLine, LogStream, Phase,
+    StaleProcessInfo, Status, StopReport,
 };
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader},
@@ -29,6 +29,7 @@ use crate::{
     pidfile::{self, StaleProcess},
     policy::{Decision, RestartTracker},
     process::{ChildHandle, SpawnedChild, Spawner, StopMethod, TreeProbe},
+    resources::FinalReadings,
 };
 
 /// Longer lines are truncated; zebrad's are a few hundred bytes.
@@ -49,6 +50,12 @@ enum ChildEvent {
     Eof {
         run: u64,
         stream: LogStream,
+    },
+    /// Linux: run `run`'s zebrad has exited, and the exit waiter holds it unreaped for the
+    /// run's final reading, for at most [`super::FINAL_READING_WAIT`]. `Exited` follows.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ExitSeen {
+        run: u64,
     },
     Exited {
         run: u64,
@@ -173,6 +180,10 @@ struct Run {
     stdout_eof: bool,
     stderr_eof: bool,
     state: RunState,
+    /// zebrad has exited and is held unreaped for the run's final reading
+    /// ([`ChildEvent::ExitSeen`]); its `Exited` has not come yet. A stop under way then has
+    /// nothing left to stop, so its deadline is not armed and it is never escalated.
+    exit_seen: bool,
     /// Callers waiting for this run to reach `Running`.
     start_replies: Vec<oneshot::Sender<Result<(), SupervisorError>>>,
     started_at: Instant,
@@ -184,12 +195,16 @@ pub(super) struct Actor {
     cmd_rx: mpsc::Receiver<Cmd>,
     cmd_closed: bool,
     status: watch::Sender<Status>,
-    /// The current run's tree, for the resource sampler: set in `install_run`, cleared in
+    /// The current run's tree, for the ResourceHub: set in `install_run`, cleared in
     /// `finalize`.
     probe: watch::Sender<Option<TreeProbe>>,
     logs: broadcast::Sender<Arc<LogLine>>,
     history: VecDeque<Arc<LogLine>>,
     next_seq: u64,
+    /// The current run's counts, published as `record` moves them and started again by
+    /// `install_run`, which carries their total of every run on.
+    log_counts_tx: watch::Sender<LogCounts>,
+    /// The thread that spawns zebrad: [`SupervisorConfig::spawner`], or one of its own.
     spawner: Spawner,
     log_file: Option<LogFileWriter>,
     restarts: RestartTracker,
@@ -211,18 +226,23 @@ pub(super) struct Actor {
 
 impl Actor {
     pub(super) fn new(
-        config: SupervisorConfig,
+        mut config: SupervisorConfig,
         cmd_rx: mpsc::Receiver<Cmd>,
         status: watch::Sender<Status>,
         probe: watch::Sender<Option<TreeProbe>>,
+        log_counts_tx: watch::Sender<LogCounts>,
     ) -> io::Result<Self> {
-        let spawner = Spawner::new(Handle::current())?;
+        // The caller's thread, or one of the supervisor's own; held by the field alone.
+        let spawner = match config.spawner.take() {
+            Some(spawner) => spawner,
+            None => Spawner::new(Handle::current())?,
+        };
         // A log file that cannot be opened (owned by another user, on a
         // read-only folder) costs zebrad its copy on disk, not its runs: the
         // lines stay in memory, and the first one says why.
         let (log_file, unopened) = match &config.log_file {
             None => (None, None),
-            Some(log) => match LogFileWriter::spawn(log.clone()) {
+            Some(log) => match LogFileWriter::spawn(log.clone(), config.log_span.clone()) {
                 Ok(writer) => (Some(writer), None),
                 Err(err) => {
                     tracing::warn!(%err, path = %log.path.display(), "could not open the zebrad log file");
@@ -247,6 +267,7 @@ impl Actor {
             probe,
             logs,
             next_seq: 0,
+            log_counts_tx,
             spawner,
             log_file,
             child_tx,
@@ -293,6 +314,11 @@ impl Actor {
                 _ = sleep_until_or_never(deadline) => self.on_timer().await,
             }
         }
+        // zebrad's last lines are on disk, and the file closed, before the
+        // shutdown is answered: Zeal may exit, or delete the node's folder.
+        if let Some(log_file) = self.log_file.take() {
+            log_file.close().await;
+        }
         for reply in self.shutdown_replies.take().into_iter().flatten() {
             let _ = reply.send(());
         }
@@ -302,7 +328,9 @@ impl Actor {
         let mut deadline = self.backoff_until;
         if let Some(run) = &self.run {
             let run_deadline = match &run.state {
-                RunState::Stopping(stop) if !stop.escalated => Some(stop.deadline),
+                RunState::Stopping(stop) if !stop.escalated && !run.exit_seen => {
+                    Some(stop.deadline)
+                }
                 RunState::Exited(exited) => Some(exited.drain_deadline),
                 _ => None,
             };
@@ -595,10 +623,23 @@ impl Actor {
         let spawned = Instant::now();
         let probe = handle.probe(id, spawned_at, spawned);
 
+        // A spawned task does not inherit the actor's span: the exit waiter, which logs, runs in
+        // the node's own. The pumps log nothing, so they are not entered into it on every line.
         let tasks = vec![
             tokio::spawn(pump(stdout, id, LogStream::Stdout, self.child_tx.clone())),
             tokio::spawn(pump(stderr, id, LogStream::Stderr, self.child_tx.clone())),
-            tokio::spawn(wait_for_exit(child, id, self.child_tx.clone())),
+            tokio::spawn(
+                self.config
+                    .log_span
+                    .clone()
+                    .here()
+                    .instrument(wait_for_exit(
+                        child,
+                        id,
+                        self.child_tx.clone(),
+                        self.config.final_readings.clone(),
+                    )),
+            ),
         ];
 
         if let Some(path) = &self.config.pidfile
@@ -616,10 +657,13 @@ impl Actor {
             stdout_eof: false,
             stderr_eof: false,
             state: RunState::Starting,
+            exit_seen: false,
             start_replies,
             started_at: spawned,
             tasks,
         });
+        self.log_counts_tx
+            .send_modify(|counts| *counts = counts.next_run(id));
         self.probe.send_replace(Some(probe));
         self.status.send_modify(|s| {
             s.phase = Phase::Starting;
@@ -725,8 +769,10 @@ impl Actor {
     async fn on_timer(&mut self) {
         let now = Instant::now();
         if let Some(run) = self.run.as_mut() {
+            // zebrad has exited, held for its final reading: the stop is done.
+            let exited = run.exit_seen;
             match &mut run.state {
-                RunState::Stopping(stop) if !stop.escalated && now >= stop.deadline => {
+                RunState::Stopping(stop) if !stop.escalated && !exited && now >= stop.deadline => {
                     stop.escalated = true;
                     stop.forced = true;
                     let killed = run.handle.kill();
@@ -765,6 +811,11 @@ impl Actor {
                     }
                 }
                 self.maybe_finalize().await;
+            }
+            ChildEvent::ExitSeen { run } if Some(run) == current => {
+                if let Some(run) = self.run.as_mut() {
+                    run.exit_seen = true;
+                }
             }
             ChildEvent::Exited { run, status } if Some(run) == current => {
                 let outcome = match status {
@@ -808,13 +859,6 @@ impl Actor {
         let Some(run) = self.run.take() else {
             return;
         };
-        self.probe.send_replace(None);
-        // Before the callers are answered and a next run is spawned: on Windows the drop ends
-        // the run's job, and with it what zebrad left running.
-        drop(run.handle);
-        for task in &run.tasks {
-            task.abort();
-        }
         let no_outcome = || ExitOutcome {
             code: None,
             signal: None,
@@ -870,6 +914,27 @@ impl Actor {
             forced: stop.forced,
         });
 
+        // How the run ended is published before its probe is withdrawn: a reader of both (the
+        // Recorder reads the probe, then the status) that finds the probe gone finds the exit
+        // too, and does not close the run without its class.
+        self.status.send_modify(|s| {
+            s.pid = None;
+            s.started_at = None;
+            s.rpc_addr = None;
+            s.metrics_addr = None;
+            s.last_exit = Some(info.clone());
+            if let Some(report) = last_stop {
+                s.last_stop = Some(report);
+            }
+        });
+        self.probe.send_replace(None);
+        // Before the callers are answered and a next run is spawned: on Windows the drop ends
+        // the run's job, and with it what zebrad left running.
+        drop(run.handle);
+        for task in &run.tasks {
+            task.abort();
+        }
+
         if let Some(path) = &self.config.pidfile
             && let Err(err) = pidfile::remove(path)
         {
@@ -891,19 +956,8 @@ impl Actor {
         let replies = RunReplies {
             start: run.start_replies,
             stop: stop_replies,
-            info: info.clone(),
+            info,
         };
-
-        self.status.send_modify(|s| {
-            s.pid = None;
-            s.started_at = None;
-            s.rpc_addr = None;
-            s.metrics_addr = None;
-            s.last_exit = Some(info);
-            if let Some(report) = last_stop {
-                s.last_stop = Some(report);
-            }
-        });
 
         // zebrad also exits 0 by itself: at its `state.debug_stop_at_height`, which it exits
         // at again on every start, or on a `SIGTERM` from outside the launcher. It chose to
@@ -1000,14 +1054,16 @@ impl Actor {
         seq
     }
 
-    /// Keeps `line` in the history, sends it to live subscribers and feeds
-    /// it to the event detector of the current run.
+    /// Keeps `line` in the history, sends it to live subscribers, counts it and feeds it to the
+    /// event detector of the current run.
     fn record(&mut self, line: Arc<LogLine>) {
         if self.history.len() >= self.config.history_capacity.max(1) {
             self.history.pop_front();
         }
         self.history.push_back(line.clone());
         let _ = self.logs.send(line.clone());
+        self.log_counts_tx
+            .send_if_modified(|counts| counts.count(&line));
 
         if let Some(run) = self.run.as_mut()
             && let Some(event) = run.detector.detect(&line)
@@ -1107,9 +1163,91 @@ fn is_sigterm(_signal: i32) -> bool {
     false
 }
 
-async fn wait_for_exit(mut child: Child, run: u64, tx: mpsc::Sender<ChildEvent>) {
+/// Waits for run `run`'s zebrad to exit, reaps it and reports its exit. With `final_readings`
+/// on Linux it first waits for the exit without reaping, tells the actor
+/// ([`ChildEvent::ExitSeen`], so a stop under way is not escalated while zebrad is held), asks
+/// the ResourceHub for the run's final reading with what zebrad read and wrote, and reaps once
+/// the hub answers or [`super::FINAL_READING_WAIT`] has passed: until then the zombie keeps
+/// its final CPU times.
+async fn wait_for_exit(
+    mut child: Child,
+    run: u64,
+    tx: mpsc::Sender<ChildEvent>,
+    final_readings: Option<FinalReadings>,
+) {
+    #[cfg(target_os = "linux")]
+    if let Some(finals) = final_readings
+        && let Some(pid) = child.id()
+    {
+        let wait = super::FINAL_READING_WAIT;
+        match exited(pid).await {
+            Ok(io) => {
+                let _ = tx.send(ChildEvent::ExitSeen { run }).await;
+                if !finals.read(run, Some(io), wait).await {
+                    tracing::debug!(run, "no final reading of the run within {wait:?}");
+                }
+            }
+            Err(err) => tracing::debug!(%err, run, "waiting for zebrad's exit failed"),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(final_readings);
     let status = child.wait().await;
     let _ = tx.send(ChildEvent::Exited { run, status }).await;
+}
+
+/// Waits until the child `pid` has exited, without reaping it, and returns what it read and
+/// wrote ([`wait_exited`]). The wait runs on a thread of its own, not `spawn_blocking`: a
+/// runtime dropped while zebrad runs waits for its blocking tasks, and this one would wait for
+/// zebrad.
+#[cfg(target_os = "linux")]
+async fn exited(pid: u32) -> io::Result<crate::resources::ExitIo> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("zeal-exit-wait".into())
+        .spawn(move || {
+            let _ = tx.send(wait_exited(pid));
+        })?;
+    rx.await
+        .map_err(|_| io::Error::other("the exit waiter's thread ended without an answer"))?
+}
+
+/// Blocks until the child `pid` has exited, leaving it a zombie (`waitid` with `WNOWAIT`), and
+/// returns what it read from and wrote to storage, its reaped children included, from the
+/// rusage the raw syscall fills (the libc wrapper and nix take none). Blocks are 512 bytes.
+#[cfg(target_os = "linux")]
+fn wait_exited(pid: u32) -> io::Result<crate::resources::ExitIo> {
+    use nix::libc;
+    // SAFETY: both are plain C structs of integers, for which all zero bits are valid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: `waitid` writes at most one `siginfo_t` and one `rusage` through the two
+        // pointers, which point at live locals of those types. The arguments are passed as
+        // longs, as the kernel reads them.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::c_long::from(libc::P_PID),
+                libc::c_long::from(pid),
+                &raw mut info,
+                libc::c_long::from(libc::WEXITED | libc::WNOWAIT),
+                &raw mut usage,
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    let bytes = |blocks: libc::c_long| u64::try_from(blocks).unwrap_or(0).saturating_mul(512);
+    Ok(crate::resources::ExitIo {
+        read: bytes(usage.ru_inblock),
+        written: bytes(usage.ru_oublock),
+    })
 }
 
 /// Forwards lines from one pipe until EOF, then reports EOF.

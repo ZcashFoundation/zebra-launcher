@@ -11,16 +11,21 @@ use crate::NodeId;
 pub const MAX_MEMBERS: usize = 32;
 
 /// A node's process tree, read every 5 s from the spawn until the supervisor finalizes the
-/// run, or until a reader panics: the `node_resources` event and `get_node_resources`.
+/// run, or until a reader panics: [`NodeTick::resources`](crate::NodeTick::resources).
 /// `None` on the wire while the node has no run, and after a reader panic until the next run.
-/// Counters are cumulative since the spawn.
+/// Counters are cumulative since the spawn. Zeal's own row has this type too: run 0, counters
+/// since Zeal started, and `spawned_at` and `run_secs` since the ResourceHub started.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeResources {
     /// The supervisor's run id: counters restart when it changes.
     pub run: u64,
     /// When the tree was read.
     pub at: SystemTime,
-    /// Monotonic seconds since the spawn: the base of every rate.
+    /// When the supervisor saw the spawn, on the wall clock: the run's probe's. The run has
+    /// lasted `at − spawned_at`, a sleep of the computer included.
+    pub spawned_at: SystemTime,
+    /// Monotonic seconds since the spawn: the base of every rate. On Linux and macOS this
+    /// clock stops while the computer sleeps, so it is the run's awake time, not its length.
     pub run_secs: f64,
     /// What the figures mean (the UI's labels).
     pub platform: Platform,
@@ -28,7 +33,8 @@ pub struct NodeResources {
     /// within a run. 0 while `cpu_cores` is `None` for the whole run.
     pub cpu_secs: f64,
     /// Over the last interval (the first sample: since the spawn); 1.0 is one logical CPU.
-    /// `None` when CPU cannot be read: an x86-64 build under Rosetta.
+    /// `None` when CPU cannot be read: an x86-64 build under Rosetta. Also `None` on the
+    /// first sample of Zeal's own row, whose CPU before the hub started is not one interval.
     #[serde(default)]
     pub cpu_cores: Option<f64>,
     /// The live processes' memory, summed (see [`Platform::memory_label`]).
@@ -123,7 +129,7 @@ impl Platform {
     }
 }
 
-/// The computer, read every 5 s: the `machine_resources` event and `get_machine_resources`.
+/// The computer, read every 5 s: [`Tick::machine`](crate::Tick::machine).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MachineResources {
     /// When it was read.
@@ -152,7 +158,7 @@ pub struct MachineResources {
     /// macOS only.
     #[serde(default)]
     pub pressure: Option<MemoryPressure>,
-    /// The volumes that hold a node's data folder, read every 30 s; the newest reading of each
+    /// The volumes that hold a node's data folder, read every minute; the newest reading of each
     /// goes with every sample. Empty until the first reading.
     #[serde(default)]
     pub volumes: Vec<VolumeUsage>,
@@ -216,6 +222,7 @@ mod tests {
         NodeResources {
             run: 3,
             at: at(1_800_000_000),
+            spawned_at: at(1_799_999_874),
             run_secs: 125.5,
             platform: Platform::Linux,
             cpu_secs: 420.25,
@@ -323,7 +330,8 @@ mod tests {
     #[test]
     fn samples_without_their_optional_fields_still_deserialize() {
         let node: NodeResources = serde_json::from_str(
-            r#"{"run":1,"at":{"secs_since_epoch":1800000000,"nanos_since_epoch":0},"run_secs":5.0,
+            r#"{"run":1,"at":{"secs_since_epoch":1800000000,"nanos_since_epoch":0},
+                "spawned_at":{"secs_since_epoch":1799999995,"nanos_since_epoch":0},"run_secs":5.0,
                 "platform":"windows","cpu_secs":1.5,"memory_bytes":100,"peak_memory_bytes":120,
                 "processes":1,"members":[{"pid":7,"name":"zebrad.exe",
                 "started_at":{"secs_since_epoch":1799999995,"nanos_since_epoch":0},"cpu_secs":1.5}]}"#,

@@ -17,8 +17,11 @@ use serde::{Deserialize, Serialize};
 
 mod health;
 pub mod herd;
+pub mod history;
+pub mod metrics;
 mod nodes;
 mod resources;
+mod tick;
 mod zebrad;
 
 pub use health::{Level, NO_PEERS_FOR, STALE_AFTER, SYNCED_PROGRESS};
@@ -30,6 +33,7 @@ pub use resources::{
     MAX_MEMBERS, MachineResources, MemoryPressure, NodeResources, Platform, ProcessUsage,
     VolumeUsage,
 };
+pub use tick::{NodeTick, Tick};
 pub use zebrad::{NodeDocs, ZebradChannel, semver_newer};
 
 /// The names of the events the backend emits and the UI listens to. Logs do
@@ -45,12 +49,11 @@ pub mod events {
     pub const NODES: &str = "nodes";
     /// Every [`Status`](crate::Status) change of a node.
     pub const STATUS: &str = "status";
-    /// Every `Option<NodeStats>` change of a node ([`NodeStats`](crate::NodeStats)).
-    pub const NODE_STATS: &str = "node_stats";
-    /// Every `Option<NodeDetails>` change of a node
-    /// ([`NodeDetails`](crate::NodeDetails)): the details behind the node
-    /// statistics, from the same RPC poll.
-    pub const NODE_DETAILS: &str = "node_details";
+    /// Every 5 s, what changed since the previous tick: each node's statistics, details,
+    /// RPC problem, metrics and resources, the computer's resources and Zeal's own row, a
+    /// [`Tick`](crate::Tick). Not sent when nothing changed. Not about one node: each
+    /// [`NodeTick`](crate::NodeTick) carries its node's id.
+    pub const TICK: &str = "tick";
     /// A node was to start at launch, but a zebrad from an earlier launcher
     /// run is still alive: a [`StaleProcessInfo`](crate::StaleProcessInfo).
     /// The UI offers `start_node_killing_stale`.
@@ -62,22 +65,14 @@ pub mod events {
     /// The launcher did not come back healthy after an update: an
     /// [`UpdateHealthFailure`](crate::UpdateHealthFailure).
     pub const UPDATE_HEALTH_FAILED: &str = "update_health_failed";
-    /// Every `Option<MetricsSnapshot>` change of a node
-    /// ([`MetricsSnapshot`](crate::MetricsSnapshot)): zebrad's Prometheus
-    /// metrics, read every 10 s while it runs.
-    pub const METRICS: &str = "metrics";
-    /// Every `Option<NodeResources>` change of a node
-    /// ([`NodeResources`](crate::NodeResources)): what its processes use, read
-    /// every 5 s from the spawn until the run ends.
-    pub const NODE_RESOURCES: &str = "node_resources";
-    /// Every `Option<MachineResources>` change
-    /// ([`MachineResources`](crate::MachineResources)): the computer's CPU and
-    /// memory, read every 5 s. Not about one node: the value alone, without a
-    /// `NodeEvent`.
-    pub const MACHINE_RESOURCES: &str = "machine_resources";
     /// One network's [`HerdView`](crate::herd::HerdView), whenever it changes and at most
     /// once a second per network. Not about one node: the value alone.
     pub const HERD: &str = "herd";
+    /// Zeal itself hid (`false`) or showed (`true`) its window: to the tray, for the startup
+    /// error, or from the tray, a second launch or the macOS dock. A webview may not report
+    /// that to the page as a `visibilitychange`, so the UI stops what it asks for on a timer
+    /// on this too. Not about one node: a `bool`.
+    pub const WINDOW_SHOWN: &str = "window_shown";
 }
 
 /// A location the `open_path` command opens with the system's default
@@ -224,6 +219,68 @@ impl LogLine {
     /// Whether this line stands in for dropped lines (see [`LogLine::gap_marker`]).
     pub fn is_gap_marker(&self) -> bool {
         self.dropped.is_some()
+    }
+}
+
+/// How many WARN, ERROR and stderr lines a node's current run has logged, and how many warnings
+/// and errors all of its runs have. Its supervisor counts every line it records, the launcher's
+/// notes about the node included, and starts the run's counts again from 0 when a run starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogCounts {
+    /// The run counted: the supervisor's run id, 0 before its first run.
+    pub run: u64,
+    /// The run's lines at level WARN.
+    pub warn: u64,
+    /// The run's lines at level ERROR.
+    pub error: u64,
+    /// The run's lines on the node's stderr, whatever their level: panics and fatal errors.
+    pub stderr: u64,
+    /// The lines at level WARN or ERROR of every run of the supervisor, this one included, and
+    /// of its notes before the first: a new run carries it on ([`LogCounts::next_run`]). What a
+    /// node's log badge counts, so the problems of a run that ended since the node was looked
+    /// at stay on it, even when the counts that run ended with never reached the UI.
+    pub problems_total: u64,
+}
+
+impl LogCounts {
+    /// The counts of run `run` before its first line, with no problem logged before it.
+    pub fn new(run: u64) -> Self {
+        LogCounts {
+            run,
+            ..LogCounts::default()
+        }
+    }
+
+    /// The counts of run `run`, which follows the run these count, before its first line: the
+    /// run's own counts start from 0, and [`LogCounts::problems_total`] carries on.
+    pub fn next_run(self, run: u64) -> Self {
+        LogCounts {
+            problems_total: self.problems_total,
+            ..LogCounts::new(run)
+        }
+    }
+
+    /// Counts `line` by its level and by its stream, so an ERROR line on stderr counts in both;
+    /// returns whether a count moved. A gap marker counts nothing: it stands for lines that were
+    /// counted where they were logged.
+    pub fn count(&mut self, line: &LogLine) -> bool {
+        if line.is_gap_marker() {
+            return false;
+        }
+        let by_level = match line.level {
+            Some(LogLevel::Warn) => Some(&mut self.warn),
+            Some(LogLevel::Error) => Some(&mut self.error),
+            _ => None,
+        };
+        let leveled = by_level.map(|count| *count = count.saturating_add(1));
+        if leveled.is_some() {
+            self.problems_total = self.problems_total.saturating_add(1);
+        }
+        let stderr = line.stream == LogStream::Stderr;
+        if stderr {
+            self.stderr = self.stderr.saturating_add(1);
+        }
+        leveled.is_some() || stderr
     }
 }
 
@@ -607,7 +664,9 @@ pub fn is_loopback_http_url(url: &str) -> bool {
     port_ok && (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
 }
 
-/// Node statistics polled from zebrad's JSON-RPC interface.
+/// Node statistics polled from zebrad's JSON-RPC interface, in tiers: the tip
+/// (`getblockchaininfo`) every 10 s, `getinfo` and `getmempoolinfo` every minute, end of
+/// support hourly. A tier that fails keeps the values it last answered.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeStats {
     /// The height of the best verified block.
@@ -621,7 +680,7 @@ pub struct NodeStats {
     pub best: Option<herd::BlockRef>,
     /// Sync progress from 0.0 to 1.0.
     pub verification_progress: f64,
-    /// Connected peers.
+    /// Connected peers: `getinfo.connections`, 0 until `getinfo` first answers.
     pub peers: u32,
     /// Transactions in the mempool.
     pub mempool_transactions: u64,
@@ -629,18 +688,40 @@ pub struct NodeStats {
     pub chain: String,
     /// The zebrad version, from `getinfo`.
     pub zebrad_version: String,
-    /// The last warning or error: the RPC error that prevented the last poll,
-    /// or else zebrad's own `getinfo.errors` when it is not empty.
-    pub last_error: Option<String>,
+    /// zebrad's own warning: `getinfo.errors` when it is neither empty nor
+    /// `no errors`. Never an error of Zeal's own RPC calls, which are the
+    /// node's [`RpcProblem`]; a failed poll keeps it.
+    #[serde(default)]
+    pub warning: Option<String>,
+    /// Whether zebrad's `/ready` endpoint answered 200. `None` while Zeal
+    /// does not ask it, which it does not yet.
+    #[serde(default)]
+    pub ready: Option<bool>,
     /// When this release stops running, on Mainnet.
     pub eos: Option<EosInfo>,
-    /// When these stats were last refreshed.
+    /// When the tip last answered: the other tiers' answers do not move it.
     pub updated_at: SystemTime,
 }
 
 /// Synced: within a block of the estimated tip, or a progress of 99.99 % or more.
 pub fn at_tip(height: u64, estimated_height: u64, verification_progress: f64) -> bool {
     estimated_height.saturating_sub(height) <= 1 || verification_progress >= 0.9999
+}
+
+/// [`at_tip`] for a node at `height` that is `behind` blocks behind zebrad's estimate of the
+/// tip, as the stored history keeps them, with the progress zebrad reports for them: the height
+/// over the estimate (zebra-rpc's `getblockchaininfo`). zebrad adds a block to its estimate for
+/// every 75 s since its newest block, so a synced node reads a few blocks behind whenever that
+/// block is a few minutes old; the progress keeps it at the tip, as it does for [`at_tip`].
+pub fn at_tip_behind(height: u64, behind: u64) -> bool {
+    let estimated_height = height.saturating_add(behind);
+    let progress = if estimated_height == 0 {
+        0.0
+    } else {
+        // Heights are far below 2^53, exact in an f64.
+        height as f64 / estimated_height as f64
+    };
+    at_tip(height, estimated_height, progress)
 }
 
 /// When the running zebrad release reaches its end of support and halts.
@@ -652,15 +733,54 @@ pub struct EosInfo {
     pub estimated_time: SystemTime,
 }
 
-/// The details behind [`NodeStats`], polled from zebrad's JSON-RPC interface
-/// by the same poll: the `node_details` event and `get_node_details`. `None`
-/// on the wire while zebrad is not running. Every field but `updated_at` is
-/// optional, so a field a zebrad release does not report cannot fail the poll.
+/// Zeal's calls to a node's RPC interface are failing: set by the first call that fails, of
+/// any kind of poll, and cleared by the next answer to the poll of the tip. Apart from
+/// [`NodeStats::warning`], which is the node's own. [`NodeTick::rpc_error`] in the `tick`
+/// event; `None` while the calls succeed or the node is not running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcProblem {
+    /// The newest failure's text, Zeal's own words around what the node or the system said.
+    /// Free text: it may name the cookie file's path.
+    pub message: String,
+    /// When the first of these failures happened.
+    pub since: SystemTime,
+    /// The calls that failed since then, the first included.
+    pub failures: u32,
+    /// What kind of failure the newest one was.
+    pub kind: RpcProblemKind,
+}
+
+/// What kind of failure an [`RpcProblem`] is. On the wire it is the snake_case name, with its
+/// number for `status` and `rpc`: `"refused"`, `{"status":401}`, `{"rpc":-32601}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcProblemKind {
+    /// The node's RPC cookie could not be read: the node has not written it yet, or Zeal may
+    /// not read it.
+    Cookie,
+    /// The connection was refused: nothing listens on the RPC port.
+    Refused,
+    /// No answer within the call's time limit.
+    Timeout,
+    /// Another failure of the connection, such as one closed without an answer.
+    Http,
+    /// The node answered with this HTTP error status; 401 refuses the cookie.
+    Status(u16),
+    /// The node answered with an empty body, as it does to a cookie it no longer accepts.
+    Empty,
+    /// The node answered with this JSON-RPC error code, such as -32601 for an unknown method.
+    Rpc(i64),
+    /// The answer was not the JSON expected.
+    Invalid,
+}
+
+/// The details behind [`NodeStats`], from the same polls of zebrad's JSON-RPC
+/// interface: [`NodeTick::details`] in the `tick` event
+/// ([`events::TICK`]). `None` on the wire while zebrad is not running. Every field but `updated_at` is optional, so a field a
+/// zebrad release does not report cannot fail the poll. The peer list is not
+/// among them: it is asked for on request ([`PeerInfo`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NodeDetails {
-    /// The peers zebrad is connected to or knows, from `getpeerinfo`.
-    #[serde(default)]
-    pub peers: Vec<PeerInfo>,
     /// The hash of the best block, hex.
     #[serde(default)]
     pub best_block_hash: Option<String>,
@@ -695,11 +815,13 @@ pub struct NodeDetails {
     /// The memory the mempool uses, in bytes.
     #[serde(default)]
     pub mempool_usage: Option<u64>,
-    /// When these details were last refreshed.
+    /// When the tip last answered: the other tiers' answers do not move it.
     pub updated_at: SystemTime,
 }
 
-/// One peer, from `getpeerinfo`.
+/// One peer, from `getpeerinfo`: the `get_node_peers` command asks a running
+/// node for its list, which nothing polls. The UI asks while it shows the
+/// node's peer table.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     /// The peer's address, `ip:port`.
@@ -746,8 +868,9 @@ pub fn eos_within(estimated_time: SystemTime, now: SystemTime, window: Duration)
 }
 
 /// One read of zebrad's Prometheus metrics endpoint (`/metrics`), parsed from
-/// the text exposition format: the `metrics` event and `get_metrics`. `None`
-/// on the wire while zebrad is not running or its endpoint stopped answering.
+/// the text exposition format: [`NodeTick::metrics`] in the `tick` event
+/// ([`events::TICK`]). `None` on the wire while zebrad is not running or its
+/// endpoint stopped answering.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
     /// When the page was read.
@@ -1175,6 +1298,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn at_tip_behind_takes_zebrads_progress() {
+        assert!(at_tip_behind(3_100_000, 0));
+        assert!(at_tip_behind(3_100_000, 1));
+        // A synced node whose newest block is about 4 minutes old: 99.9999 %.
+        assert!(at_tip_behind(3_100_000, 3));
+        // 400 blocks, about 8 hours: 99.987 %, catching up.
+        assert!(!at_tip_behind(3_100_000, 400));
+        // Early in a sync, 2 blocks are far from 99.99 %.
+        assert!(!at_tip_behind(1_000, 2));
+        assert!(at_tip_behind(0, 0));
+        assert!(!at_tip_behind(0, 2));
+        assert!(at_tip_behind(u64::MAX, 5), "no overflow");
+    }
+
+    #[test]
     fn eos_window_bounds() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         let day = Duration::from_secs(86_400);
@@ -1305,6 +1443,69 @@ mod tests {
     }
 
     #[test]
+    fn a_line_counts_by_its_level_and_by_its_stream() {
+        let line = |stream, level| LogLine {
+            seq: 0,
+            stream,
+            timestamp: None,
+            level,
+            spans: None,
+            target: None,
+            message: "x".into(),
+            dropped: None,
+        };
+        let mut counts = LogCounts::new(3);
+        assert!(counts.count(&line(LogStream::Stdout, Some(LogLevel::Warn))));
+        // The launcher's notes count as the node's own lines do.
+        assert!(counts.count(&line(LogStream::Launcher, Some(LogLevel::Warn))));
+        assert!(counts.count(&line(LogStream::Stdout, Some(LogLevel::Error))));
+        // A panic on stderr has no level; an ERROR line there counts both ways.
+        assert!(counts.count(&line(LogStream::Stderr, None)));
+        assert!(counts.count(&line(LogStream::Stderr, Some(LogLevel::Error))));
+        assert!(!counts.count(&line(LogStream::Stdout, Some(LogLevel::Info))));
+        assert!(!counts.count(&line(LogStream::Stdout, None)));
+        // A gap marker is a WARN line in the stream, but its lines were counted already.
+        assert!(!counts.count(&LogLine::gap_marker(7, 9)));
+        assert_eq!(
+            counts,
+            LogCounts {
+                run: 3,
+                warn: 2,
+                error: 2,
+                stderr: 2,
+                problems_total: 4,
+            },
+            "the total counts warnings and errors, not stderr lines"
+        );
+
+        // The next run counts from 0, and its total carries on.
+        let mut next = counts.next_run(4);
+        assert_eq!(
+            next,
+            LogCounts {
+                problems_total: 4,
+                ..LogCounts::new(4)
+            }
+        );
+        assert!(next.count(&line(LogStream::Stdout, Some(LogLevel::Error))));
+        assert_eq!((next.error, next.problems_total), (1, 5));
+
+        // A count at its ceiling stays there.
+        let mut full = LogCounts {
+            warn: u64::MAX,
+            problems_total: u64::MAX,
+            ..LogCounts::new(1)
+        };
+        assert!(full.count(&line(LogStream::Stdout, Some(LogLevel::Warn))));
+        assert_eq!((full.warn, full.problems_total), (u64::MAX, u64::MAX));
+
+        assert_eq!(
+            serde_json::to_value(counts).unwrap(),
+            serde_json::json!({"run": 3, "warn": 2, "error": 2, "stderr": 2, "problems_total": 4})
+        );
+    }
+
+    #[test]
     fn default_status_is_stopped_and_empty() {
         let status = Status::default();
         assert_eq!(status.phase, Phase::Stopped);
@@ -1342,6 +1543,75 @@ mod tests {
         assert_eq!(json["last_stop"]["forced"], true);
         let round_trip: Status = serde_json::from_value(json).unwrap();
         assert_eq!(round_trip, hard);
+    }
+
+    #[test]
+    fn stats_without_the_new_fields_still_parse() {
+        let stats = NodeStats {
+            height: 2_500_000,
+            estimated_height: 3_000_000,
+            best: None,
+            verification_progress: 0.8333,
+            peers: 8,
+            mempool_transactions: 42,
+            chain: "main".into(),
+            zebrad_version: "7.0.0".into(),
+            warning: Some("disk almost full".into()),
+            ready: Some(true),
+            eos: None,
+            updated_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+        };
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["warning"], "disk almost full");
+        assert_eq!(json["ready"], true);
+        let round_trip: NodeStats = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(round_trip, stats);
+
+        // A payload from a backend without the fields.
+        let mut old = json;
+        let fields = old.as_object_mut().expect("stats serialize as an object");
+        fields.remove("warning").expect("the field is serialized");
+        fields.remove("ready").expect("the field is serialized");
+        let old: NodeStats = serde_json::from_value(old).expect("old stats parse");
+        assert_eq!(
+            old,
+            NodeStats {
+                warning: None,
+                ready: None,
+                ..stats
+            }
+        );
+    }
+
+    #[test]
+    fn rpc_problem_kinds_travel_by_name_with_their_number() {
+        use serde_json::json;
+        for (kind, wire) in [
+            (RpcProblemKind::Cookie, json!("cookie")),
+            (RpcProblemKind::Refused, json!("refused")),
+            (RpcProblemKind::Timeout, json!("timeout")),
+            (RpcProblemKind::Http, json!("http")),
+            (RpcProblemKind::Status(401), json!({ "status": 401 })),
+            (RpcProblemKind::Empty, json!("empty")),
+            (RpcProblemKind::Rpc(-32601), json!({ "rpc": -32601 })),
+            (RpcProblemKind::Invalid, json!("invalid")),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<RpcProblemKind>(wire).unwrap(),
+                kind
+            );
+        }
+        let problem = RpcProblem {
+            message: "RPC request failed: connection refused".into(),
+            since: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            failures: 3,
+            kind: RpcProblemKind::Refused,
+        };
+        let json = serde_json::to_value(&problem).unwrap();
+        assert_eq!(json["failures"], 3);
+        assert_eq!(json["kind"], "refused");
+        assert_eq!(serde_json::from_value::<RpcProblem>(json).unwrap(), problem);
     }
 
     #[test]
@@ -1472,7 +1742,6 @@ mod tests {
         let details: NodeDetails =
             serde_json::from_str(r#"{"updated_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}"#)
                 .expect("details with the time only");
-        assert!(details.peers.is_empty());
         assert_eq!(details.best_block_hash, None);
         assert_eq!(details.chain_supply_zec, None);
         assert!(details.value_pools.is_empty());
@@ -1490,7 +1759,6 @@ mod tests {
         assert_eq!(peer.last_seen, None);
         assert_eq!(peer.ping_secs, None);
         let full = NodeDetails {
-            peers: vec![peer],
             value_pools: vec![ValuePool {
                 id: "sapling".into(),
                 zec: 0.5,
@@ -1504,6 +1772,9 @@ mod tests {
         let round_trip: NodeDetails =
             serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
         assert_eq!(round_trip, full);
+        let round_trip: PeerInfo =
+            serde_json::from_value(serde_json::to_value(&peer).unwrap()).unwrap();
+        assert_eq!(round_trip, peer);
     }
 
     fn sample(name: &str, labels: &[(&str, &str)], value: f64) -> MetricSample {

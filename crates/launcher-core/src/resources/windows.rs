@@ -160,6 +160,7 @@ fn read_member(job: &Job, pid: u32, denied: &mut Denied) -> io::Result<Option<Me
         committed: memory.map(|counters| bytes(counters.PrivateUsage)),
         read: io.map(|io| io.ReadTransferCount),
         written: io.map(|io| io.WriteTransferCount),
+        cancelled: None,
         threads: None,
         descriptors: handles,
     }))
