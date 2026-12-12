@@ -138,6 +138,41 @@ addresses it dialled and when they failed, and the user agents peers sent (zebra
 their letters, digits and ` .-/:`). zebrad answers it to an authenticated RPC caller only; the
 nodes Zeal starts always use cookie authentication.
 
+## The Peers page
+
+While the Peers tab is on screen in a visible window it asks for a report and for the history
+once a minute. The first ask for the history reads every column of the range; each later one
+passes `since`, the time of the newest row the page holds, and the columns of the answer
+replace the page's from the column holding it. When the answer's column width or nodes differ
+from the page's (All's width grows with the history), the page asks for all of it again.
+
+### Makeup
+
+Each compared node's address book by state:
+
+- **Now:** a bar from 0 to 5,000, the most entries a book holds, with a tick at the cap. Its
+  segments are live (solid), stale (light), pending (outline), new (dots) and failed (hatch),
+  and unknown when a book has an entry in a state Zeal does not know, with the counts beneath.
+  The bar shows the node's `candidate_set_*` gauges from its metrics page. While the Address
+  book set is shown and the node has a full book fetched at most 5 minutes (`BOOK_EVERY`)
+  before the report, it shows that book instead, each state's inbound part underlined, and says
+  "from the address book, N min ago; inbound parts are lower bounds" ([The full
+  book](#the-full-book)). A node with neither says "Needs the node's metrics endpoint".
+- **Over time:** the gauges stored on the history rows, as stacked columns per node, all on one
+  y scale so the nodes compare at a glance. A column without gauges is outlined, not drawn as
+  zero.
+
+### Churn
+
+Per node, an inbound row and an outbound row of columns: the peers that joined stand above
+zero, those that left below it. The node's heading adds its connected peers in and out while
+the Connected set is shown. The caption says why the counts are lower bounds ([What
+`getpeerinfo` lists](#what-getpeerinfo-lists)), and a Zakura node with P2P v2 connections says
+how many, since those not upgraded from a legacy handshake are not listed. A column after a gap
+in the history, or after a counter fell, is outlined.
+
+Both cards say "Collecting: one point a minute." for a node with fewer than 2 columns.
+
 ## What Zeal keeps
 
 Peer addresses and user agents stay in PeerWatch's memory, the latest list per node, until

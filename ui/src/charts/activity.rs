@@ -64,6 +64,9 @@ pub struct Columns {
     /// The columns whose values are not known: an outline, not a column of zeros.
     pub unknown: Vec<bool>,
     pub layers: Vec<Layer>,
+    /// The stacks above and below zero that the scale reaches at least, so charts side by side
+    /// can share one scale; zero for a scale of the chart's own.
+    pub reach: [f64; 2],
 }
 
 impl Columns {
@@ -82,6 +85,16 @@ impl Columns {
             .iter()
             .map(|layer| u64::from(layer.at(column)))
             .sum()
+    }
+
+    /// The tallest stack of its columns above zero, or below it, and at least its `reach`.
+    pub fn tallest(&self, below: bool) -> f64 {
+        let side = || self.layers.iter().filter(|layer| layer.below == below);
+        // f64 adds u32 values exactly.
+        let stack = |column| side().map(|layer| f64::from(layer.at(column))).sum::<f64>();
+        (0..self.count())
+            .map(stack)
+            .fold(self.reach[usize::from(below)], f64::max)
     }
 
     /// The layers as they read top to bottom: the stack above zero from its top, then the one
@@ -154,16 +167,7 @@ impl Geometry {
 /// charts would draw for it.
 pub fn geometry(data: &Columns) -> Geometry {
     let count = data.count();
-    // The tallest stack on each side of zero; f64 adds u32 values exactly.
-    let tallest = |below: bool| {
-        (0..count)
-            .map(|column| {
-                let side = data.layers.iter().filter(|layer| layer.below == below);
-                side.map(|layer| f64::from(layer.at(column))).sum::<f64>()
-            })
-            .fold(0.0, f64::max)
-    };
-    let values = whole_ticks(-tallest(true), tallest(false));
+    let values = whole_ticks(-data.tallest(true), data.tallest(false));
     // Each size is labelled once: a scale often has the same size on both sides of zero, and
     // tick_labels falls back to full numbers when two labels are the same.
     let mut sizes: Vec<f64> = values.iter().map(|value| value.abs()).collect();
@@ -656,8 +660,8 @@ mod tests {
     fn columns(count: usize, layers: Vec<Layer>) -> Columns {
         Columns {
             names: (0..count).map(|index| index.to_string()).collect(),
-            unknown: Vec::new(),
             layers,
+            ..Columns::default()
         }
     }
 

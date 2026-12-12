@@ -3,14 +3,18 @@
 //! peers or address books), a state row the book's entries. While the page is on screen in a
 //! visible window it asks for the report and the history every [`PEERS_EVERY`], which the
 //! backend answers without asking a node; a chip change only projects the report ([`project`]).
+//! The cards are in `peers/`: Makeup and Churn.
+
+mod churn;
+mod makeup;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use launcher_types::{
     Network, NodeId, NodeKind, Phase,
     peers::{
-        BookState, MAX_COMPARED, NodePeers, PEERS_EVERY, PeerHistory, PeerSetKind, PeersQuery,
-        PeersReport, SetSource, project,
+        BookState, COLUMNS, MAX_COMPARED, NodePeers, PEERS_EVERY, PeerColumn, PeerGauges,
+        PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource, project,
     },
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -18,7 +22,11 @@ use leptos::{prelude::*, task::spawn_local};
 use crate::{
     api::{self, ApiResult},
     app::{AppState, Tab},
-    charts::{Range, widgets::RangeControl},
+    charts::{
+        Range,
+        activity::{ColumnChart, Columns, Layer},
+        widgets::RangeControl,
+    },
     components::icons::warning_icon,
     format::{relative, thousands},
     health::rpc_kind_text,
@@ -43,13 +51,14 @@ const STATES: [(Option<BookState>, &str); 7] = [
 const NO_NODE: &str = "Start a node to see its peers.";
 const FIRST_SAMPLE: &str = "Reading peers: asked once a minute.";
 const COLLECTING: &str = "Collecting: one point a minute.";
-const NO_METRICS: &str = "Needs the node's metrics endpoint";
 const GOSSIPED_TIMES: &str =
     "Last-seen times of gossiped entries are untrusted: from gossip or a peer's handshake";
 const AT_MOST: &str = "8 at most";
 
 /// A Running node and its run, which has `getnodeaddresses` or not.
 type Run = (NodeId, u64);
+/// A chart layer's label, colour class, pattern class and whether it goes below zero.
+type Style = (&'static str, &'static str, &'static str, bool);
 
 /// The page apart from its view and timers, so a native test can drive it.
 #[derive(Clone, Copy)]
@@ -144,16 +153,26 @@ impl PeersPage {
         (again.then_some(RETRY_EVERY), None)
     }
 
-    /// Asks for the wanted history with `call`, as [`PeersPage::ask`] does the report.
+    /// Asks for the wanted history with `call`, as [`PeersPage::ask`] does the report. With
+    /// `follow` it asks only for the columns since the newest row it holds and lays them over
+    /// them ([`merge`]), and for all of them again when they do not line up.
     async fn ask_history(
         self,
-        call: impl AsyncFnOnce(Network, Option<u64>) -> ApiResult<PeerHistory>,
+        follow: bool,
+        call: impl AsyncFn(Network, Option<u64>, Option<u64>) -> ApiResult<PeerHistory>,
     ) -> Option<String> {
         let wanted = self.wanted.try_get_untracked().flatten()?;
-        let range = wanted.1.span().map(|span| span.as_secs());
-        match self.failed(1, call(wanted.0.network, range).await) {
+        let (network, range) = (wanted.0.network, wanted.1.span().map(|span| span.as_secs()));
+        let old = follow.then(|| self.history.try_get_untracked().flatten());
+        let old = old.flatten();
+        let since = old.as_ref().map(|old| old.at);
+        let mut answer = (call(network, range, since).await).map(|new| merge(old, new, range));
+        if let Ok(None) = answer {
+            answer = call(network, range, None).await.map(Some);
+        }
+        match self.failed(1, answer) {
             Ok(history) if self.wanted.try_get_untracked().flatten() == Some(wanted) => {
-                self.history.set(Some(history));
+                self.history.set(history);
                 None
             }
             Ok(_) => None,
@@ -171,20 +190,29 @@ impl PeersPage {
 
     /// Asks at once and every [`PEERS_EVERY`] while wanted, and early while a book waits.
     fn ask_while_wanted(self, banner: RwSignal<Option<String>>) {
-        let both = move |_: &_| {
+        let both = move |follow| {
             self.ask_report(banner);
             spawn_local(async move {
-                let call = async |network, range| api::get_peer_history(network, range, None).await;
-                if let Some(text) = self.ask_history(call).await {
+                let call = async |network, range, since| {
+                    api::get_peer_history(network, range, since).await
+                };
+                if let Some(text) = self.ask_history(follow, call).await {
                     banner.set(Some(text));
                 }
             });
         };
-        let first = move |wanted: &_| {
+        let first = move |_: &_| {
             self.retries.set_value(0);
-            both(wanted);
+            both(false);
         };
-        ask_while(self.wanted, PEERS_EVERY, first, both);
+        ask_while(self.wanted, PEERS_EVERY, first, move |_: &_| both(true));
+    }
+
+    /// The report's set of the node `id`, if it has one.
+    fn peers(self, id: &NodeId) -> Option<NodePeers> {
+        let report = self.report.read();
+        let mut nodes = report.iter().flat_map(|report| &report.nodes);
+        nodes.find(|node| node.node == *id).cloned()
     }
 
     fn ask_report(self, banner: RwSignal<Option<String>>) {
@@ -284,9 +312,106 @@ fn overlap_text(patterns: &[(u8, u32)], chosen: u8, network: Network) -> String 
     format!("{union} IPs in the chosen sets · {all} in all of them")
 }
 
-/// The history is too short to draw: no node has 2 columns yet.
-fn collecting(history: Option<&PeerHistory>) -> bool {
-    history.is_none_or(|history| history.nodes.iter().all(|(_, columns)| columns.len() < 2))
+/// The `held` history with `new` laid over it: from the column holding the `since` it was asked
+/// with, its columns replace the held ones, and those that fell out of `range` back from its
+/// `at`, or past the newest [`COLUMNS`], go. An answer without `since` replaces it all. `None`
+/// when the two do not line up: other nodes, or columns of another width.
+fn merge(held: Option<PeerHistory>, new: PeerHistory, range: Option<u64>) -> Option<PeerHistory> {
+    let (Some(held), Some(since)) = (held, new.since) else {
+        return Some(new);
+    };
+    let mut pairs = held.nodes.iter().zip(&new.nodes);
+    let other = held.nodes.len() != new.nodes.len() || pairs.any(|(old, now)| old.0 != now.0);
+    if other || held.width != new.width {
+        return None;
+    }
+    let width = new.width.max(1);
+    let start = range.map_or(0, |range| new.at.saturating_sub(range));
+    let (from, start) = (since - since % width, start - start % width);
+    let mut nodes = held.nodes;
+    for ((_, columns), (_, added)) in nodes.iter_mut().zip(new.nodes) {
+        columns.retain(|column| (start..from).contains(&column.t));
+        columns.extend(added);
+        columns.drain(..columns.len().saturating_sub(COLUMNS));
+    }
+    Some(PeerHistory { nodes, ..new })
+}
+
+/// The `nodes`' columns in `history`, none for a node it does not hold.
+fn held<'a>(history: Option<&'a PeerHistory>, nodes: &[NodeState]) -> Vec<&'a [PeerColumn]> {
+    let all = history.map_or(&[][..], |history| &history.nodes);
+    let find = |node: &NodeState| all.iter().find(|(id, _)| *id == node.id());
+    let columns = |node| find(node).map_or(&[][..], |(_, columns)| columns.as_slice());
+    nodes.iter().map(columns).collect()
+}
+
+/// The node's address-book gauges, from its latest metrics.
+fn gauges(node: NodeState) -> Option<PeerGauges> {
+    node.metrics.with(|metrics| metrics.as_ref()?.peers)
+}
+
+/// `secs` after the Unix epoch, or the epoch past what a `SystemTime` holds.
+fn unix(secs: u64) -> SystemTime {
+    let time = UNIX_EPOCH.checked_add(Duration::from_secs(secs));
+    time.unwrap_or(UNIX_EPOCH)
+}
+
+/// Each of `nodes`' columns as a chart's, named by `name` (`HH:MM` on the page), with a layer
+/// per style whose values `values` takes from a column (`None`: not known), all on one scale
+/// ([`share`]). A node with fewer than 2 columns has `None`: [`COLLECTING`].
+fn charts<const N: usize>(
+    nodes: &[&[PeerColumn]],
+    styles: [Style; N],
+    values: impl Fn(&PeerColumn) -> Option<[u32; N]>,
+    name: fn(SystemTime) -> String,
+) -> Vec<Option<Columns>> {
+    let data = |columns: &[PeerColumn]| {
+        let known: Vec<Option<[u32; N]>> = columns.iter().map(&values).collect();
+        let layer = |(n, &(label, fill, pattern, below)): (usize, &Style)| {
+            let value = |known: &Option<[u32; N]>| known.map_or(0, |values| values[n]);
+            let values = known.iter().map(value).collect();
+            Layer {
+                label,
+                fill,
+                pattern,
+                below,
+                values,
+            }
+        };
+        Columns {
+            names: columns.iter().map(|column| name(unix(column.t))).collect(),
+            unknown: known.iter().map(Option::is_none).collect(),
+            layers: styles.iter().enumerate().map(layer).collect(),
+            reach: [0.0; 2],
+        }
+    };
+    let chart = |columns: &&[PeerColumn]| (columns.len() >= 2).then(|| data(columns));
+    let mut charts: Vec<_> = nodes.iter().map(chart).collect();
+    share(&mut charts);
+    charts
+}
+
+/// Puts `charts` on one scale: the tallest stacks of any of them, above and below zero.
+fn share(charts: &mut [Option<Columns>]) {
+    let mut reach = [0.0f64; 2];
+    for data in charts.iter().flatten() {
+        reach[0] = reach[0].max(data.tallest(false));
+        reach[1] = reach[1].max(data.tallest(true));
+    }
+    for data in charts.iter_mut().flatten() {
+        data.reach = reach;
+    }
+}
+
+/// A column chart of `data` titled `title`, or [`COLLECTING`] without it.
+fn chart(data: Option<Columns>, title: &'static str, empty: &'static str) -> AnyView {
+    let Some(data) = data else {
+        return view! { <p class="muted">{COLLECTING}</p> }.into_any();
+    };
+    view! {
+        <ColumnChart data=Signal::stored(data) title axis="Time" unknown="Not recorded" empty />
+    }
+    .into_any()
 }
 
 #[component]
@@ -302,18 +427,13 @@ pub fn Peers() -> impl IntoView {
             .filter_map(|(id, _)| state.find(id))
             .collect::<Vec<_>>()
     };
-    // The report's set of the node `id`, if it has one.
-    let peers = move |id: &NodeId| {
-        let report = page.report.read();
-        let mut nodes = report.iter().flat_map(|report| &report.nodes);
-        nodes.find(|node| node.node == *id).cloned()
-    };
     let chip_row = move || {
         let (nodes, off) = (running(), page.off.get());
         let ids: Vec<NodeId> = nodes.iter().map(NodeState::id).collect();
         let chip = move |(node, on): (NodeState, Option<bool>)| {
             let id = node.id();
-            let kind = peers(&id)
+            let kind = page
+                .peers(&id)
                 .and_then(|peers| peers.problem)
                 .map(rpc_kind_text);
             let failing = kind.map(|kind| format!("its peers cannot be read: {kind}"));
@@ -371,18 +491,10 @@ pub fn Peers() -> impl IntoView {
             let (name, kind) = node.info.with(|info| (info.name.clone(), info.kind));
             let stats = node.stats.read();
             let version = stats.as_ref().map_or("", |stats| &stats.zebrad_version);
-            let set = peers(&node.id());
+            let set = page.peers(&node.id());
             notes.extend(set.map(|peers| source_text(&name, kind, version, &peers, now)));
-            let gauges = node
-                .metrics
-                .with(|metrics| metrics.as_ref().map(|m| m.peers));
-            if gauges.flatten().is_none() {
-                notes.push(format!("{name}: {NO_METRICS}"));
-            }
         }
         notes.extend(books().then(|| GOSSIPED_TIMES.to_owned()));
-        let short = page.history.with(|history| collecting(history.as_ref()));
-        notes.extend(short.then(|| COLLECTING.to_owned()));
         notes
             .into_iter()
             .map(|note| view! { <li>{note}</li> })
@@ -399,6 +511,12 @@ pub fn Peers() -> impl IntoView {
         ))
     };
     let first = move || page.report.with(Option::is_none).then_some(FIRST_SAMPLE);
+    // The nodes whose chips are on, of the first MAX_COMPARED.
+    let compared = Signal::derive(move || {
+        let off = page.off.get();
+        let first = running().into_iter().take(MAX_COMPARED);
+        first.filter(|node| !off.contains(&node.id())).collect()
+    });
     view! {
         <style>{crate::PEERS_CSS}</style>
         <div class="peers">
@@ -417,6 +535,8 @@ pub fn Peers() -> impl IntoView {
                 </div>
                 {move || first().map(|text| view! { <p class="muted">{text}</p> })}
                 <ul class="peers-sources">{notes}</ul>
+                <makeup::Makeup page compared />
+                <churn::Churn page compared />
                 <section class="card peers-card"><h2>"Overlap"</h2><p>{overlap}</p></section>
             </Show>
         </div>
@@ -426,6 +546,8 @@ pub fn Peers() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::RefCell,
+        collections::VecDeque,
         future::Future,
         pin::pin,
         task::{Context, Poll, Waker},
@@ -638,6 +760,82 @@ mod tests {
         });
     }
 
+    /// §4.3: the history is asked for whole at first, then once a minute only since the newest
+    /// row the page holds: those columns replace the held ones from the column holding it, and
+    /// the columns that fell out of the range go. Columns of another width are asked for whole.
+    #[test]
+    fn the_history_follows_since_and_is_asked_whole_when_it_does_not_line_up() {
+        Owner::new().with(|| {
+            let (page, ..) = page(vec![running_node("zebra-a", 1)]);
+            page.range.set(Range::Min15);
+            let column = |t| PeerColumn {
+                t,
+                book: Some([1, 0, 0, 0, 0]),
+                churn: None,
+            };
+            let history = |at, since, width, ts: &[u64]| PeerHistory {
+                at,
+                since,
+                width,
+                nodes: vec![(id("zebra-a"), ts.iter().copied().map(column).collect())],
+            };
+            let (calls, answers) = (RefCell::new(Vec::new()), RefCell::new(VecDeque::new()));
+            let ask = |follow| {
+                ready(page.ask_history(follow, async |_, range, since| {
+                    calls.borrow_mut().push((range, since));
+                    Ok(answers
+                        .borrow_mut()
+                        .pop_front()
+                        .expect("an answer for each call"))
+                }))
+            };
+            let held = || {
+                let history = page.history.get_untracked().expect("a history");
+                history.nodes[0]
+                    .1
+                    .iter()
+                    .map(|column| column.t)
+                    .collect::<Vec<_>>()
+            };
+            let whole: Vec<u64> = (1..=16).map(|minute| minute * 60).collect();
+            answers
+                .borrow_mut()
+                .push_back(history(1_000, None, 60, &whole));
+            assert_eq!(ask(false), None);
+            assert_eq!(held(), whole);
+            // 1,100 s: the 15 min reach back to 200 s, so the columns from 180 s on stay, and
+            // those from the one holding 1,000 s (960 s) are the answer's.
+            let mut new = history(1_100, Some(1_000), 60, &[960, 1_020, 1_080]);
+            new.nodes[0].1[0].book = Some([7, 0, 0, 0, 0]);
+            answers.borrow_mut().push_back(new);
+            assert_eq!(ask(true), None);
+            let kept: Vec<u64> = (3..=18).map(|minute| minute * 60).collect();
+            assert_eq!(held(), kept);
+            let history_now = page.history.get_untracked().expect("a history");
+            assert_eq!(
+                history_now.nodes[0].1[13].book,
+                Some([7, 0, 0, 0, 0]),
+                "960 s replaced"
+            );
+            answers
+                .borrow_mut()
+                .push_back(history(1_200, Some(1_100), 120, &[960]));
+            answers
+                .borrow_mut()
+                .push_back(history(1_200, None, 120, &[480, 600]));
+            assert_eq!(ask(true), None);
+            assert_eq!(held(), [480, 600]);
+            let range = Some(900);
+            let asked = [
+                (range, None),
+                (range, Some(1_000)),
+                (range, Some(1_100)),
+                (range, None),
+            ];
+            assert_eq!(calls.take(), asked);
+        });
+    }
+
     #[test]
     fn the_state_row_shows_for_the_book_only_with_unknown_when_an_entry_has_it() {
         let labels = |set, report: Option<&PeersReport>| -> Vec<&str> {
@@ -683,7 +881,6 @@ mod tests {
     fn every_state_has_its_text() {
         assert_eq!(NO_NODE, "Start a node to see its peers.");
         assert_eq!(FIRST_SAMPLE, "Reading peers: asked once a minute.");
-        assert_eq!(NO_METRICS, "Needs the node's metrics endpoint");
         assert!(GOSSIPED_TIMES.starts_with("Last-seen times of gossiped entries are untrusted"));
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let text = |kind, version, source| {
@@ -735,18 +932,6 @@ mod tests {
             "Pick a second node on Testnet to compare"
         );
         assert_eq!(COLLECTING, "Collecting: one point a minute.");
-        assert!(collecting(None));
-        let column = launcher_types::peers::PeerColumn {
-            t: 0,
-            book: None,
-            churn: None,
-        };
-        let history = |columns: usize| PeerHistory {
-            nodes: vec![(id("zebra-a"), vec![column; columns])],
-            ..PeerHistory::default()
-        };
-        assert!(collecting(Some(&history(1))));
-        assert!(!collecting(Some(&history(2))));
         assert_eq!(
             rpc_kind_text(RpcProblemKind::Timeout),
             "no answer in time",

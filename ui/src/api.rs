@@ -511,7 +511,7 @@ pub async fn get_peer_history(
 ) -> ApiResult<PeerHistory> {
     if !is_tauri() {
         return Ok(wire(
-            mock::peers::get_peer_history(network, range_secs).await,
+            mock::peers::get_peer_history(network, range_secs, since).await,
         )?);
     }
     let args = PeerHistoryArgs {

@@ -226,8 +226,9 @@ hidden.
   every 5 s, then the mock zebrad's full book, with a few entries in an unknown state, so
   the state row offers "unknown". Another zebrad shows the set it gossips (the first refuses
   verbose, the others ignore it), and Zakura has no `getnodeaddresses`. Every address is in
-  a documentation range (`src/mock/peers.rs`). Herd nodes have no metrics page, so they say
-  the Makeup needs one;
+  a documentation range (`src/mock/peers.rs`). Herd nodes have no metrics page, so their
+  Makeup bar says it needs one. Makeup and Churn draw every node's history, a column a minute
+  (4 minutes over 4 h, the run's first without churn), asked again each minute with `since`;
 - the chain: the default mock syncs and does not follow the tip. `?attip` puts zebrad at the
   tip near block 3,551,000 (past NU7, a block every 25 s); `?tip=<h>` does the same at height
   `h`. The dashboard's best block is the node's own, and its pools, supply, difficulty and
@@ -336,7 +337,7 @@ to the CSP when it serves the bundled assets.
 | `src/config_form.rs`, `src/config_form/schema.rs` | zebrad's configuration as a form: the schema of every key the bundled zebrad accepts, values read from `zebrad.toml` with `toml_edit`, validation, and edits written back into the same document. Pure, tested natively; a test pins the schema to the `zebrad generate` fixture |
 | `src/config_view.rs` | Helpers for the Configure page's file pane: changed lines, where a key is written, how far to scroll. Pure, tested natively |
 | `src/components/` | `nav.rs` (header and tabs), `sidebar.rs` and `herd_header.rs` (the shell for several nodes), `add_node.rs` (the add-node dialog), `program_picker.rs` (where a node's program comes from: a bundled channel, a release with its state, or a checked file), `ports_editor.rs` (a field per port role), `status_strip.rs` (phase, progress, Start/Stop/Restart), `stale_banner.rs`, `updates.rs` (update banner, buttons, "Check for updates", recovery panel), `update_mode_choice.rs` (radio buttons shared by the wizard and Settings), `config_form.rs` (the two-view configuration editor), `log_insights.rs` (analysis cards), `reset_config.rs`, `tooltip.rs` |
-| `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `peers.rs` (the Running nodes of a network compared: chips, the set, the book's state row, and their asks every minute while shown, again every 5 s for a book still waiting), `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs`, `settings.rs`) and the first-run wizard (`first_run.rs`) |
+| `src/pages/` | The pages (`overview.rs` with several nodes, `dashboard.rs`, `peers.rs` (the Running nodes of a network compared: chips, the set, the book's state row, and their asks every minute while shown, again every 5 s for a book still waiting, the history's with `since`; its cards in `peers/`: `makeup.rs` and `churn.rs`), `logs.rs`, `docs.rs` with the Book/Config/Changes sections and sandboxed themed iframe, `grafana.rs`, `configure.rs`, `node_settings.rs`, `settings.rs`) and the first-run wizard (`first_run.rs`) |
 
 Every history keeps its samples in the order of their dates. A sample dated before the newest one kept means the wall clock stepped back, and every sample kept was taken before it by a time not known: the statistics, metrics and computer histories start again from it, so no rate, delta or episode spans the step. The resource history, whose rates measure the run's own clock, drops only the samples dated after it.
 

@@ -214,7 +214,7 @@ pub async fn get_peers(query: PeersQuery) -> PeersReport {
             dropped: 0,
             truncated: false,
             counts,
-            book: full.then(|| book_counts(whole, at)),
+            book: full.then(|| book_counts(whole, at.saturating_sub(40))),
             problem: failing.then_some(RpcProblemKind::Cookie),
         });
         report.detail.group_labels.push(labels);
@@ -303,9 +303,16 @@ pub(super) fn gauges(peers: u32, tick: u64) -> PeerGauges {
 
 /// The history `get_peer_history` gives over `range_secs` back from now, or since each node's
 /// run started without: a column a minute (4 minutes over 4 h), from each node's run start.
-pub async fn get_peer_history(network: Network, range_secs: Option<u64>) -> PeerHistory {
+/// A run's first column has no churn: there is no row before it to count from. With
+/// `since`, only the columns from the one holding it, as the Recorder answers.
+pub async fn get_peer_history(
+    network: Network,
+    range_secs: Option<u64>,
+    since: Option<u64>,
+) -> PeerHistory {
     sleep(50).await;
     let at = unix(clock::now());
+    let since = since.filter(|since| *since <= at);
     let starts: Vec<(NodeInfo, u64)> = (running(network).into_iter())
         .map(|(info, status)| (info, status.started_at.map_or(at, unix)))
         .collect();
@@ -318,23 +325,27 @@ pub async fn get_peer_history(network: Network, range_secs: Option<u64>) -> Peer
     let from = at.saturating_sub(span);
     let nodes = (starts.into_iter())
         .map(|(info, start)| {
-            let mut t = from.max(start) - from.max(start) % width;
+            let first = from.max(start) - from.max(start) % width;
+            let mut t = first;
             let mut columns = Vec::new();
             while t <= at && columns.len() < 60 {
                 let swing = u32::try_from((t / width) % 9).expect("below 9");
+                let churn = [swing % 3, 1 + swing % 2, swing % 2, swing % 3];
                 columns.push(PeerColumn {
                     t,
                     book: Some(gauges(8 + swing, t / width).book),
-                    churn: Some([swing % 3, 1 + swing % 2, swing % 2, swing % 3]),
+                    churn: (t > first || start < from).then_some(churn),
                 });
                 t += width;
             }
+            columns
+                .retain(|column| since.is_none_or(|since| column.t.saturating_add(width) > since));
             (info.id, columns)
         })
         .collect();
     PeerHistory {
         at,
-        since: None,
+        since,
         width,
         nodes,
     }

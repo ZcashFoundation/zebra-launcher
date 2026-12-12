@@ -123,6 +123,7 @@ pub fn log_columns(buckets: &[MinuteBucket], name: impl Fn(SystemTime) -> String
             layer("WARN", "insight-seg-warn", |b| b.warn),
             layer("ERROR and stderr", "insight-seg-error", |b| b.error),
         ],
+        reach: [0.0; 2],
     }
 }
 
