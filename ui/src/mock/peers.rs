@@ -209,12 +209,17 @@ pub async fn get_peers(query: PeersQuery) -> PeersReport {
         }
         let (counts, labels, agents) = count(&set, !gossiped);
         let whole = (0..POOL).filter(|&k| holds(n, k, false));
+        let size = |inbound| {
+            let peers = (0..60).filter(|&k| holds(n, k, true) && entry(k).inbound == inbound);
+            u16::try_from(peers.count()).expect("a node is connected to 60 peers at most")
+        };
         report.nodes.push(NodePeers {
             node: info.id.clone(),
             source,
             dropped: 0,
             truncated: false,
             counts,
+            connected: (!failing).then(|| [size(true), size(false)]),
             book: full.then(|| book_counts(whole, at.saturating_sub(40))),
             problem: failing.then_some(RpcProblemKind::Cookie),
         });

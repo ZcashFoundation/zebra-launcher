@@ -3,7 +3,7 @@
 
 use std::time::SystemTime;
 
-use launcher_types::peers::{PeerColumn, PeerGauges, SetSource};
+use launcher_types::peers::{PeerColumn, PeerGauges};
 use leptos::prelude::*;
 
 use super::{PeersPage, Style, chart, charts, gauges, history_charts, pick, share};
@@ -43,15 +43,11 @@ fn v2_caption(gauges: Option<PeerGauges>) -> Option<String> {
 /// The Churn card of the `compared` nodes.
 #[component]
 pub(super) fn Churn(page: PeersPage, compared: Signal<Vec<NodeState>>) -> impl IntoView {
-    // The node's name, and its connected peers in and out while the report lists them.
+    // The node's name, and its connected peers in and out while it has a list, in either set.
     let head = move |node: NodeState| {
         let name = node.info.with(|info| info.name.clone());
-        let peers = page.peers(&node.id());
-        let connected = peers.filter(|peers| matches!(peers.source, SetSource::Connected { .. }));
-        match connected.and_then(|peers| Some((peers.counts.inbound?, peers.counts.total))) {
-            Some((inbound, all)) => {
-                format!("{name}: {inbound} in, {} out", all.saturating_sub(inbound))
-            }
+        match page.peers(&node.id()).and_then(|peers| peers.connected) {
+            Some([inbound, outbound]) => format!("{name}: {inbound} in, {outbound} out"),
             None => name,
         }
     };

@@ -77,6 +77,8 @@ pub struct NodePeers {
     /// It listed more peers than Zeal keeps.
     pub truncated: bool,
     pub counts: PeerCounts,
+    /// Its connected peers in and out, from its list while it has one, in either set.
+    pub connected: Option<[u16; 2]>,
     /// Its whole address book by state, for a full book only; desktop only.
     pub book: Option<BookCounts>,
     /// Its last poll's failure, or for a book its last fetch's; `None` once one succeeds.
@@ -403,6 +405,7 @@ mod tests {
                     dropped: 1,
                     truncated: true,
                     counts,
+                    connected: Some([3, 5]),
                     book: Some(BookCounts {
                         at: T0 - 5,
                         states: [[1, 0], [0, 0], [0, 0], [1, 0], [0, 1], [0, 0]],
@@ -418,6 +421,7 @@ mod tests {
                     dropped: 0,
                     truncated: false,
                     counts: PeerCounts::default(),
+                    connected: None,
                     book: None,
                     problem: Some(RpcProblemKind::Rpc(-32601)),
                 },

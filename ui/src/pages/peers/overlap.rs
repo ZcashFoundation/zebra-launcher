@@ -153,6 +153,7 @@ mod tests {
             dropped: 0,
             truncated: false,
             counts: Default::default(),
+            connected: None,
             book: None,
             problem: None,
         };

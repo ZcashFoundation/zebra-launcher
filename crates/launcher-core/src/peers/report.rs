@@ -31,12 +31,16 @@ pub(super) fn report(
         ..PeersReport::default()
     };
     for (bit, (node, peers)) in nodes.iter().take(MAX_COMPARED).enumerate() {
+        let listed = peers
+            .filter(|peers| peers.list.is_some())
+            .and_then(|peers| peers.last);
         let mut out = NodePeers {
             node: node.clone(),
             source: SetSource::Waiting,
             dropped: 0,
             truncated: false,
             counts: PeerCounts::default(),
+            connected: listed.map(|(_, inbound, outbound)| [inbound, outbound]),
             book: None,
             problem: None,
         };
@@ -414,6 +418,7 @@ mod tests {
             dropped: 0,
             truncated: false,
             counts: PeerCounts::default(),
+            connected: None,
             book: None,
             problem,
         };
@@ -457,7 +462,9 @@ mod tests {
                    "inbound": true, "last_response": time - 10_000 + port,
                    "subver": format!("/Zakura:{port}/")})
         }));
-        let mut full = RunPeers::new(1, 1);
+        // Its node is connected to one peer in and two out, which a book report still gives.
+        let connected = |port| peer(&format!("203.0.113.5:{port}"), port == 40_000, None, 0);
+        let mut full = run([40_000, 8233, 8234].map(connected));
         full.took_book(answer(entries), AT);
         // The gossiped set of a node that refused verbose, a node without the method, and one
         // with no book yet.
@@ -502,6 +509,12 @@ mod tests {
         states[BookState::Failed as usize] = [0, 1_001];
         assert_eq!(all.nodes[0].book, Some(BookCounts { at: AT, states }));
         assert_eq!(all.nodes[1].book, None, "the gossiped set has no states");
+        let connected: Vec<_> = all.nodes.iter().map(|node| node.connected).collect();
+        assert_eq!(
+            connected,
+            [Some([1, 2]), None, None, None],
+            "only n0 has a list"
+        );
         // Each IP counts once, by its newest entry with an agent.
         let counts = &all.nodes[0].counts;
         assert_eq!((counts.total, counts.inbound), (1_003, Some(1_001)));

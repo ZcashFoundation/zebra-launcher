@@ -58,6 +58,7 @@ starts the fetches that are due ([Address books](#address-books)). Its answer is
   Implementations (Zebra, Zakura, zcashd as `MagicBean`, other: the user agent's prefix, as
   zebrad's own metrics tell them apart) count each IP once, from its newest entry that has an
   agent, so a peer with several connections counts once. Protocol versions are not counted.
+  Each node also carries its connected peers in and out while it has a list, in either set.
 - **Desktop detail.** The largest groups' prefixes and each node's 5 most common user agents.
 
 A node with no list (before its run's first good poll, or after three failed polls in a row)
@@ -165,8 +166,8 @@ Each compared node's address book by state:
 ### Churn
 
 Per node, an inbound row and an outbound row of columns: the peers that joined stand above
-zero, those that left below it. The node's heading adds its connected peers in and out while
-the Connected set is shown. The caption says why the counts are lower bounds ([What
+zero, those that left below it. The node's heading adds its connected peers in and out, from
+its latest list, in either set. The caption says why the counts are lower bounds ([What
 `getpeerinfo` lists](#what-getpeerinfo-lists)), and a Zakura node with P2P v2 connections says
 how many, since those not upgraded from a legacy handshake are not listed. A column after a gap
 in the history, or after a counter fell, is outlined.
