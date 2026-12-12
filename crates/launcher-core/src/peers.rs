@@ -204,6 +204,7 @@ async fn supervise(
             busy: BTreeSet::new(),
             calls: JoinSet::new(),
             books: JoinSet::new(),
+            book_for: Vec::new(),
         };
         if expected(actor.run()).await.is_some() {
             return;
@@ -241,6 +242,8 @@ struct Actor<'a> {
     calls: JoinSet<Polled>,
     /// The book fetch in flight, one at most.
     books: JoinSet<Polled<BookAnswer>>,
+    /// The nodes the latest book report compared: the only ones a fetch starts for.
+    book_for: Vec<NodeId>,
 }
 
 impl Actor<'_> {
@@ -358,10 +361,12 @@ impl Actor<'_> {
         }
     }
 
-    /// Starts the next book fetch a view asked for, unless one is in flight.
+    /// Starts the next book fetch the latest book report asked for, unless one is in flight.
     fn fetch_book(&mut self) {
         let now = Instant::now();
-        let due = (self.nodes.iter_mut()).find(|(_, (_, _, peers))| peers.wants_book(now));
+        let shown = &self.book_for;
+        let due = (self.nodes.iter_mut())
+            .find(|(id, (_, _, peers))| shown.contains(id) && peers.wants_book(now));
         let Some((node, (client, _, peers))) = due.filter(|_| self.books.is_empty()) else {
             return;
         };
@@ -420,6 +425,7 @@ impl Actor<'_> {
                             peers.book_asked = Some(now);
                         }
                     }
+                    self.book_for.clone_from(&ids);
                     self.fetch_book();
                 }
                 let compared: Vec<(NodeId, Option<&RunPeers>)> = (ids.into_iter())
@@ -798,6 +804,7 @@ mod tests {
             busy: BTreeSet::new(),
             calls: JoinSet::new(),
             books: JoinSet::new(),
+            book_for: vec![node.clone()],
         }
     }
 
@@ -1003,6 +1010,7 @@ mod tests {
             busy: BTreeSet::new(),
             calls: JoinSet::new(),
             books: JoinSet::new(),
+            book_for: Vec::new(),
         };
         actor.reconcile();
         let node = NodeId::new("c").expect("a valid id");
@@ -1052,8 +1060,34 @@ mod tests {
                 .all(|node| node.source == SetSource::Waiting)
         );
         assert_eq!(actor.books.len(), 1, "one fetch in flight");
-        let asked = |id: &str| actor.nodes[&NodeId::new(id).expect("an id")].2.book_asked;
-        assert!(asked("c").is_some() && asked("a").is_some() && asked("t").is_none());
+        let run = |actor: &Actor, id: &str| {
+            let peers = &actor.nodes[&NodeId::new(id).expect("an id")].2;
+            (peers.book_asked.is_some(), peers.book_tried.is_some())
+        };
+        assert_eq!(run(&actor, "a"), (true, true), "fetched first");
+        assert_eq!(run(&actor, "c"), (true, false), "next");
+        assert_eq!(run(&actor, "t"), (false, false));
+
+        // A Testnet book view then fetches Testnet's book only: `c`, asked and never fetched,
+        // waits for a Mainnet view, even when a fetch ends.
+        actor.books.abort_all();
+        while actor.books.join_next().await.is_some() {}
+        let (reply, _answer) = oneshot::channel();
+        let testnet = PeersQuery {
+            network: Network::Testnet,
+            set: book,
+        };
+        actor.answer(PeersCmd::Report(testnet, reply));
+        assert_eq!(run(&actor, "t"), (true, true));
+        let fetched = actor.books.join_next().await.expect("a fetch started");
+        actor.take_book(fetched.expect("it does not panic"));
+        actor.fetch_book();
+        assert!(actor.books.is_empty());
+        assert_eq!(
+            run(&actor, "c"),
+            (true, false),
+            "not fetched for another network"
+        );
     }
 
     #[test]

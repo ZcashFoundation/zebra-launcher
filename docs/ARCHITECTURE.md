@@ -888,7 +888,7 @@ and from memory: `peers/report.rs` builds a `PeersReport` of each IP-membership 
 each node's counts, and for the desktop the group prefixes and top agents
 ([PEERS.md](PEERS.md#comparing-nodes)). With `set: book` it compares address books
 (`peers/book.rs`): it starts a `getnodeaddresses` fetch for each compared node whose
-last one is 5 min old, one at a time, answers with the books it holds, and drops a book 10 min
+last one is 5 min old, one at a time and for the latest book report's nodes only, answers with the books it holds, and drops a book 10 min
 after a book view last asked ([PEERS.md](PEERS.md#address-books)).
 `get_node_peers` answers from the list within 5 s, `None`
 while the node is not `Running` and before its run's first list, and no tick carries it: the
