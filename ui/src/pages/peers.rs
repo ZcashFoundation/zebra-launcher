@@ -225,10 +225,7 @@ impl PeersPage {
         ask_while(self.wanted, PEERS_EVERY, first, again);
         let history = move |_: &_| {
             spawn_local(async move {
-                let call = async |network, range, since| {
-                    api::get_peer_history(network, range, since).await
-                };
-                if let Some(text) = self.ask_history(call).await {
+                if let Some(text) = self.ask_history(api::get_peer_history).await {
                     banner.set(Some(text));
                 }
             });
@@ -246,8 +243,7 @@ impl PeersPage {
     /// Asks for the report of the query numbered `query`, and again early while it says to.
     fn ask_report(self, banner: RwSignal<Option<String>>, query: u32) {
         spawn_local(async move {
-            let call = async |wanted| api::get_peers(wanted).await;
-            let (again, text) = self.ask(query, call).await;
+            let (again, text) = self.ask(query, api::get_peers).await;
             if text.is_some() {
                 banner.set(text);
             }
