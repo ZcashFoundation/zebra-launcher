@@ -39,7 +39,7 @@ use launcher_core::{
     herd::{self, HerdConfig, HerdHandle},
     nodes::NodeSpec,
     paths::Paths,
-    peers::{self, PeerWatchConfig, PeerWatchHandle},
+    peers::{self, PeerWatchHandle},
     recorder::{self, MACHINE, RecorderConfig, RecorderHandle, Sources},
     registry::{self, LogTurn, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
@@ -268,7 +268,7 @@ async fn measure(reads: TreeReads) {
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     // As `start` in src-tauri/src/lib.rs.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    let peers = peers::spawn(&registry, PeerWatchConfig::default());
+    let peers = peers::spawn(&registry, PEERS_EVERY);
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),

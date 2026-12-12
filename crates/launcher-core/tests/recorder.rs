@@ -225,9 +225,6 @@ impl FakeNode {
             joined,
             left,
             stale: false,
-            dropped: 0,
-            truncated: false,
-            problem: None,
             counts: Default::default(),
         };
         self.peer_samples

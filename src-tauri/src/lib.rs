@@ -31,7 +31,7 @@ use launcher_core::{
     firstrun::{self, LegacyLocations, SizeCache},
     herd::HerdConfig,
     instance::{self, ClaimError},
-    peers::{self, PeerWatchConfig},
+    peers,
     pidfile::StaleProcess,
     recorder::{self, RecorderConfig, Sources},
     registry::{self, NodeHandle, RegistryConfig, StartError},
@@ -41,7 +41,7 @@ use launcher_core::{
     supervisor::{StartOptions, SupervisorError},
     tick::Visibility,
 };
-use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events};
+use launcher_types::{NodeEvent, NodeId, NodeInfo, StaleProcessInfo, events, peers::PEERS_EVERY};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing::Instrument;
@@ -358,7 +358,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
     // Each Running node's peers, asked once a minute through its own RPC.
-    let peers = peers::spawn(&registry, PeerWatchConfig::default());
+    let peers = peers::spawn(&registry, PEERS_EVERY);
     // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
     // peer counts from PeerWatch.
     let recorder = recorder::spawn(

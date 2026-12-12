@@ -18,7 +18,7 @@ use launcher_core::{
     monitor::Cadence,
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
-    peers::{self, PeerWatchConfig, PeerWatchHandle, Samples},
+    peers::{self, PeerWatchHandle, Samples},
     recorder::{self, Latest, RecorderConfig, RecorderHandle, Sources, store::SeriesFiles},
     registry::{self, NodeHandle, RegistryConfig, RegistryHandle},
     rpc::BOOK_BODY_CAP,
@@ -198,7 +198,7 @@ async fn running(nodes: &[(&str, NodeKind, Option<Value>)]) -> Fixture {
     config.monitor_cadence = Cadence::uniform(fast);
     (config.metrics_interval, config.resource_interval) = (fast, fast);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
-    let peers = peers::spawn(&registry, PeerWatchConfig { every: EVERY });
+    let peers = peers::spawn(&registry, EVERY);
     let fx = Fixture {
         nodes: registry.nodes().to_vec(),
         dir,

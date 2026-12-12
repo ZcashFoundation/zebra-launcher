@@ -1,10 +1,10 @@
 //! PeerWatch (docs/PEERS.md): one task asks each Running node for its connected peers
-//! (`getpeerinfo`) every [`PeerWatchConfig::every`] through the run's shared [`RpcClient`], which
-//! counts the call on the node's counter. It keeps each node's latest list, checked and sorted by
-//! address, counts the run's joins and departures in each direction, and publishes a
-//! [`PeerSample`] per node. `get_node_peers` answers from the list, and `get_peers` compares
-//! a network's lists or books ([`report`]): neither waits on a node, and only a book report
-//! starts the book fetches that are due.
+//! (`getpeerinfo`) every `every`, once a minute in the app, through the run's shared
+//! [`RpcClient`], which counts the call on the node's counter. It keeps each node's latest list,
+//! checked and sorted by address, counts the run's joins and departures in each direction, and
+//! publishes a [`PeerSample`] per node. `get_node_peers` answers from the list, and `get_peers`
+//! compares a network's lists or books ([`report`]): neither waits on a node, and only a book
+//! report starts the book fetches that are due.
 //!
 //! The task sleeps until the earliest poll due, and wakes when the registry's list or a node's
 //! phase changes. A node's first poll comes a share of `every` after it turns Running, from a
@@ -31,8 +31,7 @@ use std::{
 use launcher_types::{
     Network, NodeId, PeerInfo, RpcProblemKind,
     peers::{
-        BOOK_EVERY, BOOK_KEEP, MAX_COMPARED, PEERS_EVERY, PeerCounts, PeerSetKind, PeersQuery,
-        PeersReport,
+        BOOK_EVERY, BOOK_KEEP, MAX_COMPARED, PeerCounts, PeerSetKind, PeersQuery, PeersReport,
     },
 };
 use tokio::{
@@ -69,19 +68,6 @@ const STATES: [&str; 6] = [
     "attempt_pending",
 ];
 
-/// How PeerWatch runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeerWatchConfig {
-    /// How often each Running node is asked for its peers.
-    pub every: Duration,
-}
-
-impl Default for PeerWatchConfig {
-    fn default() -> Self {
-        PeerWatchConfig { every: PEERS_EVERY }
-    }
-}
-
 /// A Running node's peers in counts only, as of its last good poll: what PeerWatch publishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerSample {
@@ -102,13 +88,6 @@ pub struct PeerSample {
     pub left: [u32; 2],
     /// The last [`STALE_AFTER`] polls failed: the counts are old, and the list is dropped.
     pub stale: bool,
-    /// The list's entries left out for an unusable address.
-    pub dropped: u32,
-    /// The node listed more than the 1,000 peers kept.
-    pub truncated: bool,
-    /// The last poll's failure; `None` once a poll succeeds. A panic while reading the answer
-    /// counts as [`RpcProblemKind::Invalid`].
-    pub problem: Option<RpcProblemKind>,
     /// The last good list in numbers, which the website may serve.
     pub counts: PeerCounts,
 }
@@ -176,12 +155,13 @@ impl PeerWatchHandle {
     }
 }
 
-/// Starts PeerWatch over the registry's nodes. Must be called inside a Tokio runtime.
-pub fn spawn(registry: &RegistryHandle, config: PeerWatchConfig) -> PeerWatchHandle {
+/// Starts PeerWatch over the registry's nodes, asking each Running node every `every`
+/// (`PEERS_EVERY` in the app). Must be called inside a Tokio runtime.
+pub fn spawn(registry: &RegistryHandle, every: Duration) -> PeerWatchHandle {
     let (out, samples) = watch::channel(Samples::default());
     let (cmds, rx) = mpsc::channel(16);
     let (members, phases) = (members_of(registry), registry.watch_summaries());
-    tokio::spawn(supervise(members, phases, config, out, rx));
+    tokio::spawn(supervise(members, phases, every, out, rx));
     PeerWatchHandle { samples, cmds }
 }
 
@@ -189,7 +169,7 @@ pub fn spawn(registry: &RegistryHandle, config: PeerWatchConfig) -> PeerWatchHan
 async fn supervise(
     members: watch::Receiver<Vec<MemberInput>>,
     phases: watch::Receiver<Vec<NodeSummary>>,
-    config: PeerWatchConfig,
+    every: Duration,
     out: watch::Sender<Samples>,
     mut cmds: mpsc::Receiver<PeersCmd>,
 ) {
@@ -197,7 +177,7 @@ async fn supervise(
         let actor = Actor {
             members: members.clone(),
             phases: phases.clone(),
-            config: config.clone(),
+            every,
             out: &out,
             cmds: &mut cmds,
             nodes: BTreeMap::new(),
@@ -211,7 +191,7 @@ async fn supervise(
         }
         tracing::error!("the peer watch panicked; it starts again");
         tokio::select! {
-            () = tokio::time::sleep(config.every) => {}
+            () = tokio::time::sleep(every) => {}
             () = out.closed() => return,
         }
     }
@@ -232,7 +212,8 @@ struct Actor<'a> {
     members: watch::Receiver<Vec<MemberInput>>,
     /// Changes when the list or a node's phase does.
     phases: watch::Receiver<Vec<NodeSummary>>,
-    config: PeerWatchConfig,
+    /// How often each Running node is asked for its peers.
+    every: Duration,
     out: &'a watch::Sender<Samples>,
     cmds: &'a mut mpsc::Receiver<PeersCmd>,
     /// Each Running node's client, when its next poll is due, and its run's peers.
@@ -284,7 +265,7 @@ impl Actor<'_> {
                 continue;
             };
             let (serial, run) = (member.serial, member.status.borrow().run);
-            let first = Instant::now() + first_poll(&member.id, self.config.every);
+            let first = Instant::now() + first_poll(&member.id, self.every);
             let (current, next, peers) = self
                 .nodes
                 .entry(member.id.clone())
@@ -317,7 +298,7 @@ impl Actor<'_> {
             if *next > now || !self.busy.insert(node.clone()) {
                 continue;
             }
-            *next = now + self.config.every;
+            *next = now + self.every;
             let (node, client, run) = (node.clone(), client.clone(), (peers.serial, peers.run));
             self.calls.spawn(async move {
                 let answer = expected(client.get_peer_info()).await;
@@ -530,10 +511,12 @@ struct RunPeers {
     last: Option<(SystemTime, u16, u16)>,
     joined: [u32; 2],
     left: [u32; 2],
-    /// The last good list's [`PeerSample::dropped`] and [`PeerSample::truncated`].
+    /// The last good list's entries left out for an unusable address, and whether the node
+    /// listed more than the 1,000 kept.
     dropped: u32,
     truncated: bool,
-    /// [`PeerSample::problem`].
+    /// The last poll's failure, `None` once one succeeds; a panic while reading counts as
+    /// [`RpcProblemKind::Invalid`].
     problem: Option<RpcProblemKind>,
     /// [`PeerSample::counts`].
     counts: PeerCounts,
@@ -667,9 +650,6 @@ impl RunPeers {
             joined: self.joined,
             left: self.left,
             stale: self.failures >= STALE_AFTER,
-            dropped: self.dropped,
-            truncated: self.truncated,
-            problem: self.problem,
             counts: self.counts.clone(),
         })
     }
@@ -755,7 +735,7 @@ mod tests {
 
     use launcher_types::{
         Phase, Status,
-        peers::{PeerSetKind, SetSource},
+        peers::{PEERS_EVERY, PeerSetKind, SetSource},
     };
 
     use super::*;
@@ -797,7 +777,7 @@ mod tests {
         Actor {
             members: watch::channel(Vec::new()).1,
             phases: watch::channel(Vec::new()).1,
-            config: PeerWatchConfig::default(),
+            every: PEERS_EVERY,
             out,
             cmds,
             nodes: [(node.clone(), peers)].into(),
@@ -854,15 +834,14 @@ mod tests {
         };
         actor.take(polled(Some(Ok(list))));
         actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
-        let sample = |actor: &Actor| actor.nodes[&node].2.sample().expect("a good list came");
-        let found = |sample: PeerSample| (sample.dropped, sample.truncated, sample.problem);
-        assert_eq!(
-            found(sample(&actor)),
-            (1, true, Some(RpcProblemKind::Timeout))
-        );
+        let found = |actor: &Actor| {
+            let peers = &actor.nodes[&node].2;
+            (peers.dropped, peers.truncated, peers.problem)
+        };
+        assert_eq!(found(&actor), (1, true, Some(RpcProblemKind::Timeout)));
         // A poll that panicked counts as an answer Zeal could not read.
         actor.take(polled(None));
-        assert_eq!(sample(&actor).problem, Some(RpcProblemKind::Invalid));
+        assert_eq!(found(&actor).2, Some(RpcProblemKind::Invalid));
     }
 
     /// The address whose book entry makes the book read panic, quoting it and its agent.
@@ -1003,7 +982,7 @@ mod tests {
         let mut actor = Actor {
             members: watch::channel(members).1,
             phases: watch::channel(Vec::new()).1,
-            config: PeerWatchConfig::default(),
+            every: PEERS_EVERY,
             out: &out,
             cmds: &mut cmds,
             nodes: BTreeMap::new(),
@@ -1145,11 +1124,8 @@ mod tests {
         run.failed(RpcProblemKind::TooLarge);
         assert_eq!(run.list(), Err(RpcProblemKind::TooLarge));
         assert_eq!(counts(&run), ([1, 1], [1, 0], true));
-        let problem = run.sample().and_then(|sample| sample.problem);
-        assert_eq!(problem, Some(RpcProblemKind::TooLarge));
         run.good(list(&[(5, true)]), at);
-        assert_eq!(counts(&run), ([1, 1], [1, 0], false));
-        assert_eq!(run.sample().and_then(|sample| sample.problem), None);
+        assert_eq!((counts(&run), run.problem), (([1, 1], [1, 0], false), None));
 
         // A new run, or the node added again, starts over without departures.
         assert!(!run.follow(1, 1));
