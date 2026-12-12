@@ -2,16 +2,18 @@
 //! wired the way the app's `start` (`src-tauri/src/lib.rs`) wires them: the registry with
 //! production intervals, the computer's sampler, the history recorder, the herd and PeerWatch,
 //! plus a model of `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every
-//! event, tick and log batch the bridge would send, and every reply to the Dashboard's asks
-//! (the shown node's peer list every 15 s, which PeerWatch answers, its series of the stored
-//! history every 30 s), and counts them.
+//! event, tick and log batch the bridge would send, and every reply to the pages' asks (the
+//! Dashboard's peer list of the shown node every 60 s, which PeerWatch answers, and its series
+//! of the stored history every 30 s; the Peers page's address books every 60 s, for which
+//! PeerWatch reads the fakes' with `getnodeaddresses`), and counts them.
 //! The window is shown for the first half of the measured time and hidden for the second. This
 //! test process stands in for Zeal's backend: its CPU, memory, threads and I/O are the
 //! figures, the recorder's history files included, and the nodes are its children.
 //!
 //! Besides the figures, the run checks the footprint targets that depend only on Zeal's
 //! cadence ([`targets`]: requests to each node in each half, PeerWatch's `getpeerinfo` once a
-//! minute, ticks while shown, nothing while hidden, log file writes), that Zeal's own row
+//! minute, a book view's `getnodeaddresses` once per 5 minutes, ticks while shown, nothing
+//! while hidden, log file writes), that Zeal's own row
 //! agrees with `getrusage`, and that each node's request counter agrees with what its fake
 //! received. CPU and memory are reported, not checked: they depend on the host.
 //!
@@ -29,7 +31,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_core::{
@@ -50,14 +52,14 @@ use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
     NodeProgram, NodeResources, Phase, PortRole, Status, events,
     history::{SeriesKind, Span},
-    peers::PEERS_EVERY,
+    peers::{BOOK_EVERY, NodePeers, PEERS_EVERY, PeerSetKind, PeersQuery, SetSource},
 };
 use nix::sys::{
     resource::{UsageWho, getrusage},
     time::TimeValLike as _,
 };
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::{sync::watch, task::JoinHandle, time::MissedTickBehavior};
 use tracing::{
     Event, Metadata, Subscriber,
@@ -98,13 +100,14 @@ const COMM_LEN: usize = 15;
 /// fills goes to disk by itself, on top of the one write a second.
 const LOG_BUFFER: u64 = 64 * 1024;
 /// The keys of `fakegetcallcounts`, in the report's order.
-const REQUEST_KEYS: [&str; 10] = [
+const REQUEST_KEYS: [&str; 11] = [
     "getblockchaininfo",
     "getinfo",
     "getmempoolinfo",
     "getpeerinfo",
     "getdeprecationinfo",
     "getblockhash",
+    "getnodeaddresses",
     "metrics",
     "ready",
     "unauthorized",
@@ -112,7 +115,8 @@ const REQUEST_KEYS: [&str; 10] = [
 ];
 /// The most requests a minute Zeal may send a node, on screen or not, syncing or synced: the tip
 /// 6, `/metrics` 2, `getinfo`, `getmempoolinfo`, `/ready` and PeerWatch's `getpeerinfo` 1 each.
-/// The Dashboard's peer list asks the node nothing: PeerWatch answers it.
+/// The Dashboard's peer list asks the node nothing: PeerWatch answers it. A shown book view adds
+/// one `getnodeaddresses` per [`BOOK_EVERY`] at most.
 const NODE_REQUESTS: f64 = 12.0;
 /// The kinds of request a node gets on a schedule (the tip, `getinfo`, `getmempoolinfo`, end of
 /// support, `/metrics`, `/ready` and `getpeerinfo`): one of each may fall on either edge of a
@@ -121,8 +125,18 @@ const REQUEST_KINDS: f64 = 7.0;
 /// How often the Dashboard asks for the shown node's peer list (`PEERS_INTERVAL` in
 /// `ui/src/pages/dashboard.rs`), and for its series of the stored history (`SERIES_INTERVAL` in
 /// `ui/src/series.rs`).
-const PEERS_INTERVAL: Duration = Duration::from_secs(15);
+const PEERS_INTERVAL: Duration = Duration::from_secs(60);
 const SERIES_INTERVAL: Duration = Duration::from_secs(30);
+/// While a node's book is still to come, the Peers page asks again this soon, [`RETRIES`] times
+/// at most while shown (`RETRY_EVERY` and `RETRIES` in `ui/src/pages/peers.rs`); it asks every
+/// [`PEERS_EVERY`] besides.
+const RETRY_EVERY: Duration = Duration::from_secs(5);
+const RETRIES: u8 = 6;
+/// The entries of each fake's address book: the cap of zebrad's and Zakura's, about 1 MB as
+/// `getnodeaddresses` lists them with `verbose`.
+const BOOK_ENTRIES: u32 = 5_000;
+/// The check of what goes to the UI while hidden.
+const HIDDEN: &str = "Ticks, herd events, log batches and replies to the pages while hidden";
 /// The series the Dashboard draws (`KINDS` in `ui/src/series.rs`), a `get_series` each; CPU and
 /// memory with the computer's.
 const SERIES_KINDS: [SeriesKind; 7] = [
@@ -185,12 +199,16 @@ async fn measure(reads: TreeReads) {
         "ZEAL_FOOTPRINT_FAKES is above 0: the first fake is the node on screen"
     );
     let real = std::env::var_os("ZEAL_FOOTPRINT_ZEBRAD").map(from_root);
-    let fake_env = fake_env();
 
     let dir = tempfile::Builder::new()
         .prefix("footprint-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("a folder under the target's tmp");
+    let mut fake_env = fake_env();
+    if !fake_env.iter().any(|(key, _)| key == "FAKE_ZEBRAD_PEERS") {
+        let file = peers_file(dir.path()).into_os_string();
+        fake_env.push(("FAKE_ZEBRAD_PEERS".into(), file));
+    }
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("the launcher's folders");
     let settings = SettingsStore::open(&paths).expect("settings");
@@ -258,16 +276,7 @@ async fn measure(reads: TreeReads) {
     // The window opens shown; the UI's `set_ui_visible` sets it.
     let visibility = Visibility::default();
     let (asks_idle_tx, mut asks_idle) = watch::channel(true);
-    bridge(
-        &ipc,
-        &registry,
-        machine,
-        &herd,
-        &peers,
-        &recorder,
-        &visibility,
-        asks_idle_tx,
-    );
+    bridge(&ipc, &registry, machine, &herd, &visibility);
 
     for i in 2..=fakes {
         add(
@@ -316,6 +325,16 @@ async fn measure(reads: TreeReads) {
         .await
         .expect("the monitor runs");
     }
+    // As the UI's pages, which ask once their nodes run: the Dashboard once the node it shows
+    // does (`PeerAsks::wanted`), the Peers page once its network's do.
+    tokio::spawn(page_asks(
+        ipc.clone(),
+        registry.clone(),
+        peers.clone(),
+        recorder.clone(),
+        visibility.watch(),
+        asks_idle_tx,
+    ));
     let pids: Vec<Option<u32>> = nodes.iter().map(|n| n.supervisor.status().pid).collect();
     let mut series: Vec<PathBuf> = nodes.iter().map(|n| n.paths.history_dir()).collect();
     series.extend([paths.zeal_history_dir(), paths.machine_history_dir()]);
@@ -335,16 +354,16 @@ async fn measure(reads: TreeReads) {
     let t0 = meters.snapshot().await;
     tokio::time::sleep(Duration::from_secs(secs) / 2).await;
     // As the UI when its page is hidden: `set_ui_visible(false)`, and its log target goes to
-    // none, which the bridge model follows (`forward_shown_logs`); the Dashboard's intervals
-    // are cleared. Its asks out at the hide count with the shown half, as they were made then.
+    // none, which the bridge model follows (`forward_shown_logs`); the pages' intervals are
+    // cleared. Their asks out at the hide count with the shown half, as they were made then.
     visibility.set(false);
     within_limit(
         CALL_LIMIT,
-        "the Dashboard's asks out at the hide",
+        "the pages' asks out at the hide",
         asks_idle.wait_for(|idle| *idle),
     )
     .await
-    .expect("the Dashboard model runs while the visibility it follows is there");
+    .expect("the pages' model runs while the visibility it follows is there");
     let tm = meters.snapshot().await;
     let end = t0.at + Duration::from_secs(secs);
     tokio::time::sleep(end.saturating_duration_since(Instant::now())).await;
@@ -382,7 +401,8 @@ async fn measure(reads: TreeReads) {
 
 /// Why the window from `t0` to `t1`, shown until `tm`, is not a fair measurement, empty when it
 /// is: each fake was polled for its status and its metrics, the Dashboard got the shown node's
-/// peer list and its series while shown and none of its asks failed, every figure
+/// peer list and its series while shown, the Peers page a report with every node's book, and
+/// none of the pages' asks failed, every figure
 /// is finite, every payload serialized (`failures` counts the ones that did not), and the same
 /// log-file writer threads ran at both ends.
 fn problems(
@@ -408,9 +428,14 @@ fn problems(
             problems.push(format!("the Dashboard got no {name} reply while shown"));
         }
     }
+    if tm.full_books.saturating_sub(t0.full_books) == 0 {
+        problems.push(
+            "the Peers page got no get_peers reply with every node's book while shown".into(),
+        );
+    }
     let failed = t1.failed_asks.saturating_sub(t0.failed_asks);
     if failed > 0 {
-        problems.push(format!("the Dashboard's asks that failed: {failed}"));
+        problems.push(format!("the pages' asks that failed: {failed}"));
     }
     let infinite = figures.iter().filter(|figure| !figure.is_finite()).count();
     if infinite > 0 {
@@ -499,6 +524,42 @@ fn fake_env() -> Vec<(OsString, OsString)> {
     env
 }
 
+/// Writes the fakes' peers (`FAKE_ZEBRAD_PEERS`, unless the run names its own) to a file in
+/// `dir`: `getpeerinfo`'s eight, as the fake's canned list, and an address book of
+/// [`BOOK_ENTRIES`] for `getnodeaddresses`, most never connected or failed, as a real book.
+fn peers_file(dir: &Path) -> PathBuf {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs();
+    let peer = |i: u32| {
+        let agent = if i.is_multiple_of(2) {
+            "/Zebra:7.0.0/"
+        } else {
+            "/MagicBean:6.2.0/"
+        };
+        json!({"addr": format!("192.0.2.{i}:8233"), "inbound": i.is_multiple_of(3), "subver": agent,
+               "version": 170_140, "connection_state": "connected", "pingtime": 0.012})
+    };
+    let entry = |i: u32| {
+        let state = match i % 15 {
+            0 => "connected",
+            1..=5 => "failed",
+            _ => "never_connected",
+        };
+        json!({"time": now, "services": 1, "address": format!("2001:db8::{i:x}"), "port": 8233,
+               "network": "ipv6", "connection_state": state, "inbound": false,
+               "last_response": now.saturating_sub(u64::from(i % 600)), "subver": "/Zebra:7.3.0/",
+               "version": 170_140})
+    };
+    let peers: Vec<Value> = (0..8).map(peer).collect();
+    let book: Vec<Value> = (0..BOOK_ENTRIES).map(entry).collect();
+    let file = dir.join("peers.json");
+    let json = serde_json::to_vec(&json!({"peers": peers, "book": book}));
+    std::fs::write(&file, json.expect("JSON values serialize")).expect("the peers file");
+    file
+}
+
 /// A path from the environment; a relative one is taken from the workspace root, since cargo
 /// runs the test in the crate's folder.
 fn from_root(value: OsString) -> PathBuf {
@@ -512,8 +573,8 @@ fn from_root(value: OsString) -> PathBuf {
     }
 }
 
-/// What the bridge sends: its events, the replies to the Dashboard's asks, then the log
-/// channel's batches.
+/// What the bridge sends: its events, the replies to the pages' asks, then the log channel's
+/// batches.
 #[derive(Clone, Copy, Debug)]
 enum Kind {
     Nodes,
@@ -522,11 +583,12 @@ enum Kind {
     Herd,
     Peers,
     Series,
+    Books,
     Logs,
 }
 
 /// How many kinds there are: the length of [`Kind::ALL`].
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 
 impl Kind {
     const ALL: [Kind; KINDS] = [
@@ -536,6 +598,7 @@ impl Kind {
         Kind::Herd,
         Kind::Peers,
         Kind::Series,
+        Kind::Books,
         Kind::Logs,
     ];
 
@@ -547,12 +610,13 @@ impl Kind {
             Kind::Herd => events::HERD,
             Kind::Peers => "get_node_peers replies",
             Kind::Series => "get_series replies",
+            Kind::Books => "get_peers replies (books)",
             Kind::Logs => "log batches (channel)",
         }
     }
 
     fn index(self) -> usize {
-        // A fieldless enum's discriminant: 0 to 6, its place in `ALL`.
+        // A fieldless enum's discriminant: 0 to 7, its place in `ALL`.
         self as usize
     }
 }
@@ -568,8 +632,10 @@ struct Ipc {
     lines: AtomicU64,
     /// Payloads serde_json refused; Tauri would log each and send nothing.
     failures: AtomicU64,
-    /// The Dashboard's asks that failed: the backend's error went back instead of the answer.
+    /// The pages' asks that failed: the backend's error went back instead of the answer.
     failed_asks: AtomicU64,
+    /// The Peers page's reports that compared every node's address book.
+    full_books: AtomicU64,
 }
 
 impl Ipc {
@@ -589,20 +655,14 @@ impl Ipc {
 }
 
 /// The model of the bridge `setup` starts: `forward_nodes`, `forward_ticks` and `forward_herd`
-/// following `visibility`, with what the UI asks for the node it shows (the first node's
-/// Dashboard) while the window is shown: its log subscription, its peer list and its series of
-/// the stored history ([`dashboard_asks`], which says on `asks_idle` when no ask is out).
-// One argument per handle `start` makes, as `AppState::new` takes them.
-#[allow(clippy::too_many_arguments)]
+/// following `visibility`, and the log subscription of the node the UI shows (the first node)
+/// while the window is shown. What its pages ask is [`page_asks`].
 fn bridge(
     ipc: &Arc<Ipc>,
     registry: &RegistryHandle,
     machine: watch::Receiver<Option<MachineResources>>,
     herd: &HerdHandle,
-    peers: &PeerWatchHandle,
-    recorder: &RecorderHandle,
     visibility: &Visibility,
-    asks_idle: watch::Sender<bool>,
 ) {
     tokio::spawn(forward_list(ipc.clone(), registry.watch_summaries()));
     tokio::spawn(forward_nodes(ipc.clone(), registry.watch_nodes()));
@@ -610,14 +670,6 @@ fn bridge(
         ipc.clone(),
         registry.clone(),
         visibility.watch(),
-    ));
-    tokio::spawn(dashboard_asks(
-        ipc.clone(),
-        registry.clone(),
-        peers.clone(),
-        recorder.clone(),
-        visibility.watch(),
-        asks_idle,
     ));
     let builder = TickBuilder::new(registry.watch_nodes(), machine, registry.hub().zeal());
     let ticks = ipc.clone();
@@ -704,24 +756,28 @@ async fn forward_shown_logs(
     }
 }
 
-/// One of the Dashboard's asks.
+/// One of the pages' asks.
 #[derive(Clone, Copy, Debug)]
 enum Ask {
     Peers,
     Series,
+    Books,
 }
 
-/// The Dashboard's asks while it shows the first node in a shown window
-/// (`ask_for_peers_while_shown` and `ask_for_series_while_shown` in
-/// `ui/src/pages/dashboard.rs`): the node's peer list (`get_node_peers`, which PeerWatch
-/// answers) while it runs, and its series of the stored history with the
-/// computer's (`get_series`, a call for each of [`SERIES_KINDS`] over [`SERIES_SPAN`], one
-/// after the other), each at once when the window is shown, then every [`PEERS_INTERVAL`] and
-/// [`SERIES_INTERVAL`] until it is hidden. After the series' first answers, each asks only for
-/// the rows since its last answer's `at`, as `DashSeries::asks` does. Each reply is counted as
-/// what the command sends back. `idle` is true while no ask is out, so the hide can wait for
-/// the asks the shown window started.
-async fn dashboard_asks(
+/// The pages' asks while the window is shown, both pages at once though the app shows one at a
+/// time. The Dashboard shows the first node (`ask_for_peers_while_shown` and
+/// `ask_for_series_while_shown` in `ui/src/pages/dashboard.rs`): the node's peer list
+/// (`get_node_peers`, which PeerWatch answers) while it runs, and its series of the stored
+/// history with the computer's (`get_series`, a call for each of [`SERIES_KINDS`] over
+/// [`SERIES_SPAN`], one after the other). The Peers page shows its network's address books
+/// (`PeersPage::ask_while_wanted` in `ui/src/pages/peers.rs`, [`ask_for_books`]). Each asks at
+/// once when the window is shown, then every [`PEERS_INTERVAL`], [`SERIES_INTERVAL`] and
+/// [`PEERS_EVERY`] until it is hidden, and the Peers page again after [`RETRY_EVERY`] while a
+/// book is still to come. After the series' first answers, each asks only for the rows since
+/// its last answer's `at`, as `DashSeries::asks` does. Each reply is counted as what the
+/// command sends back. `idle` is true while no ask is out, so the hide can wait for the asks the
+/// shown window started.
+async fn page_asks(
     ipc: Arc<Ipc>,
     registry: RegistryHandle,
     peer_watch: PeerWatchHandle,
@@ -741,10 +797,20 @@ async fn dashboard_asks(
             return;
         }
         let (mut peers, mut series) = (every(PEERS_INTERVAL), every(SERIES_INTERVAL));
+        let mut books = every(PEERS_EVERY);
+        // When the Peers page asks again for a book still to come, and how many more times it
+        // may while shown.
+        let (mut early, mut retries): (Option<tokio::time::Instant>, u8) = (None, RETRIES);
         loop {
+            let soon = tokio::time::sleep_until(early.unwrap_or_else(tokio::time::Instant::now));
             let ask = tokio::select! {
                 _ = peers.tick() => Ask::Peers,
                 _ = series.tick() => Ask::Series,
+                _ = books.tick() => Ask::Books,
+                () = soon, if early.is_some() => {
+                    early = None;
+                    Ask::Books
+                }
                 changed = visible.changed() => match changed {
                     Err(_) => return,
                     Ok(()) if *visible.borrow_and_update() => continue,
@@ -758,6 +824,13 @@ async fn dashboard_asks(
                 match ask {
                     Ask::Peers => ask_for_peers(&ipc, &peer_watch, &node).await,
                     Ask::Series => ask_for_series(&ipc, &recorder, &node, &mut series_of).await,
+                    Ask::Books => {
+                        let waiting = ask_for_books(&ipc, &peer_watch).await;
+                        early = (waiting && retries > 0).then(|| {
+                            retries -= 1;
+                            tokio::time::Instant::now() + RETRY_EVERY
+                        });
+                    }
                 }
             }
             idle.send_replace(true);
@@ -776,6 +849,38 @@ async fn ask_for_peers(ipc: &Ipc, peers: &PeerWatchHandle, node: &NodeHandle) {
         Err(err) => {
             ipc.failed_asks.fetch_add(1, Ordering::Relaxed);
             ipc.send(Kind::Peers, &err.to_string());
+        }
+    }
+}
+
+/// `get_peers` for the address books of the first node's network, Mainnet, as the Peers page
+/// asks it with the set on Address book and the state row on All. PeerWatch answers from what
+/// it holds and starts the fetches that are due, so a fake gets a `getnodeaddresses` at most
+/// once per [`BOOK_EVERY`]. Returns whether a book is still to come, for which the page asks
+/// again early.
+async fn ask_for_books(ipc: &Ipc, peers: &PeerWatchHandle) -> bool {
+    let set = PeerSetKind::Book { state: None };
+    let query = PeersQuery {
+        network: Network::Mainnet,
+        set,
+    };
+    match peers.report(query).await {
+        Ok(report) => {
+            ipc.send(Kind::Books, &report);
+            let book = |node: &NodePeers| matches!(node.source, SetSource::Book { .. });
+            if !report.nodes.is_empty() && report.nodes.iter().all(book) {
+                ipc.full_books.fetch_add(1, Ordering::Relaxed);
+            }
+            let waits = |node: &NodePeers| node.source == SetSource::Waiting;
+            report
+                .nodes
+                .iter()
+                .any(|node| waits(node) && node.problem.is_none())
+        }
+        Err(err) => {
+            ipc.failed_asks.fetch_add(1, Ordering::Relaxed);
+            ipc.send(Kind::Books, &err.to_string());
+            false
         }
     }
 }
@@ -1150,8 +1255,10 @@ struct Snapshot {
     bytes: [u64; KINDS],
     phases: u64,
     lines: u64,
-    /// The Dashboard's asks that failed so far.
+    /// The pages' asks that failed so far.
     failed_asks: u64,
+    /// The Peers page's reports so far that compared every node's book.
+    full_books: u64,
     read_micros: u64,
     reads: u64,
     loadavg: String,
@@ -1192,6 +1299,7 @@ impl Meters {
         let phases = ipc.phases.load(Ordering::Relaxed);
         let lines = ipc.lines.load(Ordering::Relaxed);
         let failed_asks = ipc.failed_asks.load(Ordering::Relaxed);
+        let full_books = ipc.full_books.load(Ordering::Relaxed);
         let read_micros = self.reads.micros.load(Ordering::Relaxed);
         let read_count = self.reads.count.load(Ordering::Relaxed);
         let loadavg = std::fs::read_to_string("/proc/loadavg")
@@ -1233,6 +1341,7 @@ impl Meters {
             phases,
             lines,
             failed_asks,
+            full_books,
             read_micros,
             reads: read_count,
             loadavg,
@@ -1286,57 +1395,69 @@ struct Target {
 }
 
 /// The requests a fake got from `a` to `b`, `secs` apart, a minute, and whether they kept to
-/// [`NODE_REQUESTS`].
-fn requests_in(a: &Requests, b: &Requests, secs: f64) -> (f64, bool) {
+/// `per_min` a minute, with `edges` more.
+fn requests_in(a: &Requests, b: &Requests, secs: f64, per_min: f64, edges: f64) -> (f64, bool) {
     let count = b.total().saturating_sub(a.total());
     (
         float(count) / secs * 60.0,
-        within_rate(count, secs, NODE_REQUESTS, REQUEST_KINDS),
+        within_rate(count, secs, per_min, edges),
     )
 }
 
 /// The targets of the window from `t0` to `t1`, shown until `tm` and hidden from it: requests
-/// to each fake in each half, `getpeerinfo` once a minute to each, ticks while shown, nothing
-/// but statuses while hidden, the log files' writes, Zeal's request counters against the
-/// fakes', and Zeal's own row against `getrusage`.
+/// to each fake in each half, `getpeerinfo` once a minute to each, `getnodeaddresses` once per
+/// 5 minutes shown, ticks while shown, nothing but statuses while hidden, the log files'
+/// writes, Zeal's request counters against the fakes', and Zeal's own row against `getrusage`.
 fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
     let whole = secs_between(t0, t1);
     let (shown, hidden) = (secs_between(t0, tm), secs_between(tm, t1));
     let mut targets = Vec::new();
 
     // Each half on its own, so the hidden half does not dilute what the node on screen, the
-    // first fake, gets while shown: no more than the others.
+    // first fake, gets while shown: no more than the others, but for the book view's fetch,
+    // which may fall on an edge too.
+    let book = 60.0 / BOOK_EVERY.as_secs_f64();
+    let edges = REQUEST_KINDS + 1.0;
     for ((before, middle), after) in t0.requests.iter().zip(&tm.requests).zip(&t1.requests) {
-        let (shown_rate, shown_met) = requests_in(before, middle, shown);
-        let (hidden_rate, hidden_met) = requests_in(middle, after, hidden);
+        let (shown_rate, shown_met) =
+            requests_in(before, middle, shown, NODE_REQUESTS + book, edges);
+        let (hidden_rate, hidden_met) =
+            requests_in(middle, after, hidden, NODE_REQUESTS, REQUEST_KINDS);
         targets.push(Target {
             what: format!("Requests to `{}`", after.id),
-            limit: format!("≤{NODE_REQUESTS:.0}/min in each half"),
+            limit: format!("≤{NODE_REQUESTS:.0}/min in each half, {book:.1} more while shown"),
             measured: format!("{shown_rate:.1}/min shown, {hidden_rate:.1}/min hidden"),
             met: shown_met && hidden_met,
         });
     }
+    // Each fake's calls of `method` over the window, and the most of them.
+    let calls = |method| -> Vec<u64> {
+        let pairs = t0.requests.iter().zip(&t1.requests);
+        pairs
+            .map(|(a, b)| b.received(method).saturating_sub(a.received(method)))
+            .collect()
+    };
+    let most = |calls: &[u64]| float(calls.iter().copied().max().unwrap_or(0));
     // PeerWatch's poll, shown or hidden; the Dashboard's asks would add to the node on screen's.
-    let polled: Vec<u64> = t0
-        .requests
-        .iter()
-        .zip(&t1.requests)
-        .map(|(a, b)| {
-            b.received("getpeerinfo")
-                .saturating_sub(a.received("getpeerinfo"))
-        })
-        .collect();
+    let polled = calls("getpeerinfo");
     let peers_a_minute = 60.0 / PEERS_EVERY.as_secs_f64();
     targets.push(Target {
         what: "`getpeerinfo`: PeerWatch's, to each node".into(),
         limit: format!("≤{peers_a_minute:.0}/min, plus one; the Dashboard's asks add none"),
-        measured: format!(
-            "{:.1}/min at most",
-            float(polled.iter().copied().max().unwrap_or(0)) / whole * 60.0
-        ),
+        measured: format!("{:.1}/min at most", most(&polled) / whole * 60.0),
         met: polled
             .iter()
             .all(|&count| within_rate(count, whole, peers_a_minute, 1.0)),
+    });
+    // The fetches the shown book view starts, over the whole window: one while hidden counts.
+    let fetched = calls("getnodeaddresses");
+    targets.push(Target {
+        what: "`getnodeaddresses`: the book view's, to each node".into(),
+        limit: "≤1 per 5 min shown, plus one".into(),
+        measured: format!("{:.0} at most, {shown:.0} s shown", most(&fetched)),
+        met: fetched
+            .iter()
+            .all(|&count| within_rate(count, shown, book, 1.0)),
     });
     let tick = Kind::Tick.index();
     let ticks = tm.events[tick].saturating_sub(t0.events[tick]);
@@ -1358,10 +1479,11 @@ fn targets(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot) -> Vec<Target> {
         Kind::Logs,
         Kind::Peers,
         Kind::Series,
+        Kind::Books,
     ]
     .map(|kind| t1.events[kind.index()].saturating_sub(tm.events[kind.index()]));
     targets.push(Target {
-        what: "Ticks, herd events, log batches and replies to the Dashboard while hidden".into(),
+        what: HIDDEN.into(),
         limit: "0".into(),
         measured: sent_hidden.map(|n| n.to_string()).join(", "),
         met: sent_hidden.iter().all(|&n| n == 0),
@@ -1697,11 +1819,16 @@ fn report(t0: &Snapshot, tm: &Snapshot, t1: &Snapshot, real: Option<&Path>) -> R
         ),
         None => format!("{count} fake zebrads on Mainnet"),
     };
+    let peers = if env.contains("FAKE_ZEBRAD_PEERS") {
+        String::new()
+    } else {
+        format!(", with 8 peers and an address book of {BOOK_ENTRIES} entries each")
+    };
     let mut out = format!(
         "### Zeal's footprint: {nodes}, {secs:.0} s, shown {shown_secs:.0} s then hidden \
          {hidden_secs:.0} s\n\n\
-         Host: {host}. Fakes: {env}. The window opens {warm} s after every node runs with \
-         statistics. 1 KB = 1,000 bytes, 1 MB = 1,000,000 bytes.\n\n",
+         Host: {host}. Fakes: {env}{peers}. The window opens {warm} s after every node runs \
+         with statistics. 1 KB = 1,000 bytes, 1 MB = 1,000,000 bytes.\n\n",
         warm = WARM_UP.as_secs(),
     );
     row(&mut out, &["Zeal's backend".into(), "Figure".into()]);
@@ -1755,6 +1882,7 @@ fn counted(at: Instant, requests: &[(&str, u64)]) -> Snapshot {
         phases: 0,
         lines: 0,
         failed_asks: 0,
+        full_books: 0,
         read_micros: 0,
         reads: 0,
         loadavg: String::new(),
@@ -1772,11 +1900,14 @@ fn counted(at: Instant, requests: &[(&str, u64)]) -> Snapshot {
     }
 }
 
-/// `snapshot` once the Dashboard asked for the node's peer list and its series: a
-/// `get_node_peers` and a `get_series` reply counted.
+/// `snapshot` once the Dashboard asked for the node's peer list and its series, and the Peers
+/// page for the books: a `get_node_peers`, a `get_series` and a `get_peers` reply counted, the
+/// last with every node's book.
 fn asked(mut snapshot: Snapshot) -> Snapshot {
-    snapshot.events[Kind::Peers.index()] = 1;
-    snapshot.events[Kind::Series.index()] = 1;
+    for kind in [Kind::Peers, Kind::Series, Kind::Books] {
+        snapshot.events[kind.index()] = 1;
+    }
+    snapshot.full_books = 1;
     snapshot
 }
 
@@ -1814,25 +1945,33 @@ fn a_run_that_fails_its_checks_appends_nothing() {
 }
 
 #[test]
-fn a_shown_half_without_the_dashboards_asks_is_not_fair() {
+fn a_shown_half_without_the_pages_asks_is_not_fair() {
     let now = Instant::now();
     let t0 = counted(now, &[("getblockchaininfo", 3), ("metrics", 2)]);
     let polled = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
-    // Neither the peer list nor the series were asked for while shown.
+    // Neither the peer list, the series nor the books were asked for while shown.
     let silent = counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]);
     assert_eq!(
         problems(&t0, &silent, &polled, &[], 0),
         [
             "the Dashboard got no get_node_peers reply while shown",
             "the Dashboard got no get_series reply while shown",
+            "the Peers page got no get_peers reply with every node's book while shown",
         ],
+    );
+    // A report while a book was still to come compares no book.
+    let mut waiting = asked(counted(now, &[("getblockchaininfo", 4), ("metrics", 2)]));
+    waiting.full_books = 0;
+    assert_eq!(
+        problems(&t0, &waiting, &polled, &[], 0),
+        ["the Peers page got no get_peers reply with every node's book while shown"],
     );
     // An ask that failed brought the backend's error, not what the UI draws.
     let mut failed = counted(now, &[("getblockchaininfo", 5), ("metrics", 3)]);
     failed.failed_asks = 1;
     assert_eq!(
         problems(&t0, &asked(silent), &failed, &[], 0),
-        ["the Dashboard's asks that failed: 1"],
+        ["the pages' asks that failed: 1"],
     );
 }
 
@@ -1979,7 +2118,7 @@ fn missed(change: impl Fn(&mut Snapshot, &mut Snapshot, &mut Snapshot)) -> Vec<S
 #[test]
 fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     let all = verdicts(|_, _, _| ());
-    assert_eq!(all.len(), 7, "{all:?}");
+    assert_eq!(all.len(), 8, "{all:?}");
     assert!(missed(|_, _, _| ()).is_empty(), "{all:?}");
 
     // 27 requests a minute while hidden to a node that syncs.
@@ -1998,7 +2137,8 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
     };
     assert!(hidden(12).is_empty());
     assert_eq!(hidden(13), ["Requests to `zebrad-mainnet`"]);
-    // The node on screen gets no more while shown, and the hidden half does not dilute it.
+    // The node on screen gets no more while shown, but for the book view's fetch: one in the
+    // 5 minutes, and one on the edge. The hidden half does not dilute it.
     let on_screen = |getinfo: u64| {
         missed(move |_, tm, t1| {
             for (snapshot, later) in [(&mut *tm, 0), (&mut *t1, 5)] {
@@ -2010,8 +2150,8 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
             }
         })
     };
-    assert!(on_screen(5).is_empty());
-    assert_eq!(on_screen(13), ["Requests to `zebrad-mainnet`"]);
+    assert!(on_screen(14).is_empty());
+    assert_eq!(on_screen(15), ["Requests to `zebrad-mainnet`"]);
 
     // `getpeerinfo`: once a minute and one more, shown or hidden.
     let peers = "`getpeerinfo`: PeerWatch's, to each node";
@@ -2025,6 +2165,23 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
         }
     });
     assert_eq!(asked_shown, [peers]);
+
+    // `getnodeaddresses`: once in the 5 minutes the book view is shown and one more, over the
+    // whole window, so a fetch while hidden counts too.
+    let fetched = |shown: u64, hidden: u64| {
+        missed(move |_, tm, t1| {
+            tm.requests[0]
+                .counts
+                .insert("getnodeaddresses".into(), shown);
+            t1.requests[0]
+                .counts
+                .insert("getnodeaddresses".into(), shown + hidden);
+        })
+    };
+    assert!(fetched(2, 0).is_empty());
+    let books = "`getnodeaddresses`: the book view's, to each node";
+    assert_eq!(fetched(3, 0), [books]);
+    assert_eq!(fetched(2, 1), [books]);
 
     // A tick more than one every 5 s, unless a phase changed meanwhile.
     let ticks = |phases: u64| {
@@ -2045,12 +2202,10 @@ fn the_targets_hold_at_zeals_cadence_and_each_miss_is_named() {
         Kind::Logs,
         Kind::Peers,
         Kind::Series,
+        Kind::Books,
     ] {
         let found = missed(|_, _, t1| t1.events[kind.index()] += 1);
-        assert_eq!(
-            found,
-            ["Ticks, herd events, log batches and replies to the Dashboard while hidden"]
-        );
+        assert_eq!(found, [HIDDEN]);
     }
     assert!(missed(|_, _, t1| t1.events[Kind::Status.index()] += 3).is_empty());
 

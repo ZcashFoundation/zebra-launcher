@@ -1,8 +1,9 @@
 //! The activity row (specification 3.8 to 3.10): Recent problems and This run, whose views are
 //! in [`crate::components::log_insights`], and the Peers card with its caption, its table of
 //! connected peers and its footer. The table and the caption's split read the node's peer
-//! list, which the Dashboard asks for while it shows the node ([`super::PEERS_INTERVAL`]). The
-//! sentences and the table's rows are pure functions, tested natively.
+//! list, which the Dashboard asks for once a minute while it shows the node
+//! ([`super::PEERS_INTERVAL`]), from PeerWatch's latest poll. The sentences and the table's rows
+//! are pure functions, tested natively.
 
 use std::{
     cmp::Reverse,

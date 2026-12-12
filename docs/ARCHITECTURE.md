@@ -892,7 +892,7 @@ last one is 5 min old, one at a time, answers with the books it holds, and drops
 after a book view last asked ([PEERS.md](PEERS.md#address-books)).
 `get_node_peers` answers from the list within 5 s, `None`
 while the node is not `Running` and before its run's first list, and no tick carries it: the
-Dashboard asks every 15 s while it shows a running node in a visible window (below). Peer
+Dashboard asks every 60 s while it shows a running node in a visible window (below). Peer
 addresses and agents are never logged: errors are logged by kind, and the actor and each
 call run under `panics::catch_expected`, so the panic hook logs no message of theirs.
 `metrics.rs` parses the Prometheus text exposition format and `metrics/poller.rs` reads
@@ -1015,11 +1015,11 @@ gaps, and a memo compared by value would tell its readers it changed every time 
 Besides, the UI keeps four histories since the launcher opened, in its memory.
 `ui/src/stats_history.rs` holds every published `NodeStats` as a `Sample` (up to 4 h of the
 monitor's 10 s tips) and the peer lists' inbound and outbound counts by the time each list
-was asked for (up to 4 h of the Dashboard's asks every 15 s; a time reads the counts of the
-newest list at most 30 s before it). It answers, over a window, the block rate, the ETA to
+was asked for (up to 4 h of the Dashboard's asks every 60 s; a time reads the counts of the
+newest list at most 120 s before it). It answers, over a window, the block rate, the ETA to
 the tip, the last height change and how long the peer count has been low, and whether the
 lists of the current run cover the last 15 minutes without an inbound peer: lists at most
-30 s apart from one at or before that time up to now, none with an inbound peer (two lists
+120 s apart from one at or before that time up to now, none with an inbound peer (two lists
 far apart, from two visits to the Dashboard, cover nothing between them). `ui/src/metrics_history.rs` holds every
 `MetricsSnapshot` reduced to the families the page reads (`KEPT_FAMILIES` in
 `launcher_types::metrics`: disk and memory bytes, the network byte counters, ready and unready peers, downloads in
@@ -1118,7 +1118,7 @@ holds. `activity.rs` is the activity row: Recent problems and This run (views fr
 connected peers and the handshake and obsolete-peer counters from the metrics. The table and
 the caption's split by direction read `NodeState.peers`, the node's newest peer list: the
 page asks for it with `get_node_peers`, which PeerWatch answers from its latest list, at
-once and every 15 s (`PEERS_INTERVAL`) while it is
+once and every 60 s (`PEERS_INTERVAL`) while it is
 the shown tab, the window is visible (`AppState.shown`, from `visibilitychange` and
 `window_shown`) and the node
 is `Running` and has answered in this run (it has statistics), one ask at a time per node
@@ -1521,8 +1521,8 @@ node syncs and ≤12 once it is synced, for every node, the one on screen includ
 of the peers design), and the footprint test checks 12. The figures above and below were
 measured before it.
 
-The Dashboard asks for the node it shows: its peer list every 15 s and its stored history
-every 30 s. The peer list took that node from Zeal's 10 requests a minute to 14 while the
+The Dashboard asked then for the node it shows: its peer list every 15 s (once a minute now,
+from PeerWatch) and its stored history every 30 s. The peer list took that node from Zeal's 10 requests a minute to 14 while the
 page is shown, above the ≤11 a synced node is allowed: the target's arithmetic counts only
 the polls. M4's `/ready`, once a minute, makes it 11 a minute for every node not on screen,
 syncing or synced (the ≤16 for a syncing node had allowed `/ready` every 10 s until its first

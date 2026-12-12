@@ -357,14 +357,19 @@ nodes' statistics, details, RPC problems, metrics, resources and log counts, the
 and Zeal's own row, the herd at most once a second per network, the node list, and the log of
 the one node the UI shows, the first node's Dashboard). It also asks what that Dashboard asks
 while it is shown, and counts each reply as what the command sends back: the node's peer list
-(`get_node_peers`, which PeerWatch answers) every 15 s, and its series of the stored
+(`get_node_peers`, which PeerWatch answers) every 60 s, and its series of the stored
 history with the computer's (`get_series`, one call for each of the seven series the
 Dashboard draws, over the last hour, then only the rows since the last answer) every 30 s.
+Beside it, though the app shows one page at a time, it asks what a shown Peers page asks for
+Mainnet's address books: `get_peers` with `set: book` every 60 s, and again every 5 s, six
+times at most, while a book is still to come. The pages start asking once every node runs, as
+the UI's do. Each fake serves the harness's peers file (`FAKE_ZEBRAD_PEERS`): eight peers for
+`getpeerinfo`, and an address book of 5,000 entries, about 1 MB, for `getnodeaddresses`.
 The ticks, the herd's throttle and the log batches run the app's own `emit_every` and
 `Visibility` (`crates/launcher-core/src/tick.rs`), `throttle` and `pump_logs`
 (`crates/launcher-core/src/stream.rs`), so a change to them shows in the figures. The window
 is shown for the first half of the measured time; then the model does what the UI does when
-its page is hidden (`set_ui_visible(false)`, `unsubscribe_logs`, and the Dashboard's
+its page is hidden (`set_ui_visible(false)`, `unsubscribe_logs`, and the pages'
 intervals cleared; asks already out finish in the shown half), and the second half is
 measured hidden. The test process stands in for Zeal: the figures are its own, and the fakes
 are its children. Linux only.
@@ -388,7 +393,7 @@ longer than asked, and its shown half ends with the moments it waits after the h
 | Storage written by the history and by the node log writers: the pages each dirtied, a page counting again each time an append dirties it after it was written back | `write_bytes` of `/proc/self/task/<tid>/io` of the `zeal-recorder` thread and of each `zebrad-log-writer` thread |
 | History files: growth per minute, and the bytes of a row, on average and in the largest series, times the 10,224 rows a series stores a day. The Recorder appends every 5 minutes, so a window shorter than 10 minutes says little of the growth | the tier files (`10s-`, `1m-`, `10m-`) in every series' folder |
 | Requests per minute to each fake: per method, `GET /metrics`, `GET /ready`, refused for the cookie, unknown; in all, while shown and while hidden | each fake's `fakegetcallcounts` |
-| Events, replies to the Dashboard's asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered while shown | the bridge model |
+| Events, replies to the pages' asks and log batches sent to the UI, by kind, a minute and in KB a minute, shown and hidden; log lines delivered while shown | the bridge model |
 | `/proc` read time per 5 s | the ResourceHub's "read the nodes' process trees" debug events, one per `Reader::trees` call (one scan for every node) |
 | Load average at the start and the end | `/proc/loadavg` |
 
@@ -397,10 +402,11 @@ host:
 
 | Check | Limit |
 |---|---|
-| Requests to each fake, in each half | ≤12 a minute, syncing or synced, the node on screen included, plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`, `/ready`, `getpeerinfo`) for the half's edges. Each half on its own, so the hidden half does not dilute what the node on screen gets |
+| Requests to each fake, in each half | ≤12 a minute, syncing or synced, the node on screen included, and 0.2 more while shown for the book view's `getnodeaddresses`, plus one of each scheduled kind (tip, `getinfo`, `getmempoolinfo`, end of support, `/metrics`, `/ready`, `getpeerinfo`, and `getnodeaddresses` while shown) for the half's edges. Each half on its own, so the hidden half does not dilute what the node on screen gets |
 | `getpeerinfo` | ≤1 a minute to each fake over the window (PeerWatch's poll), plus one for the edge: the Dashboard's peer list asks the node nothing |
+| `getnodeaddresses` | ≤1 per 5 minutes of the shown half to each fake, plus one, counted over the whole window: PeerWatch fetches a book at most once per 5 minutes while a book view asks, and never while none does |
 | Ticks while shown | ≤12 a minute (one per 5 s), plus one for the edge and one per phase change |
-| Ticks, herd events, log batches and replies to the Dashboard's asks while hidden | none; statuses and the node list still go out |
+| Ticks, herd events, log batches and replies to the pages' asks while hidden | none; statuses and the node list still go out |
 | Write syscalls to each node's log file | ≤1 a second, plus one per 64 KiB written and one for the edge |
 | Zeal's row (`HubHandle::zeal`): CPU and bytes written over the window | within 10 % of `getrusage(RUSAGE_SELF)` read right after the row: `ru_utime + ru_stime`, `ru_oublock × 512`; plus two clock ticks of CPU, as the row's `utime` and `stime` are each cut to a whole tick, and 64 KiB written, a log file's buffer whose pages may be dirtied between the two reads. Not memory: `ru_maxrss` keeps the peak of the image the test replaced at `exec` (cargo's) |
 
@@ -415,11 +421,12 @@ app, which on Linux counts the WebKitGTK helpers too.
 | `ZEAL_FOOTPRINT_OUT` | Also appends the tables to this file, once the run has passed its fairness checks (below), even when it misses a target. A relative path is taken from the workspace root. |
 | `ZEAL_FOOTPRINT_FAKES` | How many fake zebrads run (default 4, at least 1: the first is the node on screen). |
 | `ZEAL_FOOTPRINT_ZEBRAD` | Adds a real zebrad, the binary at this path, on Testnet; it syncs into the test's folder. Its requests are not counted. |
-| `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. |
+| `FAKE_ZEBRAD_*` | Passed to the fakes, after their 50 ms heartbeat (20 log lines a second each): for example `FAKE_ZEBRAD_BURN_MS`, `FAKE_ZEBRAD_WRITE_MB` or another heartbeat. `FAKE_ZEBRAD_PEERS` replaces the harness's peers file. |
 
 The run fails, and appends nothing, when the window is not a fair measurement: a fake got no
 `getblockchaininfo` or no `/metrics` request in it, the Dashboard got no `get_node_peers` or
-no `get_series` reply while shown, one of the Dashboard's asks failed, a figure
+no `get_series` reply while shown, the Peers page got no report with every fake's address
+book while shown, one of the pages' asks failed, a figure
 is not finite, a payload did not serialize, or no `zebrad-log-writer` thread ran through the
 whole window. Its tables are printed but are not evidence. A fair run that misses a check is
 appended with the miss marked, then fails.
@@ -432,7 +439,9 @@ wakeups'. A log batcher has no idle wakeups by construction: it polls its 100 ms
 while a batch waits (`pump_logs`). The "Events and replies, log batches left out" row is what Zeal itself
 sends the UI: the log batches' size is the shown node's logging, not Zeal's. Every node, the
 one on screen included, gets about 12 requests a minute, `/ready` and PeerWatch's
-`getpeerinfo` once a minute included (each fake has a health port). The four fakes share one tip, 2,500,000 of an estimated 3,000,000, so the herd never
+`getpeerinfo` once a minute included (each fake has a health port). The book view's
+`getnodeaddresses` comes every 5 to 6 minutes, as the page asks once a minute; the first falls
+in the warm-up, so only a window of 12 minutes or more holds one in its shown half. The four fakes share one tip, 2,500,000 of an estimated 3,000,000, so the herd never
 asks them for a block hash (`getblockhash` stays 0): the figures leave out the herd's probes
 of nodes at different heights. Compare runs only on a quiet
 machine; the load average shows what else ran. [ARCHITECTURE.md](ARCHITECTURE.md#footprint)

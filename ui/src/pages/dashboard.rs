@@ -50,8 +50,9 @@ use self::{
     tiles::RangeRow, tiles::Tiles,
 };
 
-/// How often the Dashboard asks for the shown node's peer list (`get_node_peers`).
-pub(crate) const PEERS_INTERVAL: Duration = Duration::from_secs(15);
+/// How often the Dashboard asks for the shown node's peer list (`get_node_peers`): PeerWatch
+/// answers from the list it polls once a minute, so a shorter interval would bring the same.
+pub(crate) const PEERS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The icons a state is carried by, beside its word; the status colour sits on the icon. The
 /// info mark explains (nothing to fix) and wears no status colour.
@@ -1192,8 +1193,8 @@ mod tests {
             other.record_status_at(Status::default(), at(3));
             assert_eq!(asks.wanted.get_untracked(), None, "stopped");
         });
-        // crates/launcher-core/tests/footprint.rs models the same 15 s.
-        assert_eq!(PEERS_INTERVAL, Duration::from_secs(15));
+        // crates/launcher-core/tests/footprint.rs models the same 60 s.
+        assert_eq!(PEERS_INTERVAL, Duration::from_secs(60));
     }
 
     /// One ask at a time; the list an ask brings is the node's; a failed ask keeps it, and only

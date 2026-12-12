@@ -724,10 +724,15 @@ support hourly, the metrics poller reads `/metrics` every 30 s, and PeerWatch as
 `getpeerinfo` once a minute ([PEERS.md](PEERS.md)): 12 a minute. The budget is ≤17 a minute
 while a node syncs and ≤12 once it is synced, for every node, whether it is shown or not:
 `get_node_peers`, the Dashboard's peer table, answers from PeerWatch's latest list and makes
-no node request. On top of that, only while the desktop shows a book view, PeerWatch asks each
+no node request, and the Dashboard asks for it once a minute (every 15 s before PeerWatch).
+On top of that, only while the desktop shows a book view, PeerWatch asks each
 node with `getnodeaddresses` at most once per 5 minutes (up to 0.2 a minute, and never again
 in the run of a node without the method), one fetch at a time across the nodes, and buffers
-its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); headless never asks it.
+its answer up to 4 MiB ([PEERS.md](PEERS.md#address-books)); headless never asks it. The
+footprint test checks these budgets on fake nodes ([DEVELOPMENT.md](DEVELOPMENT.md#footprint)):
+≤12 requests a minute to each, 0.2 more while a book view is shown; `getpeerinfo` once a
+minute, which the Dashboard's asks do not add to; `getnodeaddresses` at most once per 5
+minutes of a shown book view.
 
 These are from the M3 review's runs (2026-12-09, 600 s each), after the rows lost their empty
 fields and the appends went to every 5 minutes; the first runs measured 181 to 195 B a row,
