@@ -1805,9 +1805,21 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("zebrad");
-        std::fs::copy("/bin/sleep", &path).expect("copy sleep");
+        // A link, not a copy: while this test writes a copy, a test on another thread may fork
+        // a child that holds the copy open for writing until it execs, and then this spawn
+        // fails with "Text file busy".
+        std::os::unix::fs::symlink("/bin/sleep", &path).expect("link sleep");
         let executed = sha256_of(File::open(&path).expect("open")).expect("hash");
         let mut child = Command::new(&path).arg("30").spawn().expect("spawn");
+        // With no pre_exec hook, unlike zebrad's spawn, spawn() uses posix_spawn, which can
+        // return while `/proc/<pid>/exe` still names this test binary.
+        let exe = format!("/proc/{}/exe", child.id());
+        let sleep = std::fs::canonicalize(&path).expect("the link leads to sleep");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_link(&exe).ok().as_ref() != Some(&sleep) {
+            assert!(Instant::now() < deadline, "sleep's exec ends within 5 s");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let other = dir.path().join("other");
         std::fs::write(&other, b"a newer build").expect("write");
         std::fs::rename(&other, &path).expect("replace");
