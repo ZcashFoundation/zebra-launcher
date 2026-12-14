@@ -1025,6 +1025,8 @@ pub struct MachineSeries {
     up_secs: f64,
     /// The sample the last tick took.
     last_at: Option<SystemTime>,
+    /// A row was taken this session.
+    took_row: bool,
     /// The longest time between two samples that is counted: a longer one is a gap (a sleep
     /// of the computer), not busy time.
     gap: Duration,
@@ -1041,6 +1043,7 @@ impl MachineSeries {
             cpu_secs: 0.0,
             up_secs: 0.0,
             last_at: None,
+            took_row: false,
             gap: every.saturating_mul(3),
         }
     }
@@ -1050,6 +1053,7 @@ impl MachineSeries {
         if !self.series.open(t) {
             return None;
         }
+        let first = !std::mem::replace(&mut self.took_row, true);
         if let Some(sample) = &sample {
             if let Some(last) = self.last_at
                 && let Ok(between) = sample.at.duration_since(last)
@@ -1077,8 +1081,10 @@ impl MachineSeries {
         Some(Row {
             t,
             // A tick before the sampler's first sample, or after its reader panicked, measured
-            // nothing: not the 0 B of `rss`, nor a rate of 0 cores up to the next row.
-            up: sample.is_some(),
+            // nothing: not the 0 B of `rss`, nor a rate of 0 cores up to the next row. The
+            // session's first row counted no CPU-seconds yet: after a relaunch within 3 ticks,
+            // the previous session's last row is in reach, and the rate to it would be 0 cores.
+            up: sample.is_some() && !first,
             cpu_secs: base.cpu_secs + self.cpu_secs,
             rss,
             rss_max: self.series.take_memory(rss),

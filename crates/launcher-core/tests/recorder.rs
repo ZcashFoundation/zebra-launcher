@@ -2003,36 +2003,15 @@ fn the_computers_rows_without_a_sample_measure_nothing() {
     recorder.tick_at(at(T0));
     // Two samples, 10 s apart: 8 GiB in use and 2 cores busy.
     for t in [T0 + 10, T0 + 20] {
-        machine.send_replace(Some(MachineResources {
-            at: at(t),
-            logical_cpus: 8,
-            cpu_busy_cores: Some(2.0),
-            memory_total_bytes: 16 * GIB,
-            memory_available_bytes: Some(8 * GIB),
-            swap_total_bytes: None,
-            swap_used_bytes: None,
-            commit_bytes: None,
-            commit_limit_bytes: None,
-            pressure: None,
-            volumes: Vec::new(),
-        }));
+        machine.send_replace(Some(machine_sample(t)));
         recorder.tick_at(at(t));
     }
     // The reader panicked: the sampler holds no sample from then on.
     machine.send_replace(None);
     recorder.tick_at(at(T0 + 30));
 
-    let names = [recorder::MACHINE.to_owned()];
-    let points = |kind| {
-        let mut reply = recorder.series(&names, kind, Span::H1, None);
-        reply
-            .series
-            .pop()
-            .expect("`machine` always names the computer's series")
-            .points
-    };
-    // 8 GiB is below 2^53, so the f64 is exact.
-    let in_use = Some((8 * GIB) as f64);
+    let points = |kind| machine_points(&recorder, kind);
+    let in_use = Some(IN_USE);
     assert_eq!(
         points(SeriesKind::Memory),
         [
@@ -2050,6 +2029,83 @@ fn the_computers_rows_without_a_sample_measure_nothing() {
             (x_of(T0 + 30), None)
         ]
     );
+}
+
+/// Review of S3: Zeal started again within 3 ticks of its exit (the updater's restart, or a
+/// quick quit and reopen), and the sampler's first sample came before the Recorder's first
+/// tick. That row counted no CPU-seconds yet, so against the exit's row, 15 s before, it read
+/// 0 cores. The session's first row is a gap, sample or not.
+#[test]
+fn the_computers_first_row_after_a_quick_relaunch_is_not_0_cores() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    // The previous session's last row, at its exit 15 s ago.
+    let (mut stored, _) = SeriesStore::open(SeriesFiles::machine(&paths), T0 - 15)
+        .expect("the computer's history opens");
+    stored.append(&live_row(T0 - 15, 100.0));
+    stored.close().expect("the row is written");
+
+    let (_tx, rx) = recorder::channel();
+    // The sampler's first sample is in before the first tick.
+    let machine = watch::Sender::new(Some(machine_sample(T0)));
+    let sources = Sources {
+        machine: machine.subscribe(),
+        ..sources(Vec::new)
+    };
+    let mut recorder = Recorder::new(RecorderConfig::new(paths), rx, sources);
+    recorder.tick_at(at(T0));
+    for t in [T0 + 10, T0 + 20] {
+        machine.send_replace(Some(machine_sample(t)));
+        recorder.tick_at(at(t));
+    }
+
+    let points = |kind| machine_points(&recorder, kind);
+    assert_eq!(
+        points(SeriesKind::CpuCores),
+        [(x_of(T0 - 15), None), (x_of(T0 + 20), Some(2.0))]
+    );
+    // `live_row`'s 1 GiB is below 2^53, so the f64 is exact.
+    let stored_in_use = Some(GIB as f64);
+    assert_eq!(
+        points(SeriesKind::Memory),
+        [
+            (x_of(T0 - 15), stored_in_use),
+            (x_of(T0), None),
+            (x_of(T0 + 10), Some(IN_USE)),
+            (x_of(T0 + 20), Some(IN_USE)),
+        ]
+    );
+}
+
+/// The bytes in use of [`machine_sample`]: 8 GiB is below 2^53, so the f64 is exact.
+const IN_USE: f64 = (8 * GIB) as f64;
+
+/// A sample of the computer taken at `t`: [`IN_USE`] of 16 GiB in use and 2 cores busy.
+fn machine_sample(t: u64) -> MachineResources {
+    MachineResources {
+        at: at(t),
+        logical_cpus: 8,
+        cpu_busy_cores: Some(2.0),
+        memory_total_bytes: 16 * GIB,
+        memory_available_bytes: Some(8 * GIB),
+        swap_total_bytes: None,
+        swap_used_bytes: None,
+        commit_bytes: None,
+        commit_limit_bytes: None,
+        pressure: None,
+        volumes: Vec::new(),
+    }
+}
+
+/// The points of the computer's `kind` over the last hour.
+fn machine_points(recorder: &Recorder, kind: SeriesKind) -> Vec<(f64, Option<f64>)> {
+    let names = [recorder::MACHINE.to_owned()];
+    let mut reply = recorder.series(&names, kind, Span::H1, None);
+    reply
+        .series
+        .pop()
+        .expect("`machine` always names the computer's series")
+        .points
 }
 
 #[test]

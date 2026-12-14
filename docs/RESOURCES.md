@@ -866,8 +866,10 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      the time between its samples (not across a gap of more than 3 ticks). The computer's row
      is up only while the sampler holds a sample, which it does not before its first (the
      first tick often comes sooner) or after its reader panicked: such a row measured
-     nothing, not 0 B in use and 0 cores busy. A node's `d` is
-     the newest size of its chain state (below).
+     nothing, not 0 B in use and 0 cores busy. Its first row of a session is not up either,
+     as it counted no CPU-seconds yet: when Zeal starts again within 3 ticks of its exit (the
+     updater's restart), the exit's row is in reach, and the rate to it would read 0 cores.
+     A node's `d` is the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The
      buffers are appended every 30 ticks (5 minutes: the system writes a file a 4 KiB page at
