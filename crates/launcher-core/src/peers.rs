@@ -567,15 +567,8 @@ impl RunPeers {
     }
 
     /// Takes a poll that failed with `kind`: after [`STALE_AFTER`] in a row the counts are stale,
-    /// and the list is dropped without counting departures. A `401` before the run's first good
-    /// list is no problem and changes nothing, as the monitor holds back one before the node's
-    /// first tip: right after a start the cookie may not be settled, and the client reads it
-    /// again on the next call. The node is Running, so its tip answered through the same
-    /// client, and a `401` that lasts shows there.
+    /// and the list is dropped without counting departures.
     fn failed(&mut self, kind: RpcProblemKind) {
-        if kind == RpcProblemKind::Status(401) && self.last.is_none() {
-            return;
-        }
         self.failures = self.failures.saturating_add(1);
         self.problem = Some(kind);
         if self.failures >= STALE_AFTER {
@@ -1073,44 +1066,6 @@ mod tests {
             (true, false),
             "not fetched for another network"
         );
-    }
-
-    /// As the monitor holds back a `401` before the node's first tip, a poll refused with a
-    /// `401` before the run's first good list marks nothing. Any other failure is shown, and so
-    /// is a `401` once the node answered.
-    #[test]
-    fn a_401_before_the_run_s_first_list_is_no_problem() {
-        let (out, _samples) = watch::channel(Samples::default());
-        let (_cmds, mut cmds) = mpsc::channel(1);
-        let node = NodeId::new("a").expect("a valid id");
-        let mut actor = actor(&out, &mut cmds, &node);
-        let polled = |answer| Polled {
-            node: node.clone(),
-            run: (1, 1),
-            answer: Some(answer),
-        };
-        let unauthorized = RpcProblemKind::Status(401);
-        let state = |actor: &Actor| {
-            let peers = &actor.nodes[&node].2;
-            (peers.failures, peers.problem, peers.list())
-        };
-
-        for _ in 0..STALE_AFTER {
-            actor.take(polled(Err(unauthorized)));
-        }
-        assert_eq!(state(&actor), (0, None, Ok(None)));
-        actor.take(polled(Err(RpcProblemKind::Timeout)));
-        assert_eq!(state(&actor), (1, Some(RpcProblemKind::Timeout), Ok(None)));
-
-        let list = vec![peer("192.0.2.1:8233", true, "/Zebra:7.3.0/")];
-        actor.take(polled(Ok(Bounded {
-            items: list,
-            truncated: false,
-        })));
-        assert_eq!(state(&actor).1, None);
-        actor.take(polled(Err(unauthorized)));
-        assert_eq!(state(&actor).0, 1);
-        assert_eq!(state(&actor).1, Some(unauthorized));
     }
 
     #[test]
