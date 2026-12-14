@@ -15,7 +15,7 @@ comes later in M5 (`work/DESIGN-M3-M6.md` §4.4).
 |---|---|
 | `at` | When it was raised, in Unix seconds |
 | `kind` | `chain_split`, `stalled`, `gave_up`, … (the tables below) |
-| `network`, `node` | What it is about; `node` is absent for an alert about a network, and both for one about a volume, a release or Zeal |
+| `network`, `node` | What it is about; `node` is absent (not `null`) for an alert about a network, and both are for one about a volume, a release or Zeal |
 | `text` | One line, starting with the kind in capitals: `GAVE UP zebrad-mainnet: port_in_use after 0 automatic restarts` |
 | `detail` | What the node or the system said, free text, at most 1,000 bytes; often absent |
 

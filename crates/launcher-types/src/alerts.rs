@@ -11,11 +11,12 @@ pub struct Alert {
     /// When it was raised, in Unix seconds.
     pub at: u64,
     pub kind: AlertKind,
-    /// The network it is about; `None` for one about Zeal itself, a volume or a release.
-    #[serde(default)]
+    /// The network it is about; `None`, and absent on the wire, for one about Zeal itself, a
+    /// volume or a release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
-    /// The node it is about; `None` for one about a network or Zeal.
-    #[serde(default)]
+    /// The node it is about; `None`, and absent on the wire, for one about a network or Zeal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<NodeId>,
     /// One line, built only from typed values: the kind, node ids, the network, heights, hex
     /// hashes, the phase, exit classes and codes, counts and times. Never what a node or the
@@ -65,7 +66,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_alert_travels_without_an_empty_detail() {
+    fn an_alert_travels_without_an_empty_detail_node_or_network() {
         let alert = Alert {
             at: 1_765_000_000,
             kind: AlertKind::GaveUp,
@@ -79,5 +80,17 @@ mod tests {
         assert_eq!(json["network"], "mainnet");
         assert!(json.get("detail").is_none());
         assert_eq!(serde_json::from_value::<Alert>(json).unwrap(), alert);
+        // An alert about a network has no node; one about Zeal, no network either.
+        for network in [Some(Network::Mainnet), None] {
+            let alert = Alert {
+                network,
+                node: None,
+                ..alert.clone()
+            };
+            let json = serde_json::to_value(&alert).unwrap();
+            assert!(json.get("node").is_none(), "{json}");
+            assert_eq!(json.get("network").is_some(), network.is_some(), "{json}");
+            assert_eq!(serde_json::from_value::<Alert>(json).unwrap(), alert);
+        }
     }
 }
