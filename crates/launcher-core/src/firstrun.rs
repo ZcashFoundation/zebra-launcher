@@ -664,7 +664,8 @@ const TRASH_DIR_NAME: &str = "state.deleting";
 /// a crash or a file that cannot be removed leaves the rest there, never a
 /// partly deleted state where zebrad looks for one. The next launch
 /// ([`empty_state_trash`]) or the next deletion of the same state removes it.
-/// A state that is, or holds, a mount point is never moved there.
+/// A state that is a mount point (or a link to one), or whose `state` folder
+/// is one, is emptied where it is and never moved there.
 pub fn trash_dir(state_dir: &Path) -> PathBuf {
     state_dir.with_file_name(TRASH_DIR_NAME)
 }
