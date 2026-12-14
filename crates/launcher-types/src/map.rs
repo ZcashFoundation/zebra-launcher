@@ -33,7 +33,7 @@ pub struct Place {
     pub country: Country,
 }
 
-/// When an entry was last seen: connected now, within an hour or a day, before, or never.
+/// `Now` if connected; else last_response, else untrusted_last_seen: ≤1 h, ≤24 h, older, no time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Seen {
