@@ -670,6 +670,72 @@ mod tests {
         ));
     }
 
+    /// The fixture's rows up to the FR IPv6 row: both families and 5 countries, a valid CSV.
+    fn head_of_fixture() -> &'static str {
+        let end = FIXTURE.find("Paris,48.86,2.35\n").expect("an FR IPv6 row");
+        &FIXTURE[..end + "Paris,48.86,2.35\n".len()]
+    }
+
+    /// A reader that fails, as a decoder does at a bad CRC or a cut.
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+
+    impl BufRead for Failing {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+
+        fn consume(&mut self, _: usize) {}
+    }
+
+    #[test]
+    fn a_read_error_after_valid_rows_is_an_invalid_file_not_its_end() {
+        let head = head_of_fixture();
+        built(head, &SMALL, all);
+        let reader = head.as_bytes().chain(Failing);
+        let result = build(reader, Cursor::new(Vec::new()), "2026-12", &SMALL, all);
+        assert!(matches!(
+            result,
+            Err(TableError::Invalid("the file does not read"))
+        ));
+    }
+
+    /// The download's decoder, as the Geo actor wraps it, refuses each cut of a `.gz`, though the
+    /// rows before many cuts, in the IPv6 rows among them, would build.
+    #[test]
+    fn no_cut_of_a_gz_builds() {
+        use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(head_of_fixture().as_bytes())
+            .expect("in memory");
+        let gz = encoder.finish().expect("in memory");
+        let decoded = |gz| io::BufReader::new(GzDecoder::new(gz));
+        let whole = build(
+            decoded(&gz[..]),
+            Cursor::new(Vec::new()),
+            "2026-12",
+            &SMALL,
+            all,
+        );
+        whole.expect("the whole file builds");
+        for cut in 0..gz.len() {
+            let out = Cursor::new(Vec::new());
+            let result = build(decoded(&gz[..cut]), out, "2026-12", &SMALL, all);
+            assert!(
+                matches!(result, Err(TableError::Invalid("the file does not read"))),
+                "a cut at {cut} of {}: {result:?}",
+                gz.len()
+            );
+        }
+    }
+
     /// `n` single-address IPv4 rows, each with a pair of its own: the cells in turn, `AA` then `AB`.
     fn distinct_pairs(n: u32) -> String {
         let mut csv: String = (0..n)
