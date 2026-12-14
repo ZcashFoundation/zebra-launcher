@@ -24,6 +24,7 @@ pub mod metrics;
 pub mod monitor;
 pub mod net;
 pub mod nodes;
+pub mod p2p;
 pub mod panics;
 pub mod paths;
 pub mod peers;
