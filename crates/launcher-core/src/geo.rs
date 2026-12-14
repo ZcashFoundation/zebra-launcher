@@ -104,6 +104,8 @@ async fn run(config: GeoConfig, out: Out, mut cmds: mpsc::Receiver<GeoCmd>) {
                 continue;
             }
         };
+        // A Fetch sent during the build is this one too, and the build offers no Cancel.
+        while cmds.try_recv().is_ok() {}
         match built {
             // The new table shows before the download and the older tables go.
             Ok(new) => {

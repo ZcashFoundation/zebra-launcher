@@ -1,9 +1,9 @@
 //! The GeoIP actor against a local fake DB-IP, with the clock in December 2026: a month's file
 //! becomes the table in use and the older one goes; a 404 for this month falls back to the month
-//! before, or is "not yet published" while that one is installed; both missing; the download's
-//! caps, a stall and Cancel; a file that does not decompress or passes the uncompressed cap;
-//! cleanup at start, until which the view is `Building`, not `Absent`; and the production
-//! client, which sends no `http:` request.
+//! before, or is "not yet published" while that one is installed; a second Fetch during the build
+//! is the first; both missing; the download's caps, a stall and Cancel; a file that does not
+//! decompress or passes the uncompressed cap; cleanup at start, until which the view is
+//! `Building`, not `Absent`; and the production client, which sends no `http:` request.
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -233,6 +233,26 @@ async fn a_404_for_this_month_falls_back_to_the_month_before() {
     fetch(&handle).await;
     let view = until(&mut handle, GeoState::Ready { newer: true }).await;
     assert_eq!(month(&view), Some("2026-11"));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+}
+
+/// A second click while the download is built (the build runs a blocking thread, so this task
+/// sees `Building` first) is the same Fetch: it must not ask for December again after the build
+/// and turn the new table's `Ready` into "not yet published".
+#[tokio::test]
+async fn a_fetch_sent_during_the_build_is_the_one_that_runs() {
+    let (addr, requests) = serve(Site::from([("2026-11", Answer::File(gz(CSV)))])).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut handle = geo::spawn(config(root.path(), addr));
+    until(&mut handle, GeoState::Absent).await;
+    fetch(&handle).await;
+    until(&mut handle, GeoState::Building).await;
+    fetch(&handle).await;
+    let view = until(&mut handle, GeoState::Ready { newer: true }).await;
+    assert_eq!(month(&view), Some("2026-11"));
+    let after = tokio::time::timeout(Duration::from_millis(500), handle.view.changed()).await;
+    let state = handle.view.borrow().state.clone();
+    assert!(after.is_err(), "the view changed to {state:?}");
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
