@@ -71,7 +71,7 @@ out of these rules, as a node and as a sibling.
 |---|---|---|
 | NO OUTBOUND | A Running node (not Starting) has had no outbound peer for 10 min: it cannot sync | PEERS OK after 5 min with one or more |
 | CONCENTRATED | Mainnet only: a node with 8 outbound peers or more has had half of them or more in one group for 30 min | SPREAD after 30 min with fewer |
-| UNREACHABLE | A node has had no inbound peer in 6 h of Running, and so has every other Running node on its network | REACHABLE at the first inbound peer of any of them |
+| UNREACHABLE | A node has had no inbound peer in 6 h of Running, so has every other Running node on its network, and none of its Running nodes has had one for 6 h. That last count stands still while none of them can be read, so a sibling that held the inbound slots and stops, restarts or fails still counts from its last inbound peer | REACHABLE at the first inbound peer of any of them |
 
 Zebra and Zakura peers keep one connection per IP, inbound or outbound, so nodes on one
 machine share its peers: each may have few, and one can have no inbound peer because a sibling

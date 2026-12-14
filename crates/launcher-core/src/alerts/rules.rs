@@ -206,7 +206,8 @@ pub struct RuleState {
     pub split_raised: BTreeMap<String, u64>,
     #[serde(skip)]
     timers: BTreeMap<String, Timer>,
-    /// How long each condition has held, in monotonic seconds ([`Rules::held`]).
+    /// How long each condition has held, in monotonic seconds ([`Rules::held`]). As in `open`,
+    /// a key about a network (`quiet:<network>`) has no `/` or `,`.
     #[serde(skip)]
     held: BTreeMap<String, u64>,
     /// The shared restart counter at the last step.
@@ -597,14 +598,17 @@ impl Rules {
     }
 
     /// UNREACHABLE and REACHABLE, and each node's [`RuleState::reachable`], on `network`. A
-    /// node's quiet count holds its Running seconds without an inbound peer. UNREACHABLE needs
-    /// every Running node of the network quiet for `unreachable`; REACHABLE, one inbound peer
-    /// on any of them.
+    /// node's quiet count holds its Running seconds without an inbound peer. The network's,
+    /// `quiet:<network>`, holds the seconds since any of its Running nodes last had one, and
+    /// stands still while none of them has a sample to read: a sibling that held the inbound
+    /// slots and stops, restarts or fails is still counted from its last inbound peer.
+    /// UNREACHABLE needs both counts at `unreachable` for every Running node of the network;
+    /// REACHABLE, one inbound peer on any of them.
     fn reach(&mut self, obs: &Observation, network: Network, now: Clock, out: &mut Vec<Alert>) {
         let limit = self.thresholds.unreachable;
         let ours = |n: &&NodeObs| n.network == network && !n.v2_peers;
         let nodes: Vec<&NodeObs> = obs.nodes.iter().filter(ours).collect();
-        let (mut heard, mut silent) = (false, true);
+        let (mut heard, mut read, mut silent) = (false, false, true);
         for node in &nodes {
             let running = node.phase == Phase::Running;
             let inbound = sample(node, now.wall).map(|s| s.inbound > 0);
@@ -613,11 +617,15 @@ impl Rules {
             let secs = self.held(format!("quiet/{}", node.id), quiet, now.elapsed);
             let quiet = secs.is_some_and(|secs| secs >= limit);
             heard |= running && inbound == Some(true);
+            read |= running && inbound.is_some();
             silent &= !running || quiet;
             if (running && inbound == Some(true)) || quiet {
                 self.state.reachable.insert(node.id.clone(), !quiet);
             }
         }
+        let quiet = read.then_some(!heard);
+        let secs = self.held(format!("quiet:{network}"), quiet, now.elapsed);
+        silent &= secs.is_some_and(|secs| secs >= limit);
         for node in nodes {
             let key = format!("unreachable/{}", node.id);
             let (kind, text) = match self.state.open.contains(&key) {
@@ -1863,13 +1871,15 @@ mod tests {
             serde_json::json!({"alpha": false, "bravo": true, "charlie": true})
         );
         // bravo keeps its inbound peers: alpha stays unreachable, with no alert. Once bravo
-        // stops, alpha is the network's only Running node, quiet for 6 h.
+        // stops, alpha is the network's only Running node, quiet for 6 h, but the network had
+        // an inbound peer moments before: UNREACHABLE waits 6 h from bravo's last one.
         assert_eq!(fake.run(10 * HOUR, herd(Some(1))), []);
         let stopped = |wall| {
             let mut herd = herd(Some(1))(wall);
             herd.nodes[2].phase = Phase::Stopped;
             herd
         };
+        assert_eq!(fake.run(6 * HOUR, stopped), []);
         assert_eq!(kinds(&fake.step(30, stopped)), [AlertKind::Unreachable]);
         // Saved, the peer rules keep node ids and flags only.
         let saved = serde_json::to_string(&fake.rules.state).unwrap();
@@ -1877,6 +1887,64 @@ mod tests {
             !saved.contains("192.") && saved.contains("unreachable/alpha"),
             "{saved}"
         );
+    }
+
+    #[test]
+    fn unreachable_counts_from_the_last_inbound_peer_of_a_sibling_that_restarts() {
+        let mut fake = Fake::new();
+        // bravo holds the machine's inbound slots; alpha never has an inbound peer. Each
+        // restart is a new run.
+        let node = |name: &str, phase: &Phase, run, inbound, wall| {
+            let sample = PeerSample {
+                run,
+                ..peers(inbound, 5, 1, wall)
+            };
+            NodeObs {
+                phase: phase.clone(),
+                run,
+                ..peered(name, Network::Mainnet, sample, wall)
+            }
+        };
+        let herd = |alpha: (Phase, u64), bravo: (Phase, u64, u16)| {
+            move |wall| {
+                let (a, b) = (&alpha, &bravo);
+                let alpha = node("alpha", &a.0, a.1, 0, wall);
+                look(vec![alpha, node("bravo", &b.0, b.1, b.2, wall)])
+            }
+        };
+        let up = (Phase::Running, 1);
+        let held = herd(up.clone(), (Phase::Running, 1, 3));
+        assert_eq!(fake.step(0, &held), []);
+        assert_eq!(fake.run(7 * HOUR, &held), []);
+        // bravo restarts into a 2 h migration, crashes into Backoff for 1 h, then runs with no
+        // inbound peer yet. alpha alone runs for 3 h of that, quiet for 10 h.
+        let backoff = Phase::Backoff {
+            until: at(T0),
+            crashes: 1,
+        };
+        let starting = (Phase::Starting, 2, 0);
+        assert_eq!(fake.run(2 * HOUR, herd(up.clone(), starting)), []);
+        assert_eq!(fake.run(HOUR, herd(up.clone(), (backoff, 2, 0))), []);
+        // 6 h after bravo's last inbound peer, bravo has run only 3 h of them without one.
+        let quiet = herd(up.clone(), (Phase::Running, 3, 0));
+        assert_eq!(fake.run(6 * HOUR, &quiet), []);
+        assert_eq!(
+            kinds(&fake.step(30, &quiet)),
+            [AlertKind::Unreachable, AlertKind::Unreachable]
+        );
+        assert_eq!(
+            kinds(&fake.step(30, herd(up.clone(), (Phase::Running, 3, 1)))),
+            [AlertKind::Reachable, AlertKind::Reachable]
+        );
+        // With bravo stopped, an hour of alpha restarting is no time without an inbound peer:
+        // with no Running node to read, the network's count stands still.
+        let stopped = (Phase::Stopped, 3, 0);
+        assert_eq!(fake.run(3 * HOUR, herd(up, stopped.clone())), []);
+        let restarting = (Phase::Starting, 2);
+        assert_eq!(fake.run(HOUR, herd(restarting, stopped.clone())), []);
+        assert_eq!(fake.run(3 * HOUR, herd((Phase::Running, 2), stopped)), []);
+        let quiet = fake.rules.state.held.get("quiet:Mainnet");
+        assert_eq!(quiet, Some(&(6 * HOUR - 30)));
     }
 
     #[test]
