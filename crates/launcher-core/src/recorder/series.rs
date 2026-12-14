@@ -388,8 +388,9 @@ struct Net {
 pub struct NodeView {
     /// The run the supervisor's probe names, and its spawn.
     probe: Option<(u64, SystemTime)>,
-    /// How the newest run that ended ended: when, its class and its code.
-    exit: Option<(SystemTime, ExitClass, Option<i32>)>,
+    /// How the newest run that ended ended: its number, its class and its code. A start
+    /// refused before anything ran ended no run, and leaves none.
+    exit: Option<(u64, ExitClass, Option<i32>)>,
     /// The run the status names, the sha256 of the binary it executed once hashed, and how
     /// Zeal came by its program.
     build: (u64, Option<String>, Option<String>),
@@ -430,10 +431,23 @@ impl NodeView {
                 .borrow()
                 .as_ref()
                 .map(|probe| (probe.run, probe.spawned_at)),
+            // The status holds one exit, with no run number. The supervisor numbers its runs
+            // 1, 2, … in spawn order and runs one at a time: it publishes a run's exit as it
+            // clears `started_at`, and the next run's number as it sets it. So while no run
+            // lives the exit is that of the run the status names, and while one lives it is
+            // the previous run's.
             exit: status
                 .last_exit
                 .as_ref()
-                .map(|exit| (exit.at, exit.class, exit.code)),
+                .filter(|exit| exit.spawned)
+                .map(|exit| {
+                    let run = if status.started_at.is_some() {
+                        status.run.saturating_sub(1)
+                    } else {
+                        status.run
+                    };
+                    (run, exit.class, exit.code)
+                }),
             build: (
                 status.run,
                 status.build.as_ref().map(|build| build.sha256.clone()),
@@ -717,7 +731,7 @@ impl NodeSeries {
                 .resources
                 .as_ref()
                 .is_some_and(|sample| sample.run > live.run);
-            let exited = view.exit.is_some_and(|exit| exit.0 >= live.spawned_at);
+            let exited = view.exit.is_some_and(|exit| exit.0 == live.run);
             if newer || !view.live(live.run) {
                 live.over = live.over.saturating_add(1);
                 if newer || (live.closing.is_some() && exited) || live.over >= CLOSE_AFTER {
@@ -841,7 +855,7 @@ impl NodeSeries {
         let (Some(live), Some(store)) = (self.live, self.series.store.as_mut()) else {
             return;
         };
-        let exit = self.view.exit.filter(|exit| exit.0 >= live.spawned_at);
+        let exit = self.view.exit.filter(|exit| exit.0 == live.run);
         let requests = self.view.requests.saturating_sub(self.rq_mark);
         let ended = store.end_run(ClosedRun {
             ended: unix(live.last_seen),

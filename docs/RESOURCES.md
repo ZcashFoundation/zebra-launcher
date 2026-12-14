@@ -901,8 +901,12 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   `RunClosed` came, the probe moved on and the status shows the run's exit (at once when a
   newer run's sample shows): its
   totals, which never fall below what its samples showed, join the base, and its line,
-  with the exit class and code of the supervisor's status, goes to `runs.jsonl`. A run whose
-  close came and whose exit does not show within 3 ticks closes without them. From the
+  with the exit class and code of the supervisor's status, goes to `runs.jsonl`. The status
+  holds only the newest exit (`last_exit`), which is the exit of run `Status::run` while
+  `started_at` is empty and of the run before it while a run lives; a refused start
+  (`spawned: false`) is no run's exit. A run whose
+  close came and whose exit does not show within 3 ticks closes without them: so does a
+  run whose exit a later run's or a refused start's replaced before a tick saw it. From the
   `RunClosed` on, the run's counters stay as they are, so the row does not move when they
   join the base. A close of a run no sample of reached the Recorder counts that run at once;
   a duplicate, or a close of a run older than the one counted, is ignored. A run whose

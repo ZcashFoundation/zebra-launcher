@@ -306,9 +306,10 @@ fn closed(run: u64, spawned: u64, totals: NodeResources, exact: bool) -> RecMsg 
     }
 }
 
-/// A status whose last exit came at `at_secs`, of `class`, with `code`.
-fn exited(at_secs: u64, class: ExitClass, code: i32) -> Status {
+/// The status once run `run` exited at `at_secs`, of `class`, with `code`, before a next spawn.
+fn exited(run: u64, at_secs: u64, class: ExitClass, code: i32) -> Status {
     Status {
+        run,
         last_exit: Some(ExitInfo {
             code: Some(code),
             class,
@@ -539,7 +540,7 @@ fn lifetime_counters_never_fall_across_runs() {
     ))
     .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 36, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 36, ExitClass::Clean, 0));
     node.stop();
     let stopped = tick(&mut recorder, &mut rows);
     assert_eq!(stopped.cpu_secs, 35.0);
@@ -655,7 +656,7 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 2, GIB), true))
         .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
     node.stop();
     node.peer_samples.send_replace(Samples::default());
     assert_eq!(tick(&mut first, &mut rows).churn, Some([2, 3, 1, 0]));
@@ -730,7 +731,7 @@ fn a_version_too_long_to_be_one_is_not_recorded() {
     tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
         .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
     node.stop();
     tick(&mut recorder, &mut rows);
     let lines = runs(&node.files);
@@ -763,7 +764,7 @@ fn a_release_run_records_the_commit_it_was_verified_with() {
     tx.send(closed(1, T0, sample(1, T0, T0 + 25, 2.0, 20, GIB), true))
         .expect("the recorder's channel");
     node.status
-        .send_replace(exited(T0 + 26, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 26, ExitClass::Clean, 0));
     node.stop();
     tick(&mut recorder, &mut rows);
     let lines = runs(&node.files);
@@ -1175,7 +1176,7 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     tx.send(closed(3, T0, sample(3, T0, T0 + 15, 15.0, 150, GIB), true))
         .expect("the recorder's channel");
     old.status
-        .send_replace(exited(T0 + 16, ExitClass::Clean, 0));
+        .send_replace(exited(3, T0 + 16, ExitClass::Clean, 0));
     old.stop();
     added_again.store(true, Ordering::SeqCst);
     recorder.tick_at(at(T0 + 20));
@@ -1217,7 +1218,7 @@ fn a_node_added_again_within_a_tick_counts_its_last_run_once() {
     ))
     .expect("the recorder's channel");
     new.status
-        .send_replace(exited(T0 + 46, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 + 46, ExitClass::Clean, 0));
     new.stop();
     recorder.tick_at(at(T0 + 50));
     assert_eq!(node_row(&recorder).now.cpu_secs, 19.0);
@@ -1244,7 +1245,7 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
 
     // Run 1 ended clean; run 2 runs.
     node.status
-        .send_replace(exited(T0 - 100, ExitClass::Clean, 0));
+        .send_replace(exited(1, T0 - 100, ExitClass::Clean, 0));
     node.probe.send_replace(Some(probe(2, T0)));
     node.sample(sample(2, T0, T0 + 10, 10.0, 100, GIB));
     recorder.tick_at(at(T0 + 10));
@@ -1264,7 +1265,7 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
 
     // Its exit lands: the run closes with it, its counters once.
     node.status
-        .send_replace(exited(T0 + 13, ExitClass::Crash, 101));
+        .send_replace(exited(2, T0 + 13, ExitClass::Crash, 101));
     recorder.tick_at(at(T0 + 30));
     let lines = runs(&node.files);
     assert_eq!(
@@ -1304,6 +1305,110 @@ fn a_run_whose_exit_is_not_published_yet_waits_for_it() {
         [(12.0, Some(ExitClass::Crash), true), (2.0, None, true)]
     );
     assert_eq!(node_row(&recorder).now.cpu_secs, 14.0);
+}
+
+/// The start, class and code of each line of `runs.jsonl`.
+fn exits(files: &SeriesFiles) -> Vec<(u64, Option<ExitClass>, Option<i32>)> {
+    runs(files)
+        .iter()
+        .map(|line| (line.started, line.class, line.code))
+        .collect()
+}
+
+/// S4 (sweep 1): the status holds only the newest exit, and the Recorder took it for the exit
+/// of any run spawned before it. Two runs that ended within one tick both got the second's
+/// class and code: a clean stop followed by a restart that failed on its config was written
+/// as two config errors.
+#[test]
+fn two_runs_that_end_within_a_tick_keep_their_own_exits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 10));
+
+    // Run 1 stops clean and run 2 starts before the tick: the status names run 2, and the
+    // exit it still holds is run 1's.
+    tx.send(closed(1, T0, sample(1, T0, T0 + 12, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status.send_replace(Status {
+        run: 2,
+        started_at: Some(at(T0 + 13)),
+        ..exited(1, T0 + 12, ExitClass::Clean, 0)
+    });
+    node.probe.send_replace(Some(probe(2, T0 + 13)));
+    node.sample(sample(2, T0 + 13, T0 + 15, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 20));
+    assert_eq!(exits(&node.files), [(T0, Some(ExitClass::Clean), Some(0))]);
+
+    // Run 2 stops clean and run 3 fails on its config, both before the next tick: the status
+    // holds run 3's exit only.
+    tx.send(closed(
+        2,
+        T0 + 13,
+        sample(2, T0 + 13, T0 + 22, 2.0, 20, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    tx.send(closed(
+        3,
+        T0 + 23,
+        sample(3, T0 + 23, T0 + 24, 0.5, 5, GIB),
+        true,
+    ))
+    .expect("the recorder's channel");
+    node.status
+        .send_replace(exited(3, T0 + 24, ExitClass::ConfigError, 1));
+    node.stop();
+    recorder.tick_at(at(T0 + 30));
+    assert_eq!(
+        exits(&node.files),
+        [
+            (T0, Some(ExitClass::Clean), Some(0)),
+            (T0 + 13, None, None),
+            (T0 + 23, Some(ExitClass::ConfigError), Some(1)),
+        ]
+    );
+}
+
+/// S4 (sweep 1): a start Zeal refused before it spawned anything replaces the status's exit,
+/// and the Recorder closed the run that had just stopped with the refusal's class.
+#[test]
+fn a_refused_start_is_no_runs_exit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    node.sample(sample(1, T0, T0 + 10, 1.0, 10, GIB));
+    recorder.tick_at(at(T0 + 10));
+
+    // Run 1 stops clean, then the next start is refused before the tick: its port is taken.
+    tx.send(closed(1, T0, sample(1, T0, T0 + 12, 2.0, 20, GIB), true))
+        .expect("the recorder's channel");
+    node.status.send_replace(Status {
+        last_exit: Some(ExitInfo {
+            code: None,
+            class: ExitClass::PortInUse,
+            detail: Some("the RPC port is in use".into()),
+            at: at(T0 + 13),
+            requested: false,
+            spawned: false,
+        }),
+        ..exited(1, T0 + 12, ExitClass::Clean, 0)
+    });
+    node.stop();
+    let mut t = T0 + 10;
+    for _ in 0..recorder::CLOSE_AFTER {
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    assert_eq!(exits(&node.files), [(T0, None, None)]);
+    assert_eq!(node_row(&recorder).now.cpu_secs, 2.0);
 }
 
 #[test]

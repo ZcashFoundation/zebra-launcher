@@ -1324,7 +1324,8 @@ impl Actor {
 
         // How the run ended is published before its probe is withdrawn: a reader of both (the
         // Recorder reads the probe, then the status) that finds the probe gone finds the exit
-        // too, and does not close the run without its class.
+        // too, and does not close the run without its class. It goes with `started_at`
+        // cleared, which tells the Recorder the exit is run `s.run`'s.
         self.status.send_modify(|s| {
             s.pid = None;
             s.started_at = None;
