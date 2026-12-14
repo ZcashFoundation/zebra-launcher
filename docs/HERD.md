@@ -155,8 +155,9 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   2,000 blocks behind (the path of seed 24, which the engine reads only as catching up on
   another chain), races and a node behind on the same chain (no split), chains apart from
   genesis on, and the cost of a split with a syncing node: after its first search, ten
-  minutes ask the top node twice, the engine's own checks, and the syncing node nothing. The
-  actor tests run the same cases over fake-zebrad's scripted chains (`bin/fake/chain.rs`).
+  minutes ask the top node twice, the engine's own checks, and the syncing node nothing, also
+  within 1,000 blocks of a top that takes a block in every round. The actor tests run the
+  same cases over fake-zebrad's scripted chains (`bin/fake/chain.rs`).
 
 ## Goals and non-goals
 
@@ -587,16 +588,20 @@ the agreement's and its search goes deeper:
   settles. A split names its last common block (none when even the genesis blocks differ),
   both hashes at the first height that differs, and `past_rollback` when the lower side has
   more than 1,000 blocks of its own: neither side can switch to the other by itself.
-- **Cost.** Its probes wait until the engine needs none, share the round's 64 and the
-  per-node limits (two in flight, 3 s each), and its answers are kept apart from the
-  engine's, so the agreement is the same with it or without it. It reads the engine's
-  answers, so nodes the agreement placed cost it nothing more. A first search to genesis
-  from 3.7 million blocks asks at most 90 probes, over two rounds since a round asks at most
-  64; then a pair costs at most 4 a round, and none while its fork is more than 1,000
-  blocks below both tips. A pair apart even at genesis keeps that as its fork: one look at
-  the genesis blocks, whose answers stay known, and no new search when a tip moves. A catching-up node is held at one tip while its tip climbs, for 5
-  minutes, as the agreement's own check of it is: its new tips cost the top node nothing,
-  and the look every 5 minutes is the one the agreement asks anyway.
+- **Cost.** Its probes wait until the engine needs none, share the round's 64 and the per-node
+  limits (two in flight, 3 s each), and its answers are kept apart from the engine's, so the
+  agreement is the same with it or without it. It reads the engine's answers, so nodes the
+  agreement placed cost it nothing more. A first search to genesis from 3.7 million blocks
+  asks at most 90 probes, over two rounds since a round asks at most 64; then a pair costs at
+  most 4 a round, and none while its fork is more than 1,000 blocks below both tips. A pair
+  apart even at genesis keeps that as its fork: one look at the genesis blocks, whose answers
+  stay known, and no new search when a tip moves. A catching-up node is held at one tip while
+  its tip climbs, for 5 minutes, as the agreement's own check of it is, with the other nodes'
+  answers that place it and find its forks: neither its new tips nor the top node's cost
+  anything, and the look every 5 minutes is the one the agreement asks anyway. On a branch of
+  its own, each new hold looks at its fork again: 2 probes of the top node, and 2 of its own
+  once its tip moved. Like the agreement's check, a hold reads the others' chains as they were
+  when it read them: a reorganization of the top below the held tip shows at the next hold.
 
 ### States of a node
 

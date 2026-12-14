@@ -1884,3 +1884,61 @@ fn chains_apart_from_genesis_cost_no_search_once_known() {
         herd.wall += Duration::from_secs(5);
     }
 }
+
+/// A node catching up within 1,000 blocks of a top that takes a block in every round, stuck
+/// there or climbing slowly: the split check holds its placement with its tip, so on the top's
+/// chain the top node answers only the engine's own look every five minutes, as it would
+/// without the split check, and the others nothing. On a branch of its own, 100 blocks down,
+/// its split's hint is held too: each new hold asks the top node again at the fork, and the
+/// node itself too once its tip moved.
+#[test]
+fn a_catching_node_near_a_moving_top_costs_the_split_check_nothing() {
+    use std::collections::BTreeMap;
+
+    for (own, climbs) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut herd = Harness::new(Network::Mainnet, 3, H);
+        herd.nodes[2].progress = 0.5;
+        let branch = match own {
+            true => herd.chain.fork(&id(2), H - 600, H - 500),
+            false => 0,
+        };
+        herd.chain.put(&id(2), branch, H - 500);
+        let mut asked: BTreeMap<NodeId, u32> = BTreeMap::new();
+        for round in 0..62 {
+            herd.grow(&[0, 1]);
+            if climbs && round % 3 == 0 {
+                herd.grow(&[2]);
+            }
+            let facts = herd.facts();
+            let now = Now {
+                mono: herd.mono,
+                wall: herd.wall,
+            };
+            let chain = &herd.chain;
+            let view = herd.engine.round(facts, now, |probe| {
+                if round > 1 {
+                    *asked.entry(probe.node.clone()).or_default() += 1;
+                }
+                chain.answer(probe)
+            });
+            assert_eq!(view.splits.len(), usize::from(own), "round {round}");
+            assert!(
+                matches!(
+                    relation(&view, 2),
+                    Relation::CatchingUp { same_chain: Some(same), .. } if same != own
+                ),
+                "round {round}"
+            );
+            herd.mono += Duration::from_secs(10);
+            herd.wall += Duration::from_secs(10);
+        }
+        // The engine's own checks of node 2, at five and ten minutes; on a branch, both
+        // hashes at the fork at each new hold.
+        let expected = match (own, climbs) {
+            (false, _) => BTreeMap::from([(id(0), 2)]),
+            (true, false) => BTreeMap::from([(id(0), 2 + 2 * 2)]),
+            (true, true) => BTreeMap::from([(id(0), 2 + 2 * 2), (id(2), 2 * 2)]),
+        };
+        assert_eq!(asked, expected, "own: {own}, climbs: {climbs}");
+    }
+}

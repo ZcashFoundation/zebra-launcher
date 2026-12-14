@@ -114,12 +114,23 @@ struct Memory {
     /// height then, and whether it was on it ([`CATCHING_CHECK_EVERY`]).
     checked: Option<(Duration, u32, bool)>,
     unknown_since: Option<Duration>,
-    /// While catching up: the tip the split check holds it at, and since when
-    /// ([`CATCHING_CHECK_EVERY`]).
-    split_tip: Option<(Duration, BlockRef)>,
+    /// While catching up: where the split check holds it.
+    split_tip: Option<SplitHold>,
     shown: Option<Relation>,
     /// A state waiting for the debounce: its kind, since when, and in how many rounds.
     pending: Option<(&'static str, Duration, u32)>,
+}
+
+/// Where the split check holds a catching-up node while its tip climbs, for
+/// [`CATCHING_CHECK_EVERY`]: at one tip, with the other nodes' hashes it read at the heights
+/// that place it and find its forks. Their new tips would drop those answers within
+/// [`MAX_REORG`] and ask them again in every round; held, they are the node's check for the
+/// hold, as the engine's own check of it is.
+#[derive(Clone, Debug)]
+struct SplitHold {
+    since: Duration,
+    tip: BlockRef,
+    read: BTreeMap<(NodeId, u32), String>,
 }
 
 impl Memory {
@@ -362,14 +373,15 @@ impl Engine {
             split_tips,
             split_asked: BTreeSet::new(),
         };
+        self.restore_held_reads();
         self.step()
     }
 
     /// The split check's nodes, with the tips it places them at: every node at the tip or
     /// catching up, above height 3 (consmon's rule), but not one set aside or running another
     /// network. A catching-up node is held at one tip while its tip climbs, for
-    /// [`CATCHING_CHECK_EVERY`], so its new tips cost the top node no `getblockhash` in every
-    /// round.
+    /// [`CATCHING_CHECK_EVERY`], with the answers that place it ([`SplitHold`]), so neither its
+    /// new tips nor the top node's cost the top node a `getblockhash` in every round.
     fn split_tips(&mut self, members: &[Member], now: Now) -> Vec<(NodeId, BlockRef)> {
         let mut tips = Vec::new();
         for member in members {
@@ -390,15 +402,73 @@ impl Engine {
                 tips.push((member.id.clone(), tip.clone()));
                 continue;
             }
-            let held = memory.split_tip.take().filter(|(at, held)| {
-                tip.height >= held.height && now.mono.saturating_sub(*at) < CATCHING_CHECK_EVERY
+            let held = memory.split_tip.take().filter(|hold| {
+                tip.height >= hold.tip.height
+                    && now.mono.saturating_sub(hold.since) < CATCHING_CHECK_EVERY
             });
-            let (_, held) = memory
-                .split_tip
-                .insert(held.unwrap_or_else(|| (now.mono, tip.clone())));
-            tips.push((member.id.clone(), held.clone()));
+            let hold = memory.split_tip.insert(held.unwrap_or_else(|| SplitHold {
+                since: now.mono,
+                tip: tip.clone(),
+                read: BTreeMap::new(),
+            }));
+            tips.push((member.id.clone(), hold.tip.clone()));
         }
         tips
+    }
+
+    /// Gives the split check back the answers its catching-up nodes hold
+    /// ([`SplitHold::read`]), after [`Answers::begin`] dropped them for the new tips. A node
+    /// out of this round, or now at or below a height, loses those it gave: its chain may have
+    /// changed.
+    fn restore_held_reads(&mut self) {
+        let tips: BTreeMap<&NodeId, u32> = self
+            .round
+            .split_tips
+            .iter()
+            .map(|(id, tip)| (id, tip.height))
+            .collect();
+        let holds = self.memory.values_mut();
+        for hold in holds.filter_map(|memory| memory.split_tip.as_mut()) {
+            hold.read
+                .retain(|(node, height), _| tips.get(node).is_some_and(|tip| tip > height));
+            for ((node, height), hash) in &hold.read {
+                let probe = Probe {
+                    node: node.clone(),
+                    height: *height,
+                };
+                self.split_answers
+                    .record(probe, ProbeResult::Hash(hash.clone()));
+            }
+        }
+    }
+
+    /// Keeps, in each catching-up node's hold, the other nodes' hashes this round read at its
+    /// held height, which places it, and at the heights of its forks' hints, which find them.
+    fn keep_held_reads(&mut self) {
+        let tips = &self.round.split_tips;
+        for (id, _) in tips {
+            let Some(hold) = self
+                .memory
+                .get_mut(id)
+                .and_then(|memory| memory.split_tip.as_mut())
+            else {
+                continue;
+            };
+            let mut heights = vec![hold.tip.height];
+            for ((x, y), at) in &self.split_forks {
+                if x == id || y == id {
+                    heights.push(*at);
+                    heights.extend(at.checked_sub(1));
+                }
+            }
+            for (node, tip) in tips.iter().filter(|(node, _)| node != id) {
+                for &height in heights.iter().filter(|&&height| height < tip.height) {
+                    if let Some(hash) = self.split_answers.hash(node, height) {
+                        hold.read.insert((node.clone(), height), hash.to_owned());
+                    }
+                }
+            }
+        }
     }
 
     /// Takes answers to this round's probes and returns the next ones; none when the round
@@ -628,6 +698,7 @@ impl Engine {
         if self.split_forks.len() > MAX_SPLIT_HINTS {
             self.split_forks.clear();
         }
+        self.keep_held_reads();
         for (id, height, same) in &analysis.checked {
             if let Some(memory) = self.memory.get_mut(id) {
                 memory.checked = Some((now.mono, *height, *same));
