@@ -5,9 +5,10 @@ sync, an end of support, a node it gave up on; about their disks and peers; and 
 This page says when each is raised and what it says. The rules are
 `crates/launcher-core/src/alerts/rules.rs`; the alert type is `launcher_types::alerts::Alert`.
 
-So far only the rules are built. The task that runs them every 30 s, keeps their state in
-`alerts.json`, and sends alerts to the webhook, `events.jsonl` and the desktop's alert list
-comes later in M5 (`work/DESIGN-M3-M6.md` §4.4).
+So far the rules and the status document's builder are built
+(`crates/launcher-core/src/alerts/status.rs`). The task that runs the rules every 30 s, keeps
+their state in `alerts.json`, publishes the status document, and sends alerts to the webhook,
+`events.jsonl` and the desktop's alert list comes later in M5 (`work/DESIGN-M3-M6.md` §4.4).
 
 ## An alert
 
@@ -109,6 +110,47 @@ forgets the record and every other state about the node, so its next start is a 
 What the rules remember besides their timers is saved: the alerts raised and not cleared, the
 evaluations in a row a split has been seen or missed, the values the once-only alerts were
 raised for, the releases VERIFY FAILED named, when each kind of ZEAL ERROR was last raised,
-whether each node is reachable, and the sync records. A volume is known by its label, a node by
-its id: no peer address is saved. A restart therefore sends nothing again: a split still open
+whether each node is reachable, when each open split was raised, and the sync records. A volume
+is known by its label, a node by its id: no peer address is saved. A restart therefore sends nothing again: a split still open
 is not raised twice, and a stall still going is not cleared until the node rises.
+
+## Status document
+
+One JSON document (`launcher_types::status::StatusDoc`) says how Zeal and its nodes are doing:
+`GET /status` in headless serves it, and the desktop's overview and the daily digest read it.
+It is built from the same view as the rules, with no I/O, so the website can serve it too.
+Times are Unix seconds; a value not known is `null`.
+
+| Field | What it holds |
+|---|---|
+| `zeal` | `version`, `mode` (`desktop` or `headless`), `name`, `started_at`; its own row's `cpu_cores` and `written_bps` over the last minute and `rss`; `requests_per_min`, its requests to all its nodes; `webhook`: `pending`, `oldest_pending_at`, `last_ok_at`, `dropped` and `url_hash` (`null` without a webhook) |
+| `updated_at` | When it was built |
+| `volumes` | Each volume with a node's data folder: `mount`, `free` and `total` bytes |
+| `networks` | Each network with a node: its `top` block (the herd's, or without a herd the highest fresh tip), `herd` (the herd's state: `agreed`, `split`, `off`, …), `chain_stalled` (CHAIN STALLED is open), `splits` (the herd's, each with its sides `a` and `b`, `last_common`, `first_divergent` with its `height` and both hashes, `past_rollback`, and `since`, when CHAIN SPLIT was raised for it, `null` before), and `unreachable` (UNREACHABLE is open for its nodes) |
+| `nodes` | Each node, below |
+| `alerts` | The newest 50 alerts, oldest first, without their `detail` |
+
+A node has its `id`, `name`, `kind`, `program` (as the node's settings write it, with
+`verified`: `sigstore` or `minisign` for a release, its `commit` and the binary's `sha256`),
+the `version` its RPC reports, its `network`, and:
+
+| Field | What it holds |
+|---|---|
+| `state` | Its phase, with a failure's class: `running`, `starting`, `backoff`, `stopped`, `failed:port_in_use` |
+| `pruned`, `restarts`, `uptime_secs` | Its storage, its automatic restarts since Zeal started, and how long its process has lived |
+| `height`, `headers`, `behind`, `peers`, `ready` | Its tip, best header, blocks below its own estimate of the tip, connections and `/ready` |
+| `rpc_error` | The kind of Zeal's failing calls to its RPC (`refused`, `{"status":401}`, …) |
+| `stalled` | STALLED is open |
+| `logs` | Its current run's `warn` and `error` lines |
+| `now` | `cpu_cores`, `read_bps`, `write_bps`, `net_in_bps` and `net_out_bps` over the last minute, `rss`, and `blocks_per_min` over the last 10 |
+| `lifetime`, `data_bytes` | Its lifetime counters (`cpu_secs`, `read`, `written`, `net_in`, `net_out`, `up_secs`), its current run's `peak_rss`, and its state folder's size |
+| `sync` | Its sync record: `first_started_at`, `start_height`, `synced_at`, and the sync's `wall_secs`, `run_secs`, `cpu_secs` and bytes `written`. `null` for a node that synced before Zeal saw it |
+| `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: the same over the last 24 h of a node at the tip since before then, once that spans 100; `data_per_block` |
+| `eos` | Its release's end of support: `block_height`, `estimated_time` |
+| `zeal_requests_per_min` | Zeal's requests to it, over the last 10 minutes |
+| `peer_set` | From a PeerWatch sample the peer-set rules may read: `in`, `out`, `out_top_group`, `joined_24h` and `left_24h` (peers that joined and left in the last day; `null` while a row from a day before is missing, or after its counter fell), and `reachable` (`null` until known) |
+| `book` | Its address book by state, from its metrics' gauges: `live`, `stale`, `pending`, `new`, `failed` |
+
+The document holds counts only. No peer address, user agent or address book enters it, nor the
+alerts' `detail`, an exit's detail, a node's warning or its addresses; the webhook's URL is there
+only as `url_hash`, the first 8 hex digits of its sha256.

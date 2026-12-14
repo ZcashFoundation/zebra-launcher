@@ -23,6 +23,7 @@ pub mod metrics;
 mod nodes;
 pub mod peers;
 mod resources;
+pub mod status;
 mod tick;
 mod zebrad;
 

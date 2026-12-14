@@ -202,6 +202,8 @@ pub struct RuleState {
     /// Whether a node is reachable: from its first inbound peer, and no longer once it had none
     /// in 6 h of Running. A node without an entry is not known yet.
     pub reachable: BTreeMap<NodeId, bool>,
+    /// When each split in `open` was raised, in Unix seconds, by its key.
+    pub split_raised: BTreeMap<String, u64>,
     #[serde(skip)]
     timers: BTreeMap<String, Timer>,
     /// How long each condition has held, in monotonic seconds ([`Rules::held`]).
@@ -225,6 +227,16 @@ impl RuleState {
         self.held.retain(|key, _| !ours(key));
         self.sync.remove(node);
         self.reachable.remove(node);
+        self.split_raised.retain(|key, _| !ours(key));
+    }
+
+    /// When CHAIN SPLIT was raised for `split` on `network`, while it is open.
+    pub fn split_since(&self, network: Network, split: &Split) -> Option<u64> {
+        let fork = fork_key(network, split);
+        let mut raised = self.split_raised.iter();
+        raised
+            .find(|(key, _)| key.starts_with(&fork))
+            .map(|(_, &at)| at)
     }
 }
 
@@ -491,7 +503,12 @@ impl Rules {
     /// nodes is away, so a miss of an open split counts only while every node its key names is
     /// Running with fresh statistics; otherwise the evaluation is unknown.
     fn splits(&mut self, obs: &Observation, wall: u64, out: &mut Vec<Alert>) {
-        let RuleState { open, streaks, .. } = &mut self.state;
+        let RuleState {
+            open,
+            streaks,
+            split_raised,
+            ..
+        } = &mut self.state;
         let known = open.iter().chain(streaks.keys());
         let known = known.filter(|key| key.starts_with("split/"));
         let known: BTreeSet<String> = known.cloned().collect();
@@ -519,10 +536,12 @@ impl Rules {
             if let Some(&(network, split)) = seen.get(&key) {
                 let text = split_text(network, split);
                 out.push(network_alert(wall, AlertKind::ChainSplit, network, text));
+                split_raised.insert(key.clone(), wall);
                 open.insert(key);
                 continue;
             }
             open.remove(&key);
+            split_raised.remove(&key);
             // After its fork, the key names the split's nodes by their ids, each side sorted.
             let networks = [Network::Mainnet, Network::Testnet].into_iter();
             let side = |n: Network| {
@@ -778,7 +797,7 @@ fn zeal_alert(at: u64, kind: AlertKind, text: String, detail: Option<&str>) -> A
 
 /// `node`'s PeerWatch sample, if the peer-set rules may read it: of its current run, not stale,
 /// and taken within [`SAMPLE_FRESH`]. A sample they may not read never counts as 0 peers.
-fn sample(node: &NodeObs, wall: u64) -> Option<&PeerSample> {
+pub(super) fn sample(node: &NodeObs, wall: u64) -> Option<&PeerSample> {
     let fresh = |s: &&PeerSample| unix(s.at).saturating_add(SAMPLE_FRESH) >= wall;
     let ours = |s: &&PeerSample| s.run == node.run && !s.stale;
     node.peers.as_ref().filter(ours).filter(fresh)
@@ -792,12 +811,12 @@ fn top(obs: &Observation, network: Network, wall: u64) -> Option<u64> {
 }
 
 /// `node`'s statistics, if their tip answered within [`STALE_AFTER`] of `wall`.
-fn fresh(node: &NodeObs, wall: u64) -> Option<&NodeStats> {
+pub(super) fn fresh(node: &NodeObs, wall: u64) -> Option<&NodeStats> {
     let fresh = |s: &&NodeStats| unix(s.updated_at).saturating_add(STALE_AFTER.as_secs()) >= wall;
     node.stats.as_ref().filter(fresh)
 }
 
-fn unix(at: SystemTime) -> u64 {
+pub(super) fn unix(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -1430,6 +1449,15 @@ mod tests {
                  3,551,191: zakura-a=00dd zebrad-b=00ee, past the 1,000-block rollback window"
             ]
         );
+        // The status document's `since`: when it was raised, found by its fork whoever is on
+        // its sides now.
+        let since =
+            |fake: &Fake, split: &Split| fake.rules.state.split_since(Network::Mainnet, split);
+        let fewer = split(&["zakura-a"], &["zebrad-b"]);
+        assert_eq!(
+            (since(&fake, &forked), since(&fake, &fewer)),
+            (Some(T0 + 60), Some(T0 + 60))
+        );
         assert_eq!(splits(fake.step(30, herd(Vec::new()))), [""; 0]);
         assert_eq!(splits(fake.step(30, herd(vec![forked.clone()]))), [""; 0]);
         assert_eq!(splits(fake.step(30, herd(Vec::new()))), [""; 0]);
@@ -1437,6 +1465,13 @@ mod tests {
             splits(fake.step(30, herd(Vec::new()))),
             ["SPLIT RESOLVED Mainnet: zakura-a vs zebrad-b, zebrad-c"]
         );
+        assert_eq!(since(&fake, &forked), None);
+        // Raised again, then one of its nodes forgotten.
+        fake.step(30, herd(vec![forked.clone()]));
+        fake.step(30, herd(vec![forked.clone()]));
+        assert_eq!(since(&fake, &forked), Some(fake.wall));
+        fake.rules.state.forget(&id("zebrad-c"));
+        assert_eq!(since(&fake, &forked), None);
     }
 
     #[test]

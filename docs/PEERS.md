@@ -141,6 +141,11 @@ stays in memory. A sample from a run that ended, a stale one or one over 5 minut
 read as 0 peers, and a Zakura with P2P v2 connections is left out, since its list does not show
 them.
 
+The status document ([ALERTS.md](ALERTS.md#status-document)) carries each node's counts too:
+`peer_set` (inbound, outbound, the largest group's outbound peers, peers that joined and left in
+the last 24 h, and whether it is reachable) and `book` (its address book's gauges by state).
+Never an address, a user agent or a book.
+
 ## What `verbose` exposes
 
 The full book is the node's peer history: past inbound peers' IPs and the ports they connected
