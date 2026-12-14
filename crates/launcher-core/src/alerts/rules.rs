@@ -3,9 +3,9 @@
 //! caller passes a [`Clock`], so the tests drive it with fake ones.
 //!
 //! Timers add up the monotonic seconds between steps, so they start at 0 after a Zeal restart
-//! and a suspended computer never makes a node look stalled; only SYNC TIMEOUT and END OF
-//! SUPPORT read the wall clock. [`RuleState`]'s serialized part is what `alerts.json` keeps, so
-//! a restart sends nothing again.
+//! and a suspended computer never makes a node look stalled; only SYNC TIMEOUT, END OF SUPPORT
+//! and the hour between two ZEAL ERRORs of a kind read the wall clock. [`RuleState`]'s
+//! serialized part is what `alerts.json` keeps, so a restart sends nothing again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +14,8 @@ use std::{
 
 use launcher_herd::herd::verdict;
 use launcher_types::{
-    ExitClass, ExitInfo, Network, NodeId, NodeStats, Phase, RpcProblemKind, STALE_AFTER,
+    ExitClass, ExitInfo, Network, NodeId, NodeStats, Phase, ReleaseInfo, ReleaseState,
+    RpcProblemKind, STALE_AFTER, VolumeUsage,
     alerts::{Alert, AlertKind},
     at_tip,
     herd::{BlockRef, Split},
@@ -22,7 +23,9 @@ use launcher_types::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The rules' thresholds, in seconds. The tests shorten them.
+use crate::peers::PeerSample;
+
+/// The rules' thresholds, in seconds unless named otherwise. The tests shorten them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Thresholds {
     /// Evaluations in a row a split must be seen to raise CHAIN SPLIT, and missed to clear it.
@@ -41,6 +44,29 @@ pub struct Thresholds {
     pub eos_window: u64,
     /// The most monotonic seconds one step counts, should a platform's clock count a suspend.
     pub max_step: u64,
+    /// A volume is low under the larger of `disk_floor` bytes and `disk_percent` % of its size,
+    /// for `disk_for`, or under `disk_critical` bytes at once; DISK OK needs 1.25 times the
+    /// threshold for `disk_for`.
+    pub disk_floor: u64,
+    pub disk_percent: u64,
+    pub disk_critical: u64,
+    pub disk_for: u64,
+    /// How long the Recorder's writes, and the webhook's deliveries, may fail before ZEAL ERROR.
+    pub recorder_failing: u64,
+    pub webhook_failing: u64,
+    /// The least wall time between two ZEAL ERRORs of one kind.
+    pub zeal_error_every: u64,
+    /// How long a Running node may have no outbound peer before NO OUTBOUND, and must have one
+    /// again before PEERS OK.
+    pub no_outbound: u64,
+    pub peers_ok: u64,
+    /// A Mainnet node with `crowd_min` outbound peers or more, half of them in one group, for
+    /// `concentrated` is CONCENTRATED; below for as long, SPREAD.
+    pub crowd_min: u16,
+    pub concentrated: u64,
+    /// How long a Running node and its Running siblings may have no inbound peer before
+    /// UNREACHABLE.
+    pub unreachable: u64,
 }
 
 impl Default for Thresholds {
@@ -54,6 +80,18 @@ impl Default for Thresholds {
             sync_timeout: 96 * 3_600,
             eos_window: 14 * 86_400,
             max_step: 120,
+            disk_floor: 50 << 30,
+            disk_percent: 5,
+            disk_critical: 10 << 30,
+            disk_for: 5 * 60,
+            recorder_failing: 5 * 60,
+            webhook_failing: 3_600,
+            zeal_error_every: 3_600,
+            no_outbound: 10 * 60,
+            peers_ok: 5 * 60,
+            crowd_min: 8,
+            concentrated: 30 * 60,
+            unreachable: 6 * 3_600,
         }
     }
 }
@@ -79,6 +117,11 @@ pub struct NodeObs {
     pub last_exit: Option<ExitInfo>,
     /// The user asked it to stop.
     pub stop_requested: bool,
+    /// Its latest PeerWatch sample.
+    pub peers: Option<PeerSample>,
+    /// It is a Zakura with P2P v2 connections, which its `getpeerinfo` leaves out (the Peers
+    /// page's caption): the peer-set rules skip it.
+    pub v2_peers: bool,
 }
 
 /// What one step sees. A network's top is its nodes' highest fresh tip.
@@ -87,6 +130,22 @@ pub struct Observation {
     pub nodes: Vec<NodeObs>,
     /// Each network's [`launcher_types::herd::HerdView::splits`].
     pub splits: Vec<(Network, Split)>,
+    /// The volumes that hold the nodes' data folders ([`launcher_types::MachineResources`]).
+    pub volumes: Vec<VolumeUsage>,
+    /// The releases Zeal lists or keeps.
+    pub releases: Vec<ReleaseInfo>,
+    pub zeal: ZealObs,
+}
+
+/// Zeal's own health, as a step sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ZealObs {
+    /// Its tasks' restarts after a panic since it started: the shared counter.
+    pub restarts: u64,
+    /// The Recorder's writes fail (`Latest::failing_since` is set).
+    pub recorder_failing: bool,
+    /// The webhook's deliveries fail.
+    pub webhook_failing: bool,
 }
 
 /// The time of a step.
@@ -121,18 +180,31 @@ pub struct SyncRecord {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuleState {
-    /// The conditions raised and not cleared yet: `stalled/<node>`, `chain_stalled/<network>`
-    /// and `split/<network>/<ids>/<ids>`, each side's ids sorted.
+    /// The conditions raised and not cleared yet: `stalled/<node>`, `chain_stalled/<network>`,
+    /// `split/<network>/<ids>/<ids>` (each side's ids sorted), `no_outbound/<node>`,
+    /// `concentrated/<node>`, `unreachable/<node>`, and `disk:<label>` with the volume's label's
+    /// `/` and `,` as `|`: a key about a volume, a release or Zeal has no `/` or `,`, after
+    /// which [`RuleState::forget`] looks for node ids.
     pub open: BTreeSet<String>,
     /// Evaluations in a row a split has been seen while closed, or missed while open; and a
     /// node's polls in a row at the tip (`at_tip/<node>`).
     pub streaks: BTreeMap<String, u32>,
     /// The value an alert raised once per value was last raised for: `eos/<node>` holds the
-    /// end-of-support height, `retired/<node>` the run, `gave_up/<node>` the failure's exit time.
+    /// end-of-support height, `retired/<node>` the run, `gave_up/<node>` the failure's exit time,
+    /// `zeal_error:<kind>` the wall time; `verify_failed:<kind>:<tag>` is there once raised.
     pub once: BTreeMap<String, u64>,
     pub sync: BTreeMap<NodeId, SyncRecord>,
+    /// Whether a node is reachable: from its first inbound peer, and no longer once it had none
+    /// in 6 h of Running. A node without an entry is not known yet.
+    pub reachable: BTreeMap<NodeId, bool>,
     #[serde(skip)]
     timers: BTreeMap<String, Timer>,
+    /// How long each condition has held, in monotonic seconds ([`Rules::held`]).
+    #[serde(skip)]
+    held: BTreeMap<String, u64>,
+    /// The shared restart counter at the last step.
+    #[serde(skip)]
+    restarts: u64,
 }
 
 impl RuleState {
@@ -145,7 +217,9 @@ impl RuleState {
         self.streaks.retain(|key, _| !ours(key));
         self.once.retain(|key, _| !ours(key));
         self.timers.retain(|key, _| !ours(key));
+        self.held.retain(|key, _| !ours(key));
         self.sync.remove(node);
+        self.reachable.remove(node);
     }
 }
 
@@ -192,11 +266,16 @@ impl Rules {
             out.extend(self.sync(node, now.wall));
             self.lifecycle(node, top, now.wall, &mut out);
             out.extend(self.stall(node, top, now));
+            self.peer_set(node, now, &mut out);
         }
         for network in [Network::Mainnet, Network::Testnet] {
             out.extend(self.chain_stall(obs, network, now));
+            self.reach(obs, network, now, &mut out);
         }
         self.splits(obs, now.wall, &mut out);
+        self.disk(&obs.volumes, now, &mut out);
+        self.verify(&obs.releases, now.wall, &mut out);
+        self.zeal(obs.zeal, now, &mut out);
         out
     }
 
@@ -410,6 +489,196 @@ impl Rules {
             }
         }
     }
+
+    /// NO OUTBOUND and PEERS OK; CONCENTRATED and SPREAD, on Mainnet only. A node that is not
+    /// Running, or has P2P v2 connections, ends both counts; a sample it may not read holds them.
+    fn peer_set(&mut self, node: &NodeObs, now: Clock, out: &mut Vec<Alert>) {
+        let (t, id) = (self.thresholds, &node.id);
+        let running = node.phase == Phase::Running && !node.v2_peers;
+        let sample = sample(node, now.wall);
+        let seen = |raise: Option<bool>| match running {
+            true => raise.map(|raise| (raise, !raise)),
+            false => Some((false, false)),
+        };
+        let crowded = |s: &PeerSample| {
+            let half = 2 * u32::from(s.out_top_group) >= u32::from(s.outbound);
+            node.network == Network::Mainnet && s.outbound >= t.crowd_min && half
+        };
+        let rules = [
+            (
+                "no_outbound",
+                seen(sample.map(|s| s.outbound == 0)),
+                (t.no_outbound, t.peers_ok),
+                [AlertKind::NoOutbound, AlertKind::PeersOk],
+            ),
+            (
+                "concentrated",
+                seen(sample.map(crowded)),
+                (t.concentrated, t.concentrated),
+                [AlertKind::Concentrated, AlertKind::Spread],
+            ),
+        ];
+        for (rule, seen, limits, kinds) in rules {
+            let opened = self.flip(&format!("{rule}/{id}"), seen, now.elapsed, limits);
+            let (Some(opened), Some(s)) = (opened, sample) else {
+                continue;
+            };
+            let (outbound, top, inbound) = (s.outbound, s.out_top_group, s.inbound);
+            let top = format!("{top} in its largest group");
+            let text = format!("{id}: {outbound} outbound peers ({top}), {inbound} inbound");
+            out.push(alert(now.wall, kinds[usize::from(!opened)], node, text));
+        }
+    }
+
+    /// UNREACHABLE and REACHABLE, and each node's [`RuleState::reachable`], on `network`. A
+    /// node's quiet count holds its Running seconds without an inbound peer. UNREACHABLE needs
+    /// every Running node of the network quiet for `unreachable`; REACHABLE, one inbound peer
+    /// on any of them.
+    fn reach(&mut self, obs: &Observation, network: Network, now: Clock, out: &mut Vec<Alert>) {
+        let limit = self.thresholds.unreachable;
+        let ours = |n: &&NodeObs| n.network == network && !n.v2_peers;
+        let nodes: Vec<&NodeObs> = obs.nodes.iter().filter(ours).collect();
+        let (mut heard, mut silent) = (false, true);
+        for node in &nodes {
+            let running = node.phase == Phase::Running;
+            let inbound = sample(node, now.wall).map(|s| s.inbound > 0);
+            // Not Running ends the count; a sample it may not read holds it.
+            let quiet = (!running).then_some(false).or(inbound.map(|i| !i));
+            let secs = self.held(format!("quiet/{}", node.id), quiet, now.elapsed);
+            let quiet = secs.is_some_and(|secs| secs >= limit);
+            heard |= running && inbound == Some(true);
+            silent &= !running || quiet;
+            if (running && inbound == Some(true)) || quiet {
+                self.state.reachable.insert(node.id.clone(), !quiet);
+            }
+        }
+        for node in nodes {
+            let key = format!("unreachable/{}", node.id);
+            let (kind, text) = match self.state.open.contains(&key) {
+                true if heard => (AlertKind::Reachable, "have an inbound peer".to_owned()),
+                false if silent && node.phase == Phase::Running => (
+                    AlertKind::Unreachable,
+                    format!("had no inbound peer in {}", dur(limit)),
+                ),
+                _ => continue,
+            };
+            if !self.state.open.remove(&key) {
+                self.state.open.insert(key);
+            }
+            let text = format!("{}: Zeal's Running nodes on {network} {text}", node.id);
+            out.push(alert(now.wall, kind, node, text));
+        }
+    }
+
+    /// DISK LOW and DISK OK, per volume read within [`VOLUME_FRESH`].
+    fn disk(&mut self, volumes: &[VolumeUsage], now: Clock, out: &mut Vec<Alert>) {
+        let t = self.thresholds;
+        for volume in volumes {
+            let (free, total) = (volume.free_bytes, volume.total_bytes);
+            let share = (total / 100).saturating_mul(t.disk_percent);
+            let low = share.max(t.disk_floor);
+            let fresh = unix(volume.measured_at).saturating_add(VOLUME_FRESH) >= now.wall;
+            let seen = fresh.then_some((free < low, free > low.saturating_add(low / 4)));
+            let critical = free < t.disk_critical;
+            let limits = (if critical { 0 } else { t.disk_for }, t.disk_for);
+            let key = format!("disk:{}", volume.label.replace(['/', ','], "|"));
+            let Some(opened) = self.flip(&key, seen, now.elapsed, limits) else {
+                continue;
+            };
+            let names: Vec<&str> = volume.nodes.iter().map(NodeId::as_str).collect();
+            let (names, free, total) = (names.join(", "), bytes(free), bytes(total));
+            let critical = [", critical", ""][usize::from(!(critical && opened))];
+            let kind = [AlertKind::DiskLow, AlertKind::DiskOk][usize::from(!opened)];
+            let text = format!("{names}: {free} free of {total}{critical}");
+            out.push(zeal_alert(now.wall, kind, text, None));
+        }
+    }
+
+    /// VERIFY FAILED, once per rejected release.
+    fn verify(&mut self, releases: &[ReleaseInfo], wall: u64, out: &mut Vec<Alert>) {
+        for release in releases {
+            let ReleaseState::Rejected { why } = &release.state else {
+                continue;
+            };
+            let (kind, tag) = (wire(&release.kind), tag(&release.tag));
+            let key = format!("verify_failed:{kind}:{tag}");
+            if self.state.once.insert(key, 1).is_none() {
+                let text = format!("{kind} {tag}: Zeal will not run it");
+                out.push(zeal_alert(wall, AlertKind::VerifyFailed, text, Some(why)));
+            }
+        }
+    }
+
+    /// ZEAL ERROR: a task restarted after a panic, the Recorder's writes failed for
+    /// `recorder_failing`, or the webhook's for `webhook_failing`; at most once per
+    /// `zeal_error_every` per kind.
+    fn zeal(&mut self, zeal: ZealObs, now: Clock, out: &mut Vec<Alert>) {
+        let (t, n) = (self.thresholds, zeal.restarts);
+        let rose = n > self.state.restarts;
+        self.state.restarts = n;
+        let restarted = format!("a task restarted after a panic ({n} since Zeal started)");
+        let mut errors = vec![("restart", rose.then_some(restarted))];
+        for (kind, failing, limit) in [
+            ("recorder", zeal.recorder_failing, t.recorder_failing),
+            ("webhook", zeal.webhook_failing, t.webhook_failing),
+        ] {
+            let secs = self.held(format!("zeal_error:{kind}"), Some(failing), now.elapsed);
+            let failed = secs.filter(|&secs| secs >= limit).map(dur);
+            errors.push((kind, failed.map(|secs| format!("failing for {secs}"))));
+        }
+        for (kind, text) in errors {
+            let key = format!("zeal_error:{kind}");
+            let last = self.state.once.get(&key).copied();
+            let due = last.is_none_or(|last| now.wall.saturating_sub(last) >= t.zeal_error_every);
+            let Some(text) = text.filter(|_| due) else {
+                continue;
+            };
+            self.state.once.insert(key, now.wall);
+            let text = format!("{kind}: {text}");
+            out.push(zeal_alert(now.wall, AlertKind::ZealError, text, None));
+        }
+    }
+
+    /// How long `holds` has held for `key`, in monotonic seconds: from 0 at the first step it
+    /// holds, ended at one where it does not, and standing still while it is unknown (`None`).
+    fn held(&mut self, key: String, holds: Option<bool>, elapsed: u64) -> Option<u64> {
+        let held = &mut self.state.held;
+        match holds {
+            Some(true) => {
+                let add = |secs: &mut u64| *secs = secs.saturating_add(elapsed);
+                Some(*held.entry(key).and_modify(add).or_insert(0))
+            }
+            Some(false) => {
+                held.remove(&key);
+                None
+            }
+            None => held.get(&key).copied(),
+        }
+    }
+
+    /// Opens or closes `key` once what disagrees with its state, the first of `seen` while it
+    /// is closed or the second while open, has held `limits.0` or `limits.1`; `None` in `seen`
+    /// is unknown. Whether it opened (`Some(true)`) or closed, if it did either.
+    fn flip(
+        &mut self,
+        key: &str,
+        seen: Option<(bool, bool)>,
+        elapsed: u64,
+        limits: (u64, u64),
+    ) -> Option<bool> {
+        let open = self.state.open.contains(key);
+        let disagree = seen.map(|(raise, clear)| if open { clear } else { raise });
+        let limit = if open { limits.1 } else { limits.0 };
+        let secs = self.held(key.to_owned(), disagree, elapsed);
+        if disagree != Some(true) || secs.is_none_or(|secs| secs < limit) {
+            return None;
+        }
+        self.state.held.remove(key);
+        if !self.state.open.remove(key) {
+            self.state.open.insert(key.to_owned());
+        }
+        Some(!open)
+    }
 }
 
 /// Counts one more evaluation of `key`'s streak while it `holds`, or ends it; its length.
@@ -425,6 +694,10 @@ fn streak(streaks: &mut BTreeMap<String, u32>, key: &str, holds: bool) -> u32 {
 
 /// The most bytes of free text an alert's `detail` carries.
 const MAX_DETAIL: usize = 1_000;
+/// How old a volume's reading may be for DISK LOW; the reader reads them every minute.
+const VOLUME_FRESH: u64 = 5 * 60;
+/// How old a PeerWatch sample may be for the peer-set rules; PeerWatch polls every minute.
+const SAMPLE_FRESH: u64 = 5 * 60;
 
 /// An alert about `node`; `text` follows the kind's label.
 fn alert(at: u64, kind: AlertKind, node: &NodeObs, text: String) -> Alert {
@@ -445,6 +718,23 @@ fn network_alert(at: u64, kind: AlertKind, network: Network, text: String) -> Al
         text: format!("{label} {text}"),
         detail: None,
     }
+}
+
+/// An alert about Zeal or a volume, with what the system said in `detail`.
+fn zeal_alert(at: u64, kind: AlertKind, text: String, detail: Option<&str>) -> Alert {
+    Alert {
+        network: None,
+        detail: detail.map(|d| d[..d.floor_char_boundary(MAX_DETAIL)].to_owned()),
+        ..network_alert(at, kind, Network::Mainnet, text)
+    }
+}
+
+/// `node`'s PeerWatch sample, if the peer-set rules may read it: of its current run, not stale,
+/// and taken within [`SAMPLE_FRESH`]. A sample they may not read never counts as 0 peers.
+fn sample(node: &NodeObs, wall: u64) -> Option<&PeerSample> {
+    let fresh = |s: &&PeerSample| unix(s.at).saturating_add(SAMPLE_FRESH) >= wall;
+    let ours = |s: &&PeerSample| s.run == node.run && !s.stale;
+    node.peers.as_ref().filter(ours).filter(fresh)
 }
 
 /// The highest tip of `network`'s nodes that should run and answered within [`STALE_AFTER`].
@@ -516,6 +806,13 @@ fn hex(hash: &str) -> &str {
     if hex { hash } else { "?" }
 }
 
+/// A release tag if it looks like one (letters, digits and `._+-`, at most 64 bytes), else "?".
+fn tag(tag: &str) -> &str {
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"._+-".contains(&b);
+    let tagged = !tag.is_empty() && tag.len() <= 64 && tag.bytes().all(ok);
+    if tagged { tag } else { "?" }
+}
+
 /// A hash's first 8 hex digits.
 fn short(hash: &str) -> &str {
     let hash = hex(hash);
@@ -574,7 +871,7 @@ fn thousands(value: impl Into<u64>) -> String {
 mod tests {
     use std::time::Duration;
 
-    use launcher_types::EosInfo;
+    use launcher_types::{EosInfo, NodeKind};
 
     use super::*;
 
@@ -622,6 +919,8 @@ mod tests {
             rpc_problem: None,
             last_exit: None,
             stop_requested: false,
+            peers: None,
+            v2_peers: false,
         }
     }
 
@@ -636,8 +935,38 @@ mod tests {
     fn look(nodes: Vec<NodeObs>) -> Observation {
         Observation {
             nodes,
-            splits: Vec::new(),
+            ..Observation::default()
         }
+    }
+
+    /// PeerWatch's sample of run 1 taken at `wall`: `inbound` and `outbound` peers, `top` of
+    /// the outbound ones in one group.
+    fn peers(inbound: u16, outbound: u16, top: u16, wall: u64) -> PeerSample {
+        PeerSample {
+            serial: 1,
+            run: 1,
+            at: at(wall),
+            inbound,
+            outbound,
+            out_top_group: top,
+            churn: [0; 4],
+            stale: false,
+            counts: Default::default(),
+        }
+    }
+
+    /// `name` Running on `network` with `peers`, at height 0 so no other rule fires.
+    fn peered(name: &str, network: Network, peers: PeerSample, wall: u64) -> NodeObs {
+        NodeObs {
+            network,
+            stats: Some(stats(0, 100, wall)),
+            peers: Some(peers),
+            ..node(name, Phase::Running)
+        }
+    }
+
+    fn texts(alerts: Vec<Alert>) -> Vec<String> {
+        alerts.into_iter().map(|alert| alert.text).collect()
     }
 
     fn exit(class: ExitClass, requested: bool, secs: u64, detail: &str) -> ExitInfo {
@@ -1010,6 +1339,7 @@ mod tests {
                     .iter()
                     .map(|s| (Network::Mainnet, s.clone()))
                     .collect(),
+                ..Observation::default()
             }
         };
         let forked = Split {
@@ -1091,6 +1421,7 @@ mod tests {
                 },
             ],
             splits: vec![(Network::Mainnet, split(&["alpha"], &["bravo"]))],
+            ..Observation::default()
         };
         let raised = kinds(&fake.run(HOUR, herd));
         for kind in [
@@ -1150,6 +1481,7 @@ mod tests {
                     ..split(&["alpha"], &["bravo"])
                 },
             )],
+            ..Observation::default()
         };
         let alerts = fake.run(HOUR, herd);
         let raised = kinds(&alerts);
@@ -1163,6 +1495,303 @@ mod tests {
         assert!(alerts.iter().any(|a| a.detail.as_deref() == Some(EXIT)));
     }
 
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn disk_low_waits_5_minutes_unless_critical_and_clears_above_1_25_times() {
+        let mut fake = Fake::new();
+        // 2,000 GiB: low under 100 GiB (5 %), and DISK OK over 125 GiB.
+        let volume = |free: u64, measured: u64| {
+            move |wall: u64| Observation {
+                volumes: vec![VolumeUsage {
+                    label: "/mnt/zcash".into(),
+                    total_bytes: 2_000 * GIB,
+                    free_bytes: free * GIB,
+                    nodes: vec![id("alpha"), id("bravo")],
+                    measured_at: at(wall - measured),
+                }],
+                ..Observation::default()
+            }
+        };
+        assert_eq!(fake.step(0, volume(99, 0)), []);
+        assert_eq!(fake.run(4 * MIN + 30, volume(99, 0)), []);
+        assert_eq!(
+            texts(fake.step(30, volume(99, 0))),
+            ["DISK LOW alpha, bravo: 106 GB free of 2,147 GB"]
+        );
+        let open = BTreeSet::from(["disk:|mnt|zcash".to_owned()]);
+        assert_eq!(fake.rules.state.open, open);
+        // 1.25 times the threshold is not above it, however long.
+        assert_eq!(fake.run(HOUR, volume(125, 0)), []);
+        assert_eq!(fake.step(30, volume(126, 0)), []);
+        assert_eq!(fake.run(4 * MIN + 30, volume(126, 0)), []);
+        // A reading over 5 minutes old counts for nothing.
+        assert_eq!(fake.run(HOUR, volume(126, 6 * MIN)), []);
+        assert_eq!(kinds(&fake.step(30, volume(126, 0))), [AlertKind::DiskOk]);
+        // Under 10 GiB is critical: at once.
+        assert_eq!(
+            texts(fake.step(30, volume(9, 0))),
+            ["DISK LOW alpha, bravo: 9 GB free of 2,147 GB, critical"]
+        );
+        // A 500 GiB volume is low under 50 GiB, not under 5 % of it.
+        let mut fake = Fake::new();
+        let small = |free: u64| {
+            move |wall: u64| Observation {
+                volumes: vec![VolumeUsage {
+                    total_bytes: 500 * GIB,
+                    ..volume(free, 0)(wall).volumes.remove(0)
+                }],
+                ..Observation::default()
+            }
+        };
+        assert_eq!(kinds(&fake.run(6 * MIN, small(49))), [AlertKind::DiskLow]);
+    }
+
+    #[test]
+    fn verify_failed_fires_once_per_rejected_tag() {
+        let mut fake = Fake::new();
+        let release = |tag: &str, state| ReleaseInfo {
+            kind: NodeKind::Zebrad,
+            tag: tag.into(),
+            published_at: 0,
+            in_window: true,
+            state,
+        };
+        let rejected = |tag: &str| {
+            let why = "SENTINEL: no signature".into();
+            release(tag, ReleaseState::Rejected { why })
+        };
+        let list = |releases: Vec<ReleaseInfo>| {
+            move |_| Observation {
+                releases: releases.clone(),
+                ..Observation::default()
+            }
+        };
+        let listed = release("v7.2.0", ReleaseState::Listed);
+        let alerts = fake.step(30, list(vec![rejected("v7.3.0"), listed]));
+        let sent: Vec<_> = (alerts.iter())
+            .map(|a| (a.text.as_str(), a.detail.as_deref(), a.network))
+            .collect();
+        assert_eq!(
+            sent,
+            [(
+                "VERIFY FAILED zebrad v7.3.0: Zeal will not run it",
+                Some("SENTINEL: no signature"),
+                None
+            )]
+        );
+        assert_eq!(fake.run(HOUR, list(vec![rejected("v7.3.0")])), []);
+        let both = list(vec![rejected("v7.3.0"), rejected("v7.4.0")]);
+        assert_eq!(kinds(&fake.step(30, both)), [AlertKind::VerifyFailed]);
+        assert_eq!(
+            texts(fake.step(30, list(vec![rejected("v8/../x")]))),
+            ["VERIFY FAILED zebrad ?: Zeal will not run it"]
+        );
+    }
+
+    #[test]
+    fn zeal_error_fires_at_most_once_an_hour_per_kind() {
+        let mut fake = Fake::new();
+        let zeal = |restarts, failing| {
+            move |_| Observation {
+                zeal: ZealObs {
+                    restarts,
+                    recorder_failing: failing,
+                    webhook_failing: failing,
+                },
+                ..Observation::default()
+            }
+        };
+        assert_eq!(fake.step(0, zeal(0, true)), []);
+        assert_eq!(fake.run(4 * MIN + 30, zeal(0, true)), []);
+        assert_eq!(
+            texts(fake.step(30, zeal(0, true))),
+            ["ZEAL ERROR recorder: failing for 5m"]
+        );
+        assert_eq!(
+            texts(fake.step(30, zeal(1, true))),
+            ["ZEAL ERROR restart: a task restarted after a panic (1 since Zeal started)"]
+        );
+        assert_eq!(fake.rules.state.restarts, 1);
+        // Another restart within the hour raises nothing; the webhook's hour does.
+        assert_eq!(fake.run(54 * MIN, zeal(2, true)), []);
+        assert_eq!(
+            texts(fake.step(30, zeal(2, true))),
+            ["ZEAL ERROR webhook: failing for 1h00m"]
+        );
+        // An hour after its first, the Recorder's again; then a restart.
+        assert_eq!(
+            texts(fake.run(5 * MIN, zeal(2, true))),
+            ["ZEAL ERROR recorder: failing for 1h05m"]
+        );
+        assert_eq!(
+            kinds(&fake.step(30, zeal(3, false))),
+            [AlertKind::ZealError]
+        );
+        assert_eq!(fake.run(2 * HOUR, zeal(3, false)), []);
+    }
+
+    #[test]
+    fn no_outbound_fires_at_10_minutes_and_a_stale_sample_does_not_count() {
+        let mut fake = Fake::new();
+        let alpha = |outbound, stale: bool| {
+            move |wall| {
+                let peers = PeerSample {
+                    stale,
+                    ..peers(3, outbound, outbound, wall)
+                };
+                look(vec![peered("alpha", Network::Mainnet, peers, wall)])
+            }
+        };
+        // 5 minutes with none, an hour of stale samples, then 4 min 59 s with none.
+        assert_eq!(fake.step(0, alpha(0, false)), []);
+        assert_eq!(fake.run(5 * MIN, alpha(0, false)), []);
+        assert_eq!(fake.run(HOUR, alpha(0, true)), []);
+        assert_eq!(fake.run(4 * MIN + 30, alpha(0, false)), []);
+        assert_eq!(fake.step(29, alpha(0, false)), []);
+        assert_eq!(
+            texts(fake.step(1, alpha(0, false))),
+            ["NO OUTBOUND alpha: 0 outbound peers (0 in its largest group), 3 inbound"]
+        );
+        // PEERS OK after 5 minutes with one.
+        assert_eq!(fake.run(5 * MIN, alpha(1, false)), []);
+        assert_eq!(
+            texts(fake.step(30, alpha(1, false))),
+            ["PEERS OK alpha: 1 outbound peers (1 in its largest group), 3 inbound"]
+        );
+        // Starting, or Running with a sample of its last run, is not Running with none.
+        let restarted = |phase: Phase, run, sampled| {
+            move |wall| {
+                let peers = PeerSample {
+                    run: sampled,
+                    ..peers(3, 0, 0, wall)
+                };
+                look(vec![NodeObs {
+                    phase: phase.clone(),
+                    run,
+                    ..peered("alpha", Network::Mainnet, peers, wall)
+                }])
+            }
+        };
+        assert_eq!(fake.run(HOUR, restarted(Phase::Starting, 2, 2)), []);
+        assert_eq!(fake.run(HOUR, restarted(Phase::Running, 3, 2)), []);
+    }
+
+    #[test]
+    fn concentrated_fires_on_mainnet_only() {
+        let mut fake = Fake::new();
+        let herd = |outbound, top| {
+            move |wall| {
+                look(vec![
+                    peered(
+                        "alpha",
+                        Network::Mainnet,
+                        peers(1, outbound, top, wall),
+                        wall,
+                    ),
+                    peered(
+                        "bravo",
+                        Network::Testnet,
+                        peers(1, outbound, top, wall),
+                        wall,
+                    ),
+                ])
+            }
+        };
+        assert_eq!(fake.step(0, herd(9, 5)), []);
+        assert_eq!(fake.run(29 * MIN + 30, herd(9, 5)), []);
+        assert_eq!(
+            texts(fake.step(30, herd(9, 5))),
+            ["CONCENTRATED alpha: 9 outbound peers (5 in its largest group), 1 inbound"]
+        );
+        // 4 of 9 is under half: SPREAD after 30 minutes.
+        assert_eq!(fake.run(30 * MIN, herd(9, 4)), []);
+        assert_eq!(kinds(&fake.step(30, herd(9, 4))), [AlertKind::Spread]);
+        // Under 8 outbound peers is never crowded.
+        assert_eq!(fake.run(2 * HOUR, herd(7, 7)), []);
+    }
+
+    #[test]
+    fn unreachable_needs_every_running_sibling_quiet_for_6_hours() {
+        let mut fake = Fake::new();
+        let node = |name: &str, network, inbound, wall| {
+            peered(name, network, peers(inbound, 5, 1, wall), wall)
+        };
+        // alpha runs for 3 h with charlie on Testnet, which has inbound peers; then bravo joins.
+        let herd = |bravo: Option<u16>| {
+            move |wall| {
+                let mut nodes = vec![
+                    node("alpha", Network::Mainnet, 0, wall),
+                    node("charlie", Network::Testnet, 2, wall),
+                ];
+                nodes.extend(bravo.map(|inbound| node("bravo", Network::Mainnet, inbound, wall)));
+                look(nodes)
+            }
+        };
+        let reachable = |fake: &Fake| serde_json::to_value(&fake.rules.state.reachable).unwrap();
+        assert_eq!(fake.step(0, herd(None)), []);
+        assert_eq!(fake.run(3 * HOUR, herd(None)), []);
+        assert_eq!(reachable(&fake), serde_json::json!({"charlie": true}));
+        // alpha has been quiet 6 h, bravo 3 h.
+        assert_eq!(fake.run(3 * HOUR, herd(Some(0))), []);
+        assert_eq!(
+            reachable(&fake),
+            serde_json::json!({"alpha": false, "charlie": true})
+        );
+        assert_eq!(fake.run(3 * HOUR, herd(Some(0))), []);
+        assert_eq!(
+            texts(fake.step(30, herd(Some(0)))),
+            [
+                "UNREACHABLE alpha: Zeal's Running nodes on Mainnet had no inbound peer in 6h00m",
+                "UNREACHABLE bravo: Zeal's Running nodes on Mainnet had no inbound peer in 6h00m"
+            ]
+        );
+        // One inbound peer on bravo clears both; alpha itself still has none.
+        assert_eq!(
+            texts(fake.step(30, herd(Some(1)))),
+            [
+                "REACHABLE alpha: Zeal's Running nodes on Mainnet have an inbound peer",
+                "REACHABLE bravo: Zeal's Running nodes on Mainnet have an inbound peer"
+            ]
+        );
+        assert_eq!(
+            reachable(&fake),
+            serde_json::json!({"alpha": false, "bravo": true, "charlie": true})
+        );
+        // bravo keeps its inbound peers: alpha stays unreachable, with no alert. Once bravo
+        // stops, alpha is the network's only Running node, quiet for 6 h.
+        assert_eq!(fake.run(10 * HOUR, herd(Some(1))), []);
+        let stopped = |wall| {
+            let mut herd = herd(Some(1))(wall);
+            herd.nodes[2].phase = Phase::Stopped;
+            herd
+        };
+        assert_eq!(kinds(&fake.step(30, stopped)), [AlertKind::Unreachable]);
+        // Saved, the peer rules keep node ids and flags only.
+        let saved = serde_json::to_string(&fake.rules.state).unwrap();
+        assert!(
+            !saved.contains("192.") && saved.contains("unreachable/alpha"),
+            "{saved}"
+        );
+    }
+
+    #[test]
+    fn a_node_with_p2p_v2_connections_is_skipped() {
+        let mut fake = Fake::new();
+        let herd = |wall| {
+            let v2 = |name, peers| NodeObs {
+                v2_peers: true,
+                ..peered(name, Network::Mainnet, peers, wall)
+            };
+            look(vec![
+                v2("alpha", peers(0, 0, 0, wall)),
+                v2("bravo", peers(0, 12, 12, wall)),
+            ])
+        };
+        assert_eq!(fake.run(7 * HOUR, herd), []);
+        assert!(fake.rules.state.reachable.is_empty());
+    }
+
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
     struct SplitMix64(u64);
 
@@ -1174,11 +1803,26 @@ mod tests {
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             (z ^ (z >> 31)) % n
         }
+
+        /// One of `from`.
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            let len = u64::try_from(from.len()).expect("a short slice");
+            from[usize::try_from(self.below(len)).expect("below a slice's length")]
+        }
     }
 
     #[test]
     fn random_sequences_alternate_and_sync_once() {
         const NAMES: [&str; 3] = ["alpha", "bravo", "charlie"];
+        // Each raise, and the clear that follows it.
+        const PAIRS: [[AlertKind; 2]; 6] = [
+            [AlertKind::ChainSplit, AlertKind::SplitResolved],
+            [AlertKind::Stalled, AlertKind::Recovered],
+            [AlertKind::DiskLow, AlertKind::DiskOk],
+            [AlertKind::NoOutbound, AlertKind::PeersOk],
+            [AlertKind::Concentrated, AlertKind::Spread],
+            [AlertKind::Unreachable, AlertKind::Reachable],
+        ];
         let mut rng = SplitMix64(0x5EED_A1E7);
         let pool = [
             split(&["alpha"], &["bravo"]),
@@ -1188,9 +1832,14 @@ mod tests {
             chain_stall_mainnet: 300,
             stall: 300,
             stall_starting: 600,
+            disk_for: 150,
+            no_outbound: 300,
+            peers_ok: 150,
+            concentrated: 300,
+            unreachable: 900,
             ..Thresholds::default()
         };
-        let (mut raised, mut cleared, mut synced) = (0, 0, 0);
+        let (mut counts, mut synced) = ([[0u32; 2]; PAIRS.len()], 0);
         for _ in 0..40 {
             let mut rules = Rules {
                 thresholds,
@@ -1198,8 +1847,12 @@ mod tests {
             };
             let (mut heights, mut runs, mut wall) = ([0u64; 3], [1u64; 3], T0);
             let mut phases = [Phase::Starting, Phase::Running, Phase::Running];
-            // The last raise or clear of each key: the split's nodes, or a node's id.
-            let mut last: BTreeMap<Vec<String>, AlertKind> = BTreeMap::new();
+            // Each node's inbound and outbound peers, the outbound ones in one group or not,
+            // and its P2P v2 connections; the volume's free GiB.
+            let (mut sets, mut v2, mut free) = ([(0u16, 0u16, false); 3], [false; 3], 100);
+            // The last alert of each pair and key, a raise or a clear: the split's nodes, the
+            // volume's, or a node's id.
+            let mut last: BTreeMap<(usize, Vec<String>), bool> = BTreeMap::new();
             let mut synced_nodes = BTreeSet::new();
             for _ in 0..300 {
                 let elapsed = rng.below(90);
@@ -1209,8 +1862,16 @@ mod tests {
                     } else {
                         0
                     };
+                if rng.below(10) == 0 {
+                    free = rng.pick(&[5, 40, 55, 100]);
+                }
                 let mut nodes = Vec::new();
                 for (index, name) in NAMES.into_iter().enumerate() {
+                    if rng.below(10) == 0 {
+                        let set = (rng.pick(&[0, 0, 2]), rng.pick(&[0, 3, 8, 12]));
+                        sets[index] = (set.0, set.1, rng.below(2) == 0);
+                    }
+                    v2[index] ^= rng.below(40) == 0;
                     heights[index] += rng.below(3) * rng.below(2);
                     if rng.below(8) == 0 {
                         runs[index] += 1;
@@ -1235,10 +1896,19 @@ mod tests {
                         ready,
                         ..stats(heights[index], top, answered)
                     });
+                    let (inbound, outbound, crowded) = sets[index];
+                    let top = if crowded { outbound } else { outbound.min(1) };
+                    let peers = (rng.below(12) != 0).then(|| PeerSample {
+                        run: runs[index],
+                        stale: rng.below(12) == 0,
+                        ..peers(inbound, outbound, top, answered)
+                    });
                     let phase = phases[index].clone();
                     nodes.push(NodeObs {
                         stats,
                         run: runs[index],
+                        peers,
+                        v2_peers: v2[index],
                         ..node(name, phase)
                     });
                 }
@@ -1246,7 +1916,19 @@ mod tests {
                 let splits = splits
                     .map(|split| (Network::Mainnet, split.clone()))
                     .collect();
-                let obs = Observation { nodes, splits };
+                let volumes = vec![VolumeUsage {
+                    label: "/".into(),
+                    total_bytes: 1_000 * GIB,
+                    free_bytes: free * GIB,
+                    nodes: vec![id("alpha")],
+                    measured_at: at(wall),
+                }];
+                let obs = Observation {
+                    nodes,
+                    splits,
+                    volumes,
+                    ..Observation::default()
+                };
                 let clock = Clock { elapsed, wall };
                 // Zeal restarting from the saved state raises nothing the running rules do not.
                 let restored = (rng.below(10) == 0).then(|| {
@@ -1263,45 +1945,34 @@ mod tests {
                     }
                 }
                 for alert in alerts {
+                    if alert.kind == AlertKind::Synced {
+                        assert!(synced_nodes.insert(alert.node.clone()), "{alert:?}");
+                        synced += 1;
+                        continue;
+                    }
+                    let side = |(pair, kinds): (usize, &[AlertKind; 2])| {
+                        Some((pair, kinds.iter().position(|kind| *kind == alert.kind)?))
+                    };
+                    let Some((pair, side)) = PAIRS.iter().enumerate().find_map(side) else {
+                        continue;
+                    };
                     let names = NAMES.into_iter().filter(|name| alert.text.contains(name));
                     let names = names.map(String::from).collect();
-                    let node = || vec![alert.node.as_ref().unwrap().to_string()];
-                    let (key, raise) = match alert.kind {
-                        AlertKind::ChainSplit => (names, true),
-                        AlertKind::SplitResolved => (names, false),
-                        AlertKind::Stalled => (node(), true),
-                        AlertKind::Recovered => (node(), false),
-                        AlertKind::Synced => {
-                            assert!(synced_nodes.insert(alert.node.clone()), "{alert:?}");
-                            synced += 1;
-                            continue;
-                        }
-                        _ => continue,
-                    };
-                    let before = last.insert(key, alert.kind);
-                    match raise {
-                        true => {
-                            raised += 1;
-                            assert!(
-                                !matches!(before, Some(AlertKind::ChainSplit | AlertKind::Stalled)),
-                                "{alert:?}"
-                            );
-                        }
-                        false => {
-                            cleared += 1;
-                            assert!(
-                                matches!(before, Some(AlertKind::ChainSplit | AlertKind::Stalled)),
-                                "{alert:?}"
-                            );
-                        }
-                    }
+                    let key = alert
+                        .node
+                        .as_ref()
+                        .map_or(names, |node| vec![node.to_string()]);
+                    counts[pair][side] += 1;
+                    let (raise, before) = (side == 0, last.insert((pair, key), side == 0));
+                    // A raise follows nothing or a clear, and a clear follows a raise.
+                    assert_eq!(before.unwrap_or(false), !raise, "{alert:?}");
                 }
             }
         }
         // The sequences reach every rule they check.
-        assert!(
-            raised > 50 && cleared > 50 && synced > 20,
-            "{raised} {cleared} {synced}"
-        );
+        for (pair, [raised, cleared]) in PAIRS.iter().zip(counts) {
+            assert!(raised >= 3 && cleared >= 3, "{pair:?}: {raised} {cleared}");
+        }
+        assert!(synced > 20, "{synced}");
     }
 }

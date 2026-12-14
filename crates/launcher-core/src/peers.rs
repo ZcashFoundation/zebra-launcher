@@ -81,6 +81,9 @@ pub struct PeerSample {
     pub inbound: u16,
     /// The list's outbound peers.
     pub outbound: u16,
+    /// The list's outbound peers in their largest group, an IPv4 /16 or an IPv6 /32, for the
+    /// CONCENTRATED alert (docs/ALERTS.md).
+    pub out_top_group: u16,
     /// This run's peers that joined, in a list and not in the one before, and that left, in a
     /// list and not in the next: `[joined in, joined out, left in, left out]`, as
     /// [`launcher_types::history::Row::churn`] stores them. The run's first list, and the first
@@ -509,6 +512,8 @@ struct RunPeers {
     failures: u32,
     /// When the last good list came, with its inbound and outbound sizes.
     last: Option<(SystemTime, u16, u16)>,
+    /// [`PeerSample::out_top_group`].
+    out_top_group: u16,
     churn: [u32; 4],
     /// The last good list's entries left out for an unusable address, and whether the node
     /// listed more than the 1,000 kept.
@@ -561,6 +566,7 @@ impl RunPeers {
         let size = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         self.last = Some((at, size(inbound), size(outbound)));
         self.counts = report::tally(&list, self.network).0;
+        self.out_top_group = report::out_top_group(&list, self.network);
         self.list = Some(list);
         self.failures = 0;
         self.problem = None;
@@ -643,6 +649,7 @@ impl RunPeers {
             at,
             inbound,
             outbound,
+            out_top_group: self.out_top_group,
             churn: self.churn,
             stale: self.failures >= STALE_AFTER,
             counts: self.counts.clone(),
@@ -869,6 +876,9 @@ mod tests {
             items,
             truncated: true,
         }))));
+        // The sample, which the alert rules read, holds counts only.
+        let sample = actor.nodes[&node].2.sample().expect("a good list");
+        assert!(!format!("{sample:?}").contains("198.51."), "{sample:?}");
         actor.take(polled(Some(Err(RpcProblemKind::Timeout))));
         let kept = |actor: &Actor| {
             let peers = &actor.nodes[&node].2;

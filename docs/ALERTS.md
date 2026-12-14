@@ -1,9 +1,9 @@
 # Alerts
 
 Zeal raises alerts about the nodes it runs and their chains: a chain split, a stall, a first
-sync, an end of support, a node it gave up on. This page says when each is raised and what it
-says. The rules are `crates/launcher-core/src/alerts/rules.rs`; the alert type is
-`launcher_types::alerts::Alert`.
+sync, an end of support, a node it gave up on; about their disks and peers; and about itself.
+This page says when each is raised and what it says. The rules are
+`crates/launcher-core/src/alerts/rules.rs`; the alert type is `launcher_types::alerts::Alert`.
 
 So far only the rules are built. The task that runs them every 30 s, keeps their state in
 `alerts.json`, and sends alerts to the webhook, `events.jsonl` and the desktop's alert list
@@ -15,7 +15,7 @@ comes later in M5 (`work/DESIGN-M3-M6.md` §4.4).
 |---|---|
 | `at` | When it was raised, in Unix seconds |
 | `kind` | `chain_split`, `stalled`, `gave_up`, … (the tables below) |
-| `network`, `node` | What it is about; `node` is absent for an alert about a network |
+| `network`, `node` | What it is about; `node` is absent for an alert about a network, and both for one about a volume, a release or Zeal |
 | `text` | One line, starting with the kind in capitals: `GAVE UP zebrad-mainnet: port_in_use after 0 automatic restarts` |
 | `detail` | What the node or the system said, free text, at most 1,000 bytes; often absent |
 
@@ -44,15 +44,56 @@ of its nodes that should run (Starting, Running or Backoff) and answered within 
 | RETIRED | The node halted at its end of support, or the network's top passed that height | Once per run |
 | GAVE UP | Zeal stopped restarting the node, for any reason but an end-of-support halt, and the user did not ask it to stop. The detail is the exit's | Once per failure: the next failed start raises it again |
 
-Alert kinds for disk space, verification, Zeal's own errors, peer sets, follow mode and the
-daily digest exist in the type and get their rules later in M5.
+### Disk, releases and Zeal
+
+These rules read the volumes that hold the nodes' data folders, read every minute (a reading
+over 5 minutes old counts for nothing), the releases Zeal lists, and Zeal's own health. They
+are about no one network.
+
+| Alert | Raised when | Cleared, or how often |
+|---|---|---|
+| DISK LOW | A volume's free space has been under the larger of 50 GiB and 5 % of its size for 5 min, or is under 10 GiB: "critical", at once. The text names the nodes on it, its free bytes and its size | DISK OK once it has been over 1.25 times that threshold for 5 min |
+| VERIFY FAILED | A release failed verification, so Zeal will not run it. The text gives its kind and tag (`?` for a tag that is not one), the detail the reason | Once per release |
+| ZEAL ERROR | One of Zeal's tasks restarted after a panic (`restart`), the Recorder's history writes have failed for 5 min (`recorder`), or the webhook's deliveries for 1 h (`webhook`) | At most once an hour per kind: a failure that goes on raises it again each hour, and the restarts in between raise nothing |
+
+### Peer sets
+
+These rules read each node's PeerWatch sample ([PEERS.md](PEERS.md#alerts)): its inbound and
+outbound peers, and how many of the outbound ones are in their largest group (an IPv4 /16 or an
+IPv6 /32, an IPv4-mapped address counted as IPv4). A sample counts while it is of the node's
+current run, not stale (3 failed polls in a row) and at most 5 minutes old. One that does not
+count is never read as 0 peers: the counts stand still until the next one that does. A Zakura
+with P2P v2 connections, which its `getpeerinfo` leaves out (the Peers page says so), is left
+out of these rules, as a node and as a sibling.
+
+| Alert | Raised when | Cleared |
+|---|---|---|
+| NO OUTBOUND | A Running node (not Starting) has had no outbound peer for 10 min: it cannot sync | PEERS OK after 5 min with one or more |
+| CONCENTRATED | Mainnet only: a node with 8 outbound peers or more has had half of them or more in one group for 30 min | SPREAD after 30 min with fewer |
+| UNREACHABLE | A node has had no inbound peer in 6 h of Running, and so has every other Running node on its network | REACHABLE at the first inbound peer of any of them |
+
+Zebra and Zakura peers keep one connection per IP, inbound or outbound, so nodes on one
+machine share its peers: each may have few, and one can have no inbound peer because a sibling
+holds the slots. Only all of them together say that the machine is unreachable: NAT, a
+firewall, or a listen address on 127.0.0.1. Half the outbound peers in one /16 is abnormal on
+Mainnet, where a 2023 crawl found the largest /16 holding 6 of 122 nodes; no Testnet crawl
+exists to set a threshold from.
+
+Each node is also **reachable** or not, for the status document and the Peers page: reachable
+from its first inbound peer, not reachable once it has had none in 6 h of Running, and not
+known before either. A node whose sibling has inbound peers can be not reachable with no
+UNREACHABLE.
+
+Alert kinds for follow mode and the daily digest exist in the type and get their rules later in
+M5.
 
 ## Time
 
 Timers add up the **monotonic** time between evaluations, at most 2 minutes per evaluation.
 A laptop's suspend therefore never makes a node look stalled, and the timers start at 0 when
-Zeal starts. Only SYNC TIMEOUT and END OF SUPPORT read the wall clock: a sync's wall time
-counts the time Zeal or the computer was off, as consmon counts it.
+Zeal starts. Only SYNC TIMEOUT, END OF SUPPORT and the hour between two ZEAL ERRORs of one kind
+read the wall clock: a sync's wall time counts the time Zeal or the computer was off, as
+consmon counts it.
 
 ## Sync record
 
@@ -65,5 +106,7 @@ forgets the record and every other state about the node, so its next start is a 
 
 What the rules remember besides their timers is saved: the alerts raised and not cleared, the
 evaluations in a row a split has been seen or missed, the values the once-only alerts were
-raised for, and the sync records. A restart therefore sends nothing again: a split still open
+raised for, the releases VERIFY FAILED named, when each kind of ZEAL ERROR was last raised,
+whether each node is reachable, and the sync records. A volume is known by its label, a node by
+its id: no peer address is saved. A restart therefore sends nothing again: a split still open
 is not raised twice, and a stall still going is not cleared until the node rises.

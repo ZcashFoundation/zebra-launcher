@@ -3,4 +3,4 @@
 
 pub mod rules;
 
-pub use rules::{Clock, NodeObs, Observation, RuleState, Rules, SyncRecord, Thresholds};
+pub use rules::{Clock, NodeObs, Observation, RuleState, Rules, SyncRecord, Thresholds, ZealObs};

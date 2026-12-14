@@ -222,6 +222,7 @@ impl FakeNode {
             at: SystemTime::now(),
             inbound: 0,
             outbound: 0,
+            out_top_group: 0,
             churn,
             stale: false,
             counts: Default::default(),

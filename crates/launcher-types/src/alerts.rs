@@ -11,7 +11,7 @@ pub struct Alert {
     /// When it was raised, in Unix seconds.
     pub at: u64,
     pub kind: AlertKind,
-    /// The network it is about; `None` for one about Zeal itself.
+    /// The network it is about; `None` for one about Zeal itself, a volume or a release.
     #[serde(default)]
     pub network: Option<Network>,
     /// The node it is about; `None` for one about a network or Zeal.

@@ -129,6 +129,18 @@ groups' prefixes and each node's 5 most common agents; never an IP.
 - **Versions.** The Dashboard's peer version is the negotiated one for zebrad, and the one the
   peer advertised for Zakura.
 
+## Alerts
+
+Zeal's alert rules read PeerWatch's samples ([ALERTS.md](ALERTS.md#peer-sets)): NO OUTBOUND
+when a Running node has had no outbound peer for 10 minutes, CONCENTRATED when half or more of
+a Mainnet node's 8 or more outbound peers have been in one group for 30 minutes, and
+UNREACHABLE when a node and every other Running node on its network have had no inbound peer
+in 6 hours. For the second, each sample counts the outbound peers in their largest group, as
+Diversity groups them (an IPv4-mapped address as IPv4); like the rest of the sample, that count
+stays in memory. A sample from a run that ended, a stale one or one over 5 minutes old is not
+read as 0 peers, and a Zakura with P2P v2 connections is left out, since its list does not show
+them.
+
 ## What `verbose` exposes
 
 The full book is the node's peer history: past inbound peers' IPs and the ports they connected
