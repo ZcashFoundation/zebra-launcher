@@ -18,7 +18,7 @@ impl PeerAddr {
         usable(ip, port).map(Self)
     }
 
-    /// The raw address, for the connect call only.
+    /// The raw address, for the connect call and the crawl table's keys only.
     pub fn to_connect(self) -> SocketAddr {
         self.0
     }

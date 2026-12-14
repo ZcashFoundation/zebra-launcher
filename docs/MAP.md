@@ -2,7 +2,7 @@
 
 The Peers page's map places the own nodes' peers and address books, and, while Network crawling
 is on, reachable nodes and block origins, at 1° cells (about 110 km). This page covers where
-those places come from.
+those places come from, and what Network crawling does.
 
 ## GeoIP
 
@@ -54,3 +54,53 @@ only, never a peer's address:
 After an update, the download and the older table are deleted. At start, Zeal deletes any
 `.download-*` and `.build-*` file a quit or a crash left, and every table but the newest that
 opens. With Zeal stopped, deleting the folder is safe: the map then asks to download again.
+
+## Network crawling
+
+While the Network crawling setting is on (it is off by default), Zeal finds the reachable Zcash
+nodes and keeps a few long connections to them, to hear which node announces each new block
+first. The rules below live in [`p2p/crawl.rs`](../crates/launcher-core/src/p2p/crawl.rs). Only
+Mainnet is crawled and only IPv4 addresses are dialed; the own nodes' Testnet and IPv6 peers
+still show on the map from the nodes' own lists.
+
+**Where nodes come from.** The DNS seeders, the `addr` answers to Zeal's `getaddr`, and the own
+nodes' outbound peers, which count as reachable without a probe since an own node completed a
+handshake with them. The table holds at most 10,000 entries, one per IPv4 address. When it is
+full, a new entry replaces a dropped one, else the oldest untried or failed one, and never a
+reachable one. An answer adds only ([SECURITY.md](SECURITY.md#untrusted-input)):
+
+- dialable addresses ([`net.rs`](../crates/launcher-core/src/net.rs)) on port 8233 or 18233;
+- entries whose claimed last contact is at most 3 h old, as Zebra gossips;
+- at most 32 new entries per /16;
+- no IP that an own node is connected to, and not this computer's public IP, as the last 2
+  remotes named it in their `version`.
+
+**Politeness.**
+
+| Rule | Value |
+|---|---|
+| New connections | At most 1 a second, and at most 4 probes at a time |
+| One IP | One connection at a time, and none within 120 s of the last one's end: Zebra refuses a second inbound connection from an IP within 119 s |
+| Reprobes | A reachable node is probed again 6 h after its last handshake, and an open listener connection counts as one. A node stays reachable for 12 h |
+| Order | A due reprobe, then a `getaddr`, then a DNS seed, then the untried or failed entry with the newest claimed time |
+| Untried entries | At most 300 dials an hour to entries that never completed a handshake |
+| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A malformed frame, a passed byte budget or a refused handshake rests it 24 h at once |
+| `getaddr` | At most 2 an hour, each to the reachable node asked longest ago, and each node at most once a day |
+| Daily budget | 100 MB in and out from 00:00 UTC. Once it is spent, Zeal dials nothing and closes the listener until the next 00:00 UTC |
+
+**The listener.** It keeps k = min(8, ⌈N/8⌉, E) connections for N reachable nodes and E eligible
+/16s. A node is eligible when it is current (within 1,000 blocks of the own tip), Zeal probed it
+itself, no own node is connected to it, its last contact ended over 120 s ago and it is not
+resting; the sample takes at most one node per /16, picked uniformly at random. Each connection
+lasts a random 60 to 110 minutes, and its IP then rests 6 h from the sample. A connection to an
+IP that an own node connects to closes at once.
+
+**First sightings.** For each block hash, the crawler keeps the time of its first announcement,
+the place and implementation of the node that made it, the lead over the next connection that
+announced it, and how many connections announced it. A connection times at most 6 distinct
+hashes a minute, ignoring later ones while it stays open, and each hash once. At most 256 hashes
+are kept, each for 10 minutes, the oldest dropped first. 10 s after the first announcement, the
+sighting goes to the block origins with no IP.
+
+**Memory only.** The table, the sample and the sightings live in the crawler's memory, and their
+`Debug` prints counts, never an address. Turning crawling off drops them.

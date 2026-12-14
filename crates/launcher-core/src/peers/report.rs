@@ -227,7 +227,7 @@ fn rank(agent: &str) -> (usize, Reverse<Option<AgentVersion>>) {
 }
 
 /// The group of `ip`: the first address of its /16 for IPv4, of its /32 for IPv6.
-fn group(ip: IpAddr) -> IpAddr {
+pub(crate) fn group(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from_bits(v4.to_bits() & 0xFFFF_0000)),
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !(u128::MAX >> 32))),
@@ -236,7 +236,7 @@ fn group(ip: IpAddr) -> IpAddr {
 
 /// Which of [`PeerCounts::implementations`] a user agent counts toward, as zebrad's own
 /// connection metrics tell them apart.
-pub(super) fn implementation(agent: &str) -> usize {
+pub(crate) fn implementation(agent: &str) -> usize {
     let prefixes = ["/Zebra:", "/Zakura:", "/MagicBean:"];
     (prefixes.iter())
         .position(|prefix| agent.starts_with(prefix))

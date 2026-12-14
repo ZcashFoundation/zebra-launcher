@@ -48,7 +48,7 @@ use crate::{
 };
 
 mod book;
-mod report;
+pub(crate) mod report;
 
 use book::Book;
 
