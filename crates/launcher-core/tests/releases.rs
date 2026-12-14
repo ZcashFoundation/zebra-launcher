@@ -589,6 +589,45 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
     assert!(matches!(err, ReleaseError::Failed(_)), "{err:?}");
 }
 
+#[tokio::test]
+async fn cleanup_keeps_a_data_folder_chosen_inside_programs() {
+    let mut site = site(Archive::Good);
+    site.list = list(&[(TAG, 2), ("v1.0.0", 400)]);
+    let (addr, _) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let programs = Paths::under(root.path()).programs_dir().join("zakura");
+    // A node whose data folder is `programs/zakura` keeps its chain in `state`, and one whose
+    // data folder is below it is a folder there too. Neither is a release.
+    let chains = [
+        programs.join("state/v27/marker"),
+        programs.join("mychain/state/marker"),
+    ];
+    for marker in &chains {
+        std::fs::create_dir_all(marker.parent().expect("a file has a folder")).expect("mkdir");
+        std::fs::write(marker, b"chain").expect("write");
+    }
+    let record = Verified {
+        sha256: "00".repeat(32),
+        size: 1,
+        archive_sha256: "00".repeat(32),
+        commit: None,
+        bundle_digest: "00".repeat(32),
+        verified_at: 0,
+    };
+    let old = programs.join("v1.0.0");
+    std::fs::create_dir_all(&old).expect("mkdir");
+    let json = serde_json::to_vec(&record).expect("json");
+    std::fs::write(old.join("verified.json"), json).expect("write");
+    let handle = releases::spawn(config(root.path(), addr));
+    handle.set_in_use(InUse::new());
+
+    within(handle.refresh()).await;
+    for marker in &chains {
+        assert!(marker.is_file(), "{} was deleted", marker.display());
+    }
+    assert!(!old.exists(), "an unused old release still goes");
+}
+
 /// A registry in `root` whose first node, a zebrad, runs fake-zebrad and whose releases come
 /// from `releases`, with a Zakura node added on v1.9.1. The release's program runs fake-zebrad
 /// too, as Zakura in `mode`.

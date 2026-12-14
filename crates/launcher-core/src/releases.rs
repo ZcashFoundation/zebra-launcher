@@ -1057,6 +1057,8 @@ impl Task {
     /// Removes each kept release that no node uses and that is outside its kind's window, and
     /// forgets the failed or unsupported fetches of the others. A kind whose list was never
     /// fetched keeps all of its releases, and nothing goes before the nodes' releases are known.
+    /// A kept release is a folder named as a tag with a readable `verified.json`: anything else
+    /// in `<data>/programs/<kind>`, such as a node's data folder chosen there, stays.
     fn clean_up(&mut self) {
         let now = Instant::now();
         self.unclaimed.send_if_modified(|unclaimed| {
@@ -1094,6 +1096,8 @@ impl Task {
                     || held.contains_key(&key)
                     || unclaimed.contains_key(&key)
                     || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    || !is_tag(&key.1)
+                    || Verified::read(&entry.path()).is_none()
                 {
                     continue;
                 }

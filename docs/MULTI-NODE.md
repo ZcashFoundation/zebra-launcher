@@ -246,7 +246,8 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 - **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
   uses and that is outside its kind's window is deleted. A release a node uses, or a run of
-  it, is never deleted.
+  it, is never deleted. Only a folder named as a tag with a readable `verified.json` counts
+  as a kept release, so a node's data folder chosen in `programs/<kind>/` stays.
 - **Commands.** `list_releases(kind)` gives a kind's window and every release with a state,
   newest first; `fetch_release(kind, tag)` downloads one ahead of a start;
   `refresh_releases` fetches the lists now.
