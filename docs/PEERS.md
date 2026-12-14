@@ -29,7 +29,8 @@ nodes, for a report and for the history once a minute.
   bar; the agents' "other" is the bare track.
 
 Overlap and Diversity follow the toggle and, for a book, the state row. The history cards
-outline a column after a gap or a fallen counter rather than draw it as zero.
+outline a column after a gap or a fallen counter rather than draw it as zero, and say "No
+entries" or that no peer came or went only when every column was recorded.
 
 ## Where the data comes from
 

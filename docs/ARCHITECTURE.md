@@ -1172,7 +1172,8 @@ gauges as a 0 to 5,000 bar (live solid, stale light, pending outline, new dots, 
 and the rows' `ab` as columns on one y scale; `churn.rs` draws the `pc` differences, headed by
 `NodePeers::connected`. Both build
 each node's chart once from one memo of the history, say "Collecting: one point a minute."
-below 2 columns, outline a column with no value, and name a column by its time, or under All
+below 2 columns, outline a column with no value (so their empty text stands only when every
+column is known and zero, `Columns::blank`), and name a column by its time, or under All
 by its day and time. `overlap.rs` heads each column with the node's set size and source,
 draws each pattern's bar as a share of the largest row's, and for connected peers captions a
 Zakura node's v2 count (`PeerGauges::v2`). `diversity.rs` lists a node only
