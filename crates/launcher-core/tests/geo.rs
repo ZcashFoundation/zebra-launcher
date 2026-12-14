@@ -2,7 +2,8 @@
 //! becomes the table in use and the older one goes; a 404 for this month falls back to the month
 //! before, or is "not yet published" while that one is installed; both missing; the download's
 //! caps, a stall and Cancel; a file that does not decompress or passes the uncompressed cap;
-//! cleanup at start; and the production client, which sends no `http:` request.
+//! cleanup at start, until which the view is `Building`, not `Absent`; and the production
+//! client, which sends no `http:` request.
 
 #[path = "support/helpers.rs"]
 mod support;
@@ -194,6 +195,8 @@ async fn a_month_downloaded_becomes_the_table_in_use_and_the_older_one_goes() {
     let root = tempfile::tempdir().expect("tempdir");
     install(root.path(), "2026-11");
     let mut handle = geo::spawn(config(root.path(), addr));
+    // Before the task has opened the table, the map is not offered for download.
+    assert_eq!(handle.view.borrow().state, GeoState::Building);
     let view = until(&mut handle, GeoState::Ready { newer: true }).await;
     assert_eq!(month(&view), Some("2026-11"));
     assert_eq!(

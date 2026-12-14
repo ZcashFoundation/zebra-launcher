@@ -71,9 +71,13 @@ pub struct GeoHandle {
 }
 
 /// Starts the GeoIP task, which first removes what an earlier run left unfinished and every
-/// table but the newest that opens, then shows `Ready` or `Absent`. Must run inside a runtime.
+/// table but the newest that opens, showing `Building` until then, not `Absent`, and then
+/// `Ready` or `Absent`. Must run inside a runtime.
 pub fn spawn(config: GeoConfig) -> GeoHandle {
-    let (out, view) = watch::channel(idle(None, config.now));
+    let (out, view) = watch::channel(GeoView {
+        state: GeoState::Building,
+        table: None,
+    });
     let (cmds, rx) = mpsc::channel(8);
     tokio::spawn(run(config, out, rx));
     GeoHandle { view, cmds }

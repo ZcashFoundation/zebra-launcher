@@ -97,8 +97,9 @@ pub struct P2pCost {
     pub paused: bool,
 }
 
-/// The GeoIP job, tagged by `state`; `Absent` and `Ready` are idle without and with a table, and
-/// `newer` says a later month is out.
+/// The GeoIP job, tagged by `state`; `Absent` and `Ready` are idle without and with a table,
+/// `Building` is also Zeal's start until the table in use opens, and `newer` says a later month
+/// is out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum GeoState {
