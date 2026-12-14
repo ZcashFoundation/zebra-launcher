@@ -223,9 +223,11 @@ impl RuleState {
     }
 }
 
-/// How long a height (and a header height) has not risen, in monotonic seconds.
+/// How long a height (and a header height) has not risen above the highest seen, in monotonic
+/// seconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Timer {
+    /// The highest values seen: a value that falls is no new baseline.
     last: Option<(u64, u64)>,
     secs: u64,
     /// The node's run the heights are from: a new run's first answer starts the count again.
@@ -234,14 +236,18 @@ struct Timer {
 
 impl Timer {
     /// Takes `now` (`None` while unknown) `elapsed` seconds after the previous step; returns
-    /// whether it rose above a value known before. A first value starts the count at 0.
+    /// whether it rose above the highest value known before. A first value starts the count
+    /// at 0.
     fn advance(&mut self, now: Option<(u64, u64)>, elapsed: u64) -> bool {
         let rose = matches!((self.last, now), (Some((h, d)), Some((nh, nd))) if nh > h || nd > d);
         self.secs = match rose || (self.last.is_none() && now.is_some()) {
             true => 0,
             false => self.secs.saturating_add(elapsed),
         };
-        self.last = now.or(self.last);
+        self.last = match (self.last, now) {
+            (Some((h, d)), Some((nh, nd))) => Some((h.max(nh), d.max(nd))),
+            (last, now) => now.or(last),
+        };
         rose
     }
 }
@@ -417,8 +423,10 @@ impl Rules {
         Some(alert(now.wall, AlertKind::Stalled, node, text))
     }
 
-    /// CHAIN STALLED and CHAIN RESUMED: `network`'s top has not risen for 30 min on Mainnet or
-    /// 60 min on Testnet, while one of its nodes has synced.
+    /// CHAIN STALLED and CHAIN RESUMED: `network`'s top has not risen above its highest for
+    /// 30 min on Mainnet or 60 min on Testnet, while one of its nodes has synced. A top below
+    /// the highest is unknown: the node that had it restarted, failed or went stale, and a lower
+    /// node's climb is no block of the chain's. Such a step counts no time and acts on nothing.
     fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
         let top = top(obs, network, now.wall)?;
         let sync = &self.state.sync;
@@ -432,6 +440,9 @@ impl Rules {
         let key = format!("chain_stalled/{network}");
         let RuleState { open, timers, .. } = &mut self.state;
         let timer = timers.entry(key.clone()).or_default();
+        if timer.last.is_some_and(|(highest, _)| top < highest) {
+            return None;
+        }
         let rose = timer.advance(Some((top, 0)), now.elapsed);
         let (height, secs) = (thousands(top), dur(timer.secs));
         let (kind, text) = match open.contains(&key) {
@@ -1790,6 +1801,58 @@ mod tests {
         };
         assert_eq!(fake.run(7 * HOUR, herd), []);
         assert!(fake.rules.state.reachable.is_empty());
+    }
+
+    #[test]
+    fn a_falling_top_is_no_rise_of_the_chain() {
+        let mut fake = Fake::new();
+        // alpha is synced at `alpha`, or restarting (`None`); bravo syncs below it.
+        let herd = |alpha: Option<u64>, bravo: u64| {
+            move |wall| {
+                let alpha = match alpha {
+                    Some(height) => NodeObs {
+                        stats: Some(NodeStats {
+                            ready: Some(true),
+                            ..stats(height, height, wall)
+                        }),
+                        ..node("alpha", Phase::Running)
+                    },
+                    None => node("alpha", Phase::Starting),
+                };
+                look(vec![alpha, running("bravo", bravo, 110, wall)])
+            }
+        };
+        let chain = |alerts: Vec<Alert>| {
+            let kept = alerts
+                .into_iter()
+                .filter(|a| matches!(a.kind, AlertKind::ChainStalled | AlertKind::ChainResumed));
+            kept.map(|alert| alert.text).collect::<Vec<_>>()
+        };
+        // 20 minutes at 110, 5 with alpha away while bravo climbs, then 10 at 110 again: the
+        // time away counts for nothing, and neither bravo's climb nor alpha's return is a rise.
+        assert_eq!(chain(fake.run(20 * MIN, herd(Some(110), 50))), [""; 0]);
+        assert_eq!(chain(fake.run(2 * MIN + 30, herd(None, 51))), [""; 0]);
+        assert_eq!(chain(fake.run(2 * MIN + 30, herd(None, 52))), [""; 0]);
+        assert_eq!(chain(fake.run(10 * MIN, herd(Some(110), 52))), [""; 0]);
+        assert_eq!(
+            chain(fake.step(30, herd(Some(110), 52))),
+            ["CHAIN STALLED Mainnet: no block above 110 for 30m"]
+        );
+        // Stalled, alpha goes stale, then restarts, while bravo climbs: no resume.
+        let stale_at = fake.wall;
+        let stale = move |wall| {
+            let mut obs = herd(Some(110), 53)(wall);
+            obs.nodes[0].stats = Some(stats(110, 110, stale_at));
+            obs
+        };
+        assert_eq!(chain(fake.run(2 * MIN, stale)), [""; 0]);
+        assert_eq!(chain(fake.run(5 * MIN, herd(None, 54))), [""; 0]);
+        // Back at 110 it is still stalled, and raised once.
+        assert_eq!(chain(fake.run(HOUR, herd(Some(110), 54))), [""; 0]);
+        assert_eq!(
+            chain(fake.step(30, herd(Some(111), 54))),
+            ["CHAIN RESUMED Mainnet at block 111"]
+        );
     }
 
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
