@@ -328,9 +328,9 @@ of the [release-day runbook](#release-day-runbook)).
 
 A launcher release with the new Stable zebrad ships **within 14 days of each Stable zebrad
 release, and before the bundled zebrad halts if that is sooner**. On Mainnet, zebrad halts
-a number of days after its estimated release height that each release sets (56 days for
-7.0.0, 7 for 7.3.0, which leaves no room for 14), so a slipped Stable bump stops every
-user's Stable node.
+a number of days after its estimated release height that each release sets
+(`EOS_PANIC_AFTER` in Zebra's `end_of_support.rs`: 56 days for 7.0.0, 7 for 7.3.0, which
+leaves no room for 14), so a slipped Stable bump stops every user's Stable node.
 
 Triggers:
 
@@ -362,7 +362,8 @@ Stable bump PR checklist (the steps are in
 - [ ] `zebra-docs` contains Book, Config and Changes generated from all three exact
       channel commits, and the packaged Docs tabs work with networking disabled.
 
-After the Stable bump merges, cut a patch release with this runbook within the 14 days.
+After the Stable bump merges, cut a patch release with this runbook within the SLA above:
+within 14 days of the zebrad release, and before the bundled zebrad halts if that is sooner.
 
 Beta and Nightly pins are maintained separately with `scripts/bump-zebrad-beta.sh` and
 `scripts/bump-zebrad-nightly.sh`. These manual scripts discover the next prerelease or
