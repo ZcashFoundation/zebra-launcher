@@ -35,10 +35,10 @@ toml_edit = "0.25"
 # reqwest 0.13 with rustls and no crypto provider, and on the same version those features would
 # reach these clients too, which then panic when built (.github/dependabot.yml).
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
-# Release downloads over HTTPS, Linux only (launcher-core's releases module): the 0.13 the
-# updater already brings, under its own key so the loopback clients above stay on 0.12 without
-# TLS. No provider feature: the releases task installs rustls's ring provider once, as the
-# updater does.
+# HTTPS downloads (launcher-core's fetch.rs): Zebra and Zakura releases on Linux, and DB-IP's
+# GeoIP file on every platform. The 0.13 the updater already brings, under its own key so the
+# loopback clients above stay on 0.12 without TLS. No provider feature: `fetch::client` installs
+# rustls's ring provider once, as the updater does.
 reqwest-tls = { package = "reqwest", version = "0.13", default-features = false, features = [
     "rustls-no-provider",
 ] }
@@ -54,7 +54,8 @@ sha2 = "0.10"
 sigstore-verify = { version = "0.18", default-features = false, features = ["aws-lc-rs"] }
 # Zakura's minisign signatures. Already in the tree through tauri-plugin-updater.
 minisign-verify = "0.3"
-# The release archives (.tar.gz). Already in the tree through Tauri.
+# The release archives (.tar.gz) on Linux, and flate2 also the GeoIP download (.csv.gz) on every
+# platform. Already in the tree through Tauri.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 
