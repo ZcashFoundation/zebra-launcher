@@ -227,9 +227,11 @@ struct Run {
     /// decides the exit class over the exit code.
     deterministic_cause: Option<ExitClass>,
     detail: Option<String>,
-    /// A panic logged in this run, kept apart until the run ends or logs another cause: it
-    /// counts only if the run ends soon after it ([`SupervisorConfig::panic_exit_within`]).
-    panic: Option<LoggedPanic>,
+    /// The panics logged in this run, oldest first, kept apart until the run ends or logs
+    /// another cause: the first the run ends soon after counts
+    /// ([`SupervisorConfig::panic_exit_within`]). Those the run outlived are dropped, and past
+    /// [`PANICS_KEPT`] the oldest.
+    panics: VecDeque<LoggedPanic>,
     stdout_eof: bool,
     stderr_eof: bool,
     state: RunState,
@@ -250,6 +252,10 @@ struct Run {
     _program_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
+/// The most panics a run keeps waiting to settle ([`Run::panics`]): Zakura runs on after those
+/// it catches, which a peer can cause.
+const PANICS_KEPT: usize = 16;
+
 /// A panic a run logged: Zakura catches those of the tasks it can drop and runs on, so a panic
 /// is how a run ended only if it ended soon after.
 struct LoggedPanic {
@@ -261,7 +267,7 @@ struct LoggedPanic {
 impl Run {
     /// Keeps what `event`, logged at `at`, says about how the run ends: the first deterministic
     /// cause and the first message, in the order they were logged. A panic's (`panicked`) waits
-    /// in [`Run::panic`] until the run ends or logs another cause, which settle it.
+    /// in [`Run::panics`] until the run ends or logs another cause, which settle it.
     fn note(&mut self, event: LogEvent, panicked: bool, at: Instant, within: Duration) {
         let cause = classify_event(&event);
         let message = match event {
@@ -275,14 +281,16 @@ impl Run {
         };
         if panicked {
             // The first panic counts, unless the run outlived it: a caught panic may be
-            // followed by the one that ends the run.
-            if self
-                .panic
-                .as_ref()
-                .is_none_or(|panic| at.saturating_duration_since(panic.at) > within)
+            // followed by the one that ends the run, so each waits until the run outlives it.
+            while self.panics.len() >= PANICS_KEPT
+                || self
+                    .panics
+                    .front()
+                    .is_some_and(|panic| at.saturating_duration_since(panic.at) > within)
             {
-                self.panic = Some(LoggedPanic { at, cause, message });
+                self.panics.pop_front();
             }
+            self.panics.push_back(LoggedPanic { at, cause, message });
             return;
         }
         if cause.is_none() && message.is_none() {
@@ -292,11 +300,12 @@ impl Run {
         self.keep(cause, message);
     }
 
-    /// Keeps the panic logged at most `within` before `at`, the run's end or a later cause, as
-    /// how the run ends; drops an older one, which the run outlived.
+    /// Keeps the first panic logged at most `within` before `at`, the run's end or a later
+    /// cause, as how the run ends; drops the older ones, which the run outlived, and the rest.
     fn settle_panic(&mut self, at: Instant, within: Duration) {
-        if let Some(panic) = self.panic.take()
-            && at.saturating_duration_since(panic.at) <= within
+        if let Some(panic) = std::mem::take(&mut self.panics)
+            .into_iter()
+            .find(|panic| at.saturating_duration_since(panic.at) <= within)
         {
             self.keep(panic.cause, panic.message);
         }
@@ -973,7 +982,7 @@ impl Actor {
             detector: Detector::new(self.config.command.imp.dialect),
             deterministic_cause: None,
             detail: None,
-            panic: None,
+            panics: VecDeque::new(),
             stdout_eof: false,
             stderr_eof: false,
             state: RunState::Starting,
@@ -1731,6 +1740,59 @@ fn sha256_of(mut file: File) -> io::Result<BuildId> {
 
 #[cfg(test)]
 mod tests {
+    /// A panic the run outlived does not hide a later one that ends it, as Zakura's fatal
+    /// `Zakura refuses to run` logged soon after a panic it caught: here the caught panic at
+    /// 0 ms, the fatal one at 50 ms and the end at 120 ms, where a panic counts within 100 ms.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_panic_the_run_outlived_does_not_hide_the_one_that_ends_it() {
+        use launcher_types::LogDialect;
+
+        use super::*;
+        use crate::process::ZebradCommand;
+
+        // A Run needs the handle of a process: `true` ignores its arguments and exits.
+        let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
+        let mut spawned = spawner
+            .spawn(ZebradCommand::new("true", "zebrad.toml"))
+            .await
+            .expect("true spawns");
+        spawned.child.wait().await.expect("true exits");
+        let start = Instant::now();
+        let mut run = Run {
+            id: 1,
+            handle: spawned.handle,
+            detector: Detector::new(LogDialect::ZAKURA),
+            deterministic_cause: None,
+            detail: None,
+            panics: VecDeque::new(),
+            stdout_eof: false,
+            stderr_eof: false,
+            state: RunState::Starting,
+            exit_seen: false,
+            late_stop: None,
+            start_replies: Vec::new(),
+            started_at: start,
+            tasks: Vec::new(),
+            expected_sha256: None,
+            _program_lease: None,
+        };
+
+        let within = Duration::from_millis(100);
+        let caught = LogEvent::Panic {
+            message: "a peer's task panicked".to_owned(),
+        };
+        run.note(caught, true, start, within);
+        let fatal = LogEvent::EosHalt {
+            message: "Zakura refuses to run".to_owned(),
+        };
+        run.note(fatal, true, start + Duration::from_millis(50), within);
+        run.settle_panic(start + Duration::from_millis(120), within);
+
+        assert_eq!(run.detail.as_deref(), Some("Zakura refuses to run"));
+        assert_eq!(run.deterministic_cause, Some(ExitClass::EosHalt));
+    }
+
     /// Linux: the hash is of the file the process executed, so replacing the file at its path
     /// after the spawn changes nothing.
     #[cfg(target_os = "linux")]

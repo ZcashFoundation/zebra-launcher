@@ -538,10 +538,12 @@ deterministic causes are detected from the node's own lines, read in its impleme
 `LogDialect` (`logs::Detector`), and win over the exit code (zebrad exits 1 for a config
 error and aborts with 134 for the panics, Zakura's panics unwind with 101, which alone say
 little). A panic counts only if the node exits within `PANIC_EXIT_WITHIN` (10 s,
-`SupervisorConfig::panic_exit_within`) of it: zebrad's panics abort it at once, but Zakura
-catches those of the tasks it can drop, such as a peer's, and runs on. A panic it outlives
-is neither the detail of a later exit (a stop, a kill by a signal) nor, by its text, its
-class, which would refuse a restart. `ExitClass` has these variants:
+`SupervisorConfig::panic_exit_within`) of it, and then the first such panic: zebrad's panics
+abort it at once, but Zakura catches those of the tasks it can drop, such as a peer's, and
+runs on. A panic it outlives is neither the detail of a later exit (a stop, a kill by a
+signal) nor, by its text, its class, which would refuse a restart, and it does not hide a
+panic that ends the run, however soon after it that one comes (a run keeps its latest 16
+panics until it outlives them). `ExitClass` has these variants:
 
 | Class | Set when | Then |
 | --- | --- | --- |
