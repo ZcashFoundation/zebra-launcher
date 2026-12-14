@@ -53,11 +53,13 @@ pub struct MapCount {
     pub count: u32,
 }
 
-/// A peer report's map: at most 2,048 counts, largest first; the entries with no place and
+/// A peer report's map: the GeoIP job, and the month ("2026-12") of the table in use whatever the
+/// job does, `None` before one; at most 2,048 counts, largest first; the entries with no place and
 /// those of the counts left out; the crawl, `None` while crawling is off.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MapLayer {
     pub geo: GeoState,
+    pub month: Option<String>,
     pub peers: Vec<MapCount>,
     pub unplaced: u32,
     pub trimmed: u32,
@@ -93,14 +95,15 @@ pub struct P2pCost {
     pub paused: bool,
 }
 
-/// The GeoIP table's state, tagged by `state`; `month` is "2026-12".
+/// The GeoIP job, tagged by `state`; `Absent` and `Ready` are idle without and with a table, and
+/// `newer` says a later month is out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum GeoState {
     Absent,
     Fetching { done: u64, total: Option<u64> },
     Building,
-    Ready { month: String, newer: bool },
+    Ready { newer: bool },
     Failed { kind: GeoFail },
 }
 
@@ -265,11 +268,8 @@ mod tests {
             ),
             (GeoState::Building, r#"{"state":"building"}"#),
             (
-                GeoState::Ready {
-                    month: "2026-12".into(),
-                    newer: true,
-                },
-                r#"{"state":"ready","month":"2026-12","newer":true}"#,
+                GeoState::Ready { newer: true },
+                r#"{"state":"ready","newer":true}"#,
             ),
             (
                 GeoState::Failed {
@@ -284,5 +284,29 @@ mod tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn a_failed_update_keeps_the_installed_month() {
+        // 1 Jan, 03:00 UTC: DB-IP has not published January yet, and December still places peers.
+        let layer = MapLayer {
+            geo: GeoState::Failed {
+                kind: GeoFail::NotYetPublished,
+            },
+            month: Some("2026-12".into()),
+            peers: Vec::new(),
+            unplaced: 0,
+            trimmed: 0,
+            crawl: None,
+        };
+        let json = serde_json::to_string(&layer).expect("serializes");
+        assert_eq!(
+            json,
+            r#"{"geo":{"state":"failed","kind":"not_yet_published"},"month":"2026-12","peers":[],"unplaced":0,"trimmed":0,"crawl":null}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<MapLayer>(&json).expect("round trip"),
+            layer
+        );
     }
 }
