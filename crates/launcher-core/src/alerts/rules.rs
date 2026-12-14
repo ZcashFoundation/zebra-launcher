@@ -207,7 +207,8 @@ pub struct RuleState {
     #[serde(skip)]
     timers: BTreeMap<String, Timer>,
     /// How long each condition has held, in monotonic seconds ([`Rules::held`]). As in `open`,
-    /// a key about a network (`quiet:<network>`) has no `/` or `,`.
+    /// a key about a network or a volume (`quiet:<network>`, `disk_gone:<label>`, how long a
+    /// volume Zeal knew has been missing) has no `/` or `,`.
     #[serde(skip)]
     held: BTreeMap<String, u64>,
     /// The shared restart counter at the last step.
@@ -644,9 +645,27 @@ impl Rules {
         }
     }
 
-    /// DISK LOW and DISK OK, per volume read within [`VOLUME_FRESH`].
+    /// DISK LOW and DISK OK, per volume read within [`VOLUME_FRESH`]. A volume that holds no
+    /// node's folder is not read: once it has been missing for `disk_for`, the rule forgets it,
+    /// and an open DISK LOW closes with no alert, so a later one on it is raised again.
     fn disk(&mut self, volumes: &[VolumeUsage], now: Clock, out: &mut Vec<Alert>) {
         let t = self.thresholds;
+        let name = |volume: &VolumeUsage| volume.label.replace(['/', ','], "|");
+        let seen: BTreeSet<String> = volumes.iter().map(name).collect();
+        let RuleState { open, held, .. } = &self.state;
+        let known = open.iter().chain(held.keys());
+        let known = known.filter_map(|key| key.strip_prefix("disk:"));
+        let gone = known.filter(|label| !seen.contains(*label));
+        let gone: BTreeSet<String> = gone.map(Into::into).collect();
+        for label in gone {
+            let secs = self.held(format!("disk_gone:{label}"), Some(true), now.elapsed);
+            if secs.is_some_and(|secs| secs >= t.disk_for) {
+                let key = format!("disk:{label}");
+                self.state.open.remove(&key);
+                self.state.held.remove(&key);
+                self.state.held.remove(&format!("disk_gone:{label}"));
+            }
+        }
         for volume in volumes {
             let (free, total) = (volume.free_bytes, volume.total_bytes);
             let share = (total / 100).saturating_mul(t.disk_percent);
@@ -655,7 +674,9 @@ impl Rules {
             let seen = fresh.then_some((free < low, free > low.saturating_add(low / 4)));
             let critical = free < t.disk_critical;
             let limits = (if critical { 0 } else { t.disk_for }, t.disk_for);
-            let key = format!("disk:{}", volume.label.replace(['/', ','], "|"));
+            let label = name(volume);
+            self.state.held.remove(&format!("disk_gone:{label}"));
+            let key = format!("disk:{label}");
             let Some(opened) = self.flip(&key, seen, now.elapsed, limits) else {
                 continue;
             };
@@ -1657,6 +1678,33 @@ mod tests {
             }
         };
         assert_eq!(kinds(&fake.run(6 * MIN, small(49))), [AlertKind::DiskLow]);
+    }
+
+    #[test]
+    fn a_disk_low_closes_once_its_volume_has_been_gone_5_minutes() {
+        let mut fake = Fake::new();
+        let low = |wall: u64| Observation {
+            volumes: vec![VolumeUsage {
+                label: "/mnt/zcash".into(),
+                total_bytes: 2_000 * GIB,
+                free_bytes: 99 * GIB,
+                nodes: vec![id("alpha")],
+                measured_at: at(wall),
+            }],
+            ..Observation::default()
+        };
+        let gone = |_| Observation::default();
+        assert_eq!(kinds(&fake.run(6 * MIN, low)), [AlertKind::DiskLow]);
+        // Missing for less than 5 minutes, as before its first reading after a Zeal start, the
+        // volume keeps its DISK LOW, and raises it no second time.
+        assert_eq!(fake.run(4 * MIN, gone), []);
+        assert_eq!(fake.run(10 * MIN, low), []);
+        // Its only node removed, it is gone for 5 minutes: the condition closes with no alert.
+        assert_eq!(fake.run(5 * MIN + 30, gone), []);
+        assert!(fake.rules.state.open.is_empty());
+        assert!(fake.rules.state.held.is_empty());
+        // A node added on it while it is still low raises DISK LOW again.
+        assert_eq!(kinds(&fake.run(6 * MIN, low)), [AlertKind::DiskLow]);
     }
 
     #[test]
