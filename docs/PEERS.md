@@ -50,7 +50,9 @@ come with the metrics page Zeal reads every 30 s, at no extra request.
 From one list to the next PeerWatch counts the peers that joined and left, inbound and outbound
 apart. A run's first list counts no joins: those peers came before Zeal looked. A failed poll
 marks the node's chip in the Connected view with the failure's kind and keeps the last list; a
-good poll clears the mark. After three failed polls in a row the list is dropped, the page says
+good poll clears the mark. A `401` before the run's first list marks nothing, as the monitor
+holds back one before the node's first tip: the node's tip answered through the same client, so
+a `401` that lasts shows there. After three failed polls in a row the list is dropped, the page says
 the node's peers cannot be read, and the next good list again counts no joins. A node that stops
 or is removed counts no departures.
 
