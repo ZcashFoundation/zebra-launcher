@@ -1150,8 +1150,9 @@ node has a chip, on by default; the rest are greyed ("8 at most"), and a chip wh
 fails has a warning mark with the failure's kind. A chip change narrows the report's masks to the
 chosen nodes in the UI (`project`) and asks nothing. A toggle picks the connected peers or the
 address books. Address book is refused, with a tooltip, once a book report found that no chosen
-node's run has `getnodeaddresses`. A book's state row (All, live, stale, connecting, never
-connected, failed, and unknown while an entry has a state Zeal does not know) picks its entries,
+node's run has `getnodeaddresses`, and never while every chip is off. A book's state row (All,
+live, stale, connecting, never connected, failed, and unknown while an entry has a state Zeal
+does not know) picks its entries,
 and the range control (4 h by default) the history. The page asks for the report and the history
 (`get_peer_history`) at once and every 60 s (`PEERS_EVERY`) while it is the shown tab in a
 visible window and a node runs, and again when the Running nodes change. A change of set or
