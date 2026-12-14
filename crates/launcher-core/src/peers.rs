@@ -694,7 +694,7 @@ fn validate(peers: Vec<Peer>) -> (List, u32) {
 
 /// `ip` and `port` as Zeal keeps a peer's address, an IPv4-mapped IPv6 address as the IPv4 one;
 /// `None` when the address is unspecified or the port 0.
-fn usable(ip: IpAddr, port: u16) -> Option<SocketAddr> {
+pub(crate) fn usable(ip: IpAddr, port: u16) -> Option<SocketAddr> {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         ip => ip,

@@ -49,6 +49,15 @@ security (user-run).
 
 TODO: table of assets, threats and mitigations.
 
+## Untrusted input
+
+Zeal bounds and checks what it reads from outside; an input that fails a check is rejected
+whole.
+
+| Input | Bound | Checks |
+|---|---|---|
+| The GeoIP database: DB-IP City Lite's CSV, decompressed, and the table Zeal builds from it ([`geo/table.rs`](../crates/launcher-core/src/geo/table.rs)) | ≤ 1.5 GiB and ≤ 16 M rows. A line is ≤ 1 KiB and read 1,025 bytes at most, so an overlong line is never held whole. ≤ 65,535 (1° cell, country) pairs | Only the first 4 fields from the left and the last 2 from the right are read, so a city may hold commas. All IPv4 rows come first, then all IPv6 rows, each starting after the last one's end and ending at or after its start. Latitude and longitude are numbers within ±90° and ±180°. A country is 2 capital letters; `ZZ` (DB-IP's reserved ranges, all at 0°, 0°) is no place, never a dot at 0°, 0°. Both families and at least 200 countries are present. The table holds only this public data, and opening it checks its magic, format, month and exact length, every pair (a cell on the grid, 2 capitals) and the order of every 512th key. A lookup reads one block of at most 5 KB, and an address that is not public is never looked up: every range of the IANA special-purpose registries, multicast, and IPv6 outside 2000::/3 ([`net.rs`](../crates/launcher-core/src/net.rs)). Lookups run on this computer, so no IP is sent to DB-IP or anyone else |
+
 ## Release pipeline downloads
 
 What the privileged `bundle_sign` job of
