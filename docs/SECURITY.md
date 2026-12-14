@@ -196,7 +196,8 @@ a URL from the manifest.
 Zeal downloads Zebra and Zakura releases on Linux, the only system both publish binaries
 for, and a node runs one only once it passed these checks
 ([`releases.rs`](../crates/launcher-core/src/releases.rs),
-[`releases/verify.rs`](../crates/launcher-core/src/releases/verify.rs)). Every check fails
+[`releases/verify.rs`](../crates/launcher-core/src/releases/verify.rs); the download's cap and
+sha256 in [`fetch.rs`](../crates/launcher-core/src/fetch.rs)). Every check fails
 closed: a release that does not verify, or that a check cannot decide on, is refused, and
 there is no switch to skip one.
 
