@@ -1850,3 +1850,37 @@ fn a_split_with_a_syncing_node_costs_a_probe_every_five_minutes() {
     }
     assert_eq!(asked, BTreeMap::from([(id(0), 2)]));
 }
+
+/// Two chains apart from genesis on, both climbing in every round: once their split is known,
+/// its search costs nothing more (the genesis blocks stay known), and a round asks only the
+/// agreement's own few probes.
+#[test]
+fn chains_apart_from_genesis_cost_no_search_once_known() {
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.chain.fork(&id(1), 0, H - 10);
+    assert_eq!(herd.run(10).splits.len(), 1);
+    for round in 0..30 {
+        herd.grow(&[0, 1]);
+        let facts = herd.facts();
+        let now = Now {
+            mono: herd.mono,
+            wall: herd.wall,
+        };
+        let chain = &herd.chain;
+        let mut asked = 0;
+        let view = herd.engine.round(facts, now, |probe| {
+            asked += 1;
+            chain.answer(probe)
+        });
+        let [split] = &view.splits[..] else {
+            panic!("round {round}: one split: {:?}", view.splits);
+        };
+        assert_eq!(
+            (split.last_common.as_ref(), split.first_divergent.0),
+            (None, 0)
+        );
+        assert!(asked <= 4, "round {round}: {asked} probes");
+        herd.mono += Duration::from_secs(5);
+        herd.wall += Duration::from_secs(5);
+    }
+}

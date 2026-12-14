@@ -294,7 +294,8 @@ fn search_heights(hi: u32, floor: u32) -> Vec<u32> {
 /// their tops, where placement found them apart), searching no lower than `floor`: the
 /// engine's `hi − MAX_REORG`, the split check's genesis; a pair apart even there is a deep
 /// fork. `hint` is the pair's last fork, tried first; a deep fork's bound
-/// stays while the pair still differs there and one block below. Two chains that agree at a
+/// stays while the pair still differs there and one block below, and a pair apart at genesis
+/// stays apart with one look there, whose answers stay known. Two chains that agree at a
 /// height agree at every height below it, since each block commits to its parent, so the
 /// bisection is exact. At most about 20 steps of two probes above a floor 1,000 blocks down,
 /// and 45 from 3.7 million blocks down to genesis.
@@ -309,13 +310,17 @@ pub fn fork_search(
     if hi == 0 {
         return Outcome::Done(Fork { at: 0, deep: true });
     }
-    if let Some(at) = hint.filter(|at| (1..=hi).contains(at)) {
+    if let Some(at) = hint.filter(|at| *at <= hi) {
         let differs = match answers.agree(a, b, at) {
             Outcome::Done(agree) => !agree,
             other => return map_pending(other),
         };
         if differs {
-            match answers.agree(a, b, at - 1) {
+            // Apart at genesis, so at every height: the search would only find it again.
+            let Some(below) = at.checked_sub(1) else {
+                return Outcome::Done(Fork { at: 0, deep: true });
+            };
+            match answers.agree(a, b, below) {
                 Outcome::Done(true) => {
                     return Outcome::Done(Fork {
                         at,
@@ -549,6 +554,14 @@ mod tests {
             fork_search(answers, &a, &b, hi, None, 0)
         });
         assert_eq!(outcome, Outcome::Done(Fork { at: 0, deep: true }));
+        // From the hint, the genesis blocks alone, whatever the tops: no new search.
+        let mut again = Answers::default();
+        again.begin([(a.clone(), chain.tip(&a)), (b.clone(), chain.tip(&b))]);
+        let (outcome, asked) = drive(&chain, &mut again, |answers| {
+            fork_search(answers, &a, &b, hi - 7, Some(0), 0)
+        });
+        assert_eq!(outcome, Outcome::Done(Fork { at: 0, deep: true }));
+        assert_eq!(asked.len(), 2, "{asked:?}");
     }
 
     #[test]

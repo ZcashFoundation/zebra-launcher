@@ -593,7 +593,8 @@ the agreement's and its search goes deeper:
   answers, so nodes the agreement placed cost it nothing more. A first search to genesis
   from 3.7 million blocks asks at most 90 probes, over two rounds since a round asks at most
   64; then a pair costs at most 4 a round, and none while its fork is more than 1,000
-  blocks below both tips. A catching-up node is held at one tip while its tip climbs, for 5
+  blocks below both tips. A pair apart even at genesis keeps that as its fork: one look at
+  the genesis blocks, whose answers stay known, and no new search when a tip moves. A catching-up node is held at one tip while its tip climbs, for 5
   minutes, as the agreement's own check of it is: its new tips cost the top node nothing,
   and the look every 5 minutes is the one the agreement asks anyway.
 
