@@ -1087,7 +1087,9 @@ are the named constants at the top of the file (`STALE_AFTER` 45 s: three tips m
 `STALL_AT_TIP` 10 min, `RECENT_ERRORS` 10 min, `RECENT_CRASH` 1 h, `CRASH_LOOP` 3,
 `EOS_URGENT` 3 days). `NodeState.phase_since` records when the node's phase last changed,
 for every node whether selected or not, for the "stop requested N s ago" and "for N min" in
-the reason. `summary_text` builds the plain-text report
+the reason. A running node's wait for its first statistics (rules 7 and 17) counts from it
+too, not from the spawn: Running is the RPC's first answer, and a slow start is rule 6's.
+`summary_text` builds the plain-text report
 that "Copy summary" puts on the clipboard (verdict, versions, phase, sync, peers, mempool,
 disk, the node's resources and the computer's, ports, end of support, the newest problems and
 the run's events, with absolute local times) from the same input, so it cannot disagree with

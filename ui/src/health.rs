@@ -30,7 +30,8 @@ use crate::{
     stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
 };
 
-/// A running zebrad gets this long to answer its first RPC poll.
+/// A running zebrad gets this long to bring its first statistics. It is Running from its RPC's
+/// first answer, so this counts from then, not from the spawn: a slow start is rule 6's.
 pub const RPC_FIRST_ANSWER: Duration = Duration::from_secs(60);
 /// A silent RPC this long is a problem, not a warning.
 pub const RPC_SILENT_PROBLEM: Duration = Duration::from_secs(5 * 60);
@@ -720,8 +721,9 @@ impl<'a> Facts<'a> {
                 }
                 age
             }
+            // Running is the RPC's first answer: a slow start is not silence.
             None => {
-                let age = self.run_for();
+                let age = self.phase_for();
                 if age < RPC_FIRST_ANSWER {
                     return None;
                 }
@@ -1008,7 +1010,7 @@ impl<'a> Facts<'a> {
                         .rpc_error
                         .map(|problem| rpc_kind_text(problem.kind)),
                 );
-                parts.push(for_text(self.run_for()));
+                parts.push(for_text(self.phase_for()));
                 Verdict::new(Level::Neutral, 17, "Running", parts.join(" · "), Vec::new())
             }
             Some(latest) if !latest.at_tip() => {
@@ -2206,9 +2208,10 @@ mod tests {
         let verdict = scene.verdict();
         assert_eq!((verdict.rule, verdict.level), (7, Level::Problem));
         assert_eq!(verdict.actions, vec![Action::Restart]);
-        // A sample from the previous run does not count for this one.
+        // A sample from the previous run does not count for this one, Running from `t(610)`.
         let mut scene = Scene::syncing(600);
         scene.status.started_at = Some(t(610));
+        scene.phase_since = t(610);
         scene.now = t(620);
         let verdict = scene.verdict();
         assert_eq!(verdict.rule, 17, "{verdict:?}");
@@ -2237,6 +2240,47 @@ mod tests {
         // `STALE_AFTER` exactly is still fresh.
         scene.now = t(600) + STALE_AFTER;
         assert_ne!(scene.verdict().rule, 7);
+    }
+
+    #[test]
+    fn rule_7_times_the_silence_from_running_not_from_the_spawn() {
+        // A state that took 6 min to open: the RPC answered its first tip at `t(360)`, which
+        // made the node Running, and the statistics come with a later tick. Until then the
+        // RPC problem still holds the refusals of the start.
+        let mut scene = Scene::syncing(362);
+        scene.stats = None;
+        scene.history = StatsHistory::default();
+        scene.phase_since = t(360);
+        scene.rpc_error = Some(RpcProblem {
+            message: "RPC request failed: error sending request".into(),
+            since: t(30),
+            failures: 40,
+            kind: RpcProblemKind::Refused,
+        });
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.level),
+            (17, Level::Neutral),
+            "{verdict:?}"
+        );
+        assert_eq!(verdict.title(), "Running");
+        assert_eq!(
+            verdict.reason,
+            "Waiting for zebrad's RPC · connection refused · for 2 s"
+        );
+        assert!(verdict.actions.is_empty());
+        // No statistics a minute and more after that first answer: the RPC went quiet.
+        scene.now = t(360 + 90);
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (7, Level::Attention));
+        assert_eq!(
+            verdict.reason,
+            "Connection refused · no answer for 1 min · zebrad is still running (pid 4242)"
+        );
+        scene.now = t(360 + 5 * 60);
+        let verdict = scene.verdict();
+        assert_eq!((verdict.rule, verdict.level), (7, Level::Problem));
+        assert_eq!(verdict.actions, vec![Action::Restart]);
     }
 
     #[test]
