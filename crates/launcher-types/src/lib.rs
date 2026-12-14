@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 mod health;
 pub mod herd;
 pub mod history;
+pub mod map;
 pub mod metrics;
 mod nodes;
 pub mod peers;
