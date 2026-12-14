@@ -1,15 +1,21 @@
 //! The log viewer: zebrad's output with level colours, filters, follow-at-bottom and copy,
 //! and the analysis panel built from [`crate::insights::Insights`].
 
-use launcher_types::{LogLevel, LogLine, LogStream};
+use launcher_types::{LogLevel, LogLine, LogStream, NodeKind};
 use leptos::{html, prelude::*, task::spawn_local};
 
 use crate::{
     app::{AppState, Tab},
     clipboard::copy_to_clipboard,
     components::{log_insights::LogInsightsPanel, outcome_note::OutcomeNote, transient::Transient},
+    format::named,
     log_view::{LogBuffer, LogEntry, LogFilter, entries_text, split_matches, time_of_day},
 };
+
+/// The list's empty state, before the node's first line.
+fn waiting_text(kind: NodeKind) -> String {
+    named("Waiting for zebrad output…", kind)
+}
 
 /// How close to the bottom, in pixels, still counts as "at the bottom".
 const BOTTOM_SLACK: i32 = 8;
@@ -362,7 +368,13 @@ pub fn Logs() -> impl IntoView {
         >
             <Show
                 when=move || !state.node().logs.with(|logs| logs.is_empty())
-                fallback=|| view! { <div class="log-row muted">"Waiting for zebrad output…"</div> }
+                fallback=move || {
+                    view! {
+                        <div class="log-row muted">
+                            {move || waiting_text(state.node().info.with(|info| info.kind))}
+                        </div>
+                    }
+                }
             >
                 // Keys are per-node sequence numbers: picking another node rebuilds the list, or
                 // rows whose number both nodes have would keep the previous node's line.
@@ -384,6 +396,15 @@ pub fn Logs() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_empty_list_names_the_nodes_program() {
+        assert_eq!(waiting_text(NodeKind::Zebrad), "Waiting for zebrad output…");
+        assert_eq!(
+            waiting_text(NodeKind::Zakura),
+            "Waiting for zakurad output…"
+        );
+    }
 
     #[test]
     fn a_pick_drops_only_a_level_filter_that_hides_warnings() {
