@@ -596,8 +596,10 @@ the agreement's and its search goes deeper:
   RESOLVED never comes from a slow node. A split goes when a finished check finds its sides
   joined or racing, when one of its nodes left (removed, stopped, halted, on another network
   or back at genesis), and when fewer than two nodes run, as the herd then shows none. Kept,
-  it takes the place of this round's splits of fewer of its nodes, so its name, by which the
-  alerts know it, stays.
+  it takes the place of this round's splits of fewer of its nodes, so its name stays. The
+  alerts know a split by its fork, not its nodes, and count its absence only while all its
+  nodes run and answer ([ALERTS.md](ALERTS.md#rules)): one dropped because a node left is
+  not resolved either.
 - **Cost.** Its probes wait until the engine needs none, share the round's 64 and the per-node
   limits (two in flight, 3 s each), and its answers are kept apart from the engine's, so the
   agreement is the same with it or without it. It reads the engine's answers, so nodes the

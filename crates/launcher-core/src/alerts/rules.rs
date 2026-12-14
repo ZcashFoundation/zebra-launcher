@@ -181,7 +181,8 @@ pub struct SyncRecord {
 #[serde(default)]
 pub struct RuleState {
     /// The conditions raised and not cleared yet: `stalled/<node>`, `chain_stalled/<network>`,
-    /// `split/<network>/<ids>/<ids>` (each side's ids sorted), `no_outbound/<node>`,
+    /// `split/<network>/<height>:<hash>:<hash>/<ids>/<ids>` (the fork, its hashes sorted, then
+    /// each side's ids sorted as the split was first seen), `no_outbound/<node>`,
     /// `concentrated/<node>`, `unreachable/<node>`, and `disk:<label>` with the volume's label's
     /// `/` and `,` as `|`: a key about a volume, a release or Zeal has no `/` or `,`, after
     /// which [`RuleState::forget`] looks for node ids.
@@ -464,21 +465,32 @@ impl Rules {
     }
 
     /// CHAIN SPLIT, once a split is seen on `split_confirm` evaluations in a row, and SPLIT
-    /// RESOLVED once it is missed on as many.
+    /// RESOLVED once it is missed on as many. A split is known by its fork, so a side that
+    /// gains or loses a node is the same split. The herd cannot check a split while one of its
+    /// nodes is away, so a miss of an open split counts only while every node its key names is
+    /// Running with fresh statistics; otherwise the evaluation is unknown.
     fn splits(&mut self, obs: &Observation, wall: u64, out: &mut Vec<Alert>) {
         let RuleState { open, streaks, .. } = &mut self.state;
-        let mut seen = BTreeMap::new();
-        for (network, split) in &obs.splits {
-            seen.entry(split_key(*network, split))
-                .or_insert((*network, split));
-        }
         let known = open.iter().chain(streaks.keys());
         let known = known.filter(|key| key.starts_with("split/"));
-        let keys: BTreeSet<String> = known.chain(seen.keys()).cloned().collect();
+        let known: BTreeSet<String> = known.cloned().collect();
+        let mut seen = BTreeMap::new();
+        for (network, split) in &obs.splits {
+            let fork = fork_key(*network, split);
+            // A known fork keeps its key, whoever is on its sides now.
+            let key = known.iter().find(|key| key.starts_with(&fork)).cloned();
+            let key = key.unwrap_or_else(|| format!("{fork}{}", sides_key(split)));
+            seen.entry(key).or_insert((*network, split));
+        }
+        let keys: BTreeSet<String> = known.into_iter().chain(seen.keys().cloned()).collect();
         for key in keys {
+            let (sighted, raised) = (seen.contains_key(&key), open.contains(&key));
+            if raised && !sighted && !watched(obs, &key, wall) {
+                continue;
+            }
             // A split's streak counts the evaluations in a row that disagree with its state; one
             // that agrees has none, and acts on nothing.
-            let disagree = seen.contains_key(&key) != open.contains(&key);
+            let disagree = sighted != raised;
             if streak(streaks, &key, disagree) < self.thresholds.split_confirm.max(1) {
                 continue;
             }
@@ -490,9 +502,12 @@ impl Rules {
                 continue;
             }
             open.remove(&key);
-            // The key names the split's nodes by their ids, each side sorted.
+            // After its fork, the key names the split's nodes by their ids, each side sorted.
             let networks = [Network::Mainnet, Network::Testnet].into_iter();
-            let side = |n: Network| Some((n, key.strip_prefix(&format!("split/{n}/"))?));
+            let side = |n: Network| {
+                let rest = key.strip_prefix(&format!("split/{n}/"))?;
+                Some((n, rest.split_once('/')?.1))
+            };
             if let Some((network, sides)) = networks.filter_map(side).next() {
                 let sides = sides.replace('/', " vs ").replace(',', ", ");
                 let text = format!("{network}: {sides}");
@@ -765,8 +780,17 @@ fn unix(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// `split`'s key: its network and each side's sorted ids, the lesser side first.
-fn split_key(network: Network, split: &Split) -> String {
+/// The start of `split`'s key, which names its fork: `split/<network>/<height>:<hash>:<hash>/`,
+/// the first divergent height and both sides' hashes there, sorted.
+fn fork_key(network: Network, split: &Split) -> String {
+    let (at, a, b) = &split.first_divergent;
+    let (a, b) = (hex(a).to_ascii_lowercase(), hex(b).to_ascii_lowercase());
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    format!("split/{network}/{at}:{a}:{b}/")
+}
+
+/// The rest of `split`'s key: each side's sorted ids, the lesser side first.
+fn sides_key(split: &Split) -> String {
     let side = |ids: &[NodeId]| {
         let mut ids: Vec<&str> = ids.iter().map(NodeId::as_str).collect();
         ids.sort_unstable();
@@ -774,7 +798,16 @@ fn split_key(network: Network, split: &Split) -> String {
     };
     let (a, b) = (side(&split.a), side(&split.b));
     let (a, b) = if a <= b { (a, b) } else { (b, a) };
-    format!("split/{network}/{a}/{b}")
+    format!("{a}/{b}")
+}
+
+/// Whether every node split `key` names is Running with fresh statistics, so that the herd's
+/// split check sees them all.
+fn watched(obs: &Observation, key: &str, wall: u64) -> bool {
+    let ids = key.splitn(4, '/').nth(3).unwrap_or_default();
+    let up = |n: &NodeObs| n.phase == Phase::Running && fresh(n, wall).is_some();
+    ids.split(['/', ','])
+        .all(|id| obs.nodes.iter().any(|n| n.id.as_str() == id && up(n)))
 }
 
 /// "Mainnet: zakura-a (tip 3,551,204 1a2b3c4d) vs zebrad-b (tip …): last common block …".
@@ -1345,7 +1378,10 @@ mod tests {
         let mut fake = Fake::new();
         let herd = |splits: Vec<Split>| {
             move |wall| Observation {
-                nodes: vec![running("zakura-a", 3_551_204, 3_551_204, wall)],
+                nodes: ["zakura-a", "zebrad-b", "zebrad-c"]
+                    .into_iter()
+                    .map(|name| running(name, 3_551_204, 3_551_204, wall))
+                    .collect(),
                 splits: splits
                     .iter()
                     .map(|s| (Network::Mainnet, s.clone()))
@@ -1855,6 +1891,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_split_holds_while_one_of_its_nodes_is_away() {
+        let mut fake = Fake::new();
+        // zakura-a left zebrad-b and zebrad-c's chain; a node Running is at the tip.
+        let herd = |phases: [Phase; 3], splits: Vec<Split>| {
+            move |wall| Observation {
+                nodes: ["zakura-a", "zebrad-b", "zebrad-c"]
+                    .into_iter()
+                    .zip(phases.clone())
+                    .map(|(name, phase)| match phase {
+                        Phase::Running => running(name, 3_551_204, 3_551_204, wall),
+                        phase => node(name, phase),
+                    })
+                    .collect(),
+                splits: splits
+                    .iter()
+                    .map(|s| (Network::Mainnet, s.clone()))
+                    .collect(),
+                ..Observation::default()
+            }
+        };
+        let splits = |alerts: Vec<Alert>| {
+            let kept = alerts
+                .into_iter()
+                .filter(|a| matches!(a.kind, AlertKind::ChainSplit | AlertKind::SplitResolved));
+            kept.map(|alert| alert.text).collect::<Vec<_>>()
+        };
+        let up = || [Phase::Running, Phase::Running, Phase::Running];
+        let all = split(&["zakura-a"], &["zebrad-b", "zebrad-c"]);
+        assert_eq!(
+            splits(fake.run(MIN, herd(up(), vec![all.clone()]))).len(),
+            1
+        );
+        // zebrad-b restarts: the herd shows the same fork without it, then nothing.
+        let restarting = [Phase::Running, Phase::Starting, Phase::Running];
+        let fewer = split(&["zakura-a"], &["zebrad-c"]);
+        assert_eq!(
+            splits(fake.run(2 * MIN, herd(restarting.clone(), vec![fewer]))),
+            [""; 0]
+        );
+        assert_eq!(
+            splits(fake.run(2 * MIN, herd(restarting, Vec::new()))),
+            [""; 0]
+        );
+        // zebrad-b gave up, then zebrad-c is stale too: the herd shows nothing.
+        let failed = Phase::Failed {
+            class: ExitClass::Crash,
+        };
+        let gave_up = [Phase::Running, failed.clone(), Phase::Running];
+        assert_eq!(
+            splits(fake.run(2 * MIN, herd(gave_up.clone(), Vec::new()))),
+            [""; 0]
+        );
+        let stale = move |wall| {
+            let mut obs = herd(gave_up.clone(), Vec::new())(wall);
+            obs.nodes[2].stats = Some(stats(3_551_204, 3_551_204, T0));
+            obs
+        };
+        assert_eq!(splits(fake.run(2 * MIN, stale)), [""; 0]);
+        // All back on their chains: still the one split; then healed, resolved once.
+        assert_eq!(splits(fake.run(2 * MIN, herd(up(), vec![all]))), [""; 0]);
+        assert_eq!(
+            splits(fake.run(2 * MIN, herd(up(), Vec::new()))),
+            ["SPLIT RESOLVED Mainnet: zakura-a vs zebrad-b, zebrad-c"]
+        );
+    }
+
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
     struct SplitMix64(u64);
 
@@ -1889,7 +1992,10 @@ mod tests {
         let mut rng = SplitMix64(0x5EED_A1E7);
         let pool = [
             split(&["alpha"], &["bravo"]),
-            split(&["alpha", "charlie"], &["bravo"]),
+            Split {
+                first_divergent: (3_551_195, "00aa".into(), "00bb".into()),
+                ..split(&["alpha", "charlie"], &["bravo"])
+            },
         ];
         let thresholds = Thresholds {
             chain_stall_mainnet: 300,
