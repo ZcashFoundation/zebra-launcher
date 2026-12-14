@@ -1254,10 +1254,7 @@ mod tests {
             T0,
         );
         let shown = format!("{crawl:?} {crawl:#?}");
-        assert_eq!(
-            shown,
-            ["Crawl { known: 65, open: 8, in_flight: 0 }"; 2].join(" ")
-        );
+        assert_eq!(shown, ["Crawl { known: 65, open: 8 }"; 2].join(" "));
         let dial = crawl.next(T0 + DAY).expect("a reprobe");
         let reached = answer(&["11.1.0.1:8233"], T0);
         assert!(
