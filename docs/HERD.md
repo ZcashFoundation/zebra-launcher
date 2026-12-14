@@ -156,8 +156,9 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   another chain), races and a node behind on the same chain (no split), chains apart from
   genesis on, and the cost of a split with a syncing node: after its first search, ten
   minutes ask the top node twice, the engine's own checks, and the syncing node nothing, also
-  within 1,000 blocks of a top that takes a block in every round. The actor tests run the
-  same cases over fake-zebrad's scripted chains (`bin/fake/chain.rs`).
+  within 1,000 blocks of a top that takes a block in every round; and a split whose check
+  can't finish (a failed probe, a node set aside or restarting) stays in the view. The actor
+  tests run the same cases over fake-zebrad's scripted chains (`bin/fake/chain.rs`).
 
 ## Goals and non-goals
 
@@ -588,6 +589,15 @@ the agreement's and its search goes deeper:
   settles. A split names its last common block (none when even the genesis blocks differ),
   both hashes at the first height that differs, and `past_rollback` when the lower side has
   more than 1,000 blocks of its own: neither side can switch to the other by itself.
+- **A check that can't finish** keeps the split as the last round showed it: a probe its pair
+  needs failed or waits for the next round (the round's 64 ran out), one of its nodes was not
+  placed, was set aside after two rounds of failed probes, is restarting or has not answered
+  for 45 s. So `HerdView.splits` never drops a split it did not check, and the alerts' SPLIT
+  RESOLVED never comes from a slow node. A split goes when a finished check finds its sides
+  joined or racing, when one of its nodes left (removed, stopped, halted, on another network
+  or back at genesis), and when fewer than two nodes run, as the herd then shows none. Kept,
+  it takes the place of this round's splits of fewer of its nodes, so its name, by which the
+  alerts know it, stays.
 - **Cost.** Its probes wait until the engine needs none, share the round's 64 and the per-node
   limits (two in flight, 3 s each), and its answers are kept apart from the engine's, so the
   agreement is the same with it or without it. It reads the engine's answers, so nodes the

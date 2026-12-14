@@ -241,7 +241,8 @@ pub struct HerdView {
     pub nodes: Vec<NodeInHerd>,
     /// The main branch first.
     pub branches: Vec<Branch>,
-    /// Every pair of chains the running nodes split on, syncing nodes included.
+    /// Every pair of chains the running nodes split on, syncing nodes included. A split the
+    /// round could not check again (a probe failed, a node not answering) stays as it was.
     #[serde(default)]
     pub splits: Vec<Split>,
     pub updated_at: SystemTime,

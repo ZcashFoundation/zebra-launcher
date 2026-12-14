@@ -1942,3 +1942,73 @@ fn a_catching_node_near_a_moving_top_costs_the_split_check_nothing() {
         assert_eq!(asked, expected, "own: {own}, climbs: {climbs}");
     }
 }
+
+/// A known split stays in the view while its check can't finish: in rounds where a probe it
+/// needs fails, while its minority node is set aside after two of them, and in the round it is
+/// back. A finished check that finds the chains joined drops it.
+#[test]
+fn a_split_stays_while_its_check_cannot_finish() {
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.run(10);
+    herd.chain.fork(&id(2), H - 9, H);
+    // Both sides keep mining, so the answers near the fork are asked again in every round.
+    let mine = |herd: &mut Harness, _: u64| herd.grow(&[0, 1, 2]);
+    let view = herd.run_with(20, mine);
+    let [known] = &view.splits[..] else {
+        panic!("one split: {:?}", view.splits);
+    };
+    let known = known.clone();
+    let same = |view: &HerdView| {
+        matches!(
+            &view.splits[..],
+            [split] if split.a == known.a
+                && split.b == known.b
+                && split.first_divergent.0 == known.first_divergent.0
+        )
+    };
+    herd.chain.fail(&id(2), true);
+    // Two rounds with failed probes, then 30 s aside.
+    for round in 0..10 {
+        let view = herd.run_with(0, mine);
+        if round == 3 {
+            assert_eq!(relation(&view, 2), Relation::Unknown, "set aside");
+        }
+        assert!(same(&view), "round {round}: {:?}", view.splits);
+    }
+    herd.chain.fail(&id(2), false);
+    for round in 0..10 {
+        let view = herd.run_with(0, mine);
+        assert!(same(&view), "back, round {round}: {:?}", view.splits);
+    }
+    // Joined: node 2 is back on the others' chain.
+    let top = herd.height(0);
+    herd.chain.put(&id(2), 0, top);
+    let view = herd.run(10);
+    assert!(view.splits.is_empty(), "{:?}", view.splits);
+    // A node that stops leaves the split at once. One restarting after a crash is only not
+    // checked, unless fewer than two nodes then run: the herd shows none, and nothing carries
+    // past it.
+    let backoff = Phase::Backoff {
+        until: SystemTime::UNIX_EPOCH,
+        crashes: 1,
+    };
+    for (count, phase, kept) in [
+        (3, Phase::Stopped, false),
+        (3, backoff.clone(), true),
+        (2, backoff, false),
+    ] {
+        let mut herd = Harness::new(Network::Mainnet, count, H);
+        herd.run(10);
+        let last = count - 1;
+        herd.chain.fork(&id(last), H - 9, H);
+        let mine = |herd: &mut Harness, _: u64| herd.grow(&(0..count).collect::<Vec<_>>());
+        assert_eq!(herd.run_with(20, mine).splits.len(), 1);
+        herd.nodes[last].phase = phase.clone();
+        let view = herd.run_with(0, mine);
+        assert_eq!(
+            view.splits.len(),
+            usize::from(kept),
+            "{count} nodes, {phase:?}"
+        );
+    }
+}
