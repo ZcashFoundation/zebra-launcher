@@ -104,3 +104,47 @@ sighting goes to the block origins with no IP.
 
 **Memory only.** The table, the sample and the sightings live in the crawler's memory, and their
 `Debug` prints counts, never an address. Turning crawling off drops them.
+
+### What Zeal sends
+
+Each connection, a probe or one of the listener's, is one task
+([`p2p/conn.rs`](../crates/launcher-core/src/p2p/conn.rs)). An operator can recognise Zeal by its
+`version`: the user agent `/Zeal:x.y.z/`, services 0 and relay 0, the sender's address `[::]:0`
+(which Zebra never dials or gossips), the highest protocol version of the own nodes on the network
+and their highest tip as its start height.
+
+- **Handshake.** Zeal connects within 3 s and sends its `version` at once. The remote's `version`
+  must arrive within 3 s, then Zeal sends `verack`, and the remote's `verack` must arrive within
+  3 s. Anything else in their place ends the connection.
+- **Probe.** When a `getaddr` is due, Zeal sends one and waits at most 10 s for a real dump: more
+  than one entry, or one that is not the node itself, answering meanwhile as the listener does.
+  Then, or right after the handshake when no `getaddr` is due, it closes. The connect time is kept
+  as the node's round trip.
+- **Listener.** The connection stays open and Zeal answers:
+
+  | The remote sends | Zeal answers |
+  |---|---|
+  | `ping` | `pong` with its nonce, at once |
+  | `getaddr` | an empty `addr` |
+  | `mempool` | an empty `inv` |
+  | `getheaders` | an empty `headers`, which Zebra and Zakura take as a full answer |
+  | `getdata` | `notfound` for the same entries, at most 1,000 |
+  | `getblocks` | nothing: no empty answer satisfies it, so the node waits for its own timeout |
+  | `inv` | nothing; with one or two block entries, it is timed as a sighting (above) |
+  | a second `version` | it closes the connection |
+  | anything else | nothing |
+
+  `getheaders`, `getblocks` and `getdata` are counted, as are Zeal's P2P bytes, dials and open
+  connections; the counts hold no address. Answering pings at once lets a Zakura count Zeal among
+  the 32 to 64 peers it tells about a new block first, picked mostly by the lowest latency, so a
+  listener connection can take one such seat from a peer that would relay the block: at most one
+  per remote.
+
+**Never sent:** `inv`, `addr` or `headers` with entries, `getdata`, `getblocks`, `getheaders`,
+`tx`, `block`, `sendcmpct`, or a second `version`. Zeal relays nothing.
+
+**When a connection closes.** A listener connection closes at its age (60 to 110 minutes), after
+3 minutes with no message, when a write takes over 10 s, when a message is not complete 30 s after
+its first byte, or past 4 MiB in and out in an hour. A probe has the same limits and closes past
+4 MiB in all. A frame the codec refuses also closes the connection
+([SECURITY.md](SECURITY.md#untrusted-input)), and each close is kept by its kind only.

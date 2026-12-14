@@ -705,7 +705,7 @@ pub(crate) fn usable(ip: IpAddr, port: u16) -> Option<SocketAddr> {
 /// A peer-written user agent as printable ASCII, anything else as `?`, then cut to
 /// [`MAX_AGENT`] bytes: bidi and zero-width characters cannot disguise it, and the cut cannot
 /// split a character.
-fn printable(agent: &str) -> String {
+pub(crate) fn printable(agent: &str) -> String {
     let ascii = |c: char| if (' '..='~').contains(&c) { c } else { '?' };
     agent.chars().map(ascii).take(MAX_AGENT).collect()
 }

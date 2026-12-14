@@ -1,0 +1,295 @@
+//! A P2P connection of Network crawling ([MAP.md](../../../../docs/MAP.md#what-zeal-sends)): each
+//! wait has a limit, each byte counts, Zeal sends only what [`Out`] holds and no `Debug` an IP.
+
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
+use std::sync::atomic::Ordering::Relaxed;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
+use std::{fmt, mem};
+
+use launcher_types::Network;
+use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout};
+
+use super::P2pCounters;
+use super::codec::{self, CodecError, Message, Out};
+use crate::net::PeerAddr;
+use crate::peers::{printable, report::implementation};
+
+/// A connection's limits, which tests shorten: `shake` to connect and for each of the remote's
+/// `version` and `verack`; `addr` for a probe's dump; `idle` for a listener connection's next
+/// message, which must then complete within `message`; `write`; `bytes` in and out an hour.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub shake: Duration,
+    pub addr: Duration,
+    pub idle: Duration,
+    pub message: Duration,
+    pub write: Duration,
+    pub bytes: u64,
+}
+
+pub const LIMITS: Limits = Limits {
+    shake: Duration::from_secs(3),
+    addr: Duration::from_secs(10),
+    idle: Duration::from_secs(180),
+    message: Duration::from_secs(30),
+    write: Duration::from_secs(10),
+    bytes: 4 << 20,
+};
+
+/// What Zeal's `version` says: the network's highest own protocol version and tip.
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    pub network: Network,
+    pub version: u32,
+    pub start_height: u32,
+    pub limits: Limits,
+}
+
+/// A probe, which sends `getaddr` if it is due, or listener connection `id` for `age`.
+#[derive(Clone, Copy, Debug)]
+pub enum Mode {
+    Probe { getaddr: bool },
+    Listen { id: u64, age: Duration },
+}
+
+/// A probe's handshake: the remote's version, implementation (from its cleaned agent), start
+/// height and `addr_recv`; its first real `addr` dump if asked for and in time; the connect time.
+pub struct Probe {
+    pub version: u32,
+    pub implementation: usize,
+    pub start_height: u32,
+    pub addr_recv: Option<PeerAddr>,
+    pub addrs: Vec<(u32, Option<PeerAddr>)>,
+    pub rtt: Duration,
+}
+
+impl fmt::Debug for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (v, h, n) = (self.version, self.start_height, self.addrs.len());
+        write!(f, "Probe {{ version: {v}, start_height: {h}, addrs: {n} }}")
+    }
+}
+
+/// Why a connection ended: past a limit ([`BUDGET`] for the bytes), a frame the codec refused
+/// (`Incomplete` when the remote closed), or a `version` or `verack` missing or out of place. A
+/// listener connection always ends with one, `Age` when it lasted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    Connect,
+    Handshake,
+    Codec(CodecError),
+    Slow,
+    Idle,
+    Write,
+    Age,
+}
+
+pub const BUDGET: Close = Close::Codec(CodecError::Io(ErrorKind::QuotaExceeded));
+
+/// Connects to `addr` (the only use of its raw address), sends `version` at once, completes the
+/// handshake, then probes or listens. A listener connection sends each block announcement to
+/// `events` as (`id`, hash, when read); a full channel drops it rather than stall the connection.
+pub async fn run(
+    addr: PeerAddr,
+    mode: Mode,
+    params: &Params,
+    counters: &P2pCounters,
+    events: &mpsc::Sender<(u64, [u8; 32], Instant)>,
+) -> Result<Probe, Close> {
+    let (limits, since, me) = (params.limits, Instant::now(), Some(addr));
+    counters.dials.fetch_add(1, Relaxed);
+    let stream = timeout(limits.shake, TcpStream::connect(addr.to_connect())).await;
+    let stream = stream.ok().and_then(Result::ok).ok_or(Close::Connect)?;
+    let rtt = since.elapsed();
+    counters.open.fetch_add(1, Relaxed);
+    let mut conn = Conn {
+        stream,
+        params,
+        counters,
+        since,
+        used: 0,
+    };
+    let hello = Out::Version(params.version, addr, params.start_height);
+    let Message::Version {
+        version,
+        addr_recv,
+        agent,
+        start_height,
+    } = conn.shake(hello).await?
+    else {
+        return Err(Close::Handshake);
+    };
+    let Message::Verack = conn.shake(Out::Verack).await? else {
+        return Err(Close::Handshake);
+    };
+    let mut probe = Probe {
+        version,
+        implementation: implementation(&printable(&String::from_utf8_lossy(&agent.0))),
+        start_height,
+        addr_recv,
+        addrs: Vec::new(),
+        rtt,
+    };
+    // A real dump: more than 1 entry, or 1 that is not the peer itself.
+    let dump = |message: &mut Message| match message {
+        Message::Addr(a) if a.len() > 1 || a.iter().any(|e| e.1 != me) => Some(mem::take(a)),
+        _ => None,
+    };
+    let heard = |id, message: &mut Message| {
+        if let Message::Inv(blocks) = message {
+            for hash in blocks {
+                let _ = events.try_send((id, *hash, Instant::now()));
+            }
+        }
+        None::<()>
+    };
+    match mode {
+        Mode::Probe { getaddr: false } => Ok(probe),
+        Mode::Probe { getaddr: true } => {
+            conn.send(Out::GetAddr).await?;
+            let dumped = timeout(limits.addr, conn.serve(dump)).await;
+            probe.addrs = dumped.unwrap_or(Ok(Vec::new()))?;
+            Ok(probe)
+        }
+        Mode::Listen { id, age } => match timeout(age, conn.serve(|m| heard(id, m))).await {
+            Ok(Err(close)) => Err(close),
+            _ => Err(Close::Age),
+        },
+    }
+}
+
+/// A connection's stream, which counts the bytes it reads and writes into the counters and the
+/// hour's budget, past which a read fails with `QuotaExceeded`.
+struct Conn<'a> {
+    stream: TcpStream,
+    params: &'a Params,
+    counters: &'a P2pCounters,
+    since: Instant,
+    used: u64,
+}
+
+impl fmt::Debug for Conn<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Conn {{ used: {} }}", self.used)
+    }
+}
+
+impl Drop for Conn<'_> {
+    fn drop(&mut self) {
+        self.counters.open.fetch_sub(1, Relaxed);
+    }
+}
+
+impl AsyncRead for Conn<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.stream).poll_read(cx, buf))?;
+        let n = (buf.filled().len() - before) as u64; // lossless: a usize fits in a u64
+        self.counters.bytes_in.fetch_add(n, Relaxed);
+        Poll::Ready(self.spend(n))
+    }
+}
+
+impl Conn<'_> {
+    fn spend(&mut self, n: u64) -> io::Result<()> {
+        if self.since.elapsed() >= Duration::from_secs(3_600) {
+            (self.since, self.used) = (Instant::now(), 0);
+        }
+        self.used = self.used.saturating_add(n);
+        let ok = self.used <= self.params.limits.bytes;
+        ok.then_some(()).ok_or(ErrorKind::QuotaExceeded.into())
+    }
+
+    async fn send(&mut self, out: Out<'_>) -> Result<(), Close> {
+        let frame = out.frame(self.params.network);
+        let n = frame.len() as u64; // lossless: a usize fits in a u64
+        self.counters.bytes_out.fetch_add(n, Relaxed);
+        self.spend(n).map_err(|_| BUDGET)?;
+        let wrote = timeout(self.params.limits.write, self.stream.write_all(&frame)).await;
+        wrote.ok().and_then(Result::ok).ok_or(Close::Write)
+    }
+
+    /// Sends `out`, then reads the remote's next message, whole within the handshake limit.
+    async fn shake(&mut self, out: Out<'_>) -> Result<Message, Close> {
+        self.send(out).await?;
+        let (limit, network) = (self.params.limits.shake, self.params.network);
+        let read = timeout(limit, codec::read(self, network, false)).await;
+        read.map_err(|_| Close::Handshake)?.map_err(Close::Codec)
+    }
+
+    /// The next message: its first byte within the idle limit, the rest within the message limit.
+    async fn next(&mut self) -> Result<Message, Close> {
+        let (limits, network) = (self.params.limits, self.params.network);
+        let first = timeout(limits.idle, self.stream.peek(&mut [0])).await;
+        let _ = first.map_err(|_| Close::Idle)?; // a failed peek fails the read
+        let read = timeout(limits.message, codec::read(self, network, true)).await;
+        read.map_err(|_| Close::Slow)?.map_err(Close::Codec)
+    }
+
+    /// Answers each message until `f` takes one: `pong`; an empty `addr`, `inv` or `headers` for
+    /// `getaddr`, `mempool` or `getheaders`; `notfound` for `getdata`; nothing for `getblocks`
+    /// (no empty answer satisfies it) or the rest. A second `version` closes.
+    async fn serve<T>(&mut self, mut f: impl FnMut(&mut Message) -> Option<T>) -> Result<T, Close> {
+        use Message::{GetBlocks, GetData, GetHeaders};
+        loop {
+            let mut message = self.next().await?;
+            if let Some(taken) = f(&mut message) {
+                return Ok(taken);
+            }
+            let asked = matches!(message, GetHeaders | GetBlocks | GetData(_));
+            self.counters.asked.fetch_add(u64::from(asked), Relaxed);
+            let out = match &message {
+                Message::Version { .. } => return Err(Close::Handshake),
+                Message::Ping(nonce) => Out::Pong(*nonce),
+                Message::GetAddr => Out::NoAddr,
+                Message::Mempool => Out::NoInv,
+                GetHeaders => Out::NoHeaders,
+                GetData(answer) => Out::NotFound(answer),
+                _ => continue,
+            };
+            self.send(out).await?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_prints_no_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").await;
+        let listener = listener.expect("a loopback port");
+        let at = listener.local_addr().expect("a bound address");
+        let stream = TcpStream::connect(at).await.expect("a loopback connect");
+        let params = Params {
+            network: Network::Mainnet,
+            version: 170_200,
+            start_height: 1,
+            limits: LIMITS,
+        };
+        let (counters, since) = (P2pCounters::default(), Instant::now());
+        counters.open.fetch_add(1, Relaxed);
+        let conn = Conn {
+            stream,
+            params: &params,
+            counters: &counters,
+            since,
+            used: 0,
+        };
+        assert_eq!(format!("{conn:?}"), "Conn { used: 0 }");
+        drop(conn);
+        assert_eq!(counters.open.load(Relaxed), 0, "dropping it closes it");
+    }
+}
