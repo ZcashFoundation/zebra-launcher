@@ -107,6 +107,7 @@ pub enum GeoState {
     Failed { kind: GeoFail },
 }
 
+/// Why a GeoIP job failed; `Disk` is a local write, rename or space error, which a retry repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GeoFail {
@@ -115,6 +116,7 @@ pub enum GeoFail {
     NotYetPublished,
     TooLarge,
     Invalid,
+    Disk,
 }
 
 /// The template a coinbase marks: 🦓 Zebra's, 🌸 Zakura's.
@@ -276,6 +278,12 @@ mod tests {
                     kind: GeoFail::NotYetPublished,
                 },
                 r#"{"state":"failed","kind":"not_yet_published"}"#,
+            ),
+            (
+                GeoState::Failed {
+                    kind: GeoFail::Disk,
+                },
+                r#"{"state":"failed","kind":"disk"}"#,
             ),
         ] {
             assert_eq!(serde_json::to_string(&state).expect("serializes"), json);
