@@ -387,7 +387,8 @@ impl Rules {
 
     /// STALLED and RECOVERED: a node that should run (Starting, Running or Backoff) whose
     /// height and headers have not risen for 30 min, or 2 h while Starting, and that is stale,
-    /// more than 3 blocks below the network's top or still Starting.
+    /// more than 3 blocks below the network's top, not at the tip by its own statistics, or
+    /// still Starting.
     fn stall(&mut self, node: &NodeObs, top: Option<u64>, now: Clock) -> Option<Alert> {
         let (id, key) = (&node.id, format!("stalled/{}", node.id));
         let RuleState { open, timers, .. } = &mut self.state;
@@ -420,7 +421,11 @@ impl Rules {
         }
         let (t, starting) = (&self.thresholds, node.phase == Phase::Starting);
         let limit = if starting { t.stall_starting } else { t.stall };
-        let behind = stats.is_none_or(|s| top.is_some_and(|top| top.saturating_sub(s.height) > 3));
+        // Behind Zeal's other nodes, or by its own statistics, as a lone node syncing is.
+        let behind = stats.is_none_or(|s| {
+            let below = top.is_some_and(|top| top.saturating_sub(s.height) > 3);
+            below || !at_tip(s.height, s.estimated_height, s.verification_progress)
+        });
         if timer.secs < limit || !(starting || behind) {
             return None;
         }
@@ -1015,11 +1020,11 @@ mod tests {
         }
     }
 
-    /// `name` Running on `network` with `peers`, at height 0 so no other rule fires.
+    /// `name` Running on `network` with `peers`, at height 0 of 0 so no other rule fires.
     fn peered(name: &str, network: Network, peers: PeerSample, wall: u64) -> NodeObs {
         NodeObs {
             network,
-            stats: Some(stats(0, 100, wall)),
+            stats: Some(stats(0, 0, wall)),
             peers: Some(peers),
             ..node(name, Phase::Running)
         }
@@ -2059,6 +2064,32 @@ mod tests {
             [before("alpha"), before("bravo"), before("charlie")],
             [true, true, false]
         );
+    }
+
+    #[test]
+    fn a_lone_node_that_stops_mid_sync_stalls() {
+        let mut fake = Fake::new();
+        let frozen = |wall| look(vec![running("alpha", 2_100_000, 3_700_000, wall)]);
+        assert_eq!(fake.run(30 * MIN, frozen), []);
+        assert_eq!(
+            texts(fake.step(30, frozen)),
+            ["STALLED alpha: no progress for 30m (running, block 2,100,000, 0 automatic restarts)"]
+        );
+        // A synced node in a Testnet lull: zebrad's estimate climbs a block every 75 s, and its
+        // progress keeps it at the tip.
+        let mut fake = Fake::new();
+        let lull = |wall: u64| {
+            look(vec![NodeObs {
+                network: Network::Testnet,
+                stats: Some(NodeStats {
+                    verification_progress: 0.99999,
+                    ..stats(3_000_000, 3_000_000 + (wall - T0) / 75, wall)
+                }),
+                ..node("alpha", Phase::Running)
+            }])
+        };
+        let alerts = fake.run(2 * HOUR, lull);
+        assert!(!kinds(&alerts).contains(&AlertKind::Stalled), "{alerts:?}");
     }
 
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
