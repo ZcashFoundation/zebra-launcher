@@ -220,6 +220,8 @@ pub struct Detector {
     /// The previous stderr line was `thread '...' panicked at ...`, so the next
     /// non-empty line is the panic message.
     pending_panic: bool,
+    /// The event [`Self::detect`] last returned is a panic's.
+    panicked: bool,
     /// The listener zebrad last said it was opening, for a bind error that
     /// does not name it.
     opening: Option<String>,
@@ -231,17 +233,26 @@ impl Detector {
         Self {
             dialect,
             pending_panic: false,
+            panicked: false,
             opening: None,
         }
     }
 
     /// Feeds one line and returns the event it carries, if any.
     pub fn detect(&mut self, line: &LogLine) -> Option<LogEvent> {
+        self.panicked = false;
         match line.stream {
             LogStream::Stdout => self.detect_stdout(line),
             LogStream::Stderr => self.detect_stderr(line),
             LogStream::Launcher => None,
         }
+    }
+
+    /// Whether the event [`Self::detect`] last returned is a panic's message. A panic need not
+    /// end the process: Zakura's unwind, and it catches those of the tasks it can drop, such as
+    /// a peer's.
+    pub fn was_panic(&self) -> bool {
+        self.panicked
     }
 
     fn detect_stderr(&mut self, line: &LogLine) -> Option<LogEvent> {
@@ -251,6 +262,7 @@ impl Detector {
                 return None;
             }
             self.pending_panic = false;
+            self.panicked = true;
             return Some(classify_panic(message));
         }
         if message.starts_with("thread '") && message.contains("panicked at") {

@@ -29,6 +29,7 @@
 //!
 //! | `panic` | panics after start-up, before its RPC opens: an abort (134) as zebrad, exit 101 as Zakura |
 //! | `quic-in-use` | as Zakura, logs that its QUIC listener's address is in use and exits 1, before its RPC opens |
+//! | `caught-panic` | like `ok`, but prints a panic's report to stderr after start-up and runs on, as Zakura does after a panic it catches; the panic's text says "already in use" |
 //!
 //! `FAKE_ZEBRAD_IMPL=zakura` plays Zakura: `zakurad 1.9.1 --version`, `zakurad::` and
 //! `zakura_` targets, "Zakura" and "zakura" in its configuration and fatal errors, a locked
@@ -622,6 +623,15 @@ async fn run(
                 reported_version()
             ),
         ),
+        // Zakura's panic hook prints the report of a panic it catches, as of a peer's task,
+        // and the node runs on.
+        "caught-panic" => {
+            eprintln!(
+                "\nthread 'tokio-runtime-worker' ({}) panicked at zakura-network/src/peer/codec.rs:625:21:",
+                std::process::id()
+            );
+            eprintln!("fake-zebrad: simulated caught panic, whose text says already in use");
+        }
         "non-utf8" => {
             let mut stdout = std::io::stdout().lock();
             let _ = stdout.write_all(b"\xff\xfe invalid utf-8 bytes on this line\n");

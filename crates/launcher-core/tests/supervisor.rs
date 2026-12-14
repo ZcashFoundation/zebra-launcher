@@ -284,6 +284,65 @@ async fn a_zakura_node_runs_stops_and_is_classified() {
     }
 }
 
+/// The message of fake-zebrad's `caught-panic` panic.
+const CAUGHT_PANIC: &str = "simulated caught panic";
+
+/// A Zakura node in the `caught-panic` mode, which panics after start-up and runs on, as Zakura
+/// does after a panic it catches: started, and run on 500 ms past its panic, where a panic
+/// counts as how a run ends only if it ends within 100 ms.
+async fn outlived_caught_panic() -> (Fixture, Monitored) {
+    let mut fx = zakura_fixture("caught-panic");
+    fx.config.panic_exit_within = Duration::from_millis(100);
+    let handle = fx.spawn();
+    let mut sub = within(handle.subscribe()).await.expect("subscribe");
+    within(handle.start()).await.expect("start");
+    while !contains(&sub.history, CAUGHT_PANIC) {
+        sub.history
+            .push(within(sub.live.recv()).await.expect("live line"));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    (fx, handle)
+}
+
+/// Zakura catches the panics of the tasks it can drop, as a peer's, and runs on: a stop long
+/// after one is clean and does not name the panic, though its text names a cause that a
+/// restart cannot fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_zakura_outlives_is_not_how_a_stop_ends() {
+    let (_fx, handle) = outlived_caught_panic().await;
+    within(handle.stop()).await.expect("stop");
+    let exit = handle.status().last_exit.expect("exit recorded");
+    assert_eq!(exit.class, ExitClass::Clean, "{exit:?}");
+    let detail = exit.detail.as_deref().unwrap_or_default();
+    assert!(!detail.contains(CAUGHT_PANIC), "{exit:?}");
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// A kill of a Zakura that outlived a panic is a crash by the kill's signal, and is restarted:
+/// the panic is neither its detail nor, by its text, a cause that refuses a restart.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_zakura_outlives_is_not_how_a_kill_ends() {
+    let (_fx, handle) = outlived_caught_panic().await;
+    let pid = handle.status().pid.expect("zakurad runs");
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+    let killed = SystemTime::now();
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL).expect("kill zakurad");
+    let status = wait_status(&handle, LIMIT, "the kill's exit", |s| {
+        s.last_exit.as_ref().is_some_and(|exit| exit.at >= killed)
+    })
+    .await;
+    let exit = status.last_exit.expect("exit recorded");
+    assert_eq!(exit.class, ExitClass::Crash, "{exit:?}");
+    assert_eq!(
+        exit.detail.as_deref(),
+        Some("killed by signal 9"),
+        "{exit:?}"
+    );
+    wait_status(&handle, LIMIT, "the restart", |s| s.run == 2).await;
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 /// Only the current run's Ready makes it Running: one from an earlier run, sent before a
 /// restart, leaves the next run Starting and its start waiting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -146,6 +146,8 @@ struct Exited {
     /// they only mark the run as stopped (no restart) and are answered when
     /// it is finalized.
     late_stop: Option<Vec<oneshot::Sender<()>>>,
+    /// When the exit was seen.
+    at: Instant,
     drain_deadline: Instant,
 }
 
@@ -176,6 +178,7 @@ impl RunState {
         &mut self,
         outcome: ExitOutcome,
         late_stop: Option<Vec<oneshot::Sender<()>>>,
+        at: Instant,
         drain_deadline: Instant,
     ) {
         let stop = match std::mem::replace(self, RunState::Starting) {
@@ -191,6 +194,7 @@ impl RunState {
             outcome,
             stop,
             late_stop,
+            at,
             drain_deadline,
         });
     }
@@ -223,6 +227,9 @@ struct Run {
     /// decides the exit class over the exit code.
     deterministic_cause: Option<ExitClass>,
     detail: Option<String>,
+    /// A panic logged in this run, kept apart until the run ends or logs another cause: it
+    /// counts only if the run ends soon after it ([`SupervisorConfig::panic_exit_within`]).
+    panic: Option<LoggedPanic>,
     stdout_eof: bool,
     stderr_eof: bool,
     state: RunState,
@@ -241,6 +248,69 @@ struct Run {
     expected_sha256: Option<String>,
     /// Keeps the run's release folder alive until the run is finalized.
     _program_lease: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// A panic a run logged: Zakura catches those of the tasks it can drop and runs on, so a panic
+/// is how a run ended only if it ended soon after.
+struct LoggedPanic {
+    at: Instant,
+    cause: Option<ExitClass>,
+    message: Option<String>,
+}
+
+impl Run {
+    /// Keeps what `event`, logged at `at`, says about how the run ends: the first deterministic
+    /// cause and the first message, in the order they were logged. A panic's (`panicked`) waits
+    /// in [`Run::panic`] until the run ends or logs another cause, which settle it.
+    fn note(&mut self, event: LogEvent, panicked: bool, at: Instant, within: Duration) {
+        let cause = classify_event(&event);
+        let message = match event {
+            LogEvent::FatalError { message }
+            | LogEvent::Panic { message }
+            | LogEvent::DbLocked { message }
+            | LogEvent::DbOpenFailed { message }
+            | LogEvent::PortInUse { message }
+            | LogEvent::EosHalt { message } => Some(message),
+            _ => None,
+        };
+        if panicked {
+            // The first panic counts, unless the run outlived it: a caught panic may be
+            // followed by the one that ends the run.
+            if self
+                .panic
+                .as_ref()
+                .is_none_or(|panic| at.saturating_duration_since(panic.at) > within)
+            {
+                self.panic = Some(LoggedPanic { at, cause, message });
+            }
+            return;
+        }
+        if cause.is_none() && message.is_none() {
+            return;
+        }
+        self.settle_panic(at, within);
+        self.keep(cause, message);
+    }
+
+    /// Keeps the panic logged at most `within` before `at`, the run's end or a later cause, as
+    /// how the run ends; drops an older one, which the run outlived.
+    fn settle_panic(&mut self, at: Instant, within: Duration) {
+        if let Some(panic) = self.panic.take()
+            && at.saturating_duration_since(panic.at) <= within
+        {
+            self.keep(panic.cause, panic.message);
+        }
+    }
+
+    /// Keeps `cause` and `message` where the run has none yet.
+    fn keep(&mut self, cause: Option<ExitClass>, message: Option<String>) {
+        if self.deterministic_cause.is_none() {
+            self.deterministic_cause = cause;
+        }
+        if let Some(message) = message {
+            self.detail.get_or_insert(message);
+        }
+    }
 }
 
 pub(super) struct Actor {
@@ -903,6 +973,7 @@ impl Actor {
             detector: Detector::new(self.config.command.imp.dialect),
             deterministic_cause: None,
             detail: None,
+            panic: None,
             stdout_eof: false,
             stderr_eof: false,
             state: RunState::Starting,
@@ -1129,8 +1200,9 @@ impl Actor {
                 };
                 if let Some(run) = self.run.as_mut() {
                     let late = run.late_stop.take();
+                    let now = Instant::now();
                     run.state
-                        .on_exit(outcome, late, Instant::now() + self.config.exit_drain);
+                        .on_exit(outcome, late, now, now + self.config.exit_drain);
                 }
                 self.maybe_finalize().await;
             }
@@ -1177,9 +1249,14 @@ impl Actor {
     }
 
     async fn finalize(&mut self) {
-        let Some(run) = self.run.take() else {
+        let Some(mut run) = self.run.take() else {
             return;
         };
+        let ended = match &run.state {
+            RunState::Exited(exited) => exited.at,
+            RunState::Stopping(_) | RunState::Starting | RunState::Running => Instant::now(),
+        };
+        run.settle_panic(ended, self.config.panic_exit_within);
         let no_outcome = || ExitOutcome {
             code: None,
             signal: None,
@@ -1402,18 +1479,13 @@ impl Actor {
         if let Some(run) = self.run.as_mut()
             && let Some(event) = run.detector.detect(&line)
         {
-            if run.deterministic_cause.is_none() {
-                run.deterministic_cause = classify_event(&event);
-            }
-            if let LogEvent::FatalError { message }
-            | LogEvent::Panic { message }
-            | LogEvent::DbLocked { message }
-            | LogEvent::DbOpenFailed { message }
-            | LogEvent::PortInUse { message }
-            | LogEvent::EosHalt { message } = event
-            {
-                run.detail.get_or_insert(message);
-            }
+            let panicked = run.detector.was_panic();
+            run.note(
+                event,
+                panicked,
+                Instant::now(),
+                self.config.panic_exit_within,
+            );
         }
     }
 
