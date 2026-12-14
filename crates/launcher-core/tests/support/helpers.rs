@@ -6,9 +6,11 @@
 #![allow(dead_code)]
 
 use std::{
+    ffi::OsStr,
     future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -20,10 +22,15 @@ use launcher_core::{
     monitor::{self, Cadence, MonitorConfig, MonitorOutput},
     policy::RestartPolicy,
     process::ZebradCommand,
+    rpc::RpcClient,
     supervisor::{self, BeforeSpawn, Listener, SupervisorConfig, SupervisorHandle},
 };
 use launcher_types::{LogLine, PortRole, Status};
-use tokio::{sync::mpsc, time::timeout};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    sync::mpsc,
+    time::timeout,
+};
 use tracing::{
     Event, Level, Subscriber,
     field::{Field, Visit},
@@ -143,6 +150,116 @@ pub fn fake_zebrad_command(mode: &str, config: &Path) -> ZebradCommand {
         ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "50".into()),
     ];
     command
+}
+
+/// A fake-zebrad started on its own by [`spawn_fake`], killed when dropped.
+pub struct RunningFake {
+    pub child: tokio::process::Child,
+    /// A client of its RPC endpoint, with its cookie.
+    pub client: RpcClient,
+    /// Its health endpoint, if it was asked for one.
+    pub health: Option<SocketAddr>,
+    /// Its folder: its `zebrad.toml` and its cookie folder `rpc`.
+    pub dir: tempfile::TempDir,
+}
+
+/// Starts `fake-zebrad -c zebrad.toml start` in a folder of its own, with `env`, its RPC
+/// endpoint on a port it picks, and, with `health`, zebrad's health endpoint on a port free a
+/// moment ago. Returns once they are open.
+pub async fn spawn_fake(env: &[(&str, &OsStr)], health: bool) -> RunningFake {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let cookie_dir = dir.path().join("rpc");
+    let cookie_dir_toml = toml_edit::Value::from(cookie_dir.to_str().expect("a UTF-8 tempdir"));
+    let health = health.then(|| SocketAddr::from(([127, 0, 0, 1], free_ports(1)[0])));
+    let health_toml = health.map_or_else(String::new, |addr| {
+        format!("[health]\nlisten_addr = \"{addr}\"\n")
+    });
+    let config = dir.path().join("zebrad.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[rpc]\nlisten_addr = \"127.0.0.1:0\"\ncookie_dir = {cookie_dir_toml}\n{health_toml}"
+        ),
+    )
+    .expect("write the config");
+    let mut child = tokio::process::Command::new(fake_zebrad())
+        .arg("-c")
+        .arg(&config)
+        .arg("start")
+        .env("FAKE_ZEBRAD_HEARTBEAT_MS", "60000")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("fake-zebrad spawns");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    // The health endpoint opens after the RPC endpoint.
+    let rpc = within(async {
+        let mut rpc = None;
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("stdout is readable")
+                .expect("fake-zebrad opened its endpoints before exiting");
+            assert!(
+                !line.contains("could not bind the health endpoint"),
+                "{line}"
+            );
+            if let Some((_, addr)) = line.split_once("Opened RPC endpoint at ") {
+                rpc = Some(addr.trim().parse::<SocketAddr>().expect("a socket address"));
+            }
+            let open = health.is_none() || line.contains("opened health endpoint at");
+            if let Some(rpc) = rpc.filter(|_| open) {
+                return rpc;
+            }
+        }
+    })
+    .await;
+    // Keep draining stdout so the fake never blocks on a full pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    RunningFake {
+        child,
+        client: RpcClient::new(rpc, cookie_dir.join(".cookie")),
+        health,
+        dir,
+    }
+}
+
+/// Replaces fake-zebrad's control file (`FAKE_ZEBRAD_CONTROL`) at `path` with `text` in one
+/// step, so the fake never reads half of it.
+pub fn write_control(path: &Path, text: &str) {
+    let next = path.with_extension("next");
+    std::fs::write(&next, text).expect("write the next control file");
+    std::fs::rename(&next, path).expect("replace the control file");
+}
+
+/// The status code of `GET path` on the HTTP server at `addr`, such as fake-zebrad's health
+/// endpoint.
+pub async fn http_status(addr: SocketAddr, path: &str) -> u16 {
+    within(async {
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connects");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("sends the request");
+        let mut answer = String::new();
+        stream
+            .read_to_string(&mut answer)
+            .await
+            .expect("reads the answer");
+        answer
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("an HTTP status line: {answer:?}"))
+    })
+    .await
 }
 
 /// A supervisor configuration for fast tests: a 3 s stop grace, a 500 ms

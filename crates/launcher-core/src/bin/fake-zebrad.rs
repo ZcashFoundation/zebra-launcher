@@ -80,7 +80,7 @@
 //! network upgrades, eight peers with user agents and ping times, and an end
 //! of support dated from its tip as zebrad dates it, see [`end_of_service`]),
 //! `getblockhash` with a hash derived from the height up to its tip
-//! (`fake/chain.rs`) and zebrad's `-8` above it,
+//! (`fake/chain.rs`, and its chain below) and zebrad's `-8` above it,
 //! `fakegetcallcounts` with what the fake counted so far (below), and
 //! `-32601` to anything else, `getnodeaddresses` included, as zebrad 7.3.0 does.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
@@ -124,10 +124,33 @@
 //! address is taken it logs a warning and carries on without the listener,
 //! where zebrad would abort (the `port-in-use` mode plays that).
 //!
+//! `FAKE_ZEBRAD_CHAIN="start=H,rate=B/s,headers_ahead=K,stall_at=H,fork_at=H,fork_seed=N,ready_at=H"`
+//! scripts its chain (`fake/chain.rs`), for the alert tests: a tip that moves, and forks. Any
+//! key may be left out, and lines separate entries as commas do. `FAKE_ZEBRAD_CONTROL=<file>`
+//! names a file of the same entries that the fake reads again at each call that needs the
+//! chain, over the variable's, so a test can split, heal or stall a chain while it runs (write
+//! it whole and rename it in place). A control file over 4,096 bytes, one that cannot be read
+//! or a wrong entry fails each such call with `-32000`, and `/ready` with 500:
+//!
+//! | key | default | gives |
+//! |---|---|---|
+//! | `start` | 2,500,000 | the tip at `Starting zebrad` |
+//! | `rate` | 0 | blocks a second from then, a decimal up to 1,000, `/s` optional; the tip is counted from start-up, so a new `start` or `rate` moves it at once |
+//! | `headers_ahead` | 0 | `headers` and `estimatedheight` that far above the tip, and `verificationprogress` their ratio |
+//! | `stall_at` | none | the height the tip stops at (`none` clears it); one below the tip takes the tip back |
+//! | `fork_at` | 0 | the last block every seed shares |
+//! | `fork_seed` | 0 | the blocks above `fork_at`, the best block and `getblockhash`'s: 0 is the unscripted fake's chain, any other seed a fork of its own |
+//! | `ready_at` | 0 | the height from which `/ready` answers 200 |
+//! | `connections` | 8 | `getinfo`'s `connections` |
+//!
+//! Heights fit zebrad's `u32`. With either variable `getblockchaininfo` answers the chain's
+//! `blocks`, `headers`, `estimatedheight`, `verificationprogress` and `bestblockhash`, and
+//! `getinfo` its `blocks` and `connections`; without, the tip stays at 2,500,000.
+//!
 //! When the config sets `health.listen_addr`, the fake binds it as zebrad's
 //! health endpoint, the same way, and answers `GET /healthy` with 200 and
 //! `GET /ready` with 503 until `FAKE_ZEBRAD_READY_AT_MS` (default 0) have
-//! passed since `Starting zebrad`, then with 200.
+//! passed since `Starting zebrad` and the tip is at the chain's `ready_at`, then with 200.
 //!
 //! `fakegetcallcounts` answers an object with one count per key, since the
 //! start; its own calls are not counted:
@@ -998,16 +1021,21 @@ fn metrics_page(path: &str) -> (&'static str, Cow<'static, str>) {
 }
 
 /// zebrad's health endpoint: `/healthy` always, and `/ready`, counted, once
-/// `FAKE_ZEBRAD_READY_AT_MS` have passed since `Starting zebrad`.
+/// `FAKE_ZEBRAD_READY_AT_MS` have passed since `Starting zebrad` and the tip is at the chain's
+/// `ready_at`; 500 while the control file cannot be read.
 fn health_page(path: &str) -> (&'static str, Cow<'static, str>) {
     let (status, body) = match path {
         "/healthy" => ("200 OK", "ok"),
         "/ready" => {
             READY_ASKS.fetch_add(1, Ordering::Relaxed);
             let ready_at = env_millis("FAKE_ZEBRAD_READY_AT_MS", 0);
-            match STARTED.get() {
-                Some(started) if started.elapsed() >= ready_at => ("200 OK", "ok"),
-                _ => ("503 Service Unavailable", "syncing"),
+            let timed = STARTED
+                .get()
+                .is_some_and(|started| started.elapsed() >= ready_at);
+            match chain_now() {
+                Err(_) => ("500 Internal Server Error", "control file"),
+                Ok(now) if timed && now.tip >= now.chain.ready_at => ("200 OK", "ok"),
+                Ok(_) => ("503 Service Unavailable", "syncing"),
             }
         }
         _ => ("404 Not Found", ""),
@@ -1254,8 +1282,21 @@ async fn handle_rpc(body: &[u8]) -> Value {
                     "error": { "code": code, "message": "simulated failure" },
                 });
             }
-            if method == "getblockhash" {
-                return block_hash_answer(id, request.get("params"));
+            let now = match method {
+                "getblockchaininfo" | "getinfo" | "getblockhash" => match chain_now() {
+                    Ok(now) => Some(now),
+                    Err(err) => {
+                        return json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": err },
+                        });
+                    }
+                },
+                _ => None,
+            };
+            if let (Some(now), "getblockhash") = (&now, method) {
+                return block_hash_answer(id, request.get("params"), now);
             }
             let from_file = match method {
                 "getpeerinfo" => peers::peer_info(),
@@ -1273,7 +1314,11 @@ async fn handle_rpc(body: &[u8]) -> Value {
                 }
                 None => {}
             }
-            let result = match canned(method) {
+            let result = match now {
+                Some(now) => on_chain(method, canned(method), &now),
+                None => canned(method),
+            };
+            let result = match result {
                 info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
                 result => result,
             };
@@ -1305,15 +1350,67 @@ fn named_in(name: &str, method: &str) -> bool {
     std::env::var(name).is_ok_and(|list| list.split(',').any(|entry| entry.trim() == method))
 }
 
+/// The chain the answers follow now ([`chain::scripted`]), and its tip.
+struct Now {
+    chain: chain::Chain,
+    tip: u64,
+    /// Whether `FAKE_ZEBRAD_CHAIN` or `FAKE_ZEBRAD_CONTROL` is set: `getblockchaininfo` keeps its
+    /// canned heights and best block otherwise.
+    scripted: bool,
+}
+
+/// The chain now, its tip counted from `Starting zebrad`; the error's text when the control
+/// file cannot be read or an entry is wrong.
+fn chain_now() -> Result<Now, String> {
+    let scripted = chain::scripted()?;
+    let elapsed = STARTED.get().map_or(Duration::ZERO, Instant::elapsed);
+    let is_scripted = scripted.is_some();
+    let chain = scripted.unwrap_or_default();
+    Ok(Now {
+        tip: chain.tip(elapsed),
+        chain,
+        scripted: is_scripted,
+    })
+}
+
+/// `result`, the canned answer of `method`, on the chain `now`: `getinfo`'s `blocks` and
+/// `connections`, and a scripted chain's heights, progress and best block in
+/// `getblockchaininfo`.
+fn on_chain(method: &str, mut result: Value, now: &Now) -> Value {
+    let pairs = match method {
+        "getinfo" => vec![
+            ("blocks", json!(now.tip)),
+            ("connections", json!(now.chain.connections)),
+        ],
+        "getblockchaininfo" if now.scripted => {
+            let headers = now.tip.saturating_add(now.chain.headers_ahead);
+            // A ratio of two heights: `as` loses only digits a progress does not show.
+            let progress = now.tip as f64 / headers.max(1) as f64;
+            vec![
+                ("blocks", json!(now.tip)),
+                ("headers", json!(headers)),
+                ("estimatedheight", json!(headers)),
+                ("verificationprogress", json!(progress)),
+                ("bestblockhash", json!(now.chain.hash(now.tip))),
+            ]
+        }
+        _ => Vec::new(),
+    };
+    for (key, value) in pairs {
+        result[key] = value;
+    }
+    result
+}
+
 /// `getblockhash [height]`: the hash of a block up to the tip, and zebrad's
 /// error above it or for a height that isn't one.
-fn block_hash_answer(id: Value, params: Option<&Value>) -> Value {
+fn block_hash_answer(id: Value, params: Option<&Value>, now: &Now) -> Value {
     let height = params
         .and_then(|params| params.get(0))
         .and_then(Value::as_i64);
     match height.and_then(|height| u64::try_from(height).ok()) {
-        Some(height) if height <= chain::TIP => {
-            json!({ "jsonrpc": "2.0", "id": id, "result": chain::block_hash(height) })
+        Some(height) if height <= now.tip => {
+            json!({ "jsonrpc": "2.0", "id": id, "result": now.chain.hash(height) })
         }
         _ => json!({
             "jsonrpc": "2.0",
