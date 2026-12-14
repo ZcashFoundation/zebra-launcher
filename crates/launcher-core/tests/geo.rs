@@ -1,7 +1,7 @@
 //! The GeoIP actor against a local fake DB-IP, with the clock in December 2026: a month's file
 //! becomes the table in use and the older one goes; a 404 for this month falls back to the month
 //! before, or is "not yet published" while that one is installed; a second Fetch during the build
-//! is the first; both missing; the download's caps, a stall and Cancel; a file that does not
+//! is the first; a month the clock turns to while Zeal runs is offered; both missing; the download's caps, a stall and Cancel; a file that does not
 //! decompress or passes the uncompressed cap; cleanup at start, until which the view is
 //! `Building`, not `Absent`; and the production client, which sends no `http:` request.
 
@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -272,6 +272,35 @@ async fn this_month_missing_with_the_one_before_installed_is_not_yet_published()
         "only this month is asked"
     );
     assert_eq!(files(root.path()), ["dbip-city-lite-2026-11.zgeo"]);
+}
+
+/// The clock of the test whose month turns, in seconds since 1970: 2026-12-15 00:00 UTC at first.
+static TURNING: AtomicU64 = AtomicU64::new(1_797_292_800);
+
+fn turning() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(TURNING.load(Ordering::SeqCst))
+}
+
+/// Zeal left running through the month's turn (in the tray, say) offers the new month within an
+/// hour, and asks DB-IP nothing on its own.
+#[tokio::test(start_paused = true)]
+async fn ready_offers_the_month_the_clock_turns_to_within_an_hour() {
+    let (addr, requests) = serve(Site::new()).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    install(root.path(), "2026-12");
+    let config = GeoConfig {
+        now: turning,
+        ..config(root.path(), addr)
+    };
+    let mut handle = geo::spawn(config);
+    until(&mut handle, GeoState::Ready { newer: false }).await;
+
+    // 2027-01-15 00:00 UTC.
+    TURNING.store(1_799_971_200, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    let view = until(&mut handle, GeoState::Ready { newer: true }).await;
+    assert_eq!(month(&view), Some("2026-12"));
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

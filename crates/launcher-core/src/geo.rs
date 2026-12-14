@@ -24,6 +24,8 @@ const MAX_DOWNLOAD: u64 = 160 << 20;
 const STALL: Duration = Duration::from_secs(60);
 const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TABLE: &str = "dbip-city-lite-";
+/// How often an idle `Ready` reads the clock, to offer a month it has turned to.
+const RECHECK: Duration = Duration::from_secs(3600);
 
 /// Where the table lives, where it comes from, the download's caps, the build's, and the clock
 /// that gives the month; tests replace all but `dir`. An `http:` base is for tests.
@@ -92,7 +94,20 @@ type Out = watch::Sender<GeoView>;
 
 async fn run(config: GeoConfig, out: Out, mut cmds: mpsc::Receiver<GeoCmd>) {
     out.send_replace(idle(tidy(&config.dir).await.map(Arc::new), config.now));
-    while let Some(cmd) = cmds.recv().await {
+    loop {
+        let Ok(cmd) = tokio::time::timeout(RECHECK, cmds.recv()).await else {
+            out.send_if_modified(|view| {
+                let ready = matches!(view.state, GeoState::Ready { .. });
+                let state = idle(view.table.clone(), config.now).state;
+                let turned = ready && state != view.state;
+                if turned {
+                    view.state = state;
+                }
+                turned
+            });
+            continue;
+        };
+        let Some(cmd) = cmd else { break };
         let GeoCmd::Fetch = cmd else { continue };
         let GeoView { state, table } = out.borrow().clone();
         let built = tokio::select! {

@@ -32,8 +32,8 @@ is asked for. Zeal makes no request in the background.
   table in use.
 - A 404 for this month while last month's table is installed is "not yet published" (DB-IP
   publishes during the 1st), and that table stays in use.
-- Once the clock's month is past the table's, the map offers the newer month; Zeal never fetches
-  it on its own.
+- Once the clock's month is past the table's, the map offers the newer month, within the hour
+  while Zeal keeps running; Zeal never fetches it on its own.
 
 **The download.** HTTPS only, and no redirect may leave HTTPS. It is refused past 160 MiB,
 whether the server declares that size or sends it, after 60 s with no byte, or after 30 minutes
