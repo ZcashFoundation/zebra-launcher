@@ -173,6 +173,9 @@ pub struct SyncRecord {
     pub at_synced: Option<Row>,
     /// SYNC TIMEOUT was raised.
     pub timed_out: bool,
+    /// Its first answer was at the tip (`/ready`, or [`at_tip`] above height 0): it synced
+    /// before Zeal saw it, so the record times no sync and SYNCED is never raised.
+    pub synced_before: bool,
 }
 
 /// What the rules remember between steps. Its serialized part is `alerts.json`; its timers
@@ -301,9 +304,15 @@ impl Rules {
             None => return None,
         };
         let stats = fresh(node, wall);
+        if record.start_height.is_none()
+            && let Some(s) = stats
+        {
+            let synced = at_tip(s.height, s.estimated_height, s.verification_progress);
+            record.synced_before = s.ready == Some(true) || (s.height > 0 && synced);
+        }
         record.start_height = record.start_height.or(stats.map(|s| s.height));
         record.at_start = record.at_start.or(node.counters);
-        if record.synced_at.is_some() {
+        if record.synced_at.is_some() || record.synced_before {
             return None;
         }
         let (id, key) = (&node.id, format!("at_tip/{}", node.id));
@@ -437,7 +446,8 @@ impl Rules {
     fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
         let top = top(obs, network, now.wall)?;
         let sync = &self.state.sync;
-        let synced = |n: &NodeObs| sync.get(&n.id).is_some_and(|r| r.synced_at.is_some());
+        let synced = |r: &SyncRecord| r.synced_at.is_some() || r.synced_before;
+        let synced = |n: &NodeObs| sync.get(&n.id).is_some_and(synced);
         let synced = obs.nodes.iter().any(|n| n.network == network && synced(n));
         let t = &self.thresholds;
         let limit = match network {
@@ -1100,7 +1110,8 @@ mod tests {
                 },
             ])
         };
-        assert_eq!(kinds(&fake.step(0, herd)), [AlertKind::Synced]);
+        // charlie synced before Zeal saw it: no SYNCED, but it counts for CHAIN STALLED.
+        assert_eq!(fake.step(0, herd), []);
         assert_eq!(fake.run(25 * MIN, herd), []);
         // The computer sleeps 8 hours: the wall clock jumps, the monotonic one stands still.
         fake.wall += 8 * HOUR;
@@ -1206,10 +1217,12 @@ mod tests {
             "SYNCED bravo in 1m (tip 3,000,000, partial from 1,000,000)"
         );
         assert_eq!(fake.run(10 * MIN, at_tip), []);
-        // Forgetting it (its data deleted) makes its next sync a first one.
+        // Forgetting it (its data deleted) makes its next sync, from genesis, a first one.
         fake.rules.state.forget(&id("bravo"));
         let saved = serde_json::to_value(&fake.rules.state).unwrap();
         assert_eq!(saved, serde_json::to_value(RuleState::default()).unwrap());
+        let genesis = |wall| look(vec![running("bravo", 0, 3_000_000, wall)]);
+        assert_eq!(fake.step(30, genesis), []);
         assert_eq!(fake.step(30, at_tip), []);
         assert_eq!(kinds(&fake.step(30, at_tip)), [AlertKind::Synced]);
     }
@@ -1432,7 +1445,7 @@ mod tests {
                 }])
             }
         };
-        assert_eq!(kinds(&fake.run(MIN, at_height(10))), [AlertKind::Synced]);
+        assert_eq!(fake.run(MIN, at_height(10)), []);
         assert_eq!(fake.run(59 * MIN, at_height(10)), []);
         assert_eq!(
             kinds(&fake.step(30, at_height(10))),
@@ -1451,7 +1464,7 @@ mod tests {
             nodes: vec![
                 NodeObs {
                     stats: Some(NodeStats {
-                        ready: Some(true),
+                        ready: Some(wall > T0 + 30),
                         eos: Some(EosInfo {
                             block_height: 50,
                             estimated_time: at(T0),
@@ -2014,6 +2027,38 @@ mod tests {
         restart(&mut fake);
         assert_eq!(retired(fake.run(HOUR, halted(None, 1, unknown))), 0);
         assert_eq!(retired(fake.run(HOUR, halted(None, 2, unknown + DAY))), 1);
+    }
+
+    #[test]
+    fn a_node_at_the_tip_when_first_seen_has_no_sync() {
+        let mut fake = Fake::new();
+        // alpha answers at the tip; bravo is ready; charlie starts from genesis.
+        let herd = |charlie| {
+            move |wall| {
+                look(vec![
+                    running("alpha", 3_700_000, 3_700_000, wall),
+                    NodeObs {
+                        stats: Some(NodeStats {
+                            ready: Some(true),
+                            ..stats(3_699_000, 3_700_000, wall)
+                        }),
+                        ..node("bravo", Phase::Running)
+                    },
+                    running("charlie", charlie, 3_700_000, wall),
+                ])
+            }
+        };
+        assert_eq!(fake.run(10 * MIN, herd(0)), []);
+        let alerts = fake.run(MIN, herd(3_700_000));
+        let synced: Vec<_> = (alerts.iter())
+            .map(|a| (a.kind, a.node.as_ref().map(NodeId::as_str)))
+            .collect();
+        assert_eq!(synced, [(AlertKind::Synced, Some("charlie"))]);
+        let before = |name| fake.rules.state.sync[&id(name)].synced_before;
+        assert_eq!(
+            [before("alpha"), before("bravo"), before("charlie")],
+            [true, true, false]
+        );
     }
 
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
