@@ -19,8 +19,8 @@ pub(crate) mod tiles;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, NodeInfo, PeerInfo, Phase,
-    at_tip_behind, eos_within,
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, NodeInfo, NodeKind, PeerInfo,
+    Phase, at_tip_behind, eos_within,
     history::{SeriesKind, SeriesReply, Span},
     metrics::names,
 };
@@ -660,12 +660,15 @@ pub(crate) fn all_at_tip(behind: &[series::Point], height: &[series::Point]) -> 
         })
 }
 
-/// The Grafana line's sentence.
-pub(crate) fn grafana_line_text(has_url: bool) -> &'static str {
+/// The Grafana line's sentence, naming the program of a node of `kind`.
+pub(crate) fn grafana_line_text(has_url: bool, kind: NodeKind) -> String {
     if has_url {
-        "Detailed charts of zebrad's metrics live in the Grafana tab."
+        named(
+            "Detailed charts of zebrad's metrics live in the Grafana tab.",
+            kind,
+        )
     } else {
-        "Grafana is optional: the Grafana tab explains how to run it."
+        "Grafana is optional: the Grafana tab explains how to run it.".to_owned()
     }
 }
 
@@ -851,7 +854,12 @@ pub fn Dashboard() -> impl IntoView {
             <ActivityRow dash />
             <Details dash />
             <p class="dash-grafana muted">
-                <span>{move || grafana_line_text(has_grafana_url())}</span>
+                <span>
+                    {move || {
+                        let kind = state.node().status.with(|status| status.kind);
+                        grafana_line_text(has_grafana_url(), kind)
+                    }}
+                </span>
                 <button class="link" on:click=move |_| state.tab.set(Tab::Grafana)>
                     "Open the Grafana tab"
                 </button>
@@ -1843,7 +1851,14 @@ mod tests {
             ),
             "Collecting samples… updates every 30 s"
         );
-        assert!(grafana_line_text(true).contains("Grafana tab"));
-        assert!(grafana_line_text(false).starts_with("Grafana is optional"));
+        assert_eq!(
+            grafana_line_text(true, NodeKind::Zebrad),
+            "Detailed charts of zebrad's metrics live in the Grafana tab."
+        );
+        assert_eq!(
+            grafana_line_text(true, NodeKind::Zakura),
+            "Detailed charts of zakurad's metrics live in the Grafana tab."
+        );
+        assert!(grafana_line_text(false, NodeKind::Zakura).starts_with("Grafana is optional"));
     }
 }
