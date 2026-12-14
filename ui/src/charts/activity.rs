@@ -86,6 +86,11 @@ impl Columns {
             .sum()
     }
 
+    /// Whether every column's values add up to zero: the chart's `empty` text stands in.
+    pub fn blank(&self) -> bool {
+        (0..self.count()).all(|column| self.sum(column) == 0)
+    }
+
     /// The tallest stack of its columns above zero, or below it, and at least its `reach`.
     pub fn tallest(&self, below: bool) -> f64 {
         let side = || self.layers.iter().filter(|layer| layer.below == below);
@@ -351,8 +356,7 @@ pub fn ColumnChart(
     #[prop(optional)] total: Option<&'static str>,
 ) -> impl IntoView {
     let layout = Memo::new(move |_| data.with(geometry));
-    let blank =
-        Memo::new(move |_| data.with(|data| (0..data.count()).all(|column| data.sum(column) == 0)));
+    let blank = Memo::new(move |_| data.with(Columns::blank));
     let show_table = RwSignal::new(false);
     let picked = RwSignal::new(None::<usize>);
     let number = CHARTS.fetch_add(1, Ordering::Relaxed);
