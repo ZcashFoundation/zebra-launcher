@@ -1320,7 +1320,7 @@ fn exits(files: &SeriesFiles) -> Vec<(u64, Option<ExitClass>, Option<i32>)> {
 /// class and code: a clean stop followed by a restart that failed on its config was written
 /// as two config errors.
 #[test]
-fn two_runs_that_end_within_a_tick_keep_their_own_exits() {
+fn a_run_is_not_given_a_later_runs_exit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::under(dir.path());
     let node = FakeNode::new(&paths);
