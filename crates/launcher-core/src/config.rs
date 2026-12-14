@@ -248,7 +248,7 @@ pub fn ensure(paths: &NodePaths, keys: &ManagedKeys) -> Result<bool, ConfigError
     let (text, changed) = match &existing {
         Some(text) => {
             let mut doc: DocumentMut = text.parse()?;
-            let mut changed = strip_expression_keys(doc.as_table_mut());
+            let mut changed = strip_expression_keys(&mut doc);
             changed |= set_managed(&mut doc, keys)?;
             (with_line_endings_of(text, &doc), changed)
         }
@@ -523,8 +523,8 @@ const LOOPBACK_KEYS: [(&str, &str); 6] = [
 /// Checks an edited `zebrad.toml` before it is saved.
 ///
 /// The text must parse, and the security- and supervision-relevant keys must
-/// keep values the launcher supports: no quoted keys with `.`, `[` or `]`
-/// (which zebrad's `config` loader expands as nested paths), listeners on
+/// keep values the launcher supports: no top-level quoted keys with `.`, `[`
+/// or `]` (which zebrad's `config` loader expands as nested paths), listeners on
 /// loopback, RPC cookie auth on without static HTTP Basic credentials, text
 /// logs on stdout (no `tracing.progress_bar`, `tracing.log_file`, or JSON
 /// `tracing.log_format`), and `zcashd_compat` off. Everything else is left to
@@ -604,104 +604,36 @@ pub fn validate(text: &str) -> Result<(), ConfigEditError> {
 }
 
 /// Whether `key` holds characters zebrad's `config` crate parses as a path expression (`.`, `[`
-/// or `]`): a quoted TOML key such as `"rpc.listen_addr"` is a flat key to TOML, but `config`
-/// splits it on `.` and merges it over `[rpc]`.
+/// or `]`): a quoted top-level TOML key such as `"rpc.listen_addr"` is a flat key to TOML, but
+/// `config` splits it on `.` and merges it over `[rpc]`. `config` reads nested keys as written,
+/// so `"NU6.1"` under `[network.testnet_parameters.activation_heights]` is an ordinary key.
 fn is_expression_key(key: &str) -> bool {
     key.contains(['.', '[', ']'])
 }
 
-/// Refuses `doc` when any TOML key contains `.`, `[` or `]`.
+/// Refuses `doc` when a top-level TOML key contains `.`, `[` or `]`.
 fn reject_expression_keys(doc: &DocumentMut) -> Result<(), ConfigEditError> {
-    if let Some(key) = first_expression_key(doc.as_table(), "") {
+    if let Some((key, _)) = doc.iter().find(|(key, _)| is_expression_key(key)) {
         return Err(ConfigEditError::Forbidden {
-            key,
-            reason: "quoted keys containing `.`, `[` or `]` are not allowed; write a `[section]` table instead".to_string(),
+            key: key.to_string(),
+            reason: "top-level quoted keys containing `.`, `[` or `]` are not allowed; write a `[section]` table instead".to_string(),
         });
     }
     Ok(())
 }
 
-fn first_expression_key(table: &dyn TableLike, prefix: &str) -> Option<String> {
-    for (key, item) in table.iter() {
-        let full = if prefix.is_empty() {
-            key.to_string()
-        } else {
-            format!("{prefix}.{key}")
-        };
-        if is_expression_key(key) {
-            return Some(full);
-        }
-        if let Some(found) = first_expression_in_item(item, &full) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn first_expression_in_item(item: &Item, prefix: &str) -> Option<String> {
-    match item {
-        Item::Table(sub) => first_expression_key(sub, prefix),
-        Item::ArrayOfTables(arr) => arr.iter().find_map(|sub| first_expression_key(sub, prefix)),
-        Item::Value(val) => first_expression_in_value(val, prefix),
-        Item::None => None,
-    }
-}
-
-fn first_expression_in_value(value: &Value, prefix: &str) -> Option<String> {
-    match value {
-        Value::InlineTable(sub) => first_expression_key(sub, prefix),
-        Value::Array(arr) => arr
-            .iter()
-            .find_map(|elem| first_expression_in_value(elem, prefix)),
-        _ => None,
-    }
-}
-
-/// Removes any quoted key containing `.`, `[` or `]` from `table` and its nested tables,
-/// returning whether anything was removed.
-fn strip_expression_keys(table: &mut dyn TableLike) -> bool {
-    let bad: Vec<String> = table
+/// Removes any top-level quoted key containing `.`, `[` or `]` from `doc`, returning whether
+/// anything was removed.
+fn strip_expression_keys(doc: &mut DocumentMut) -> bool {
+    let bad: Vec<String> = doc
         .iter()
         .filter(|(key, _)| is_expression_key(key))
         .map(|(key, _)| key.to_string())
         .collect();
-    let mut changed = !bad.is_empty();
-    for key in bad {
-        table.remove(&key);
+    for key in &bad {
+        doc.remove(key);
     }
-    for (_, item) in table.iter_mut() {
-        changed |= strip_expression_in_item(item);
-    }
-    changed
-}
-
-fn strip_expression_in_item(item: &mut Item) -> bool {
-    match item {
-        Item::Table(sub) => strip_expression_keys(sub),
-        Item::ArrayOfTables(arr) => {
-            let mut changed = false;
-            for sub in arr.iter_mut() {
-                changed |= strip_expression_keys(sub);
-            }
-            changed
-        }
-        Item::Value(val) => strip_expression_in_value(val),
-        Item::None => false,
-    }
-}
-
-fn strip_expression_in_value(value: &mut Value) -> bool {
-    match value {
-        Value::InlineTable(sub) => strip_expression_keys(sub),
-        Value::Array(arr) => {
-            let mut changed = false;
-            for elem in arr.iter_mut() {
-                changed |= strip_expression_in_value(elem);
-            }
-            changed
-        }
-        _ => false,
-    }
+    !bad.is_empty()
 }
 
 /// `section.key`, whether written as a `[section]` table, an inline table or a
@@ -1273,17 +1205,10 @@ tx_cost_limit = 1000
                 "rpc.listen_addr",
             ),
             (
-                "[network]\n\"zakura.listen_addr\" = \"0.0.0.0:9999\"\n",
-                "network.zakura.listen_addr",
+                "[mempool]\ntx_cost_limit = 500\n[\"network.zakura\"]\nlisten_addr = \"0.0.0.0:9999\"\n",
+                "network.zakura",
             ),
-            (
-                "[rpc]\n\"listen_addr[0]\" = \"0.0.0.0:8232\"\n",
-                "rpc.listen_addr[0]",
-            ),
-            (
-                "rpc = { \"enable_cookie_auth.x\" = false }\n",
-                "rpc.enable_cookie_auth.x",
-            ),
+            ("\"metrics[0]\" = \"0.0.0.0:9999\"\n", "metrics[0]"),
         ] {
             match validate(text) {
                 Err(ConfigEditError::Forbidden { key, reason }) => {
@@ -1319,6 +1244,52 @@ tx_cost_limit = 1000
         assert!(!cleaned.contains("0.0.0.0:8232"), "{cleaned}");
         assert!(cleaned.contains("tx_cost_limit = 500"), "{cleaned}");
         validate(&cleaned).expect("cleaned file validates");
+    }
+
+    #[test]
+    fn nested_quoted_keys_with_dots_or_brackets_are_kept_and_accepted() {
+        // zebrad's `config` loader reads a nested key as written, and a custom testnet's
+        // activation heights need `"NU6.1"`, `"NU6.2"` and `"NU6.3"`.
+        const NU6_1: &str =
+            "\n[network.testnet_parameters.activation_heights]\n\"NU6.1\" = 2_000_001\n";
+
+        // A file with the key keeps it at every launch and spawn.
+        let (_dir, paths, keys) = setup();
+        ensure(&paths, &keys).expect("ensure");
+        let minimal = read(&paths).expect("read");
+        fs::write(paths.zebrad_config(), format!("{}{NU6_1}", minimal.text)).expect("write");
+        let changed = ensure(&paths, &keys).expect("ensure");
+        let kept = read(&paths).expect("read");
+        assert!(kept.text.contains("\"NU6.1\" = 2_000_001"), "{}", kept.text);
+        assert!(
+            !changed,
+            "no managed key changed, so the file is not rewritten"
+        );
+
+        // The editor saves it.
+        let edited = kept.text.replace("2_000_001", "2_000_002");
+        begin_apply_with_managed(&paths, &edited, &kept.token, &keys)
+            .expect("the editor saves a nested quoted key")
+            .commit()
+            .expect("commit");
+        let saved = read(&paths).expect("read");
+        assert!(
+            saved.text.contains("\"NU6.1\" = 2_000_002"),
+            "{}",
+            saved.text
+        );
+
+        for text in [
+            NU6_1,
+            "network = { testnet_parameters = { activation_heights = { \"NU6.2\" = 1 } } }\n",
+            "[network]\n\"zakura.listen_addr\" = \"0.0.0.0:9999\"\n",
+            "[rpc]\n\"listen_addr[0]\" = \"0.0.0.0:8232\"\n",
+            "rpc = { \"enable_cookie_auth.x\" = false }\n",
+        ] {
+            if let Err(err) = validate(text) {
+                panic!("{text:?} gave {err}");
+            }
+        }
     }
 
     #[test]
