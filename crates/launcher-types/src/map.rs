@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::NodeKind;
+
 /// The 1° cells: 180 rows of latitude from the south pole, by 360 columns of longitude.
 pub const CELLS: u16 = 64_800;
 
@@ -119,16 +121,8 @@ pub enum GeoFail {
     Disk,
 }
 
-/// The template a coinbase marks: 🦓 Zebra's, 🌸 Zakura's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Template {
-    Zebra,
-    Zakura,
-}
-
 /// A best-chain block first announced to Zeal at `at` (Unix ms) from `place`, `lead_ms` before
-/// the next announcement, by `heard` of the `sampled` connections.
+/// the next announcement, by `heard` of the `sampled` connections; `template` is its 🦓 or 🌸 mark.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub height: u32,
@@ -138,7 +132,7 @@ pub struct Origin {
     pub heard: u8,
     pub sampled: u8,
     pub tag: Option<String>,
-    pub template: Option<Template>,
+    pub template: Option<NodeKind>,
 }
 
 /// What `get_origins` answers as of `at` (Unix ms), which strictly grows with each change: at most
