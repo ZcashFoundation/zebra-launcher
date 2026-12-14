@@ -22,7 +22,7 @@ pub(crate) enum FetchError {
 }
 
 /// Zeal's HTTPS client: rustls with ring, the user agent `zeal` and a 30 s connect timeout.
-pub fn client(https_only: bool) -> Result<Client, String> {
+pub(crate) fn client(https_only: bool) -> Result<Client, String> {
     // reqwest's rustls comes without a provider: ring, as Tauri's updater installs it. Only
     // the first install in the process takes.
     let _ = rustls::crypto::ring::default_provider().install_default();

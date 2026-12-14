@@ -26,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const TABLE: &str = "dbip-city-lite-";
 
 /// Where the table lives, where it comes from, the download's caps, the build's, and the clock
-/// that gives the month; tests replace all but `dir`. A `base` that is not HTTPS is for tests.
+/// that gives the month; tests replace all but `dir`. An `http:` base is for tests.
 pub struct GeoConfig {
     pub dir: PathBuf,
     pub base: String,
@@ -46,6 +46,11 @@ impl GeoConfig {
             limits: table::LIMITS,
             now: SystemTime::now,
         }
+    }
+
+    /// The download's client: HTTPS only, a redirect included, unless a test's base is `http:`.
+    pub fn client(&self) -> Result<reqwest_tls::Client, String> {
+        crate::fetch::client(!self.base.starts_with("http:"))
     }
 }
 
@@ -123,8 +128,7 @@ async fn run(config: GeoConfig, out: Out, mut cmds: mpsc::Receiver<GeoCmd>) {
 
 /// Downloads the newer of this month and the one before that DB-IP has; `None`: neither is newer.
 async fn download(config: &GeoConfig, out: &Out) -> Result<Option<String>, GeoFail> {
-    let client = crate::fetch::client(config.base.starts_with("https:"));
-    let client = client.map_err(|_| GeoFail::Network)?;
+    let client = config.client().map_err(|_| GeoFail::Network)?;
     let (table, months) = (out.borrow().table.clone(), months((config.now)()));
     let installed = table.as_deref().map(GeoTable::month);
     let progress = |done, total| {

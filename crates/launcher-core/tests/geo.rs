@@ -22,7 +22,6 @@ use std::{
 
 use flate2::{Compression, write::GzEncoder};
 use launcher_core::{
-    fetch,
     geo::{self, GeoCmd, GeoConfig, GeoHandle, GeoView, Limits, table},
     net,
     paths::Paths,
@@ -410,9 +409,10 @@ async fn older_months_and_a_table_that_does_not_open_go_at_start() {
     assert_eq!(files(root.path()), ["dbip-city-lite-2026-11.zgeo"]);
 }
 
-/// reqwest checks a redirect's scheme as it checks the first URL's, so a client that refuses
-/// `http:` follows no `http:` redirect either. A redirect from `https:` needs a TLS server this
-/// test does not have: the server redirects from `http:`, which a client without the flag follows.
+/// The client the actor builds for DB-IP's base refuses `http:`, and reqwest checks each
+/// redirect's scheme as it checks the first URL's (its `redirect.rs`), so it follows no `http:`
+/// redirect either. A redirect from `https:` needs a TLS server this test does not have: the
+/// server redirects from `http:`, which the client for a test's `http:` base follows.
 #[tokio::test]
 async fn the_production_client_sends_no_http_request() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -421,12 +421,12 @@ async fn the_production_client_sends_no_http_request() {
 
     let (addr, requests) = serve(Site::from([("2026-12", Answer::File(gz(CSV)))])).await;
     let url = format!("http://{addr}/moved");
-    let plain = fetch::client(false).expect("a client");
+    let plain = config(root.path(), addr).client().expect("a client");
     let followed = within(plain.get(&url).send()).await.expect("it follows");
     assert_eq!(followed.url().path(), "/dbip-city-lite-2026-12.csv.gz");
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 
-    let https = fetch::client(true).expect("a client");
+    let https = production.client().expect("a client");
     let refused = within(https.get(&url).send()).await;
     assert!(refused.is_err());
     assert_eq!(requests.load(Ordering::SeqCst), 2, "no request");
