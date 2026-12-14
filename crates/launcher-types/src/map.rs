@@ -141,8 +141,10 @@ pub struct Origin {
     pub template: Option<Template>,
 }
 
-/// What `get_origins` answers at `at` (Unix ms): at most 1,000 blocks newer than its `since`,
-/// the blocks skipped and stale, and the first announcers by implementation, as the crawl's.
+/// What `get_origins` answers as of `at` (Unix ms), which strictly grows with each change: at most
+/// 1,000 blocks added after `since`, an earlier answer's `at` (when added, not `Origin::at`: blocks
+/// are added 10 s or more after their announcement, out of order); the blocks skipped and stale,
+/// and the first announcers by implementation, as the crawl's.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origins {
     pub at: u64,
