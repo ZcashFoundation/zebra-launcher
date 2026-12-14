@@ -1062,7 +1062,9 @@ impl MachineSeries {
         });
         Some(Row {
             t,
-            up: true,
+            // A tick before the sampler's first sample, or after its reader panicked, measured
+            // nothing: not the 0 B of `rss`, nor a rate of 0 cores up to the next row.
+            up: sample.is_some(),
             cpu_secs: base.cpu_secs + self.cpu_secs,
             rss,
             rss_max: self.series.take_memory(rss),

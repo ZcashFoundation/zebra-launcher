@@ -34,8 +34,9 @@ use launcher_core::{
     resources::{self, Denied, Identity, MemberReading, Reader, TreeReading},
 };
 use launcher_types::{
-    BuildId, ExitClass, ExitInfo, MetricFamily, MetricKind, MetricSample, MetricsSnapshot, Network,
-    NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform, Status,
+    BuildId, ExitClass, ExitInfo, MachineResources, MetricFamily, MetricKind, MetricSample,
+    MetricsSnapshot, Network, NodeDetails, NodeId, NodeProgram, NodeResources, NodeStats, Platform,
+    Status,
     history::{self, MAX_POINTS, Row, SeriesKind, Span},
     metrics::names,
     peers::PeerGauges,
@@ -1853,8 +1854,8 @@ async fn machine_and_zeal_series_come_from_their_folders() {
         ]
     );
     for (series, cores) in found.iter().zip([0.25, 3.5, 1.0]) {
-        // The tick's own row ends each: Zeal's and the computer's watches are empty, so their
-        // counters stand still, and the node is stopped.
+        // The tick's own row ends each: Zeal's watch is empty, so its counters stand still,
+        // the computer's has no sample, so its row measured nothing, and the node is stopped.
         let stored = history::Series {
             points: series.points[..series.points.len() - 1].to_vec(),
             ..series.clone()
@@ -1875,6 +1876,75 @@ async fn machine_and_zeal_series_come_from_their_folders() {
     assert_eq!(history.at, latest.borrow().at);
     assert_eq!(history.nodes.first().map(|(id, _)| id), Some(&node));
     assert!(handle.flush().await, "the flush is answered");
+}
+
+/// Sweep S3: the Recorder's first tick, at once, often comes before the machine sampler's
+/// first sample. That row said the computer had 0 B in use, so the "Whole computer" line of
+/// every launch started at 0 B, and its CPU-seconds stood still to the next row, a rate of 0
+/// cores. After a panic of the computer's reader, every row said 0 B. A row taken with no
+/// sample measured nothing: the memory and the CPU are gaps there.
+#[test]
+fn the_computers_rows_without_a_sample_measure_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_tx, rx) = recorder::channel();
+    let machine = watch::Sender::new(None);
+    let sources = Sources {
+        machine: machine.subscribe(),
+        ..sources(Vec::new)
+    };
+    let mut recorder = Recorder::new(RecorderConfig::new(Paths::under(dir.path())), rx, sources);
+
+    // The first tick, before the first sample.
+    recorder.tick_at(at(T0));
+    // Two samples, 10 s apart: 8 GiB in use and 2 cores busy.
+    for t in [T0 + 10, T0 + 20] {
+        machine.send_replace(Some(MachineResources {
+            at: at(t),
+            logical_cpus: 8,
+            cpu_busy_cores: Some(2.0),
+            memory_total_bytes: 16 * GIB,
+            memory_available_bytes: Some(8 * GIB),
+            swap_total_bytes: None,
+            swap_used_bytes: None,
+            commit_bytes: None,
+            commit_limit_bytes: None,
+            pressure: None,
+            volumes: Vec::new(),
+        }));
+        recorder.tick_at(at(t));
+    }
+    // The reader panicked: the sampler holds no sample from then on.
+    machine.send_replace(None);
+    recorder.tick_at(at(T0 + 30));
+
+    let names = [recorder::MACHINE.to_owned()];
+    let points = |kind| {
+        let mut reply = recorder.series(&names, kind, Span::H1, None);
+        reply
+            .series
+            .pop()
+            .expect("`machine` always names the computer's series")
+            .points
+    };
+    // 8 GiB is below 2^53, so the f64 is exact.
+    let in_use = Some((8 * GIB) as f64);
+    assert_eq!(
+        points(SeriesKind::Memory),
+        [
+            (x_of(T0), None),
+            (x_of(T0 + 10), in_use),
+            (x_of(T0 + 20), in_use),
+            (x_of(T0 + 30), None),
+        ]
+    );
+    assert_eq!(
+        points(SeriesKind::CpuCores),
+        [
+            (x_of(T0), None),
+            (x_of(T0 + 20), Some(2.0)),
+            (x_of(T0 + 30), None)
+        ]
+    );
 }
 
 #[test]

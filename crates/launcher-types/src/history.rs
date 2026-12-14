@@ -30,7 +30,8 @@ pub struct Row {
     /// older than the one before it.
     #[serde(rename = "t")]
     pub t: u64,
-    /// A run of the node was live. Zeal's and the computer's rows are always up.
+    /// A run of the node was live. Zeal's rows are always up; the computer's are up when its
+    /// sampler held a sample (not before the first, nor after its reader panicked).
     #[serde(rename = "up")]
     pub up: bool,
     /// The node's best verified block; `None` while it does not answer.
@@ -255,7 +256,8 @@ impl SeriesReply {
 /// - Two rows are not joined, so a rate is a gap and a value's line breaks, when the clock
 ///   stood still or stepped back between them, when they are more than [`GAP_STEPS`] steps
 ///   apart, or when a counter fell. A node's row taken while it was not running has no value
-///   (its data size excepted), so a start or a stop breaks the line too.
+///   (its data size excepted), so a start or a stop breaks the line too, and neither has the
+///   computer's row taken with no sample of it.
 /// - The by-height kinds put the lifetime counter on y and the height on x.
 /// - At most [`MAX_POINTS`] points: neighbours are merged, a rate into the rate over their
 ///   whole interval and a value into its newest, and every gap is kept.
@@ -393,7 +395,8 @@ impl SeriesKind {
     }
 }
 
-/// A node's row of a live run: one taken while the node was not running measured nothing.
+/// A row that measured something: a node's taken while the node was not running, or the
+/// computer's taken with no sample of it, measured nothing.
 fn live(row: &Row) -> Option<&Row> {
     row.up.then_some(row)
 }
