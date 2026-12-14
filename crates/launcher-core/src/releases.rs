@@ -36,7 +36,8 @@ use tokio::{
 };
 
 use crate::{
-    fetch, fsutil,
+    fetch::{self, FetchError},
+    fsutil,
     impls::{self, NoVersion},
     paths::Paths,
 };
@@ -64,7 +65,7 @@ const MAX_LIST: usize = 16 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Downloads go to a folder named so in `<data>/programs`, and nowhere else until verified.
 const TEMP_PREFIX: &str = ".tmp-";
-pub(crate) const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const DAY_SECS: u64 = 86_400;
 /// How long an out-of-window release fetched directly (e.g. "Download now" before saving a node)
 /// is kept before cleanup may evict it if no node claims it.
@@ -265,8 +266,18 @@ impl From<io::Error> for ReleaseError {
     }
 }
 
+impl From<FetchError> for ReleaseError {
+    fn from(err: FetchError) -> Self {
+        match err {
+            FetchError::Http(err) => failed(err),
+            FetchError::Io(err) => err.into(),
+            other => ReleaseError::Failed(format!("the archive is {other}")),
+        }
+    }
+}
+
 /// A network error with its causes, which say what failed ("Connection refused").
-pub(crate) fn failed(err: reqwest_tls::Error) -> ReleaseError {
+fn failed(err: reqwest_tls::Error) -> ReleaseError {
     let mut why = err.to_string();
     let mut source = err.source();
     while let Some(cause) = source {
@@ -815,7 +826,10 @@ impl Task {
                 });
             };
             let max = self.config.max_download;
-            let archive_sha256 = fetch::save(get(asset).await?, &archive, max, publish).await?;
+            // The whole download's limit bounds a stall too.
+            let limits = (self.config.download_timeout, PROGRESS_EVERY);
+            let archive_sha256 =
+                fetch::save(get(asset).await?, &archive, max, limits, publish).await?;
             if archive_sha256 != expected {
                 let why = format!("{asset} does not match its signed checksum");
                 return Err(ReleaseError::Rejected(why));

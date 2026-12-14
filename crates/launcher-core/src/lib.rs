@@ -9,8 +9,7 @@ pub mod clock;
 pub mod config;
 pub mod diagnostics;
 pub mod exit;
-#[cfg(target_os = "linux")]
-mod fetch;
+pub mod fetch;
 pub mod firstrun;
 mod fsutil;
 pub mod gates;

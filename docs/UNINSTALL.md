@@ -18,6 +18,7 @@ The app identifier is `org.zfnd.zeal`.
 | Zeal's own history and the computer's | `<app_local_data_dir>/zeal/history`, `<app_local_data_dir>/zeal/machine` |
 | Downloaded Zebra and Zakura releases (Linux): each verified program with its `verified.json`, in `<kind>/<tag>/` | `<app_local_data_dir>/programs` |
 | The release lists Zeal fetched last, with their ETags, and the releases it retired or rejected (Linux) | `<app_local_data_dir>/zeal/releases.json` |
+| The GeoIP table built from DB-IP City Lite, public data only, and its download while an update runs ([MAP.md](MAP.md#geoip)) | `<app_local_data_dir>/zeal/geoip` |
 
 A stored history holds a node's resources, heights and peers (Zeal's and the computer's
 resources): a row every 10 seconds for 2 days, every minute for 31 days and every 10 minutes

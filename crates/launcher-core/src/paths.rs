@@ -124,6 +124,11 @@ impl Paths {
         self.data_dir.join("zeal").join("releases.json")
     }
 
+    /// The GeoIP table, and a download of it while one runs (see [`crate::geo`]).
+    pub fn geoip_dir(&self) -> PathBuf {
+        self.data_dir.join("zeal").join("geoip")
+    }
+
     /// The lock a running Zeal holds, so a second one on the same
     /// directories refuses to start; see [`crate::instance`].
     pub fn instance_lock(&self) -> PathBuf {
@@ -421,6 +426,7 @@ mod tests {
             paths.sidecar_dir(),
             paths.zeal_history_dir(),
             paths.machine_history_dir(),
+            paths.geoip_dir(),
             node.zebrad_log(),
             paths.launcher_log(),
         ];
@@ -459,8 +465,12 @@ mod tests {
             assert!(path.starts_with(&folder), "{path:?}");
         }
         let first = paths.launcher_node();
-        // Zeal's and the computer's histories are not in any node's folder.
-        for path in [paths.zeal_history_dir(), paths.machine_history_dir()] {
+        // Zeal's and the computer's histories and the GeoIP folder are in no node's folder.
+        for path in [
+            paths.zeal_history_dir(),
+            paths.machine_history_dir(),
+            paths.geoip_dir(),
+        ] {
             assert!(!path.starts_with(paths.nodes_dir()), "{path:?}");
             assert!(!path.starts_with(first.history_dir()), "{path:?}");
         }

@@ -30,6 +30,13 @@ tokio = { workspace = true, features = [
     "fs",
 ] }
 tracing = { workspace = true }
+# Downloads (src/fetch.rs): Zebra and Zakura releases on Linux, and DB-IP's GeoIP file anywhere.
+# All four are already in the tree through Tauri.
+reqwest-tls = { workspace = true }
+rustls = { workspace = true }
+flate2 = { workspace = true }
+# A release download's temporary folder, removed whatever fails; the tests' folders.
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
@@ -42,11 +49,6 @@ nix = { workspace = true, features = ["signal", "process", "fs", "feature", "res
 sigstore-verify = { workspace = true }
 minisign-verify = { workspace = true }
 tar = { workspace = true }
-flate2 = { workspace = true }
-reqwest-tls = { workspace = true }
-rustls = { workspace = true }
-# A download's temporary folder, removed whatever fails. Already in the tree through Tauri.
-tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Already in the tree through tokio; used for `proc_pidpath`.
@@ -66,7 +68,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 # A simulated chain for the agreement actor's tests.
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
