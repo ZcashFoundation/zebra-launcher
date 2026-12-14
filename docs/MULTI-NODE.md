@@ -443,6 +443,10 @@ A dialog in three steps, each validated as it is filled in:
    the reason, and cannot be picked.
 2. **Details**: the network, the name, the program, the data folder with its free space,
    the ports, and for Zakura pruning.
+   - **Data folder.** The new node's own folder, `<app data>/nodes/<id>`, with the id `add_node`
+     gives: past the listed nodes' ids and the folders there (`node_ids_with_files`, read each
+     time the dialog opens), so a removed node's kept folder is not shown as the new node's.
+     Change… picks another folder.
    - **Program.** A bundled channel (Zebra only): Stable by default, Beta only when
      semver-newer than Stable, or Nightly; prerelease choices show version, short commit, pin
      date and warnings. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and

@@ -537,6 +537,15 @@ pub async fn free_space(path: String) -> Result<Option<u64>, String> {
     blocking(move || firstrun::free_space(&path).ok()).await
 }
 
+/// The ids whose folder is in `<app data>/nodes`, which `add_node` gives no
+/// new node: the add-node dialog shows the id and folder a new node gets
+/// ([`launcher_core::nodes::ids_with_files`]). Read-only.
+#[tauri::command]
+pub async fn node_ids_with_files(state: State<'_, AppState>) -> Result<Vec<NodeId>, String> {
+    let paths = state.paths.clone();
+    blocking(move || launcher_core::nodes::ids_with_files(&paths)).await
+}
+
 /// Opens the system's folder picker for the data directory. `None` when
 /// the user cancelled.
 #[tauri::command]

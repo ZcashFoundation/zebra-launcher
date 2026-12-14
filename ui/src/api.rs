@@ -682,6 +682,15 @@ pub async fn free_space(path: String) -> ApiResult<Option<u64>> {
     Ok(tauri::invoke("free_space", &FreeSpaceArgs { path: &path }).await?)
 }
 
+/// The ids whose folder is in Zeal's data folder (`<data>/nodes/<id>`): the backend gives a new
+/// node none of them, so a removed node's kept folder holds its id back. Read-only.
+pub async fn node_ids_with_files() -> ApiResult<Vec<NodeId>> {
+    if !is_tauri() {
+        return Ok(wire(mock::nodes::node_ids_with_files().await)?);
+    }
+    Ok(tauri::invoke0("node_ids_with_files").await?)
+}
+
 /// Moves the alpha.4 state into the current state directory: a rename on the same volume,
 /// only while zebrad is stopped or failed.
 pub async fn import_legacy_state() -> ApiResult<ImportOutcome> {

@@ -34,6 +34,19 @@ pub fn node_folder(base: &str, id: &NodeId) -> String {
     format!("{base}{separator}nodes{separator}{id}")
 }
 
+/// The id the backend gives a new node of `kind` on `network`: the first that none of the
+/// `listed` nodes has and that is not one of `with_files`, the ids whose folder is in Zeal's
+/// data folder ([`api::node_ids_with_files`]), which a removed node's kept folder holds back.
+fn new_node_id(
+    kind: NodeKind,
+    network: Network,
+    listed: &[NodeInfo],
+    with_files: &[NodeId],
+) -> NodeId {
+    let taken = listed.iter().map(|info| &info.id).chain(with_files);
+    NodeId::suggest(kind, network, taken)
+}
+
 /// Where a kind's program comes from, and where it runs, for its card.
 fn requirement(kind: NodeKind) -> &'static str {
     match kind {
@@ -158,6 +171,8 @@ pub fn AddNode(
     let picking = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    // The ids whose folder is in Zeal's data folder, which the backend gives no new node.
+    let with_files = RwSignal::new(Vec::<NodeId>::new());
 
     // A fresh dialog each time it opens, on the network the window shows; a closed one reads
     // no releases.
@@ -172,6 +187,14 @@ pub fn AddNode(
             prune.set(false);
             chosen_dir.set(None);
             error.set(None);
+            with_files.set(Vec::new());
+            // Read again at each opening: removing a node with its data kept adds one. Unread,
+            // the listed nodes' ids alone are skipped, and the backend still picks the id.
+            spawn_local(async move {
+                if let Ok(ids) = api::node_ids_with_files().await {
+                    with_files.set(ids);
+                }
+            });
         }
     });
     follow_kind(kind, network, choice, prune, edited_ports);
@@ -205,8 +228,7 @@ pub fn AddNode(
     let draft = Memo::new(move |_| {
         let kind = kind.get();
         let network = network.get();
-        let taken_ids: Vec<NodeId> = existing().iter().map(|info| info.id.clone()).collect();
-        let id = NodeId::suggest(kind, network, &taken_ids);
+        let id = with_files.with(|with_files| new_node_id(kind, network, &existing(), with_files));
         let own_folder = state
             .default_data_dir
             .with(|base| base.as_deref().map(|base| node_folder(base, &id)));
@@ -737,6 +759,37 @@ mod tests {
         assert_eq!(
             node_folder("C:\\Users\\me\\AppData\\Local\\org.zfnd.zeal\\", &id),
             "C:\\Users\\me\\AppData\\Local\\org.zfnd.zeal\\nodes\\zebrad-testnet"
+        );
+    }
+
+    #[test]
+    fn a_removed_nodes_kept_folder_holds_its_id_back() {
+        let id = |id: &str| NodeId::new(id).unwrap();
+        let listed = [NodeInfo {
+            id: id("zebrad-mainnet"),
+            name: "Zebra · Mainnet".into(),
+            kind: NodeKind::Zebrad,
+            network: Network::Mainnet,
+            data_dir: String::new(),
+            own_folder: None,
+            ports: node_ports(NodeKind::Zebrad, Network::Mainnet, &[]),
+            program: NodeProgram::Bundled,
+            autostart: true,
+            stop_grace_secs: DEFAULT_STOP_GRACE_SECS,
+        }];
+        // Zebra · Testnet was removed with its data kept: `<data>/nodes/zebrad-testnet` is there.
+        let with_files = [id("zebrad-testnet")];
+        let shown = new_node_id(NodeKind::Zebrad, Network::Testnet, &listed, &with_files);
+        assert_eq!(shown, id("zebrad-testnet-2"), "the id add_node gives");
+        assert_eq!(
+            node_folder("/data", &shown),
+            "/data/nodes/zebrad-testnet-2",
+            "the folder add_node makes"
+        );
+        // A listed node's id is taken whether or not its folder is listed too.
+        assert_eq!(
+            new_node_id(NodeKind::Zebrad, Network::Mainnet, &listed, &[]),
+            id("zebrad-mainnet-2")
         );
     }
 

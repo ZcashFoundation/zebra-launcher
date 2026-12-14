@@ -655,6 +655,23 @@ pub fn plan_new_node(
     Ok(node)
 }
 
+/// The ids whose `<data>/nodes/<id>` exists: [`plan_new_node`] gives none of
+/// them to a new node, so a removed node's kept folder holds its id back. The
+/// add-node dialog shows the id and folder a new node gets from these and the
+/// listed nodes'. A folder name is lowercased before it is read as an id and
+/// then looked up as `plan_new_node` does, so a case-insensitive disk holds
+/// back what it would. Reads the disk; nothing when the folder cannot be read.
+pub fn ids_with_files(paths: &Paths) -> Vec<NodeId> {
+    let Ok(entries) = std::fs::read_dir(paths.nodes_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(|name| NodeId::new(name.to_ascii_lowercase()))
+        .filter(|id| paths.node_folder(id).data_dir().exists())
+        .collect()
+}
+
 /// Refuses a data folder that is another node's, whose chain state is
 /// another node's or holds it or lies inside it, or that lies in another
 /// node's own folder, which that node's removal deletes whole (and the other
@@ -996,6 +1013,40 @@ mod tests {
             plan_new_node(&asked, &nodes, &paths, &nothing_in_use),
             Err(NodeError::IdHasFiles(id, _)) if id == testnet.id
         ));
+    }
+
+    #[test]
+    fn the_ids_with_files_are_the_ones_a_new_node_skips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        let nodes = [NodeSpec::first(Network::Mainnet)];
+        let id = |id: &str| NodeId::new(id).expect("a valid id");
+        // No nodes folder yet: nothing is held back.
+        assert!(ids_with_files(&paths).is_empty());
+
+        // A removed node kept its folder, and a file that is no node's sits beside it.
+        std::fs::create_dir_all(paths.node_folder(&id("zebrad-testnet")).data_dir())
+            .expect("mkdir");
+        std::fs::write(paths.nodes_dir().join("Not An Id"), "").expect("write");
+        assert_eq!(ids_with_files(&paths), [id("zebrad-testnet")]);
+
+        // The dialog suggests the id `plan_new_node` gives, from the listed nodes and these.
+        let listed = nodes.iter().map(|node| &node.id);
+        let with_files = ids_with_files(&paths);
+        let shown = NodeId::suggest(
+            NodeKind::Zebrad,
+            Network::Testnet,
+            listed.chain(&with_files),
+        );
+        let planned = plan_new_node(
+            &draft(Network::Testnet, "Zebra · Testnet"),
+            &nodes,
+            &paths,
+            &nothing_in_use,
+        )
+        .expect("a Testnet node");
+        assert_eq!(planned.id, id("zebrad-testnet-2"));
+        assert_eq!(shown, planned.id);
     }
 
     #[test]
