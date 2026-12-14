@@ -702,6 +702,18 @@ mod tests {
             )
         }
 
+        /// A sleeper that leads a process group of its own, as a node does.
+        fn leading_its_group() -> Self {
+            use std::os::unix::process::CommandExt;
+            Sleeper(
+                std::process::Command::new("sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .spawn()
+                    .expect("sleep starts"),
+            )
+        }
+
         fn pid(&self) -> u32 {
             self.0.id()
         }
@@ -819,6 +831,31 @@ mod tests {
             early.abs_diff(Duration::from_secs(3600)) <= ROOT_START_TOLERANCE,
             "{early:?}"
         );
+    }
+
+    #[test]
+    fn a_root_dated_long_before_the_spawn_is_measured_for_the_whole_run() {
+        // A slow exec (a virus scan of a new zebrad, a stalled disk) dates the root at its
+        // fork, more than 5 s before the supervisor dated the spawn, so the spawn check finds
+        // no root. The root still leads its group: the run's first reading finds it there, and
+        // the fold knows it by its identity from then on.
+        let reader = LinuxReader::new();
+        let sleeper = Sleeper::leading_its_group();
+        let late = TreeProbe {
+            spawned_at: SystemTime::now() + Duration::from_secs(10),
+            ..probe(sleeper.pid())
+        };
+        let mut fold = fold::Fold::new(&late, launcher_types::Platform::Linux);
+        for reading in 1..=2 {
+            let tree = reader.tree(&late, &fold.sticky());
+            assert_eq!(
+                member(&tree, sleeper.pid()).ppid,
+                me().pid,
+                "reading {reading}"
+            );
+            let sample = fold.fold(tree.expect("member found the sleeper in this reading"));
+            assert_eq!(sample.processes, 1, "reading {reading}");
+        }
     }
 
     #[test]

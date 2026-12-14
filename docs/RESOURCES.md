@@ -253,8 +253,12 @@ system until the process group lifetime ends" ([POSIX.1-2024][posix-reuse], Base
 Definitions §4.17).
 
 The root's identity is checked once, at the run's first reading: btime +
-starttime ÷ CLK_TCK must be within 5 s of the spawn time. After that the root is known by
-(pid, starttime).
+starttime ÷ CLK_TCK must be within 5 s of the spawn time. A slow exec (a virus scan of a
+new zebrad, a stalled disk) can date the root's start more than 5 s before the spawn and fail
+the check; the root is then still found in its group, since the first reading finds it
+unreaped. After that the root is known by (pid, starttime). Once the root or a member is
+known, a process with the root's pid that is neither has a reused pid, so it and the group
+members that started after it are left out.
 
 **Boot time.** The kernel derives `/proc/stat`'s btime from the wall clock, so a clock step
 moves it. The reader reads btime once, when it is made, and dates every member's
