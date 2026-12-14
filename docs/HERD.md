@@ -142,6 +142,22 @@ has a design of its own (RESOURCES.md); this one says what it takes from the her
   list in [Testing](#testing), `?fast` and the herd presets come with the phases that need
   them.
 
+**M5, the split check** ([Splits](#splits)).
+
+- Each round, once the engine's own probes are answered, the engine runs the split check and
+  publishes what it finds as `HerdView.splits`, a `Split` for each pair of chains its nodes
+  are on that differs more than 3 blocks below the lower top: both sides' nodes and tips, the
+  last common block, both hashes at the first height that differs, and whether the lower
+  side's own blocks are past the 1,000-block rollback window.
+- `fork_search` takes its floor as a parameter: the engine passes `hi − 1000`, so the
+  agreement is what it was, and the split check passes 0, genesis.
+- The engine tests pin a split's blocks and hashes, a node syncing on a branch of its own
+  2,000 blocks behind (the path of seed 24, which the engine reads only as catching up on
+  another chain), races and a node behind on the same chain (no split), chains apart from
+  genesis on, and the cost of a split with a syncing node: after its first search, ten
+  minutes ask the top node twice, the engine's own checks, and the syncing node nothing. The
+  actor tests run the same cases over fake-zebrad's scripted chains (`bin/fake/chain.rs`).
+
 ## Goals and non-goals
 
 ### Goals
@@ -508,7 +524,8 @@ chain may change while it is away, for example with another data folder.
 
 For two nodes A and B whose tips are not on one chain: `hi`, the lower of their heights, is
 where they differ (the failed placement). `lo` is the pair's last fork point if they still
-agree there (two calls), otherwise `hi − 1000`.
+agree there (two calls), otherwise the search's floor: `hi − 1000` for the agreement, genesis
+for the [split check](#splits).
 
 1. Walk down `hi − 1`, `hi − 2`, `hi − 3`. Most races end here.
 2. Gallop down by 4, 8, 16 and so on, as far as `lo`.
@@ -550,6 +567,35 @@ round while it stays open. The work on each branch, summed from the headers' `bi
   them may have lost touch with the network, or they disagree about the rules."
 - **A side whose nodes started from the same snapshot** gets the note "the nodes on this side
   started from the same snapshot": they share its trust below its height.
+
+### Splits
+
+The split check runs in each round, inside the engine, after the round's own probes, and
+publishes `HerdView.splits` for the alerts and the status document. Its view is wider than
+the agreement's and its search goes deeper:
+
+- **Its nodes** are every node at the tip or catching up whose height is above 3 (consmon's
+  rule): Running, with statistics fresher than 45 s (`STALE_AFTER`), on its herd's network.
+  Syncing nodes are in, so a node more than 1,000 blocks behind on a branch of its own, which
+  the agreement only reads as "catching up · another chain", is still searched. A node set
+  aside for failing probes is not.
+- **Placement** groups them as the agreement's placement does: a node behind on another's
+  chain shares its branch, so it is no split.
+- **Each pair of branches** is searched for its fork down to genesis, from the pair's last
+  fork if they still differ there and agree one below. A pair is a split when they differ 3
+  blocks below the lower top, `min(tops) − 3`: a fork above that is a race the next block
+  settles. A split names its last common block (none when even the genesis blocks differ),
+  both hashes at the first height that differs, and `past_rollback` when the lower side has
+  more than 1,000 blocks of its own: neither side can switch to the other by itself.
+- **Cost.** Its probes wait until the engine needs none, share the round's 64 and the
+  per-node limits (two in flight, 3 s each), and its answers are kept apart from the
+  engine's, so the agreement is the same with it or without it. It reads the engine's
+  answers, so nodes the agreement placed cost it nothing more. A first search to genesis
+  from 3.7 million blocks asks at most 90 probes, over two rounds since a round asks at most
+  64; then a pair costs at most 4 a round, and none while its fork is more than 1,000
+  blocks below both tips. A catching-up node is held at one tip while its tip climbs, for 5
+  minutes, as the agreement's own check of it is: its new tips cost the top node nothing,
+  and the look every 5 minutes is the one the agreement asks anyway.
 
 ### States of a node
 

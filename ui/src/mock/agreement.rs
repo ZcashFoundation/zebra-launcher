@@ -9,7 +9,9 @@
 //! `channels` Zebra · Mainnet 3 on Beta), keeps zebrad at the tip, and puts Zakura · Mainnet at
 //! the tip too (except for `split`, `channels` and `otherchain`, where it is still catching
 //! up). Before the first view, ten minutes of rounds run at once for the nodes at the tip, so a
-//! scenario's state shows from the start.
+//! scenario's state shows from the start. The views carry the engine's split check as the
+//! backend's do (`HerdView::splits`): each pair of chains that differ more than 3 blocks below
+//! the lower top, syncing nodes included, such as `deepfork`'s and `otherchain`'s.
 //!
 //! | `agree=` | Mainnet |
 //! | --- | --- |

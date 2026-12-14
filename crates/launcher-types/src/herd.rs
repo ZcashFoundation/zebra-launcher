@@ -202,6 +202,26 @@ pub struct Branch {
     pub nodes: Vec<NodeId>,
 }
 
+/// Two groups of a network's nodes on chains that differ more than 3 blocks below the lower
+/// of their tops, which a race at the tips never does (docs/HERD.md, Splits). Unlike a
+/// [`Branch`], it also covers the nodes still syncing, and its search goes down to genesis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Split {
+    /// The nodes on each side, the one at its top first; side `a` has at least as many.
+    pub a: Vec<NodeId>,
+    pub b: Vec<NodeId>,
+    pub tip_a: BlockRef,
+    pub tip_b: BlockRef,
+    /// The highest block both sides have; `None` when even their genesis blocks differ.
+    pub last_common: Option<BlockRef>,
+    /// The first height where they differ, one above the last common block, with side `a`'s
+    /// hash there and side `b`'s.
+    pub first_divergent: (u32, String, String),
+    /// The lower side has more than 1,000 blocks of its own above the last common block, past
+    /// zebrad's rollback window: neither side's nodes can switch to the other by themselves.
+    pub past_rollback: bool,
+}
+
 /// One network's herd, as the overview shows it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HerdView {
@@ -221,6 +241,9 @@ pub struct HerdView {
     pub nodes: Vec<NodeInHerd>,
     /// The main branch first.
     pub branches: Vec<Branch>,
+    /// Every pair of chains the running nodes split on, syncing nodes included.
+    #[serde(default)]
+    pub splits: Vec<Split>,
     pub updated_at: SystemTime,
 }
 
@@ -237,6 +260,7 @@ impl HerdView {
             headline: String::new(),
             nodes: Vec::new(),
             branches: Vec::new(),
+            splits: Vec::new(),
             updated_at: now,
         }
     }
@@ -300,8 +324,36 @@ mod tests {
         assert_eq!(json["nodes"][0]["relation"]["side"], "minority");
         assert_eq!(json["nodes"][0]["family"]["family"], "zebra");
         assert_eq!(json["nodes"][0]["family"]["build"], "3f2a1b9c4d5e6f70");
-        let back: HerdView = serde_json::from_value(json).unwrap();
+        let back: HerdView = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(back, view);
         assert!(back.node(&id).is_some());
+        // A view from before the split check has no splits.
+        let mut older = json;
+        older.as_object_mut().unwrap().remove("splits");
+        assert_eq!(serde_json::from_value::<HerdView>(older).unwrap(), view);
+    }
+
+    #[test]
+    fn a_split_travels_with_its_blocks() {
+        let block = |height: u32, hash: &str| BlockRef {
+            height,
+            hash: hash.into(),
+        };
+        let split = Split {
+            a: vec![NodeId::new("zebrad-mainnet").unwrap()],
+            b: vec![NodeId::new("zakura-mainnet").unwrap()],
+            tip_a: block(3_551_204, "00aa"),
+            tip_b: block(3_551_203, "00bb"),
+            last_common: Some(block(3_551_190, "00cc")),
+            first_divergent: (3_551_191, "00dd".into(), "00ee".into()),
+            past_rollback: false,
+        };
+        let json = serde_json::to_value(&split).unwrap();
+        assert_eq!(
+            json["first_divergent"],
+            serde_json::json!([3_551_191, "00dd", "00ee"])
+        );
+        assert_eq!(json["last_common"]["height"], 3_551_190);
+        assert_eq!(serde_json::from_value::<Split>(json).unwrap(), split);
     }
 }

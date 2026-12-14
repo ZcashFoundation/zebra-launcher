@@ -1,4 +1,5 @@
-//! The agreement actors with scripted sources over a simulated chain, under a paused clock.
+//! The agreement actors with scripted sources under a paused clock: over a simulated chain, and
+//! over fake-zebrad's scripted chains (`bin/fake/chain.rs`) for the split check.
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +15,7 @@ use std::{
 use launcher_herd::herd::{Probe, ProbeResult, sim::SimChain};
 use launcher_types::{
     Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, Status,
-    herd::{HerdState, HerdView, Relation},
+    herd::{BlockRef, HerdState, HerdView, Relation},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -29,19 +30,75 @@ use crate::{
 
 const H: u32 = 3_551_204;
 
-/// Answers from the shared simulated chain, after `delay`, counting the probes asked and
-/// those in flight.
+/// fake-zebrad's chain (S2), for its hashes.
+#[path = "../bin/fake/chain.rs"]
+mod fake_chain;
+
+/// The chains the fixture's nodes are on: their tips and their answers to probes.
+trait Chains: Clone + Send + Sync + 'static {
+    fn tip(&self, node: &NodeId) -> Option<BlockRef>;
+    fn answer(&self, probe: &Probe) -> ProbeResult;
+}
+
+impl Chains for SimChain {
+    fn tip(&self, node: &NodeId) -> Option<BlockRef> {
+        self.position(node).map(|_| SimChain::tip(self, node))
+    }
+
+    fn answer(&self, probe: &Probe) -> ProbeResult {
+        SimChain::answer(self, probe)
+    }
+}
+
+/// Each node on a chain of fake-zebrad's, scripted as `FAKE_ZEBRAD_CHAIN` scripts it, at a
+/// height: up to `fork_at` every seed's blocks are the same, above it the seed's own.
+#[derive(Clone, Default)]
+struct Fakes(BTreeMap<NodeId, (fake_chain::Chain, u32)>);
+
+impl Fakes {
+    /// Puts `node` at `height` on the chain `spec` scripts.
+    fn put(&mut self, node: NodeId, spec: &str, height: u32) {
+        let mut chain = fake_chain::Chain::default();
+        chain.apply(spec).expect("a valid chain");
+        self.0.insert(node, (chain, height));
+    }
+
+    fn hash(&self, node: &NodeId, height: u32) -> String {
+        self.0[node].0.hash(u64::from(height))
+    }
+}
+
+impl Chains for Fakes {
+    fn tip(&self, node: &NodeId) -> Option<BlockRef> {
+        let (chain, height) = self.0.get(node)?;
+        Some(BlockRef {
+            height: *height,
+            hash: chain.hash(u64::from(*height)),
+        })
+    }
+
+    fn answer(&self, probe: &Probe) -> ProbeResult {
+        match self.0.get(&probe.node) {
+            None => ProbeResult::Failed,
+            Some((_, height)) if probe.height > *height => ProbeResult::AboveTip,
+            Some((chain, _)) => ProbeResult::Hash(chain.hash(u64::from(probe.height))),
+        }
+    }
+}
+
+/// Answers from the shared chains, after `delay`, counting the probes asked and those in
+/// flight.
 #[derive(Clone)]
-struct FakeTips {
+struct FakeTips<C> {
     node: NodeId,
-    chain: watch::Receiver<SimChain>,
+    chain: watch::Receiver<C>,
     delay: Duration,
     asked: Arc<AtomicUsize>,
     in_flight: Arc<AtomicUsize>,
     most: Arc<AtomicUsize>,
 }
 
-impl TipSource for FakeTips {
+impl<C: Chains> TipSource for FakeTips<C> {
     async fn hash_at(&self, height: u32, _timeout: Duration) -> ProbeResult {
         self.asked.fetch_add(1, Ordering::SeqCst);
         let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
@@ -66,8 +123,8 @@ struct Node {
     most: Arc<AtomicUsize>,
 }
 
-struct Fixture {
-    chain: watch::Sender<SimChain>,
+struct Fixture<C = SimChain> {
+    chain: watch::Sender<C>,
     nodes: Vec<Node>,
     members: watch::Sender<Vec<MemberInput>>,
     /// The sources built so far.
@@ -112,6 +169,18 @@ impl Fixture {
         for index in 0..networks.len() {
             chain.put(&id(index), 0, H);
         }
+        Fixture::start_on(chain, networks, slow, panic_once)
+    }
+}
+
+impl<C: Chains> Fixture<C> {
+    /// Running zebrad nodes on `networks`, on `chain`.
+    fn start_on(
+        chain: C,
+        networks: &[Network],
+        slow: Option<usize>,
+        panic_once: bool,
+    ) -> (Self, super::HerdHandle) {
         let (chain_tx, chain_rx) = watch::channel(chain);
         let mut nodes = Vec::new();
         let mut members = Vec::new();
@@ -198,13 +267,13 @@ impl Fixture {
     fn publish(&self) {
         let chain = self.chain.borrow();
         for node in &self.nodes {
-            let Some((_, height)) = chain.position(&node.id) else {
+            let Some(tip) = chain.tip(&node.id) else {
                 continue;
             };
             node.stats.send_replace(Some(NodeStats {
-                height: u64::from(height),
-                estimated_height: u64::from(height),
-                best: Some(chain.tip(&node.id)),
+                height: u64::from(tip.height),
+                estimated_height: u64::from(tip.height),
+                best: Some(tip),
                 verification_progress: 1.0,
                 peers: 8,
                 mempool_transactions: 0,
@@ -219,6 +288,15 @@ impl Fixture {
                 updated_at: SystemTime::now(),
             }));
         }
+    }
+
+    /// The node at `index` reports a sync half done, as a node still syncing does.
+    fn syncing(&self, index: usize) {
+        self.nodes[index].stats.send_modify(|stats| {
+            if let Some(stats) = stats {
+                stats.verification_progress = 0.5;
+            }
+        });
     }
 
     /// The node at `index` stops, and its monitor drops the run's client.
@@ -650,4 +728,118 @@ async fn rounds_run_every_ten_seconds() {
         rounds_seen(&view, Duration::from_secs(60)).await,
         vec![0, 10, 20, 30, 40, 50]
     );
+}
+
+/// Three nodes on fake-zebrad's chains: the first two on its own, the third from `third` at
+/// `height`, syncing when `syncing` is set.
+fn three_fakes(third: &str, height: u32, syncing: bool) -> (Fixture<Fakes>, super::HerdHandle) {
+    let mut fakes = Fakes::default();
+    fakes.put(id(0), "", H);
+    fakes.put(id(1), "", H);
+    fakes.put(id(2), third, height);
+    let (fixture, herd) = Fixture::start_on(fakes, &[Network::Mainnet; 3], None, false);
+    if syncing {
+        fixture.syncing(2);
+    }
+    (fixture, herd)
+}
+
+/// fake-zebrad's `fork_at` with a seed of its own is a split, with the last block every seed
+/// shares as the last common block and both seeds' next blocks as the first divergent ones.
+#[tokio::test(start_paused = true)]
+async fn a_fake_forked_at_a_height_is_a_split_with_its_last_common_block() {
+    let fork_at = H - 10;
+    let (fixture, herd) = three_fakes(&format!("fork_at={fork_at},fork_seed=7"), H, false);
+    let mut view = herd.watch(Network::Mainnet);
+    let view = until(&mut view, "the split", |view| !view.splits.is_empty()).await;
+    let [split] = &view.splits[..] else {
+        panic!("one split: {:?}", view.splits);
+    };
+    let fakes = fixture.chain.borrow();
+    assert_eq!(
+        (&split.a[..], &split.b[..]),
+        (&[id(0), id(1)][..], &[id(2)][..])
+    );
+    assert_eq!(
+        split.last_common,
+        Some(BlockRef {
+            height: fork_at,
+            hash: fake_chain::block_hash(u64::from(fork_at)),
+        })
+    );
+    assert_eq!(
+        split.first_divergent,
+        (
+            fork_at + 1,
+            fakes.hash(&id(0), fork_at + 1),
+            fakes.hash(&id(2), fork_at + 1)
+        )
+    );
+    assert_ne!(split.first_divergent.1, split.first_divergent.2);
+    assert_eq!(
+        (&split.tip_a, &split.tip_b),
+        (&fakes.tip(&id(0)).unwrap(), &fakes.tip(&id(2)).unwrap())
+    );
+    assert!(!split.past_rollback);
+}
+
+/// A fake syncing on a seed of its own 2,000 blocks below the others (the path of seed 24) is
+/// still checked, while its tip climbs; past the rollback window it says so.
+#[tokio::test(start_paused = true)]
+async fn a_fake_syncing_on_its_own_branch_2_000_blocks_behind_is_still_checked() {
+    for (fork_at, past_rollback) in [(H - 2_500, false), (H - 3_500, true)] {
+        let spec = format!("fork_at={fork_at},fork_seed=24");
+        let (fixture, herd) = three_fakes(&spec, H - 2_000, true);
+        let mut view = herd.watch(Network::Mainnet);
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            fixture.chain.send_modify(|fakes| {
+                if let Some((_, height)) = fakes.0.get_mut(&id(2)) {
+                    *height += 10;
+                }
+            });
+            fixture.publish();
+            fixture.syncing(2);
+        }
+        let view = until(&mut view, "the split", |view| !view.splits.is_empty()).await;
+        assert!(
+            matches!(
+                view.node(&id(2)).map(|node| &node.relation),
+                Some(Relation::CatchingUp { .. })
+            ),
+            "{view:?}"
+        );
+        let [split] = &view.splits[..] else {
+            panic!("one split: {:?}", view.splits);
+        };
+        assert_eq!(split.b, [id(2)]);
+        assert_eq!(
+            split.last_common.as_ref().map(|block| block.height),
+            Some(fork_at)
+        );
+        assert_eq!(split.first_divergent.0, fork_at + 1);
+        assert_eq!(
+            split.past_rollback,
+            past_rollback,
+            "a fork at H - {}",
+            H - fork_at
+        );
+    }
+}
+
+/// A fake behind on the others' chain, synced or syncing, is no split.
+#[tokio::test(start_paused = true)]
+async fn a_fake_lagging_on_the_same_chain_is_no_split() {
+    for (behind, syncing) in [(50, false), (2_000, true)] {
+        let (_fixture, herd) = three_fakes("", H - behind, syncing);
+        let mut view = herd.watch(Network::Mainnet);
+        until(&mut view, "the herd", |view| {
+            view.nodes.len() == 3 && view.state != HerdState::Checking
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let view = view.borrow();
+        assert!(view.splits.is_empty(), "{behind} behind: {:?}", view.splits);
+        assert_eq!(view.branches.len(), 1);
+    }
 }

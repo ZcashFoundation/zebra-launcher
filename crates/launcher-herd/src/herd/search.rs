@@ -145,6 +145,14 @@ impl Answers {
         }
     }
 
+    /// The hash of `node`'s block at `height`, if an answer or its tip gives it.
+    pub fn hash(&self, node: &NodeId, height: u32) -> Option<&str> {
+        match self.look(node, height) {
+            Look::Hash(hash) => Some(hash),
+            Look::Failed | Look::Need(_) => None,
+        }
+    }
+
     /// Whether `tip` is on the best chain of `node`, whose tip is higher.
     pub fn holds(&self, node: &NodeId, tip: &BlockRef) -> Outcome<bool> {
         match self.look(node, tip.height) {
@@ -258,7 +266,8 @@ pub struct Fork {
     /// The first height where they differ: one above their last common block. For a deep
     /// fork, an upper bound: the fork is at `at` or below it.
     pub at: u32,
-    /// They differ even [`MAX_REORG`] blocks below the lower top.
+    /// They differ even at the search's floor ([`fork_search`]): [`MAX_REORG`] blocks below
+    /// the lower top for the engine, genesis for the split check.
     pub deep: bool,
 }
 
@@ -282,21 +291,24 @@ fn search_heights(hi: u32, floor: u32) -> Vec<u32> {
 }
 
 /// Finds where the chains of `a` and `b` split, given that they differ at `hi` (the lower of
-/// their tops, where placement found them apart). `hint` is the pair's last fork, tried
-/// first; a deep fork's bound stays while the pair still differs there and one block below.
-/// Two chains that agree at a height agree at every height below it, since each block
-/// commits to its parent, so the bisection is exact. At most about 20 steps of two probes.
+/// their tops, where placement found them apart), searching no lower than `floor`: the
+/// engine's `hi − MAX_REORG`, the split check's genesis; a pair apart even there is a deep
+/// fork. `hint` is the pair's last fork, tried first; a deep fork's bound
+/// stays while the pair still differs there and one block below. Two chains that agree at a
+/// height agree at every height below it, since each block commits to its parent, so the
+/// bisection is exact. At most about 20 steps of two probes above a floor 1,000 blocks down,
+/// and 45 from 3.7 million blocks down to genesis.
 pub fn fork_search(
     answers: &Answers,
     a: &NodeId,
     b: &NodeId,
     hi: u32,
     hint: Option<u32>,
+    floor: u32,
 ) -> Outcome<Fork> {
     if hi == 0 {
         return Outcome::Done(Fork { at: 0, deep: true });
     }
-    let floor = hi.saturating_sub(MAX_REORG);
     if let Some(at) = hint.filter(|at| (1..=hi).contains(at)) {
         let differs = match answers.agree(a, b, at) {
             Outcome::Done(agree) => !agree,
@@ -422,7 +434,7 @@ mod tests {
             answers.begin([(a.clone(), chain.tip(&a)), (b.clone(), chain.tip(&b))]);
             let hi = base;
             let (outcome, asked) = drive(&chain, &mut answers, |answers| {
-                fork_search(answers, &a, &b, hi, None)
+                fork_search(answers, &a, &b, hi, None, hi - MAX_REORG)
             });
             let Outcome::Done(fork) = outcome else {
                 panic!("no result for a fork at {fork_at}");
@@ -454,13 +466,89 @@ mod tests {
             let mut again = Answers::default();
             again.begin([(a.clone(), chain.tip(&a)), (b.clone(), chain.tip(&b))]);
             let (outcome, asked) = drive(&chain, &mut again, |answers| {
-                fork_search(answers, &a, &b, hi, Some(fork.at))
+                fork_search(answers, &a, &b, hi, Some(fork.at), hi - MAX_REORG)
             });
             assert_eq!(outcome, Outcome::Done(fork));
             if !fork.deep {
                 assert!(asked.len() <= 4, "{asked:?}");
             }
         }
+    }
+
+    /// The split check searches down to genesis: from a top at 3.7 million, exact for a fork at
+    /// any depth, within 90 probes the first time and 4 from the hint.
+    #[test]
+    fn the_search_to_genesis_is_exact_from_a_3_7_million_tip() {
+        let mut seed = 0x0370_0000_u64;
+        let mut next = move || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let (a, b) = (id("node-a"), id("node-b"));
+        let hi = 3_700_000;
+        // Depths spread over every power of two up to 2^21, then forks just above genesis.
+        let mut depths: Vec<u32> = (0..2_000)
+            // Below 2^21, so it fits a u32.
+            .map(|_| 1 + (next() % (1 << (next() % 22))) as u32)
+            .collect();
+        depths.extend([1, 3, 4, 1_000, 1_001, hi - 1, hi]);
+        for depth in depths {
+            let fork_at = hi + 1 - depth;
+            let mut chain = SimChain::new(11);
+            chain.put(&a, 0, hi + 5);
+            chain.fork(&b, fork_at, hi);
+            let tips = [(a.clone(), chain.tip(&a)), (b.clone(), chain.tip(&b))];
+            let mut answers = Answers::default();
+            answers.begin(tips.clone());
+            let (outcome, asked) = drive(&chain, &mut answers, |answers| {
+                fork_search(answers, &a, &b, hi, None, 0)
+            });
+            let found = Fork {
+                at: fork_at,
+                deep: false,
+            };
+            assert_eq!(outcome, Outcome::Done(found), "depth {depth}");
+            assert!(
+                asked.len() <= 90,
+                "{} probes for depth {depth}",
+                asked.len()
+            );
+            // What a split reads is known: both hashes at the fork, the common one below it.
+            // A fork at `hi` itself is where the pair was found apart, before the search.
+            if fork_at < hi {
+                let (at_a, at_b) = (answers.hash(&a, fork_at), answers.hash(&b, fork_at));
+                assert!(
+                    at_a.is_some() && at_b.is_some() && at_a != at_b,
+                    "depth {depth}"
+                );
+                let common = answers.hash(&a, fork_at - 1);
+                assert!(common.is_some() && common == answers.hash(&b, fork_at - 1));
+            }
+            let mut again = Answers::default();
+            again.begin(tips);
+            let (outcome, asked) = drive(&chain, &mut again, |answers| {
+                fork_search(answers, &a, &b, hi, Some(fork_at), 0)
+            });
+            assert_eq!(
+                outcome,
+                Outcome::Done(found),
+                "depth {depth}, from the hint"
+            );
+            assert!(asked.len() <= 4, "{asked:?}");
+        }
+        // Chains apart from genesis on: deep, at 0, with nothing in common.
+        let mut chain = SimChain::new(11);
+        chain.put(&a, 0, hi);
+        chain.fork(&b, 0, hi);
+        let mut answers = Answers::default();
+        answers.begin([(a.clone(), chain.tip(&a)), (b.clone(), chain.tip(&b))]);
+        let (outcome, _) = drive(&chain, &mut answers, |answers| {
+            fork_search(answers, &a, &b, hi, None, 0)
+        });
+        assert_eq!(outcome, Outcome::Done(Fork { at: 0, deep: true }));
     }
 
     #[test]
@@ -473,7 +561,7 @@ mod tests {
         let mut answers = Answers::default();
         answers.begin(tips(&chain));
         let (first, _) = drive(&chain, &mut answers, |answers| {
-            fork_search(answers, &a, &b, 10_000, None)
+            fork_search(answers, &a, &b, 10_000, None, 9_000)
         });
         let bound = Fork {
             at: 9_000,
@@ -486,7 +574,7 @@ mod tests {
         chain.put(&b, branch, 10_050);
         answers.begin(tips(&chain));
         let (again, asked) = drive(&chain, &mut answers, |answers| {
-            fork_search(answers, &a, &b, 10_050, Some(bound.at))
+            fork_search(answers, &a, &b, 10_050, Some(bound.at), 9_050)
         });
         assert_eq!(again, Outcome::Done(bound));
         assert!(asked.len() <= 4, "{asked:?}");

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use launcher_types::{
     Level, Network, NodeId, NodeKind, NodeProgram, NodeStats, Phase, STALE_AFTER,
-    herd::{BuildTag, ExcludedWhy, HerdState, HerdView, Relation, Side},
+    herd::{BlockRef, BuildTag, ExcludedWhy, HerdState, HerdView, Relation, Side},
 };
 
 use super::{Engine, MemberFacts, Now, sim::SimChain};
@@ -1703,4 +1703,150 @@ fn a_catching_up_nodes_chain_check_asks_the_top_node_once_every_five_minutes() {
         "{:?}",
         relation(&view, 1)
     );
+}
+
+/// The split check names the last common block and both first-divergent hashes, and searches a
+/// fork past the engine's 1,000-block floor down to the block it is at.
+#[test]
+fn a_split_names_its_last_common_block_and_both_first_divergent_hashes() {
+    for depth in [10, 2_500] {
+        let mut herd = Harness::new(Network::Mainnet, 3, H);
+        herd.run(10);
+        let fork_at = H + 1 - depth;
+        let branch = herd.chain.fork(&id(2), fork_at, H);
+        let view = herd.run(20);
+        let [split] = &view.splits[..] else {
+            panic!("one split at depth {depth}: {:?}", view.splits);
+        };
+        assert_eq!(split.a, [id(0), id(1)]);
+        assert_eq!(split.b, [id(2)]);
+        assert_eq!(
+            (&split.tip_a, &split.tip_b),
+            (&herd.chain.tip(&id(0)), &herd.chain.tip(&id(2)))
+        );
+        assert_eq!(
+            split.last_common,
+            Some(BlockRef {
+                height: fork_at - 1,
+                hash: herd.chain.hash_on(0, fork_at - 1),
+            })
+        );
+        assert_eq!(
+            split.first_divergent,
+            (
+                fork_at,
+                herd.chain.hash_on(0, fork_at),
+                herd.chain.hash_on(branch, fork_at)
+            )
+        );
+        assert_eq!(split.past_rollback, depth > 1_000, "depth {depth}");
+    }
+}
+
+/// A node still syncing on a branch of its own, 2,000 blocks behind the others (the path of
+/// seed 24, which the engine only marks as catching up on another chain), is a split; one that
+/// syncs on the others' chain is not.
+#[test]
+fn a_node_syncing_on_a_branch_of_its_own_is_a_split() {
+    for own in [false, true] {
+        let mut herd = Harness::new(Network::Mainnet, 3, H);
+        herd.nodes[2].progress = 0.5;
+        let branch = match own {
+            true => herd.chain.fork(&id(2), H - 2_500, H - 2_000),
+            false => 0,
+        };
+        herd.chain.put(&id(2), branch, H - 2_000);
+        // Its tip climbs at each round; the check holds it at one tip for five minutes.
+        let view = herd.run_with(30, |herd, _| {
+            herd.chain.put(&id(2), branch, herd.height(2) + 10);
+        });
+        assert!(matches!(
+            relation(&view, 2),
+            Relation::CatchingUp { same_chain: Some(same), .. } if same != own
+        ));
+        if !own {
+            assert!(view.splits.is_empty(), "{:?}", view.splits);
+            continue;
+        }
+        let [split] = &view.splits[..] else {
+            panic!("one split: {:?}", view.splits);
+        };
+        assert_eq!(
+            (&split.a[..], &split.b[..]),
+            (&[id(0), id(1)][..], &[id(2)][..])
+        );
+        assert_eq!(split.first_divergent.0, H - 2_500);
+        assert_eq!(
+            split.last_common.as_ref().map(|block| block.height),
+            Some(H - 2_501)
+        );
+        // Its own branch is shorter than the rollback window: it can still switch.
+        assert!(!split.past_rollback);
+    }
+}
+
+/// A node behind on the others' chain shares their branch, and two chains that part within
+/// the 3 blocks below the lower top race: neither is a split. 4 blocks below is one.
+#[test]
+fn a_node_lagging_on_the_same_chain_or_racing_is_no_split() {
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.chain.put(&id(2), 0, H - 50);
+    assert!(herd.run(20).splits.is_empty());
+    for (fork_at, split) in [(H, false), (H - 2, false), (H - 3, true)] {
+        let mut herd = Harness::new(Network::Mainnet, 3, H);
+        herd.run(10);
+        herd.chain.fork(&id(2), fork_at, H);
+        let view = herd.run(10);
+        assert_eq!(
+            view.splits.len(),
+            usize::from(split),
+            "a fork at H - {}",
+            H - fork_at
+        );
+    }
+    // Chains apart from genesis on have no common block.
+    let mut herd = Harness::new(Network::Mainnet, 2, H);
+    herd.chain.fork(&id(1), 0, H);
+    let view = herd.run(20);
+    let [split] = &view.splits[..] else {
+        panic!("one split: {:?}", view.splits);
+    };
+    assert_eq!(
+        (split.last_common.as_ref(), split.first_divergent.0),
+        (None, 0)
+    );
+    assert!(split.past_rollback);
+}
+
+/// The split check's probes of a node syncing on a branch of its own: its first search down to
+/// genesis takes two rounds, then, while its tip climbs, ten minutes cost the top node one look
+/// every five minutes, the one the engine's own check of the syncing node asks, and the syncing
+/// node none.
+#[test]
+fn a_split_with_a_syncing_node_costs_a_probe_every_five_minutes() {
+    use std::collections::BTreeMap;
+
+    let mut herd = Harness::new(Network::Mainnet, 3, H);
+    herd.nodes[2].progress = 0.5;
+    let branch = herd.chain.fork(&id(2), H - 500_000, H - 400_000);
+    let mut asked: BTreeMap<NodeId, u32> = BTreeMap::new();
+    for round in 0..62 {
+        herd.chain.put(&id(2), branch, herd.height(2) + 300);
+        let facts = herd.facts();
+        let now = Now {
+            mono: herd.mono,
+            wall: herd.wall,
+        };
+        let chain = &herd.chain;
+        let view = herd.engine.round(facts, now, |probe| {
+            if round > 1 {
+                *asked.entry(probe.node.clone()).or_default() += 1;
+            }
+            chain.answer(probe)
+        });
+        assert_eq!(view.splits.len(), usize::from(round > 0), "round {round}");
+        herd.mono += Duration::from_secs(10);
+        herd.wall += Duration::from_secs(10);
+    }
+    assert_eq!(asked, BTreeMap::from([(id(0), 2)]));
 }
