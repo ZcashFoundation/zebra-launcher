@@ -3,9 +3,10 @@
 //! neither project publishes binaries for another system.
 //!
 //! One task ([`spawn`]) owns `<data>/programs` and `<data>/zeal/releases.json`. It keeps each
-//! kind's release list from GitHub, fetched every 6 hours and on demand, downloads and
-//! verifies ([`verify`]) one release at a time, in the order asked, and keeps its program in
-//! `<data>/programs/<kind>/<tag>/`. A refresh asked for during a download waits for it.
+//! kind's release list from GitHub, fetched every 6 hours, the time the computer sleeps
+//! included, and on demand, downloads and verifies ([`verify`]) one release at a time, in the
+//! order asked, and keeps its program in `<data>/programs/<kind>/<tag>/`. A refresh asked for
+//! during a download waits for it.
 //!
 //! ```text
 //!   ReleasesHandle ──Cmd──▶ task ──▶ watch<Arc<Vec<ReleaseInfo>>>
@@ -60,6 +61,9 @@ const ZEAL_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// After a release's first, second and later failed download in a row, the next try waits this
 /// many seconds.
 const RETRY_AFTER: [u64; 3] = [5 * 60, 30 * 60, 2 * 60 * 60];
+/// The task reads the wall clock at least this often, so a refresh or a retry that came due
+/// while the computer slept runs soon after it wakes ([`Due`]).
+const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 /// The largest release list read: Zebra's 100 newest, notes included, are a few MB.
 const MAX_LIST: usize = 16 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -342,6 +346,8 @@ pub struct ReleasesConfig {
     /// The largest archive, and how long a release's files may take.
     pub max_download: u64,
     pub download_timeout: Duration,
+    /// The wall clock, which counts the time the computer sleeps; tests move it.
+    pub wall_clock: fn() -> SystemTime,
 }
 
 impl ReleasesConfig {
@@ -357,6 +363,7 @@ impl ReleasesConfig {
                 .collect(),
             max_download: MAX_DOWNLOAD,
             download_timeout: DOWNLOAD_TIMEOUT,
+            wall_clock: SystemTime::now,
         }
     }
 }
@@ -377,6 +384,33 @@ enum Cmd {
         reply: oneshot::Sender<()>,
     },
     Retire(Key),
+}
+
+/// When a refresh or a retry is due: once either the monotonic clock, which stops while the
+/// computer sleeps on Linux, or the wall clock, which goes on, says so.
+#[derive(Clone, Copy, Debug)]
+struct Due {
+    at: Instant,
+    /// `None` past the wall clock's range.
+    wall: Option<SystemTime>,
+}
+
+impl Due {
+    /// `wait` from now, while the wall clock reads `wall`.
+    fn after(wait: Duration, wall: SystemTime) -> Self {
+        Due {
+            at: Instant::now() + wait,
+            wall: wall.checked_add(wait),
+        }
+    }
+
+    /// When it is due by the monotonic clock, read as `now` while the wall clock reads `wall`:
+    /// at once if the wall clock is past it.
+    fn instant(&self, now: Instant, wall: SystemTime) -> Instant {
+        let by_wall = (self.wall)
+            .and_then(|due| now.checked_add(due.duration_since(wall).unwrap_or_default()));
+        by_wall.map_or(self.at, |by_wall| by_wall.min(self.at))
+    }
 }
 
 /// Keeps a release's folder from being removed by [`Task::clean_up`] while a start, a supervisor
@@ -612,7 +646,7 @@ struct Task {
     /// Every release with a state other than listed.
     states: BTreeMap<Key, ReleaseState>,
     /// Failed downloads: how many in a row, and when the next try is due.
-    failures: BTreeMap<Key, (usize, Instant)>,
+    failures: BTreeMap<Key, (usize, Due)>,
     info: watch::Sender<Arc<Vec<ReleaseInfo>>>,
     in_use: watch::Receiver<Option<InUse>>,
     held: watch::Receiver<BTreeMap<Key, usize>>,
@@ -622,16 +656,18 @@ struct Task {
 impl Task {
     async fn run(mut self, mut cmds: mpsc::Receiver<Cmd>) {
         self.start_up();
-        let mut refresh_at = Instant::now();
+        let mut refresh_due = self.due_after(Duration::ZERO);
         let mut in_use = self.in_use.clone();
         let mut held = self.held.clone();
         let mut unclaimed_rx = self.unclaimed.subscribe();
         loop {
+            let (now, wall) = (Instant::now(), (self.config.wall_clock)());
             // A key no node uses any more and outside the window is not tried again.
             let retry = (self.failures.iter())
                 .filter(|(key, _)| self.wanted(key))
-                .map(|(key, (_, due))| (*due, key.clone()))
+                .map(|(key, (_, due))| (due.instant(now, wall), key.clone()))
                 .min();
+            let refresh_at = refresh_due.instant(now, wall);
             let retry_at = retry.as_ref().map_or(refresh_at, |(due, _)| *due);
             let unclaimed_at = self.unclaimed.borrow().values().copied().min();
             tokio::select! {
@@ -641,7 +677,7 @@ impl Task {
                     }
                     Some(Cmd::Refresh { reply }) => {
                         self.refresh().await;
-                        refresh_at = Instant::now() + REFRESH_EVERY;
+                        refresh_due = self.due_after(REFRESH_EVERY);
                         let _ = reply.send(());
                     }
                     Some(Cmd::Retire(key)) => if self.stored.retired.insert(key) {
@@ -671,15 +707,22 @@ impl Task {
                 }
                 () = tokio::time::sleep_until(refresh_at) => {
                     self.refresh().await;
-                    refresh_at = Instant::now() + REFRESH_EVERY;
+                    refresh_due = self.due_after(REFRESH_EVERY);
                 }
                 () = tokio::time::sleep_until(retry_at), if retry.is_some() => {
                     if let Some((_, key)) = retry {
                         let _ = self.fetch(key).await;
                     }
                 }
+                // Nothing tells the task the computer woke: it reads the wall clock again.
+                () = tokio::time::sleep(WALL_CLOCK_LOOK) => {}
             }
         }
+    }
+
+    /// `wait` from now, by both clocks.
+    fn due_after(&self, wait: Duration) -> Due {
+        Due::after(wait, (self.config.wall_clock)())
     }
 
     /// Removes the downloads a crash or a quit cut short, and reads which releases are kept and
@@ -958,10 +1001,12 @@ impl Task {
                 let why = err.to_string();
                 let wait = RETRY_AFTER[failures.min(RETRY_AFTER.len() - 1)];
                 tracing::warn!(kind, tag, wait, "release download failed: {why}");
-                let due = Instant::now() + Duration::from_secs(wait);
+                let wall = (self.config.wall_clock)();
+                let due = Due::after(Duration::from_secs(wait), wall);
                 self.failures
                     .insert(key.clone(), (failures.saturating_add(1), due));
-                let retry_at = Some(unix_now().saturating_add(wait));
+                let since_epoch = wall.duration_since(UNIX_EPOCH).map_or(0, |at| at.as_secs());
+                let retry_at = Some(since_epoch.saturating_add(wait));
                 ReleaseState::Failed { why, retry_at }
             }
         };

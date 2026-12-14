@@ -1,7 +1,8 @@
 //! The releases task against a local fake release server: a release verified and kept, its
 //! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
 //! rejected for good, a program that does not run here unsupported, as a release not published
-//! or not signed is, failed downloads a node uses retried later, the size and time bounds, and
+//! or not signed is, failed downloads a node uses retried later, a list refresh or a retry that
+//! came due while the computer slept run soon after it wakes, the size and time bounds, and
 //! cleanup; `window` over random lists; and the registry's
 //! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
 //! a stop, not spawned again when the program changed since but downloaded again by a start,
@@ -22,7 +23,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -469,6 +470,100 @@ async fn a_failed_download_a_node_uses_is_tried_again_after_5_then_30_minutes_an
     let forgotten = watch.wait_for(|all| all.iter().all(|release| release.tag != TAG));
     let forgotten = tokio::time::timeout(hour, forgotten).await;
     forgotten.expect("forgotten").expect("the task runs");
+}
+
+/// How many seconds each sleep test's computer slept: its wall clock is that far ahead of the
+/// monotonic one, which stops while a Linux computer sleeps. One per test, as `cargo test` runs
+/// them side by side in one process.
+static SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The wall clock of sleep test `N`'s computer.
+fn wall<const N: usize>() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(SLEPT[N].load(Ordering::SeqCst))
+}
+
+/// [`wall`] in seconds since the Unix epoch.
+fn wall_secs<const N: usize>() -> u64 {
+    wall::<N>()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+}
+
+/// Sweep 1 S7: the lists were fetched again 6 hours awake after the last, as the monotonic
+/// clock counts, so a laptop asleep overnight fetched them hours after it woke. They come due
+/// by the wall clock too, and are fetched within a minute of waking.
+#[tokio::test]
+async fn the_lists_due_while_the_computer_slept_are_fetched_soon_after_it_wakes() {
+    let (addr, counts) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(ReleasesConfig {
+        wall_clock: wall::<0>,
+        ..config(root.path(), addr)
+    });
+    // The lists fetched when Zeal opens.
+    let mut watch = handle.watch();
+    let fetched = within(watch.wait_for(|all| !all.is_empty())).await;
+    fetched.expect("the task runs");
+    assert_eq!(counts.not_modified.load(Ordering::SeqCst), 0);
+
+    // Waiting takes no time from here. The test looks every second, so the clock never jumps
+    // past a timeout while the server answers.
+    tokio::time::pause();
+    // Asleep for 7 hours: the wall clock moves on, the monotonic one does not.
+    SLEPT[0].fetch_add(7 * 60 * 60, Ordering::SeqCst);
+    let refreshed = async {
+        while counts.not_modified.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let refreshed = tokio::time::timeout(Duration::from_secs(2 * 60), refreshed).await;
+    refreshed.expect("the lists are fetched again within minutes of waking");
+}
+
+/// Sweep 1 S7: a failed download was tried again 5 minutes awake after it failed, as the
+/// monotonic clock counts, so after a night asleep the picker said "tried again in 0 s" well
+/// before it was. Its retry comes due by the wall clock too, and runs within a minute of waking.
+#[tokio::test(start_paused = true)]
+async fn a_failed_download_due_while_the_computer_slept_is_tried_again_soon_after_it_wakes() {
+    // A port nothing listens on any more, so each try fails at once.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port");
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(ReleasesConfig {
+        wall_clock: wall::<1>,
+        ..config(root.path(), addr)
+    });
+    let retry_at = |state: &ReleaseState| match state {
+        ReleaseState::Failed { retry_at, .. } => *retry_at,
+        _ => None,
+    };
+    handle.set_in_use(InUse::from([(NodeKind::Zakura, TAG.to_owned())]));
+    let hour = Duration::from_secs(60 * 60);
+    let fetched = tokio::time::timeout(hour, handle.fetch(NodeKind::Zakura, TAG)).await;
+    let fetched = fetched.expect("answered");
+    assert!(
+        matches!(fetched, Err(ReleaseError::Failed(_))),
+        "{fetched:?}"
+    );
+    let first = retry_at(&release(&handle, TAG).expect("listed").state);
+    let first = first.expect("failed with a retry");
+    assert!(first.abs_diff(wall_secs::<1>() + 5 * 60) <= 5, "{first}");
+
+    // Asleep for 7 hours: the picker says the retry is past, and it runs within a minute,
+    // failing again and due 30 minutes later.
+    SLEPT[1].fetch_add(7 * 60 * 60, Ordering::SeqCst);
+    let mut watch = handle.watch();
+    let retried = watch.wait_for(|all| {
+        let state = all.iter().find(|release| release.tag == TAG);
+        (state.and_then(|release| retry_at(&release.state)))
+            .is_some_and(|at| at.abs_diff(wall_secs::<1>() + 30 * 60) <= 5)
+    });
+    let retried = tokio::time::timeout(Duration::from_secs(2 * 60), retried).await;
+    retried
+        .expect("tried again within minutes of waking")
+        .expect("the task runs");
 }
 
 /// M4 review: a tag with no such release, or a listed release without its signed checksums,

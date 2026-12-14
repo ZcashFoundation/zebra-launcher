@@ -219,7 +219,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   (`api.github.com/repos/<repo>/releases`), sending the stored ETag back, so an unchanged
   list is a 304 that does not count against GitHub's 60 requests an hour. The answer is read
   up to 16 MiB, and the last good list is kept in `releases.json`. Releases come from this
-  list, never from git tags.
+  list, never from git tags. The time the computer sleeps counts, here and for the retries
+  below: one is due when either the monotonic clock (which stops during a suspend on Linux)
+  or the wall clock says so, and Zeal reads the wall clock at least once a minute, so a list
+  or a retry that came due during a sleep is fetched within a minute of waking.
 - **Window.** What Zeal offers of each kind: the 2 newest by version among the `vX.Y.Z` tags
   that are not drafts or prereleases and were published in the last 120 days
   (`releases::window`), and not retired. A tag outside it, such as a Zebra beta, can still be
