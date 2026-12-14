@@ -41,7 +41,7 @@ of its nodes that should run (Starting, Running or Backoff) and answered within 
 | SYNCED | The node's first `/ready` 200; without a health port, its second poll in a row at the tip (`at_tip`). The text gives the wall time since its first start, then, from its lifetime counters, the time it ran, its CPU-seconds and the bytes it wrote, its tip, and "partial from S" when it started above height 0 | Once per node |
 | SYNC TIMEOUT | A node that started at height 0 is not synced 96 h, in wall time, after its first start | Once per node |
 | END OF SUPPORT | The release's estimated end of support is 14 days away or less | Once per node and end-of-support height |
-| RETIRED | The node halted at its end of support, or the network's top passed that height | Once per run |
+| RETIRED | The node halted at its end of support, or the network's top passed that height | Once per node and end-of-support height, or per halt, by its time, when the height is not known. Not per run: run ids start again at 1 with Zeal, and the saved state outlives them |
 | GAVE UP | Zeal stopped restarting the node, for any reason but an end-of-support halt, and the user did not ask it to stop. The detail is the exit's | Once per failure: the next failed start raises it again |
 
 ### Disk, releases and Zeal

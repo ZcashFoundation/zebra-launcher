@@ -191,7 +191,8 @@ pub struct RuleState {
     /// node's polls in a row at the tip (`at_tip/<node>`).
     pub streaks: BTreeMap<String, u32>,
     /// The value an alert raised once per value was last raised for: `eos/<node>` holds the
-    /// end-of-support height, `retired/<node>` the run, `gave_up/<node>` the failure's exit time,
+    /// end-of-support height, `retired/<node>` the height it retired at (the halt's exit time
+    /// when that is not known), `gave_up/<node>` the failure's exit time,
     /// `zeal_error:<kind>` the wall time; `verify_failed:<kind>:<tag>` is there once raised.
     pub once: BTreeMap<String, u64>,
     pub sync: BTreeMap<NodeId, SyncRecord>,
@@ -330,8 +331,8 @@ impl Rules {
         Some(alert(wall, AlertKind::SyncTimeout, node, text))
     }
 
-    /// END OF SUPPORT, once per (node, height); RETIRED, once per run; GAVE UP, once per
-    /// failure, which only a start ends.
+    /// END OF SUPPORT, once per (node, height); RETIRED, once per (node, height); GAVE UP, once
+    /// per failure, which only a start ends.
     fn lifecycle(&mut self, node: &NodeObs, top: Option<u64>, wall: u64, out: &mut Vec<Alert>) {
         let id = &node.id;
         let once = &mut self.state.once;
@@ -347,18 +348,23 @@ impl Rules {
         }
         let halted = matches!(node.phase, Phase::Failed { class } if class == ExitClass::EosHalt);
         let passed = eos.zip(top).is_some_and(|(e, top)| top > e.block_height);
+        let exit = node.last_exit.as_ref();
+        let exited = exit.map_or(0, |e| unix(e.at));
+        // Run ids start again at 1 with Zeal, and `alerts.json` outlives them: a retirement is
+        // known by its end-of-support height, or by its halt's time when that is not known.
+        let retired = eos.map(|e| e.block_height).or(halted.then_some(exited));
         let run = node.run;
-        if (halted || passed) && first(format!("retired/{id}"), run) {
+        if let Some(retired) = retired.filter(|_| halted || passed)
+            && first(format!("retired/{id}"), retired)
+        {
             let text = format!("{id}: run {run} reached its release's end of support");
             out.push(alert(wall, AlertKind::Retired, node, text));
         }
-        let exit = node.last_exit.as_ref();
         let requested = node.stop_requested || exit.is_some_and(|e| e.requested);
-        let failure = exit.map_or(0, |e| unix(e.at));
         if let Phase::Failed { class } = node.phase
             && class != ExitClass::EosHalt
             && !requested
-            && first(format!("gave_up/{id}"), failure)
+            && first(format!("gave_up/{id}"), exited)
         {
             let (class, restarts) = (wire(&class), node.restarts);
             let text = format!("{id}: {class} after {restarts} automatic restarts");
@@ -1269,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_fires_once_per_run() {
+    fn retired_fires_once_when_the_top_passes_its_end_of_support() {
         let mut fake = Fake::new();
         let with_eos = |name: &str, height, run, wall| NodeObs {
             run,
@@ -1297,22 +1303,20 @@ mod tests {
             ["RETIRED alpha: run 1 reached its release's end of support"]
         );
         assert_eq!(retired(fake.run(HOUR, passed)), [""; 0]);
+        // It halts there in that run or a later one, its statistics still saying so: the same
+        // retirement.
         let halted = |run| {
-            move |_| {
-                look(vec![NodeObs {
-                    run,
-                    ..node(
-                        "alpha",
-                        Phase::Failed {
-                            class: ExitClass::EosHalt,
-                        },
-                    )
-                }])
+            move |wall| {
+                let mut obs = passed(wall);
+                obs.nodes[0].run = run;
+                obs.nodes[0].phase = Phase::Failed {
+                    class: ExitClass::EosHalt,
+                };
+                obs
             }
         };
-        assert_eq!(fake.run(HOUR, halted(1)), []);
-        assert_eq!(retired(fake.step(30, halted(2))).len(), 1);
-        assert_eq!(fake.run(HOUR, halted(2)), []);
+        assert_eq!(retired(fake.run(HOUR, halted(1))), [""; 0]);
+        assert_eq!(retired(fake.run(HOUR, halted(2))), [""; 0]);
     }
 
     #[test]
@@ -1956,6 +1960,60 @@ mod tests {
             splits(fake.run(2 * MIN, herd(up(), Vec::new()))),
             ["SPLIT RESOLVED Mainnet: zakura-a vs zebrad-b, zebrad-c"]
         );
+    }
+
+    #[test]
+    fn retired_fires_once_per_end_of_support_across_zeal_restarts() {
+        let mut fake = Fake::new();
+        // alpha halted at its release's end of support `eos` (`None`: not known), in `run`,
+        // its halt seen at `exit_at`.
+        let halted = |eos: Option<u64>, run, exit_at: u64| {
+            move |_| {
+                look(vec![NodeObs {
+                    run,
+                    stats: eos.map(|height| NodeStats {
+                        eos: Some(EosInfo {
+                            block_height: height,
+                            estimated_time: at(T0),
+                        }),
+                        ..stats(height, height, exit_at)
+                    }),
+                    last_exit: Some(exit(ExitClass::EosHalt, false, exit_at, "")),
+                    ..node(
+                        "alpha",
+                        Phase::Failed {
+                            class: ExitClass::EosHalt,
+                        },
+                    )
+                }])
+            }
+        };
+        let retired = |alerts: Vec<Alert>| {
+            (alerts.iter())
+                .filter(|a| a.kind == AlertKind::Retired)
+                .count()
+        };
+        // Zeal starts again from its saved state, and its run ids start again at 1.
+        let restart = |fake: &mut Fake| {
+            let saved = serde_json::to_string(&fake.rules.state).unwrap();
+            fake.rules.state = serde_json::from_str(&saved).unwrap();
+        };
+        assert_eq!(retired(fake.run(HOUR, halted(Some(100), 3, T0))), 1);
+        restart(&mut fake);
+        // Started again after the restart, it halts at the same height: nothing.
+        assert_eq!(retired(fake.run(HOUR, halted(Some(100), 1, T0 + DAY))), 0);
+        // An update brings a release with a later end of support, which halts in run 1 too.
+        restart(&mut fake);
+        assert_eq!(
+            retired(fake.run(HOUR, halted(Some(200), 1, T0 + 9 * DAY))),
+            1
+        );
+        // Without the height, a halt is known by its time.
+        let unknown = T0 + 20 * DAY;
+        assert_eq!(retired(fake.run(HOUR, halted(None, 1, unknown))), 1);
+        restart(&mut fake);
+        assert_eq!(retired(fake.run(HOUR, halted(None, 1, unknown))), 0);
+        assert_eq!(retired(fake.run(HOUR, halted(None, 2, unknown + DAY))), 1);
     }
 
     /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
