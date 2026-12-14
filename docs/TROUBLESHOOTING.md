@@ -197,7 +197,8 @@ System Settings → Network → Firewall → Options.
 
 ## Node stopped: release too old
 
-On Mainnet, zebrad warns about 42 days and refuses to run about 56 days after its release.
+On Mainnet, zebrad refuses to run a number of days after its release that each release
+sets (56 for 7.0.0, 7 for 7.3.0), and warns before that.
 The launcher shows a countdown, then a blocking card. Install the latest launcher release,
 or let the updater do it: with updates set to Notify or Auto (Settings → Updates), a
 banner at the top offers **Install** when a new launcher is available; in Auto mode the
@@ -297,8 +298,8 @@ site; log in from a browser instead.
 
 Open <http://127.0.0.1:9090/targets> and look at the `zebrad` job.
 
-**UP, but a panel is empty.** The panel may query a metric zebrad 7.0.0 does not export
-([known gaps](observability/README.md#known-gaps-with-zebrad-700)), or one zebrad has
+**UP, but a panel is empty.** The panel may query a metric zebrad 7.3.0 does not export
+([known gaps](observability/README.md#known-gaps-with-zebrad-730)), or one zebrad has
 not recorded yet: checkpoint metrics exist only during the checkpoint phase of the
 initial sync, RPC metrics after the first request. If the dashboard's job picker (top
 left) shows a job other than `zebrad`, pick `All` or `zebrad`. Prometheus keeps 15 days

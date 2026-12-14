@@ -150,7 +150,7 @@ Routine choices made without asking: minimal managed `zebrad.toml`; app-owned st
 
 ## Risks
 
-- **Tier-3 zebrad on macOS/Windows** may not build at a new tag while the 56-day clock runs. Mitigation: `bundle.yml` builds those targets weekly and on every `ZEBRAD_VERSION` bump; upstream issues filed early; ask Zebra to consider Tier 2 for these targets later.
+- **Tier-3 zebrad on macOS/Windows** may not build at a new tag while the end-of-support clock runs (56 days for 7.0.0, 7 for 7.3.0). Mitigation: `bundle.yml` builds those targets weekly and on every `ZEBRAD_VERSION` bump; upstream issues filed early; ask Zebra to consider Tier 2 for these targets later.
 - **Upstream stdin-close PR delayed.** Mitigation: the 1.0 gate above; SIGTERM on Unix and a labelled hard stop on Windows remain correct fallbacks (atomic WriteBatches make SIGKILL crash-safe, at the cost of in-flight non-finalized work).
 - **Signing paperwork** blocks M10. Mitigation: start in M1; Linux first.
 - **Updater key compromise or loss.** Mitigation: `release` environment with reviewer, offline escrow with two custodians, rotation/compromise runbook, updates opt-in, keyless cosign on every asset for out-of-band verification.

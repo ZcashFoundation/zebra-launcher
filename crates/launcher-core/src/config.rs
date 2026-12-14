@@ -933,7 +933,7 @@ mod tests {
     use super::*;
     use crate::paths::Paths;
 
-    const GENERATED: &str = include_str!("../tests/fixtures/zebrad-7.0.0-generate.toml");
+    const GENERATED: &str = include_str!("../tests/fixtures/zebrad-7.3.0-generate.toml");
 
     fn setup() -> (tempfile::TempDir, NodePaths, ManagedKeys) {
         let dir = tempfile::tempdir().expect("tempdir");

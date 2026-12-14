@@ -174,8 +174,8 @@ this order:
 
 | Grafana title | uid | File | What it shows |
 | --- | --- | --- | --- |
-| Zebra Overview | `zebra-overview` | `zebra_overview.json` | Node identity and version, block height and rate, sync distance, peers and handshakes, network traffic and message rates, mempool size, proof verification rate, RPC health and p99 latency, value pools and total supply, database size, process CPU, memory and file descriptors (empty, see below), links to the other dashboards. Grafana's home page in this stack. |
-| syncer | `Sl3h19Gnk` | `syncer.json` | Block height, downloaded and verified blocks, in-flight downloads, sync status and queued downloads, sync peer responses, sync stage and block download/verify durations (the last three stay empty, see below). |
+| Zebra Overview | `zebra-overview` | `zebra_overview.json` | Node identity and version, block height and rate, sync distance, peers and handshakes, network traffic and message rates, mempool size, proof verification rate, RPC health and p99 latency, value pools and total supply, database size, process CPU, memory and file descriptors (empty on Windows, see below), links to the other dashboards. Grafana's home page in this stack. |
+| syncer | `Sl3h19Gnk` | `syncer.json` | Block height, downloaded and verified blocks, in-flight downloads, sync status and queued downloads, sync peer responses, sync stage and block download/verify durations. |
 | checkpoint verification | `o4LmN_OMk` | `checkpoint_verification.json` | The checkpoint phase of the initial sync: checkpoint height, pipeline throughput, queues. |
 | block verification | `rO_Cl5tGz` | `block_verification.json` | Verified block height, block sync and gossip counts. |
 | (a magnifying-glass symbol) | `UXVRR1v7z` | `transaction-verification.json` | Transactions finalized, signatures validated, proofs verified, nullifiers revealed, transparent outpoints, batch verification throughput and duration by verifier. |
@@ -183,11 +183,11 @@ this order:
 | network health | `320aS_dMk` | `network_health.json` | Bytes in and out, the candidate set, connection states, peer readiness. |
 | network messages | `YQ3yxiVnk` | `network_messages.json` | Inbound and outbound message totals and types, requests and responses, cancelled outbound requests. |
 | mempool | `wVXGE6v7z` | `mempool.json` | Mempool storage and rejected storage, transaction downloader, verifier and gossiper rates, downloaded transactions by version, block rates. |
-| errors | `IhbO11wGk` | `errors.json` | Sighash errors (empty with zebrad 7.0.0, see below). |
+| errors | `IhbO11wGk` | `errors.json` | Batch verification failures: invalid Ed25519, RedJubjub and RedPallas signatures, and invalid Sapling and Halo2 proofs. |
 | Zebra Value Pools | `zebra-value-pools` | `value_pools.json` | Sprout, Sapling, Orchard and transparent pool balances, total chain supply, pool health, current block height. |
 | Zebra RPC Metrics | `zebra-rpc-metrics` | `rpc_metrics.json` | Request and error rates, active requests, latency percentiles by method, errors by method and code, method statistics. |
 | RPC Tracing | `zebra-rpc-tracing` | `rpc_tracing.json` | RPC rates and latencies from Jaeger span metrics; empty in this stack (no Jaeger). |
-| RocksDB Database | `zebra-rocksdb` | `rocksdb.json` | Database disk and memory size, live data size, largest column families, compaction efficiency and status, SST files per level, batch commit latency (empty, see below). |
+| RocksDB Database | `zebra-rocksdb` | `rocksdb.json` | Database disk and memory size, live data size, largest column families, compaction efficiency and status, SST files per level, batch commit latency. |
 
 ### Re-vendoring
 
@@ -203,54 +203,25 @@ The script falls back to the tag `v<ZEBRAD_VERSION>` only when `ZEBRAD_COMMIT` i
 missing, warns when a checkout lacks the commit and copies from its working tree, reports
 dashboards Zebra added that it does not know about, and ends with the file, uid and title
 of every dashboard. Update the table above and the launcher's picker when they change,
-and redo the [known gaps](#known-gaps-with-zebrad-700) check.
+and redo the [known gaps](#known-gaps-with-zebrad-730) check.
 
-## Known gaps with zebrad 7.0.0
+## Known gaps with zebrad 7.3.0
 
-The dashboards are written for Zebra's full stack and for metrics that have changed over
-time; some panels query names the bundled zebrad does not export. The check: every
-metric name in the dashboards' PromQL (`expr` in the JSON files) against the names zebrad
-7.0.0 registers, as its Prometheus exporter writes them (dots become underscores,
-histograms get `_bucket`, `_sum` and `_count`, counters get no `_total`). Of the 120 names
-the dashboards use, 95 exist; the 25 others leave these panels or series empty:
+The dashboards are written for Zebra's full stack. The check: every metric name in the
+dashboards' PromQL (`expr` in the JSON files) against the series zebrad 7.3.0 exports, as
+its metric catalog lists them (`docker/observability/metrics-catalog.json` in the Zebra
+repository, at the commit in `ZEBRAD_COMMIT`). Zebra 7.3.0 runs the same check in its own
+tests: the 25 names that left panels empty with 7.0.0 now exist or are no longer queried,
+and each panel that selects a `quantile` reads a summary. Of the 119 names the dashboards
+use, 115 exist; the 4 others are Jaeger's:
 
-**Metrics zebrad does not have**
-
-- Zebra Overview: Process CPU Usage, Process Memory and Open File Descriptors
-  (`process_*`: zebrad's exporter has no process collector); the `proofs_groth16_verified`
-  series of Proof Verification Rate (zebrad counts `proofs_sapling_*` and
-  `proofs_halo2_*`); Successful Handshakes by Implementation
-  (`zcash_net_peer_version_outcomes_total`), also in peers.
-- checkpoint verification: Checkpoint Height (`state_checkpoint_committed_block_height`)
-  and the `state_checkpoint_committed_block_count` series of Checkpoint Pipeline
-  Throughput (zebrad exports `state_checkpoint_finalized_block_height` and `_count`);
-  the `sync_pending_blocks_len` series of Checkpoint Queues.
-- block verification: the `state_checkpoint_queued_min_height` series of Verified Block
-  Height.
-- errors: all three Sighash Errors panels (`zebra_error_sapling_binding`,
-  `zebra_sighash_error_sapling_spend`, `zebra_sighash_error_sprout_joinsplit`), so the
-  dashboard is empty.
-- transaction verification: the `proofs_groth16_verified` series of Proofs verified.
-
-**Histograms queried as summaries**: these panels select a `quantile` label, which only
-summaries have; zebrad exports these metrics as histograms (`_bucket`, `_sum`, `_count`),
-so the panels stay empty. The RPC latency panels, which use `histogram_quantile` over
-`rpc_request_duration_seconds_bucket`, show how it is done right.
-
-- syncer: Sync Stage Duration Latency (`sync_stage_duration_seconds`), Block
-  Download/Verify Duration (p95) (`sync_block_download_duration_seconds`,
-  `sync_block_verify_duration_seconds`), and Sync Peer Responses, which reads
-  `sync_extend_response_hash_count` and `sync_obtain_response_hash_count` without a
-  histogram suffix.
-- transaction verification: Batch Verification Duration by Verifier
-  (`zebra_consensus_batch_duration_seconds`; the throughput panel next to it uses
-  `_count` and works).
-- RocksDB Database: Batch Commit Latency
-  (`zebra_state_rocksdb_batch_commit_duration_seconds`).
-
-**No Jaeger**: RPC Tracing reads `traces_spanmetrics_*` from Jaeger's span-metrics
+**No Jaeger**: RPC Tracing reads `traces_span_metrics_*` from Jaeger's span-metrics
 connector in all eight panels. This stack has no Jaeger; Zebra's full stack
 (`docker/docker-compose.observability.yml` in the Zebra repository) has one.
+
+**No process metrics on Windows**: zebrad records the `process_*` metrics everywhere but
+Windows, so Zebra Overview's Process CPU Usage, Process Memory and Open File Descriptors
+stay empty for a node on Windows.
 
 Two more reasons for an empty panel that are not gaps: zebrad registers a metric when it
 first records it, so checkpoint metrics appear only during the checkpoint phase and RPC

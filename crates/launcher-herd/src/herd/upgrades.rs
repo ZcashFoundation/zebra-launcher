@@ -1,5 +1,5 @@
 //! Network upgrades: their activation heights and the target block spacing they set, as
-//! zebrad 7.0.0 builds them in (zebra-chain/src/parameters/constants.rs).
+//! zebrad 7.3.0 builds them in (zebra-chain/src/parameters/constants.rs), the same as 7.0.0.
 
 use launcher_types::Network;
 
@@ -65,13 +65,13 @@ pub const POST_BLOSSOM_SPACING: u32 = 75;
 /// Seconds between blocks from NU7 (ZIP 218).
 pub const POST_NU7_SPACING: u32 = 25;
 
-/// zebrad 7.0.0's Mainnet activation heights, in [`Upgrade::ALL`]'s order.
+/// zebrad 7.3.0's Mainnet activation heights, in [`Upgrade::ALL`]'s order.
 const MAINNET: [u32; 11] = [
     347_500, 419_200, 653_600, 903_000, 1_046_400, 1_687_104, 2_726_400, 3_146_400, 3_364_600,
     3_428_143, 3_543_405,
 ];
 
-/// zebrad 7.0.0's Testnet activation heights, in [`Upgrade::ALL`]'s order.
+/// zebrad 7.3.0's Testnet activation heights, in [`Upgrade::ALL`]'s order.
 const TESTNET: [u32; 11] = [
     207_500, 280_000, 584_000, 903_800, 1_028_500, 1_842_420, 2_976_000, 3_536_500, 4_052_000,
     4_134_000, 4_465_026,
@@ -84,7 +84,7 @@ pub struct UpgradeHeights {
 }
 
 impl UpgradeHeights {
-    /// The heights zebrad 7.0.0 builds in for `network`.
+    /// The heights zebrad 7.3.0 builds in for `network`.
     pub fn defaults(network: Network) -> Self {
         let table = match network {
             Network::Mainnet => MAINNET,

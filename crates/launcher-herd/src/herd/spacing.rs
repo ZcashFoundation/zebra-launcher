@@ -1,6 +1,6 @@
 //! Block spacing and the time rules that follow from it (docs/HERD.md, Block spacing and
 //! thresholds). S is the target spacing at the herd's top: 75 s before NU7, 25 s from it
-//! (zebrad 7.0.0's activation heights, [`super::upgrades`]). Every time rule uses S_eff, the
+//! (zebrad 7.3.0's activation heights, [`super::upgrades`]). Every time rule uses S_eff, the
 //! measured spacing held between S and 3 S, so a slow stretch after NU7 or a drop in hash
 //! power does not read as a stall.
 
@@ -29,7 +29,7 @@ pub fn target_spacing(network: Network, height: u32) -> Duration {
 }
 
 /// The target spacing of the blocks after `from` up to `to` on `network`, each block at its own
-/// height's spacing, as zebrad 7.0.0 adds it up (`NetworkUpgrade::duration_between_heights`);
+/// height's spacing, as zebrad 7.3.0 adds it up (`NetworkUpgrade::duration_between_heights`);
 /// zero when `to` is not above `from`.
 pub fn duration_between(network: Network, from: u32, to: u32) -> Duration {
     let heights = UpgradeHeights::defaults(network);

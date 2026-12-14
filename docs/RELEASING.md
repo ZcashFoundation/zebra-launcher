@@ -327,8 +327,10 @@ of the [release-day runbook](#release-day-runbook)).
 ## zebrad bump SLA
 
 A launcher release with the new Stable zebrad ships **within 14 days of each Stable zebrad
-release**. On Mainnet, zebrad halts 56 days after its estimated release height, so a
-slipped Stable bump eventually stops every user's Stable node.
+release, and before the bundled zebrad halts if that is sooner**. On Mainnet, zebrad halts
+a number of days after its estimated release height that each release sets (56 days for
+7.0.0, 7 for 7.3.0, which leaves no room for 14), so a slipped Stable bump stops every
+user's Stable node.
 
 Triggers:
 

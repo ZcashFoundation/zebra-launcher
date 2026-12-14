@@ -285,13 +285,18 @@ async fn second_instance_on_the_same_state_fails_with_db_locked() {
     eprintln!("second zebrad: {exit:?}");
     assert_eq!(exit.class, ExitClass::DbLocked);
     assert!(!exit.requested);
+    // zebrad 7.0.0 says "Database likely already open"; 7.1.0 and later say the database "is
+    // locked by another process".
+    let locked = |text: &str| {
+        ["Database likely already open", "locked by another process"]
+            .iter()
+            .any(|wording| text.contains(wording))
+    };
+    assert!(exit.detail.as_deref().is_some_and(locked), "{exit:?}");
     assert!(
-        exit.detail
-            .as_deref()
-            .is_some_and(|d| d.contains("Database likely already open")),
-        "{exit:?}"
+        contains(&history, "Database likely already open")
+            || contains(&history, "locked by another process")
     );
-    assert!(contains(&history, "Database likely already open"));
 
     // A deterministic failure is not retried.
     within_limit(

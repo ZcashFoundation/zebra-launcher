@@ -251,16 +251,18 @@ mod tests {
 
     #[test]
     fn channel_metadata_comes_from_the_pins() {
+        // The Beta pin, 7.1.0-alpha.0, is not newer than stable 7.3.0, so Beta is unavailable.
         let expected = [
             (
                 ZebradChannel::Stable,
                 "stable",
                 "Stable",
-                "7.0.0",
-                "e8db87eb69254e0d4eedd058eadd48bdfa09065a",
-                "2026-10-22",
-                "e8db87e",
+                "7.3.0",
+                "9dbdddd62cf305d36bfd1940189e03b3e9291d98",
+                "2026-12-07",
+                "9dbdddd",
                 "zeal-zebrad",
+                true,
             ),
             (
                 ZebradChannel::Beta,
@@ -271,6 +273,7 @@ mod tests {
                 "2026-10-30",
                 "9889683",
                 "zeal-zebrad-beta",
+                false,
             ),
             (
                 ZebradChannel::Nightly,
@@ -281,13 +284,16 @@ mod tests {
                 "2026-11-02",
                 "7ae1a82",
                 "zeal-zebrad-nightly",
+                true,
             ),
         ];
         assert_eq!(
             ZebradChannel::ALL.map(|channel| channel),
             expected.map(|row| row.0)
         );
-        for (channel, name, label, version, commit, date, short_commit, sidecar) in expected {
+        for (channel, name, label, version, commit, date, short_commit, sidecar, available) in
+            expected
+        {
             assert_eq!(channel.as_str(), name);
             assert_eq!(channel.label(), label);
             assert_eq!(channel.version(), version);
@@ -295,7 +301,7 @@ mod tests {
             assert_eq!(channel.date(), date);
             assert_eq!(channel.short_commit(), short_commit);
             assert_eq!(channel.sidecar_name(), sidecar);
-            assert!(channel.is_available(), "{channel:?}");
+            assert_eq!(channel.is_available(), available, "{channel:?}");
             assert_eq!(serde_json::to_value(channel).unwrap(), name);
             assert_eq!(
                 serde_json::from_value::<ZebradChannel>(json!(name)).unwrap(),
@@ -380,11 +386,11 @@ mod tests {
             beta.short_commit()
         )));
         assert!(!ZebradChannel::Stable.version_matches(&format!(
-            "7.0.1+git.{}",
+            "7.3.1+git.{}",
             ZebradChannel::Stable.short_commit()
         )));
         assert!(!ZebradChannel::Stable.version_matches(&format!(
-            "7.0.0-rc.0+git.{}",
+            "7.3.0-rc.0+git.{}",
             ZebradChannel::Stable.short_commit()
         )));
         assert!(

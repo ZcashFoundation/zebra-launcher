@@ -1,0 +1,553 @@
+# HELP state_finalized_cumulative_orchard_nullifiers Orchard nullifiers revealed by blocks committed to the finalized state.
+# TYPE state_finalized_cumulative_orchard_nullifiers counter
+state_finalized_cumulative_orchard_nullifiers 0
+
+# HELP signatures_ed25519_invalid Ed25519 signatures in batches that failed verification, including valid ones that pass when verified on their own.
+# TYPE signatures_ed25519_invalid counter
+signatures_ed25519_invalid 0
+
+# HELP proofs_halo2_invalid Orchard bundles in batches that failed verification, including valid ones that pass when verified on their own.
+# TYPE proofs_halo2_invalid counter
+proofs_halo2_invalid 0
+
+# HELP zcash_chain_verified_block_total Blocks committed to the state, by either verifier.
+# TYPE zcash_chain_verified_block_total counter
+zcash_chain_verified_block_total 1
+
+# HELP state_finalized_cumulative_sapling_nullifiers Sapling nullifiers revealed by blocks committed to the finalized state.
+# TYPE state_finalized_cumulative_sapling_nullifiers counter
+state_finalized_cumulative_sapling_nullifiers 0
+
+# HELP checkpoint_verified_block_count Blocks verified against checkpoints.
+# TYPE checkpoint_verified_block_count counter
+checkpoint_verified_block_count 1
+
+# HELP state_finalized_cumulative_transactions Transactions in blocks committed to the finalized state.
+# TYPE state_finalized_cumulative_transactions counter
+state_finalized_cumulative_transactions 1
+
+# HELP signatures_redpallas_invalid RedPallas signatures in batches that failed verification, including valid ones that pass when verified on their own. zebrad verifies these signatures with their Orchard bundles, so it leaves this at zero.
+# TYPE signatures_redpallas_invalid counter
+signatures_redpallas_invalid 0
+
+# HELP state_finalized_block_count Blocks committed to the finalized state.
+# TYPE state_finalized_block_count counter
+state_finalized_block_count 1
+
+# HELP state_checkpoint_finalized_block_count Checkpoint-verified blocks committed to the finalized state.
+# TYPE state_checkpoint_finalized_block_count counter
+state_checkpoint_finalized_block_count 1
+
+# HELP state_memory_sent_block_count Fully verified blocks sent to the block write task.
+# TYPE state_memory_sent_block_count counter
+state_memory_sent_block_count 1
+
+# HELP zebrad_build_info Always 1, with the running zebrad version and git commit as labels.
+# TYPE zebrad_build_info counter
+zebrad_build_info{version="7.3.0",commit="9dbdddd"} 1
+
+# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
+# TYPE process_cpu_seconds_total counter
+process_cpu_seconds_total 0
+
+# HELP signatures_redjubjub_invalid RedJubjub signatures in batches that failed verification, including valid ones that pass when verified on their own. zebrad verifies these signatures with their Sapling bundles, so it leaves this at zero.
+# TYPE signatures_redjubjub_invalid counter
+signatures_redjubjub_invalid 0
+
+# HELP state_requests Requests to the state and read state services, by request type.
+# TYPE state_requests counter
+state_requests{service="state",type="commit_checkpoint_verified_block"} 1
+state_requests{service="state",type="best_chain_block_hash"} 1
+state_requests{service="state",type="tip"} 1
+state_requests{service="state",type="block_locator"} 1
+state_requests{service="read_state",type="block_locator"} 1
+state_requests{service="read_state",type="best_chain_block_hash"} 1
+state_requests{service="read_state",type="tip"} 1
+state_requests{service="state",type="known_block"} 2
+
+# HELP proofs_sapling_invalid Sapling bundles in batches that failed verification, including valid ones that pass when verified on their own.
+# TYPE proofs_sapling_invalid counter
+proofs_sapling_invalid 0
+
+# HELP state_finalized_cumulative_sprout_nullifiers Sprout nullifiers revealed by blocks committed to the finalized state.
+# TYPE state_finalized_cumulative_sprout_nullifiers counter
+state_finalized_cumulative_sprout_nullifiers 0
+
+# HELP zebra_state_rocksdb_cf_disk_size_bytes Disk space used by each RocksDB column family.
+# TYPE zebra_state_rocksdb_cf_disk_size_bytes gauge
+zebra_state_rocksdb_cf_disk_size_bytes{cf="tip_chain_value_pool"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="ironwood_anchors"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="history_tree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="hash_by_tx_loc"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="hash_by_height"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="block_header_by_height"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="orchard_anchors"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="ironwood_note_commitment_tree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="sapling_note_commitment_subtree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="sapling_anchors"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="tx_loc_by_hash"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="ironwood_note_commitment_subtree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="sapling_note_commitment_tree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="sprout_note_commitment_tree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="sprout_nullifiers"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="tx_by_loc"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="sapling_nullifiers"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="utxo_by_out_loc"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="balance_by_transparent_addr"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="orchard_nullifiers"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="tx_loc_by_transparent_addr_loc"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="sprout_anchors"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="orchard_note_commitment_subtree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="utxo_loc_by_transparent_addr_loc"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="default"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="height_by_hash"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="orchard_note_commitment_tree"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="block_info"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="tx_loc_by_spent_out_loc"} 0
+zebra_state_rocksdb_cf_disk_size_bytes{cf="ironwood_nullifiers"} 0
+
+# HELP state_checkpoint_queued_max_height Highest checkpoint-verified block height queued for the finalized state, or NaN when none are queued.
+# TYPE state_checkpoint_queued_max_height gauge
+state_checkpoint_queued_max_height NaN
+
+# HELP state_checkpoint_sent_block_height Height of the latest checkpoint-verified block sent to the block write task.
+# TYPE state_checkpoint_sent_block_height gauge
+state_checkpoint_sent_block_height 0
+
+# HELP zebra_state_rocksdb_block_cache_usage_bytes Memory used by the RocksDB block cache.
+# TYPE zebra_state_rocksdb_block_cache_usage_bytes gauge
+zebra_state_rocksdb_block_cache_usage_bytes 87
+
+# HELP state_finalized_value_pool_sprout Sprout pool balance at the finalized tip, in zatoshis.
+# TYPE state_finalized_value_pool_sprout gauge
+state_finalized_value_pool_sprout 0
+
+# HELP candidate_set_responded Address book peers that responded to Zebra recently.
+# TYPE candidate_set_responded gauge
+candidate_set_responded{network="regtest"} 0
+
+# HELP process_resident_memory_bytes Resident memory size in bytes.
+# TYPE process_resident_memory_bytes gauge
+process_resident_memory_bytes 50323456
+
+# HELP checkpoint_processing_next_height Height of the next checkpoint the checkpoint verifier is waiting to reach.
+# TYPE checkpoint_processing_next_height gauge
+checkpoint_processing_next_height 0
+
+# HELP candidate_set_failed Address book peers whose latest connection attempt failed.
+# TYPE candidate_set_failed gauge
+candidate_set_failed{network="regtest"} 0
+
+# HELP state_checkpoint_queued_block_count Checkpoint-verified blocks queued for the finalized state.
+# TYPE state_checkpoint_queued_block_count gauge
+state_checkpoint_queued_block_count 0
+
+# HELP state_finalized_value_pool_transparent Transparent pool balance at the finalized tip, in zatoshis.
+# TYPE state_finalized_value_pool_transparent gauge
+state_finalized_value_pool_transparent 0
+
+# HELP zebra_state_rocksdb_num_files_at_level RocksDB files at each level.
+# TYPE zebra_state_rocksdb_num_files_at_level gauge
+zebra_state_rocksdb_num_files_at_level{level="0"} 0
+zebra_state_rocksdb_num_files_at_level{level="5"} 0
+zebra_state_rocksdb_num_files_at_level{level="4"} 0
+zebra_state_rocksdb_num_files_at_level{level="6"} 0
+zebra_state_rocksdb_num_files_at_level{level="3"} 0
+zebra_state_rocksdb_num_files_at_level{level="2"} 0
+zebra_state_rocksdb_num_files_at_level{level="1"} 0
+
+# HELP state_finalized_value_pool_orchard Orchard pool balance at the finalized tip, in zatoshis.
+# TYPE state_finalized_value_pool_orchard gauge
+state_finalized_value_pool_orchard 0
+
+# HELP checkpoint_queued_max_height Highest block height queued in the checkpoint verifier, or NaN when none are queued.
+# TYPE checkpoint_queued_max_height gauge
+checkpoint_queued_max_height NaN
+
+# HELP state_finalized_chain_supply_total Total value in all pools at the finalized tip, in zatoshis.
+# TYPE state_finalized_chain_supply_total gauge
+state_finalized_chain_supply_total 0
+
+# HELP process_open_fds Number of open file descriptors.
+# TYPE process_open_fds gauge
+process_open_fds 53
+
+# HELP state_finalized_block_height Height of the finalized tip.
+# TYPE state_finalized_block_height gauge
+state_finalized_block_height 0
+
+# HELP pool_num_ready Peers in the peer set that are ready for a request.
+# TYPE pool_num_ready gauge
+pool_num_ready{network="regtest"} 0
+
+# HELP checkpoint_verified_count Number of checkpoints verified so far.
+# TYPE checkpoint_verified_count gauge
+checkpoint_verified_count 0
+
+# HELP state_checkpoint_finalized_block_height Height of the latest checkpoint-verified block committed to the finalized state.
+# TYPE state_checkpoint_finalized_block_height gauge
+state_checkpoint_finalized_block_height 0
+
+# HELP process_max_fds Maximum number of open file descriptors.
+# TYPE process_max_fds gauge
+process_max_fds 1048576
+
+# HELP zebra_state_rocksdb_live_data_size_bytes Estimated size of the live data in all RocksDB column families.
+# TYPE zebra_state_rocksdb_live_data_size_bytes gauge
+zebra_state_rocksdb_live_data_size_bytes 0
+
+# HELP zcash_chain_verified_block_height Height of the latest block committed to the state, by either verifier.
+# TYPE zcash_chain_verified_block_height gauge
+zcash_chain_verified_block_height 0
+
+# HELP process_threads Number of OS threads in the process.
+# TYPE process_threads gauge
+process_threads 74
+
+# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1797279125
+
+# HELP state_memory_sent_cache_max_height Highest height in the cache of sent blocks, or NaN when it is empty.
+# TYPE state_memory_sent_cache_max_height gauge
+state_memory_sent_cache_max_height 0
+
+# HELP state_memory_sent_cache_batch_count Batches in the cache of sent blocks.
+# TYPE state_memory_sent_cache_batch_count gauge
+state_memory_sent_cache_batch_count 1
+
+# HELP candidate_set_pending Address book peers with a connection attempt in progress.
+# TYPE candidate_set_pending gauge
+candidate_set_pending{network="regtest"} 0
+
+# HELP pool_num_unready Peers in the peer set that are busy or not yet ready.
+# TYPE pool_num_unready gauge
+pool_num_unready{network="regtest"} 0
+
+# HELP zebra_state_rocksdb_compaction_running RocksDB compactions currently running.
+# TYPE zebra_state_rocksdb_compaction_running gauge
+zebra_state_rocksdb_compaction_running 0
+
+# HELP sync_downloads_oldest_age_seconds How long the oldest block still being downloaded or verified has waited, or 0 when none are.
+# TYPE sync_downloads_oldest_age_seconds gauge
+sync_downloads_oldest_age_seconds 0
+
+# HELP state_memory_sent_cache_block_count Blocks in the cache of sent blocks.
+# TYPE state_memory_sent_cache_block_count gauge
+state_memory_sent_cache_block_count 1
+
+# HELP zcash_net_peers Peers connected to the peer set, ready or busy.
+# TYPE zcash_net_peers gauge
+zcash_net_peers{network="regtest"} 0
+
+# HELP zebra_state_rocksdb_total_disk_size_bytes Disk space used by all RocksDB column families.
+# TYPE zebra_state_rocksdb_total_disk_size_bytes gauge
+zebra_state_rocksdb_total_disk_size_bytes 0
+
+# HELP state_memory_sent_cache_min_height Lowest height in the cache of sent blocks, or NaN when it is empty.
+# TYPE state_memory_sent_cache_min_height gauge
+state_memory_sent_cache_min_height 0
+
+# HELP sync_estimated_distance_to_tip Estimated number of blocks between the state tip and the network's chain tip.
+# TYPE sync_estimated_distance_to_tip gauge
+sync_estimated_distance_to_tip 6674540
+
+# HELP candidate_set_gossiped Address book peers gossiped by other peers that Zebra hasn't tried yet.
+# TYPE candidate_set_gossiped gauge
+candidate_set_gossiped{network="regtest"} 0
+
+# HELP state_finalized_value_pool_deferred Deferred lockbox pool balance at the finalized tip, in zatoshis.
+# TYPE state_finalized_value_pool_deferred gauge
+state_finalized_value_pool_deferred 0
+
+# HELP process_memory_rss_fraction process.memory.rss_bytes as a fraction of the memory zebrad can use: the tightest cgroup memory limit, or the machine's memory if that is smaller.
+# TYPE process_memory_rss_fraction gauge
+process_memory_rss_fraction 0.00042590799070088174
+
+# HELP sync_estimated_network_tip_height Estimated height of the network's chain tip.
+# TYPE sync_estimated_network_tip_height gauge
+sync_estimated_network_tip_height 6674540
+
+# HELP candidate_set_disconnected Address book peers that stopped responding recently.
+# TYPE candidate_set_disconnected gauge
+candidate_set_disconnected{network="regtest"} 0
+
+# HELP checkpoint_verified_height Height of the latest block verified by the checkpoint verifier.
+# TYPE checkpoint_verified_height gauge
+checkpoint_verified_height 0
+
+# HELP process_virtual_memory_bytes Virtual memory size in bytes.
+# TYPE process_virtual_memory_bytes gauge
+process_virtual_memory_bytes 5334089728
+
+# HELP state_memory_sent_block_height Height of the latest fully verified block sent to the block write task.
+# TYPE state_memory_sent_block_height gauge
+state_memory_sent_block_height 0
+
+# HELP checkpoint_queued_slots Number of heights with blocks queued in the checkpoint verifier.
+# TYPE checkpoint_queued_slots gauge
+checkpoint_queued_slots 0
+
+# HELP state_finalized_value_pool_sapling Sapling pool balance at the finalized tip, in zatoshis.
+# TYPE state_finalized_value_pool_sapling gauge
+state_finalized_value_pool_sapling 0
+
+# HELP crawler_in_flight_handshakes Outbound handshakes the peer crawler has in progress.
+# TYPE crawler_in_flight_handshakes gauge
+crawler_in_flight_handshakes{network="regtest"} 0
+
+# HELP checkpoint_queued_continuous_height Height of the end of the continuous run of queued blocks after the verified tip.
+# TYPE checkpoint_queued_continuous_height gauge
+checkpoint_queued_continuous_height 0
+
+# HELP zebra_state_rocksdb_compaction_pending_bytes 1 when RocksDB has at least one compaction pending, otherwise 0.
+# TYPE zebra_state_rocksdb_compaction_pending_bytes gauge
+zebra_state_rocksdb_compaction_pending_bytes 0
+
+# HELP zebra_state_rocksdb_total_memory_size_bytes Memory used by all RocksDB memtables.
+# TYPE zebra_state_rocksdb_total_memory_size_bytes gauge
+zebra_state_rocksdb_total_memory_size_bytes 61440
+
+# HELP candidate_set_recently_live Address book peers that were live recently.
+# TYPE candidate_set_recently_live gauge
+candidate_set_recently_live{network="regtest"} 0
+
+# HELP zebra_state_rocksdb_cf_memory_size_bytes Memory used by each RocksDB column family's memtables.
+# TYPE zebra_state_rocksdb_cf_memory_size_bytes gauge
+zebra_state_rocksdb_cf_memory_size_bytes{cf="block_info"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="sapling_note_commitment_subtree"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="default"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="history_tree"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="ironwood_anchors"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="balance_by_transparent_addr"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="utxo_loc_by_transparent_addr_loc"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="orchard_note_commitment_tree"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="ironwood_nullifiers"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="tx_loc_by_spent_out_loc"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="sapling_nullifiers"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="hash_by_tx_loc"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="tip_chain_value_pool"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="tx_by_loc"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="tx_loc_by_transparent_addr_loc"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="sprout_note_commitment_tree"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="sapling_note_commitment_tree"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="sapling_anchors"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="tx_loc_by_hash"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="utxo_by_out_loc"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="ironwood_note_commitment_tree"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="sprout_anchors"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="orchard_note_commitment_subtree"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="block_header_by_height"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="height_by_hash"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="hash_by_height"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="sprout_nullifiers"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="orchard_nullifiers"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="orchard_anchors"} 2048
+zebra_state_rocksdb_cf_memory_size_bytes{cf="ironwood_note_commitment_subtree"} 2048
+
+# HELP state_finalized_value_pool_ironwood Ironwood pool balance at the finalized tip, in zatoshis.
+# TYPE state_finalized_value_pool_ironwood gauge
+state_finalized_value_pool_ironwood 0
+
+# HELP process_memory_rss_bytes Memory zebrad is using, its resident set size. Only recorded on Linux.
+# TYPE process_memory_rss_bytes gauge
+process_memory_rss_bytes 50323456
+
+# HELP mempool_expiry_duration_seconds Time taken by each check of the mempool for expired transactions.
+# TYPE mempool_expiry_duration_seconds histogram
+mempool_expiry_duration_seconds_bucket{le="0.00001"} 4
+mempool_expiry_duration_seconds_bucket{le="0.00005"} 4
+mempool_expiry_duration_seconds_bucket{le="0.0001"} 4
+mempool_expiry_duration_seconds_bucket{le="0.00025"} 4
+mempool_expiry_duration_seconds_bucket{le="0.0005"} 4
+mempool_expiry_duration_seconds_bucket{le="0.001"} 4
+mempool_expiry_duration_seconds_bucket{le="0.0025"} 4
+mempool_expiry_duration_seconds_bucket{le="0.005"} 4
+mempool_expiry_duration_seconds_bucket{le="0.01"} 4
+mempool_expiry_duration_seconds_bucket{le="0.025"} 4
+mempool_expiry_duration_seconds_bucket{le="0.05"} 4
+mempool_expiry_duration_seconds_bucket{le="0.1"} 4
+mempool_expiry_duration_seconds_bucket{le="0.25"} 4
+mempool_expiry_duration_seconds_bucket{le="0.5"} 4
+mempool_expiry_duration_seconds_bucket{le="1"} 4
+mempool_expiry_duration_seconds_bucket{le="+Inf"} 4
+mempool_expiry_duration_seconds_sum 0.000014706
+mempool_expiry_duration_seconds_count 4
+
+# HELP state_block_writer_phase_duration_seconds Time each phase of committing a checkpoint-verified block to the finalized state took.
+# TYPE state_block_writer_phase_duration_seconds histogram
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.00001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.00005"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_trees_and_commitment",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_trees_and_commitment"} 0.000062856
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_trees_and_commitment"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.00001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.00005"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.0001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.00025"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.0005"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.0025"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.005"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.01"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_push",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_history_tree_push"} 0.011967258
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_history_tree_push"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.00001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.00005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_history_tree_load",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_history_tree_load"} 0.000016229
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_history_tree_load"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.00001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.00005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_spent_outputs",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_spent_outputs"} 0.000006316
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_spent_outputs"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.00001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.00005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_batch_build",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_batch_build"} 0.00004262
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_batch_build"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.00001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.00005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_db_write",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_db_write"} 0.000049866
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_db_write"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.00001"} 0
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.00005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_value_pool",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_value_pool"} 0.000012014
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_value_pool"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.00001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.00005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_address_balances",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_address_balances"} 0.000009403
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_address_balances"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.00001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.00005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.0001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.00025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.0005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.001"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.0025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.005"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.01"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.025"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.05"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.25"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="0.5"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="1"} 1
+state_block_writer_phase_duration_seconds_bucket{phase="checkpoint_tip_checks",le="+Inf"} 1
+state_block_writer_phase_duration_seconds_sum{phase="checkpoint_tip_checks"} 0.000009718
+state_block_writer_phase_duration_seconds_count{phase="checkpoint_tip_checks"} 1
+
+# HELP zebra_state_rocksdb_batch_commit_duration_seconds Time taken to write one block's batch to RocksDB.
+# TYPE zebra_state_rocksdb_batch_commit_duration_seconds summary
+zebra_state_rocksdb_batch_commit_duration_seconds{quantile="0"} 0.000049228
+zebra_state_rocksdb_batch_commit_duration_seconds{quantile="0.5"} 0.00004922543787680246
+zebra_state_rocksdb_batch_commit_duration_seconds{quantile="0.9"} 0.00004922543787680246
+zebra_state_rocksdb_batch_commit_duration_seconds{quantile="0.95"} 0.00004922543787680246
+zebra_state_rocksdb_batch_commit_duration_seconds{quantile="0.99"} 0.00004922543787680246
+zebra_state_rocksdb_batch_commit_duration_seconds{quantile="0.999"} 0.00004922543787680246
+zebra_state_rocksdb_batch_commit_duration_seconds{quantile="1"} 0.000049228
+zebra_state_rocksdb_batch_commit_duration_seconds_sum 0.000049228
+zebra_state_rocksdb_batch_commit_duration_seconds_count 1
+

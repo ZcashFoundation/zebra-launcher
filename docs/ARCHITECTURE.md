@@ -241,7 +241,7 @@ its first word; its output is read up to 64 KiB, and a failed `--version` is ref
 what the program wrote to stderr. A Zakura node takes a picked file or a release.
 `channel()` gives the bundled channel, `None`
 for the other two, and `from_channel()` maps back; `label(kind)` names the
-program for people ("Zebra 7.0.0 (bundled)", "v7.3.0 (verified release)",
+program for people ("Zebra 7.3.0 (bundled)", "v7.3.0 (verified release)",
 "zakurad (unverified, picked by you)"). The choice is persisted in `NodeSpec`;
 `update_node` may move a node to another bundled channel or a picked file, which its next
 spawn runs, a crash restart too: the registry gives the supervisor the new program as it is
@@ -1248,8 +1248,9 @@ restart|deepfork|silent|herdstall|replaced|pair|otherchain` (see [The herd](#the
 system preference in `ui/src/theme.rs` and applied as `data-theme` on `<html>`; every
 colour in the stylesheets is a token, and the embedded Grafana follows the same theme.
 
-On Mainnet, zebrad warns 42 days and halts 56 days after its estimated release height,
-so an install that never updates stops working. The UI shows an EOS countdown, a warning
+On Mainnet, zebrad halts a number of days after its estimated release height that each
+release sets (`EOS_PANIC_AFTER` in Zebra's `end_of_support.rs`: 56 days for 7.0.0, 7 for
+7.3.0), and warns before that, so an install that never updates stops working. The UI shows an EOS countdown, a warning
 banner, and a blocking halt card with no restart loop.
 
 ## The herd
@@ -1285,7 +1286,7 @@ each node ── status, stats (best), spec ── a tip or phase changed ──
   two running nodes, when the actor runs no rounds at all), checking,
   single, agreed, degraded, split or stalled, with a level and one sentence
   (`verdict::headline`). The time rules follow the target spacing at the top (75 s before
-  NU7, 25 s from it, from zebrad 7.0.0's activation heights in `herd/upgrades.rs`),
+  NU7, 25 s from it, from zebrad 7.3.0's activation heights in `herd/upgrades.rs`),
   measured as S_eff between S and 3 S once 30 blocks arrived; Testnet races up to 6 blocks
   and stalls only at attention.
   zebrad on every channel and Zakura are witnesses, so every node counts and the code has no

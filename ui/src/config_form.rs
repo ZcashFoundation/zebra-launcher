@@ -332,7 +332,7 @@ fn validate_integer(text: &str, min: Option<i64>, max: Option<i64>) -> Result<()
     Ok(())
 }
 
-/// `ip:port`, or for a public address also a bare IP, which zebrad 7.0.0 completes with the
+/// `ip:port`, or for a public address also a bare IP, which zebrad 7.3.0 completes with the
 /// network's default port (it does not resolve host names here).
 fn validate_socket_addr(text: &str, loopback_only: bool) -> Result<(), String> {
     let ip = match text.parse::<SocketAddr>() {
@@ -371,7 +371,7 @@ fn ip_without_port(text: &str) -> Option<IpAddr> {
     })
 }
 
-/// The units humantime 2.3.0 (pinned by zebrad 7.0.0) accepts.
+/// The units humantime 2.3.0 (pinned by zebrad 7.3.0) accepts.
 const DURATION_UNITS: &[&str] = &[
     "ns", "nsec", "nanos", "us", "usec", "µs", "ms", "msec", "millis", "s", "sec", "secs",
     "second", "seconds", "m", "min", "mins", "minute", "minutes", "h", "hr", "hrs", "hour",
@@ -722,7 +722,7 @@ mod tests {
 
     /// `zebrad generate` output at the bundled version: every non-`None` default.
     const FIXTURE: &str =
-        include_str!("../../crates/launcher-core/tests/fixtures/zebrad-7.0.0-generate.toml");
+        include_str!("../../crates/launcher-core/tests/fixtures/zebrad-7.3.0-generate.toml");
 
     /// Keys whose generate default is a per-user path, so the schema default is `None`.
     const PER_USER_PATHS: [FieldId; 2] = [("rpc", "cookie_dir"), ("state", "cache_dir")];
@@ -912,7 +912,13 @@ mod tests {
             .collect();
         assert_eq!(
             forbidden,
-            BTreeSet::from([("tracing", "progress_bar"), ("tracing", "log_file")])
+            BTreeSet::from([
+                ("rpc", "rpc_user"),
+                ("rpc", "rpc_password"),
+                ("rpc", "rpc_password_file"),
+                ("tracing", "progress_bar"),
+                ("tracing", "log_file"),
+            ])
         );
     }
 
@@ -965,7 +971,7 @@ mod tests {
     #[test]
     fn schema_size() {
         assert_eq!(SECTIONS.len(), 11);
-        assert_eq!(FIELDS.len(), 56);
+        assert_eq!(FIELDS.len(), 62);
         assert_eq!(fields_of("sync").count(), 4);
     }
 
@@ -1220,7 +1226,7 @@ enabled = false
              put an IPv6 address in brackets, such as [::]:8233."
                 .to_owned(),
         );
-        // zebrad 7.0.0 does not resolve host names for these keys, despite its hint.
+        // zebrad 7.3.0 does not resolve host names for these keys, despite its hint.
         assert_eq!(validate(public, "myhost.example:8233"), public_malformed);
         assert_eq!(validate(public, "myhost.example"), public_malformed);
         assert_eq!(validate(public, "[::]:"), public_malformed);
@@ -1235,7 +1241,7 @@ enabled = false
     #[test]
     fn durations() {
         let field = get(("network", "crawl_new_peer_interval"));
-        // Everything humantime 2.3.0 (pinned by zebrad 7.0.0) parses.
+        // Everything humantime 2.3.0 (pinned by zebrad 7.3.0) parses.
         for ok in [
             "1m 1s",
             "500ms",
@@ -1310,6 +1316,13 @@ enabled = false
         assert_eq!(
             validate(bars, "Summary"),
             Err("Choose one of: summary, detailed.".to_owned())
+        );
+        // zebrad also writes json logs, which the launcher refuses.
+        let format = get(("tracing", "log_format"));
+        assert_eq!(validate(format, "text"), Ok(()));
+        assert_eq!(
+            validate(format, "json"),
+            Err("Choose one of: text.".to_owned())
         );
     }
 
@@ -1555,6 +1568,15 @@ enabled = false
         assert_eq!(
             render_config(
                 "[tracing]\nlog_file = \"/tmp/z.log\"\n",
+                &FormState::default()
+            )
+            .expect("renders"),
+            ""
+        );
+        // Static RPC credentials go too: they turn off the cookie the launcher signs in with.
+        assert_eq!(
+            render_config(
+                "[rpc]\nrpc_user = \"alice\"\nrpc_password_file = \"/run/pw\"\n",
                 &FormState::default()
             )
             .expect("renders"),
