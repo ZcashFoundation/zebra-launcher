@@ -34,7 +34,7 @@ fn washes(area: bool, classes: &[&str]) -> bool {
 #[component]
 pub fn LineChart(
     title: &'static str,
-    subtitle: &'static str,
+    #[prop(into)] subtitle: Signal<String>,
     #[prop(into)] data: Signal<ChartData>,
     #[prop(into)] empty: Signal<String>,
     /// Start the y axis at zero (counts) instead of around the data (heights).

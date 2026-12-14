@@ -10,13 +10,13 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use launcher_types::PeerInfo;
+use launcher_types::{NodeKind, PeerInfo};
 use leptos::prelude::*;
 
 use crate::{
     app::Tab,
     components::log_insights::{RecentProblems, ThisRun},
-    format::{relative, rough_duration},
+    format::{named, relative, rough_duration},
     stats_history::{Sample, StatsHistory, is_connected, peer_split},
 };
 
@@ -88,19 +88,24 @@ pub struct PeersFacts {
     /// [`NO_INBOUND_OVER`].
     pub no_inbound: bool,
     pub running: bool,
+    /// The node's implementation, whose program the waiting and stopped captions name.
+    pub kind: NodeKind,
 }
 
 /// The Peers card's caption: `12 peers · 8 outbound · 4 inbound · 11 ready`, `No peers for
-/// 3 min`, `No inbound connections (…)` as information, or the last count once zebrad
-/// stopped.
+/// 3 min`, `No inbound connections (…)` as information, or the last count once the node's
+/// program stopped. The waiting and stopped captions name the program ([`named`]).
 pub fn peers_caption(facts: &PeersFacts) -> (Icon, String) {
     let Some(peers) = facts.peers else {
-        return (Icon::Clock, "Waiting for zebrad's RPC…".to_owned());
+        return (Icon::Clock, named("Waiting for zebrad's RPC…", facts.kind));
     };
     if !facts.running {
         return (
             Icon::Clock,
-            format!("{} when zebrad stopped", peer_count(peers)),
+            named(
+                &format!("{} when zebrad stopped", peer_count(peers)),
+                facts.kind,
+            ),
         );
     }
     if peers == 0 {
@@ -283,6 +288,7 @@ pub(super) fn ActivityRow(dash: Dash) -> impl IntoView {
             no_peers_for,
             no_inbound,
             running: dash.running(),
+            kind: state.node().status.with(|status| status.kind),
         })
     });
     let footer = Memo::new(move |_| {
@@ -477,6 +483,28 @@ mod tests {
         assert_eq!(
             run_no_peers_for(&history, None, at(7890)),
             Some(Duration::from_secs(7290))
+        );
+    }
+
+    /// A Zakura node's waiting and stopped captions name zakurad; they said zebrad.
+    #[test]
+    fn a_zakura_nodes_captions_name_zakurad() {
+        let zakura = PeersFacts {
+            running: true,
+            kind: NodeKind::Zakura,
+            ..PeersFacts::default()
+        };
+        assert_eq!(
+            peers_caption(&zakura),
+            (Icon::Clock, "Waiting for zakurad's RPC…".into())
+        );
+        assert_eq!(
+            peers_caption(&PeersFacts {
+                peers: Some(9),
+                running: false,
+                ..zakura
+            }),
+            (Icon::Clock, "9 peers when zakurad stopped".into())
         );
     }
 

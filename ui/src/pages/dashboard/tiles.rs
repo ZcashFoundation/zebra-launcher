@@ -8,7 +8,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{ExitInfo, Phase, history::SeriesKind, metrics::METRICS_INTERVAL};
+use launcher_types::{ExitInfo, NodeKind, Phase, history::SeriesKind, metrics::METRICS_INTERVAL};
 use leptos::prelude::*;
 
 use crate::{
@@ -168,19 +168,32 @@ pub fn mempool_detail(size: Option<u64>, delta: Option<i64>, over: &str) -> Stri
 }
 
 /// `+1.1 GB in the last hour`; without a delta yet, how the number arrives, every
-/// [`METRICS_INTERVAL`]. Then the free space on the node's data volume, when it is read:
-/// `· 212.4 GB free`.
-pub fn disk_detail(delta: Option<i64>, over: &str, free: Option<u64>) -> String {
+/// [`METRICS_INTERVAL`], from the metrics of the program of `kind`. Then the free space on the
+/// node's data volume, when it is read: `· 212.4 GB free`.
+pub fn disk_detail(delta: Option<i64>, over: &str, free: Option<u64>, kind: NodeKind) -> String {
     let growth = match delta {
         Some(delta) => format!("{} {over}", signed_bytes(delta)),
-        None => format!(
-            "from zebrad's metrics, every {} s",
-            METRICS_INTERVAL.as_secs()
+        None => named(
+            &format!(
+                "from zebrad's metrics, every {} s",
+                METRICS_INTERVAL.as_secs()
+            ),
+            kind,
         ),
     };
     match free {
         Some(free) => format!("{growth} · {} free", bytes(free)),
         None => growth,
+    }
+}
+
+/// The Disk tile's detail before the metrics give the database's size, naming the program of
+/// `kind`: `waiting for zakurad's metrics · 212.4 GB free`.
+pub fn disk_waiting(free: Option<u64>, kind: NodeKind) -> String {
+    let waiting = named("waiting for zebrad's metrics", kind);
+    match free {
+        Some(free) => format!("{waiting} · {} free", bytes(free)),
+        None => waiting,
     }
 }
 
@@ -465,11 +478,9 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
         }
     });
     let disk_detail = Signal::derive(move || {
+        let kind = state.node().status.with(|status| status.kind);
         if disk_bytes.get().is_none() {
-            return match free.get() {
-                Some(free) => format!("waiting for zebrad's metrics · {} free", bytes(free)),
-                None => "waiting for zebrad's metrics".to_owned(),
-            };
+            return disk_waiting(free.get(), kind);
         }
         let now = state.now.get();
         let span = dash.span();
@@ -480,7 +491,12 @@ pub(super) fn Tiles(dash: Dash) -> impl IntoView {
                 .map(|snapshot| snapshot.at);
             (history.disk_delta(span, now), first)
         });
-        disk_detail(delta, &over(range.get().since(first, now)), free.get())
+        disk_detail(
+            delta,
+            &over(range.get().since(first, now)),
+            free.get(),
+            kind,
+        )
     });
 
     // Uptime: since the run was spawned; stopped, how the last run ended.
@@ -780,23 +796,43 @@ mod tests {
     #[test]
     fn disk_and_uptime_words() {
         let hour = "in the last hour";
+        let zebrad = NodeKind::Zebrad;
         assert_eq!(
-            disk_detail(Some(1_100_000_000), hour, None),
+            disk_detail(Some(1_100_000_000), hour, None, zebrad),
             "+1.1 GB in the last hour"
         );
         assert_eq!(
-            disk_detail(Some(-200_000_000), "since 9 Dec, 12:09", None),
+            disk_detail(Some(-200_000_000), "since 9 Dec, 12:09", None, zebrad),
             "-200.0 MB since 9 Dec, 12:09"
         );
         // Without two readings in the range: how often the backend reads them.
         assert_eq!(
-            disk_detail(None, hour, None),
+            disk_detail(None, hour, None, zebrad),
             "from zebrad's metrics, every 30 s"
         );
-        assert_eq!(disk_detail(Some(0), hour, None), "0 bytes in the last hour");
         assert_eq!(
-            disk_detail(Some(1_100_000_000), hour, Some(212_400_000_000)),
+            disk_detail(Some(0), hour, None, zebrad),
+            "0 bytes in the last hour"
+        );
+        assert_eq!(
+            disk_detail(Some(1_100_000_000), hour, Some(212_400_000_000), zebrad),
             "+1.1 GB in the last hour · 212.4 GB free"
+        );
+        // Before the metrics give the database's size.
+        assert_eq!(
+            disk_waiting(Some(212_400_000_000), zebrad),
+            "waiting for zebrad's metrics · 212.4 GB free"
+        );
+        assert_eq!(disk_waiting(None, zebrad), "waiting for zebrad's metrics");
+        // A Zakura node's tile names zakurad; it said zebrad.
+        let zakura = NodeKind::Zakura;
+        assert_eq!(
+            disk_waiting(Some(212_400_000_000), zakura),
+            "waiting for zakurad's metrics · 212.4 GB free"
+        );
+        assert_eq!(
+            disk_detail(None, hour, None, zakura),
+            "from zakurad's metrics, every 30 s"
         );
         // The tiles take their tones from the verdict's rules: the disk's and the memory's.
         assert_eq!(DISK_RULES, [19, 21]);

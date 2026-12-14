@@ -1216,8 +1216,9 @@ previous run stopped: `launcher_event` reads the supervisor's `zebrad started (p
 `stop requested`, `zebrad exited (...)`, `restarting zebrad in` and `not restarting zebrad`
 lines and its reports of a stale zebrad terminated or a start, stop or kill that failed,
 a Zakura node's naming `zakurad`. The texts about a node's runs (its verdict, its exit, its
-timeline, its run's header) are written for zebrad and name a Zakura node's program and file
-through `format::named`, with the status's `kind`.
+timeline, its run's header, and the Dashboard's and Logs page's labels, captions and empty
+states, such as the Node card's version row and the Peers caption) are written for zebrad and
+name a Zakura node's program and file through `format::named`, with the node's `kind`.
 The session gives what the UI observed itself, recorded with
 `Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale
 zebrad found; `status_events`), the updater's steps (`update_events`) and the configuration

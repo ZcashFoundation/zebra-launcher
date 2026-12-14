@@ -157,6 +157,7 @@ pub fn LogActivityChart() -> impl IntoView {
 #[component]
 pub fn SyncStageCard() -> impl IntoView {
     let state = AppState::get();
+    let kind = move || state.node().info.with(|info| info.kind);
     let sync = Memo::new(move |_| {
         state
             .node()
@@ -200,7 +201,7 @@ pub fn SyncStageCard() -> impl IntoView {
             </div>
             <Rows rows=text_rows(rows) class="insight-rows" />
             <p class="muted insight-foot">
-                "From zebrad's progress log, updated every minute · last "
+                {named("From zebrad's progress log, updated every minute · last ", kind())}
                 {move || relative(at, state.now.get())}
             </p>
         }
@@ -211,9 +212,9 @@ pub fn SyncStageCard() -> impl IntoView {
             <h3>"Sync stage"</h3>
             <Show
                 when=move || sync.with(Option::is_some)
-                fallback=|| view! {
+                fallback=move || view! {
                     <p class="muted insight-empty">
-                        "No progress report yet. zebrad logs its first one within a minute of starting."
+                        {move || named("No progress report yet. zebrad logs its first one within a minute of starting.", kind())}
                     </p>
                 }
             >
@@ -398,9 +399,9 @@ pub fn ThisRun(
                         <p class="muted insight-empty">
                             {move || {
                                 if run.with(Option::is_some) {
-                                    "No events in this run yet."
+                                    "No events in this run yet.".to_owned()
                                 } else {
-                                    "No start of a run in the log yet. The timeline fills from zebrad's first line."
+                                    named("No start of a run in the log yet. The timeline fills from zebrad's first line.", kind())
                                 }
                             }}
                         </p>
@@ -431,6 +432,7 @@ pub fn ThisRun(
 #[component]
 pub fn StartupTimeline() -> impl IntoView {
     let state = AppState::get();
+    let kind = move || state.node().info.with(|info| info.kind);
     let run = Memo::new(move |_| {
         state
             .node()
@@ -500,9 +502,9 @@ pub fn StartupTimeline() -> impl IntoView {
             <h3>"This run"</h3>
             <Show
                 when=move || run.with(Option::is_some)
-                fallback=|| view! {
+                fallback=move || view! {
                     <p class="muted insight-empty">
-                        "No start of a run in the log yet. The timeline fills from zebrad's first line."
+                        {move || named("No start of a run in the log yet. The timeline fills from zebrad's first line.", kind())}
                     </p>
                 }
             >

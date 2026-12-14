@@ -94,8 +94,8 @@ pub fn network_text(in_bps: f64, out_bps: f64) -> String {
     format!("{} in · {} out", byte_rate(in_bps), byte_rate(out_bps))
 }
 
-/// The zebrad row: `7.0.0 · /Zebra:7.0.0/`, the version with the P2P user agent when the
-/// details carry one.
+/// The version row, labelled with the node's program: `7.0.0 · /Zebra:7.0.0/`, the version with
+/// the P2P user agent when the details carry one.
 pub fn zebrad_text(version: &str, subversion: Option<&str>) -> String {
     match subversion {
         Some(subversion) if subversion != version => format!("{version} · {subversion}"),
@@ -327,7 +327,7 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             });
             if let Some(version) = version.or(last_version) {
                 rows.push((
-                    "zebrad",
+                    status.kind.program(),
                     text_cell(zebrad_text(&version, subversion.as_deref())),
                 ));
             }
@@ -399,12 +399,12 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
             if !status.stop_is_graceful {
                 rows.push((
                     "Stop",
-                    text_cell("hard stop: zebrad gets no shutdown".to_owned()),
+                    text_cell(named("hard stop: zebrad gets no shutdown", status.kind)),
                 ));
             }
         } else if let Some(version) = version.or(last_version) {
             rows.push((
-                "zebrad",
+                status.kind.program(),
                 view! { <span class="muted">{version}</span> }.into_any(),
             ));
         }
@@ -508,7 +508,14 @@ pub(super) fn Details(dash: Dash) -> impl IntoView {
                 <h3>"Chain"</h3>
                 <Show
                     when=move || chain.with(|rows| !rows.is_empty())
-                    fallback=|| view! { <p class="muted">"No data from zebrad's RPC yet."</p> }
+                    fallback=move || view! {
+                        <p class="muted">
+                            {move || {
+                                let kind = state.node().status.with(|status| status.kind);
+                                named("No data from zebrad's RPC yet.", kind)
+                            }}
+                        </p>
+                    }
                 >
                     {chain_view}
                 </Show>

@@ -35,7 +35,7 @@ use crate::{
         icons::{check_icon, clock_icon, cross_icon, info_icon, warning_icon},
         updates::CheckForUpdate,
     },
-    format::{local_date_short, relative, thousands},
+    format::{local_date_short, named, relative, thousands},
     health::{
         Action, HealthInput, ResourceInput, Verdict, checkpoint_at_work, eos_advice, health_verdict,
     },
@@ -826,7 +826,10 @@ pub fn Dashboard() -> impl IntoView {
             <div class="chart-grid">
                 <LineChart
                     title="Blocks behind the tip"
-                    subtitle="zebrad's estimate of the tip minus the verified height, recorded every 10 s"
+                    subtitle=Signal::derive(move || {
+                        let kind = state.node().status.with(|status| status.kind);
+                        named("zebrad's estimate of the tip minus the verified height, recorded every 10 s", kind)
+                    })
                     data=behind
                     table_data=behind_rows
                     empty=empty(SeriesKind::Behind)
