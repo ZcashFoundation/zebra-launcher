@@ -200,7 +200,7 @@ pub struct Line {
 }
 
 /// Sends each event at `level` from a target under `target`, with its node found the way the
-/// app's log routing (`src-tauri/src/logging.rs`) finds the node a line is about.
+/// app's log routing (`launcher_core::logging`) finds the node a line is about.
 pub struct Lines {
     pub target: &'static str,
     pub level: Level,

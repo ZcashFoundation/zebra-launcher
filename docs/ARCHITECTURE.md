@@ -42,7 +42,7 @@ kept as the historical design record; where the two differ, this file describes 
 | Path | Role |
 | --- | --- |
 | `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors), and the stored history's rows and the chart series built from them (`history`: rates with gaps, by-height lines, at most 720 points). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, paths, end-of-support and install kind. |
+| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, paths, end-of-support and install kind; the startup sequence that starts them (`zeal`) and the layer that copies the launcher's events into the nodes' logs (`logging`). |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
 | `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
 | `src-tauri` | Thin Tauri 2.12 app: commands, the `Channel` bridge, per-channel sidecar and offline documentation resources, tray, updater, exit flow, capabilities. |
@@ -255,7 +255,7 @@ stored in an `Arc`, which resolves a node's program at every start (below);
 Tauri installs `registry::resolve_program` with `sidecar::resolve(&paths,
 channel)`, selecting `zeal-zebrad`, `zeal-zebrad-beta` or `zeal-zebrad-nightly`
 for the host target; a picked file resolves to itself. A release does not go through the
-resolver: on Linux `RegistryConfig::releases` (the `releases` task, which Tauri's `start()`
+resolver: on Linux `RegistryConfig::releases` (the `releases` task, which `launcher_core::zeal::start`
 spawns and `AppState` holds) gives it, and without one (tests, other systems) it fails with
 "release not downloaded: Zebra and Zakura publish Linux binaries only".
 
@@ -495,7 +495,7 @@ stream as zebrad's output (of the node they are about, see [Nodes](#nodes)), as
 `not restarting zebrad (ConfigError)`; a Zakura node's name `zakurad`, the program of the
 `Status::kind` its supervisor reports) and every `tracing` event at INFO or louder from
 the rest of the launcher about the node (a configuration applied or rolled back, a
-stale process handled, its post-update check), which the layer in `src-tauri/src/logging.rs` forwards
+stale process handled, its post-update check), which the layer in `crates/launcher-core/src/logging.rs` forwards
 through `RegistryHandle::note` to the node's `SupervisorHandle::note`. An event about no
 node (an update check, startup) is left out by `RegistryHandle::note`: the launcher log
 has it, and a copy in every node's ring and file would only crowd out the nodes' own
@@ -978,7 +978,7 @@ Recorder thread") is one OS thread, `zeal-recorder`, that every 10 s borrows eve
 watches (`recorder::NodeFeed`), Zeal's row and the computer's, and stores one row of each,
 with lifetime counters, in tier files in the node's data folder (`<data>/zeal/history` and
 `<data>/zeal/machine` for Zeal and the computer), with `node.json` and `runs.jsonl` per
-series. `start` makes its std `mpsc` channel before the registry, whose hub
+series. `start` (`crates/launcher-core/src/zeal.rs`) makes its std `mpsc` channel before the registry, whose hub
 (`RegistryConfig::recorder`) sends it each run's close (`RecMsg::RunClosed`, once per run,
 `exact` after the run's final reading, and before any sample of the next run) and the memory
 of every sample (`RecMsg::Memory`). The thread publishes `watch<Arc<Latest>>`: each series'

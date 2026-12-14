@@ -30,6 +30,8 @@ tokio = { workspace = true, features = [
     "fs",
 ] }
 tracing = { workspace = true }
+# The notes layer (src/logging.rs), and span lookups in tests that a node's actors log in its span.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 # "feature": sysconf (CLK_TCK and _NPROCESSORS_ONLN), for the Linux resource reader.
@@ -71,8 +73,6 @@ tempfile = { workspace = true }
 launcher-herd = { workspace = true, features = ["sim"] }
 # `test-util`: paused clocks for the updater's 6-hour schedules.
 tokio = { workspace = true, features = ["test-util"] }
-# Span lookups, to check that a node's actors log in the node's span.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # An IPv6-only listener, for the port probe's test. Already in the tree through tokio.
 socket2 = "0.6"
 

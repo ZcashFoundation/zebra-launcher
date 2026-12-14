@@ -1,0 +1,119 @@
+//! The startup sequence without Tauri, from the settings to every actor Zeal runs for its
+//! nodes: the app resolves its directories, opens its log and takes the instance lock first.
+
+use std::{path::Path, sync::Arc};
+
+use launcher_types::{MachineResources, peers::PEERS_EVERY};
+use tokio::sync::{mpsc, watch};
+
+#[cfg(target_os = "linux")]
+use crate::releases::{ReleasesConfig, ReleasesHandle};
+use crate::{
+    firstrun::SizeCache,
+    herd::{HerdConfig, HerdHandle},
+    logging::{self, RoutedNote},
+    paths::Paths,
+    peers::{self, PeerWatchHandle},
+    recorder::{self, RecorderConfig, RecorderHandle, Sources},
+    registry::{self, Customize, ProgramResolver, RegistryConfig, RegistryHandle},
+    resources::MachineSampler,
+    runtime,
+    settings::{SettingsHandle, SettingsStore},
+};
+
+/// [`start`] failed before the supervisor was running.
+#[derive(Debug, thiserror::Error)]
+pub enum StartupError {
+    #[error("could not load the launcher settings: {0}")]
+    Settings(#[from] crate::settings::SettingsError),
+    #[error("could not start the nodes' supervisors: {0}")]
+    Supervisor(#[from] std::io::Error),
+    #[error("could not start the history recorder: {0}")]
+    Recorder(std::io::Error),
+}
+
+/// The handles of the actors [`start`] started, which the app's state holds.
+#[derive(Clone, Debug)]
+pub struct Zeal {
+    pub registry: RegistryHandle,
+    pub settings: SettingsHandle,
+    pub machine: watch::Receiver<Option<MachineResources>>,
+    pub peers: PeerWatchHandle,
+    pub recorder: RecorderHandle,
+    pub herd: HerdHandle,
+    pub sizes: Arc<SizeCache>,
+    #[cfg(target_os = "linux")]
+    pub releases: ReleasesHandle,
+}
+
+/// Rolls back an interrupted config change of the first node, loads the settings and starts the
+/// registry and every actor beside it (`notes`: the [`logging`] queue). Runs inside the Tokio
+/// runtime, which the registry, its nodes' actors and the settings actor need.
+pub async fn start(
+    paths: Paths,
+    resolver: ProgramResolver,
+    customize: Option<Customize>,
+    zebra_cache_dir: Option<&Path>,
+    notes: Option<mpsc::Receiver<RoutedNote>>,
+) -> Result<Zeal, StartupError> {
+    // Before the settings are read: migrating a single-node launcher's
+    // settings reads the P2P port from the first node's zebrad.toml. The
+    // registry checks every node again.
+    let recovered = runtime::recover_launcher_node(&paths);
+
+    // A node saved before Zeal gave each node its own peer cache starts from
+    // a copy of zebrad's shared one.
+    let settings = SettingsStore::open_with(&paths, zebra_cache_dir);
+    // Logged about the node in those files, which the list names, so the
+    // line reaches that node's log; logged even when the list is unreadable.
+    let nodes = settings.as_ref().map(SettingsHandle::nodes);
+    recovered.log(nodes.as_deref().unwrap_or_default());
+    let settings = settings?;
+
+    let sizes = Arc::new(SizeCache::default());
+    let mut config = RegistryConfig::with_resolver(paths.clone(), move |spec| resolver(spec));
+    config.customize = customize;
+    config.sizes = sizes.clone();
+    // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
+    #[cfg(target_os = "linux")]
+    let releases = {
+        let releases = crate::releases::spawn(ReleasesConfig::new(&paths));
+        config.releases = Some(releases.clone());
+        releases
+    };
+    // Made first, so the registry's hub can tell the recorder of each run's end.
+    let (recorder_tx, recorder_rx) = recorder::channel();
+    config.recorder = Some(recorder_tx.clone());
+    let registry = registry::spawn(config, settings.clone())?;
+    // From here on the launcher's own events show in the Logs tab too.
+    if let Some(notes) = notes {
+        logging::forward_notes(notes, registry.clone());
+    }
+    // The registry's ResourceHub samples every node's process tree and Zeal's
+    // own in one pass; the MachineSampler samples the computer and the volumes
+    // of the nodes' data folders.
+    let machine = MachineSampler::spawn(registry.watch_data_dirs());
+    // Each Running node's peers, asked once a minute through its own RPC.
+    let peers = peers::spawn(&registry, PEERS_EVERY);
+    // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
+    // peer counts from PeerWatch.
+    let recorder = recorder::spawn(
+        RecorderConfig::new(paths.clone()),
+        (recorder_tx, recorder_rx),
+        Sources::of(&registry, machine.clone(), peers.samples.clone()),
+    )
+    .map_err(StartupError::Recorder)?;
+    // Each network's herd compares its nodes' chains through their own RPC.
+    let herd = crate::herd::spawn(&registry, HerdConfig::default());
+    Ok(Zeal {
+        registry,
+        settings,
+        machine,
+        peers,
+        recorder,
+        herd,
+        sizes,
+        #[cfg(target_os = "linux")]
+        releases,
+    })
+}

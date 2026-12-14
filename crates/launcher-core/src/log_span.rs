@@ -2,7 +2,7 @@
 //! they log.
 //!
 //! The app sends a line to the node its `node` span names, read once when the span is made
-//! (`src-tauri/src/logging.rs`). A node's id can change while its actors live on: the first
+//! (`crate::logging`). A node's id can change while its actors live on: the first
 //! run's network switch renames the first node from zebrad-mainnet to zebrad-testnet and
 //! keeps its runtime. A span made when the actors start would keep the old id, so the renamed
 //! node's lines would reach no node, and once a Mainnet node is added under that id they would
@@ -244,7 +244,7 @@ pub(crate) mod testing {
         pub level: Level,
         pub message: String,
         /// The node whose log it goes to: its own `node` field, or else that of the innermost
-        /// span in its scope that has one, as `src-tauri/src/logging.rs` finds it.
+        /// span in its scope that has one, as `crate::logging` finds it.
         pub node: Option<String>,
     }
 

@@ -1,5 +1,5 @@
 //! Zeal's own footprint while it runs four fake zebrads (`ZEAL_FOOTPRINT_FAKES` sets how many),
-//! wired the way the app's `start` (`src-tauri/src/lib.rs`) wires them: the registry with
+//! wired the way `launcher_core::zeal::start` (`src/zeal.rs`) wires them: the registry with
 //! production intervals, the computer's sampler, the history recorder, the herd and PeerWatch,
 //! plus a model of `src-tauri/src/bridge.rs` and of the UI's calls to it, which serializes every
 //! event, tick and log batch the bridge would send, and every reply to the pages' asks (the
@@ -266,7 +266,7 @@ async fn measure(reads: TreeReads) {
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
-    // As `start` in src-tauri/src/lib.rs.
+    // As `start` in src/zeal.rs.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
     let peers = peers::spawn(&registry, PEERS_EVERY);
     let recorder = recorder::spawn(

@@ -21,6 +21,7 @@ use launcher_core::{
     recorder::RecorderHandle,
     registry::{NodeHandle, RegistryHandle},
     settings::SettingsHandle,
+    zeal::Zeal,
 };
 use launcher_types::{MachineResources, NodeId, NodeResources};
 use tokio::sync::watch;
@@ -68,36 +69,23 @@ pub struct AppState {
 
 impl AppState {
     /// Bundles the handles. Zeal's row comes from the registry's hub.
-    // One argument per handle `start` makes, in the order it makes them.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        paths: Paths,
-        registry: RegistryHandle,
-        settings: SettingsHandle,
-        sizes: Arc<SizeCache>,
-        machine: watch::Receiver<Option<MachineResources>>,
-        herd: HerdHandle,
-        peers: PeerWatchHandle,
-        recorder: RecorderHandle,
-        instance: Option<InstanceLock>,
-        #[cfg(target_os = "linux")] releases: ReleasesHandle,
-    ) -> Self {
-        let zeal = registry.hub().zeal();
+    pub fn new(paths: Paths, started: Zeal, instance: Option<InstanceLock>) -> Self {
+        let zeal = started.registry.hub().zeal();
         Self {
             paths,
-            registry,
-            settings,
-            machine,
+            registry: started.registry,
+            settings: started.settings,
+            machine: started.machine,
             zeal,
-            herd,
-            peers,
-            recorder,
+            herd: started.herd,
+            peers: started.peers,
+            recorder: started.recorder,
             exit: Arc::new(ExitGuard::default()),
             tray_ready: Arc::new(AtomicBool::new(false)),
-            sizes,
+            sizes: started.sizes,
             instance,
             #[cfg(target_os = "linux")]
-            releases,
+            releases: started.releases,
         }
     }
 

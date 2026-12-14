@@ -674,7 +674,7 @@ impl MachineSampler {
   the UI asks for as it starts, and for each new node, brings every value. A zebrad sample is about 0.6 kB, a three-process tree about 1 kB.
 - **App state.** `AppState` holds the `machine` receiver and Zeal's row (`zeal`, from the
   hub); each node's receiver is in the registry, with its other handles.
-- **Wiring in `start`** (`src-tauri/src/lib.rs`): the registry tracks every node on its hub
+- **Wiring in `start`** (`crates/launcher-core/src/zeal.rs`): the registry tracks every node on its hub
   ([The ResourceHub](#the-resourcehub)), and `start` starts the machine sampler on the
   registry's data folders:
 
@@ -832,7 +832,7 @@ rows.
 `recorder.rs` runs one OS thread, `zeal-recorder`, that owns every series' files and
 publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
 
-- **Wiring** (`start` in `src-tauri/src/lib.rs`, and the footprint test): `recorder::channel()`
+- **Wiring** (`start` in `crates/launcher-core/src/zeal.rs`, and the footprint test): `recorder::channel()`
   makes the std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
   registry's hub can hold it. After the registry, the machine sampler and PeerWatch,
   `recorder::spawn` starts the thread on the receiver with
