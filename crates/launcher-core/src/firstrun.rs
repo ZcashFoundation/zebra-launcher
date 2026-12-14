@@ -600,8 +600,9 @@ fn is_cross_device(err: &io::Error) -> bool {
 /// chosen in the settings), after resolving symbolic links. A `state` that is
 /// a link goes with the folder it leads to, or alone, freeing 0 bytes, when
 /// that folder is gone. A chain on a disk of its own, mounted at the state
-/// or at the `state` folder in it, is emptied and stays mounted. A missing
-/// directory frees 0 bytes. The caller makes sure zebrad is stopped.
+/// or at the `state` folder in it, is emptied but for the disk's own
+/// `lost+found`, and stays mounted. A missing directory frees 0 bytes. The
+/// caller makes sure zebrad is stopped.
 pub fn delete_node_data(
     state_dir: &Path,
     allowed_roots: &[&Path],
@@ -692,7 +693,8 @@ pub fn empty_state_trash(state_dir: &Path, allowed_roots: &[&Path]) -> io::Resul
 /// database), is emptied where it is instead, and the mount points and the
 /// link stay: a mount point cannot be renamed, and a mount below the state
 /// would move into the trash with it, leaving zebrad's next start to make
-/// its chain on another disk.
+/// its chain on another disk. The `lost+found` at the top of such a disk
+/// stays: it belongs to the filesystem, and only root can delete it.
 fn delete_state_dir(
     state_dir: &Path,
     allowed_roots: &[&Path],
@@ -750,10 +752,9 @@ fn delete_state_dir(
         .or_else(|| sizes.cached(&resolved))
         .map_or(0, |(bytes, _)| bytes);
     let parent = resolved.parent().ok_or_else(refuse)?;
-    if is_mount_point(&resolved, parent)?
-        || is_mount_point(&resolved.join(STATE_DIR_NAME), &resolved)?
-    {
-        empty_keeping_mounts(&resolved)?;
+    let state_is_mount = is_mount_point(&resolved, parent)?;
+    if state_is_mount || is_mount_point(&resolved.join(STATE_DIR_NAME), &resolved)? {
+        empty_keeping_mounts(&resolved, state_is_mount)?;
         tracing::info!(dir = %resolved.display(), bytes, "emptied a chain state directory on a disk of its own");
         return Ok(bytes);
     }
@@ -873,14 +874,22 @@ fn is_mount_point(_dir: &Path, _parent: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// The folder mkfs.ext4 makes at the top of a disk, owned by root with mode
+/// 0700: the user cannot delete it, fsck needs it, and zebrad ignores it.
+const LOST_FOUND: &str = "lost+found";
+
 /// Deletes what the folder `dir` holds, but not `dir`; of a folder in it
-/// that is a mount point, only what that holds.
-fn empty_keeping_mounts(dir: &Path) -> io::Result<()> {
+/// that is a mount point, only what that holds. At the top of a mount
+/// (`mount_root`, as every mount point in it is), its [`LOST_FOUND`] stays.
+fn empty_keeping_mounts(dir: &Path, mount_root: bool) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        if mount_root && entry.file_name() == LOST_FOUND {
+            continue;
+        }
         let path = entry.path();
         if is_mount_point(&path, dir)? {
-            empty_keeping_mounts(&path)?;
+            empty_keeping_mounts(&path, true)?;
         } else if entry.file_type()?.is_dir() {
             fs::remove_dir_all(&path)?;
         } else {
@@ -1614,6 +1623,7 @@ mod tests {
     /// link leads to, is emptied where it is: rename(2) of a mount point
     /// fails, and a mount below the state would move into `state.deleting`
     /// with it, so zebrad's next start would make its chain on another disk.
+    /// The disk's own `lost+found` stays.
     /// Real mounts need a mount namespace: the test runs itself again under
     /// `unshare -rm`, and checks nothing where the system allows none.
     #[cfg(target_os = "linux")]
@@ -1653,18 +1663,35 @@ mod tests {
     fn mounted_state_child(root: &Path) {
         use std::os::unix::fs::MetadataExt;
 
+        // Each disk has the `lost+found` mkfs.ext4 makes at its top, owned
+        // by root with mode 0700. The mapped root here can delete it, so the
+        // test checks that it stays.
         let mount = |dir: &Path| {
+            use std::os::unix::fs::DirBuilderExt;
+
             fs::create_dir_all(dir).expect("mkdir");
-            std::process::Command::new("mount")
+            let mounted = std::process::Command::new("mount")
                 .args(["-t", "tmpfs", "tmpfs"])
                 .arg(dir)
                 .status()
-                .is_ok_and(|status| status.success())
+                .is_ok_and(|status| status.success());
+            if mounted {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(dir.join(LOST_FOUND))
+                    .expect("a fresh tmpfs is empty");
+            }
+            mounted
         };
         let dev = |dir: &Path| fs::metadata(dir).expect("metadata").dev();
         let mounted = |dir: &Path| dev(dir) != dev(dir.parent().expect("parent"));
-        let emptied =
-            |dir: &Path| mounted(dir) && fs::read_dir(dir).expect("read").next().is_none();
+        let emptied = |dir: &Path| {
+            let names: Vec<_> = fs::read_dir(dir)
+                .expect("read")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect();
+            mounted(dir) && names == [LOST_FOUND]
+        };
         let sizes = SizeCache::default();
 
         // The disk at `state`.
@@ -1686,12 +1713,17 @@ mod tests {
         assert!(mount(&state.join("state")), "mounted once already");
         write_file(&state.join("state/v27/mainnet/a.sst"), 1);
         write_file(&state.join("b"), 1);
+        write_file(&state.join("lost+found/c"), 1);
         delete_node_data(&state, &[data.as_path()], &sizes).expect("delete at state/state");
         assert!(
             emptied(&state.join("state")),
             "the disk stays mounted at state/state, empty"
         );
         assert!(!state.join("b").exists());
+        assert!(
+            !state.join(LOST_FOUND).exists(),
+            "only the top of a disk keeps its lost+found"
+        );
         assert!(!trash_dir(&state).exists());
 
         // The disk a `state` link leads to.
