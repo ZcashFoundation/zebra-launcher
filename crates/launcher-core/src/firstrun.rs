@@ -599,8 +599,9 @@ fn is_cross_device(err: &io::Error) -> bool {
 /// of `allowed_roots` (the launcher's data directory and the data directory
 /// chosen in the settings), after resolving symbolic links. A `state` that is
 /// a link goes with the folder it leads to, or alone, freeing 0 bytes, when
-/// that folder is gone. A missing directory frees 0 bytes. The caller makes
-/// sure zebrad is stopped.
+/// that folder is gone. A chain on a disk of its own, mounted at the state
+/// or at the `state` folder in it, is emptied and stays mounted. A missing
+/// directory frees 0 bytes. The caller makes sure zebrad is stopped.
 pub fn delete_node_data(
     state_dir: &Path,
     allowed_roots: &[&Path],
@@ -662,6 +663,7 @@ const TRASH_DIR_NAME: &str = "state.deleting";
 /// a crash or a file that cannot be removed leaves the rest there, never a
 /// partly deleted state where zebrad looks for one. The next launch
 /// ([`empty_state_trash`]) or the next deletion of the same state removes it.
+/// A state that is, or holds, a mount point is never moved there.
 pub fn trash_dir(state_dir: &Path) -> PathBuf {
     state_dir.with_file_name(TRASH_DIR_NAME)
 }
@@ -684,6 +686,13 @@ pub fn empty_state_trash(state_dir: &Path, allowed_roots: &[&Path]) -> io::Resul
 /// volume, and only then deleted, which can take minutes: from the rename
 /// on, the next start of zebrad makes a fresh state. What an earlier
 /// deletion left in the trash goes first.
+///
+/// A chain on a disk of its own, mounted at the state (or at the folder a
+/// `state` link leads to) or at the `state` folder in it (zebrad's
+/// database), is emptied where it is instead, and the mount points and the
+/// link stay: a mount point cannot be renamed, and a mount below the state
+/// would move into the trash with it, leaving zebrad's next start to make
+/// its chain on another disk.
 fn delete_state_dir(
     state_dir: &Path,
     allowed_roots: &[&Path],
@@ -740,6 +749,14 @@ fn delete_state_dir(
         .cached(state_dir)
         .or_else(|| sizes.cached(&resolved))
         .map_or(0, |(bytes, _)| bytes);
+    let parent = resolved.parent().ok_or_else(refuse)?;
+    if is_mount_point(&resolved, parent)?
+        || is_mount_point(&resolved.join(STATE_DIR_NAME), &resolved)?
+    {
+        empty_keeping_mounts(&resolved)?;
+        tracing::info!(dir = %resolved.display(), bytes, "emptied a chain state directory on a disk of its own");
+        return Ok(bytes);
+    }
     // A link moves as itself, still leading to the folder.
     fs::rename(state_dir, &trash)?;
     if is_link {
@@ -833,6 +850,43 @@ fn empty_trash(trash: &Path, allowed_roots: &[&Path]) -> io::Result<()> {
         gone(remove_link(trash))?;
     }
     tracing::info!(dir = %trash.display(), "deleted what an earlier deletion left");
+    Ok(())
+}
+
+/// Whether `dir` is a folder on another device than `parent`, the folder it
+/// is in: a mount point. Missing is not one. On Windows a mounted folder is a
+/// reparse point, which is handled as a link.
+#[cfg(unix)]
+fn is_mount_point(dir: &Path, parent: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(meta.dev() != fs::metadata(parent)?.dev()),
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn is_mount_point(_dir: &Path, _parent: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Deletes what the folder `dir` holds, but not `dir`; of a folder in it
+/// that is a mount point, only what that holds.
+fn empty_keeping_mounts(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if is_mount_point(&path, dir)? {
+            empty_keeping_mounts(&path)?;
+        } else if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
     Ok(())
 }
 
@@ -1548,6 +1602,113 @@ mod tests {
             fs::symlink_metadata(&trash).map_err(|err| err.kind()).err(),
             Some(io::ErrorKind::NotFound)
         );
+    }
+
+    /// The variable that makes this test binary the child that mounts and
+    /// deletes, in a user and mount namespace of its own.
+    #[cfg(target_os = "linux")]
+    const MOUNT_CHILD: &str = "ZEAL_MOUNT_CHILD";
+
+    /// A chain kept on a disk of its own, mounted at `state` or at
+    /// `state/state` (zebrad's database folder), or at the folder a `state`
+    /// link leads to, is emptied where it is: rename(2) of a mount point
+    /// fails, and a mount below the state would move into `state.deleting`
+    /// with it, so zebrad's next start would make its chain on another disk.
+    /// Real mounts need a mount namespace: the test runs itself again under
+    /// `unshare -rm`, and checks nothing where the system allows none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mounted_state_is_emptied_where_it_is() {
+        const NAME: &str = "firstrun::tests::a_mounted_state_is_emptied_where_it_is";
+        if let Some(root) = std::env::var_os(MOUNT_CHILD) {
+            mounted_state_child(Path::new(&root));
+            return;
+        }
+        let namespaces = std::process::Command::new("unshare")
+            .args(["-rm", "true"])
+            .output();
+        if !namespaces.is_ok_and(|output| output.status.success()) {
+            eprintln!("no user and mount namespaces here: nothing to test");
+            return;
+        }
+        let dir = tempdir();
+        let child = std::process::Command::new("unshare")
+            .arg("-rm")
+            .arg(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(MOUNT_CHILD, dir.path())
+            .output()
+            .expect("unshare ran just before");
+        assert!(
+            child.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
+    /// The child of [`a_mounted_state_is_emptied_where_it_is`]: its mounts
+    /// go when it ends, with its mount namespace.
+    #[cfg(target_os = "linux")]
+    fn mounted_state_child(root: &Path) {
+        use std::os::unix::fs::MetadataExt;
+
+        let mount = |dir: &Path| {
+            fs::create_dir_all(dir).expect("mkdir");
+            std::process::Command::new("mount")
+                .args(["-t", "tmpfs", "tmpfs"])
+                .arg(dir)
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let dev = |dir: &Path| fs::metadata(dir).expect("metadata").dev();
+        let mounted = |dir: &Path| dev(dir) != dev(dir.parent().expect("parent"));
+        let emptied =
+            |dir: &Path| mounted(dir) && fs::read_dir(dir).expect("read").next().is_none();
+        let sizes = SizeCache::default();
+
+        // The disk at `state`.
+        let data = root.join("at-state");
+        let state = data.join("state");
+        if !mount(&state) {
+            eprintln!("tmpfs cannot be mounted here: nothing to test");
+            return;
+        }
+        write_file(&state.join("state/v27/mainnet/a.sst"), 1);
+        write_file(&state.join("b"), 1);
+        delete_node_data(&state, &[data.as_path()], &sizes).expect("delete at state");
+        assert!(emptied(&state), "the disk stays mounted at state, empty");
+        assert!(!trash_dir(&state).exists());
+
+        // The disk at `state/state`.
+        let data = root.join("at-database");
+        let state = data.join("state");
+        assert!(mount(&state.join("state")), "mounted once already");
+        write_file(&state.join("state/v27/mainnet/a.sst"), 1);
+        write_file(&state.join("b"), 1);
+        delete_node_data(&state, &[data.as_path()], &sizes).expect("delete at state/state");
+        assert!(
+            emptied(&state.join("state")),
+            "the disk stays mounted at state/state, empty"
+        );
+        assert!(!state.join("b").exists());
+        assert!(!trash_dir(&state).exists());
+
+        // The disk a `state` link leads to.
+        let data = root.join("linked");
+        let disk = data.join("disk");
+        assert!(mount(&disk), "mounted once already");
+        write_file(&disk.join("state/v27/mainnet/a.sst"), 1);
+        let state = data.join("state");
+        std::os::unix::fs::symlink(&disk, &state).expect("symlink");
+        delete_node_data(&state, &[data.as_path()], &sizes).expect("delete through a link");
+        assert!(emptied(&disk), "the disk stays mounted, empty");
+        assert_eq!(
+            fs::read_link(&state).expect("the link stays"),
+            disk,
+            "so zebrad makes its chain on that disk again"
+        );
+        assert!(fs::symlink_metadata(trash_dir(&state)).is_err());
     }
 
     #[test]
