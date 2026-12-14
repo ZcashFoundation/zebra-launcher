@@ -1,0 +1,1307 @@
+//! The alert rules (docs/ALERTS.md, "Rules"): [`Rules::step`] turns one [`Observation`] of the
+//! nodes and their herds into the alerts it raises. It does no I/O and reads no clock: the
+//! caller passes a [`Clock`], so the tests drive it with fake ones.
+//!
+//! Timers add up the monotonic seconds between steps, so they start at 0 after a Zeal restart
+//! and a suspended computer never makes a node look stalled; only SYNC TIMEOUT and END OF
+//! SUPPORT read the wall clock. [`RuleState`]'s serialized part is what `alerts.json` keeps, so
+//! a restart sends nothing again.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use launcher_herd::herd::verdict;
+use launcher_types::{
+    ExitClass, ExitInfo, Network, NodeId, NodeStats, Phase, RpcProblemKind, STALE_AFTER,
+    alerts::{Alert, AlertKind},
+    at_tip,
+    herd::{BlockRef, Split},
+    history::Row,
+};
+use serde::{Deserialize, Serialize};
+
+/// The rules' thresholds, in seconds. The tests shorten them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Thresholds {
+    /// Evaluations in a row a split must be seen to raise CHAIN SPLIT, and missed to clear it.
+    pub split_confirm: u32,
+    /// How long Mainnet's highest tip may stay put before CHAIN STALLED.
+    pub chain_stall_mainnet: u64,
+    /// The same on Testnet.
+    pub chain_stall_testnet: u64,
+    /// How long a node that should run may make no progress before STALLED.
+    pub stall: u64,
+    /// The same while it is Starting, which a database migration makes long.
+    pub stall_starting: u64,
+    /// The wall time from its first start a node syncing from genesis may take to sync.
+    pub sync_timeout: u64,
+    /// How long before a release's estimated end of support END OF SUPPORT warns.
+    pub eos_window: u64,
+    /// The most monotonic seconds one step counts, should a platform's clock count a suspend.
+    pub max_step: u64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Thresholds {
+            split_confirm: 2,
+            chain_stall_mainnet: 30 * 60,
+            chain_stall_testnet: 60 * 60,
+            stall: 30 * 60,
+            stall_starting: 2 * 3_600,
+            sync_timeout: 96 * 3_600,
+            eos_window: 14 * 86_400,
+            max_step: 120,
+        }
+    }
+}
+
+/// One node, as a step sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeObs {
+    pub id: NodeId,
+    pub network: Network,
+    pub phase: Phase,
+    /// Its current run, or its last one ([`launcher_types::Status::run`]).
+    pub run: u64,
+    /// Its automatic restarts since Zeal started ([`launcher_types::Status::restarts`]).
+    pub restarts: u32,
+    /// Its latest statistics, with `/ready` and its release's end of support.
+    pub stats: Option<NodeStats>,
+    /// The height of its best header ([`launcher_types::NodeDetails::headers`]).
+    pub headers: Option<u64>,
+    /// Its lifetime counters: the Recorder's newest row.
+    pub counters: Option<Row>,
+    /// The kind of Zeal's failing calls to its RPC, while they fail.
+    pub rpc_problem: Option<RpcProblemKind>,
+    pub last_exit: Option<ExitInfo>,
+    /// The user asked it to stop.
+    pub stop_requested: bool,
+}
+
+/// What one step sees. A network's top is its nodes' highest fresh tip.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Observation {
+    pub nodes: Vec<NodeObs>,
+    /// Each network's [`launcher_types::herd::HerdView::splits`].
+    pub splits: Vec<(Network, Split)>,
+}
+
+/// The time of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clock {
+    /// Monotonic seconds since the previous step.
+    pub elapsed: u64,
+    /// The wall clock, in Unix seconds.
+    pub wall: u64,
+}
+
+/// How a node's sync went (docs/ALERTS.md, "Sync record"), kept from the first time Zeal saw it
+/// start until [`RuleState::forget`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncRecord {
+    /// When Zeal first saw it start, in Unix seconds.
+    pub first_started_at: u64,
+    /// Its height at its first answer: above 0, the sync is partial.
+    pub start_height: Option<u64>,
+    /// Its lifetime counters when Zeal first had them.
+    pub at_start: Option<Row>,
+    pub synced_at: Option<u64>,
+    pub synced_height: Option<u64>,
+    pub at_synced: Option<Row>,
+    /// SYNC TIMEOUT was raised.
+    pub timed_out: bool,
+}
+
+/// What the rules remember between steps. Its serialized part is `alerts.json`; its timers
+/// start again with Zeal.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleState {
+    /// The conditions raised and not cleared yet: `stalled/<node>`, `chain_stalled/<network>`
+    /// and `split/<network>/<ids>/<ids>`, each side's ids sorted.
+    pub open: BTreeSet<String>,
+    /// Evaluations in a row a split has been seen while closed, or missed while open; and a
+    /// node's polls in a row at the tip (`at_tip/<node>`).
+    pub streaks: BTreeMap<String, u32>,
+    /// The value an alert raised once per value was last raised for: `eos/<node>` holds the
+    /// end-of-support height, `retired/<node>` the run, `gave_up/<node>` the failure's exit time.
+    pub once: BTreeMap<String, u64>,
+    pub sync: BTreeMap<NodeId, SyncRecord>,
+    #[serde(skip)]
+    timers: BTreeMap<String, Timer>,
+}
+
+impl RuleState {
+    /// Drops all the rules know of `node`, when its data is deleted or it is removed: its next
+    /// start is a first start.
+    pub fn forget(&mut self, node: &NodeId) {
+        // A key's first part is its rule, never a node; node ids have no `/` or `,`.
+        let ours = |key: &String| key.split(['/', ',']).skip(1).any(|id| id == node.as_str());
+        self.open.retain(|key| !ours(key));
+        self.streaks.retain(|key, _| !ours(key));
+        self.once.retain(|key, _| !ours(key));
+        self.timers.retain(|key, _| !ours(key));
+        self.sync.remove(node);
+    }
+}
+
+/// How long a height (and a header height) has not risen, in monotonic seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Timer {
+    last: Option<(u64, u64)>,
+    secs: u64,
+    /// The node's run the heights are from: a new run's first answer starts the count again.
+    run: u64,
+}
+
+impl Timer {
+    /// Takes `now` (`None` while unknown) `elapsed` seconds after the previous step; returns
+    /// whether it rose above a value known before. A first value starts the count at 0.
+    fn advance(&mut self, now: Option<(u64, u64)>, elapsed: u64) -> bool {
+        let rose = matches!((self.last, now), (Some((h, d)), Some((nh, nd))) if nh > h || nd > d);
+        self.secs = match rose || (self.last.is_none() && now.is_some()) {
+            true => 0,
+            false => self.secs.saturating_add(elapsed),
+        };
+        self.last = now.or(self.last);
+        rose
+    }
+}
+
+/// The alert rules and what they remember.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rules {
+    pub thresholds: Thresholds,
+    pub state: RuleState,
+}
+
+impl Rules {
+    /// The alerts `obs` raises at `now`.
+    pub fn step(&mut self, obs: &Observation, now: Clock) -> Vec<Alert> {
+        let now = Clock {
+            elapsed: now.elapsed.min(self.thresholds.max_step),
+            ..now
+        };
+        let mut out = Vec::new();
+        for node in &obs.nodes {
+            let top = top(obs, node.network, now.wall);
+            out.extend(self.sync(node, now.wall));
+            self.lifecycle(node, top, now.wall, &mut out);
+            out.extend(self.stall(node, top, now));
+        }
+        for network in [Network::Mainnet, Network::Testnet] {
+            out.extend(self.chain_stall(obs, network, now));
+        }
+        self.splits(obs, now.wall, &mut out);
+        out
+    }
+
+    /// The sync record: SYNCED, at the first `/ready` 200 or, without a health port, the second
+    /// poll in a row at the tip; SYNC TIMEOUT.
+    fn sync(&mut self, node: &NodeObs, wall: u64) -> Option<Alert> {
+        let RuleState { sync, streaks, .. } = &mut self.state;
+        let first = SyncRecord {
+            first_started_at: wall,
+            ..SyncRecord::default()
+        };
+        let record = match sync.get_mut(&node.id) {
+            Some(record) => record,
+            None if node.phase.is_active() => sync.entry(node.id.clone()).or_insert(first),
+            None => return None,
+        };
+        let stats = fresh(node, wall);
+        record.start_height = record.start_height.or(stats.map(|s| s.height));
+        record.at_start = record.at_start.or(node.counters);
+        if record.synced_at.is_some() {
+            return None;
+        }
+        let (id, key) = (&node.id, format!("at_tip/{}", node.id));
+        let running = stats.filter(|_| node.phase == Phase::Running);
+        let polling = running.is_some_and(|s| {
+            let synced = at_tip(s.height, s.estimated_height, s.verification_progress);
+            s.ready.is_none() && s.height > 0 && synced
+        });
+        let polls = streak(streaks, &key, polling);
+        if let Some(s) = running.filter(|s| s.ready == Some(true) || polls >= 2) {
+            streak(streaks, &key, false);
+            record.synced_at = Some(wall);
+            record.synced_height = Some(s.height);
+            record.at_synced = node.counters;
+            let text = synced_text(id, record);
+            return Some(alert(wall, AlertKind::Synced, node, text));
+        }
+        let limit = self.thresholds.sync_timeout;
+        let late = wall.saturating_sub(record.first_started_at) >= limit;
+        if record.timed_out || record.start_height != Some(0) || !node.phase.is_active() || !late {
+            return None;
+        }
+        record.timed_out = true;
+        let text = format!("{id}: not synced {} after its first start", dur(limit));
+        Some(alert(wall, AlertKind::SyncTimeout, node, text))
+    }
+
+    /// END OF SUPPORT, once per (node, height); RETIRED, once per run; GAVE UP, once per
+    /// failure, which only a start ends.
+    fn lifecycle(&mut self, node: &NodeObs, top: Option<u64>, wall: u64, out: &mut Vec<Alert>) {
+        let id = &node.id;
+        let once = &mut self.state.once;
+        let mut first = |key: String, value: u64| once.insert(key, value) != Some(value);
+        let eos = node.stats.as_ref().and_then(|s| s.eos.as_ref());
+        if let Some(eos) = eos {
+            let left = unix(eos.estimated_time).saturating_sub(wall);
+            if left <= self.thresholds.eos_window && first(format!("eos/{id}"), eos.block_height) {
+                let (height, left) = (thousands(eos.block_height), dur(left));
+                let text = format!("{id}: its release halts at block {height} in about {left}");
+                out.push(alert(wall, AlertKind::EndOfSupport, node, text));
+            }
+        }
+        let halted = matches!(node.phase, Phase::Failed { class } if class == ExitClass::EosHalt);
+        let passed = eos.zip(top).is_some_and(|(e, top)| top > e.block_height);
+        let run = node.run;
+        if (halted || passed) && first(format!("retired/{id}"), run) {
+            let text = format!("{id}: run {run} reached its release's end of support");
+            out.push(alert(wall, AlertKind::Retired, node, text));
+        }
+        let exit = node.last_exit.as_ref();
+        let requested = node.stop_requested || exit.is_some_and(|e| e.requested);
+        let failure = exit.map_or(0, |e| unix(e.at));
+        if let Phase::Failed { class } = node.phase
+            && class != ExitClass::EosHalt
+            && !requested
+            && first(format!("gave_up/{id}"), failure)
+        {
+            let (class, restarts) = (wire(&class), node.restarts);
+            let text = format!("{id}: {class} after {restarts} automatic restarts");
+            let detail = exit.and_then(|e| e.detail.as_deref());
+            out.push(Alert {
+                detail: detail.map(|d| d[..d.floor_char_boundary(MAX_DETAIL)].to_owned()),
+                ..alert(wall, AlertKind::GaveUp, node, text)
+            });
+        }
+    }
+
+    /// STALLED and RECOVERED: a node that should run (Starting, Running or Backoff) whose
+    /// height and headers have not risen for 30 min, or 2 h while Starting, and that is stale,
+    /// more than 3 blocks below the network's top or still Starting.
+    fn stall(&mut self, node: &NodeObs, top: Option<u64>, now: Clock) -> Option<Alert> {
+        let (id, key) = (&node.id, format!("stalled/{}", node.id));
+        let RuleState { open, timers, .. } = &mut self.state;
+        if !node.phase.is_active() {
+            timers.remove(&key);
+            return None;
+        }
+        let stats = fresh(node, now.wall);
+        let timer = timers.entry(key.clone()).or_default();
+        if timer.run != node.run {
+            (timer.run, timer.last) = (node.run, None);
+        }
+        let heights = stats.map(|s| (s.height, node.headers.unwrap_or(0)));
+        let rose = timer.advance(heights, now.elapsed);
+        let block = match timer.last {
+            Some((height, _)) => format!("block {}", thousands(height)),
+            None => "no block yet".to_owned(),
+        };
+        if open.contains(&key) {
+            if !rose {
+                return None;
+            }
+            open.remove(&key);
+            return Some(alert(
+                now.wall,
+                AlertKind::Recovered,
+                node,
+                format!("{id} ({block})"),
+            ));
+        }
+        let (t, starting) = (&self.thresholds, node.phase == Phase::Starting);
+        let limit = if starting { t.stall_starting } else { t.stall };
+        let behind = stats.is_none_or(|s| top.is_some_and(|top| top.saturating_sub(s.height) > 3));
+        if timer.secs < limit || !(starting || behind) {
+            return None;
+        }
+        open.insert(key);
+        let phase = match node.phase {
+            Phase::Starting => "starting",
+            Phase::Backoff { .. } => "backoff",
+            _ => "running",
+        };
+        let (secs, restarts) = (dur(timer.secs), node.restarts);
+        let rpc = node.rpc_problem.map(|k| format!(", rpc {}", wire(&k)));
+        let rpc = rpc.unwrap_or_default();
+        let text = format!(
+            "{id}: no progress for {secs} ({phase}, {block}, {restarts} automatic restarts{rpc})"
+        );
+        Some(alert(now.wall, AlertKind::Stalled, node, text))
+    }
+
+    /// CHAIN STALLED and CHAIN RESUMED: `network`'s top has not risen for 30 min on Mainnet or
+    /// 60 min on Testnet, while one of its nodes has synced.
+    fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
+        let top = top(obs, network, now.wall)?;
+        let sync = &self.state.sync;
+        let synced = |n: &NodeObs| sync.get(&n.id).is_some_and(|r| r.synced_at.is_some());
+        let synced = obs.nodes.iter().any(|n| n.network == network && synced(n));
+        let t = &self.thresholds;
+        let limit = match network {
+            Network::Mainnet => t.chain_stall_mainnet,
+            Network::Testnet => t.chain_stall_testnet,
+        };
+        let key = format!("chain_stalled/{network}");
+        let RuleState { open, timers, .. } = &mut self.state;
+        let timer = timers.entry(key.clone()).or_default();
+        let rose = timer.advance(Some((top, 0)), now.elapsed);
+        let (height, secs) = (thousands(top), dur(timer.secs));
+        let (kind, text) = match open.contains(&key) {
+            true if rose => {
+                open.remove(&key);
+                (
+                    AlertKind::ChainResumed,
+                    format!("{network} at block {height}"),
+                )
+            }
+            false if synced && timer.secs >= limit => {
+                open.insert(key);
+                let text = format!("{network}: no block above {height} for {secs}");
+                (AlertKind::ChainStalled, text)
+            }
+            _ => return None,
+        };
+        Some(network_alert(now.wall, kind, network, text))
+    }
+
+    /// CHAIN SPLIT, once a split is seen on `split_confirm` evaluations in a row, and SPLIT
+    /// RESOLVED once it is missed on as many.
+    fn splits(&mut self, obs: &Observation, wall: u64, out: &mut Vec<Alert>) {
+        let RuleState { open, streaks, .. } = &mut self.state;
+        let mut seen = BTreeMap::new();
+        for (network, split) in &obs.splits {
+            seen.entry(split_key(*network, split))
+                .or_insert((*network, split));
+        }
+        let known = open.iter().chain(streaks.keys());
+        let known = known.filter(|key| key.starts_with("split/"));
+        let keys: BTreeSet<String> = known.chain(seen.keys()).cloned().collect();
+        for key in keys {
+            // A split's streak counts the evaluations in a row that disagree with its state; one
+            // that agrees has none, and acts on nothing.
+            let disagree = seen.contains_key(&key) != open.contains(&key);
+            if streak(streaks, &key, disagree) < self.thresholds.split_confirm.max(1) {
+                continue;
+            }
+            streak(streaks, &key, false);
+            if let Some(&(network, split)) = seen.get(&key) {
+                let text = split_text(network, split);
+                out.push(network_alert(wall, AlertKind::ChainSplit, network, text));
+                open.insert(key);
+                continue;
+            }
+            open.remove(&key);
+            // The key names the split's nodes by their ids, each side sorted.
+            let networks = [Network::Mainnet, Network::Testnet].into_iter();
+            let side = |n: Network| Some((n, key.strip_prefix(&format!("split/{n}/"))?));
+            if let Some((network, sides)) = networks.filter_map(side).next() {
+                let sides = sides.replace('/', " vs ").replace(',', ", ");
+                let text = format!("{network}: {sides}");
+                out.push(network_alert(wall, AlertKind::SplitResolved, network, text));
+            }
+        }
+    }
+}
+
+/// Counts one more evaluation of `key`'s streak while it `holds`, or ends it; its length.
+fn streak(streaks: &mut BTreeMap<String, u32>, key: &str, holds: bool) -> u32 {
+    if !holds {
+        streaks.remove(key);
+        return 0;
+    }
+    let streak = streaks.entry(key.to_owned()).or_insert(0);
+    *streak = streak.saturating_add(1);
+    *streak
+}
+
+/// The most bytes of free text an alert's `detail` carries.
+const MAX_DETAIL: usize = 1_000;
+
+/// An alert about `node`; `text` follows the kind's label.
+fn alert(at: u64, kind: AlertKind, node: &NodeObs, text: String) -> Alert {
+    Alert {
+        node: Some(node.id.clone()),
+        ..network_alert(at, kind, node.network, text)
+    }
+}
+
+/// An alert about `network`; `text` follows the kind's label, its wire name in capitals.
+fn network_alert(at: u64, kind: AlertKind, network: Network, text: String) -> Alert {
+    let label = wire(&kind).to_uppercase().replace('_', " ");
+    Alert {
+        at,
+        kind,
+        network: Some(network),
+        node: None,
+        text: format!("{label} {text}"),
+        detail: None,
+    }
+}
+
+/// The highest tip of `network`'s nodes that should run and answered within [`STALE_AFTER`].
+fn top(obs: &Observation, network: Network, wall: u64) -> Option<u64> {
+    let ours = |n: &&NodeObs| n.network == network && n.phase.is_active();
+    let tips = obs.nodes.iter().filter(ours).filter_map(|n| fresh(n, wall));
+    tips.map(|s| s.height).max()
+}
+
+/// `node`'s statistics, if their tip answered within [`STALE_AFTER`] of `wall`.
+fn fresh(node: &NodeObs, wall: u64) -> Option<&NodeStats> {
+    let fresh = |s: &&NodeStats| unix(s.updated_at).saturating_add(STALE_AFTER.as_secs()) >= wall;
+    node.stats.as_ref().filter(fresh)
+}
+
+fn unix(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `split`'s key: its network and each side's sorted ids, the lesser side first.
+fn split_key(network: Network, split: &Split) -> String {
+    let side = |ids: &[NodeId]| {
+        let mut ids: Vec<&str> = ids.iter().map(NodeId::as_str).collect();
+        ids.sort_unstable();
+        ids.join(",")
+    };
+    let (a, b) = (side(&split.a), side(&split.b));
+    let (a, b) = if a <= b { (a, b) } else { (b, a) };
+    format!("split/{network}/{a}/{b}")
+}
+
+/// "Mainnet: zakura-a (tip 3,551,204 1a2b3c4d) vs zebrad-b (tip …): last common block …".
+fn split_text(network: Network, split: &Split) -> String {
+    let names = |ids: &[NodeId]| {
+        ids.iter()
+            .map(NodeId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let side = |ids: &[NodeId], tip: &BlockRef| {
+        let (height, hash) = (thousands(tip.height), short(&tip.hash));
+        format!("{} (tip {height} {hash})", names(ids))
+    };
+    let common = match &split.last_common {
+        Some(b) => format!("last common block {} {}", thousands(b.height), hex(&b.hash)),
+        None => "no common block, not even at genesis".to_owned(),
+    };
+    let (at, hash_a, hash_b) = &split.first_divergent;
+    let first = |ids: &[NodeId], hash: &str| {
+        format!("{}={}", ids.first().map_or("?", NodeId::as_str), hex(hash))
+    };
+    let (a, b) = (side(&split.a, &split.tip_a), side(&split.b, &split.tip_b));
+    let (at, first_a, first_b) = (
+        thousands(*at),
+        first(&split.a, hash_a),
+        first(&split.b, hash_b),
+    );
+    let past = [", past the 1,000-block rollback window", ""][usize::from(!split.past_rollback)];
+    format!(
+        "{network}: {a} vs {b}: {common}, first divergent block {at}: {first_a} \
+         {first_b}{past}"
+    )
+}
+
+/// A hash a node gave, if it is hex as hashes are, else "?": an alert's text carries nothing
+/// else a node wrote.
+fn hex(hash: &str) -> &str {
+    let hex = !hash.is_empty() && hash.len() <= 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    if hex { hash } else { "?" }
+}
+
+/// A hash's first 8 hex digits.
+fn short(hash: &str) -> &str {
+    let hash = hex(hash);
+    hash.get(..8).unwrap_or(hash)
+}
+
+/// The snake_case name a typed value has on the wire: `port_in_use`, `refused`, `status 401`.
+fn wire(value: &impl Serialize) -> String {
+    let json = serde_json::to_string(value).unwrap_or_default();
+    json.replace(['"', '{', '}'], "").replace(':', " ")
+}
+
+/// "zakura-a in 4h31m (running 4h20m, 9,800 CPU-s, 41 GB written, tip H[, partial from S])".
+fn synced_text(id: &NodeId, r: &SyncRecord) -> String {
+    let wall = dur(r.synced_at.unwrap_or(0).saturating_sub(r.first_started_at));
+    let costs = r.at_start.zip(r.at_synced).map(|(start, end)| {
+        // A float cast saturates, and the difference of two finite counters is finite.
+        let cpu = thousands((end.cpu_secs - start.cpu_secs).max(0.0).round() as u64);
+        let up = dur(end.up_secs.saturating_sub(start.up_secs));
+        let written = bytes(end.written.saturating_sub(start.written));
+        format!("running {up}, {cpu} CPU-s, {written} written, ")
+    });
+    let partial = r.start_height.filter(|&start| start > 0);
+    let partial = partial.map(|start| format!(", partial from {}", thousands(start)));
+    let (costs, partial) = (costs.unwrap_or_default(), partial.unwrap_or_default());
+    let tip = thousands(r.synced_height.unwrap_or(0));
+    format!("{id} in {wall} ({costs}tip {tip}{partial})")
+}
+
+/// `secs` in short words: "45s", "12m", "4h05m", "2d3h".
+fn dur(secs: u64) -> String {
+    let (days, hours, mins) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
+    match (days, hours, mins) {
+        (0, 0, 0) => format!("{secs}s"),
+        (0, 0, _) => format!("{mins}m"),
+        (0, _, _) => format!("{hours}h{mins:02}m"),
+        _ => format!("{days}d{hours}h"),
+    }
+}
+
+/// Bytes in round decimal units: "41 GB", "730 MB".
+fn bytes(bytes: u64) -> String {
+    match bytes / 1_000_000_000 {
+        0 => format!("{} MB", bytes / 1_000_000),
+        gb => format!("{} GB", thousands(gb)),
+    }
+}
+
+/// `3551204` as `3,551,204`.
+fn thousands(value: impl Into<u64>) -> String {
+    let value = value.into();
+    u32::try_from(value).map_or_else(|_| value.to_string(), verdict::thousands)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use launcher_types::EosInfo;
+
+    use super::*;
+
+    const T0: u64 = 1_765_000_000;
+    const MIN: u64 = 60;
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 86_400;
+
+    fn id(name: &str) -> NodeId {
+        NodeId::new(name).expect("test ids are valid slugs")
+    }
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    /// A tip of `height` against an estimated `tip`, answered at `wall`.
+    fn stats(height: u64, tip: u64, wall: u64) -> NodeStats {
+        NodeStats {
+            height,
+            estimated_height: tip,
+            best: None,
+            verification_progress: 0.0,
+            peers: 8,
+            mempool_transactions: 0,
+            chain: "main".into(),
+            zebrad_version: "7.3.0".into(),
+            warning: None,
+            ready: None,
+            eos: None,
+            updated_at: at(wall),
+        }
+    }
+
+    fn node(name: &str, phase: Phase) -> NodeObs {
+        NodeObs {
+            id: id(name),
+            network: Network::Mainnet,
+            phase,
+            run: 1,
+            restarts: 0,
+            stats: None,
+            headers: None,
+            counters: None,
+            rpc_problem: None,
+            last_exit: None,
+            stop_requested: false,
+        }
+    }
+
+    /// `node` Running at `height` of `tip`, answered at `wall`.
+    fn running(name: &str, height: u64, tip: u64, wall: u64) -> NodeObs {
+        NodeObs {
+            stats: Some(stats(height, tip, wall)),
+            ..node(name, Phase::Running)
+        }
+    }
+
+    fn look(nodes: Vec<NodeObs>) -> Observation {
+        Observation {
+            nodes,
+            splits: Vec::new(),
+        }
+    }
+
+    fn exit(class: ExitClass, requested: bool, secs: u64, detail: &str) -> ExitInfo {
+        ExitInfo {
+            code: Some(1),
+            class,
+            detail: Some(detail.into()),
+            at: at(secs),
+            requested,
+            spawned: true,
+        }
+    }
+
+    fn split(a: &[&str], b: &[&str]) -> Split {
+        let block = |height, hash: &str| BlockRef {
+            height,
+            hash: hash.into(),
+        };
+        Split {
+            a: a.iter().map(|name| id(name)).collect(),
+            b: b.iter().map(|name| id(name)).collect(),
+            tip_a: block(3_551_204, "1a2b3c4d5e6f"),
+            tip_b: block(3_551_203, "9f8e7d6c5b4a"),
+            last_common: Some(block(3_551_190, "00cc")),
+            first_divergent: (3_551_191, "00dd".into(), "00ee".into()),
+            past_rollback: false,
+        }
+    }
+
+    fn kinds(alerts: &[Alert]) -> Vec<AlertKind> {
+        alerts.iter().map(|alert| alert.kind).collect()
+    }
+
+    /// Rules on both fake clocks, from `T0`.
+    struct Fake {
+        rules: Rules,
+        wall: u64,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Fake {
+                rules: Rules::default(),
+                wall: T0,
+            }
+        }
+
+        /// A step `secs` later on both clocks, of what `obs` makes at that wall time.
+        fn step(&mut self, secs: u64, obs: impl Fn(u64) -> Observation) -> Vec<Alert> {
+            self.wall += secs;
+            let obs = obs(self.wall);
+            self.rules.step(
+                &obs,
+                Clock {
+                    elapsed: secs,
+                    wall: self.wall,
+                },
+            )
+        }
+
+        /// Steps of 30 s for `secs`, every alert they raise.
+        fn run(&mut self, secs: u64, obs: impl Fn(u64) -> Observation) -> Vec<Alert> {
+            (0..secs / 30).flat_map(|_| self.step(30, &obs)).collect()
+        }
+    }
+
+    #[test]
+    fn a_suspend_fires_nothing() {
+        let mut fake = Fake::new();
+        // alpha is Starting; bravo answers 10 blocks behind; charlie is ready at the top.
+        let herd = |wall| {
+            look(vec![
+                node("alpha", Phase::Starting),
+                running("bravo", 100, 110, wall),
+                NodeObs {
+                    stats: Some(NodeStats {
+                        ready: Some(true),
+                        ..stats(110, 110, wall)
+                    }),
+                    ..node("charlie", Phase::Running)
+                },
+            ])
+        };
+        assert_eq!(kinds(&fake.step(0, herd)), [AlertKind::Synced]);
+        assert_eq!(fake.run(25 * MIN, herd), []);
+        // The computer sleeps 8 hours: the wall clock jumps, the monotonic one stands still.
+        fake.wall += 8 * HOUR;
+        assert_eq!(fake.step(0, herd), []);
+        assert_eq!(fake.run(4 * MIN + 30, herd), []);
+        // The timers went on from 25 minutes, not from 8 hours.
+        let alerts = fake.step(30, herd);
+        assert_eq!(
+            kinds(&alerts),
+            [AlertKind::Stalled, AlertKind::ChainStalled]
+        );
+        assert_eq!(
+            alerts[0].text,
+            "STALLED bravo: no progress for 30m (running, block 100, 0 automatic restarts)"
+        );
+        assert_eq!(
+            alerts[1].text,
+            "CHAIN STALLED Mainnet: no block above 110 for 30m"
+        );
+        assert_eq!(alerts[1].node, None);
+    }
+
+    #[test]
+    fn starting_stalls_after_two_hours_not_one() {
+        let mut fake = Fake::new();
+        let starting = |_| {
+            look(vec![NodeObs {
+                rpc_problem: Some(RpcProblemKind::Refused),
+                ..node("alpha", Phase::Starting)
+            }])
+        };
+        assert_eq!(fake.run(HOUR, starting), []);
+        let alerts = fake.run(HOUR, starting);
+        assert_eq!(kinds(&alerts), [AlertKind::Stalled]);
+        assert_eq!(
+            alerts[0].text,
+            "STALLED alpha: no progress for 2h00m (starting, no block yet, 0 automatic restarts, \
+             rpc refused)"
+        );
+        // Its first answer is no recovery; a rise is.
+        assert_eq!(
+            fake.run(MIN, |wall| look(vec![running("alpha", 50, 900, wall)])),
+            []
+        );
+        let alerts = fake.step(30, |wall| look(vec![running("alpha", 51, 900, wall)]));
+        assert_eq!(alerts[0].text, "RECOVERED alpha (block 51)");
+    }
+
+    #[test]
+    fn synced_fires_once_with_its_times_and_costs() {
+        let mut fake = Fake::new();
+        let row = |up_secs, cpu_secs, written| Row {
+            up_secs,
+            cpu_secs,
+            written,
+            ..Row::default()
+        };
+        let first = |_| {
+            look(vec![NodeObs {
+                counters: Some(row(1_000, 500.0, 2_000_000_000)),
+                ..node("alpha", Phase::Starting)
+            }])
+        };
+        assert_eq!(fake.step(0, first), []);
+        assert_eq!(
+            fake.step(30, |wall| look(vec![running("alpha", 0, 3_000_000, wall)])),
+            []
+        );
+        // 4 h 31 min after its first start it is ready, having run 4 h 20 min of them.
+        let ready = |wall| {
+            look(vec![NodeObs {
+                stats: Some(NodeStats {
+                    ready: Some(true),
+                    ..stats(3_000_000, 3_000_000, wall)
+                }),
+                counters: Some(row(1_000 + 4 * HOUR + 20 * MIN, 10_300.4, 43_000_000_000)),
+                ..node("alpha", Phase::Running)
+            }])
+        };
+        let alerts = fake.step(4 * HOUR + 31 * MIN - 30, ready);
+        assert_eq!(kinds(&alerts), [AlertKind::Synced]);
+        assert_eq!(
+            alerts[0].text,
+            "SYNCED alpha in 4h31m (running 4h20m, 9,800 CPU-s, 41 GB written, tip 3,000,000)"
+        );
+        let record = fake.rules.state.sync[&id("alpha")];
+        assert_eq!(record.synced_at, Some(T0 + 4 * HOUR + 31 * MIN));
+        assert_eq!(fake.run(10 * MIN, ready), []);
+
+        // Without a health port, the second poll in a row at the tip; partial from its start.
+        let mut fake = Fake::new();
+        assert_eq!(
+            fake.step(0, |wall| look(vec![running(
+                "bravo", 1_000_000, 3_000_000, wall
+            )])),
+            []
+        );
+        let at_tip = |wall| look(vec![running("bravo", 3_000_000, 3_000_000, wall)]);
+        assert_eq!(fake.step(30, at_tip), []);
+        let alerts = fake.step(30, at_tip);
+        assert_eq!(
+            alerts[0].text,
+            "SYNCED bravo in 1m (tip 3,000,000, partial from 1,000,000)"
+        );
+        assert_eq!(fake.run(10 * MIN, at_tip), []);
+        // Forgetting it (its data deleted) makes its next sync a first one.
+        fake.rules.state.forget(&id("bravo"));
+        let saved = serde_json::to_value(&fake.rules.state).unwrap();
+        assert_eq!(saved, serde_json::to_value(RuleState::default()).unwrap());
+        assert_eq!(fake.step(30, at_tip), []);
+        assert_eq!(kinds(&fake.step(30, at_tip)), [AlertKind::Synced]);
+    }
+
+    #[test]
+    fn sync_timeout_counts_wall_time_from_a_genesis_start() {
+        let mut fake = Fake::new();
+        let syncing = |wall| look(vec![running("alpha", 0, 3_000_000, wall)]);
+        assert_eq!(fake.step(0, syncing), []);
+        fake.wall += 95 * HOUR;
+        assert_eq!(fake.step(30, syncing), []);
+        fake.wall += HOUR;
+        let alerts = fake.step(30, syncing);
+        assert_eq!(
+            alerts[0].text,
+            "SYNC TIMEOUT alpha: not synced 4d0h after its first start"
+        );
+        assert_eq!(fake.step(30, syncing), []);
+    }
+
+    #[test]
+    fn end_of_support_warns_once_per_node_and_height() {
+        let mut fake = Fake::new();
+        let with_eos = |name: &str, height, wall| NodeObs {
+            stats: Some(NodeStats {
+                eos: Some(EosInfo {
+                    block_height: height,
+                    estimated_time: at(T0 + 20 * DAY),
+                }),
+                ..stats(100, 100, wall)
+            }),
+            ..node(name, Phase::Running)
+        };
+        let eos = |alerts: Vec<Alert>| {
+            let warned = alerts
+                .into_iter()
+                .filter(|a| a.kind == AlertKind::EndOfSupport);
+            warned.map(|alert| alert.text).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            eos(fake.step(0, |wall| look(vec![with_eos("alpha", 3_700_000, wall)]))),
+            [""; 0]
+        );
+        fake.wall += 7 * DAY;
+        assert_eq!(
+            eos(fake.run(HOUR, |wall| look(vec![with_eos("alpha", 3_700_000, wall)]))),
+            ["END OF SUPPORT alpha: its release halts at block 3,700,000 in about 12d23h"]
+        );
+        let both = |height| {
+            move |wall| {
+                look(vec![
+                    with_eos("alpha", height, wall),
+                    with_eos("bravo", height, wall),
+                ])
+            }
+        };
+        assert_eq!(
+            kinds(&fake.step(30, both(3_700_000))),
+            [AlertKind::EndOfSupport]
+        );
+        assert_eq!(eos(fake.run(HOUR, both(3_700_000))), [""; 0]);
+        assert_eq!(eos(fake.step(30, both(3_800_000))).len(), 2);
+    }
+
+    #[test]
+    fn retired_fires_once_per_run() {
+        let mut fake = Fake::new();
+        let with_eos = |name: &str, height, run, wall| NodeObs {
+            run,
+            stats: Some(NodeStats {
+                eos: Some(EosInfo {
+                    block_height: 100,
+                    estimated_time: at(T0 + 100 * DAY),
+                }),
+                ..stats(height, height, wall)
+            }),
+            ..node(name, Phase::Running)
+        };
+        let retired = |alerts: Vec<Alert>| {
+            let retired = alerts.into_iter().filter(|a| a.kind == AlertKind::Retired);
+            retired.map(|alert| alert.text).collect::<Vec<_>>()
+        };
+        let passed = |wall| {
+            look(vec![
+                with_eos("alpha", 100, 1, wall),
+                running("bravo", 101, 101, wall),
+            ])
+        };
+        assert_eq!(
+            retired(fake.step(0, passed)),
+            ["RETIRED alpha: run 1 reached its release's end of support"]
+        );
+        assert_eq!(retired(fake.run(HOUR, passed)), [""; 0]);
+        let halted = |run| {
+            move |_| {
+                look(vec![NodeObs {
+                    run,
+                    ..node(
+                        "alpha",
+                        Phase::Failed {
+                            class: ExitClass::EosHalt,
+                        },
+                    )
+                }])
+            }
+        };
+        assert_eq!(fake.run(HOUR, halted(1)), []);
+        assert_eq!(retired(fake.step(30, halted(2))).len(), 1);
+        assert_eq!(fake.run(HOUR, halted(2)), []);
+    }
+
+    #[test]
+    fn gave_up_skips_user_stops_and_end_of_support() {
+        let mut fake = Fake::new();
+        let failed = |name: &str, class, last_exit| NodeObs {
+            last_exit: Some(last_exit),
+            ..node(name, Phase::Failed { class })
+        };
+        let herd = |secs: u64| {
+            move |_| {
+                look(vec![
+                    failed(
+                        "alpha",
+                        ExitClass::EosHalt,
+                        exit(ExitClass::EosHalt, false, T0, ""),
+                    ),
+                    failed(
+                        "bravo",
+                        ExitClass::Crash,
+                        exit(ExitClass::Crash, true, T0, ""),
+                    ),
+                    NodeObs {
+                        stop_requested: true,
+                        ..failed(
+                            "charlie",
+                            ExitClass::Crash,
+                            exit(ExitClass::Crash, false, T0, ""),
+                        )
+                    },
+                    NodeObs {
+                        restarts: 4,
+                        ..failed(
+                            "delta",
+                            ExitClass::PortInUse,
+                            exit(ExitClass::PortInUse, false, secs, "in use"),
+                        )
+                    },
+                ])
+            }
+        };
+        let gave_up = |alerts: Vec<Alert>| {
+            let gave_up = alerts.into_iter().filter(|a| a.kind == AlertKind::GaveUp);
+            gave_up
+                .map(|alert| (alert.text, alert.detail))
+                .collect::<Vec<_>>()
+        };
+        let delta = (
+            "GAVE UP delta: port_in_use after 4 automatic restarts".to_owned(),
+            Some("in use".to_owned()),
+        );
+        assert_eq!(
+            gave_up(fake.step(0, herd(T0))),
+            std::slice::from_ref(&delta)
+        );
+        assert_eq!(gave_up(fake.run(HOUR, herd(T0))), []);
+        // A start fails again: a new failure.
+        assert_eq!(gave_up(fake.step(30, herd(T0 + 2 * HOUR))), [delta]);
+    }
+
+    #[test]
+    fn a_split_is_confirmed_named_and_resolved() {
+        let mut fake = Fake::new();
+        let herd = |splits: Vec<Split>| {
+            move |wall| Observation {
+                nodes: vec![running("zakura-a", 3_551_204, 3_551_204, wall)],
+                splits: splits
+                    .iter()
+                    .map(|s| (Network::Mainnet, s.clone()))
+                    .collect(),
+            }
+        };
+        let forked = Split {
+            past_rollback: true,
+            ..split(&["zakura-a"], &["zebrad-b", "zebrad-c"])
+        };
+        let splits = |alerts: Vec<Alert>| {
+            let kept = alerts
+                .into_iter()
+                .filter(|a| matches!(a.kind, AlertKind::ChainSplit | AlertKind::SplitResolved));
+            kept.map(|alert| alert.text).collect::<Vec<_>>()
+        };
+        assert_eq!(splits(fake.step(30, herd(vec![forked.clone()]))), [""; 0]);
+        assert_eq!(
+            splits(fake.step(30, herd(vec![forked.clone()]))),
+            [
+                "CHAIN SPLIT Mainnet: zakura-a (tip 3,551,204 1a2b3c4d) vs zebrad-b, zebrad-c (tip \
+                 3,551,203 9f8e7d6c): last common block 3,551,190 00cc, first divergent block \
+                 3,551,191: zakura-a=00dd zebrad-b=00ee, past the 1,000-block rollback window"
+            ]
+        );
+        assert_eq!(splits(fake.step(30, herd(Vec::new()))), [""; 0]);
+        assert_eq!(splits(fake.step(30, herd(vec![forked.clone()]))), [""; 0]);
+        assert_eq!(splits(fake.step(30, herd(Vec::new()))), [""; 0]);
+        assert_eq!(
+            splits(fake.step(30, herd(Vec::new()))),
+            ["SPLIT RESOLVED Mainnet: zakura-a vs zebrad-b, zebrad-c"]
+        );
+    }
+
+    #[test]
+    fn testnet_stalls_after_an_hour_and_resumes() {
+        let mut fake = Fake::new();
+        let at_height = |height| {
+            move |wall| {
+                look(vec![NodeObs {
+                    network: Network::Testnet,
+                    ..running("alpha", height, height, wall)
+                }])
+            }
+        };
+        assert_eq!(kinds(&fake.run(MIN, at_height(10))), [AlertKind::Synced]);
+        assert_eq!(fake.run(59 * MIN, at_height(10)), []);
+        assert_eq!(
+            kinds(&fake.step(30, at_height(10))),
+            [AlertKind::ChainStalled]
+        );
+        assert_eq!(
+            fake.step(30, at_height(11))[0].text,
+            "CHAIN RESUMED Testnet at block 11"
+        );
+    }
+
+    #[test]
+    fn a_restored_state_sends_nothing_again() {
+        let mut fake = Fake::new();
+        let herd = |wall| Observation {
+            nodes: vec![
+                NodeObs {
+                    stats: Some(NodeStats {
+                        ready: Some(true),
+                        eos: Some(EosInfo {
+                            block_height: 50,
+                            estimated_time: at(T0),
+                        }),
+                        ..stats(40, 200, wall)
+                    }),
+                    ..node("alpha", Phase::Running)
+                },
+                running("bravo", 200, 200, wall),
+                NodeObs {
+                    last_exit: Some(exit(ExitClass::Crash, false, T0, "boom")),
+                    ..node(
+                        "charlie",
+                        Phase::Failed {
+                            class: ExitClass::Crash,
+                        },
+                    )
+                },
+            ],
+            splits: vec![(Network::Mainnet, split(&["alpha"], &["bravo"]))],
+        };
+        let raised = kinds(&fake.run(HOUR, herd));
+        for kind in [
+            AlertKind::Synced,
+            AlertKind::EndOfSupport,
+            AlertKind::Retired,
+            AlertKind::GaveUp,
+            AlertKind::Stalled,
+            AlertKind::ChainSplit,
+        ] {
+            assert!(raised.contains(&kind), "{kind:?} in {raised:?}");
+        }
+        let saved = serde_json::to_string(&fake.rules.state).unwrap();
+        fake.rules = Rules {
+            thresholds: Thresholds::default(),
+            state: serde_json::from_str(&saved).unwrap(),
+        };
+        assert_eq!(fake.run(2 * HOUR, herd), []);
+    }
+
+    #[test]
+    fn no_text_carries_what_a_node_or_the_system_wrote() {
+        const RPC: &str = "SENTINEL-RPC-ERROR";
+        const EXIT: &str = "SENTINEL-EXIT-DETAIL";
+        let mut fake = Fake::new();
+        let herd = |wall| Observation {
+            nodes: vec![
+                NodeObs {
+                    stats: Some(NodeStats {
+                        warning: Some(RPC.into()),
+                        chain: RPC.into(),
+                        zebrad_version: RPC.into(),
+                        ..stats(10, 100, wall)
+                    }),
+                    rpc_problem: Some(RpcProblemKind::Status(401)),
+                    ..node("alpha", Phase::Running)
+                },
+                running("bravo", 100, 100, wall),
+                NodeObs {
+                    last_exit: Some(exit(ExitClass::Crash, false, T0, EXIT)),
+                    ..node(
+                        "charlie",
+                        Phase::Failed {
+                            class: ExitClass::Crash,
+                        },
+                    )
+                },
+            ],
+            splits: vec![(
+                Network::Mainnet,
+                Split {
+                    tip_a: BlockRef {
+                        height: 9,
+                        hash: RPC.into(),
+                    },
+                    first_divergent: (2, EXIT.into(), RPC.into()),
+                    ..split(&["alpha"], &["bravo"])
+                },
+            )],
+        };
+        let alerts = fake.run(HOUR, herd);
+        let raised = kinds(&alerts);
+        for kind in [AlertKind::Stalled, AlertKind::GaveUp, AlertKind::ChainSplit] {
+            assert!(raised.contains(&kind), "{kind:?} in {raised:?}");
+        }
+        for alert in &alerts {
+            assert!(!alert.text.contains("SENTINEL"), "{}", alert.text);
+        }
+        assert!(alerts.iter().any(|a| a.text.contains("rpc status 401")));
+        assert!(alerts.iter().any(|a| a.detail.as_deref() == Some(EXIT)));
+    }
+
+    /// SplitMix64 (Steele, Lea and Flood 2014): seeded, so a failure replays.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    #[test]
+    fn random_sequences_alternate_and_sync_once() {
+        const NAMES: [&str; 3] = ["alpha", "bravo", "charlie"];
+        let mut rng = SplitMix64(0x5EED_A1E7);
+        let pool = [
+            split(&["alpha"], &["bravo"]),
+            split(&["alpha", "charlie"], &["bravo"]),
+        ];
+        let thresholds = Thresholds {
+            chain_stall_mainnet: 300,
+            stall: 300,
+            stall_starting: 600,
+            ..Thresholds::default()
+        };
+        let (mut raised, mut cleared, mut synced) = (0, 0, 0);
+        for _ in 0..40 {
+            let mut rules = Rules {
+                thresholds,
+                state: RuleState::default(),
+            };
+            let (mut heights, mut runs, mut wall) = ([0u64; 3], [1u64; 3], T0);
+            let mut phases = [Phase::Starting, Phase::Running, Phase::Running];
+            // The last raise or clear of each key: the split's nodes, or a node's id.
+            let mut last: BTreeMap<Vec<String>, AlertKind> = BTreeMap::new();
+            let mut synced_nodes = BTreeSet::new();
+            for _ in 0..300 {
+                let elapsed = rng.below(90);
+                wall += elapsed
+                    + if rng.below(50) == 0 {
+                        rng.below(10 * HOUR)
+                    } else {
+                        0
+                    };
+                let mut nodes = Vec::new();
+                for (index, name) in NAMES.into_iter().enumerate() {
+                    heights[index] += rng.below(3) * rng.below(2);
+                    if rng.below(8) == 0 {
+                        runs[index] += 1;
+                        phases[index] = match rng.below(6) {
+                            0 => Phase::Starting,
+                            1 => Phase::Backoff {
+                                until: at(wall),
+                                crashes: 1,
+                            },
+                            2 => Phase::Stopped,
+                            3 => Phase::Failed {
+                                class: ExitClass::Crash,
+                            },
+                            _ => Phase::Running,
+                        };
+                    }
+                    let top = heights.iter().max().copied().unwrap_or(0);
+                    let ready =
+                        [None, Some(false), Some(true)][usize::try_from(rng.below(3)).unwrap()];
+                    let answered = wall.saturating_sub(rng.below(60));
+                    let stats = (rng.below(4) != 0).then(|| NodeStats {
+                        ready,
+                        ..stats(heights[index], top, answered)
+                    });
+                    let phase = phases[index].clone();
+                    nodes.push(NodeObs {
+                        stats,
+                        run: runs[index],
+                        ..node(name, phase)
+                    });
+                }
+                let splits = pool.iter().filter(|_| rng.below(2) == 0);
+                let splits = splits
+                    .map(|split| (Network::Mainnet, split.clone()))
+                    .collect();
+                let obs = Observation { nodes, splits };
+                let clock = Clock { elapsed, wall };
+                // Zeal restarting from the saved state raises nothing the running rules do not.
+                let restored = (rng.below(10) == 0).then(|| {
+                    let saved = serde_json::to_string(&rules.state).unwrap();
+                    Rules {
+                        thresholds,
+                        state: serde_json::from_str(&saved).unwrap(),
+                    }
+                });
+                let alerts = rules.step(&obs, clock);
+                if let Some(mut restored) = restored {
+                    for alert in restored.step(&obs, clock) {
+                        assert!(alerts.contains(&alert), "{alert:?} not in {alerts:?}");
+                    }
+                }
+                for alert in alerts {
+                    let names = NAMES.into_iter().filter(|name| alert.text.contains(name));
+                    let names = names.map(String::from).collect();
+                    let node = || vec![alert.node.as_ref().unwrap().to_string()];
+                    let (key, raise) = match alert.kind {
+                        AlertKind::ChainSplit => (names, true),
+                        AlertKind::SplitResolved => (names, false),
+                        AlertKind::Stalled => (node(), true),
+                        AlertKind::Recovered => (node(), false),
+                        AlertKind::Synced => {
+                            assert!(synced_nodes.insert(alert.node.clone()), "{alert:?}");
+                            synced += 1;
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    let before = last.insert(key, alert.kind);
+                    match raise {
+                        true => {
+                            raised += 1;
+                            assert!(
+                                !matches!(before, Some(AlertKind::ChainSplit | AlertKind::Stalled)),
+                                "{alert:?}"
+                            );
+                        }
+                        false => {
+                            cleared += 1;
+                            assert!(
+                                matches!(before, Some(AlertKind::ChainSplit | AlertKind::Stalled)),
+                                "{alert:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // The sequences reach every rule they check.
+        assert!(
+            raised > 50 && cleared > 50 && synced > 20,
+            "{raised} {cleared} {synced}"
+        );
+    }
+}

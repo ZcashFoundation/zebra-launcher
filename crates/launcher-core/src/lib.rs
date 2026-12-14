@@ -4,6 +4,7 @@
 //! the handles exposed here, so everything in this crate is testable with plain
 //! `cargo test` against the `fake-zebrad` binary.
 
+pub mod alerts;
 pub mod apply;
 pub mod clock;
 pub mod config;
