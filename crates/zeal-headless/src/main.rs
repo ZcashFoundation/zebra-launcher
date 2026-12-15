@@ -1,10 +1,5 @@
-//! `zeal-headless`: Zeal without a window, for a Linux server under systemd (docs/HEADLESS.md).
-//! It runs the nodes its config names, serves the status document and sends the alerts, on the
-//! same core as the desktop app.
-//!
-//! Exit codes: 0 after a clean stop, 1 when Zeal fails, a second signal cuts the stop short or
-//! `notify-test` gets no 2xx, 2 for an invalid config or a `launcher.json` from a newer Zeal (and
-//! on any system but Linux), 3 when another instance holds the data folder.
+//! `zeal-headless`: Zeal without a window, for a Linux server under systemd (docs/HEADLESS.md,
+//! which lists its exit codes), on the same core as the desktop app.
 
 #[cfg(target_os = "linux")]
 mod config;

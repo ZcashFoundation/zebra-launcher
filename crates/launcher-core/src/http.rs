@@ -1,9 +1,6 @@
-//! The status server (docs/ALERTS.md, "Status server"): the status document over HTTP/1.1, on
-//! hyper. [`serve`] bounds every connection: a cap on those served at once, past which a new one
-//! is closed; a head of at most [`MAX_HEAD`] within [`HEAD_TIMEOUT`]; and a [`WriteGuard`] that
-//! drops a client which takes nothing of its answer for [`WRITE_STALL`]. A connection has no age
-//! limit beyond those. It takes any router, so a later listener (the website's) serves its own
-//! routes with the same bounds; [`StatusRoutes`] is the status server's.
+//! The status server (docs/ALERTS.md, "Status server"), on hyper. [`serve`] bounds every
+//! connection and takes any router, so a later listener (the website's) serves its own routes
+//! with the same bounds; [`StatusRoutes`] is the status server's.
 
 use std::{
     convert::Infallible,
@@ -151,20 +148,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteGuard<S> {
         this.guard(cx, poll)
     }
 
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let poll = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
-        this.guard(cx, poll)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
-    }
-
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         let poll = Pin::new(&mut this.io).poll_flush(cx);
@@ -219,10 +202,7 @@ impl Served {
     }
 }
 
-/// The status server's routes, GET only: `/` and `/status` answer the status document,
-/// `/healthz` 200 `ok` while the Alerts task ticks and 503 once its last document came
-/// [`STALE_SECS`] ago, and any other path 404. On a loopback address, a request whose `Host`
-/// names another computer gets 421 first.
+/// The status server's routes (docs/ALERTS.md, "Status server").
 #[derive(Clone)]
 pub struct StatusRoutes {
     served: watch::Receiver<Served>,

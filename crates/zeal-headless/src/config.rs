@@ -58,7 +58,7 @@ struct File {
     node: Vec<Node>,
 }
 
-/// `[map]` (docs/MAP.md): `crawl` left out keeps launcher.json's; `geoip` is off unless set.
+/// `[map]` (docs/MAP.md).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Map {
@@ -67,7 +67,7 @@ struct Map {
     geoip: bool,
 }
 
-/// `[perf]`: a key left out takes the default, measuring on.
+/// `[perf]`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Perf {

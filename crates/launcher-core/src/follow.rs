@@ -1,9 +1,5 @@
-//! Follow mode (docs/HEADLESS.md, "Follow mode"; `zeal-headless` only, off by default): the
-//! newest stable releases of each kind it follows run as nodes, as consmon runs them. Every
-//! [`EVERY`] the pure [`plan`] reads each kind's window ([`crate::releases::window`]), the nodes
-//! and the [`Disk`], and [`apply`] carries it out through the registry, each change a VERSIONS
-//! alert. It changes only the nodes it made ([`NodeSpec::followed`]), and removes them with their
-//! data.
+//! Follow mode (docs/HEADLESS.md, "Follow mode"): every [`EVERY`] the pure [`plan`] compares the
+//! nodes it made ([`NodeSpec::followed`]) with each kind's window, and [`apply`] carries it out.
 
 use std::{
     collections::{BTreeMap, BTreeSet},

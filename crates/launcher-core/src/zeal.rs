@@ -216,20 +216,14 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         notes,
         headless,
     } = config;
-    let revive = headless
-        .as_ref()
-        .and_then(|h| h.revive.then(RevivePolicy::default));
-    let mode = match headless {
-        Some(_) => Mode::Headless,
-        None => Mode::Desktop,
+    let (mode, revive) = match &headless {
+        Some(h) => (Mode::Headless, h.revive.then(RevivePolicy::default)),
+        None => (Mode::Desktop, None),
     };
     // Before the settings are read: migrating a single-node launcher's
     // settings reads the P2P port from the first node's zebrad.toml. The
     // registry checks every node again.
     let recovered = runtime::recover_launcher_node(&paths);
-
-    // A node saved before Zeal gave each node its own peer cache starts from
-    // a copy of zebrad's shared one.
     let settings = SettingsStore::open_in(&paths, zebra_cache_dir.as_deref(), mode);
     // Logged about the node in those files, which the list names, so the
     // line reaches that node's log; logged even when the list is unreadable.
@@ -250,7 +244,6 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     config.revive = revive;
     config.keep_one = mode == Mode::Desktop;
     config.sizes = sizes.clone();
-    // Zebra's and Zakura's releases, which nodes run once downloaded and verified.
     #[cfg(target_os = "linux")]
     let releases = {
         let mut releases = ReleasesConfig::new(&paths);
@@ -276,34 +269,22 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let (perf_link, perf_ends) = crate::perf::link();
     config.perf = Some(perf_link);
     let registry = registry::spawn(config, settings.clone())?;
-    // From here on the launcher's own events show in the Logs tab too.
     if let Some(notes) = notes {
         logging::forward_notes(notes, registry.clone());
     }
-    // The registry's ResourceHub samples every node's process tree and Zeal's
-    // own in one pass; the MachineSampler samples the computer and the volumes
-    // of the nodes' data folders.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    // PeerWatch, the herds, the Alerts task and the Notifier count their restarts after a panic
-    // here.
     let restarts = Arc::<AtomicU64>::default();
     // Zeal's P2P bytes from its start: made here, so turning crawling off and on keeps them.
     let counters = Arc::new(P2pCounters::default());
-    // GeoIP, idle until the map asks for its download; each Running node's peers, asked once a
-    // minute through its own RPC and placed with GeoIP's table; and while Network crawling is
-    // on, the crawler, and Origins, which confirms its first sightings.
     let watch = settings.watch();
     let p2p = p2p::start(&paths, watch, &registry, counters.clone(), restarts.clone());
     let (geo, peers, (crawl, origins)) = p2p;
-    // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
-    // peer counts from PeerWatch and Zeal's P2P bytes.
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
         Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
     )
     .map_err(StartupError::Recorder)?;
-    // The newest releases as nodes, when headless's config follows a kind.
     #[cfg(target_os = "linux")]
     if !follow.kinds.is_empty() {
         let (watch, latest) = (releases.watch(), recorder.latest());
@@ -311,13 +292,11 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
             follow, &paths, &registry, &settings, watch, latest, forget_tx,
         );
     }
-    // Each network's herd compares its nodes' chains through their own RPC.
     let config = HerdConfig {
         restarts: restarts.clone(),
         ..HerdConfig::default()
     };
     let herd = crate::herd::spawn(&registry, config);
-    // The alerts and the status document, from what the others publish, with no node request.
     let (health, notifier) = watch::channel(NotifierHealth::default());
     let sources = alerts::Sources {
         #[cfg(target_os = "linux")]
@@ -331,14 +310,11 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     config.name = name.clone();
     let perf = Some((perf_ends, recorder.clone()));
     let (status, raised) = alerts::spawn(config, sources, forget_rx, perf);
-    // The status server, at the settings' address: by default 127.0.0.1:9900 in headless, and
-    // none on the desktop.
     if let Some(addr) = settings.current().status_addr
         && let Err(err) = http::spawn_status(addr, status.clone()).await
     {
         tracing::warn!(%addr, %err, "the status server could not listen; Zeal runs without it");
     }
-    // The webhook, its heartbeat and the daily digest, as the settings ask.
     let sources = notifier::Sources {
         status: status.clone(),
         latest: recorder.latest(),
