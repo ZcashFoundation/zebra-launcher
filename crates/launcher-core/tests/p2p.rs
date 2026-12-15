@@ -101,7 +101,7 @@ async fn connect(
     let (at, fake) = fake::spawn(script).await;
     let (counters, (events, mut heard)) = (P2pCounters::default(), mpsc::channel(256));
     let params = params(limits);
-    let run = conn::run(peer(at), mode, &params, &counters, &events);
+    let run = conn::run(peer(at), mode, &params, &counters, &events, None);
     let end = timeout(LIMIT, run)
         .await
         .expect("a connection ends within its limits");
@@ -308,7 +308,7 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
     let at = gone.local_addr().expect("a bound address");
     drop(gone);
     let (counters, (events, _)) = (P2pCounters::default(), mpsc::channel(1));
-    let end = conn::run(peer(at), LISTEN, &params(LIMITS), &counters, &events).await;
+    let end = conn::run(peer(at), LISTEN, &params(LIMITS), &counters, &events, None).await;
     assert_eq!(end.err(), Some(Close::Connect));
     assert_eq!(counters.dials.load(Relaxed), 1);
 }
@@ -375,6 +375,43 @@ async fn each_block_announcement_goes_out_with_its_connection() {
     );
     let at: Vec<_> = announced.iter().map(|&(.., at)| at).collect();
     assert!(start <= at[0] && at[0] <= at[1] && at[1] <= at[2]);
+}
+
+/// A probe that got in goes to the crawl, and stays open on the same connection as the listener
+/// connection the crawl makes it, timing the remote's announcements until its age; one the crawl
+/// does not keep closes with `Age`.
+#[tokio::test]
+async fn a_probe_that_got_in_listens_on_when_the_crawl_keeps_it() {
+    let inv = fake::msg("inv", &fake::inventory(&[(2, [1; 32])]));
+    for (kept, heard) in [(Some((9, ms(500))), vec![(9, [1; 32])]), (None, vec![])] {
+        let cues = vec![(ms(100), inv.clone())];
+        let (at, fake) = fake::spawn(Script { cues, ..sends([]) }).await;
+        let (counters, (events, mut announced)) = (P2pCounters::default(), mpsc::channel(256));
+        let (keep, mut handed): (conn::Keep, _) = mpsc::channel(1);
+        let crawl = async {
+            let (addr, probe, answer) = handed.recv().await.expect("the probe got in");
+            assert_eq!((addr, probe.start_height), (peer(at), fake::HEIGHT));
+            answer.send(kept).expect("the probe waits for its answer");
+        };
+        let params = params(LIMITS);
+        let probe = Mode::Probe { getaddr: false };
+        let run = conn::run(peer(at), probe, &params, &counters, &events, Some(&keep));
+        let (end, ()) = timeout(LIMIT, async { tokio::join!(run, crawl) })
+            .await
+            .expect("a connection ends within its limits");
+        assert_eq!(end.err(), Some(Close::Age));
+        let log = timeout(LIMIT, fake).await.expect("the fake ends");
+        let log = log.expect("the fake does not panic");
+        polite(&log);
+        assert_eq!(commands(&log), ["version", "verack"]);
+        let mut got = Vec::new();
+        while let Ok((id, hash, _)) = announced.try_recv() {
+            got.push((id, hash));
+        }
+        assert_eq!(got, heard, "kept: {kept:?}");
+        let [dials, open] = [&counters.dials, &counters.open].map(|n| n.load(Relaxed));
+        assert_eq!((dials, open), (1, 0), "one dial, closed");
+    }
 }
 
 #[tokio::test]
@@ -664,12 +701,18 @@ mod crawler {
         .await;
         let port = a.at.port();
         let b = fake::node(at(31, port), zebra).await;
-        // With 7 own nodes' peers, 9 nodes are reachable: the listener's target is 2.
+        // With 7 own nodes' peers, 9 nodes are reachable: the listener's target is 2. Each seed's
+        // probe gets in while the sample is short, so it stays open as a listener connection,
+        // with no second dial.
         let peers: Vec<SocketAddr> = (40..47).map(|x| at(x, port)).collect();
         let mut crawler = start(&[a.at, b.at], port, mainnet(fake::HEIGHT, &peers));
         crawler.view(|layer| layer.sample[0] == 2).await;
-        let listening = || [&a, &b].iter().all(|n| n.accepted() == 2 && n.open() == 1);
-        until("a listener connection to A and one to B", listening).await;
+        let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
+        until(
+            "the probes to A and B kept as listener connections",
+            listening,
+        )
+        .await;
         sleep(ms(200)).await;
 
         let inv = fake::msg("inv", &fake::inventory(&[(2, [9; 32])]));
@@ -1028,7 +1071,8 @@ mod crawler {
                 sleep(ms(100)).await;
             }
         };
-        let listened = || nodes[0].accepted() == 2 && nodes[0].open() == 1;
+        // Its probe stays open as the listener connection.
+        let listened = || nodes[0].accepted() == 1 && nodes[0].open() == 1;
         within(moving(&listened)).await;
         sleep(ms(200)).await;
         let block = |first: u8| {

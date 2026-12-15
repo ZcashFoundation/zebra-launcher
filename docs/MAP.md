@@ -123,11 +123,15 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 **The listener.** It keeps k = min(8, ⌈N/8⌉, E) connections for N reachable nodes and E eligible
 /16s. A node is eligible when it is current (within 1,000 blocks of the own tip), Zeal probed it
 itself, no own node is connected to it, its last contact ended over 150 s ago and it is not
-resting; the sample takes at most one node per /16, picked uniformly at random. Each connection
-lasts a random 60 to 110 minutes, and its IP then rests 6 h from the sample, as it does after a
-listener connection that failed or was turned away: the listener dials an IP at most once in 6 h,
-since a nearly full remote may let a probe in and then turn the next dial away. A connection to an
-IP that an own node connects to closes at once.
+resting; the sample takes at most one node per /16, picked uniformly at random. A probe that
+completes its handshake with a node that would be eligible but for those 150 s, while the sample
+is short of k, stays open as a listener connection instead (after its `addr` dump, if it asked
+for one): in Zeal's Mainnet evidence runs most nodes turned most dials away before their first
+byte, so a probe that got in holds a slot that a dial 150 s later would seldom find. Each connection lasts a random 60 to
+110 minutes, and its IP then rests 6 h from the sample, as it does after a listener connection
+that failed or was turned away: the listener dials an IP at most once in 6 h, since a nearly full
+remote may let a probe in and then turn the next dial away. A connection to an IP that an own
+node connects to closes at once.
 
 **First sightings.** For each block hash, the crawler keeps the time of its first announcement,
 the place and implementation of the node that made it, the lead over the next connection that
@@ -188,9 +192,11 @@ and their highest tip as its start height.
 - **Probe.** When a `getaddr` is due, Zeal sends one and waits for a real dump, 10 s at most from
   the send, so a probe lasts 16 s at most: more than one entry, or one that is not the node
   itself, answering meanwhile as the listener does.
-  Then, or right after the handshake when no `getaddr` is due, it closes. A node that closes or
-  resets the connection during that wait still completed its handshake, so the probe keeps it with
-  no dump.
+  Then, or right after the handshake when no `getaddr` is due, it closes, unless the listener keeps
+  it ([The listener](#network-crawling)), from then on as a listener connection with the listener's
+  limits. A node that closes or resets the connection during that wait still completed its
+  handshake, so the probe keeps it with no dump; a probe whose wait ended without a whole dump is
+  never kept.
 - **Listener.** The connection stays open and Zeal answers:
 
   | The remote sends | Zeal answers |

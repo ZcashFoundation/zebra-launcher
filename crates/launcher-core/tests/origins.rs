@@ -209,7 +209,8 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
     let crawler = p2p::spawn(inputs, config);
     let origins = origins::spawn(&registry, on, crawler.heard);
 
-    let listening = || [&a, &b].iter().all(|n| n.accepted() == 2 && n.open() == 1);
+    // Each seed's probe gets in while the sample is short, and stays open as a listener connection.
+    let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
     let wait = async {
         while !listening() {
             ahead.fetch_add(10_000, Relaxed);
@@ -218,7 +219,7 @@ async fn announced_blocks_become_origins_with_their_place_tag_and_template() {
     };
     timeout(LIMIT, wait)
         .await
-        .expect("a listener connection to A and one to B");
+        .expect("the probes to A and B kept as listener connections");
     sleep(ms(200)).await;
 
     // A, a Zakura, announces each block first, and B 300 ms later; 0xc0 is no block's.

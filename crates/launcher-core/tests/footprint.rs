@@ -509,14 +509,14 @@ async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
     assert_eq!(counters.dials.load(Ordering::Relaxed), 0);
     assert_eq!(getblocks(&before), [0, 0]);
 
-    // On: A and B are probed, then listened to.
+    // On: A and B are probed, and each probe stays open as a listener connection.
     crawling.send_replace(true);
     let on_at = Instant::now();
-    let listening = || [&a, &b].iter().all(|n| n.accepted() == 2 && n.open() == 1);
+    let listening = || [&a, &b].iter().all(|n| n.accepted() == 1 && n.open() == 1);
     while !listening() {
         assert!(
             on_at.elapsed() < CALL_LIMIT,
-            "a listener connection to A and to B"
+            "the probes to A and B kept as listener connections"
         );
         ahead.fetch_add(10_000, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(100)).await;

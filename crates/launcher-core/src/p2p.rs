@@ -249,8 +249,9 @@ fn run(io: P2pInputs, out: Out, stop: oneshot::Receiver<()>, _alive: oneshot::Se
 
 /// The crawl until `stop`. Each tick it follows the own nodes, counts the daily budget, closes the
 /// listener connections due, asks the seeders, starts the next connection and sends the first
-/// sightings due; it feeds back each connection's end and each announcement as they come, and
-/// publishes the view, placing new entries, every 10 s and when the GeoIP table changes.
+/// sightings due; it feeds back each connection's end, each probe that got in (which it may keep
+/// as a listener connection) and each announcement as they come, and publishes the view, placing
+/// new entries, every 10 s and when the GeoIP table changes.
 async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot::Receiver<()>) {
     let start = (crate::tick::unix_ms(SystemTime::now()), Instant::now());
     let clock = || clocks(start, config.ahead.load(Relaxed));
@@ -258,6 +259,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
     (crawl.loopback, crawl.port) = (config.allow_loopback, config.port);
     let (events_tx, mut events) = mpsc::channel::<(u64, [u8; 32], Instant)>(256);
     let (seeds_tx, mut seeds) = mpsc::channel::<Vec<SocketAddr>>(1);
+    let (keep_tx, mut keep): (conn::Keep, _) = mpsc::channel(4);
     let mut tasks = JoinSet::new();
     let mut dials = HashMap::<_, (Dial, task::AbortHandle)>::new();
     let mut tick = tokio::time::interval(config.tick);
@@ -274,6 +276,23 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
             Some(found) = seeds.recv() => {
                 let ([now, wall], found) = (clock(), found.into_iter());
                 crawl.add(found.map(|at| (wall, PeerAddr::new(at.ip(), at.port()))), true, now);
+            }
+            Some((addr, probe, answer)) = keep.recv() => {
+                let now = clock()[0];
+                crawl.done(addr, Ok(probe), now);
+                // The probe's task now ends as the listener connection it becomes, or unread.
+                let probing = |dial: &Dial| matches!(dial, Dial::Probe { addr: at, .. } if *at == addr);
+                let task = dials.iter().find_map(|(task, (dial, _))| probing(dial).then_some(*task));
+                let Some(task) = task else { continue };
+                match crawl.adopt(addr, now) {
+                    Some((id, until)) => {
+                        let age = Duration::from_millis(until.saturating_sub(now));
+                        let _ = answer.send(Some((id, age)));
+                        let kept = Dial::Listen { id, addr, until };
+                        dials.entry(task).and_modify(|(dial, _)| *dial = kept);
+                    }
+                    None => _ = dials.remove(&task),
+                }
             }
             Some(joined) = tasks.join_next_with_id() => {
                 // A task that panicked met a frame that broke the parser.
@@ -322,8 +341,9 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                             }
                         };
                         let (counters, events) = (Arc::clone(&io.counters), events_tx.clone());
+                        let keep = keep_tx.clone();
                         let task = tasks.spawn(async move {
-                            conn::run(addr, mode, &params, &counters, &events).await
+                            conn::run(addr, mode, &params, &counters, &events, Some(&keep)).await
                         });
                         dials.insert(task.id(), (dial, task));
                     }
