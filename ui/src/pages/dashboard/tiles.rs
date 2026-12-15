@@ -94,7 +94,8 @@ pub fn freshness(
 }
 
 /// A blocks-per-minute figure: whole with separators from 10 up, one decimal below (the
-/// chain's own pace at the tip is under one block a minute).
+/// chain's own pace at the tip is under one block a minute). The Blocks per minute tile, the
+/// sync hero and the verdict's sync line all show it, so a slow pace never reads "0".
 pub fn rate_text(rate: f64) -> String {
     let rate = rate.max(0.0);
     if rate >= 9.95 {

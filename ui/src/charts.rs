@@ -19,6 +19,7 @@ use launcher_types::Phase;
 
 use crate::{
     format::{bytes, cores, cores_number, mem_bytes, rough_duration, thousands},
+    pages::dashboard::tiles::rate_text,
     stats_history::Sample,
 };
 
@@ -692,10 +693,7 @@ pub fn sync_summary(
             None if note.is_some() => {}
             None => parts.push("estimating…".to_owned()),
             Some(rate) => {
-                parts.push(format!(
-                    "{} blocks/min",
-                    thousands(rate.round().max(0.0) as u64)
-                ));
+                parts.push(format!("{} blocks/min", rate_text(rate)));
                 parts.push(match eta {
                     Some(eta) => eta_text(eta),
                     None => "not catching up".to_owned(),
@@ -1275,10 +1273,22 @@ mod tests {
             known.line,
             "2,950,120 of 3,120,000 blocks · 1,240 blocks/min · about 2 h left · zebrad is stopped"
         );
+        // A pace under 10 a minute keeps its decimal, as the Blocks per minute tile does: a
+        // node that verifies 6 blocks in 15 min is slow, not stuck at "0 blocks/min".
+        let slow = sync_summary(
+            Some(&sample(0, 3_118_000, 8)),
+            Some(0.4),
+            Some(Duration::from_secs(300_000)),
+            None,
+        );
+        assert_eq!(
+            slow.line,
+            "3,118,000 of 3,120,000 blocks · 0.4 blocks/min · about 3 days left"
+        );
         let stuck = sync_summary(Some(&syncing), Some(0.0), None, None);
         assert_eq!(
             stuck.line,
-            "2,950,120 of 3,120,000 blocks · 0 blocks/min · not catching up"
+            "2,950,120 of 3,120,000 blocks · 0.0 blocks/min · not catching up"
         );
 
         let tip = sync_summary(

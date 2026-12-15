@@ -28,6 +28,7 @@ use crate::{
     },
     insights::{Insights, ProblemLevel, Run, SyncSnapshot, SyncStage, order_problems, pick_filter},
     metrics_history::MetricsHistory,
+    pages::dashboard::tiles::rate_text,
     stats_history::{Field, HERO_RATE_WINDOW, Sample, StatsHistory},
 };
 
@@ -539,10 +540,7 @@ impl<'a> Facts<'a> {
             None if self.status().phase == Phase::Running => parts.push("estimating…".to_owned()),
             None => {}
             Some(rate) => {
-                parts.push(format!(
-                    "{} blocks/min",
-                    thousands(rate.round().max(0.0) as u64)
-                ));
+                parts.push(format!("{} blocks/min", rate_text(rate)));
                 parts.push(
                     history
                         .eta_to_tip_from(Some(HERO_RATE_WINDOW), started, now)
@@ -2921,6 +2919,36 @@ mod tests {
         assert_eq!(verdict.headline, "Syncing slowly");
         assert_eq!(verdict.reason, "94.5 % · 96 blocks/min · about 29 h left");
         assert!(verdict.actions.is_empty());
+    }
+
+    #[test]
+    fn rule_13_slow_sync_under_a_block_a_minute() {
+        // 2,000 blocks behind, 6 blocks verified in the 15 min window, the last one just now:
+        // 0.4 a minute, not the stuck wording "0 blocks/min" beside a finite ETA.
+        let mut scene = Scene::syncing(900);
+        let mut history = StatsHistory::default();
+        for secs in (0..=900).step_by(5) {
+            history.push(&stats(secs, 3_118_000 + secs / 150, 12));
+        }
+        scene.stats = history.latest().map(|s| stats(900, s.height, s.peers));
+        scene.history = history;
+        scene.insights = insights(&[
+            tracing_started(0, 1),
+            progress(
+                1,
+                890,
+                "initial sync is very slow, or estimated tip is wrong. Hint: check your network connection sync_percent=99.9% current_height=Height(3118006)",
+            ),
+        ]);
+        let verdict = scene.verdict();
+        assert_eq!(
+            (verdict.rule, verdict.headline.as_str()),
+            (13, "Syncing slowly")
+        );
+        assert_eq!(
+            verdict.reason,
+            "99.9 % · 0.4 blocks/min · about 3 days left"
+        );
     }
 
     #[test]
