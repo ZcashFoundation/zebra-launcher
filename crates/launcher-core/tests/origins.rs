@@ -1,6 +1,6 @@
 //! Block origins end to end, on Linux, where every 127.x.y.z is loopback: two fake nodes
 //! (`support/p2p.rs`) announce three blocks to the crawler's listener; the crawler's sightings
-//! go to Origins, which asks a Running fake-zebrad's `getblock <hash> 2` for each (a benign
+//! go to Origins, which asks a synced Running fake-zebrad's `getblock <hash> 2` for each (a benign
 //! coinbase, a hostile one, and an answer over 1 MiB) and keeps each block with its place, tag
 //! and template mark. The answer, serialized, holds no IP literal.
 
@@ -90,7 +90,7 @@ fn ip_literals(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// A Running fake-zebrad on Mainnet; it stops when the registry goes.
+/// A Running fake-zebrad on Mainnet, at the tip; it stops when the registry goes.
 async fn node(dir: &tempfile::TempDir) -> registry::RegistryHandle {
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("the launcher's folders");
@@ -111,7 +111,10 @@ async fn node(dir: &tempfile::TempDir) -> registry::RegistryHandle {
         .expect("first run done");
     let mut config = RegistryConfig::new(paths, fake_zebrad());
     config.customize = Some(Arc::new(|_, supervisor| {
-        supervisor.command.env = vec![("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into())];
+        supervisor.command.env = vec![
+            ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into()),
+            ("FAKE_ZEBRAD_SYNCED".into(), "1".into()),
+        ];
         supervisor.stop_grace = Duration::from_secs(3);
     }));
     config.monitor_cadence = Cadence::uniform(ms(200));

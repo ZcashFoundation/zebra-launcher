@@ -93,6 +93,8 @@
 //! `getblockchaininfo`: that gives height 0, the genesis hash and an
 //! estimated height of 0, and `getdeprecationinfo` dates the end of support
 //! from the highest checkpoint (see [`end_of_service`]).
+//! `FAKE_ZEBRAD_SYNCED=1` makes it a synced node: `getblockchaininfo` estimates the tip at its
+//! own height, with a progress of 1.0, where by default it is still syncing (83.33 %).
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
@@ -1241,6 +1243,13 @@ async fn handle_rpc(body: &[u8]) -> Value {
             }
             let result = match canned(method) {
                 info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
+                mut info
+                    if method == "getblockchaininfo" && env_u64("FAKE_ZEBRAD_SYNCED", 0) > 0 =>
+                {
+                    info["estimatedheight"] = json!(chain::TIP);
+                    info["verificationprogress"] = json!(1.0);
+                    info
+                }
                 result => result,
             };
             json!({ "jsonrpc": "2.0", "id": id, "result": result })

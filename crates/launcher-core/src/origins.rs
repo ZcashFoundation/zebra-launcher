@@ -5,7 +5,7 @@
 
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration, time::SystemTime};
 
-use launcher_types::{Network, NodeKind, map::Origin, map::Origins};
+use launcher_types::{Network, NodeKind, at_tip, map::Origin, map::Origins};
 use tokio::{sync::mpsc, sync::watch, time::Instant};
 
 use crate::{herd::MemberInput, herd::members_of, rpc::Block, rpc::RpcClient, rpc::RpcError};
@@ -166,20 +166,26 @@ async fn run(
     }
 }
 
-/// The clients of `network`'s Running nodes, each with its height.
-fn ours(members: &[MemberInput], network: Network) -> Vec<(u64, RpcClient)> {
+/// The clients of `network`'s Running nodes, each with its height and whether it is at the tip.
+fn ours(members: &[MemberInput], network: Network) -> Vec<(u64, bool, RpcClient)> {
     let ours = |m: &&MemberInput| m.runs() && m.network() == network;
-    let node = |m: &MemberInput| Some((m.stats.borrow().as_ref()?.height, m.rpc.borrow().clone()?));
+    let node = |m: &MemberInput| {
+        let (stats, rpc) = (m.stats.borrow(), m.rpc.borrow().clone()?);
+        let s = stats.as_ref()?;
+        let tip = at_tip(s.height, s.estimated_height, s.verification_progress);
+        Some((s.height, tip, rpc))
+    };
     members.iter().filter(ours).filter_map(node).collect()
 }
 
-/// The node `byte` picks, modulo their count, among `nodes` within 2 blocks of the highest.
-fn pick<C>(nodes: Vec<(u64, C)>, byte: u8) -> Option<C> {
-    let top = nodes.iter().map(|(height, _)| *height).max()?;
-    let synced = |(height, _): &(u64, C)| height.saturating_add(2) >= top;
-    let mut synced: Vec<_> = nodes.into_iter().filter(synced).collect();
-    // The highest node is synced, so there is one at least.
-    Some(synced.swap_remove(usize::from(byte) % synced.len()).1)
+/// The node `byte` picks, modulo their count, among `nodes` at the tip within 2 blocks of the
+/// highest of them; none while all still sync, since a syncing node has no new block yet.
+fn pick<C>(nodes: Vec<(u64, bool, C)>, byte: u8) -> Option<C> {
+    let mut synced: Vec<_> = nodes.into_iter().filter(|(_, tip, _)| *tip).collect();
+    let top = synced.iter().map(|(height, ..)| *height).max()?;
+    synced.retain(|(height, ..)| height.saturating_add(2) >= top);
+    // The highest node stays, so there is one at least.
+    Some(synced.swap_remove(usize::from(byte) % synced.len()).2)
 }
 
 /// A block's height, pool tag and template mark (🦓 Zebra, 🌸 Zakura), from the text of its
@@ -500,9 +506,17 @@ mod tests {
 
     #[test]
     fn the_synced_node_the_hash_picks() {
-        let nodes = || vec![(100, 'a'), (98, 'b'), (99, 'c'), (101, 'd')];
+        let nodes = || {
+            let tip = [(100, 'a'), (98, 'b'), (99, 'c'), (101, 'd')].map(|(h, n)| (h, true, n));
+            [&tip[..], &[(103, false, 'e')]].concat()
+        };
         let picked: Vec<char> = (0..4).filter_map(|byte| pick(nodes(), byte)).collect();
-        assert_eq!(picked, ['a', 'c', 'd', 'a'], "b is 3 blocks behind");
-        assert_eq!(pick(Vec::<(u64, char)>::new(), 0), None);
+        assert_eq!(
+            picked,
+            ['a', 'c', 'd', 'a'],
+            "b is 3 blocks behind, and e still syncs"
+        );
+        assert_eq!(pick(vec![(100, false, 'a'), (99, false, 'b')], 0), None);
+        assert_eq!(pick(Vec::<(u64, bool, char)>::new(), 0), None);
     }
 }

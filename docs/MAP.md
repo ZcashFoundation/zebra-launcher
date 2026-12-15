@@ -203,8 +203,11 @@ sighting holds no IP: only the place and the implementation of the node that ann
 the time, the lead and how many of the open listener connections announced it. Origins asks for
 one block at a time:
 
-- **Which node.** One of the network's Running own nodes within 2 blocks of the highest; the
-  first byte of the block's hash, modulo their count, picks it, which spreads the calls.
+- **Which node.** One of the network's Running own nodes at the tip (as the herd judges it:
+  within a block of the node's own estimate, or 99.99 % verified) and within 2 blocks of the
+  highest of them; the first byte of the block's hash, modulo their count, picks it, which
+  spreads the calls. While every own node there still syncs, none has the new block, so the
+  sighting is skipped with no call.
 - **The call.** `getblock <hash> 2`, under the 1 MiB cap of every call but the address book's.
   Zeal keeps the height, the confirmations and the first transaction, and skips the others
   unread. An answer for another hash, or with a height that is not a u32, is refused.
