@@ -94,6 +94,9 @@
 //! `getblockchaininfo`: that gives height 0, the genesis hash and an
 //! estimated height of 0, and `getdeprecationinfo` dates the end of support
 //! from the highest checkpoint (see [`end_of_service`]).
+//! `FAKE_ZEBRAD_ESTIMATED_HEIGHT=N` makes `getblockchaininfo`'s estimated
+//! height `N` (default 2,510,000, 10,000 blocks above the tip) and its
+//! verification progress the tip's share of it, as zebrad computes it.
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
@@ -1423,6 +1426,13 @@ fn without_a_tip(mut info: Value) -> Value {
     info
 }
 
+/// `getblockchaininfo`'s estimated height: `FAKE_ZEBRAD_ESTIMATED_HEIGHT`, or 10,000 blocks above
+/// the tip ([`chain::TIP`]), about 9 days at 75 s: a node catching up, close enough for the
+/// monitor to date its end of support by its lag.
+fn estimated_height() -> u64 {
+    env_u64("FAKE_ZEBRAD_ESTIMATED_HEIGHT", 2_510_000)
+}
+
 /// zebrad-shaped responses, trimmed to a plausible subset of fields.
 fn canned(method: &str) -> Value {
     match method {
@@ -1431,13 +1441,13 @@ fn canned(method: &str) -> Value {
             "blocks": chain::TIP,
             "headers": 2_500_001,
             "difficulty": 123_456_789.5,
-            "verificationprogress": 0.8333,
+            "verificationprogress": chain::TIP as f64 / estimated_height() as f64,
             "chainwork": 0,
             "pruned": false,
             "size_on_disk": 321_000_000_000_u64,
             "commitments": 0,
             "bestblockhash": "0000000001c2a8f4b4a2a1e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3",
-            "estimatedheight": 3_000_000,
+            "estimatedheight": estimated_height(),
             "chainSupply": {
                 "chainValue": 15_937_500.0,
                 "chainValueZat": 1_593_750_000_000_000_u64,
