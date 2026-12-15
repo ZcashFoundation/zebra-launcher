@@ -22,6 +22,7 @@ use crate::{
     },
     firstrun::SizeCache,
     herd::{HerdConfig, HerdHandle},
+    http,
     logging::{self, RoutedNote},
     paths::Paths,
     peers::{self, PeerWatchHandle},
@@ -141,6 +142,12 @@ pub async fn start(
     let config = AlertsConfig::new(paths.clone(), Mode::Desktop, restarts.clone());
     let name = config.name.clone();
     let (status, raised) = alerts::spawn(config, sources, forget_rx);
+    // The status server, on the desktop only when the settings give it an address.
+    if let Some(addr) = settings.current().status_addr
+        && let Err(err) = http::spawn_status(addr, status.clone()).await
+    {
+        tracing::warn!(%addr, %err, "the status server could not listen; Zeal runs without it");
+    }
     // The webhook, its heartbeat and the daily digest, as the settings ask.
     let sources = notifier::Sources {
         status: status.clone(),

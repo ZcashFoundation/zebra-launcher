@@ -46,6 +46,13 @@ What the launcher protects:
   desktop's own settings return them. They must be `http://` or `https://` and at most 2 KiB;
   no redirect is followed, and an answer's body is never read. Alerts' texts are built from
   typed values only, and no peer address enters them ([ALERTS.md](ALERTS.md#webhook)).
+- **The status server.** It serves the status document over plain HTTP with no
+  authentication ([ALERTS.md](ALERTS.md#status-server)): on `127.0.0.1:9900` in
+  `zeal-headless`, and on the desktop only at an address its settings give. An address beyond
+  loopback is never a default: one set explicitly is served, with a warning in Zeal's log. It
+  answers only `GET` of the document, which holds counts, never a peer address, a URL or a
+  token ([ALERTS.md](ALERTS.md#status-document)), and of `/healthz`. Each connection is bounded
+  (16 at once, an 8 KiB head within 5 s, 30 s in all), and no client address is logged.
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

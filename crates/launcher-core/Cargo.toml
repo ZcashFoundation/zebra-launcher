@@ -33,6 +33,10 @@ tracing = { workspace = true }
 # HTTPS: release downloads (Linux only) and the alerts' webhook and heartbeat (src/alerts/notifier.rs).
 reqwest-tls = { workspace = true }
 rustls = { workspace = true }
+# The status server (src/http.rs).
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
 # The notes layer (src/logging.rs), and span lookups in tests that a node's actors log in its span.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 

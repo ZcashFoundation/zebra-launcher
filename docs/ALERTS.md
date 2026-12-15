@@ -7,8 +7,9 @@ This page says when each is raised and what it says. The rules are
 
 The Alerts task ([below](#the-alerts-task)) runs the rules every 30 s, keeps their state and
 every alert on disk, and publishes the status document (`crates/launcher-core/src/alerts/status.rs`).
-The Notifier sends them to a webhook, with a heartbeat and a daily digest ([below](#webhook));
-showing them on the desktop comes later in M5.
+The Notifier sends them to a webhook, with a heartbeat and a daily digest ([below](#webhook)),
+and the [status server](#status-server) serves the document over HTTP; showing them on the
+desktop comes later in M5.
 
 ## An alert
 
@@ -204,7 +205,8 @@ digest before. The digest goes only to the webhook.
 ## Status document
 
 One JSON document (`launcher_types::status::StatusDoc`) says how Zeal and its nodes are doing:
-`GET /status` in headless serves it, and the desktop's overview and the daily digest read it.
+the [status server](#status-server) serves it, and the desktop's overview and the daily digest
+read it.
 It is built from the same view as the rules, with no I/O, so the website can serve it too.
 Times are Unix seconds; a value not known is `null`.
 
@@ -241,3 +243,30 @@ the `version` its RPC reports, its `network`, and:
 The document holds counts only. No peer address, user agent or address book enters it, nor the
 alerts' `detail`, an exit's detail, a node's warning or its addresses; the webhook's URL is there
 only as `url_hash`, the first 8 hex digits of its sha256.
+
+## Status server
+
+The status server (`crates/launcher-core/src/http.rs`) serves the status document over HTTP/1.1,
+on hyper. `zeal-headless` serves it at `127.0.0.1:9900` unless its config gives another
+`status_addr`. The desktop serves it only when `launcher.json`'s `status_addr` gives an address,
+read as Zeal starts; one it cannot bind is logged as a warning, and Zeal runs without it.
+
+| Request | Answer |
+|---|---|
+| `GET /`, `GET /status` | 200, the newest document as `application/json`. Each document is turned into JSON once, when the Alerts task publishes it, and requests are answered those bytes |
+| `GET /healthz` | 200 `ok` while the document is under 90 s old, else 503 `stale`: the Alerts task stopped ticking |
+| Another path | 404 |
+| Another method | 405, with `Allow: GET` |
+
+- **Connections.** At most 16 at once: the 17th waits in the system's queue until one closes.
+  HTTP/1.1 only, no h2c.
+- **Heads.** A request head of at most 8 KiB (431 past it) that arrives within 5 s; a kept-alive
+  connection that sends no new request closes after 5 s too.
+- **Lifetime.** A connection is closed 30 s after it was accepted, so a client too slow to take
+  its answer frees its slot.
+- **No authentication.** The address is the only gate. It is loopback unless set otherwise, and
+  an address beyond this computer is served with a warning in Zeal's log: whoever reaches it
+  reads the document. No client address is logged ([SECURITY.md](SECURITY.md#threat-model-summary)).
+
+The listener's bounds are in `http::serve`, which takes any router: the website's listener
+(M8) is to serve its own routes through it.

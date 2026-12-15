@@ -666,6 +666,9 @@ pub struct Settings {
     pub theme: Theme,
     /// The webhook, the heartbeat and the digest (docs/ALERTS.md, "Webhook").
     pub alerts: alerts::AlertSettings,
+    /// Where the desktop serves the status document over HTTP (docs/ALERTS.md, "Status
+    /// server"), read as Zeal starts. `None`, the default, serves nothing.
+    pub status_addr: Option<SocketAddr>,
 }
 
 impl Settings {
@@ -695,6 +698,7 @@ impl Default for Settings {
             first_run_done: false,
             theme: Theme::System,
             alerts: alerts::AlertSettings::default(),
+            status_addr: None,
         }
     }
 }
