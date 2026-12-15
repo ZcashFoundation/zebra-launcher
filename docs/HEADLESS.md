@@ -92,7 +92,7 @@ prune = true                         # Zakura only
 `ZEAL_WEBHOOK_URL` and `ZEAL_HEARTBEAT_URL`, when set and not empty, override the file's URLs
 and `launcher.json`'s while Zeal runs. They are never saved: unset one and restart, and its URL
 is gone. The URLs are secrets: neither `check` nor the log names them (`check` shows the first 8 hex
-digits of their sha256). Every `ZEAL_*` variable is removed from the nodes' environment.
+digits of their sha256), and a mistake in the file is shown by its line and column, not its text. Every `ZEAL_*` variable is removed from the nodes' environment.
 
 ### The file and launcher.json
 

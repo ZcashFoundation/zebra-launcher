@@ -123,8 +123,42 @@ pub fn load(path: &Path) -> Result<Config, String> {
     if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_BYTES {
         return Err(at(format!("larger than {MAX_BYTES} bytes")));
     }
-    let file: File = toml::from_str(&text).map_err(|err| at(err.to_string()))?;
+    let file: File = toml::from_str(&text).map_err(|err| at(toml_error(&text, &err)))?;
     check(path, file).map_err(at)
+}
+
+/// `err` with its line and column, but not toml's excerpt of that line, which may hold a URL:
+/// `line 5, column 1: unknown field ...`. A URL in the message itself, such as a string given
+/// where a boolean goes, shows as `<url>`.
+fn toml_error(text: &str, err: &toml::de::Error) -> String {
+    let message = hide_urls(err.message().trim_end());
+    let Some(span) = err.span() else {
+        return message;
+    };
+    let before = &text.as_bytes()[..span.start.min(text.len())];
+    let line = before.iter().filter(|&&byte| byte == b'\n').count();
+    let start = before
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let column = String::from_utf8_lossy(&before[start..]).chars().count();
+    let (line, column) = (line.saturating_add(1), column.saturating_add(1));
+    format!("line {line}, column {column}: {message}")
+}
+
+/// `text` with each `scheme://...` up to a space or a quote replaced by `<url>`.
+fn hide_urls(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find("://") {
+        let scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+        out.push_str(rest[..at].trim_end_matches(scheme));
+        out.push_str("<url>");
+        let tail = &rest[at + 3..];
+        let end = |c: char| c.is_whitespace() || "\"'`".contains(c);
+        rest = &tail[tail.find(end).unwrap_or(tail.len())..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A variable of the environment that is set and not empty.

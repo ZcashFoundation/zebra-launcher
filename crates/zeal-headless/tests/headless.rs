@@ -232,6 +232,33 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
 }
 
 #[test]
+fn a_config_error_names_the_line_but_never_a_url() {
+    let setup = Setup::new(0, "");
+    // The [alerts] table is on line 4, after data_dir, name and status_addr.
+    for (alerts, said) in [
+        (
+            "webhook = \"http://127.0.0.1:9/secret\"",
+            "line 5, column 1: unknown field `webhook`",
+        ),
+        (
+            "heartbeat_url = \"http://127.0.0.1:9/secret",
+            "line 5, column",
+        ),
+        (
+            "digest = \"http://127.0.0.1:9/secret\"",
+            "line 5, column 10: invalid type: string \"<url>\", expected a boolean",
+        ),
+    ] {
+        setup.write(&format!("[alerts]\n{alerts}\n"));
+        let refused = setup.check();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{alerts}: {stderr}");
+        assert!(stderr.contains(said), "{alerts}: {stderr}");
+        assert!(!stderr.contains("secret"), "{alerts}: {stderr}");
+    }
+}
+
+#[test]
 fn runs_two_nodes_under_systemd_and_stops_them_on_sigterm() {
     let setup = Setup::new(2, "");
     let (mut child, notify) = setup.run("ok");
