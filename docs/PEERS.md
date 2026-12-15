@@ -166,9 +166,9 @@ have cookie authentication, a managed key that config edits cannot turn off.
 
 These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `getnodeaddresses`.
 
-- **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends,
-  and on the desktop its latest book, which also goes 10 minutes after a book view last asked
-  (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
+- **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends
+  or three polls in a row fail, and on the desktop its latest book, which also goes 10 minutes
+  after a book view last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
   Network crawling, PeerWatch also hands the crawler, in memory, each network's own nodes: their
   highest protocol version and tip, the IPs their lists hold, and their outbound peers
   ([MAP.md](MAP.md#network-crawling)); their `Debug` prints counts only.

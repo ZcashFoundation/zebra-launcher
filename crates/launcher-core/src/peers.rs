@@ -684,12 +684,12 @@ impl RunPeers {
     }
 
     /// Takes a poll that failed with `kind`: after [`STALE_AFTER`] in a row the counts are stale,
-    /// and the list is dropped without counting departures.
+    /// and the list is dropped, with its places, without counting departures.
     fn failed(&mut self, kind: RpcProblemKind) {
         self.failures = self.failures.saturating_add(1);
         self.problem = Some(kind);
         if self.failures >= STALE_AFTER {
-            self.list = None;
+            (self.list, self.places[0].pairs) = (None, Vec::new());
         }
     }
 
@@ -743,12 +743,13 @@ impl RunPeers {
         }
     }
 
-    /// Drops the book, and a failure that came before, once no view asked for it during
-    /// [`BOOK_KEEP`].
+    /// Drops the book, its places, and a failure that came before, once no view asked for it
+    /// during [`BOOK_KEEP`].
     fn keep_book(&mut self, now: Instant) {
         let kept = |asked| now.saturating_duration_since(asked) < BOOK_KEEP;
         if !self.book_asked.is_some_and(kept) {
             (self.book, self.book_asked, self.book_problem) = (None, None, None);
+            self.places[1].pairs = Vec::new();
         }
     }
 
@@ -1395,13 +1396,16 @@ mod tests {
         let sample = run.sample().expect("a good list came");
         assert_eq!((sample.inbound, sample.outbound), (1, 2));
 
-        // Two failures keep the list; the third drops it and answers the failure instead, and
-        // the next list counts nothing and clears it.
+        // Two failures keep the list; the third drops it, with its places, and answers the
+        // failure instead, and the next list counts nothing and clears it.
+        run.places[0].pairs = vec![1, 2, 3];
         run.failed(RpcProblemKind::Timeout);
         run.failed(RpcProblemKind::Rpc(-32601));
         assert!(matches!(run.list(), Ok(Some(_))));
+        assert_eq!(run.places[0].pairs.len(), 3);
         run.failed(RpcProblemKind::TooLarge);
         assert_eq!(run.list(), Err(RpcProblemKind::TooLarge));
+        assert!(run.places[0].pairs.is_empty());
         assert_eq!(counts(&run), ([1, 1, 1, 0], true));
         run.good(list(&[(5, true)]), at);
         assert_eq!((counts(&run), run.problem), (([1, 1, 1, 0], false), None));
@@ -1506,13 +1510,16 @@ mod tests {
 
         let entry = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "failed"});
         run.took_book(book_answer(&[entry]), 0);
+        run.places[1].pairs = vec![1];
         run.took_book(Err(RpcProblemKind::Timeout), 0);
         let asked = start + BOOK_EVERY / 2;
         run.keep_book(asked + BOOK_KEEP - Duration::from_secs(1));
         assert!(run.book.is_some(), "asked within BOOK_KEEP");
-        // The failure goes with the book, so a view that comes back waits for a new fetch
-        // without an old warning.
+        assert_eq!(run.places[1].pairs, [1]);
+        // The failure and the places go with the book, so a view that comes back waits for a
+        // new fetch without an old warning, and no place of the old book stays in memory.
         run.keep_book(asked + BOOK_KEEP);
         assert!(run.book.is_none() && run.book_asked.is_none() && run.book_problem.is_none());
+        assert!(run.places[1].pairs.is_empty());
     }
 }
