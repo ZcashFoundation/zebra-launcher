@@ -55,10 +55,13 @@ fn main() -> ExitCode {
         }
     };
     match cmd {
-        "check" => {
-            println!("{}", config.plan());
-            ExitCode::SUCCESS
-        }
+        "check" => match headless::check(&config) {
+            Ok(saved) => {
+                println!("{}\n{saved}", config.plan());
+                ExitCode::SUCCESS
+            }
+            Err(code) => ExitCode::from(code),
+        },
         "notify-test" => ExitCode::from(headless::notify_test(&config)),
         _ => ExitCode::from(headless::run(config)),
     }
@@ -66,7 +69,11 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 mod headless {
-    use std::{path::PathBuf, sync::Arc, time::Duration};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
 
     use launcher_core::{
         alerts::notifier,
@@ -111,6 +118,33 @@ mod headless {
             })
             .or_else(|| (!system.exists()).then(user).flatten())
             .unwrap_or(system)
+    }
+
+    /// Zeal's directories in the data folder: `launcher.json` and `zeal.lock` go straight in it.
+    fn paths(data: &Path) -> Paths {
+        Paths::new(data, data, data.join("logs"))
+    }
+
+    /// `check`'s test of `launcher.json`: the config applied to it as a start applies it, saving
+    /// nothing. The plan's last line, or the exit code once the mistake is printed. A file this
+    /// user cannot read is only noted: the service's user may.
+    pub fn check(config: &Config) -> Result<String, u8> {
+        let edit = |settings: &mut Settings, nodes: &mut Vec<_>| config.reconcile(settings, nodes);
+        let (code, err) = match zeal::check_headless(&paths(&config.data_dir), edit) {
+            Ok(()) => return Ok("launcher.json takes the config".into()),
+            Err(StartupError::Settings(SettingsError::Io(err))) => {
+                return Ok(format!(
+                    "launcher.json not read ({err}): a start may refuse it"
+                ));
+            }
+            Err(StartupError::Settings(err @ SettingsError::Newer { .. })) => {
+                (FAILED, err.to_string())
+            }
+            Err(StartupError::Settings(err)) => (INVALID, err.to_string()),
+            Err(err) => (INVALID, err.to_string()),
+        };
+        eprintln!("zeal-headless: {err}");
+        Err(code)
     }
 
     /// Logs to stderr, filtered by `$ZEAL_LOG` (`info` by default), and each event about a node
@@ -191,8 +225,7 @@ mod headless {
             tracing::error!(dir = %data.display(), %err, "could not create the data folder");
             return FAILED;
         }
-        // `launcher.json` and `zeal.lock` go straight in the data folder.
-        let paths = Paths::new(&data, &data, data.join("logs"));
+        let paths = paths(&data);
         let _lock = match instance::claim(&paths, Duration::ZERO).await {
             Ok(lock) => lock,
             Err(err @ ClaimError::AlreadyRunning { .. }) => {

@@ -29,7 +29,7 @@ From a checkout: `cargo build --release -p zeal-headless`.
 | Command | What it does |
 |---|---|
 | `zeal-headless [run] [--config PATH]` | Runs until SIGTERM or SIGINT; SIGHUP applies the config again ([Reloading](#reloading)) |
-| `zeal-headless check [--config PATH]` | Checks the config and prints the plan, then exits 0, or 2 with the mistake |
+| `zeal-headless check [--config PATH]` | Checks the config, and applies it to `<data>/launcher.json` as a start would without saving it, so that a node whose kind, network or `prune` changed, or a port another node holds, is refused as the start would refuse it. Prints the plan, then exits 0, or 2 with the mistake (1 for a `launcher.json` from a newer Zeal). A `launcher.json` this user cannot read is only noted |
 | `zeal-headless notify-test [--config PATH]` | POSTs one TEST alert to the webhook, in its format, and GETs the heartbeat URL once, then prints each HTTP status, never the URL: `webhook   200`, `heartbeat not set`. Exits 0 when each URL set answered 2xx, 1 otherwise or with neither set. It reads the URLs of the environment and the file only, not `launcher.json`'s |
 | `zeal-headless --version` | Prints the version |
 

@@ -259,6 +259,34 @@ fn a_config_error_names_the_line_but_never_a_url() {
 }
 
 #[test]
+fn check_refuses_what_launcher_json_would_refuse() {
+    let setup = Setup::new(1, "");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    sigterm(&child);
+    let status = wait(&mut child, Duration::from_secs(100));
+    assert_eq!(status.code(), Some(0), "{}", setup.stderr());
+    let plan = setup.check();
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(plan.status.success(), "{plan:?}");
+    assert!(
+        stdout.contains("launcher.json takes the config"),
+        "{stdout}"
+    );
+
+    // fake-0 moves to Mainnet, which a saved node never does: a start would exit 2.
+    let text = fs::read_to_string(&setup.config).expect("the config");
+    fs::write(&setup.config, text.replace("testnet", "mainnet")).expect("the config is written");
+    let refused = setup.check();
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("node fake-0: launcher.json has it"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn runs_two_nodes_under_systemd_and_stops_them_on_sigterm() {
     let setup = Setup::new(2, "");
     let (mut child, notify) = setup.run("ok");

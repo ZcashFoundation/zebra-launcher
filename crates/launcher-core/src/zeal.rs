@@ -256,9 +256,24 @@ async fn reconcile(settings: &SettingsHandle, edit: Reconcile) -> Result<(), Sta
     Ok(())
 }
 
+/// Whether a headless start takes `edit` (`zeal-headless check`): applies it to what
+/// `launcher.json` holds ([`crate::settings::peek`]) as [`start`] does, and checks the node list
+/// and the settings as their save would, saving nothing.
+pub fn check_headless(
+    paths: &Paths,
+    edit: impl FnOnce(&mut Settings, &mut Vec<NodeSpec>) -> Result<(), String>,
+) -> Result<(), StartupError> {
+    let (mut current, mut nodes) = crate::settings::peek(paths, Mode::Headless)?;
+    edit_headless(edit, &mut current, &mut nodes)?;
+    let checked = crate::settings::check(&nodes, Mode::Headless);
+    checked.map_err(crate::settings::SettingsError::from)?;
+    crate::settings::validate(&current)?;
+    Ok(())
+}
+
 /// Applies `edit` to `settings` and `nodes`, refusing a bundled program.
 fn edit_headless(
-    edit: Reconcile,
+    edit: impl FnOnce(&mut Settings, &mut Vec<NodeSpec>) -> Result<(), String>,
     settings: &mut Settings,
     nodes: &mut Vec<NodeSpec>,
 ) -> Result<(), StartupError> {
@@ -303,5 +318,26 @@ mod tests {
             matches!(&err, StartupError::Config(said) if *said == why),
             "{err}"
         );
+    }
+
+    #[test]
+    fn check_headless_reads_launcher_json_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let paths = Paths::under(dir.path());
+        let file = paths.settings_file();
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("it can be made");
+        let nodes = [NodeSpec::first(Network::Mainnet)];
+        let saved =
+            serde_json::json!({ "schema_version": Settings::SCHEMA_VERSION, "nodes": nodes });
+        let saved = serde_json::to_vec(&saved).expect("json");
+        std::fs::write(&file, &saved).expect("launcher.json can be written");
+        // The desktop's bundled node is refused, as a start refuses it.
+        let err = check_headless(&paths, |_, _| Ok(())).expect_err("a bundled program");
+        assert!(matches!(&err, StartupError::Config(said) if said.contains(BUNDLED_REFUSED)));
+        assert_eq!(std::fs::read(&file).expect("still there"), saved);
+        // A corrupt file is what a start replaces, and is left where it is.
+        std::fs::write(&file, b"{").expect("launcher.json can be written");
+        check_headless(&paths, |_, _| Ok(())).expect("a start begins afresh");
+        assert_eq!(std::fs::read(&file).expect("not moved aside"), b"{");
     }
 }

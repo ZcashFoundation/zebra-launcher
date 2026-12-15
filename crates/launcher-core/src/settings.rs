@@ -194,7 +194,7 @@ fn fresh(mode: Mode) -> (Settings, Vec<NodeSpec>) {
 }
 
 /// [`nodes::check_list`], which takes an empty list in headless.
-fn check(nodes: &[NodeSpec], mode: Mode) -> Result<(), NodeListError> {
+pub(crate) fn check(nodes: &[NodeSpec], mode: Mode) -> Result<(), NodeListError> {
     if nodes.is_empty() && mode == Mode::Headless {
         return Ok(());
     }
@@ -462,6 +462,24 @@ fn parse(
     // marked with this build's version, such a Zeal refuses it rather than reset it.
     settings.schema_version = Settings::SCHEMA_VERSION;
     Ok((settings, nodes, migrated))
+}
+
+/// The settings and nodes [`SettingsStore::open_in`] starts from, read without writing,
+/// migrating or moving anything aside: a missing or corrupt `launcher.json` gives the defaults,
+/// as a start does, and a newer Zeal's is refused.
+pub fn peek(paths: &Paths, mode: Mode) -> Result<(Settings, Vec<NodeSpec>), SettingsError> {
+    let path = paths.settings_file();
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(fresh(mode)),
+        Err(err) => return Err(err.into()),
+    };
+    let found = stored_schema_version(&bytes);
+    if found > u64::from(Settings::SCHEMA_VERSION) {
+        return Err(SettingsError::Newer { path, found });
+    }
+    let parsed = parse(&bytes, paths, None, mode).ok();
+    Ok(parsed.map_or_else(|| fresh(mode), |(settings, nodes, _)| (settings, nodes)))
 }
 
 /// The settings and nodes in `launcher.json` and whether they were migrated.
