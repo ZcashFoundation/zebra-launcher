@@ -136,9 +136,8 @@ The Recorder appends each record, a JSON line, to `<data>/zeal/perf/<network>-YY
 that fails drops those records with a warning, so a retry never writes one twice. Every 10
 minutes it deletes the files over 31 days old, and the files kept count against the history's
 1 GiB cap ([RESOURCES.md](RESOURCES.md#history-on-disk)). A torn last line is skipped on read.
-When the Alerts task starts it loads each network's last 7 days
-(`RecorderHandle::perf_blocks`, the records not written yet included), and keeps 7 days in
-memory for the statistics. No address is stored: nodes are named by id.
+`RecorderHandle::perf_blocks` reads a network's records from a time on, the records not
+written yet included. No address is stored: nodes are named by id.
 
 ```json
 {"h":3551204,"id":"0000…","at":1765195210123,"sz":1500,"tx":2,"t":1000,"bc":1.4,

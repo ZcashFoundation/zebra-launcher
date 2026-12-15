@@ -5,11 +5,10 @@
 //! actor from `alerts.json` and adds to Zeal's restart counter, which raises ZEAL ERROR.
 //!
 //! With perf's ends (docs/PERF.md) each tick also steps each network's probe set, publishes
-//! its plan, and gives the sightings to the [`PerfTracker`], whose records go to the Recorder
-//! and to a 7-day store, loaded from the Recorder when the actor starts.
+//! its plan, and gives the sightings to the [`PerfTracker`], whose records go to the Recorder.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     panic::AssertUnwindSafe,
     pin::pin,
@@ -26,7 +25,6 @@ use launcher_types::{
     Status,
     alerts::Alert,
     herd::HerdView,
-    perf::PerfBlock,
     status::{MAX_ALERTS, Mode, StatusDoc, WebhookStatus},
 };
 use tokio::{
@@ -59,8 +57,6 @@ pub const RULES_EVERY: u64 = 3;
 const QUEUE: usize = 256;
 /// Zeal's version, which the status document names.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// How long the perf store keeps a record, in ms: 7 days.
-const PERF_STORE_MS: u64 = 7 * 86_400_000;
 
 /// What the task measures perf with: the ends of [`crate::perf::link`], and the Recorder, which
 /// stores the records.
@@ -239,7 +235,6 @@ async fn supervise(
                 .map(|(ends, _)| PerfTracker::new(Timing::of(ends.plans[0].borrow().tick))),
             perf: perf.as_mut(),
             probe: Default::default(),
-            store: Default::default(),
             miners: BTreeMap::new(),
         };
         if caught(actor.run()).await.is_some() {
@@ -282,24 +277,12 @@ struct Actor<'a> {
     perf: Option<&'a mut Perf>,
     probe: [ProbeSet; 2],
     tracker: Option<PerfTracker>,
-    /// Each network's perf records of the last 7 days, oldest first, for the statistics.
-    store: [VecDeque<PerfBlock>; 2],
     /// Whether a Testnet node's run mines, by its config, with the run.
     miners: BTreeMap<NodeId, (u64, bool)>,
 }
 
 impl Actor<'_> {
     async fn run(mut self) {
-        if let Some((_, recorder)) = self.perf.as_deref() {
-            let since = crate::perf::wall_ms().saturating_sub(PERF_STORE_MS);
-            for network in [Network::Mainnet, Network::Testnet] {
-                let stored = recorder
-                    .perf_blocks(network, since)
-                    .await
-                    .unwrap_or_default();
-                self.store[index(network)] = stored.into();
-            }
-        }
         let mut ticks = tokio::time::interval(self.config.every);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -384,7 +367,7 @@ impl Actor<'_> {
 
     /// Steps each network's probe set and publishes its plan, then gives the tracker the
     /// sightings that came, the members of the sets measured and the nodes Running outside
-    /// their set, and stores the records it finalizes. A Testnet member's config is
+    /// their set, and sends the records it finalizes to the Recorder. A Testnet member's config is
     /// read once a run, for its miner address, which counts from the next tick.
     async fn measure(
         &mut self,
@@ -452,15 +435,8 @@ impl Actor<'_> {
             members,
             outside,
         };
-        let since = crate::perf::wall_ms().saturating_sub(PERF_STORE_MS);
         for (network, block) in tracker.tick(&now, arrived) {
-            recorder.perf(network, block.clone());
-            self.store[index(network)].push_back(block);
-        }
-        for store in &mut self.store {
-            while store.front().is_some_and(|block| block.at_ms < since) {
-                store.pop_front();
-            }
+            recorder.perf(network, block);
         }
         // The Testnet members whose run's config was not read yet.
         self.miners
