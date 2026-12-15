@@ -406,6 +406,13 @@ pub trait NodeControl: Clone + Send + Sync + 'static {
     /// Stops zebrad gracefully (then by force after the grace period) and
     /// waits until it exited.
     fn stop(&self) -> impl Future<Output = Result<(), String>> + Send;
+    /// Saves what the exit flow would, once [`Self::stop`] returned and
+    /// before the install, which on Windows ends Zeal without that flow.
+    /// Outside [`Self::shutdown_cap`], so it bounds its own wait. Nothing by
+    /// default.
+    fn before_install(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
     /// Starts zebrad and waits until its RPC answers (phase `Running`), or at
     /// most [`START_REPLY_WAIT`](crate::supervisor::START_REPLY_WAIT) with
     /// zebrad still `Starting`.

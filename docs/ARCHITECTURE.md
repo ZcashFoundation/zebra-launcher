@@ -1411,6 +1411,8 @@ Update::verify (minisign, signed version; spawn_blocking)  -- fails: Error, zebr
      or stopping on the way to a start, as in a restart or a config apply)
   -> stop every node (graceful, kill after its grace period), capped at the longest
      supervisor::shutdown_cap = max(grace + 10 s, 70 s), the exit flow's cap
+  -> NodeControl::before_install, outside that cap: the history recorder writes and syncs its
+     files (RecorderHandle::checkpoint, at most 10 s), which the Windows installer's exit skips
   -> write <config>/pending_update_check {from, to, zebrad_was_running, running_nodes}
   -> Update::install -> exit::restart: the exit flow, then Tauri's restart
      (Windows: the installer exits the app)
