@@ -661,6 +661,25 @@ mod crawler {
         crawler.off().await;
     }
 
+    /// The setting's sender gone while crawling is on, as when the settings actor ends at
+    /// shutdown: the supervisor stops the thread and ends, rather than starting a fresh crawl in
+    /// a loop, and no node is dialed again.
+    #[tokio::test]
+    async fn the_supervisor_ends_when_the_setting_is_gone() {
+        let a = fake::node(at(70, 0), zebra).await;
+        let crawler = start(&[a.at], a.at.port(), mainnet(fake::HEIGHT, &[]));
+        until("the seed is probed", || a.accepted() == 1).await;
+        let Crawler { on, mut handle, .. } = crawler;
+        drop(on);
+        let ended = timeout(LIMIT, handle.view.wait_for(|_| false)).await;
+        assert!(ended.expect("the supervisor ends").is_err());
+        assert!(handle.view.borrow().is_none(), "the view is cleared");
+        assert!(handle.heard.recv().await.is_none(), "the thread is gone");
+        let accepted = a.accepted();
+        sleep(ms(500)).await;
+        assert_eq!(a.accepted(), accepted, "no dial after the end");
+    }
+
     /// Every event and span, with every field, as text.
     struct Capture(std::sync::mpsc::Sender<String>);
 

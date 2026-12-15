@@ -132,14 +132,16 @@ pub fn spawn(inputs: P2pInputs, config: P2pConfig) -> P2pHandle {
     P2pHandle { view, heard }
 }
 
-/// Waits until `on` is `want`; false once its sender is gone.
+/// Waits until `on` is `want`; false once its sender is gone, whatever its last value.
 async fn until(on: &mut watch::Receiver<bool>, want: bool) -> bool {
-    on.wait_for(|on| *on == want).await.is_ok()
+    // `wait_for` answers from the last value before it looks for the sender.
+    on.wait_for(|on| *on == want).await.is_ok() && on.has_changed().is_ok()
 }
 
 /// While crawling is on, runs the crawl on the `zeal-p2p` thread, with the process not dumpable.
 /// When it turns off or the thread ends (a panic), stops and joins the thread, restores the flag
-/// and clears the view, keeping the counters; after a panic, waits for off.
+/// and clears the view, keeping the counters; after a panic, waits for off. Ends once the
+/// setting's sender is gone.
 async fn supervise(mut inputs: P2pInputs, out: Out) {
     while until(&mut inputs.on, true).await {
         let ((stop, stopped), (alive, ended)) = (oneshot::channel::<()>(), oneshot::channel());
