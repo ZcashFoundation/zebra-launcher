@@ -1,8 +1,8 @@
 //! Origins ([MAP.md](../../../docs/MAP.md#block-origins)): the crawler's first sightings
 //! ([`Heard`]), confirmed on an own node's best chain by `getblock <hash> 2`, which gives each
 //! block's pool tag and template mark too. In memory only, with no IP, and only while crawling
-//! is on; an answer is read under [`panics::catch_expected`], and a failure is logged by kind,
-//! never with a tag.
+//! is on; the call and the answer's read run under [`panics::catch_expected`], and a failure is
+//! logged by its kind, a panic with a fixed text, never with a tag.
 
 use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration, time::SystemTime};
 
@@ -74,21 +74,26 @@ impl OriginsView {
     }
 
     /// Takes the answer for `sighting`: kept (too large: height 0), stale, or skipped; a first RPC
-    /// error, such as "not found", gives the sighting back to ask again.
+    /// error, such as "not found", gives the sighting back to ask again. A call or a read that
+    /// panicked is logged with a fixed text, never its message.
     fn read(&mut self, sighting: Heard, answer: Answer, retried: bool, unix: u64) -> Option<Heard> {
         if let Some(Err(error)) = &answer {
             tracing::debug!(kind = ?error.kind(), retried, "asking for a block failed");
         }
         let kept = match answer {
             Some(Err(RpcError::Rpc { .. })) if !retried => return Some(sighting),
-            Some(Ok(block)) if block.confirmations < 0 => Err(true),
-            Some(Ok(block)) => {
-                panics::catch_expected(AssertUnwindSafe(|| tag(&block))).or(Err(false))
-            }
-            Some(Err(RpcError::TooLarge)) => Ok((0, Some("too large to read".into()), None)),
-            _ => Err(false),
+            Some(Ok(block)) if block.confirmations < 0 => Some(Err(true)),
+            Some(Ok(block)) => panics::catch_expected(AssertUnwindSafe(|| tag(&block)))
+                .ok()
+                .map(Ok),
+            Some(Err(RpcError::TooLarge)) => Some(Ok((0, Some("too large to read".into()), None))),
+            Some(Err(_)) => Some(Err(false)),
+            None => None,
         };
-        self.end(&sighting, unix, kept);
+        if kept.is_none() {
+            tracing::warn!("reading a block panicked");
+        }
+        self.end(&sighting, unix, kept.unwrap_or(Err(false)));
         None
     }
 
@@ -485,6 +490,29 @@ mod tests {
             all.first_by,
             [0, 1_003, 0, 0],
             "first sightings since the start"
+        );
+    }
+
+    #[test]
+    fn a_panic_is_logged_with_a_fixed_text_and_skipped() {
+        let (_capture, mut events) = crate::log_span::testing::capture();
+        let mut view = OriginsView::default();
+        assert!(view.read(sighting(1, 2, 2), None, false, 1).is_none());
+        assert_eq!(mainnet(&view).skipped, 1);
+        let logged = crate::log_span::testing::received(&mut events, "reading a block panicked");
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let tagged = v5(&pushed("🦓: Foundry".as_bytes()));
+        view.read(sighting(2, 2, 2), Some(Ok(tagged)), false, 2);
+        let failed = Some(Err(RpcError::EmptyResponse));
+        view.read(sighting(3, 2, 2), failed, false, 3);
+        let logged = crate::log_span::testing::received(&mut events, "");
+        assert!(
+            logged.iter().all(|e| !e.message.contains("panicked")),
+            "{logged:?}"
+        );
+        assert!(
+            logged.iter().all(|e| !e.message.contains("Foundry")),
+            "{logged:?}"
         );
     }
 
