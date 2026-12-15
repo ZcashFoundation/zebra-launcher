@@ -16,15 +16,17 @@ use launcher_types::{
         PeersQuery, PeersReport, SetSource, project,
     },
 };
+use tokio::time::Instant;
 
 use super::{RunPeers, Support, book::Book, map, unix};
 use crate::geo::GeoView;
 
-/// The report at `at` (Unix seconds) on `nodes`, the network's Running nodes in the list's
-/// order, each with its run's peers when PeerWatch watches it; `geo` for the map. Only the
-/// first [`MAX_COMPARED`] are compared: node `i` is bit `i` of a mask.
+/// The report at `at` (Unix seconds) and `now` (monotonic) on `nodes`, the network's Running
+/// nodes in the list's order, each with its run's peers when PeerWatch watches it; `geo` for
+/// the map. Only the first [`MAX_COMPARED`] are compared: node `i` is bit `i` of a mask.
 pub(super) fn report(
     at: u64,
+    now: Instant,
     query: PeersQuery,
     nodes: &[(NodeId, Option<&RunPeers>)],
     geo: &GeoView,
@@ -52,7 +54,7 @@ pub(super) fn report(
         let set = match (query.set, peers) {
             (_, None) => Vec::new(),
             (PeerSetKind::Connected, Some(peers)) => connected(&mut out, peers),
-            (PeerSetKind::Book { state }, Some(peers)) => booked(&mut out, peers, state, at),
+            (PeerSetKind::Book { state }, Some(peers)) => booked(&mut out, peers, state, now),
         };
         for entry in &set {
             let seen = map::seen(query.set, entry.newest, at);
@@ -92,20 +94,21 @@ fn connected<'a>(out: &mut NodePeers, peers: &'a RunPeers) -> Vec<Seen<'a>> {
 }
 
 /// The run's book entries in `state`, or all, with its source, drops, failure and the full
-/// book's counts in `out`. A book stays shown until it is 2 [`BOOK_EVERY`] old; the gossiped
-/// set takes part with every entry only.
+/// book's counts at `now` in `out`. A book stays shown until it is 2 [`BOOK_EVERY`] old on the
+/// monotonic clock, which times its next fetch, so a sleep that stops that clock (Linux, macOS)
+/// does not hide a book with no fetch due; the gossiped set takes part with every entry only.
 fn booked<'a>(
     out: &mut NodePeers,
     peers: &'a RunPeers,
     state: Option<BookState>,
-    at: u64,
+    now: Instant,
 ) -> Vec<Seen<'a>> {
     out.problem = peers.book_problem;
     if peers.support == Support::NoMethod {
         out.source = SetSource::NoBook;
         return Vec::new();
     }
-    let shown = |book: &&Book| at.saturating_sub(book.at) <= 2 * BOOK_EVERY.as_secs();
+    let shown = |book: &&Book| now.saturating_duration_since(book.mono) <= 2 * BOOK_EVERY;
     let Some(book) = peers.book.as_ref().filter(shown) else {
         return Vec::new();
     };
@@ -322,8 +325,13 @@ mod tests {
     }
 
     /// [`report`] with no GeoIP table.
-    fn report(at: u64, query: PeersQuery, nodes: &[(NodeId, Option<&RunPeers>)]) -> PeersReport {
-        super::report(at, query, nodes, &crate::peers::tests::absent())
+    fn report(
+        at: u64,
+        now: Instant,
+        query: PeersQuery,
+        nodes: &[(NodeId, Option<&RunPeers>)],
+    ) -> PeersReport {
+        super::report(at, now, query, nodes, &crate::peers::tests::absent())
     }
 
     #[test]
@@ -356,7 +364,7 @@ mod tests {
             let ids: Vec<(NodeId, Option<&RunPeers>)> = (runs.iter().enumerate())
                 .map(|(i, run)| (NodeId::new(format!("n{i}")).expect("an id"), Some(run)))
                 .collect();
-            let report = report(0, query(), &ids);
+            let report = report(0, Instant::now(), query(), &ids);
 
             let sum = |masks: &[(u8, u32)]| masks.iter().map(|&(_, count)| count).sum::<u32>();
             let union_size = u32::try_from(union.len()).expect("5,001 at most");
@@ -480,7 +488,12 @@ mod tests {
         (stale.dropped, stale.truncated) = (2, true);
         (0..crate::peers::STALE_AFTER).for_each(|_| stale.failed(RpcProblemKind::Timeout));
         let id = |name: &str| NodeId::new(name).expect("an id");
-        let report = report(0, query(), &[(id("a"), Some(&stale)), (id("b"), None)]);
+        let report = report(
+            0,
+            Instant::now(),
+            query(),
+            &[(id("a"), Some(&stale)), (id("b"), None)],
+        );
         let waiting = |node: &str, problem| NodePeers {
             node: id(node),
             source: SetSource::Waiting,
@@ -507,7 +520,7 @@ mod tests {
         use crate::peers::{RpcProblemKind, Support};
 
         const AT: u64 = 1_800_000_000;
-        let time = u32::try_from(AT).expect("a 32-bit time");
+        let (time, mono) = (u32::try_from(AT).expect("a 32-bit time"), Instant::now());
         let answer = |entries: Vec<serde_json::Value>| {
             let items = entries
                 .into_iter()
@@ -534,15 +547,15 @@ mod tests {
         // Its node is connected to one peer in and two out, which a book report still gives.
         let connected = |port| peer(&format!("203.0.113.5:{port}"), port == 40_000, None, 0);
         let mut full = run([40_000, 8233, 8234].map(connected));
-        full.took_book(answer(entries), AT);
+        full.took_book(answer(entries), AT, mono);
         // The gossiped set of a node that refused verbose, a node without the method, and one
         // with no book yet.
         let mut gossiped = RunPeers::new(1, 1);
         let bare = |host: u8| json!({"address": format!("192.0.2.{host}"), "port": 8233});
         gossiped.support = Support::Gossiped { refused: true };
-        gossiped.took_book(answer(vec![bare(1), bare(3)]), AT);
+        gossiped.took_book(answer(vec![bare(1), bare(3)]), AT, mono);
         let mut missing = RunPeers::new(1, 1);
-        missing.took_book(Err(RpcProblemKind::Rpc(-32601)), AT);
+        missing.took_book(Err(RpcProblemKind::Rpc(-32601)), AT, mono);
         let waiting = RunPeers::new(1, 1);
         let runs = [&full, &gossiped, &missing, &waiting];
         let ids: Vec<(NodeId, Option<&RunPeers>)> = (runs.iter().enumerate())
@@ -554,7 +567,7 @@ mod tests {
             map: false,
         };
 
-        let all = report(AT + 10, book(None), &ids);
+        let all = report(AT + 10, mono, book(None), &ids);
         let sources: Vec<SetSource> = all.nodes.iter().map(|node| node.source).collect();
         let fetched = SetSource::Gossiped {
             at: AT,
@@ -599,21 +612,69 @@ mod tests {
 
         // An IP is in a state's set when any of its entries is in it; the gossiped set takes
         // part under every state only.
-        let failed = report(AT + 10, book(Some(BookState::Failed)), &ids);
+        let failed = report(AT + 10, mono, book(Some(BookState::Failed)), &ids);
         assert_eq!(failed.nodes[1].source, fetched);
         assert_eq!(failed.masks, [(1, 2)]);
-        assert_eq!(failed.nodes[0].counts.implementations, [0, 1, 1, 0]);
-        // Its failed entry carries the IP's one agent, that of its newest entry.
+        // Its failed entry carries the IP's one agent and implementation, those of its newest
+        // entry.
+        assert_eq!(failed.nodes[0].counts.implementations, [1, 1, 0, 0]);
         assert_eq!(failed.detail.agents[0], agents);
-        let live = report(AT + 10, book(Some(BookState::Live)), &ids);
+        let live = report(AT + 10, mono, book(Some(BookState::Live)), &ids);
         assert_eq!((live.masks, live.nodes[0].counts.total), (vec![(1, 1)], 1));
 
-        // A book 2 BOOK_EVERY old is no longer shown.
-        let late = AT + 2 * BOOK_EVERY.as_secs() + 1;
-        let stale = report(late, book(None), &ids);
+        // A book 2 BOOK_EVERY old on the monotonic clock is no longer shown.
+        let late = 2 * BOOK_EVERY + Duration::from_secs(1);
+        let stale = report(AT + late.as_secs(), mono + late, book(None), &ids);
         assert_eq!(
             (stale.nodes[0].source, stale.masks),
             (SetSource::Waiting, vec![])
         );
+    }
+
+    #[test]
+    fn under_a_state_an_ips_implementation_and_agent_come_from_one_entry() {
+        use launcher_types::peers::BookState;
+        use serde_json::json;
+
+        const AT: u64 = 1_800_000_000;
+        let (time, mono) = (u32::try_from(AT).expect("a 32-bit time"), Instant::now());
+        // Two IPs live outbound as Zebra and Zakura, each with an older failed inbound entry:
+        // the first's from a zcashd behind the same NAT, the second's with no agent.
+        let entries = [
+            json!({"address": "192.0.2.1", "port": 8233, "connection_state": "connected",
+                   "last_response": time - 5, "subver": "/Zebra:7.3.0/"}),
+            json!({"address": "192.0.2.1", "port": 40_001, "connection_state": "failed",
+                   "inbound": true, "last_response": time - 900, "subver": "/MagicBean:6.10.0/"}),
+            json!({"address": "192.0.2.2", "port": 8233, "connection_state": "connected",
+                   "last_response": time - 5, "subver": "/Zakura:1.9.1/"}),
+            json!({"address": "192.0.2.2", "port": 40_002, "connection_state": "failed",
+                   "inbound": true, "last_response": time - 900}),
+        ];
+        let items = entries
+            .into_iter()
+            .map(|entry| serde_json::from_value(entry).expect("a getnodeaddresses entry"));
+        let answer = crate::rpc::Bounded {
+            items: items.collect(),
+            truncated: false,
+        };
+        let mut run = RunPeers::new(1, 1);
+        run.took_book(Ok(answer), AT, mono);
+        let ids = [(NodeId::new("n0").expect("an id"), Some(&run))];
+        let agent = |name: &str| (name.to_owned(), 1);
+        let want = vec![agent("/Zebra:7.3.0/"), agent("/Zakura:1.9.1/")];
+        for state in [None, Some(BookState::Failed)] {
+            let query = PeersQuery {
+                network: Network::Mainnet,
+                set: PeerSetKind::Book { state },
+                map: false,
+            };
+            let report = report(AT + 10, mono, query, &ids);
+            let kinds = report.nodes[0].counts.implementations;
+            assert_eq!(
+                (kinds, &report.detail.agents[0]),
+                ([1, 1, 0, 0], &want),
+                "{state:?}: both bars name the agent of each IP's newest entry with one"
+            );
+        }
     }
 }

@@ -44,6 +44,7 @@
     "allow-fetch-release",
     "allow-refresh-releases",
     "allow-free-space",
+    "allow-node-ids-with-files",
     "allow-import-legacy-state",
     "allow-delete-node-data",
     "allow-delete-legacy-state",

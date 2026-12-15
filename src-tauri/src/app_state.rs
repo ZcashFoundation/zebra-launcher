@@ -61,8 +61,10 @@ pub struct AppState {
     pub recorder: RecorderHandle,
     /// Makes the exit flow run once.
     pub exit: Arc<ExitGuard>,
-    /// Set once the tray icon exists, so closing the window may hide it
-    /// instead of quitting.
+    /// Set once the tray icon exists and a second launch can reach this Zeal
+    /// (on Linux, over the session D-Bus), so closing the window may hide it
+    /// instead of quitting: the window can come back even where the desktop
+    /// draws no icon.
     pub tray_ready: Arc<AtomicBool>,
     /// The alpha.4 state size, measured once per launcher session by
     /// `get_first_run_info` and reused by `delete_legacy_state`; the registry

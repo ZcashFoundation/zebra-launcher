@@ -3,9 +3,11 @@
 //! neither project publishes binaries for another system.
 //!
 //! One task ([`spawn`]) owns `<data>/programs` and `<data>/zeal/releases.json`. It keeps each
-//! kind's release list from GitHub, fetched every 6 hours and on demand, downloads and
-//! verifies ([`verify`]) one release at a time, in the order asked, and keeps its program in
-//! `<data>/programs/<kind>/<tag>/`. A refresh asked for during a download waits for it.
+//! kind's release list from GitHub, fetched every 6 hours, the time the computer sleeps
+//! included, again after 5 minutes, 30 minutes, then every 2 hours while one cannot be fetched,
+//! and on demand, downloads and verifies ([`verify`]) one release at a time, in the
+//! order asked, and keeps its program in `<data>/programs/<kind>/<tag>/`. A refresh asked for
+//! during a download waits for it.
 //!
 //! ```text
 //!   ReleasesHandle ──Cmd──▶ task ──▶ watch<Arc<Vec<ReleaseInfo>>>
@@ -50,16 +52,20 @@ pub const KEEP: usize = 2;
 pub const MAX_AGE_DAYS: u64 = 120;
 /// The largest archive Zeal downloads. A release archive is tens of MB.
 pub const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
-/// How long the files of one release may take to download.
-pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a release's download may go with nothing arriving. The whole has no limit, so a
+/// slow link that keeps sending finishes.
+pub const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
 /// The record beside each verified program.
 pub const VERIFIED_FILE: &str = "verified.json";
 /// This Zeal, which keeps the releases it rejected ([`Rejection`]).
 const ZEAL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// After a release's first, second and later failed download in a row, the next try waits this
-/// many seconds.
+/// After a release's first, second and later failed download in a row, or failed refresh of the
+/// lists, the next try waits this many seconds.
 const RETRY_AFTER: [u64; 3] = [5 * 60, 30 * 60, 2 * 60 * 60];
+/// The task reads the wall clock at least this often, so a refresh or a retry that came due
+/// while the computer slept runs soon after it wakes ([`Due`]).
+const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 /// The largest release list read: Zebra's 100 newest, notes included, are a few MB.
 const MAX_LIST: usize = 16 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -237,7 +243,7 @@ fn unix_seconds(at: &str) -> Option<u64> {
 /// Why a fetch gave no program.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReleaseError {
-    /// The download failed; it is tried again later.
+    /// The download, or a kind's release list, failed; it is tried again later.
     #[error("{0}")]
     Failed(String),
     /// The release failed verification: it is never run, nor downloaded again by this Zeal.
@@ -349,9 +355,11 @@ pub struct ReleasesConfig {
     pub downloads: String,
     /// The kinds whose releases Zeal downloads.
     pub sources: Vec<(NodeKind, ReleaseSource)>,
-    /// The largest archive, and how long a release's files may take.
+    /// The largest archive, and how long a download may go with nothing arriving.
     pub max_download: u64,
-    pub download_timeout: Duration,
+    pub download_stall: Duration,
+    /// The wall clock, which counts the time the computer sleeps; tests move it.
+    pub wall_clock: fn() -> SystemTime,
 }
 
 impl ReleasesConfig {
@@ -366,7 +374,8 @@ impl ReleasesConfig {
                 .map(|&kind| (kind, impls::of(kind).release.clone()))
                 .collect(),
             max_download: MAX_DOWNLOAD,
-            download_timeout: DOWNLOAD_TIMEOUT,
+            download_stall: DOWNLOAD_STALL,
+            wall_clock: SystemTime::now,
         }
     }
 }
@@ -384,9 +393,36 @@ enum Cmd {
         reply: oneshot::Sender<Result<PathBuf, ReleaseError>>,
     },
     Refresh {
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), ReleaseError>>,
     },
     Retire(Key),
+}
+
+/// When a refresh or a retry is due: once either the monotonic clock, which stops while the
+/// computer sleeps on Linux, or the wall clock, which goes on, says so.
+#[derive(Clone, Copy, Debug)]
+struct Due {
+    at: Instant,
+    /// `None` past the wall clock's range.
+    wall: Option<SystemTime>,
+}
+
+impl Due {
+    /// `wait` from now, while the wall clock reads `wall`.
+    fn after(wait: Duration, wall: SystemTime) -> Self {
+        Due {
+            at: Instant::now() + wait,
+            wall: wall.checked_add(wait),
+        }
+    }
+
+    /// When it is due by the monotonic clock, read as `now` while the wall clock reads `wall`:
+    /// at once if the wall clock is past it.
+    fn instant(&self, now: Instant, wall: SystemTime) -> Instant {
+        let by_wall = (self.wall)
+            .and_then(|due| now.checked_add(due.duration_since(wall).unwrap_or_default()));
+        by_wall.map_or(self.at, |by_wall| by_wall.min(self.at))
+    }
 }
 
 /// Keeps a release's folder from being removed by [`Task::clean_up`] while a start, a supervisor
@@ -504,12 +540,13 @@ impl ReleasesHandle {
         verified.then(|| program_path(&self.programs, kind, tag))
     }
 
-    /// Fetches the release lists now, then removes the releases no longer kept.
-    pub async fn refresh(&self) {
+    /// Fetches the release lists now, then removes the releases no longer kept. Fails with each
+    /// kind whose list was not fetched and why: its last good list is kept, and the lists are
+    /// fetched again after 5 minutes, then 30 minutes, then every 2 hours until they are.
+    pub async fn refresh(&self) -> Result<(), ReleaseError> {
         let (reply, done) = oneshot::channel();
-        if self.cmd.send(Cmd::Refresh { reply }).await.is_ok() {
-            let _ = done.await;
-        }
+        (self.cmd.send(Cmd::Refresh { reply }).await).map_err(|_| ReleaseError::Closed)?;
+        done.await.map_err(|_| ReleaseError::Closed)?
     }
 
     /// Each kind's window and every release with a state, by kind, newest first.
@@ -559,6 +596,7 @@ pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
         client,
         states: BTreeMap::new(),
         failures: BTreeMap::new(),
+        list_failures: 0,
         info,
         in_use: in_use_rx,
         held: held_rx,
@@ -613,7 +651,9 @@ struct Task {
     /// Every release with a state other than listed.
     states: BTreeMap<Key, ReleaseState>,
     /// Failed downloads: how many in a row, and when the next try is due.
-    failures: BTreeMap<Key, (usize, Instant)>,
+    failures: BTreeMap<Key, (usize, Due)>,
+    /// How many refreshes of the lists in a row failed.
+    list_failures: usize,
     info: watch::Sender<Arc<Vec<ReleaseInfo>>>,
     in_use: watch::Receiver<Option<InUse>>,
     held: watch::Receiver<BTreeMap<Key, usize>>,
@@ -623,16 +663,18 @@ struct Task {
 impl Task {
     async fn run(mut self, mut cmds: mpsc::Receiver<Cmd>) {
         self.start_up();
-        let mut refresh_at = Instant::now();
+        let mut refresh_due = self.due_after(Duration::ZERO);
         let mut in_use = self.in_use.clone();
         let mut held = self.held.clone();
         let mut unclaimed_rx = self.unclaimed.subscribe();
         loop {
+            let (now, wall) = (Instant::now(), (self.config.wall_clock)());
             // A key no node uses any more and outside the window is not tried again.
             let retry = (self.failures.iter())
                 .filter(|(key, _)| self.wanted(key))
-                .map(|(key, (_, due))| (*due, key.clone()))
+                .map(|(key, (_, due))| (due.instant(now, wall), key.clone()))
                 .min();
+            let refresh_at = refresh_due.instant(now, wall);
             let retry_at = retry.as_ref().map_or(refresh_at, |(due, _)| *due);
             let unclaimed_at = self.unclaimed.borrow().values().copied().min();
             tokio::select! {
@@ -641,9 +683,9 @@ impl Task {
                         let _ = reply.send(self.fetch(key).await);
                     }
                     Some(Cmd::Refresh { reply }) => {
-                        self.refresh().await;
-                        refresh_at = Instant::now() + REFRESH_EVERY;
-                        let _ = reply.send(());
+                        let refreshed = self.refresh().await;
+                        refresh_due = self.next_refresh(refreshed.is_ok());
+                        let _ = reply.send(refreshed);
                     }
                     Some(Cmd::Retire(key)) => if self.stored.retired.insert(key) {
                         self.store();
@@ -671,16 +713,37 @@ impl Task {
                     self.publish();
                 }
                 () = tokio::time::sleep_until(refresh_at) => {
-                    self.refresh().await;
-                    refresh_at = Instant::now() + REFRESH_EVERY;
+                    let refreshed = self.refresh().await;
+                    refresh_due = self.next_refresh(refreshed.is_ok());
                 }
                 () = tokio::time::sleep_until(retry_at), if retry.is_some() => {
                     if let Some((_, key)) = retry {
                         let _ = self.fetch(key).await;
                     }
                 }
+                // Nothing tells the task the computer woke: it reads the wall clock again.
+                () = tokio::time::sleep(WALL_CLOCK_LOOK) => {}
             }
         }
+    }
+
+    /// `wait` from now, by both clocks.
+    fn due_after(&self, wait: Duration) -> Due {
+        Due::after(wait, (self.config.wall_clock)())
+    }
+
+    /// When the lists are fetched next, after a refresh that fetched them all or not: after
+    /// [`REFRESH_EVERY`], or after [`RETRY_AFTER`] while they fail.
+    fn next_refresh(&mut self, fetched: bool) -> Due {
+        let wait = if fetched {
+            self.list_failures = 0;
+            REFRESH_EVERY
+        } else {
+            let wait = RETRY_AFTER[self.list_failures.min(RETRY_AFTER.len() - 1)];
+            self.list_failures = self.list_failures.saturating_add(1);
+            Duration::from_secs(wait)
+        };
+        self.due_after(wait)
     }
 
     /// Removes the downloads a crash or a quit cut short, and reads which releases are kept and
@@ -806,10 +869,11 @@ impl Task {
             "{}/{}/releases/download/{tag}/",
             self.config.downloads, source.repo
         );
-        let get = |name: &str| request(client, format!("{base}{name}"));
+        let stall = self.config.download_stall;
+        let get = |name: &str| request(client, format!("{base}{name}"), stall);
         let signed = async {
-            let sums = body(get(source.sums).await?, verify::MAX_SIGNED).await?;
-            let signature = body(get(source.signature).await?, verify::MAX_SIGNED).await?;
+            let sums = body(get(source.sums).await?, verify::MAX_SIGNED, stall).await?;
+            let signature = body(get(source.signature).await?, verify::MAX_SIGNED, stall).await?;
             let commit = match source.verifier {
                 Verifier::Sigstore => verify::zebra_sums(&sums, &signature, tag)?,
                 Verifier::Minisign { key } => {
@@ -826,8 +890,7 @@ impl Task {
                 });
             };
             let max = self.config.max_download;
-            // The whole download's limit bounds a stall too.
-            let limits = (self.config.download_timeout, PROGRESS_EVERY);
+            let limits = (stall, PROGRESS_EVERY);
             let archive_sha256 =
                 fetch::save(get(asset).await?, &archive, max, limits, publish).await?;
             if archive_sha256 != expected {
@@ -837,13 +900,7 @@ impl Task {
             let bundle_digest = format!("{:x}", Sha256::digest(&signature));
             Ok((archive_sha256, commit, bundle_digest))
         };
-        let timeout = self.config.download_timeout;
-        let (archive_sha256, commit, bundle_digest) = (tokio::time::timeout(timeout, signed))
-            .await
-            .map_err(|_| {
-                let secs = timeout.as_secs();
-                ReleaseError::Failed(format!("the download did not finish within {secs} s"))
-            })??;
+        let (archive_sha256, commit, bundle_digest) = signed.await?;
         let (dir, member) = (temp.path().to_path_buf(), source.member);
         let (sha256, size) = tokio::task::spawn_blocking(move || -> Result<_, ReleaseError> {
             let program = verify::extract(fs::File::open(&archive)?, member, &dir)?;
@@ -934,10 +991,12 @@ impl Task {
                 let why = err.to_string();
                 let wait = RETRY_AFTER[failures.min(RETRY_AFTER.len() - 1)];
                 tracing::warn!(kind, tag, wait, "release download failed: {why}");
-                let due = Instant::now() + Duration::from_secs(wait);
+                let wall = (self.config.wall_clock)();
+                let due = Due::after(Duration::from_secs(wait), wall);
                 self.failures
                     .insert(key.clone(), (failures.saturating_add(1), due));
-                let retry_at = Some(unix_now().saturating_add(wait));
+                let since_epoch = wall.duration_since(UNIX_EPOCH).map_or(0, |at| at.as_secs());
+                let retry_at = Some(since_epoch.saturating_add(wait));
                 ReleaseState::Failed { why, retry_at }
             }
         };
@@ -948,9 +1007,10 @@ impl Task {
     }
 
     /// Fetches every kind's list, keeping the last good one, then removes the releases no
-    /// longer kept.
-    async fn refresh(&mut self) {
+    /// longer kept. Fails with each kind whose list was not fetched and why.
+    async fn refresh(&mut self) -> Result<(), ReleaseError> {
         let mut changed = false;
+        let mut failed = Vec::new();
         for (kind, source) in self.config.sources.clone() {
             let etag = self.list(kind).and_then(|list| list.etag.clone());
             match self.fetch_list(source.repo, etag).await {
@@ -967,7 +1027,10 @@ impl Task {
                         releases,
                     });
                 }
-                Err(why) => tracing::warn!(kind = kind.slug(), "release list not fetched: {why}"),
+                Err(why) => {
+                    tracing::warn!(kind = kind.slug(), "release list not fetched: {why}");
+                    failed.push(format!("{}: {why}", kind.label()));
+                }
             }
         }
         if changed {
@@ -975,6 +1038,11 @@ impl Task {
         }
         self.clean_up();
         self.publish();
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(ReleaseError::Failed(failed.join("; ")))
+        }
     }
 
     /// Writes `releases.json`.
@@ -1023,7 +1091,8 @@ impl Task {
             .and_then(|etag| etag.to_str().ok())
             .filter(|etag| etag.len() <= 256)
             .map(str::to_owned);
-        let mut releases: Vec<GhRelease> = serde_json::from_slice(&body(response, MAX_LIST).await?)
+        let list = body(response, MAX_LIST, LIST_TIMEOUT).await?;
+        let mut releases: Vec<GhRelease> = serde_json::from_slice(&list)
             .map_err(|err| ReleaseError::Failed(format!("the list does not parse: {err}")))?;
         releases.retain(|release| is_tag(&release.tag_name));
         releases.truncate(100);
@@ -1033,6 +1102,8 @@ impl Task {
     /// Removes each kept release that no node uses and that is outside its kind's window, and
     /// forgets the failed or unsupported fetches of the others. A kind whose list was never
     /// fetched keeps all of its releases, and nothing goes before the nodes' releases are known.
+    /// A kept release is a folder named as a tag with a readable `verified.json`: anything else
+    /// in `<data>/programs/<kind>`, such as a node's data folder chosen there, stays.
     fn clean_up(&mut self) {
         let now = Instant::now();
         self.unclaimed.send_if_modified(|unclaimed| {
@@ -1070,6 +1141,8 @@ impl Task {
                     || held.contains_key(&key)
                     || unclaimed.contains_key(&key)
                     || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    || !is_tag(&key.1)
+                    || Verified::read(&entry.path()).is_none()
                 {
                     continue;
                 }
@@ -1126,15 +1199,19 @@ impl Task {
     }
 }
 
-/// `response`'s body, refused past `max` bytes.
-async fn body(mut response: Response, max: usize) -> Result<Vec<u8>, ReleaseError> {
+/// `response`'s body, refused past `max` bytes or once nothing arrives for `stall`.
+async fn body(
+    mut response: Response,
+    max: usize,
+    stall: Duration,
+) -> Result<Vec<u8>, ReleaseError> {
     let over = || ReleaseError::Failed(format!("the answer is over {} KiB", max / 1024));
     if (response.content_length()).is_some_and(|len| u64::try_from(max).is_ok_and(|max| len > max))
     {
         return Err(over());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+    while let Some(chunk) = unstalled(stall, response.chunk()).await? {
         if body.len().saturating_add(chunk.len()) > max {
             return Err(over());
         }
@@ -1143,10 +1220,21 @@ async fn body(mut response: Response, max: usize) -> Result<Vec<u8>, ReleaseErro
     Ok(body)
 }
 
-/// A release file. One that is not there is Unsupported, not tried again: the tag does not
-/// exist, or its release does not publish the file.
-async fn request(client: &Client, url: String) -> Result<Response, ReleaseError> {
-    let response = client.get(&url).send().await.map_err(failed)?;
+/// `step`, a request or a read of its answer, unless nothing arrives for `stall`.
+async fn unstalled<T>(
+    stall: Duration,
+    step: impl Future<Output = Result<T, reqwest_tls::Error>>,
+) -> Result<T, ReleaseError> {
+    let stalled = |_| ReleaseError::Failed(format!("nothing arrived for {} s", stall.as_secs()));
+    let answer = tokio::time::timeout(stall, step).await.map_err(stalled)?;
+    answer.map_err(failed)
+}
+
+/// A release file, whose answer must start within `stall`. One that is not there is
+/// Unsupported, not tried again: the tag does not exist, or its release does not publish the
+/// file.
+async fn request(client: &Client, url: String, stall: Duration) -> Result<Response, ReleaseError> {
+    let response = unstalled(stall, client.get(&url).send()).await?;
     if response.status() == StatusCode::NOT_FOUND {
         let file = url.rsplit('/').next().unwrap_or_default();
         let why = format!("there is no such release, or it has no {file}");

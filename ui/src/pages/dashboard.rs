@@ -19,8 +19,8 @@ pub(crate) mod tiles;
 use std::time::{Duration, SystemTime};
 
 use launcher_types::{
-    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, NodeInfo, PeerInfo, Phase,
-    at_tip_behind, eos_within,
+    EOS_WARNING_WINDOW, EosInfo, ExitClass, NodeDetails, NodeId, NodeInfo, NodeKind, PeerInfo,
+    Phase, at_tip_behind, eos_within,
     history::{SeriesKind, SeriesReply, Span},
     metrics::names,
 };
@@ -35,7 +35,7 @@ use crate::{
         icons::{check_icon, clock_icon, cross_icon, info_icon, warning_icon},
         updates::CheckForUpdate,
     },
-    format::{local_date_short, relative, thousands},
+    format::{local_date_short, named, relative, thousands},
     health::{
         Action, HealthInput, ResourceInput, Verdict, checkpoint_at_work, eos_advice, health_verdict,
     },
@@ -273,9 +273,10 @@ fn ask_for_peers_while_shown(state: AppState) {
 /// browser's timer and the backend call so a native test can drive them.
 #[derive(Clone, Copy)]
 struct SeriesAsks {
-    /// The node and span to ask about now, tracked: none while the page is not on screen in a
+    /// The node and span to ask about now, with how many times the node's data was deleted
+    /// ([`NodeState::chain_forgotten`]), tracked: none while the page is not on screen in a
     /// shown window.
-    wanted: Memo<Option<(String, Span)>>,
+    wanted: Memo<Option<(String, Span, u64)>>,
     /// What the answers brought.
     series: RwSignal<DashSeries>,
     /// An ask is out: one at a time, so answers land in the order they were asked for.
@@ -297,8 +298,9 @@ impl SeriesAsks {
         let wanted = Memo::new(move |_| {
             let on_screen = tab.get() == Tab::Dashboard && shown.get();
             on_screen.then(|| {
-                let node = selected.get().info.with(|info| info.id.as_str().to_owned());
-                (node, span_of(range.get()))
+                let node = selected.get();
+                let id = node.info.with(|info| info.id.as_str().to_owned());
+                (id, span_of(range.get()), node.chain_forgotten.get())
             })
         });
         SeriesAsks {
@@ -311,14 +313,15 @@ impl SeriesAsks {
     }
 
     /// Starts the series over for the `wanted` node and span, when they are not theirs: another
-    /// node's or span's points are not these. The effect runs it, then asks, whenever the
-    /// wanted node or span changes and when the page is shown again. An ask out then is for
-    /// the old ones, or from before, and the effect's own ask is not made while it is out: the
-    /// one out asks again as soon as it lands.
-    fn follow(self, wanted: &(String, Span)) {
-        let (node, span) = wanted;
+    /// node's or span's points are not these, nor those of a chain Delete node data deleted
+    /// since. The effect runs it, then asks, whenever the wanted node or span changes, when
+    /// the node's data is deleted and when the page is shown again. An ask out then is for the
+    /// old ones, or from before, and the effect's own ask is not made while it is out: the one
+    /// out asks again as soon as it lands.
+    fn follow(self, wanted: &(String, Span, u64)) {
+        let (node, span, chain) = wanted;
         self.series
-            .maybe_update(|series| series.follow(node, *span));
+            .maybe_update(|series| series.follow(node, *span, *chain));
         if self.out.get_value() {
             self.again.set_value(true);
         }
@@ -392,7 +395,7 @@ impl SeriesAsks {
 
 /// Asks for the shown node's series of the stored history and the computer's at once, then
 /// every [`SERIES_INTERVAL`], while the page is on screen in a shown window ([`SeriesAsks`]);
-/// another node or span starts them over.
+/// another node or span, and a deletion of the node's data, start them over.
 fn ask_for_series_while_shown(state: AppState, range: RwSignal<Range>) -> RwSignal<DashSeries> {
     let node = state.node().id();
     let series = RwSignal::new(DashSeries::new(
@@ -410,7 +413,7 @@ fn ask_for_series_while_shown(state: AppState, range: RwSignal<Range>) -> RwSign
             }
         });
     };
-    let first = move |wanted: &(String, Span)| {
+    let first = move |wanted: &(String, Span, u64)| {
         asks.follow(wanted);
         ask();
     };
@@ -458,6 +461,7 @@ pub(crate) fn with_health_input<R>(
                                             resources,
                                             now,
                                             phase_since,
+                                            woke_at: state.woke_at.get(),
                                         })
                                     })
                                 })
@@ -660,12 +664,15 @@ pub(crate) fn all_at_tip(behind: &[series::Point], height: &[series::Point]) -> 
         })
 }
 
-/// The Grafana line's sentence.
-pub(crate) fn grafana_line_text(has_url: bool) -> &'static str {
+/// The Grafana line's sentence, naming the program of a node of `kind`.
+pub(crate) fn grafana_line_text(has_url: bool, kind: NodeKind) -> String {
     if has_url {
-        "Detailed charts of zebrad's metrics live in the Grafana tab."
+        named(
+            "Detailed charts of zebrad's metrics live in the Grafana tab.",
+            kind,
+        )
     } else {
-        "Grafana is optional: the Grafana tab explains how to run it."
+        "Grafana is optional: the Grafana tab explains how to run it.".to_owned()
     }
 }
 
@@ -826,7 +833,10 @@ pub fn Dashboard() -> impl IntoView {
             <div class="chart-grid">
                 <LineChart
                     title="Blocks behind the tip"
-                    subtitle="zebrad's estimate of the tip minus the verified height, recorded every 10 s"
+                    subtitle=Signal::derive(move || {
+                        let kind = state.node().status.with(|status| status.kind);
+                        named("zebrad's estimate of the tip minus the verified height, recorded every 10 s", kind)
+                    })
                     data=behind
                     table_data=behind_rows
                     empty=empty(SeriesKind::Behind)
@@ -848,7 +858,12 @@ pub fn Dashboard() -> impl IntoView {
             <ActivityRow dash />
             <Details dash />
             <p class="dash-grafana muted">
-                <span>{move || grafana_line_text(has_grafana_url())}</span>
+                <span>
+                    {move || {
+                        let kind = state.node().status.with(|status| status.kind);
+                        grafana_line_text(has_grafana_url(), kind)
+                    }}
+                </span>
                 <button class="link" on:click=move |_| state.tab.set(Tab::Grafana)>
                     "Open the Grafana tab"
                 </button>
@@ -1489,6 +1504,56 @@ mod tests {
         });
     }
 
+    /// Sweep 4's V4: Delete node data left the node's statistics and metrics histories and its
+    /// last details in place, so the Dashboard went on showing the deleted chain until the
+    /// next run answered: the hero "100 %" / "At the chain tip · height 3,120,000", the Disk
+    /// tile's 312.4 GB and the Chain card's "Size on disk".
+    #[test]
+    fn deleted_node_data_leaves_the_dashboard_no_chain_to_show() {
+        let app = Owner::new();
+        app.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            node.record_details(Some(chain_details(1)));
+            node.record_metrics(Some(MetricsSnapshot {
+                at: at(1),
+                families: vec![family(
+                    names::DISK_BYTES,
+                    MetricKind::Gauge,
+                    312_400_000_000.0,
+                )],
+                peers: None,
+            }));
+            // The node stops: the page keeps its last values, muted.
+            node.record_stats(None);
+            node.record_details(None);
+            node.record_metrics(None);
+            node.record_status_at(Status::default(), at(2));
+            let selected = RwSignal::new(node);
+            let details = shown_details(selected);
+            let latest = || {
+                node.history
+                    .with_untracked(|history| history.sample_for(None))
+            };
+            let disk = || {
+                node.metrics_history
+                    .with_untracked(MetricsFacts::from_history)
+                    .and_then(|facts| facts.disk_bytes)
+            };
+            assert_eq!(latest().map(|sample| sample.height), Some(3_120_000));
+            assert_eq!(disk(), Some(312_400_000_000));
+            assert!(details.get_untracked().is_some());
+            // Settings > Delete node data succeeds.
+            node.forget_chain();
+            assert_eq!(latest(), None, "the hero and tiles have no height");
+            assert_eq!(disk(), None, "the Disk tile has no state size");
+            assert_eq!(
+                details.get_untracked(),
+                None,
+                "the Chain card has no size on disk"
+            );
+        });
+    }
+
     /// What a call to `get_series` asked for: the kind, the names and the `since`.
     type Asked = (SeriesKind, Vec<String>, Option<u64>);
 
@@ -1501,6 +1566,8 @@ mod tests {
         calls: Rc<RefCell<Vec<Asked>>>,
         held: Rc<Cell<bool>>,
         failing: Rc<Cell<bool>>,
+        /// The backend forgot the node's series (Delete node data): its answers have no points.
+        forgotten: Rc<Cell<bool>>,
         /// When the newest row was taken.
         at: Rc<Cell<u64>>,
     }
@@ -1511,6 +1578,7 @@ mod tests {
                 calls: Rc::default(),
                 held: Rc::default(),
                 failing: Rc::default(),
+                forgotten: Rc::default(),
                 at: Rc::new(Cell::new(1010)),
             }
         }
@@ -1541,6 +1609,7 @@ mod tests {
                 let points = (1000..=at)
                     .step_by(10)
                     .filter(|t| since.is_none_or(|since| *t > since))
+                    .filter(|_| !fake.forgotten.get())
                     // The fake's times are far below 2^53, exact in an f64.
                     .map(|t| (t as f64, Some((t - 1000) as f64 / 10.0 + 1.0)))
                     .collect();
@@ -1609,7 +1678,7 @@ mod tests {
             let page = app.child();
             let asks =
                 page.with(|| SeriesAsks::new(tab, shown, RwSignal::new(node), range, series));
-            let wanted = |span| Some(("zebrad-mainnet".to_owned(), span));
+            let wanted = |span| Some(("zebrad-mainnet".to_owned(), span, 0));
             assert_eq!(asks.wanted.get_untracked(), wanted(Span::H1));
             range.set(Range::Min15);
             assert_eq!(
@@ -1675,7 +1744,7 @@ mod tests {
             let from = api.count();
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
-            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1, 0));
             assert_eq!(series.with_untracked(DashSeries::version), 2);
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
@@ -1691,7 +1760,7 @@ mod tests {
             // started over, and the refresh's answers, which follow the points it had before,
             // are dropped (they would leave only the rows after its `since`) and the whole
             // span is asked for again.
-            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1, 0));
             assert_eq!(ask(), None);
             assert_eq!(FakeSeries::heights_at(series), [1000.0, 1010.0]);
             api.held.set(true);
@@ -1699,8 +1768,8 @@ mod tests {
             let from = api.count();
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
-            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
-            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1, 0));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1, 0));
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
             assert_eq!(api.sinces(from), [[Some(1010); 7], [None; 7]].concat());
@@ -1715,8 +1784,8 @@ mod tests {
             let from = api.count();
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
-            asks.follow(&("zebrad-mainnet".to_owned(), Span::H6));
-            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H6, 0));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1, 0));
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
             assert_eq!(api.sinces(from), [[Some(1020); 7], [None; 7]].concat());
@@ -1732,7 +1801,7 @@ mod tests {
             let from = api.count();
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
-            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1, 0));
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
             assert_eq!(
@@ -1747,14 +1816,14 @@ mod tests {
             let from = api.count();
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
-            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1, 0));
             shown.set(false);
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
             assert_eq!(api.sinces(from), [Some(1040); 7], "hidden");
             assert!(FakeSeries::heights_at(series).is_empty());
             shown.set(true);
-            asks.follow(&("zebrad-testnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-testnet".to_owned(), Span::H1, 0));
             assert_eq!(ask(), None);
             assert_eq!(api.sinces(from)[7..], [None; 7]);
             assert_eq!(FakeSeries::heights_at(series).len(), 5);
@@ -1778,7 +1847,7 @@ mod tests {
             let mut out = pin!(asks.ask(api.call()));
             assert!(poll(out.as_mut()).is_pending());
             let count = api.count();
-            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1));
+            asks.follow(&("zebrad-mainnet".to_owned(), Span::H1, 0));
             page.cleanup();
             api.held.set(false);
             assert_eq!(poll(out.as_mut()), Poll::Ready(None));
@@ -1786,6 +1855,52 @@ mod tests {
             let count = api.count();
             assert_eq!(ask(), None);
             assert_eq!(api.count(), count, "nothing is asked for a page that went");
+        });
+    }
+
+    /// V4's review: the Dashboard on screen when Delete node data ended went on drawing the
+    /// deleted chain. Its series asked only for the rows after those it had, the backend
+    /// answered none (it forgot them), and an answer with no points changes none: the Height
+    /// sparkline and its "+N", the Blocks behind and Peers charts and "At the tip for the whole
+    /// range" stayed until another node or span was picked. The deletion now starts the series
+    /// over, as another node does, and the whole span's answer replaces every line.
+    #[test]
+    fn deleted_node_data_starts_the_shown_dashboards_series_over() {
+        let app = Owner::new();
+        app.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            let (tab, shown, range) = (
+                RwSignal::new(Tab::Dashboard),
+                RwSignal::new(true),
+                RwSignal::new(Range::All),
+            );
+            let series = RwSignal::new(DashSeries::new("zebrad-mainnet", Span::All));
+            let asks = SeriesAsks::new(tab, shown, RwSignal::new(node), range, series);
+            let api = FakeSeries::default();
+            // What the page's effect does with the wanted node and span (follow, then ask), or
+            // its interval (the same: following the same ones again changes nothing).
+            let follow_and_ask = || {
+                let wanted = asks.wanted.get_untracked().expect("the page is on screen");
+                asks.follow(&wanted);
+                let mut ask = pin!(asks.ask(api.call()));
+                assert_eq!(poll(ask.as_mut()), Poll::Ready(None));
+            };
+            follow_and_ask();
+            assert_eq!(FakeSeries::heights_at(series), [1000.0, 1010.0]);
+            let before = asks.wanted.get_untracked();
+            // Settings > Delete node data succeeds, with the page on screen: the backend forgot
+            // the node's series.
+            api.forgotten.set(true);
+            node.forget_chain();
+            let from = api.count();
+            follow_and_ask();
+            assert_eq!(
+                FakeSeries::heights_at(series),
+                Vec::<f64>::new(),
+                "no point of the deleted chain"
+            );
+            assert_eq!(api.sinces(from), [None; 7], "the whole span");
+            assert_ne!(asks.wanted.get_untracked(), before, "the effect follows it");
         });
     }
 
@@ -1840,7 +1955,14 @@ mod tests {
             ),
             "Collecting samples… updates every 30 s"
         );
-        assert!(grafana_line_text(true).contains("Grafana tab"));
-        assert!(grafana_line_text(false).starts_with("Grafana is optional"));
+        assert_eq!(
+            grafana_line_text(true, NodeKind::Zebrad),
+            "Detailed charts of zebrad's metrics live in the Grafana tab."
+        );
+        assert_eq!(
+            grafana_line_text(true, NodeKind::Zakura),
+            "Detailed charts of zakurad's metrics live in the Grafana tab."
+        );
+        assert!(grafana_line_text(false, NodeKind::Zakura).starts_with("Grafana is optional"));
     }
 }

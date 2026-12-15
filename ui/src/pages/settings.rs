@@ -1,9 +1,10 @@
 //! The launcher settings form, plus the data directory, diagnostics and "Delete node data".
-//! Save sends the whole settings object to `set_settings`. With one node the form also holds
-//! that node's start at launch, stop grace period and network, as it did when they were the
-//! launcher's, and Save sends those the user changed to `update_node`; its data folder changes
-//! through `choose_data_dir` right away. With several nodes those fields are each node's and
-//! leave this page.
+//! Save sends `set_settings` the settings stored now with the launcher fields the user changed
+//! since the form was filled, so it does not undo a change made elsewhere meanwhile (the Grafana
+//! tab's URL). With one node the form also holds that node's start at launch, stop grace period
+//! and network, as it did when they were the launcher's, and Save sends those the user changed
+//! to `update_node`; its data folder changes through `choose_data_dir` right away. With several
+//! nodes those fields are each node's and leave this page.
 
 use launcher_types::{
     Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, Phase, STOP_GRACE_SECS, Settings, Theme,
@@ -108,6 +109,37 @@ fn node_update_to_send(
         ..NodeUpdate::default()
     };
     (update != NodeUpdate::default()).then_some(update)
+}
+
+/// What Save sends to `set_settings` when the form's launcher fields read `edited` and were
+/// filled from `base`: the settings stored now (`stored`) with the fields the user changed
+/// since the form was filled; nothing when that changes nothing. A change made elsewhere (the
+/// Grafana tab's "Use this", another window) does not refill the form over a pending edit, so
+/// a field the user did not touch may hold an older value, and sending it would undo that
+/// change.
+fn settings_to_send(base: &Settings, edited: &Settings, stored: &Settings) -> Option<Settings> {
+    fn pick<T: Clone + PartialEq>(edited: &T, base: &T, stored: &T) -> T {
+        if edited != base { edited } else { stored }.clone()
+    }
+    // Each field is named, so a new one must say here whether Save sends it.
+    let Settings {
+        schema_version: _,
+        update_mode,
+        close_to_tray,
+        grafana_url,
+        first_run_done: _,
+        theme,
+        crawl_network,
+    } = edited;
+    let send = Settings {
+        update_mode: pick(update_mode, &base.update_mode, &stored.update_mode),
+        close_to_tray: pick(close_to_tray, &base.close_to_tray, &stored.close_to_tray),
+        grafana_url: pick(grafana_url, &base.grafana_url, &stored.grafana_url),
+        theme: pick(theme, &base.theme, &stored.theme),
+        crawl_network: pick(crawl_network, &base.crawl_network, &stored.crawl_network),
+        ..stored.clone()
+    };
+    (send != *stored).then_some(send)
 }
 
 /// The node the form's node fields are for (the selected one) and whether they are shown (one
@@ -256,6 +288,8 @@ fn crawl_text(running: &[Network]) -> String {
 pub fn SettingsPage() -> impl IntoView {
     let state = AppState::get();
     let draft = RwSignal::new(None::<Settings>);
+    // The settings `draft` was filled from: Save sends only the launcher fields edited since.
+    let settings_base = RwSignal::new(None::<Settings>);
     let node_draft = RwSignal::new(None::<NodeChoices>);
     // The node `node_draft` was filled from, with its choices then: Save sends only the
     // fields edited since, and only to that node.
@@ -299,6 +333,7 @@ pub fn SettingsPage() -> impl IntoView {
             (Some(loaded), Some(node)) => TextFields::from_stored(loaded, node),
             _ => TextFields::default(),
         });
+        settings_base.set(loaded.clone());
         draft.set(loaded);
         reset_node();
     };
@@ -396,7 +431,13 @@ pub fn SettingsPage() -> impl IntoView {
             stop_grace_secs,
             ..node_choices
         };
-        let stored = state.settings.get_untracked();
+        let settings_update = match (
+            settings_base.get_untracked(),
+            state.settings.get_untracked(),
+        ) {
+            (Some(base), Some(stored)) => settings_to_send(&base, &settings, &stored),
+            _ => Some(settings),
+        };
         let node = state.node_untracked();
         let shown = state.nodes.with_untracked(|nodes| nodes.len() <= 1);
         let node_update = stored_node.get_untracked().and_then(|stored_node| {
@@ -408,7 +449,7 @@ pub fn SettingsPage() -> impl IntoView {
         outcome.clear();
         spawn_local(async move {
             let mut saved = Ok(());
-            if stored.as_ref() != Some(&settings) {
+            if let Some(settings) = settings_update {
                 match api::set_settings(settings).await {
                     Ok(stored) => state.settings.set(Some(stored)),
                     Err(error) => saved = Err(error),
@@ -707,6 +748,33 @@ fn take_free_space(
     }
 }
 
+/// Reads the free space at the folder in use with `read` each time the row comes `on_screen`,
+/// and while it is, when the folder changes or a deletion of the node data ends (`deleting`
+/// goes false). Settings stays mounted ([`crate::app::Tab::stays_mounted`]): its first read,
+/// while Zeal opens, would otherwise be its last, for days with the window in the tray. A new
+/// folder's figure is unread until its read lands; the same folder's stays until the new one.
+fn read_free_space(
+    dir_in_use: Memo<Option<String>>,
+    on_screen: Signal<bool>,
+    deleting: Signal<bool>,
+    free_in_use: RwSignal<Option<Option<u64>>>,
+    read: impl Fn(String) + 'static,
+) {
+    Effect::new(move |read_for: Option<Option<String>>| {
+        let dir = dir_in_use.get();
+        if read_for.as_ref() != Some(&dir) {
+            free_in_use.set(None);
+        }
+        if on_screen.get()
+            && !deleting.get()
+            && let Some(dir) = &dir
+        {
+            read(dir.clone());
+        }
+        dir
+    });
+}
+
 /// The node's data folder, with "Change…" (folder picker, then `choose_data_dir`). It is saved
 /// right away, not by the form's Save.
 #[component]
@@ -714,26 +782,31 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
     let state = AppState::get();
     let allowed = data_change_open(state);
     let outcome = Transient::<Result<String, String>>::new();
-    // The free space at the folder in use, read (read-only) when the row mounts and whenever
-    // the folder changes.
+    // The free space at the folder in use, read (read-only) each time the page comes on screen
+    // and while it is, when the folder changes or Delete node data ends ([`read_free_space`]).
     let dir_in_use = Memo::new(move |_| {
         state
             .nodes_loaded
             .get()
             .then(|| state.node().info.with(|info| info.data_dir.clone()))
     });
+    let on_screen = Memo::new(move |_| state.tab.get() == Tab::Settings && state.shown.get());
+    let deleting = Memo::new(move |_| busy.get() == Some(Mutation::DeleteNodeData));
     // `None` while unread; `Some(None)` when the backend could not tell.
     let free_in_use = RwSignal::new(None::<Option<u64>>);
-    Effect::new(move |_| {
-        free_in_use.set(None);
-        let Some(dir) = dir_in_use.get() else {
-            return;
-        };
+    let read = move |dir: String| {
         spawn_local(async move {
             let free = api::free_space(dir.clone()).await.ok().flatten();
             take_free_space(dir_in_use, free_in_use, &dir, free);
         });
-    });
+    };
+    read_free_space(
+        dir_in_use,
+        on_screen.into(),
+        deleting.into(),
+        free_in_use,
+        read,
+    );
 
     let change = move |_| {
         if busy.get_untracked().is_some() {
@@ -983,6 +1056,16 @@ fn Diagnostics() -> impl IntoView {
     }
 }
 
+/// What "Delete node data" says once the deletion freed `freed` bytes. The backend returns 0
+/// when it did not measure the state, which is not shown as "0 bytes".
+fn deleted_text(freed: u64) -> String {
+    if freed > 0 {
+        format!("Deleted the node data, freeing {}.", bytes(freed))
+    } else {
+        "Deleted the node data.".to_owned()
+    }
+}
+
 /// "Delete node data": deletes the chain state after the user types [`DELETE_WORD`]. Only while
 /// zebrad is stopped or failed.
 #[component]
@@ -1005,10 +1088,15 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         }
         busy.set(Some(Mutation::DeleteNodeData));
         outcome.clear();
-        let node = state.node_untracked().id();
+        // The node the user asked about, whichever is shown once the deletion ends.
+        let node = state.node_untracked();
+        let id = node.id();
         spawn_local(async move {
-            outcome.report(match api::delete_node_data(&node).await {
-                Ok(freed) => Ok(format!("Deleted the node data, freeing {}.", bytes(freed))),
+            outcome.report(match api::delete_node_data(&id).await {
+                Ok(freed) => {
+                    node.forget_chain();
+                    Ok(deleted_text(freed))
+                }
                 Err(error) => Err(format!("Could not delete the node data: {error}")),
             });
             busy.set(None);
@@ -1119,6 +1207,70 @@ mod tests {
         assert!(free_in_use.is_disposed());
     }
 
+    /// Sweep 2's T10: Settings stays mounted, so the data folder's free space was read once,
+    /// while Zeal opened. Days of sync later, or after Delete node data, the row still showed
+    /// that figure, with or without the low-space warning it had then.
+    #[test]
+    fn the_free_space_is_read_each_time_settings_comes_on_screen_and_after_a_deletion() {
+        use crate::app::tests::{run_tasks, test_tasks};
+
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let dir = RwSignal::new(Some("/data".to_owned()));
+            let dir_in_use = Memo::new(move |_| dir.get());
+            let (on_screen, deleting) = (RwSignal::new(true), RwSignal::new(false));
+            let free_in_use = RwSignal::new(None::<Option<u64>>);
+            let reads = StoredValue::new(Vec::<String>::new());
+            let read = move |dir| reads.update_value(|reads| reads.push(dir));
+            read_free_space(
+                dir_in_use,
+                on_screen.into(),
+                deleting.into(),
+                free_in_use,
+                read,
+            );
+            run_tasks();
+            assert_eq!(reads.get_value(), ["/data"], "the page shows");
+            free_in_use.set(Some(Some(400_000_000_000)));
+            // The Dashboard, or the window hidden to the tray, then Settings again.
+            on_screen.set(false);
+            run_tasks();
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 2, "the page shows again");
+            // The figure read before stays until the new one lands.
+            assert_eq!(free_in_use.get_untracked(), Some(Some(400_000_000_000)));
+            // Delete node data: read once it ends, not as it starts.
+            deleting.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 2, "the deletion starts");
+            deleting.set(false);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 3, "the deletion ends");
+            // Hidden, the folder changes: its old figure goes at once, and it is read as the
+            // page shows again.
+            on_screen.set(false);
+            dir.set(Some("/big".to_owned()));
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 3, "a hidden page reads nothing");
+            assert_eq!(free_in_use.get_untracked(), None);
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value()[3..], ["/big"]);
+        });
+    }
+
+    #[test]
+    fn a_deletion_of_unknown_size_does_not_say_it_freed_0_bytes() {
+        // The backend returns 0 for a state it did not measure, as for a node's.
+        assert_eq!(deleted_text(0), "Deleted the node data.");
+        assert_eq!(
+            deleted_text(312_400_000_000),
+            "Deleted the node data, freeing 312.4 GB."
+        );
+    }
+
     #[test]
     fn stop_grace_must_be_in_range() {
         assert_eq!(parse_stop_grace(" 60 "), Ok(60));
@@ -1189,6 +1341,67 @@ mod tests {
         assert_eq!(
             node_update_to_send(true, None, &a_without_autostart, &a, &on_a),
             None
+        );
+    }
+
+    #[test]
+    fn save_sends_only_the_launcher_fields_the_user_changed_over_what_is_stored() {
+        let base = Settings::default();
+        assert_eq!(base.grafana_url, None);
+        // Dark chosen here and not saved, then Grafana connected on its own tab.
+        let edited = Settings {
+            theme: Theme::Dark,
+            ..base.clone()
+        };
+        let connected = Settings {
+            grafana_url: Some("http://127.0.0.1:3000/d/zebra".into()),
+            ..base.clone()
+        };
+        // Save keeps the dashboard the user never touched here, and stores Dark.
+        assert_eq!(
+            settings_to_send(&base, &edited, &connected),
+            Some(Settings {
+                theme: Theme::Dark,
+                ..connected.clone()
+            })
+        );
+        // A URL typed here wins over the one stored elsewhere since, and so does clearing it.
+        let typed = Settings {
+            grafana_url: Some("http://localhost:3001".into()),
+            ..edited.clone()
+        };
+        assert_eq!(
+            settings_to_send(&base, &typed, &connected),
+            Some(typed.clone())
+        );
+        let cleared = Settings {
+            grafana_url: None,
+            ..connected.clone()
+        };
+        assert_eq!(
+            settings_to_send(&connected, &cleared, &connected),
+            Some(cleared)
+        );
+        // The theme was set back to the one the form was filled with, and Dark was stored
+        // since in another window: Save does not undo it.
+        let dark_elsewhere = Settings {
+            theme: Theme::Dark,
+            ..base.clone()
+        };
+        assert_eq!(settings_to_send(&base, &base, &dark_elsewhere), None);
+        // An edit that matches what is stored now sends nothing either.
+        assert_eq!(settings_to_send(&base, &edited, &dark_elsewhere), None);
+        // Network crawling turned on here is sent, over the dashboard connected elsewhere.
+        let crawling = Settings {
+            crawl_network: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            settings_to_send(&base, &crawling, &connected),
+            Some(Settings {
+                crawl_network: true,
+                ..connected.clone()
+            })
         );
     }
 

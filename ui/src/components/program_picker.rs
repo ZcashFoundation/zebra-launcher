@@ -79,6 +79,9 @@ pub struct ProgramChoice {
     reads: StoredValue<u64>,
     /// Whether "Download now" waits for its download.
     fetching: RwSignal<bool>,
+    /// Why "Look now" did not fetch every kind's list, shown under it while no release is
+    /// listed. A list that comes ends it, so another kind's failure does not stay under it.
+    unlisted: RwSignal<Option<String>>,
     /// How many times a node's program was shown ([`show`](Self::show)): a file picked for one
     /// is dropped once another is shown.
     shown: StoredValue<u64>,
@@ -96,6 +99,7 @@ impl ProgramChoice {
             releases: RwSignal::new(Vec::new()),
             reads: StoredValue::new(0),
             fetching: RwSignal::new(false),
+            unlisted: RwSignal::new(None),
             shown: StoredValue::new(0),
         }
     }
@@ -107,6 +111,7 @@ impl ProgramChoice {
         self.show(&NodeProgram::Bundled);
         self.new_read();
         self.fetching.set(false);
+        self.unlisted.set(None);
         self.releases.set(Vec::new());
         self.source.set(if kind.bundled() {
             Source::Bundled
@@ -229,10 +234,14 @@ impl ProgramChoice {
     }
 
     /// Takes the `list` that the read `mine` gave, unless a newer read started. With no tag
-    /// picked, it picks the newest release a node can take. Whether to read again.
+    /// picked, it picks the newest release a node can take. A list with releases ends a "Look
+    /// now" failure. Whether to read again.
     fn take_releases(self, list: Vec<ReleaseInfo>, mine: u64) -> bool {
         if self.reads.try_get_value() != Some(mine) {
             return false;
+        }
+        if !list.is_empty() {
+            self.unlisted.set(None);
         }
         if self.tag.with_untracked(String::is_empty)
             && let Some(newest) =
@@ -247,13 +256,43 @@ impl ProgramChoice {
     }
 }
 
+/// Reads `kind`'s releases with `read` each time the picker comes `on_screen`, and while it is
+/// on screen, when the kind changes or a start of the node begins or ends the download of its
+/// release (`downloading`). Node settings stays mounted ([`crate::app::Tab::stays_mounted`]):
+/// its picker's first read, while Zeal opens, would otherwise be its last.
+fn read_on_screen(
+    kind: Signal<NodeKind>,
+    on_screen: Signal<bool>,
+    downloading: Signal<Option<String>>,
+    read: impl Fn(NodeKind) + 'static,
+) {
+    Effect::new(move |_| {
+        let kind = kind.get();
+        downloading.track();
+        if on_screen.get() {
+            read(kind);
+        }
+    });
+}
+
 /// The program picker: the sources a node of `kind` may take, and the pick of the one chosen.
-/// The release list is read when the picker shows and again every 2 s while a release
-/// downloads, until the choice starts over; off Linux there are no releases to pick.
+/// The release list is read each time the picker comes on screen, and while it is, when the
+/// kind changes or a start of the node begins or ends a download ([`read_on_screen`]); then
+/// again every 2 s while a release downloads, until the choice starts over. While it lists
+/// none, "Look now" fetches the lists and says why one was not. Off Linux there are no
+/// releases to pick.
 #[component]
 pub fn ProgramPicker(
     choice: ProgramChoice,
     #[prop(into)] kind: Signal<NodeKind>,
+    /// Whether the picker is on screen: in a shown window, and on a page that stays mounted,
+    /// while its tab is on screen.
+    #[prop(into)]
+    on_screen: Signal<bool>,
+    /// The release a start of the node downloads first ([`launcher_types::Status::downloading`]),
+    /// for a picker that shows a node's program.
+    #[prop(into, optional)]
+    downloading: Signal<Option<String>>,
     beta_unavailable: bool,
 ) -> impl IntoView {
     let offered = api::releases_offered();
@@ -266,12 +305,11 @@ pub fn ProgramPicker(
             choice.read_releases(kind);
         }
     };
-    Effect::new(move |_| {
-        let _ = kind.get();
-        if offered {
-            read();
-        }
-    });
+    if offered {
+        read_on_screen(kind, on_screen, downloading, move |kind| {
+            choice.read_releases(kind)
+        });
+    }
     let picked = move || {
         let tag = choice.tag.with(|tag| tag.trim().to_owned());
         let state = choice.releases.with(|releases| {
@@ -296,9 +334,11 @@ pub fn ProgramPicker(
         read();
     };
     let refresh = move |_| {
+        choice.unlisted.set(None);
         spawn_local(async move {
             if let Err(why) = api::refresh_releases().await {
-                failure.try_set(Some(format!("Could not list the releases: {why}")));
+                let why = format!("Could not list the releases: {why}");
+                choice.unlisted.try_set(Some(why));
             }
             read();
         });
@@ -345,6 +385,7 @@ pub fn ProgramPicker(
                     "Zeal has not listed any releases yet. "
                     <button type="button" on:click=refresh>"Look now"</button>
                 </p>
+                {move || choice.unlisted.get().map(|text| view! { <p class="error" role="alert">{text}</p> })}
             })}
         }
     };
@@ -486,6 +527,48 @@ mod tests {
         }
     }
 
+    /// Sweep 2's T15: Node settings stays mounted, so its picker read the releases once, while
+    /// Zeal opened. A release that a start of the node downloaded still said "not downloaded
+    /// yet", and the releases listed since never showed.
+    #[test]
+    fn the_releases_are_read_each_time_the_picker_comes_on_screen() {
+        use crate::app::tests::{run_tasks, test_tasks};
+
+        test_tasks();
+        let owner = Owner::new();
+        owner.with(|| {
+            let kind = RwSignal::new(NodeKind::Zakura);
+            let (on_screen, downloading) = (RwSignal::new(true), RwSignal::new(None));
+            let reads = StoredValue::new(Vec::new());
+            let read = move |kind| reads.update_value(|reads| reads.push(kind));
+            read_on_screen(kind.into(), on_screen.into(), downloading.into(), read);
+            run_tasks();
+            assert_eq!(reads.get_value(), [NodeKind::Zakura], "the page shows");
+            // The Dashboard, then Node settings again.
+            on_screen.set(false);
+            run_tasks();
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 2, "the page shows again");
+            // "Restart now": the start downloads the node's release, then runs it.
+            downloading.set(Some("v1.9.2".to_owned()));
+            run_tasks();
+            downloading.set(None);
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 4, "the download begins and ends");
+            // Hidden, a node of the other kind is picked and starts a download: nothing is
+            // read until the page shows again, then the releases of the kind it shows.
+            on_screen.set(false);
+            kind.set(NodeKind::Zebrad);
+            downloading.set(Some("v7.3.0".to_owned()));
+            run_tasks();
+            assert_eq!(reads.get_value().len(), 4, "a hidden page reads nothing");
+            on_screen.set(true);
+            run_tasks();
+            assert_eq!(reads.get_value()[4..], [NodeKind::Zebrad]);
+        });
+    }
+
     #[test]
     fn the_releases_are_read_past_the_picker_until_the_choice_starts_over() {
         let owner = Owner::new();
@@ -526,6 +609,35 @@ mod tests {
         choice.start_over(NodeKind::Zebrad);
         assert!(!choice.take_releases(downloading(), mine));
         assert!(choice.releases.with_untracked(Vec::is_empty));
+    }
+
+    /// Sweep 3 U6 review: "Look now" fails when any kind's list is not fetched. A Zebra picker
+    /// whose "Look now" listed Zebra's releases while GitHub refused Zakura's kept "Could not
+    /// list the releases: Zakura: ... 403" under them until "Download now" or "Choose…".
+    #[test]
+    fn a_look_now_failure_ends_once_the_releases_are_listed() {
+        let owner = Owner::new();
+        let choice = owner.with(ProgramChoice::new);
+        choice.source.set(Source::Release);
+        let refused = || Some("Could not list the releases: Zakura: 403 Forbidden".to_owned());
+        let mine = choice.new_read().expect("the choice lives");
+        choice.unlisted.set(refused());
+        // Nothing listed yet: the failure says why.
+        choice.take_releases(Vec::new(), mine);
+        assert_eq!(choice.unlisted.get_untracked(), refused());
+        let zebra = ReleaseInfo {
+            kind: NodeKind::Zebrad,
+            tag: "v7.3.0".into(),
+            published_at: 1,
+            in_window: true,
+            state: ReleaseState::Listed,
+        };
+        choice.take_releases(vec![zebra], mine);
+        assert_eq!(choice.unlisted.get_untracked(), None);
+        // The add-node dialog keeps its choice: a failure does not show again when it reopens.
+        choice.unlisted.set(refused());
+        choice.start_over(NodeKind::Zebrad);
+        assert_eq!(choice.unlisted.get_untracked(), None);
     }
 
     #[test]

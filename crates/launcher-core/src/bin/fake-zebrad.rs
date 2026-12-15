@@ -29,6 +29,9 @@
 //!
 //! | `panic` | panics after start-up, before its RPC opens: an abort (134) as zebrad, exit 101 as Zakura |
 //! | `quic-in-use` | as Zakura, logs that its QUIC listener's address is in use and exits 1, before its RPC opens |
+//! | `config-refused` | as Zakura 1.9.1 refuses a configuration it loaded (`mining.miner_mesh` without the v2 stack): prints its fatal error line to stderr and exits 1, before any log line |
+//! | `storage-refused` | as Zakura 1.9.1 refuses a pruned `tx_retention` under its floor: logs the WARN `shutting down Zakura due to an error` line saying `invalid state storage configuration` and exits 1, after `initializing node state` |
+//! | `caught-panic` | like `ok`, but prints a panic's report to stderr after start-up and runs on, as Zakura does after a panic it catches; the panic's text says "already in use" |
 //!
 //! `FAKE_ZEBRAD_IMPL=zakura` plays Zakura: `zakurad 1.9.1 --version`, `zakurad::` and
 //! `zakura_` targets, "Zakura" and "zakura" in its configuration and fatal errors, a locked
@@ -93,8 +96,11 @@
 //! `getblockchaininfo`: that gives height 0, the genesis hash and an
 //! estimated height of 0, and `getdeprecationinfo` dates the end of support
 //! from the highest checkpoint (see [`end_of_service`]).
+//! `FAKE_ZEBRAD_ESTIMATED_HEIGHT=N` makes `getblockchaininfo`'s estimated
+//! height `N` (default 2,510,000, 10,000 blocks above the tip) and its
+//! verification progress the tip's share of it, as zebrad computes it.
 //! `FAKE_ZEBRAD_SYNCED=1` makes it a synced node: `getblockchaininfo` estimates the tip at its
-//! own height, with a progress of 1.0, where by default it is still syncing (83.33 %).
+//! own height, with a progress of 1.0, where by default it is still syncing (99.60 %).
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
@@ -330,6 +336,13 @@ fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    if mode == "config-refused" {
+        let fatal = if zakura() { "zakura" } else { "zebrad" };
+        eprintln!(
+            "error: {fatal} fatal error: I/O operation failed: mining.miner_mesh requires the Zakura P2P v2 stack; set network.p2p_stack to \"zakura\" or \"dual\""
+        );
+        return ExitCode::from(1);
+    }
     // No handler is installed yet: a SIGTERM now takes its default action.
     std::thread::sleep(env_millis("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS", 0));
 
@@ -467,6 +480,11 @@ async fn run(
         "zebrad::commands::start",
         "initializing node state",
     );
+    if mode == "storage-refused" {
+        return shut_down_on_error(
+            "invalid state storage configuration: invalid pruning configuration: tx_retention (5000) must be at least 10000 on Mainnet so pruning cannot delete data within the reorg/rollback window",
+        );
+    }
     log(
         "INFO",
         None,
@@ -626,6 +644,15 @@ async fn run(
                 reported_version()
             ),
         ),
+        // Zakura's panic hook prints the report of a panic it catches, as of a peer's task,
+        // and the node runs on.
+        "caught-panic" => {
+            eprintln!(
+                "\nthread 'tokio-runtime-worker' ({}) panicked at zakura-network/src/peer/codec.rs:625:21:",
+                std::process::id()
+            );
+            eprintln!("fake-zebrad: simulated caught panic, whose text says already in use");
+        }
         "non-utf8" => {
             let mut stdout = std::io::stdout().lock();
             let _ = stdout.write_all(b"\xff\xfe invalid utf-8 bytes on this line\n");
@@ -1374,6 +1401,13 @@ fn without_a_tip(mut info: Value) -> Value {
     info
 }
 
+/// `getblockchaininfo`'s estimated height: `FAKE_ZEBRAD_ESTIMATED_HEIGHT`, or 10,000 blocks above
+/// the tip ([`chain::TIP`]), about 9 days at 75 s: a node catching up, close enough for the
+/// monitor to date its end of support by its lag.
+fn estimated_height() -> u64 {
+    env_u64("FAKE_ZEBRAD_ESTIMATED_HEIGHT", 2_510_000)
+}
+
 /// zebrad-shaped responses, trimmed to a plausible subset of fields.
 fn canned(method: &str) -> Value {
     match method {
@@ -1382,13 +1416,13 @@ fn canned(method: &str) -> Value {
             "blocks": chain::TIP,
             "headers": 2_500_001,
             "difficulty": 123_456_789.5,
-            "verificationprogress": 0.8333,
+            "verificationprogress": chain::TIP as f64 / estimated_height() as f64,
             "chainwork": 0,
             "pruned": false,
             "size_on_disk": 321_000_000_000_u64,
             "commitments": 0,
             "bestblockhash": "0000000001c2a8f4b4a2a1e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3",
-            "estimatedheight": 3_000_000,
+            "estimatedheight": estimated_height(),
             "chainSupply": {
                 "chainValue": 15_937_500.0,
                 "chainValueZat": 1_593_750_000_000_000_u64,

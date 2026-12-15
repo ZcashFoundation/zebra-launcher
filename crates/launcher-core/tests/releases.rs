@@ -1,12 +1,16 @@
 //! The releases task against a local fake release server: a release verified and kept, its
 //! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
 //! rejected for good, a program that does not run here unsupported, as a release not published
-//! or not signed is, failed downloads a node uses retried later, the size and time bounds, and
-//! cleanup; `window` over random lists; and the registry's
+//! or not signed is, failed downloads a node uses retried later, a refresh whose list is not
+//! fetched saying why and fetched again 5 minutes later, a list refresh or a retry that
+//! came due while the computer slept run soon after it wakes, the size bound, a stalled
+//! download failing and a slow one finishing, and cleanup; `window` over random lists; and the
+//! registry's
 //! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
 //! a stop, not spawned again when the program changed since but downloaded again by a start,
 //! kept running when a restart's release cannot be had, given the release saved while it ran
-//! before a config apply's restart, removed with its release, and retiring
+//! before a config apply's restart, its status naming that release while it downloads, and no
+//! longer once the node stops meanwhile, removed with its release, and retiring
 //! it at their end of support. Linux only, as releases are. The server plays Zakura's v1.9.1
 //! from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key, whose
 //! program runs fake-zebrad, or from a folder beside it whose program does not.
@@ -22,7 +26,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -82,6 +86,8 @@ enum Archive {
     Endless,
     /// A length, ten bytes, then nothing.
     Stalls,
+    /// The good one, a byte every 15 ms: over 3 s, while bytes keep arriving.
+    Slow,
 }
 
 struct Site {
@@ -90,12 +96,15 @@ struct Site {
     list: String,
     sums: Vec<u8>,
     archive: Archive,
+    /// How many list requests, the first ones, GitHub refuses with 403, as its rate limit does.
+    refuse_lists: AtomicUsize,
 }
 
-/// The requests for a release's files, and the list requests answered with 304.
+/// The requests for a release's files, the list requests, and those answered with 304.
 #[derive(Clone, Default)]
 struct Counts {
     downloads: Arc<AtomicUsize>,
+    lists: Arc<AtomicUsize>,
     not_modified: Arc<AtomicUsize>,
 }
 
@@ -126,7 +135,15 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
         counts.downloads.fetch_add(1, Ordering::SeqCst);
     }
     let (status, extra, body) = if path.starts_with("/repos/zakura-core/zakura/releases") {
-        if head.contains(&format!("if-none-match: {ETAG}")) {
+        counts.lists.fetch_add(1, Ordering::SeqCst);
+        let refused = (site.refuse_lists)
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if refused {
+            ("403 Forbidden", String::new(), Vec::new())
+        } else if head.contains(&format!("if-none-match: {ETAG}")) {
             counts.not_modified.fetch_add(1, Ordering::SeqCst);
             ("304 Not Modified", String::new(), Vec::new())
         } else {
@@ -162,6 +179,20 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
                 let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n0123456789";
                 let _ = stream.write_all(head.as_bytes()).await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;
+                return;
+            }
+            Archive::Slow => {
+                let archive = fixture(site.dir, "zakurad-v1.9.1.tar.gz");
+                let len = archive.len();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                let _ = stream.set_nodelay(true);
+                let _ = stream.write_all(head.as_bytes()).await;
+                for byte in archive {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    if stream.write_all(&[byte]).await.is_err() {
+                        return;
+                    }
+                }
                 return;
             }
         }
@@ -214,6 +245,7 @@ fn site_of(dir: &'static str) -> Site {
         list: list(&[(TAG, 2), ("v1.9.0", 30)]),
         sums: fixture(dir, "SHA256SUMS.txt"),
         archive: Archive::Good,
+        refuse_lists: AtomicUsize::new(0),
     }
 }
 
@@ -282,8 +314,8 @@ async fn a_release_is_verified_kept_and_its_list_revalidated() {
     assert_eq!(counts.downloads.load(Ordering::SeqCst), downloads);
 
     // The second list request sends the ETag back, and the 304 keeps the list.
-    within(handle.refresh()).await;
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
+    within(handle.refresh()).await.expect("listed");
     assert!(counts.not_modified.load(Ordering::SeqCst) >= 1);
     let fetched = release(&handle, TAG).expect("listed");
     assert!(matches!(fetched.state, ReleaseState::Verified { .. }));
@@ -471,6 +503,169 @@ async fn a_failed_download_a_node_uses_is_tried_again_after_5_then_30_minutes_an
     forgotten.expect("forgotten").expect("the task runs");
 }
 
+/// How many seconds each sleep test's computer slept: its wall clock is that far ahead of the
+/// monotonic one, which stops while a Linux computer sleeps. One per test, as `cargo test` runs
+/// them side by side in one process.
+static SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The wall clock of sleep test `N`'s computer.
+fn wall<const N: usize>() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(SLEPT[N].load(Ordering::SeqCst))
+}
+
+/// [`wall`] in seconds since the Unix epoch.
+fn wall_secs<const N: usize>() -> u64 {
+    wall::<N>()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs()
+}
+
+/// Sweep 1 S7: the lists were fetched again 6 hours awake after the last, as the monotonic
+/// clock counts, so a laptop asleep overnight fetched them hours after it woke. They come due
+/// by the wall clock too, and are fetched within a minute of waking.
+#[tokio::test]
+async fn the_lists_due_while_the_computer_slept_are_fetched_soon_after_it_wakes() {
+    let (addr, counts) = serve(site(Archive::Good)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(ReleasesConfig {
+        wall_clock: wall::<0>,
+        ..config(root.path(), addr)
+    });
+    // The lists fetched when Zeal opens.
+    let mut watch = handle.watch();
+    let fetched = within(watch.wait_for(|all| !all.is_empty())).await;
+    fetched.expect("the task runs");
+    assert_eq!(counts.not_modified.load(Ordering::SeqCst), 0);
+
+    // Waiting takes no time from here. The test looks every second, so the clock never jumps
+    // past a timeout while the server answers.
+    tokio::time::pause();
+    // Asleep for 7 hours: the wall clock moves on, the monotonic one does not.
+    SLEPT[0].fetch_add(7 * 60 * 60, Ordering::SeqCst);
+    let refreshed = async {
+        while counts.not_modified.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let refreshed = tokio::time::timeout(Duration::from_secs(2 * 60), refreshed).await;
+    refreshed.expect("the lists are fetched again within minutes of waking");
+}
+
+/// Sweep 3 U6: a refresh whose list was not fetched said nothing, so the program picker's
+/// "Look now" did nothing visible while GitHub refused the list. It fails, naming the kind and
+/// why, and keeps the last good list; one fetched again succeeds.
+#[tokio::test]
+async fn a_refresh_whose_list_is_not_fetched_says_why() {
+    let site = Site {
+        refuse_lists: AtomicUsize::new(2),
+        ..site(Archive::Good)
+    };
+    let (addr, counts) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(config(root.path(), addr));
+    // The lists fetched when Zeal opens, refused, then the refresh asked for.
+    within(async {
+        while counts.lists.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let refreshed = within(handle.refresh()).await;
+    let Err(ReleaseError::Failed(why)) = refreshed else {
+        panic!("{refreshed:?}");
+    };
+    assert!(why.starts_with("Zakura: ") && why.contains("403"), "{why}");
+    assert!(handle.watch().borrow().is_empty());
+
+    assert_eq!(within(handle.refresh()).await, Ok(()));
+    assert!(release(&handle, TAG).is_some_and(|release| release.in_window));
+    assert_eq!(counts.lists.load(Ordering::SeqCst), 3);
+}
+
+/// Sweep 3 U6: a list fetch that failed (GitHub's rate limit, say, or no network yet when Zeal
+/// opened) was only logged, and the lists were fetched again 6 hours later, so the add-node
+/// dialog listed no releases for hours. A list not fetched is fetched again after 5 minutes.
+#[tokio::test]
+async fn a_list_not_fetched_is_fetched_again_after_5_minutes() {
+    let site = Site {
+        refuse_lists: AtomicUsize::new(1),
+        ..site(Archive::Good)
+    };
+    let (addr, counts) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(config(root.path(), addr));
+    // The lists fetched when Zeal opens: refused.
+    within(async {
+        while counts.lists.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    // Waiting takes no time from here. The test looks every second, so the clock never jumps
+    // past a timeout while the server answers.
+    tokio::time::pause();
+    let refused = tokio::time::Instant::now();
+    let watch = handle.watch();
+    let listed = async {
+        while watch.borrow().is_empty() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let listed = tokio::time::timeout(Duration::from_secs(60 * 60), listed).await;
+    listed.expect("the lists are fetched again within the hour");
+    let waited = refused.elapsed();
+    let window = Duration::from_secs(4 * 60)..Duration::from_secs(6 * 60);
+    assert!(window.contains(&waited), "fetched again after {waited:?}");
+    assert_eq!(counts.lists.load(Ordering::SeqCst), 2);
+}
+
+/// Sweep 1 S7: a failed download was tried again 5 minutes awake after it failed, as the
+/// monotonic clock counts, so after a night asleep the picker said "tried again in 0 s" well
+/// before it was. Its retry comes due by the wall clock too, and runs within a minute of waking.
+#[tokio::test(start_paused = true)]
+async fn a_failed_download_due_while_the_computer_slept_is_tried_again_soon_after_it_wakes() {
+    // A port nothing listens on any more, so each try fails at once.
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port");
+    let root = tempfile::tempdir().expect("tempdir");
+    let handle = releases::spawn(ReleasesConfig {
+        wall_clock: wall::<1>,
+        ..config(root.path(), addr)
+    });
+    let retry_at = |state: &ReleaseState| match state {
+        ReleaseState::Failed { retry_at, .. } => *retry_at,
+        _ => None,
+    };
+    handle.set_in_use(InUse::from([(NodeKind::Zakura, TAG.to_owned())]));
+    let hour = Duration::from_secs(60 * 60);
+    let fetched = tokio::time::timeout(hour, handle.fetch(NodeKind::Zakura, TAG)).await;
+    let fetched = fetched.expect("answered");
+    assert!(
+        matches!(fetched, Err(ReleaseError::Failed(_))),
+        "{fetched:?}"
+    );
+    let first = retry_at(&release(&handle, TAG).expect("listed").state);
+    let first = first.expect("failed with a retry");
+    assert!(first.abs_diff(wall_secs::<1>() + 5 * 60) <= 5, "{first}");
+
+    // Asleep for 7 hours: the picker says the retry is past, and it runs within a minute,
+    // failing again and due 30 minutes later.
+    SLEPT[1].fetch_add(7 * 60 * 60, Ordering::SeqCst);
+    let mut watch = handle.watch();
+    let retried = watch.wait_for(|all| {
+        let state = all.iter().find(|release| release.tag == TAG);
+        (state.and_then(|release| retry_at(&release.state)))
+            .is_some_and(|at| at.abs_diff(wall_secs::<1>() + 30 * 60) <= 5)
+    });
+    let retried = tokio::time::timeout(Duration::from_secs(2 * 60), retried).await;
+    retried
+        .expect("tried again within minutes of waking")
+        .expect("the task runs");
+}
+
 /// M4 review: a tag with no such release, or a listed release without its signed checksums,
 /// was a download that failed for now, tried again every 2 hours. It is unsupported, and not
 /// asked of the server again.
@@ -486,7 +681,7 @@ async fn a_release_not_published_or_not_signed_is_unsupported() {
     let (addr, counts) = serve(site).await;
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(config(root.path(), addr));
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
 
     for (tag, expected) in [
         ("v1.9.0", "v1.9.0 is not signed"),
@@ -505,13 +700,13 @@ async fn a_release_not_published_or_not_signed_is_unsupported() {
 }
 
 #[tokio::test]
-async fn an_oversize_or_slow_download_fails_and_leaves_nothing() {
+async fn an_oversize_or_stalled_download_fails_and_leaves_nothing() {
     for (archive, expected) in [(Archive::Endless, "over 1 MiB"), (Archive::Stalls, "2 s")] {
         let (addr, _) = serve(site(archive)).await;
         let root = tempfile::tempdir().expect("tempdir");
         let config = ReleasesConfig {
             max_download: 1024 * 1024,
-            download_timeout: Duration::from_secs(2),
+            download_stall: Duration::from_secs(2),
             ..config(root.path(), addr)
         };
         let handle = releases::spawn(config);
@@ -522,6 +717,27 @@ async fn an_oversize_or_slow_download_fails_and_leaves_nothing() {
         assert!(why.contains(expected), "{why}");
         assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
     }
+}
+
+/// Sweep 2 T13: a release's files had 10 minutes in all, so on a slow link every try ran out of
+/// time and dropped what it had, and the node never got its program. Only a download that stops
+/// fails now, however long one that goes on takes.
+#[tokio::test]
+async fn a_slow_download_that_keeps_arriving_is_verified() {
+    let (addr, _) = serve(site(Archive::Slow)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = ReleasesConfig {
+        download_stall: Duration::from_secs(2),
+        ..config(root.path(), addr)
+    };
+    let handle = releases::spawn(config);
+    let began = std::time::Instant::now();
+    let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    assert!(fetched.is_ok(), "{fetched:?}");
+    let took = began.elapsed();
+    assert!(took > Duration::from_secs(2), "{took:?}");
+    let verified = |r: &ReleaseInfo| matches!(r.state, ReleaseState::Verified { .. });
+    assert!(release(&handle, TAG).is_some_and(|r| verified(&r)));
 }
 
 #[tokio::test]
@@ -547,7 +763,7 @@ async fn cleanup_keeps_the_window_and_what_a_node_uses() {
     let handle = releases::spawn(config(root.path(), addr));
     handle.set_in_use(InUse::from([(NodeKind::Zakura, "v1.0.0".to_owned())]));
 
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert_eq!(kept(root.path()), ["v1.0.0", "zakura"]);
     let used = release(&handle, "v1.0.0").expect("kept");
     assert!(matches!(used.state, ReleaseState::Verified { .. }));
@@ -563,7 +779,7 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
     let root = tempfile::tempdir().expect("tempdir");
     let handle = releases::spawn(config(root.path(), addr));
     handle.set_in_use(InUse::new());
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
 
     // A standalone fetch (like "Download now" before saving a node) survives refresh cleanup
     // until a node claims and then releases it.
@@ -571,15 +787,15 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
         .await
         .expect("verified");
     let folder = program.parent().expect("folder").to_owned();
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert!(folder.is_dir(), "unclaimed download kept across refresh");
 
     // Once a lease claims it and drops with no node in_use, cleanup removes it.
     let lease = handle.hold(NodeKind::Zakura, TAG);
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert!(folder.is_dir(), "kept while lease is held");
     drop(lease);
-    within(handle.refresh()).await;
+    within(handle.refresh()).await.expect("listed");
     assert!(!folder.exists(), "removed once lease is dropped");
 
     // Clock-skew verification errors map to retriable Failed, never permanent Rejected.
@@ -587,6 +803,45 @@ async fn cleanup_keeps_a_held_or_freshly_fetched_release_outside_the_window() {
         "clock behind".into(),
     ));
     assert!(matches!(err, ReleaseError::Failed(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn cleanup_keeps_a_data_folder_chosen_inside_programs() {
+    let mut site = site(Archive::Good);
+    site.list = list(&[(TAG, 2), ("v1.0.0", 400)]);
+    let (addr, _) = serve(site).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let programs = Paths::under(root.path()).programs_dir().join("zakura");
+    // A node whose data folder is `programs/zakura` keeps its chain in `state`, and one whose
+    // data folder is below it is a folder there too. Neither is a release.
+    let chains = [
+        programs.join("state/v27/marker"),
+        programs.join("mychain/state/marker"),
+    ];
+    for marker in &chains {
+        std::fs::create_dir_all(marker.parent().expect("a file has a folder")).expect("mkdir");
+        std::fs::write(marker, b"chain").expect("write");
+    }
+    let record = Verified {
+        sha256: "00".repeat(32),
+        size: 1,
+        archive_sha256: "00".repeat(32),
+        commit: None,
+        bundle_digest: "00".repeat(32),
+        verified_at: 0,
+    };
+    let old = programs.join("v1.0.0");
+    std::fs::create_dir_all(&old).expect("mkdir");
+    let json = serde_json::to_vec(&record).expect("json");
+    std::fs::write(old.join("verified.json"), json).expect("write");
+    let handle = releases::spawn(config(root.path(), addr));
+    handle.set_in_use(InUse::new());
+
+    within(handle.refresh()).await.expect("listed");
+    for marker in &chains {
+        assert!(marker.is_file(), "{} was deleted", marker.display());
+    }
+    assert!(!old.exists(), "an unused old release still goes");
 }
 
 /// A registry in `root` whose first node, a zebrad, runs fake-zebrad and whose releases come
@@ -748,12 +1003,28 @@ async fn a_stop_ends_a_start_whose_release_is_downloading() {
     // M4 review: the status said Stopped, nothing more, so the UI offered no Stop.
     let shows = |s: &Status| s.phase == Phase::Stopped && s.downloading.as_deref() == Some(TAG);
     wait_status(&node.supervisor, LIMIT, "downloading", shows).await;
+    // Sweep 2 T14: the list the tray reads had only the phase, so it offered Start and not
+    // the Stop that ends the start.
+    let mut summaries = registry.watch_summaries();
+    let id = node.id.clone();
+    let summary_downloads = |downloads: bool| {
+        let id = id.clone();
+        move |all: &Vec<registry::NodeSummary>| {
+            (all.iter()).any(|s| s.info.id == id && s.downloading == downloads)
+        }
+    };
+    within(summaries.wait_for(summary_downloads(true)))
+        .await
+        .expect("the registry runs");
 
     within(node.supervisor.stop()).await.expect("stopped");
     let started = within(start).await.expect("the start's task");
     assert!(started.is_ok(), "a stop is not a failure: {started:?}");
     let ended = |s: &Status| s.phase == Phase::Stopped && s.downloading.is_none();
     wait_status(&node.supervisor, LIMIT, "no download", ended).await;
+    within(summaries.wait_for(summary_downloads(false)))
+        .await
+        .expect("the registry runs");
     within(registry.remove(&node.id, false))
         .await
         .expect("no start holds the node");
@@ -794,7 +1065,9 @@ async fn a_release_changed_since_its_verification_never_runs() {
 
 /// S12 review: a restart into a release that could not be had stopped the running node, then
 /// failed to spawn, and left the release's reason as the supervisor's program, so not even the
-/// old one could run again. The restart now fails before it stops anything.
+/// old one could run again. The restart now fails before it stops anything. Sweep 3 U8: that
+/// failure, and a config apply's (`program_for_restart`), read "could not start zebrad", on this
+/// Zakura node too, so the node looked down while it ran on. They now say nothing was stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
     let (addr, _) = serve(site(Archive::Good)).await;
@@ -805,7 +1078,7 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("it runs");
     let pid = node.supervisor.status().pid;
-    // The server's checksums are signed for v1.9.1, so v1.9.2 does not verify.
+    // The server publishes only v1.9.1, so v1.9.2 does not download.
     let update = NodeUpdate {
         program: Some(NodeProgram::Release {
             tag: "v1.9.2".into(),
@@ -816,9 +1089,16 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("updated");
 
+    let not_ready = "the node's program is not ready, so nothing was stopped: \
+        release not downloaded: ";
     let restarted = within(node.restart(&first_run_done())).await;
-    let why = restarted.expect_err("v1.9.2 does not verify").to_string();
-    assert!(why.contains("release not downloaded"), "{why}");
+    let why = restarted.expect_err("v1.9.2 is not published").to_string();
+    assert!(why.starts_with(not_ready), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
+    let applied = within(node.program_for_restart()).await;
+    let why = applied.expect_err("v1.9.2 is not published").to_string();
+    assert!(why.starts_with(not_ready), "{why}");
     let status = node.supervisor.status();
     assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     // The supervisor kept the program it runs.
@@ -826,6 +1106,51 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("restarted on v1.9.1");
     assert_eq!(node.supervisor.status().program, Some(on_release()));
+    within(registry.shutdown()).await;
+}
+
+/// U8 review: a restart, or a config apply, into a release that downloaded but failed its
+/// verification said "release not downloaded", as one that never downloaded does. It now says
+/// the release failed verification, and the node runs on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_into_a_release_that_fails_verification_says_so() {
+    let (addr, _) = serve(site(Archive::Altered)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let releases = releases::spawn(config(root.path(), addr));
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    let picked = root.path().join("zakurad");
+    std::os::unix::fs::symlink(fake_zebrad(), &picked).expect("linked");
+    let to = |program| NodeUpdate {
+        program: Some(program),
+        ..NodeUpdate::default()
+    };
+    let file = NodeProgram::File {
+        path: picked.display().to_string(),
+    };
+    within(registry.update(&node.id, to(file)))
+        .await
+        .expect("a Zakura program");
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    let pid = node.supervisor.status().pid;
+    within(registry.update(&node.id, to(on_release())))
+        .await
+        .expect("taken at the next start");
+
+    let rejected = "the node's program is not ready, so nothing was stopped: \
+        release failed verification: ";
+    let restarted = within(node.restart(&first_run_done())).await;
+    let why = restarted.expect_err("the archive was altered").to_string();
+    assert!(why.starts_with(rejected), "{why}");
+    assert!(why.ends_with("does not match its signed checksum"), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
+    let applied = within(node.program_for_restart()).await;
+    let why = applied.expect_err("the release stays rejected").to_string();
+    assert!(why.starts_with(rejected), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     within(registry.shutdown()).await;
 }
 
@@ -873,6 +1198,115 @@ async fn a_config_apply_restarts_into_the_release_saved_while_the_node_ran() {
     within(registry.shutdown()).await;
 }
 
+/// Sweep 4 V16: a config apply on a running node downloaded the release saved since it started
+/// with nothing in its status, so the strip said just "Running" while Configure read "Saving…"
+/// for the whole download. Its status now names the release while it downloads, as a start's
+/// and a restart's do, and no longer once the download ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_apply_names_the_release_it_downloads_while_the_node_runs() {
+    let (addr, _) = serve(site(Archive::Stalls)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = ReleasesConfig {
+        download_stall: Duration::from_secs(2),
+        ..config(root.path(), addr)
+    };
+    let releases = releases::spawn(config);
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    let picked = root.path().join("zakurad");
+    std::os::unix::fs::symlink(fake_zebrad(), &picked).expect("linked");
+    let to = |program| NodeUpdate {
+        program: Some(program),
+        ..NodeUpdate::default()
+    };
+    let file = NodeProgram::File {
+        path: picked.display().to_string(),
+    };
+    within(registry.update(&node.id, to(file)))
+        .await
+        .expect("a Zakura program");
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    let pid = node.supervisor.status().pid;
+    within(registry.update(&node.id, to(on_release())))
+        .await
+        .expect("taken at the next start");
+
+    let apply = tokio::spawn({
+        let node = node.clone();
+        async move { node.program_for_restart().await }
+    });
+    let shows = |s: &Status| s.phase == Phase::Running && s.downloading.as_deref() == Some(TAG);
+    wait_status(&node.supervisor, LIMIT, "downloading while it runs", shows).await;
+
+    let prepared = within(apply).await.expect("the apply's task");
+    let why = prepared.expect_err("the download stalls").to_string();
+    assert!(why.contains("release not downloaded"), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!(
+        (status.phase, status.pid, status.downloading),
+        (Phase::Running, pid, None)
+    );
+    within(registry.shutdown()).await;
+}
+
+/// V16 review: the status named the release a config apply downloads until the download ended,
+/// also once the node stopped meanwhile, so a stopped node read "Downloading v1.9.1" and
+/// "Starting" for the rest of the download, and the apply then started nothing. A node that
+/// leaves its active phase, by a stop or on its own (zebrad exits 0 on a SIGTERM from outside
+/// Zeal, with no stop sent), now ends the apply's wait and the status line at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_stopped_while_a_config_apply_downloads_its_release_reads_stopped() {
+    for on_its_own in [false, true] {
+        let (addr, _) = serve(site(Archive::Stalls)).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        // The default stall (60 s) outlasts every wait below.
+        let releases = releases::spawn(config(root.path(), addr));
+        let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+        let picked = root.path().join("zakurad");
+        std::os::unix::fs::symlink(fake_zebrad(), &picked).expect("linked");
+        let to = |program| NodeUpdate {
+            program: Some(program),
+            ..NodeUpdate::default()
+        };
+        let file = NodeProgram::File {
+            path: picked.display().to_string(),
+        };
+        within(registry.update(&node.id, to(file)))
+            .await
+            .expect("a Zakura program");
+        within(node.start(&first_run_done(), StartOptions::default()))
+            .await
+            .expect("it runs");
+        within(registry.update(&node.id, to(on_release())))
+            .await
+            .expect("taken at the next start");
+        let apply = tokio::spawn({
+            let node = node.clone();
+            async move { node.program_for_restart().await }
+        });
+        let shows = |s: &Status| s.phase == Phase::Running && s.downloading.as_deref() == Some(TAG);
+        wait_status(&node.supervisor, LIMIT, "downloading while it runs", shows).await;
+
+        if on_its_own {
+            let pid = node.supervisor.status().pid.expect("it runs");
+            let pid =
+                nix::unistd::Pid::from_raw(i32::try_from(pid).expect("a Unix pid fits in pid_t"));
+            nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signalled");
+        } else {
+            within(node.supervisor.stop()).await.expect("stopped");
+        }
+        let ended = |s: &Status| s.phase == Phase::Stopped && s.downloading.is_none();
+        wait_status(&node.supervisor, LIMIT, "stopped, with no download", ended).await;
+        let prepared = within(apply).await.expect("the apply's task");
+        assert!(
+            prepared.is_ok(),
+            "the apply saves without a restart: {prepared:?}"
+        );
+        within(registry.shutdown()).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_the_last_node_on_a_release_outside_the_window_deletes_it() {
     let mut site = site(Archive::Good);
@@ -887,7 +1321,7 @@ async fn removing_the_last_node_on_a_release_outside_the_window_deletes_it() {
         .parent()
         .expect("its folder")
         .to_owned();
-    within(releases.refresh()).await;
+    within(releases.refresh()).await.expect("listed");
     assert!(folder.is_dir(), "kept while a node runs it");
 
     within(registry.remove(&node.id, false))
@@ -907,7 +1341,7 @@ async fn a_release_halted_at_its_end_of_support_leaves_the_window() {
     let root = tempfile::tempdir().expect("tempdir");
     let releases = releases::spawn(config(root.path(), addr));
     let (registry, node) = registry_with_release(root.path(), &releases, "eos-halt").await;
-    within(releases.refresh()).await;
+    within(releases.refresh()).await.expect("listed");
     assert!(release(&releases, TAG).expect("listed").in_window);
 
     let _ = within(node.start(&first_run_done(), StartOptions::default())).await;

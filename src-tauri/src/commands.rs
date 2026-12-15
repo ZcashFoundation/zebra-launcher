@@ -20,6 +20,7 @@ use launcher_core::{
     diagnostics,
     firstrun::{self, LegacyLocations},
     impls,
+    registry::StartError,
     supervisor::StartOptions,
     tick::Visibility,
 };
@@ -281,7 +282,9 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 /// rest. Rejections leave the file unchanged. A running node's program saved since it started
 /// is given to its supervisor first ([`launcher_core::registry::NodeHandle::program_for_restart`]), so the restart runs
 /// it: one that cannot be had (a release that does not download) refuses the save (error
-/// `busy`).
+/// `busy`, "the node's program is not ready, so nothing was saved: <why>") and leaves the node
+/// running. The node's status names a release it downloads meanwhile; a node that stops,
+/// exits or fails meanwhile ends that wait, and the save goes on as for such a node.
 #[tauri::command]
 pub async fn apply_config(
     state: State<'_, AppState>,
@@ -317,6 +320,11 @@ pub async fn apply_config(
     on_node(&node, handle.program_for_restart())
         .await
         .map_err(|err| {
+            // The reason alone: "nothing was saved" takes the place of "nothing was stopped".
+            let err = match err {
+                StartError::ProgramNotReady(why) => why,
+                err => err.to_string(),
+            };
             let why = format!("the node's program is not ready, so nothing was saved: {err}");
             apply_error(ApplyErrorKind::Busy, why)
         })?;
@@ -427,7 +435,10 @@ pub async fn get_node_docs<R: Runtime>(
 /// With `since` (Unix seconds), the `at` of the answer before, only the
 /// points of rows taken after it, so a chart that refreshes gets a few; a
 /// `since` past `at` (the clock stepped back) gets the whole span, and the
-/// answer's `since` is then empty.
+/// answer's `since` is then empty. A node's height, blocks behind and
+/// by-height series hold only the rows taken since its network last changed
+/// (`node.json`'s `network`), and a `since` from before that change also
+/// gets the whole span, with the answer's `since` empty.
 #[tauri::command]
 pub async fn get_series(
     state: State<'_, AppState>,
@@ -555,17 +566,27 @@ pub async fn get_first_run_info(state: State<'_, AppState>) -> Result<FirstRunIn
     .await
 }
 
-/// The free space, in bytes, on the volume that holds `path`, or of its
-/// closest existing ancestor when `path` does not exist yet. Read-only: it
-/// creates nothing and saves nothing. `None` when `path` is empty or not
-/// absolute, when none of it exists, or when the space cannot be read.
+/// The free space, in bytes, on the volume that holds `path` (as given, not
+/// trimmed), or of its closest existing ancestor when `path` does not exist
+/// yet. Read-only: it creates nothing and saves nothing. `None` when `path`
+/// is empty or not absolute, when none of it exists, or when the space
+/// cannot be read.
 #[tauri::command]
 pub async fn free_space(path: String) -> Result<Option<u64>, String> {
-    let path = PathBuf::from(path.trim());
+    let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Ok(None);
     }
     blocking(move || firstrun::free_space(&path).ok()).await
+}
+
+/// The ids whose folder is in `<app data>/nodes`, which `add_node` gives no
+/// new node: the add-node dialog shows the id and folder a new node gets
+/// ([`launcher_core::nodes::ids_with_files`]). Read-only.
+#[tauri::command]
+pub async fn node_ids_with_files(state: State<'_, AppState>) -> Result<Vec<NodeId>, String> {
+    let paths = state.paths.clone();
+    blocking(move || launcher_core::nodes::ids_with_files(&paths)).await
 }
 
 /// Opens the system's folder picker for the data directory. `None` when
@@ -659,18 +680,20 @@ pub async fn fetch_release(
     }
 }
 
-/// Fetches the release lists from GitHub now.
+/// Fetches the release lists from GitHub now, failing with each kind whose
+/// list was not fetched and why.
 #[tauri::command]
 pub async fn refresh_releases(state: State<'_, AppState>) -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    state.releases.refresh().await;
+    state.releases.refresh().await.map_err(message)?;
     #[cfg(not(target_os = "linux"))]
     let _ = state;
     Ok(())
 }
 
-/// Makes `path` the node's data folder: its chain state then lives in
-/// `<path>/state`. The folder is created if needed and must be writable,
+/// Makes `path`, as the folder picker gave it (not trimmed: a folder's name
+/// may end in whitespace), the node's data folder: its chain state then lives
+/// in `<path>/state`. The folder is created if needed and must be writable,
 /// and may not be another node's; choosing the node's default folder
 /// restores the default.
 ///

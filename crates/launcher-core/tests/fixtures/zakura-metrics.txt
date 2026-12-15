@@ -7,6 +7,9 @@ pool_num_ready{network="regtest"} 2
 # TYPE zakura_state_rocksdb_total_disk_size_bytes gauge
 zakura_state_rocksdb_total_disk_size_bytes 1048576
 
+# TYPE zakura_state_static_files_total_disk_size_bytes gauge
+zakura_state_static_files_total_disk_size_bytes 20971520
+
 # TYPE zakura_state_rocksdb_live_data_size_bytes gauge
 zakura_state_rocksdb_live_data_size_bytes 524288
 

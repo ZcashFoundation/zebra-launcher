@@ -19,7 +19,7 @@ use crate::{
         icons::{check_icon, clock_icon, cross_icon, warning_icon},
         rows::{Rows, text_rows},
     },
-    format::{named, percent, relative, thousands},
+    format::{local_when_short, named, percent, relative, thousands},
     insights::{
         MinuteBucket, Problem, ProblemLevel, Run, RunEvent, SyncSnapshot, Tone, elapsed_text,
         order_problems, pick_filter,
@@ -157,6 +157,7 @@ pub fn LogActivityChart() -> impl IntoView {
 #[component]
 pub fn SyncStageCard() -> impl IntoView {
     let state = AppState::get();
+    let kind = move || state.node().info.with(|info| info.kind);
     let sync = Memo::new(move |_| {
         state
             .node()
@@ -200,7 +201,7 @@ pub fn SyncStageCard() -> impl IntoView {
             </div>
             <Rows rows=text_rows(rows) class="insight-rows" />
             <p class="muted insight-foot">
-                "From zebrad's progress log, updated every minute · last "
+                {named("From zebrad's progress log, updated every minute · last ", kind())}
                 {move || relative(at, state.now.get())}
             </p>
         }
@@ -211,9 +212,9 @@ pub fn SyncStageCard() -> impl IntoView {
             <h3>"Sync stage"</h3>
             <Show
                 when=move || sync.with(Option::is_some)
-                fallback=|| view! {
+                fallback=move || view! {
                     <p class="muted insight-empty">
-                        "No progress report yet. zebrad logs its first one within a minute of starting."
+                        {move || named("No progress report yet. zebrad logs its first one within a minute of starting.", kind())}
                     </p>
                 }
             >
@@ -398,9 +399,9 @@ pub fn ThisRun(
                         <p class="muted insight-empty">
                             {move || {
                                 if run.with(Option::is_some) {
-                                    "No events in this run yet."
+                                    "No events in this run yet.".to_owned()
                                 } else {
-                                    "No start of a run in the log yet. The timeline fills from zebrad's first line."
+                                    named("No start of a run in the log yet. The timeline fills from zebrad's first line.", kind())
                                 }
                             }}
                         </p>
@@ -431,6 +432,7 @@ pub fn ThisRun(
 #[component]
 pub fn StartupTimeline() -> impl IntoView {
     let state = AppState::get();
+    let kind = move || state.node().info.with(|info| info.kind);
     let run = Memo::new(move |_| {
         state
             .node()
@@ -448,6 +450,17 @@ pub fn StartupTimeline() -> impl IntoView {
             .node()
             .insights
             .with(|insights| insights.earlier_runs())
+    });
+    // When full validation and the mempool began, dated once that day is over. The clock is
+    // read only here, so the card is not built again every second.
+    let since = Memo::new(move |_| {
+        let now = state.now.get();
+        let (_, checkpoints, mempool) = facts.get();
+        let when = |at| local_when_short(at, now);
+        (
+            checkpoints.final_reached.map(when),
+            mempool.active_since.map(when),
+        )
     });
 
     let body = move |run: Run| {
@@ -470,12 +483,10 @@ pub fn StartupTimeline() -> impl IntoView {
             .iter()
             .any(|(m, _)| *m == crate::insights::Milestone::PeersConnected);
         let (peers, checkpoints, mempool) = facts.get();
+        let (full_since, mempool_since) = since.get();
         let mut lines = vec![peers_line(&peers, connected)];
-        lines.extend(checkpoints_line(
-            &checkpoints,
-            checkpoints.final_reached.map(local_hhmm),
-        ));
-        lines.extend(mempool_line(&mempool, mempool.active_since.map(local_hhmm)));
+        lines.extend(checkpoints_line(&checkpoints, full_since));
+        lines.extend(mempool_line(&mempool, mempool_since));
         lines.extend(earlier_runs_line(earlier_runs.get()));
         let shutdown = run.clone();
         view! {
@@ -500,9 +511,9 @@ pub fn StartupTimeline() -> impl IntoView {
             <h3>"This run"</h3>
             <Show
                 when=move || run.with(Option::is_some)
-                fallback=|| view! {
+                fallback=move || view! {
                     <p class="muted insight-empty">
-                        "No start of a run in the log yet. The timeline fills from zebrad's first line."
+                        {move || named("No start of a run in the log yet. The timeline fills from zebrad's first line.", kind())}
                     </p>
                 }
             >

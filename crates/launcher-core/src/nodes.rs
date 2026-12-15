@@ -655,6 +655,23 @@ pub fn plan_new_node(
     Ok(node)
 }
 
+/// The ids whose `<data>/nodes/<id>` exists: [`plan_new_node`] gives none of
+/// them to a new node, so a removed node's kept folder holds its id back. The
+/// add-node dialog shows the id and folder a new node gets from these and the
+/// listed nodes'. A folder name is lowercased before it is read as an id and
+/// then looked up as `plan_new_node` does, so a case-insensitive disk holds
+/// back what it would. Reads the disk; nothing when the folder cannot be read.
+pub fn ids_with_files(paths: &Paths) -> Vec<NodeId> {
+    let Ok(entries) = std::fs::read_dir(paths.nodes_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter_map(|name| NodeId::new(name.to_ascii_lowercase()))
+        .filter(|id| paths.node_folder(id).data_dir().exists())
+        .collect()
+}
+
 /// Refuses a data folder that is another node's, whose chain state is
 /// another node's or holds it or lies inside it, or that lies in another
 /// node's own folder, which that node's removal deletes whole (and the other
@@ -688,17 +705,18 @@ pub fn check_data_dir_with(
     }
 }
 
-/// Refuses a Zakura node whose chain state folder holds a zebrad database: `state/v27` (zebrad 2
-/// to 5), `v28` (6), `v29` (7) or `v30` (8). Zakura renames the newest database older than its
-/// own format into it (1.9.1's `v32`), and zebrad could not read it again. Zakura 1.8 wrote
-/// `v30` too, so its folder is refused as well: the smaller harm. Zakura's later ones (`v31` and
-/// up) are its own, which it upgrades. Reads the disk.
+/// Refuses a Zakura node whose chain state folder holds a zebrad database: `state/v26` (zebrad
+/// 1.9 to 2.3), `v27` (2.4 to 5), `v28` (6), `v29` (7) or `v30` (8). Zakura renames the newest
+/// database older than its own format into it (1.9.1's `v32`), walking down to `v26` but not to
+/// `v25`, and zebrad could not read it again. Zakura 1.8 wrote `v30` too, so its folder is
+/// refused as well: the smaller harm. Zakura's later ones (`v31` and up) are its own, which it
+/// upgrades. Reads the disk.
 pub fn check_zakura_state(node: &NodeSpec, paths: &Paths) -> Result<(), NodeError> {
     if node.kind != NodeKind::Zakura {
         return Ok(());
     }
     let databases = node.state_dir(paths).join("state");
-    let mut zebrads = (27..=30).map(|version| databases.join(format!("v{version}")));
+    let mut zebrads = (26..=30).map(|version| databases.join(format!("v{version}")));
     match zebrads.find(|db| db.exists()) {
         Some(db) => Err(NodeError::ZebradState(db.display().to_string())),
         None => Ok(()),
@@ -996,6 +1014,40 @@ mod tests {
             plan_new_node(&asked, &nodes, &paths, &nothing_in_use),
             Err(NodeError::IdHasFiles(id, _)) if id == testnet.id
         ));
+    }
+
+    #[test]
+    fn the_ids_with_files_are_the_ones_a_new_node_skips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = Paths::under(dir.path());
+        let nodes = [NodeSpec::first(Network::Mainnet)];
+        let id = |id: &str| NodeId::new(id).expect("a valid id");
+        // No nodes folder yet: nothing is held back.
+        assert!(ids_with_files(&paths).is_empty());
+
+        // A removed node kept its folder, and a file that is no node's sits beside it.
+        std::fs::create_dir_all(paths.node_folder(&id("zebrad-testnet")).data_dir())
+            .expect("mkdir");
+        std::fs::write(paths.nodes_dir().join("Not An Id"), "").expect("write");
+        assert_eq!(ids_with_files(&paths), [id("zebrad-testnet")]);
+
+        // The dialog suggests the id `plan_new_node` gives, from the listed nodes and these.
+        let listed = nodes.iter().map(|node| &node.id);
+        let with_files = ids_with_files(&paths);
+        let shown = NodeId::suggest(
+            NodeKind::Zebrad,
+            Network::Testnet,
+            listed.chain(&with_files),
+        );
+        let planned = plan_new_node(
+            &draft(Network::Testnet, "Zebra · Testnet"),
+            &nodes,
+            &paths,
+            &nothing_in_use,
+        )
+        .expect("a Testnet node");
+        assert_eq!(planned.id, id("zebrad-testnet-2"));
+        assert_eq!(shown, planned.id);
     }
 
     #[test]

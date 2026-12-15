@@ -167,8 +167,9 @@ impl SettingsStore {
     /// Loads `launcher.json` and starts the actor task. Must be called inside a
     /// Tokio runtime.
     ///
-    /// A missing file gives the defaults and the first node, on Mainnet. A file
-    /// from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
+    /// A missing file gives the defaults and the first node, on Mainnet. A
+    /// leading UTF-8 byte order mark, which some Windows editors save, is
+    /// skipped. A file from a newer Zeal ([`Settings::SCHEMA_VERSION`] below its own) is
     /// refused with [`SettingsError::Newer`] and left as it is. A corrupt file
     /// (one that does not parse, or whose node list breaks the rules of
     /// [`nodes::check_list`] once a port given twice is dropped for the registry
@@ -422,11 +423,14 @@ fn load(
         }
         Err(err) => return Err(err.into()),
     };
-    let found = stored_schema_version(&bytes);
+    // A file hand-edited on Windows may start with a UTF-8 byte order mark, which serde_json
+    // does not skip.
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let found = stored_schema_version(json);
     if found > u64::from(Settings::SCHEMA_VERSION) {
         return Err(SettingsError::Newer { path, found });
     }
-    match parse(&bytes, paths, zebra_cache_dir) {
+    match parse(json, paths, zebra_cache_dir) {
         Ok(loaded) => {
             if found < u64::from(Settings::SCHEMA_VERSION) {
                 keep_older(&path, found, &bytes);
@@ -1125,6 +1129,55 @@ mod tests {
             .expect("in time")
             .expect("update");
         assert!(paths.settings_file().exists());
+    }
+
+    /// A file hand-edited on Windows and saved with a UTF-8 byte order mark (Windows
+    /// PowerShell 5.1's `Set-Content -Encoding UTF8`, Notepad's "UTF-8 with BOM") did not
+    /// parse, so it went to `launcher.json.corrupt`, the node list was reset and the first
+    /// run came back. It loads as the file it is.
+    #[tokio::test]
+    async fn a_launcher_json_saved_with_a_byte_order_mark_loads() {
+        let (_dir, paths) = paths();
+        let nodes = vec![
+            NodeSpec::first(Network::Mainnet),
+            NodeSpec {
+                id: launcher_types::NodeId::new("zebrad-testnet").expect("id"),
+                layout: NodeLayout::Folder,
+                ports: node_ports(NodeKind::Zebrad, Network::Testnet, &[9999]),
+                ..NodeSpec::first(Network::Testnet)
+            },
+        ];
+        let settings = Settings {
+            first_run_done: true,
+            ..Settings::default()
+        };
+        let mut edited = "\u{feff}".as_bytes().to_vec();
+        edited.extend(encode(&settings, &nodes).expect("json"));
+        fs::create_dir_all(paths.config_dir()).expect("mkdir");
+        fs::write(paths.settings_file(), &edited).expect("write");
+        let store = SettingsStore::open(&paths).expect("open");
+        assert_eq!(store.nodes(), nodes);
+        assert!(store.current().first_run_done, "no first run again");
+        assert!(!corrupt_path(&paths.settings_file()).exists());
+        assert_eq!(fs::read(paths.settings_file()).expect("kept"), edited);
+    }
+
+    /// A newer Zeal's file with a byte order mark read as version 0, so it was not refused
+    /// but moved aside as corrupt.
+    #[tokio::test]
+    async fn a_newer_launcher_json_with_a_byte_order_mark_is_refused_and_kept() {
+        let (_dir, paths) = paths();
+        let newer = format!(
+            "\u{feff}{}",
+            serde_json::json!({ "schema_version": Settings::SCHEMA_VERSION + 1 })
+        );
+        version_2_install(&paths, &newer, None);
+        let err = SettingsStore::open(&paths).expect_err("a newer file");
+        assert!(matches!(err, SettingsError::Newer { .. }), "{err:?}");
+        assert_eq!(
+            fs::read_to_string(paths.settings_file()).expect("kept"),
+            newer
+        );
     }
 
     #[tokio::test]

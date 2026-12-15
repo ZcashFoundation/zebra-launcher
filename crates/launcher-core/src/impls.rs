@@ -72,6 +72,12 @@ pub static ZAKURA: Impl = Impl {
     dialect: LogDialect::ZAKURA,
     metric_renames: &[
         ("zakura_state_rocksdb_", "zebra_state_rocksdb_"),
+        // From 1.9.1 its finalized transactions, most of the chain, are in static files
+        // outside RocksDB, with their own size.
+        (
+            "zakura_state_static_files_total_disk_size_bytes",
+            names::DISK_BYTES,
+        ),
         ("zakura_quic_bytes_received", names::NET_IN_BYTES),
         ("zakura_quic_bytes_received_total", names::NET_IN_BYTES),
         ("zakura_quic_bytes_sent", names::NET_OUT_BYTES),

@@ -49,7 +49,7 @@ A node is one supervised process and everything Zeal keeps for it:
 | `name` | What the UI shows ("Zebra · Mainnet"), editable. |
 | `kind` | The implementation: `zebrad` or `zakura`. Decides the adapter (below). |
 | `network` | `Mainnet`, `Testnet` or, later, `Regtest`. |
-| `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies, on Linux only: [Releases](#releases)) or `File { path }` (a binary the user picked, unverified, checked before a node takes it: [Picked programs](#picked-programs)). Bundled programs are zebrad's. A node can move to another bundled channel or a picked file from its next spawn, and to a release from its next start; a configuration save that restarts it counts as one, so the release is downloaded before the file is written. A restart into a program that cannot be had (a release that does not download or verify) fails before it stops the node, which keeps running the program it has. |
+| `program` | Where the binary comes from, resolved to a file at every start: `Bundled` (Stable zebrad, retaining the old `{"from":"bundled"}` wire shape), `BundledBeta` (`bundled_beta`) or `BundledNightly` (`bundled_nightly`), mapped by `NodeProgram::channel()` / `from_channel()`; `Release { tag }` (a release Zeal downloads and verifies, on Linux only: [Releases](#releases)) or `File { path }` (a binary the user picked, unverified, checked before a node takes it: [Picked programs](#picked-programs)). Bundled programs are zebrad's. A node can move to another bundled channel or a picked file from its next spawn, and to a release from its next start; a configuration save that restarts it counts as one, so the release is downloaded before the file is written. A restart into a program that cannot be had (a release that does not download or verify) fails before it stops the node, which keeps running the program it has, and says so: "the node's program is not ready, so nothing was stopped: <why>" (a save's: "... so nothing was saved: <why>"), not "could not start". |
 | `data_dir` | The node's chain state. Defaults to `<app data>/nodes/<id>`; a node may use a folder of its own, but no two nodes may share one. |
 | `ports` | The ports the node listens on (P2P, RPC, metrics, health), assigned when the node is added and kept until the user changes them (see [Ports](#ports)). |
 | `autostart`, `stop_grace_secs` | Today's global settings, per node. |
@@ -67,8 +67,8 @@ the registry and the UI stay generic:
 | Ports | P2P, RPC, metrics and health: 8233/8232/9999/8080 on Mainnet, 18233/18232/9999/18080 on Testnet | the same, plus QUIC on UDP: 8234, 18234 on Testnet |
 | Managed keys | those in [ARCHITECTURE.md](ARCHITECTURE.md#config-protocol) | the same, plus `network.identity_dir = <node>/identity` (else nodes share one iroh key), `network.zakura.listen_addr = 0.0.0.0:<QUIC port>`, and `state.storage_mode = "pruned"` for a pruned node |
 | Logs | `zebrad::` and `zebra_` targets, "Zebra" in messages | `zakurad::` and `zakura_` targets, read as zebrad's for analysis (`canonical_target`) and shown as written; "Zakura" and "zakura" in its configuration and fatal errors |
-| Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a database it cannot open and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101). Its database error does not say whether a lock, the folder's permissions or a broken database is to blame, so it is `DbOpenFailed`, not `DbLocked` |
-| Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
+| Exit classes | [ARCHITECTURE.md](ARCHITECTURE.md#supervisor) | the same, from Zakura's own lines: a database it cannot open and a QUIC port in use end with a WARN `shutting down Zakura due to an error` line and exit 1; its panics unwind (exit 101), and one it catches and outlives by 10 s is not how its run ends. Its database error does not say whether a lock, the folder's permissions or a broken database is to blame, so it is `DbOpenFailed`, not `DbLocked` |
+| Metrics | as read | `zakura_state_rocksdb_*` read as `zebra_state_rocksdb_*`; `zakura_state_static_files_total_disk_size_bytes` (from 1.9.1 its finalized transactions, most of the chain, are in static files outside RocksDB) added to the database's disk size; `zakura_quic_bytes_{received,sent}` (with or without `_total`) added to the network in and out totals |
 | Pruning | not offered | chosen when the node is added, for good; keeps Zakura's minimum of 10,000 blocks of transactions |
 | Configure page | the form and the file as text | the file as text only, its changes counted by its text: the form's schema is zebrad's |
 
@@ -134,11 +134,12 @@ A Zcash full node forked from Zebra by Valar Group and Project Tachyon
   transactions), one way only. Pruned snapshots (about 12 GiB) and archive ones (256 GiB) are
   published with a `latest.json` and SHA-256 sums but no signature: Zeal can offer "start
   from a snapshot", saying it is checked against the published checksum only.
-- Its database formats are its own: `v30` in 1.8 and `v32` in 1.9.1, where zebrad's are `v27`
-  (2 to 5), `v28` (6), `v29` (7) and `v30` (8, the same number as Zakura 1.8's). It reuses an
-  older database in its state folder, a zebrad one included: it renames the newest one older
-  than its own format into it and upgrades it, and zebrad cannot read it again. Like zebrad it
-  halts at its end of support (1.8.0 at height 3,643,309, early December 2026).
+- Its database formats are its own: `v30` in 1.8 and `v32` in 1.9.1, where zebrad's are `v26`
+  (1.9 to 2.3), `v27` (2.4 to 5), `v28` (6), `v29` (7) and `v30` (8, the same number as Zakura
+  1.8's). It reuses an older database in its state folder, a zebrad one included: it renames
+  the newest one older than its own format, down to `v26`, into it and upgrades it, and zebrad
+  cannot read it again. Like zebrad it halts at its end of support (1.8.0 at height
+  3,643,309, early December 2026).
 
 ### What this means for the design
 
@@ -206,10 +207,20 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   first, unless Zeal keeps it unchanged (a kept release whose program changed or went is
   downloaded again); meanwhile its status names the release (`Status::downloading`), the
   strip reads "Stopped · downloading v1.9.1…" and offers Stop alone, which ends the start.
+  The Dashboard's verdict reads "Starting", "Downloading and verifying v1.9.1 before
+  zakurad starts", with nothing to press; the overview's card reads "Downloading v1.9.1",
+  the sidebar "downloading", and the status dots of the sidebar, the card and the node's
+  header turn busy; the tray counts the node as starting, so its Stop ends the start.
+  A restart of a running node, the strip's or a configuration save's, downloads the release
+  before it stops the node, and its status names the release the same way: the strip reads
+  "Running · downloading v1.9.2…", and the node shows as running everywhere else. A stop
+  meanwhile ends the restart and the line with it; a configuration save's ends too when the
+  node exits or fails, and the save then keeps the file for the next start.
   Every spawn of it, a crash restart or the config editor's
   restart too, checks the program's size and sha256 against `verified.json` first (about
   100 ms for 50 MB). A release that is not downloaded fails the start as `SpawnFailed`,
-  "release not downloaded: <why>", and a program changed on disk since its verification as
+  "release not downloaded: <why>", one that failed verification as "release failed
+  verification: <why>", and a program changed on disk since its verification as
   "<tag> does not match its verification"; nothing was spawned, so the run shows as never
   ran. When Zeal opens, every release a node uses is fetched in the
   background. A node that halts at its end of support retires its release: it leaves the
@@ -218,16 +229,24 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 - **List.** Every 6 hours and on demand, Zeal asks GitHub for each kind's 100 newest releases
   (`api.github.com/repos/<repo>/releases`), sending the stored ETag back, so an unchanged
   list is a 304 that does not count against GitHub's 60 requests an hour. The answer is read
-  up to 16 MiB, and the last good list is kept in `releases.json`. Releases come from this
-  list, never from git tags.
+  up to 16 MiB, and the last good list is kept in `releases.json`. A list that cannot be
+  fetched (GitHub refusing it, as its rate limit does, or no network yet) keeps the last good
+  one, and the lists are fetched again after 5 minutes, then 30 minutes, then every 2 hours
+  until they are. Releases come from this list, never from git tags. The time the computer
+  sleeps counts, here and for the retries below: one is due when either the monotonic clock
+  (which stops during a suspend on Linux) or the wall clock says so, and Zeal reads the wall
+  clock at least once a minute, so a list or a retry that came due during a sleep is fetched
+  within a minute of waking.
 - **Window.** What Zeal offers of each kind: the 2 newest by version among the `vX.Y.Z` tags
   that are not drafts or prereleases and were published in the last 120 days
   (`releases::window`), and not retired. A tag outside it, such as a Zebra beta, can still be
   fetched, and runs if it verifies.
 - **Download.** The signed checksums come first and are verified
   ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
-  architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB, with
-  10 minutes for all of the release's files; its sha256 must be the signed one. Only the
+  architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB; its
+  sha256 must be the signed one. A download fails once nothing has arrived for 60 s
+  (`DOWNLOAD_STALL`), however long it has gone on: a slow link that keeps sending finishes,
+  and a failed one starts again from the first byte. Only the
   program is extracted, and it must answer `--version` with the tag's version, alone or
   followed by a `-` or `+` suffix, so 1.9.10 is not taken for v1.9.1 (one that does not run
   on this computer is Unsupported, one too slow to answer Failed). Zeal writes
@@ -246,10 +265,13 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
 - **Cleanup.** After each refresh of the lists, each retirement, and each change of what the
   nodes use (a node removed, or a run of an older release ended), a kept release that no node
   uses and that is outside its kind's window is deleted. A release a node uses, or a run of
-  it, is never deleted.
+  it, is never deleted. Only a folder named as a tag with a readable `verified.json` counts
+  as a kept release, so a node's data folder chosen in `programs/<kind>/` stays.
 - **Commands.** `list_releases(kind)` gives a kind's window and every release with a state,
   newest first; `fetch_release(kind, tag)` downloads one ahead of a start;
-  `refresh_releases` fetches the lists now.
+  `refresh_releases` fetches the lists now, and fails with each kind whose list was not
+  fetched and why, which the program picker shows under its "Look now" until it lists the
+  kind's releases.
 
 ```text
 <app data>/programs/zebrad/v7.3.0/{zebrad, verified.json}
@@ -312,7 +334,7 @@ Node settings edits them, a field per role, and offers "Restart now" while the n
 
 Each node has its own data folder; adding a node that points at another node's folder is
 refused, and zebrad's `DbLocked` class still catches anything outside Zeal. Zakura renames a
-zebrad database it finds in its chain state (`state/v27` to `v30`) into its own format, so a
+zebrad database it finds in its chain state (`state/v26` to `v30`) into its own format, so a
 Zakura node is not added on, or moved to, a folder that holds one. zebrad 8 and Zakura 1.8
 both write `v30`, so a Zakura 1.8 folder is refused too, the smaller harm. A folder with a
 later Zakura database (`v31` and up) is accepted: Zakura upgrades its own. The add-node
@@ -390,7 +412,8 @@ A sidebar replaces the top tab bar once there is more than one node:
   add-node dialog starts on the network shown, and a node added on the other network takes
   the window there.
 - The sidebar lists the network's nodes with a status dot and one fact (sync percentage,
-  "at tip", "stopped", or "no answer" once a running node's RPC has been quiet for
+  "at tip", "stopped", "downloading" while a start downloads its release, or "no answer"
+  once a running node's RPC has been quiet for
   30 s, a problem after 5 min, like the dashboard's verdict). Under 900 px it folds to a rail
   of dots.
 - A node's page has tabs scoped to it (Dashboard, Peers, Logs, Docs, Configure) plus Node
@@ -442,6 +465,10 @@ A dialog in three steps, each validated as it is filled in:
    the reason, and cannot be picked.
 2. **Details**: the network, the name, the program, the data folder with its free space,
    the ports, and for Zakura pruning.
+   - **Data folder.** The new node's own folder, `<app data>/nodes/<id>`, with the id `add_node`
+     gives: past the listed nodes' ids and the folders there (`node_ids_with_files`, read each
+     time the dialog opens), so a removed node's kept folder is not shown as the new node's.
+     Change… picks another folder.
    - **Program.** A bundled channel (Zebra only): Stable by default, Beta only when
      semver-newer than Stable, or Nightly; prerelease choices show version, short commit, pin
      date and warnings. A **release** (Linux only; elsewhere the choice is hidden with "Zebra and
@@ -449,8 +476,9 @@ A dialog in three steps, each validated as it is filled in:
      its state (not downloaded yet, downloading with the bytes done, verified with its commit,
      download failed and when it is tried again, failed verification, does not run here), or a
      typed tag. A release that failed verification or does not run here cannot be picked.
-     "Download now" fetches it ahead of the start (`fetch_release`); the list is read again
-     every 2 s while the dialog is open and a download runs. Zakura starts on its newest
+     "Download now" fetches it ahead of the start (`fetch_release`); the list is read as the
+     step shows and each time the window is shown again, then every 2 s while the dialog is
+     open and a download runs. Zakura starts on its newest
      release. A **file**: the system's file picker, then the check's answer, the version or
      why it is refused; a file is unverified, and the dialog says so.
    - **Ports.** One field per role, health and QUIC included, prefilled with the ports
@@ -524,7 +552,8 @@ Where phase 2a's code differs from the design above:
   Only changes to the list (add, update, data folder, remove) go through the registry actor.
 - **The node summary is the node's info and phase.** `NodeSummary` carries no height, tip,
   peers or disk: the UI has those from each node's own events, and the tray needs only the
-  phase.
+  phase, and whether a start downloads the node's release (`downloading`), which it shows
+  as starting.
 - **Events are `{node, value}`, or a tick.** A node-scoped event carries a `NodeEvent { node,
   value }` (`status`, `stale_process`), and `nodes` carries the list as `NodeInfo`s. Each
   node's statistics, details, metrics and resources, and the last sample of its newest run
@@ -546,7 +575,9 @@ Where phase 2a's code differs from the design above:
   edits its name, its start at launch, its program (the add dialog's picker, showing the one
   it runs, which it keeps without a new check: that file is not run again, and that release
   is not refused for failing verification or not running here since) and its ports, and
-  sends only what changed. A
+  sends only what changed. The page stays mounted, so the picker reads the release list
+  each time the page comes on screen, and while it is, as a start of the node begins and
+  ends the download of its release. A
   refusal that names a port shows under the ports, one of a program-only change under the
   program; a picked file's check answers under it as it is picked. It offers "Restart now"
   (`restart_node`) while the node runs another program than its own (`Status.program`: a

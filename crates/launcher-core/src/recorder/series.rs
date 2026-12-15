@@ -388,8 +388,9 @@ struct Net {
 pub struct NodeView {
     /// The run the supervisor's probe names, and its spawn.
     probe: Option<(u64, SystemTime)>,
-    /// How the newest run that ended ended: when, its class and its code.
-    exit: Option<(SystemTime, ExitClass, Option<i32>)>,
+    /// How the newest run that ended ended: its number, its class and its code. A start
+    /// refused before anything ran ended no run, and leaves none.
+    exit: Option<(u64, ExitClass, Option<i32>)>,
     /// The run the status names, the sha256 of the binary it executed once hashed, and how
     /// Zeal came by its program.
     build: (u64, Option<String>, Option<String>),
@@ -430,10 +431,23 @@ impl NodeView {
                 .borrow()
                 .as_ref()
                 .map(|probe| (probe.run, probe.spawned_at)),
+            // The status holds one exit, with no run number. The supervisor numbers its runs
+            // 1, 2, … in spawn order and runs one at a time: it publishes a run's exit as it
+            // clears `started_at`, and the next run's number as it sets it. So while no run
+            // lives the exit is that of the run the status names, and while one lives it is
+            // the previous run's.
             exit: status
                 .last_exit
                 .as_ref()
-                .map(|exit| (exit.at, exit.class, exit.code)),
+                .filter(|exit| exit.spawned)
+                .map(|exit| {
+                    let run = if status.started_at.is_some() {
+                        status.run.saturating_sub(1)
+                    } else {
+                        status.run
+                    };
+                    (run, exit.class, exit.code)
+                }),
             build: (
                 status.run,
                 status.build.as_ref().map(|build| build.sha256.clone()),
@@ -664,6 +678,14 @@ impl NodeSeries {
             self.series.memory = 0;
             return None;
         }
+        // A row with a height is of the network the node's spec has now. One without is of
+        // no chain: a network saved and saved back while the node is stopped starts none.
+        if self.view.height.is_some()
+            && let Some(store) = &mut self.series.store
+            && let Some(noted) = store.note_network(self.feed.network, t)
+        {
+            self.series.wrote(noted, t);
+        }
         for message in closed {
             self.on_closed(message, t);
         }
@@ -717,7 +739,7 @@ impl NodeSeries {
                 .resources
                 .as_ref()
                 .is_some_and(|sample| sample.run > live.run);
-            let exited = view.exit.is_some_and(|exit| exit.0 >= live.spawned_at);
+            let exited = view.exit.is_some_and(|exit| exit.0 == live.run);
             if newer || !view.live(live.run) {
                 live.over = live.over.saturating_add(1);
                 if newer || (live.closing.is_some() && exited) || live.over >= CLOSE_AFTER {
@@ -841,7 +863,7 @@ impl NodeSeries {
         let (Some(live), Some(store)) = (self.live, self.series.store.as_mut()) else {
             return;
         };
-        let exit = self.view.exit.filter(|exit| exit.0 >= live.spawned_at);
+        let exit = self.view.exit.filter(|exit| exit.0 == live.run);
         let requests = self.view.requests.saturating_sub(self.rq_mark);
         let ended = store.end_run(ClosedRun {
             ended: unix(live.last_seen),
@@ -862,8 +884,8 @@ impl NodeSeries {
         self.live = None;
     }
 
-    /// Ends the open run at a clean exit, if its probe moved on: the hub's close may not have
-    /// come yet. A run still live stays open in `node.json`, and the next start closes it.
+    /// Ends the open run at a clean exit or a checkpoint before an install, if its probe moved
+    /// on: the hub's close may not have come yet. A run still live stays open in `node.json`, and the next start closes it.
     pub fn finish_at_exit(&mut self, now: u64) {
         if let Some(live) = &mut self.live
             && !self.view.live(live.run)
@@ -898,10 +920,16 @@ impl NodeSeries {
             headers: view.headers,
             peers: view.peers,
             cpu_secs: total.cpu_secs,
+            // A sample without a CPU figure (Rosetta) or I/O counters (the OS refused them) left
+            // those counters where they stood: the rates to and from the row are unknown, not 0.
+            cpu_unknown: sample.is_some_and(|sample| sample.cpu_cores.is_none()),
             rss,
             rss_max: self.series.take_memory(rss),
             read: total.read,
             written: total.written,
+            io_unknown: sample.is_some_and(|sample| {
+                sample.read_bytes.is_none() || sample.written_bytes.is_none()
+            }),
             net_in: net_seen.then_some(total.net_in),
             net_out: net_seen.then_some(total.net_out),
             up_secs: total.up_secs,
@@ -1024,6 +1052,8 @@ pub struct MachineSeries {
     up_secs: f64,
     /// The sample the last tick took.
     last_at: Option<SystemTime>,
+    /// A row was taken this session.
+    took_row: bool,
     /// The longest time between two samples that is counted: a longer one is a gap (a sleep
     /// of the computer), not busy time.
     gap: Duration,
@@ -1040,6 +1070,7 @@ impl MachineSeries {
             cpu_secs: 0.0,
             up_secs: 0.0,
             last_at: None,
+            took_row: false,
             gap: every.saturating_mul(3),
         }
     }
@@ -1049,15 +1080,17 @@ impl MachineSeries {
         if !self.series.open(t) {
             return None;
         }
+        let first = !std::mem::replace(&mut self.took_row, true);
+        let busy = sample
+            .as_ref()
+            .and_then(|sample| sample.cpu_busy_cores)
+            .filter(|busy| busy.is_finite() && *busy >= 0.0);
         if let Some(sample) = &sample {
             if let Some(last) = self.last_at
                 && let Ok(between) = sample.at.duration_since(last)
                 && between <= self.gap
             {
                 let secs = between.as_secs_f64();
-                let busy = sample
-                    .cpu_busy_cores
-                    .filter(|busy| busy.is_finite() && *busy >= 0.0);
                 self.cpu_secs += busy.unwrap_or(0.0) * secs;
                 self.up_secs += secs;
             }
@@ -1075,8 +1108,15 @@ impl MachineSeries {
         });
         Some(Row {
             t,
-            up: true,
+            // A tick before the sampler's first sample, or after its reader panicked, measured
+            // nothing: not the 0 B of `rss`, nor a rate of 0 cores up to the next row. The
+            // session's first row counted no CPU-seconds yet: after a relaunch within 3 ticks,
+            // the previous session's last row is in reach, and the rate to it would be 0 cores.
+            up: sample.is_some() && !first,
             cpu_secs: base.cpu_secs + self.cpu_secs,
+            // A sample without busy cores (Windows with more than one processor group) added
+            // none: the rates to and from the row are unknown, not 0 cores.
+            cpu_unknown: sample.is_some() && busy.is_none(),
             rss,
             rss_max: self.series.take_memory(rss),
             read: base.read,

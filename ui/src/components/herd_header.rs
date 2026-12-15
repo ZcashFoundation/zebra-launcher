@@ -40,11 +40,11 @@ pub fn HerdHeader() -> impl IntoView {
         }
     });
     let summary = Memo::new(move |_| {
-        let now = state.now.get();
+        let (now, woke_at) = (state.now.get(), state.woke_at.get());
         let node = state.node();
         node.status.with(|status| {
             node.stats
-                .with(|stats| summarize(status, stats.as_ref(), now))
+                .with(|stats| summarize(status, stats.as_ref(), now, woke_at))
         })
     });
     let version = move || {

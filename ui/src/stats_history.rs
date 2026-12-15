@@ -115,6 +115,8 @@ pub fn peer_split(peers: &[PeerInfo]) -> (u32, u32) {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatsHistory {
     samples: Vec<Sample>,
+    /// The chain the samples are of ([`NodeStats::chain`]).
+    chain: String,
     /// The peer lists' counts, oldest first ([`StatsHistory::record_peers`]).
     peer_lists: Vec<PeerSplit>,
 }
@@ -125,10 +127,15 @@ impl StatsHistory {
     /// tip they followed, so the peers and the mempool of that round come that way, and a
     /// repeat replaces the sample with itself. An older time means the wall clock stepped back: every sample kept was
     /// taken before it, however it is dated, and how long before is not known, so the history
-    /// starts again from it and no rate, delta or change spans the step. Past [`MAX_SAMPLES`]
-    /// the oldest go.
+    /// starts again from it and no rate, delta or change spans the step. A value of another
+    /// chain, from a node moved to another network, starts it again too: the heights of two
+    /// chains do not compare. Past [`MAX_SAMPLES`] the oldest go.
     pub fn push(&mut self, stats: &NodeStats) {
         let sample = Sample::from_stats(stats);
+        if stats.chain != self.chain {
+            self.samples.clear();
+            self.chain.clone_from(&stats.chain);
+        }
         match self.samples.last() {
             Some(newest) if newest.at == sample.at => {
                 self.samples.pop();
@@ -237,18 +244,17 @@ impl StatsHistory {
         now: SystemTime,
     ) -> Option<f64> {
         let window = self.window_from(span, from, now);
-        let (first, last) = (window.first()?, window.last()?);
-        let elapsed = last.at.duration_since(first.at).ok()?;
-        if elapsed < MIN_RATE_SPAN {
-            return None;
-        }
-        let blocks = last.height as f64 - first.height as f64;
-        Some(blocks / (elapsed.as_secs_f64() / 60.0))
+        rise_between(window.first()?, window.last()?, |sample| {
+            sample.height as f64
+        })
     }
 
-    /// How long the newest sample's remaining blocks take at the rate of
-    /// [`StatsHistory::block_rate_from`]. `Some(ZERO)` at the tip; `None` while the rate is
-    /// unknown or not positive.
+    /// How long the newest sample's remaining blocks take at the rate they shrank over the
+    /// window's samples at or after `from` that have an estimate of the tip (zebrad answers 0
+    /// until its state has a block): the node's pace less the network's growth, since
+    /// zebrad's estimate of the tip rises with the clock (a block per 25 s target spacing on
+    /// Mainnet since NU7). `Some(ZERO)` at the tip; `None` while that rate is unknown, or not
+    /// positive because the node is not catching up.
     pub fn eta_to_tip_from(
         &self,
         span: Option<Duration>,
@@ -259,7 +265,15 @@ impl StatsHistory {
         if newest.at_tip() {
             return Some(Duration::ZERO);
         }
-        let rate = self.block_rate_from(span, from, now)?;
+        // The estimate jumps from 0 to the network's tip at genesis: a shrink measured from
+        // before it would be a rise of millions.
+        let mut estimated = self
+            .window_from(span, from, now)
+            .iter()
+            .filter(|sample| sample.estimated_height > 0);
+        let first = estimated.next()?;
+        let last = estimated.next_back().unwrap_or(first);
+        let rate = -rise_between(first, last, |sample| sample.remaining() as f64)?;
         if rate <= 0.0 {
             return None;
         }
@@ -361,6 +375,16 @@ impl StatsHistory {
     }
 }
 
+/// How much `value` rose per minute from `first` to `last`. `None` unless they span
+/// [`MIN_RATE_SPAN`].
+fn rise_between(first: &Sample, last: &Sample, value: fn(&Sample) -> f64) -> Option<f64> {
+    let elapsed = last.at.duration_since(first.at).ok()?;
+    if elapsed < MIN_RATE_SPAN {
+        return None;
+    }
+    Some((value(last) - value(first)) / (elapsed.as_secs_f64() / 60.0))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::UNIX_EPOCH;
@@ -443,6 +467,25 @@ mod tests {
             Some(111)
         );
         assert_eq!(history.oldest_from(Some(at(6))), None);
+    }
+
+    /// A node that Settings > Network moved from Mainnet near the tip to Testnet syncs another
+    /// chain from genesis: its samples start again, so the Height delta and the block rate
+    /// count only Testnet's blocks, not from Mainnet's height ("-3,100,000 in the last hour",
+    /// bugs-sweep-2 T4).
+    #[test]
+    fn a_sample_of_another_chain_starts_the_history_again() {
+        let mut history = history(&[(0, 3_150_000), (600, 3_150_050)]);
+        for (secs, height) in [(900, 10_000), (1_200, 12_000)] {
+            history.push(&NodeStats {
+                chain: "test".into(),
+                ..stats(secs, height)
+            });
+        }
+        let (hour, now) = (Some(Duration::from_secs(3_600)), at(1_200));
+        assert_eq!(history.window(hour, now).len(), 2);
+        assert_eq!(history.delta(Field::Height, hour, now), Some(2_000));
+        assert_eq!(history.block_rate(hour, now), Some(400.0));
     }
 
     /// M3 review: the monitor's `getinfo` and `getmempoolinfo` tiers publish their answers with
@@ -728,6 +771,78 @@ mod tests {
             synced.eta_to_tip_from(None, None, now),
             Some(Duration::ZERO)
         );
+    }
+
+    /// bugs-sweep-4 V2: zebrad estimates the tip from the clock, a block per 25 s target
+    /// spacing on Mainnet since NU7, so the blocks left close at the node's pace less the
+    /// network's 2.4 blocks a minute. The ETA divided them by the node's pace alone: a node
+    /// 1,000 blocks behind that verifies 2 blocks a minute falls further behind, yet read
+    /// "about 8 h left", and at 10 blocks a minute the ETA was 24 % short.
+    #[test]
+    fn the_eta_counts_the_networks_growth() {
+        let history = |blocks_a_minute: u64| {
+            let mut history = StatsHistory::default();
+            for secs in (0..=900).step_by(5) {
+                let (height, estimated) = (
+                    3_000_000 + secs * blocks_a_minute / 60,
+                    3_001_000 + secs / 25,
+                );
+                history.push(&NodeStats {
+                    estimated_height: estimated,
+                    verification_progress: height as f64 / estimated as f64,
+                    ..stats(secs, height)
+                });
+            }
+            history
+        };
+        let now = at(900);
+        let slow = history(2);
+        assert_eq!(
+            slow.eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now),
+            None,
+            "1,006 left and growing"
+        );
+        // The pace shown stays the node's own.
+        let rate = slow.block_rate(Some(HERO_RATE_WINDOW), now).unwrap();
+        assert!((rate - 2.0).abs() < 1e-9, "{rate}");
+        // 150 blocks verified and 36 more estimated: 886 left, closing at 7.6 a minute.
+        let eta = history(10)
+            .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now)
+            .unwrap();
+        let expected = 886.0 / 7.6 * 60.0;
+        assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
+    }
+
+    /// A fresh node's first sync: before zebrad's state has a block it answers a height and an
+    /// estimate of 0, and the estimate jumps to the network's tip at genesis. Measured from
+    /// such a sample, the blocks left rose by millions, and a node verifying 3,000 blocks a
+    /// minute read "not catching up" until that sample left the 15-minute window.
+    #[test]
+    fn the_eta_skips_the_samples_before_genesis() {
+        let mut history = StatsHistory::default();
+        for secs in (0..=300).step_by(5) {
+            let (height, estimated) = if secs <= 20 {
+                (0, 0)
+            } else {
+                ((secs - 25) * 50, 3_600_000 + secs / 25)
+            };
+            history.push(&NodeStats {
+                estimated_height: estimated,
+                verification_progress: if estimated == 0 {
+                    0.0
+                } else {
+                    height as f64 / estimated as f64
+                },
+                ..stats(secs, height)
+            });
+        }
+        // From genesis at 25 s: 13,750 blocks verified and 11 more estimated, 3,586,262 left,
+        // closing at 2,997.6 a minute.
+        let eta = history
+            .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, at(300))
+            .expect("a node closing 2,997.6 blocks a minute has an ETA");
+        let expected = 3_586_262.0 / 2_997.6 * 60.0;
+        assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
     }
 
     #[test]

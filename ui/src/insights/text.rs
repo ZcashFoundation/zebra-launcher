@@ -42,7 +42,7 @@ pub fn peers_line(peers: &Peers, connected: bool) -> String {
 }
 
 /// `2,900,000 blocks verified by checkpoints · full validation since 14:02`; `since` is the
-/// local time of the final checkpoint.
+/// local time of the final checkpoint, with its day once that day is over (`11 Dec, 14:02`).
 pub fn checkpoints_line(checkpoints: &Checkpoints, since: Option<String>) -> Option<String> {
     if checkpoints.blocks_verified == 0 && since.is_none() {
         return None;
@@ -57,7 +57,8 @@ pub fn checkpoints_line(checkpoints: &Checkpoints, since: Option<String>) -> Opt
     Some(text)
 }
 
-/// `Mempool active since 14:05 at height 2,949,999 · reset twice`.
+/// `Mempool active since 14:05 at height 2,949,999 · reset twice`; `since`, as in
+/// [`checkpoints_line`], has its day once that day is over.
 pub fn mempool_line(mempool: &Mempool, since: Option<String>) -> Option<String> {
     let since = since?;
     let mut text = format!("Mempool active since {since}");

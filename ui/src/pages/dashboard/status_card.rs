@@ -5,19 +5,19 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{NodeId, OpenTarget};
+use launcher_types::{NodeId, NodeKind, OpenTarget};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
     api,
     app::Tab,
-    charts::{hhmm, phase_note, sync_summary, tz_offset_min_at, widgets::Meter},
+    charts::{phase_note, sync_summary, widgets::Meter},
     clipboard::copy_to_clipboard,
     components::{
         node_commands::NodeCommands, reset_config::ResetConfigButton, transient::Transient,
         updates::CheckForUpdate,
     },
-    format::{named, thousands},
+    format::{local_when_short, named, thousands},
     health::{Action, Level, last_block_text, summary_text},
     insights::{SyncSnapshot, SyncStage},
     stats_history::{HERO_RATE_WINDOW, StatsHistory},
@@ -56,9 +56,9 @@ pub fn chip_rest(level: Level, headline: &str) -> Option<String> {
     level.word().map(|_| headline.to_owned())
 }
 
-/// The verb in "Could not …" when an action fails.
-pub fn action_verb(action: &Action) -> &'static str {
-    match action {
+/// The verb in "Could not …" when an action on a node of `kind` fails, naming its program.
+pub fn action_verb(action: &Action, kind: NodeKind) -> String {
+    let verb = match action {
         Action::Start | Action::StartNow => "start zebrad",
         Action::StartKillingStale => "stop the earlier zebrad and start",
         Action::Restart => "restart zebrad",
@@ -72,7 +72,8 @@ pub fn action_verb(action: &Action) -> &'static str {
         | Action::OpenNodeSettings
         | Action::ResetConfig
         | Action::CheckForUpdates => "do that",
-    }
+    };
+    named(verb, kind)
 }
 
 /// The hero's pace on the fixed [`HERO_RATE_WINDOW`]: blocks per minute and the time left to
@@ -140,7 +141,8 @@ pub fn hero_line(
 
 /// The hero's muted second line: `Checkpoints · verified to 2,500,000` while the checkpoint
 /// verifier is at work (`checkpoint`, from [`super::MetricsFacts::checkpoint_at_work`]), else
-/// `Full validation since 14:02` when the log said so, else nothing.
+/// `Full validation since 14:02` when the log said so (`11 Dec, 14:02` on an earlier day,
+/// [`local_when_short`]), else nothing.
 pub fn verification_note(checkpoint: Option<u64>, full_since: Option<&str>) -> Option<String> {
     match checkpoint {
         Some(checkpoint) => Some(format!(
@@ -188,6 +190,7 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
     }
     let node = state.node_untracked();
     let id = node.id();
+    let kind = node.status.with_untracked(|status| status.kind);
     commands.update(|commands| commands.begin(&id));
     spawn_local(async move {
         let result = match &action {
@@ -207,7 +210,7 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
         };
         let failure = result
             .err()
-            .map(|error| format!("Could not {}: {error}", action_verb(&action)));
+            .map(|error| format!("Could not {}: {error}", action_verb(&action, kind)));
         if let Some(failure) = end_command(commands, &id, failure) {
             state.backend_error.set(Some(failure));
         }
@@ -236,11 +239,6 @@ fn action_view(dash: Dash, action: Action, commands: RwSignal<NodeCommands<Strin
             .into_any()
         }
     }
-}
-
-/// `time` as `HH:MM` in the browser's zone at that instant.
-fn local_hhmm(time: SystemTime) -> String {
-    hhmm(time, tz_offset_min_at(time))
 }
 
 #[component]
@@ -322,6 +320,17 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
             )
         })
     });
+    // Dated once the day it began is over: the clock is read only here, so the note is not
+    // built again every second.
+    let full_since = Memo::new(move |_| {
+        let now = state.now.get();
+        state.node().insights.with(|insights| {
+            insights
+                .checkpoints()
+                .final_reached
+                .map(|at| local_when_short(at, now))
+        })
+    });
     let note = Memo::new(move |_| {
         let height = dash.latest.get()?.height;
         let checkpoint = dash.metrics.get().and_then(|facts| {
@@ -330,11 +339,7 @@ pub(super) fn StatusCard(dash: Dash) -> impl IntoView {
                 .history
                 .with(|history| facts.checkpoint_at_work(history, height))
         });
-        let full_since = state
-            .node()
-            .insights
-            .with(|insights| insights.checkpoints().final_reached.map(local_hhmm));
-        verification_note(checkpoint, full_since.as_deref())
+        full_since.with(|since| verification_note(checkpoint, since.as_deref()))
     });
     let muted_hero = move || hero.with(|hero| hero.waiting) || !dash.running();
 
@@ -468,14 +473,33 @@ mod tests {
 
     #[test]
     fn action_verbs() {
-        assert_eq!(action_verb(&Action::Start), "start zebrad");
-        assert_eq!(action_verb(&Action::StartNow), "start zebrad");
+        let zebrad = NodeKind::Zebrad;
+        assert_eq!(action_verb(&Action::Start, zebrad), "start zebrad");
+        assert_eq!(action_verb(&Action::StartNow, zebrad), "start zebrad");
         assert_eq!(
-            action_verb(&Action::StartKillingStale),
+            action_verb(&Action::StartKillingStale, zebrad),
             "stop the earlier zebrad and start"
         );
-        assert_eq!(action_verb(&Action::Install), "install the update");
-        assert_eq!(action_verb(&Action::OpenReleases), "open the releases page");
+        assert_eq!(action_verb(&Action::Install, zebrad), "install the update");
+        assert_eq!(
+            action_verb(&Action::OpenReleases, zebrad),
+            "open the releases page"
+        );
+    }
+
+    /// Sweep 4 V19: a failed Start or Restart of a Zakura node read "Could not start zebrad: …"
+    /// under a verdict that names zakurad.
+    #[test]
+    fn a_zakura_nodes_action_verbs_name_zakurad() {
+        let zakura = NodeKind::Zakura;
+        assert_eq!(action_verb(&Action::Start, zakura), "start zakurad");
+        assert_eq!(action_verb(&Action::StartNow, zakura), "start zakurad");
+        assert_eq!(action_verb(&Action::Restart, zakura), "restart zakurad");
+        assert_eq!(
+            action_verb(&Action::StartKillingStale, zakura),
+            "stop the earlier zakurad and start"
+        );
+        assert_eq!(action_verb(&Action::Install, zakura), "install the update");
     }
 
     #[test]
