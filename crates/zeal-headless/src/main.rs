@@ -275,7 +275,7 @@ mod headless {
         };
         // `[map] geoip`: DB-IP's table, fetched when absent and each month.
         if config.geoip {
-            geo::keep_current(zeal.geo.clone(), geo::RETRY);
+            geo::keep_current(zeal.geo.clone(), geo::RETRY, std::time::SystemTime::now);
         }
         let (settings, nodes) = (zeal.settings.current(), zeal.registry.nodes());
         for node in nodes.iter().filter(|node| node.spec().autostart) {

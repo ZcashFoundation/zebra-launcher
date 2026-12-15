@@ -71,7 +71,7 @@ pub fn thread_cpu_time() -> Option<Duration> {
 /// How often a task waiting on a [`Due`] reads the wall clock at least. Nothing tells a task
 /// that the computer woke, so a refresh, a retry or a revive that came due while it slept
 /// comes within this much of the wake: the release task's, the Notifier's (its
-/// `Timing::wall_look` by default) and a headless node's revive.
+/// `Timing::wall_look` by default), a headless node's revive and the GeoIP keeper's retry.
 pub(crate) const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 
 /// When a refresh or a retry is due: once either the monotonic clock, which stops while the
@@ -98,6 +98,21 @@ impl Due {
         let by_wall = (self.wall)
             .and_then(|due| now.checked_add(due.duration_since(wall).unwrap_or_default()));
         by_wall.map_or(self.at, |by_wall| by_wall.min(self.at))
+    }
+
+    /// Waits until it is due by either clock, reading `wall_clock` at least each
+    /// [`WALL_CLOCK_LOOK`].
+    pub(crate) async fn wait(self, wall_clock: fn() -> SystemTime) {
+        loop {
+            let (now, wall) = (Instant::now(), wall_clock());
+            let due = self.instant(now, wall);
+            if due <= now {
+                return;
+            }
+            // Nothing tells the task the computer woke: it reads the wall clock again.
+            let look = now.checked_add(WALL_CLOCK_LOOK);
+            tokio::time::sleep_until(look.map_or(due, |look| look.min(due))).await;
+        }
     }
 }
 

@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 pub use launcher_types::map::GeoCmd;
 pub use table::{GeoTable, Limits, TableError};
 
-use crate::{fetch::FetchError, net::public, paths::Paths};
+use crate::{clock::Due, fetch::FetchError, net::public, paths::Paths};
 
 /// Where DB-IP publishes `dbip-city-lite-YYYY-MM.csv.gz`, for this month and the one before.
 pub const BASE: &str = "https://download.db-ip.com/free";
@@ -27,7 +27,8 @@ const STALL: Duration = Duration::from_secs(60);
 const TABLE: &str = "dbip-city-lite-";
 /// How often an idle `Ready` reads the clock, to offer a month it has turned to.
 const RECHECK: Duration = Duration::from_secs(3600);
-/// How long [`keep_current`] waits after a failed download before it asks again: a day.
+/// How long [`keep_current`] waits after a failed download before it asks again: a day, by
+/// either clock, so the time the computer sleeps counts.
 pub const RETRY: Duration = Duration::from_secs(24 * 3600);
 
 /// Where the table lives, where it comes from, the download's caps, the build's, and the clock
@@ -219,8 +220,11 @@ async fn tidy(dir: &Path) -> Option<GeoTable> {
 /// Keeps the table current with no one to ask, for `zeal-headless` with `[map] geoip = true`
 /// (docs/HEADLESS.md): asks for it when there is none and once the clock's month passes the
 /// table's, and after a failure, as when DB-IP has not yet published the month, again `retry`
-/// later. Ends with the task. Must run inside a runtime.
-pub fn keep_current(geo: GeoHandle, retry: Duration) {
+/// later. That wait comes due by either the monotonic clock or `wall_clock`, read at least
+/// each minute ([`Due`]): the monotonic clock stops while Linux sleeps, and a server that slept
+/// through the day asks within a minute of the wake. Ends with the task. Must run inside a
+/// runtime.
+pub fn keep_current(geo: GeoHandle, retry: Duration, wall_clock: fn() -> SystemTime) {
     let GeoHandle { mut view, cmds } = geo;
     tokio::spawn(async move {
         loop {
@@ -228,7 +232,7 @@ pub fn keep_current(geo: GeoHandle, retry: Duration) {
             let fetch = match state {
                 GeoState::Absent | GeoState::Ready { newer: true } => true,
                 GeoState::Failed { .. } => tokio::select! {
-                    () = tokio::time::sleep(retry) => true,
+                    () = Due::after(retry, wall_clock()).wait(wall_clock) => true,
                     changed = view.changed() => match changed {
                         Ok(()) => continue,
                         Err(_) => return,
@@ -266,7 +270,10 @@ fn months(now: SystemTime) -> [String; 2] {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+    use crate::clock::WALL_CLOCK_LOOK;
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -282,7 +289,7 @@ mod tests {
         };
         let (out, view) = watch::channel(building);
         let (cmds, mut asked) = mpsc::channel(8);
-        keep_current(GeoHandle { view, cmds }, RETRY);
+        keep_current(GeoHandle { view, cmds }, RETRY, SystemTime::now);
         let set = |state| out.send_modify(|view| view.state = state);
         let second = Duration::from_secs(1);
         tokio::time::sleep(second).await;
@@ -310,6 +317,39 @@ mod tests {
         // The task's end ends the keeper, which drops its commands' sender.
         drop(out);
         assert_eq!(asked.recv().await, None);
+    }
+
+    /// How far the sleep test's computer has slept: its wall clock is that far ahead of this
+    /// one's.
+    static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+    /// The wall clock of the sleep test's computer.
+    fn slept_wall() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(SLEPT.load(Ordering::SeqCst))
+    }
+
+    /// The keeper timed its day after a failure on the monotonic clock alone, which stops while
+    /// a Linux computer sleeps: a server that slept through the night asked again a day of
+    /// awake time later, as the revive and the Notifier did before 2bb0c8f0 and 343b29d4. It
+    /// now comes due by either clock, which the keeper reads at least each minute: here the
+    /// minute after a day's sleep asks again.
+    #[tokio::test(start_paused = true)]
+    async fn keep_current_asks_again_within_a_minute_of_waking_from_a_days_sleep() {
+        let failed = GeoView {
+            state: GeoState::Failed {
+                kind: GeoFail::NotYetPublished,
+            },
+            table: None,
+        };
+        let (out, view) = watch::channel(failed);
+        let (cmds, mut asked) = mpsc::channel(8);
+        keep_current(GeoHandle { view, cmds }, RETRY, slept_wall);
+        tokio::time::sleep(WALL_CLOCK_LOOK).await;
+        assert!(asked.try_recv().is_err(), "not before a day");
+        SLEPT.fetch_add(RETRY.as_secs(), Ordering::SeqCst);
+        tokio::time::sleep(WALL_CLOCK_LOOK + Duration::from_secs(1)).await;
+        assert_eq!(asked.try_recv(), Ok(GeoCmd::Fetch));
+        drop(out);
     }
 
     #[test]
