@@ -39,7 +39,7 @@ use tokio::{
 use super::{
     actor::{NotifierHealth, caught},
     digest,
-    rules::unix,
+    rules::{self, unix},
     store,
 };
 use crate::{paths::Paths, recorder::Latest};
@@ -183,14 +183,8 @@ fn client(timeout: Duration) -> Result<Client, reqwest_tls::Error> {
 /// heartbeat URL once, as the Notifier does. Each answer is its HTTP status, or the error
 /// without the URL; `None` for a URL not set.
 pub async fn send_test(settings: &AlertSettings, name: &str) -> [Option<Result<u16, String>>; 2] {
-    let alert = Alert {
-        at: unix(SystemTime::now()),
-        kind: AlertKind::Test,
-        network: None,
-        node: None,
-        text: "TEST from zeal-headless notify-test".into(),
-        detail: None,
-    };
+    let text = "from zeal-headless notify-test".into();
+    let alert = rules::labelled(unix(SystemTime::now()), AlertKind::Test, text);
     let client = client(Timing::default().timeout).map_err(|err| err.without_url().to_string());
     let body = payload(&alert, settings.webhook_format, name);
     let post = |client: &Client, url: &String| {

@@ -24,8 +24,7 @@ use std::{
 };
 
 use launcher_types::{
-    BuildId, LogCounts, MAX_NODES, MachineResources, Network, NodeId, NodeInfo, NodeKind, Phase,
-    ReleaseInfo, Settings, Status,
+    BuildId, MAX_NODES, MachineResources, Network, NodeId, NodeKind, Phase, ReleaseInfo, Settings,
     alerts::Alert,
     herd::HerdView,
     status::{MAX_ALERTS, Mode, StatusDoc, WebhookStatus},
@@ -356,10 +355,8 @@ impl Actor<'_> {
             .iter()
             .flat_map(|h| h.splits.iter().map(|s| (h.network, s.clone())));
         let machine = sources.machine.borrow().clone();
-        let (nodes, seen): (Vec<_>, Vec<_>) = handles
-            .iter()
-            .map(|node| observe(node, &latest, &samples))
-            .unzip();
+        let observe = |node| observe(node, &latest, &samples);
+        let (nodes, seen): (Vec<_>, Vec<_>) = handles.iter().map(observe).unzip();
         let obs = Observation {
             nodes,
             splits: splits.collect(),
@@ -381,15 +378,6 @@ impl Actor<'_> {
         let context = (herds.as_slice(), latest.as_ref());
         self.measure(&obs, &seen, &handles, context, wall).await;
         self.ticks = self.ticks.wrapping_add(1);
-        let nodes = obs.nodes.iter().zip(&seen);
-        let nodes = nodes.map(|(obs, (info, status, logs, pruned, peak_rss))| NodeIn {
-            obs,
-            info,
-            status,
-            logs: *logs,
-            pruned: *pruned,
-            peak_rss: *peak_rss,
-        });
         let webhook = notifier.webhook.as_ref();
         let doc = status::build(&Inputs {
             now: wall,
@@ -398,7 +386,7 @@ impl Actor<'_> {
             name: &self.config.name,
             started_at: self.out.started_at,
             webhook: webhook.map(|(url, queue)| (url.as_str(), queue.clone())),
-            nodes: nodes.collect(),
+            nodes: obs.nodes.iter().zip(&seen).collect(),
             herds: &herds,
             volumes: &obs.volumes,
             rules: &self.rules.state,
@@ -422,7 +410,7 @@ impl Actor<'_> {
     async fn measure(
         &mut self,
         obs: &Observation,
-        seen: &[Seen],
+        seen: &[NodeIn],
         nodes: &[NodeHandle],
         (herds, latest): (&[HerdView], &Latest),
         wall: u64,
@@ -456,7 +444,7 @@ impl Actor<'_> {
                 continue;
             }
             for (id, since) in probe.members() {
-                let Some((node, (_, status, ..))) =
+                let Some((node, seen)) =
                     obs.nodes.iter().zip(seen).find(|(node, _)| node.id == *id)
                 else {
                     continue;
@@ -467,7 +455,7 @@ impl Actor<'_> {
                     network,
                     run: node.run,
                     since,
-                    build: status.build.as_ref().and_then(BuildId::tag),
+                    build: seen.status.build.as_ref().and_then(BuildId::tag),
                     miner: network == Network::Testnet && mines,
                     rtt_p50: rules::sample(node, wall)
                         .and_then(|s| s.rtt_ms)
@@ -483,7 +471,11 @@ impl Actor<'_> {
                 .filter(|h| !h.splits.is_empty())
                 .map(|h| h.network)
                 .collect(),
-            busy_cores: busy_cores(latest),
+            // The computer's busy cores over the last minute, which f32 holds to far finer
+            // than the 2 decimals shown.
+            busy_cores: (latest.get(MACHINE))
+                .and_then(|r| r.rate(r.min1, |r| Some(r.cpu_secs)))
+                .map(|busy| busy as f32),
             members,
             outside,
         };
@@ -532,7 +524,7 @@ impl Actor<'_> {
     fn summarize(
         &mut self,
         obs: &Observation,
-        seen: &[Seen],
+        seen: &[NodeIn],
         nodes: &[NodeHandle],
         (measuring, tick_ms, dropped): ([bool; 2], u32, u64),
     ) {
@@ -541,12 +533,9 @@ impl Actor<'_> {
             let i = index(network);
             let on = obs.nodes.iter().zip(seen);
             let mut on: Vec<_> = on.filter(|(n, _)| n.network == network).collect();
-            on.sort_by_key(|(_, (info, ..))| info.kind != NodeKind::Zebrad);
-            let builds: Vec<_> = (on.iter())
-                .map(|(n, (_, status, ..))| {
-                    (n.id.clone(), status.build.as_ref().and_then(BuildId::tag))
-                })
-                .collect();
+            on.sort_by_key(|(_, seen)| seen.info.kind != NodeKind::Zebrad);
+            let tag = |s: &NodeIn| s.status.build.as_ref().and_then(BuildId::tag);
+            let builds: Vec<_> = on.iter().map(|(n, s)| (n.id.clone(), tag(s))).collect();
             let baseline = (settings.baseline.of(network))
                 .filter(|id| builds.iter().any(|(n, _)| n == *id))
                 .cloned();
@@ -597,14 +586,8 @@ impl Actor<'_> {
             tracing::warn!(%err, "could not append the alerts to events.jsonl");
         }
         for alert in raised {
-            match self.out.alerts.try_send(alert) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::warn!("the webhook's queue is full: an alert is not sent");
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    tracing::error!("the Notifier has ended: an alert is not sent");
-                }
+            if let Err(err) = self.out.alerts.try_send(alert) {
+                tracing::warn!(%err, "the Notifier did not take an alert: it is not sent");
             }
         }
     }
@@ -646,28 +629,9 @@ fn load_at(latest: &Latest) -> Option<LoadAt> {
     })
 }
 
-/// The computer's busy cores over the last minute, from the Recorder's rows of it.
-fn busy_cores(latest: &Latest) -> Option<f32> {
-    let recent = latest.get(MACHINE)?;
-    let before = recent.min1?;
-    let secs = recent
-        .now
-        .t
-        .checked_sub(before.t)
-        .filter(|secs| *secs > 0)?;
-    // Seconds between two rows, far below 2^52, so the cast is exact.
-    let busy = (recent.now.cpu_secs - before.cpu_secs) / secs as f64;
-    // A count of cores, which f32 holds to far finer than the 2 decimals shown.
-    (busy.is_finite() && busy >= 0.0).then_some(busy as f32)
-}
-
-/// What the status document shows of a node besides what the rules see: its settings, its
-/// status, its log counts, whether it is pruned, and its run's peak memory.
-type Seen = (NodeInfo, Status, LogCounts, bool, Option<u64>);
-
 /// `node` as the rules see it, from what its actors, the Recorder (`latest`) and PeerWatch
 /// (`samples`) publish, and the rest the status document shows.
-fn observe(node: &NodeHandle, latest: &Latest, samples: &Samples) -> (NodeObs, Seen) {
+fn observe(node: &NodeHandle, latest: &Latest, samples: &Samples) -> (NodeObs, NodeIn) {
     let (spec, status) = (node.spec(), node.supervisor.status());
     let metrics = node.metrics.borrow().as_ref().and_then(|m| m.peers);
     let obs = NodeObs {
@@ -696,7 +660,17 @@ fn observe(node: &NodeHandle, latest: &Latest, samples: &Samples) -> (NodeObs, S
         .as_ref()
         .map(|r| r.peak_memory_bytes);
     let logs = *node.log_counts.borrow();
-    (obs, (node.info(), status, logs, spec.prune, peak_rss))
+    let (info, pruned) = (node.info(), spec.prune);
+    (
+        obs,
+        NodeIn {
+            info,
+            status,
+            logs,
+            pruned,
+            peak_rss,
+        },
+    )
 }
 
 #[cfg(test)]

@@ -107,13 +107,9 @@ fn node(n: &NodeStatus, recent: Option<&Recent>, restarts: u32) -> String {
             }),
     );
     // The last 24 h: the newest row less the one a day before it.
+    let cores = recent.and_then(|r| r.rate(r.day, |r| Some(r.cpu_secs)));
+    parts.extend(cores.map(|cores| format!("CPU {cores:.2} cores over 24 h")));
     let day = recent.and_then(|r| Some((r.now, r.day?)));
-    parts.extend(day.and_then(|(now, day)| {
-        let secs = now.t.checked_sub(day.t).filter(|&s| s > 0)?;
-        // A day's seconds are far below 2^52: the cast is exact.
-        let cores = (now.cpu_secs - day.cpu_secs) / secs as f64;
-        (cores >= 0.0).then(|| format!("CPU {cores:.2} cores over 24 h"))
-    }));
     let peak = n
         .lifetime
         .and_then(|l| l.peak_rss)

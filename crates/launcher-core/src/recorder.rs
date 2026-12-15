@@ -339,6 +339,18 @@ pub struct Recent {
     pub day: Option<Row>,
 }
 
+impl Recent {
+    /// How fast `value` rose per second from `before` to the newest row; `None` without a row
+    /// before, or when it fell.
+    pub fn rate(&self, before: Option<Row>, value: impl Fn(&Row) -> Option<f64>) -> Option<f64> {
+        let before = before?;
+        let secs = self.now.t.checked_sub(before.t).filter(|&secs| secs > 0)?;
+        let rose = value(&self.now)? - value(&before)?;
+        // Seconds between two rows, far below 2^52, so the cast is exact.
+        (rose >= 0.0).then(|| rose / secs as f64)
+    }
+}
+
 /// What the Recorder publishes every tick.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Latest {

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    alerts::Forget,
+    alerts::{Forget, rules::network_alert},
     firstrun::{self, Measure},
     impls,
     nodes::{NodeLayout, NodeSpec},
@@ -246,13 +246,10 @@ fn tag_of(node: &NodeSpec) -> Option<&str> {
 
 /// A VERSIONS alert; `text` holds only kinds, tags, ids, the network and numbers.
 fn versions(at: u64, network: Network, node: Option<&NodeId>, text: String) -> Alert {
+    let node = node.cloned();
     Alert {
-        at,
-        kind: AlertKind::Versions,
-        network: Some(network),
-        node: node.cloned(),
-        text: format!("VERSIONS {text}"),
-        detail: None,
+        node,
+        ..network_alert(at, AlertKind::Versions, network, text)
     }
 }
 

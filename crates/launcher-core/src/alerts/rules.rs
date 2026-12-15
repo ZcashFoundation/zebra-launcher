@@ -887,25 +887,32 @@ fn alert(at: u64, kind: AlertKind, node: &NodeObs, text: String) -> Alert {
     }
 }
 
-/// An alert about `network`; `text` follows the kind's label, its wire name in capitals.
-fn network_alert(at: u64, kind: AlertKind, network: Network, text: String) -> Alert {
+/// An alert about no network; `text` follows the kind's label, its wire name in capitals.
+pub(crate) fn labelled(at: u64, kind: AlertKind, text: String) -> Alert {
     let label = wire(&kind).to_uppercase().replace('_', " ");
     Alert {
         at,
         kind,
-        network: Some(network),
+        network: None,
         node: None,
         text: format!("{label} {text}"),
         detail: None,
     }
 }
 
+/// An alert about `network`.
+pub(crate) fn network_alert(at: u64, kind: AlertKind, network: Network, text: String) -> Alert {
+    Alert {
+        network: Some(network),
+        ..labelled(at, kind, text)
+    }
+}
+
 /// An alert about Zeal or a volume, with what the system said in `detail`.
 fn zeal_alert(at: u64, kind: AlertKind, text: String, detail: Option<&str>) -> Alert {
     Alert {
-        network: None,
         detail: detail.map(|d| d[..d.floor_char_boundary(MAX_DETAIL)].to_owned()),
-        ..network_alert(at, kind, Network::Mainnet, text)
+        ..labelled(at, kind, text)
     }
 }
 

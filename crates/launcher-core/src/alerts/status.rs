@@ -33,7 +33,7 @@ pub struct Inputs<'a> {
     pub started_at: u64,
     /// The webhook's URL, which the document carries only as its hash, and its queue.
     pub webhook: Option<(&'a str, WebhookStatus)>,
-    pub nodes: Vec<NodeIn<'a>>,
+    pub nodes: Vec<(&'a NodeObs, &'a NodeIn)>,
     pub herds: &'a [HerdView],
     pub volumes: &'a [VolumeUsage],
     pub rules: &'a RuleState,
@@ -46,11 +46,10 @@ pub struct Inputs<'a> {
     pub p2p: Option<P2pCost>,
 }
 
-/// One node: what the rules see of it, and the rest the document shows.
-pub struct NodeIn<'a> {
-    pub obs: &'a NodeObs,
-    pub info: &'a NodeInfo,
-    pub status: &'a Status,
+/// What the document shows of a node besides what the rules see.
+pub struct NodeIn {
+    pub info: NodeInfo,
+    pub status: Status,
     pub logs: LogCounts,
     pub pruned: bool,
     /// The most memory its current run used ([`launcher_types::NodeResources`]).
@@ -59,7 +58,7 @@ pub struct NodeIn<'a> {
 
 /// The status document of `i`.
 pub fn build(i: &Inputs) -> StatusDoc {
-    let nodes: Vec<NodeStatus> = i.nodes.iter().map(|n| node(i, n)).collect();
+    let nodes: Vec<NodeStatus> = i.nodes.iter().map(|&(obs, n)| node(i, obs, n)).collect();
     let zeal = i.latest.get(ZEAL);
     let networks = [Network::Mainnet, Network::Testnet].into_iter();
     let networks = networks.filter(|&net| nodes.iter().any(|n| n.network == net));
@@ -71,10 +70,10 @@ pub fn build(i: &Inputs) -> StatusDoc {
             mode: i.mode,
             name: i.name.to_owned(),
             started_at: i.started_at,
-            cpu_cores: zeal.and_then(|r| per_sec(r, r.min1, |r| Some(r.cpu_secs))),
+            cpu_cores: zeal.and_then(|r| r.rate(r.min1, |r| Some(r.cpu_secs))),
             rss: zeal.map(|r| r.now.rss),
             written_bps: zeal
-                .and_then(|r| per_sec(r, r.min1, |r| Some(float(r.written))))
+                .and_then(|r| r.rate(r.min1, |r| Some(float(r.written))))
                 .map(whole),
             requests_per_min: nodes
                 .iter()
@@ -107,10 +106,14 @@ fn volume(v: &VolumeUsage) -> VolumeStatus {
 
 fn network(i: &Inputs, network: Network) -> NetworkStatus {
     let herd = i.herds.iter().find(|h| h.network == network);
-    let ours = i.nodes.iter().filter(|n| n.obs.network == network);
-    let tips = ours.clone().filter(|n| n.obs.phase.is_active());
-    let tips = tips.filter_map(|n| fresh(n.obs, i.now)?.best.clone());
-    let open = |n: &NodeIn| i.rules.open.contains(&format!("unreachable/{}", n.obs.id));
+    let ours = i
+        .nodes
+        .iter()
+        .map(|(obs, _)| obs)
+        .filter(|n| n.network == network);
+    let tips = ours.clone().filter(|n| n.phase.is_active());
+    let tips = tips.filter_map(|n| fresh(n, i.now)?.best.clone());
+    let open = |n: &&NodeObs| i.rules.open.contains(&format!("unreachable/{}", n.id));
     let splits = herd.map_or(&[][..], |h| &h.splits).iter().map(|s| {
         let (height, a, b) = s.first_divergent.clone();
         SplitStatus {
@@ -135,8 +138,8 @@ fn network(i: &Inputs, network: Network) -> NetworkStatus {
     }
 }
 
-fn node(i: &Inputs, n: &NodeIn) -> NodeStatus {
-    let (obs, id) = (n.obs, &n.obs.id);
+fn node(i: &Inputs, obs: &NodeObs, n: &NodeIn) -> NodeStatus {
+    let id = &obs.id;
     let stats = obs.stats.as_ref();
     let recent = i.latest.get(id.as_str());
     let record = i.rules.sync.get(id).filter(|r| !r.synced_before);
@@ -201,7 +204,7 @@ fn node(i: &Inputs, n: &NodeIn) -> NodeStatus {
             estimated_time: unix(e.estimated_time),
         }),
         zeal_requests_per_min: recent
-            .and_then(|r| per_sec(r, r.min10, |r| Some(float(r.zeal_requests))))
+            .and_then(|r| r.rate(r.min10, |r| Some(float(r.zeal_requests))))
             .map(|rate| whole(rate * 60.0)),
         peer_set: peers,
         book: recent
@@ -232,10 +235,10 @@ fn state(phase: &Phase) -> String {
 }
 
 fn now(r: &Recent) -> NowStatus {
-    let bps = |f: fn(&Row) -> Option<u64>| per_sec(r, r.min1, |r| f(r).map(float)).map(whole);
-    let blocks = per_sec(r, r.min10, |r| r.height.map(f64::from));
+    let bps = |f: fn(&Row) -> Option<u64>| r.rate(r.min1, |r| f(r).map(float)).map(whole);
+    let blocks = r.rate(r.min10, |r| r.height.map(f64::from));
     NowStatus {
-        cpu_cores: per_sec(r, r.min1, |r| Some(r.cpu_secs)),
+        cpu_cores: r.rate(r.min1, |r| Some(r.cpu_secs)),
         rss: r.now.rss,
         read_bps: bps(|r| Some(r.read)),
         write_bps: bps(|r| Some(r.written)),
@@ -307,15 +310,6 @@ fn per_block(a: &Row, b: &Row, least: u32) -> Option<PerBlock> {
         written_per_block: each(|r| Some(r.written))?,
         net_in_per_block: each(|r| r.net_in),
     })
-}
-
-/// How fast `value` rose per second from `before` to the newest row; `None` without a row
-/// before, or when it fell.
-fn per_sec(r: &Recent, before: Option<Row>, value: impl Fn(&Row) -> Option<f64>) -> Option<f64> {
-    let before = before?;
-    let secs = r.now.t.checked_sub(before.t).filter(|&secs| secs > 0)?;
-    let rose = value(&r.now)? - value(&before)?;
-    (rose >= 0.0).then(|| rose / float(secs))
 }
 
 /// A counter or a time as a float: exact below 2^53, and a rate past that loses nothing shown.
@@ -426,8 +420,7 @@ mod tests {
     /// sentinels in every free text it is given.
     struct World {
         obs: Vec<NodeObs>,
-        infos: Vec<NodeInfo>,
-        statuses: Vec<Status>,
+        ins: Vec<NodeIn>,
         herds: Vec<HerdView>,
         volumes: Vec<VolumeUsage>,
         rules: RuleState,
@@ -628,11 +621,21 @@ mod tests {
             };
             World {
                 obs: vec![zebrad, zakura],
-                infos: vec![
-                    info("zebrad-a", NodeKind::Zebrad, release),
-                    info("zakura-b", NodeKind::Zakura, file),
-                ],
-                statuses: vec![running, failed],
+                ins: [
+                    (info("zebrad-a", NodeKind::Zebrad, release), running),
+                    (info("zakura-b", NodeKind::Zakura, file), failed),
+                ]
+                .map(|(info, status)| NodeIn {
+                    pruned: info.kind == NodeKind::Zakura,
+                    info,
+                    status,
+                    logs: LogCounts {
+                        warn: 3,
+                        ..LogCounts::new(1)
+                    },
+                    peak_rss: Some(3_400_000_000),
+                })
+                .into(),
                 herds: vec![herd],
                 volumes: vec![VolumeUsage {
                     label: "/var/lib/zeal".into(),
@@ -660,11 +663,6 @@ mod tests {
         }
 
         fn inputs(&self) -> Inputs<'_> {
-            let logs = LogCounts {
-                warn: 3,
-                ..LogCounts::new(1)
-            };
-            let nodes = self.obs.iter().zip(&self.infos).zip(&self.statuses);
             Inputs {
                 now: T,
                 version: "0.2.0",
@@ -681,16 +679,7 @@ mod tests {
                         url_hash: SECRET_URL.into(),
                     },
                 )),
-                nodes: nodes
-                    .map(|((obs, info), status)| NodeIn {
-                        obs,
-                        info,
-                        status,
-                        logs,
-                        pruned: info.kind == NodeKind::Zakura,
-                        peak_rss: Some(3_400_000_000),
-                    })
-                    .collect(),
+                nodes: self.obs.iter().zip(&self.ins).collect(),
                 herds: &self.herds,
                 volumes: &self.volumes,
                 rules: &self.rules,
