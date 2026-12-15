@@ -394,7 +394,9 @@ stored history, in at most 60 columns of the answer's `width` (`PeerHistory`; se
 history" in [The Recorder thread](RESOURCES.md#the-recorder-thread)).
 The herd adds the `herd` event (one network's `HerdView`, at most once a second per
 network, no node id) and its snapshot `get_herd` (both networks' views); see [The
-herd](#the-herd). `set_ui_visible {visible}` says whether the UI's page is shown (below).
+herd](#the-herd). `get_status_doc {alerts}` returns the Alerts task's newest status document,
+without its alert list unless `alerts` ([ALERTS.md](ALERTS.md#status-document)).
+`set_ui_visible {visible}` says whether the UI's page is shown (below).
 `get_series {nodes, kind, span, since}` returns the chart series of the named nodes, of
 Zeal (`zeal`) or of the computer (`machine`) from the stored history
 (`history::SeriesReply`: `series`, at most 720 points each, and `at`, the time of the last

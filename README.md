@@ -36,8 +36,8 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   zebrad cannot run (bad config, port in use, database locked, end of support).
 - **Several nodes:** up to eight zebrad nodes side by side, on Mainnet and Testnet, each
   with its own data folder, ports, configuration and logs; an overview of each network's
-  nodes, and a dialog that adds a node with ports no other node uses
-  ([MULTI-NODE.md](docs/MULTI-NODE.md)).
+  nodes with their recent alerts, and a dialog that adds a node with ports no other node uses
+  ([MULTI-NODE.md](docs/MULTI-NODE.md), [ALERTS.md](docs/ALERTS.md)).
 - **Dashboard:** a health verdict with the actions that fix it, sync progress with the
   block rate and the time left to the tip, stat tiles, charts of blocks behind the tip,
   peers and the node's CPU, memory and disk I/O from the history Zeal keeps on disk, over
@@ -61,8 +61,9 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   systemd, with the status document over HTTP and alerts to a webhook
   ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)).
 - **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, light or
-  dark appearance, the chain data folder with its free space, diagnostics for bug
-  reports, and deleting the node data.
+  dark appearance, the chain data folder with its free space, the alerts' webhook,
+  heartbeat and digest and the status server, diagnostics for bug reports, and deleting
+  the node data.
 
 ## Documentation
 

@@ -141,7 +141,9 @@ hidden.
   catching up from a snapshot; on Testnet, a **Nightly Zebra** and a pruned Zakura at the
   tip. This makes the Testnet warning tone and the nightly channel warning visible together. The window shows
   the sidebar with its Mainnet and Testnet tabs, the overview with a card per node of the
-  chosen network, each node's pages and the add-node dialog. The dialog adds Zebra or Zakura on
+  chosen network and its alerts, each node's pages and the add-node dialog. In the status
+  document the main zebrad has had no inbound peer in 6 h beside a Zakura that has, and no
+  Testnet node has had one (UNREACHABLE), so the Peers page's Churn card shows both captions. The dialog adds Zebra or Zakura on
   either network. Zebra's program is a bundled Stable, Beta or Nightly channel, a release or a
   file; Zakura's a release (picked first) or a file. Stable is recommended; Beta and Nightly show
   their version, short commit, pin date and warning. When Beta is not semver-newer than Stable,

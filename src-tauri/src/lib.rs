@@ -108,6 +108,7 @@ pub fn run() {
             commands::get_series,
             commands::get_peer_history,
             commands::get_herd,
+            commands::get_status_doc,
             commands::set_ui_visible,
             commands::open_path,
             commands::get_first_run_info,

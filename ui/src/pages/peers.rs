@@ -19,6 +19,7 @@ use launcher_types::{
         BookState, COLUMNS, MAX_COMPARED, NodePeers, PEERS_EVERY, PeerColumn, PeerGauges,
         PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource,
     },
+    status::StatusDoc,
 };
 use leptos::{prelude::*, task::spawn_local};
 
@@ -84,14 +85,16 @@ struct PeersPage {
     history: RwSignal<Option<PeerHistory>>,
     /// The wanted history that the one held was asked for: only it is followed with `since`.
     history_of: StoredValue<Option<(Network, Range, Vec<Run>)>>,
+    /// The status document without its alerts, asked with the history: Churn's caption.
+    status: RwSignal<Option<StatusDoc>>,
     /// The runs a book report found without `getnodeaddresses`.
     no_book: RwSignal<Vec<Run>>,
     /// The wanted query's number, which each new query counts up, and the quick asks made for
     /// it: those of an earlier query stop.
     quick: StoredValue<(u32, u8)>,
-    /// The last ask for the report, and for the history, failed: only the first failure of a
-    /// streak goes to the banner.
-    failing: StoredValue<[bool; 2]>,
+    /// The last ask for the report, the history, and the status document failed: only the
+    /// first failure of a streak goes to the banner.
+    failing: StoredValue<[bool; 3]>,
 }
 
 impl PeersPage {
@@ -130,9 +133,10 @@ impl PeersPage {
             report: RwSignal::new(None),
             history: RwSignal::new(None),
             history_of: StoredValue::new(None),
+            status: RwSignal::new(None),
             no_book: RwSignal::new(Vec::new()),
             quick: StoredValue::new((0, 0)),
-            failing: StoredValue::new([false; 2]),
+            failing: StoredValue::new([false; 3]),
         }
     }
 
@@ -205,10 +209,10 @@ impl PeersPage {
         }
     }
 
-    /// Notes whether the last ask for the report (`which` 0) or the history (1) failed: the
-    /// error's text for the first failure of a streak only.
+    /// Notes whether the last ask for the report (`which` 0), the history (1) or the status
+    /// document (2) failed: the error's text for the first failure of a streak only.
     fn failed<T>(self, which: usize, result: ApiResult<T>) -> Result<T, Option<String>> {
-        let was = |failing: &mut [bool; 2]| std::mem::replace(&mut failing[which], result.is_err());
+        let was = |failing: &mut [bool; 3]| std::mem::replace(&mut failing[which], result.is_err());
         let was = self.failing.try_update_value(was);
         result.map_err(|error| (was == Some(false)).then(|| error.to_string()))
     }
@@ -231,6 +235,16 @@ impl PeersPage {
             });
         };
         ask_while(self.wanted_history, PEERS_EVERY, history, history);
+        let status = move |_: &_| {
+            spawn_local(async move {
+                match self.failed(2, api::get_status_doc(false).await) {
+                    Ok(doc) => drop(self.status.try_set(Some(doc))),
+                    Err(Some(text)) => banner.set(Some(format!("Reading the status: {text}"))),
+                    Err(None) => {}
+                }
+            });
+        };
+        ask_while(self.wanted_history, PEERS_EVERY, status, status);
     }
 
     /// The report's set of the node `id`, if it has one.

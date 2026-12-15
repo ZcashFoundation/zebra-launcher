@@ -31,6 +31,7 @@
     "allow-get-series",
     "allow-get-peer-history",
     "allow-get-herd",
+    "allow-get-status-doc",
     "allow-set-ui-visible",
     "allow-open-path",
     "allow-get-first-run-info",

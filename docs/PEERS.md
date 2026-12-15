@@ -16,6 +16,12 @@ nodes, for a report and for the history once a minute.
   time, as stacked columns per node on one y scale.
 - **Churn.** Per node, an inbound and an outbound row of columns: the peers that joined stand
   above zero, those that left below it. The heading adds the node's connected peers in and out.
+  Under the inbound row, a node that has had no inbound peer in 6 h of Running gets a caption
+  ([Alerts](#alerts)): with UNREACHABLE open, "No inbound peers in 6 h, on this node or your
+  other nodes on this network: other nodes cannot connect to this machine (NAT, a firewall, or
+  a listen address on 127.0.0.1)…"; when another node of its network has had one, "Your other
+  node on this IP may hold the inbound slots …, or port N is not forwarded", N being its P2P
+  port. Nothing before 6 h or once it has had an inbound peer.
 - **Overlap** (two nodes or more). An UpSet table: a column per node with its set's size and
   source, and a row per membership pattern (● in the set, ○ not) with its count of IPs. The 15
   largest patterns get a row and "other patterns (n)" holds the rest, so the rows add up to the
@@ -145,7 +151,9 @@ does not show them.
 The status document ([ALERTS.md](ALERTS.md#status-document)) carries each node's counts too:
 `peer_set` (inbound, outbound, the largest group's outbound peers, peers that joined and left in
 the last 24 h, and whether it is reachable) and `book` (its address book's gauges by state).
-Never an address, a user agent or a book.
+Never an address, a user agent or a book. The Peers page asks for the document without its
+alerts (`get_status_doc`) with the history, once a minute while it is shown, for Churn's
+caption.
 
 ## What `verbose` exposes
 

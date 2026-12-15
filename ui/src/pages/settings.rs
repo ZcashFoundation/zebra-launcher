@@ -5,8 +5,11 @@
 //! through `choose_data_dir` right away. With several nodes those fields are each node's and
 //! leave this page.
 
+use std::net::SocketAddr;
+
 use launcher_types::{
     Network, NodeId, NodeInfo, NodeUpdate, OpenTarget, STOP_GRACE_SECS, Settings, Theme,
+    alerts::{MAX_URL_LEN, WebhookFormat, is_webhook_url},
     is_loopback_http_url,
 };
 use leptos::{prelude::*, task::spawn_local};
@@ -30,20 +33,65 @@ const THEMES: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
 /// The word to type before node data is deleted, here and in the first-run wizard.
 pub(crate) const DELETE_WORD: &str = "delete";
 
-/// Form fields that are typed as text and validated on Save.
+/// The status server's address the form offers when it is turned on: `zeal-headless`'s
+/// (`launcher_core::http::DEFAULT_ADDR`).
+const STATUS_ADDR: &str = "127.0.0.1:9900";
+
+/// Form fields that are typed as text, with the status server's switch, validated on Save.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TextFields {
     grafana_url: String,
     stop_grace_secs: String,
+    webhook_url: String,
+    heartbeat_url: String,
+    status_on: bool,
+    status_addr: String,
 }
 
 impl TextFields {
     fn from_stored(settings: &Settings, node: &NodeChoices) -> Self {
+        let addr = settings.status_addr.as_ref().map(SocketAddr::to_string);
         Self {
             grafana_url: settings.grafana_url.clone().unwrap_or_default(),
             stop_grace_secs: node.stop_grace_secs.to_string(),
+            webhook_url: settings.alerts.webhook_url.clone().unwrap_or_default(),
+            heartbeat_url: settings.alerts.heartbeat_url.clone().unwrap_or_default(),
+            status_on: addr.is_some(),
+            status_addr: addr.unwrap_or_else(|| STATUS_ADDR.to_owned()),
         }
     }
+}
+
+/// `draft` with the launcher's text fields read into it, or the first one's error.
+fn edited(draft: &Settings, fields: &TextFields) -> Result<Settings, String> {
+    let mut settings = draft.clone();
+    settings.grafana_url = parse_grafana_url(&fields.grafana_url)?;
+    settings.alerts.webhook_url = parse_alert_url(&fields.webhook_url)?;
+    settings.alerts.heartbeat_url = parse_alert_url(&fields.heartbeat_url)?;
+    settings.status_addr = parse_status_addr(fields.status_on, &fields.status_addr)?;
+    Ok(settings)
+}
+
+/// Checks a webhook or heartbeat URL field. Empty means none; anything else must pass the rule
+/// `set_settings` also enforces, [`is_webhook_url`].
+fn parse_alert_url(input: &str) -> Result<Option<String>, String> {
+    let url = input.trim();
+    match url.is_empty() || is_webhook_url(url) {
+        true => Ok((!url.is_empty()).then(|| url.to_owned())),
+        false => Err(format!(
+            "Use an http:// or https:// URL of at most {} KiB.",
+            MAX_URL_LEN / 1024
+        )),
+    }
+}
+
+/// Checks the status server's address while it is turned `on`.
+fn parse_status_addr(on: bool, input: &str) -> Result<Option<SocketAddr>, String> {
+    let addr = input
+        .trim()
+        .parse()
+        .map_err(|_| format!("Enter an IP address and a port, such as {STATUS_ADDR}."));
+    on.then_some(addr).transpose()
 }
 
 /// The node's settings the form edits while the backend runs one node: what its Behaviour and
@@ -179,15 +227,11 @@ fn draft_differs(
     node_draft: &NodeChoices,
     fields: &TextFields,
 ) -> bool {
-    let (Ok(grafana_url), Ok(stop_grace_secs)) = (
-        parse_grafana_url(&fields.grafana_url),
+    let (Ok(edited), Ok(stop_grace_secs)) = (
+        edited(draft, fields),
         parse_stop_grace(&fields.stop_grace_secs),
     ) else {
         return true;
-    };
-    let edited = Settings {
-        grafana_url,
-        ..draft.clone()
     };
     let edited_node = NodeChoices {
         stop_grace_secs,
@@ -327,6 +371,10 @@ pub fn SettingsPage() -> impl IntoView {
         Memo::new(move |_| fields.with(|f| parse_grafana_url(&f.grafana_url).err()));
     let grace_error =
         Memo::new(move |_| fields.with(|f| parse_stop_grace(&f.stop_grace_secs).err()));
+    let refused = Memo::new(move |_| {
+        let refused = |draft: &Settings| fields.with(|f| edited(draft, f).is_err());
+        draft.with(|draft| draft.as_ref().is_some_and(refused))
+    });
     // Save and Revert are offered while the form differs from what is stored.
     let dirty = move || {
         draft.with(|draft| {
@@ -351,23 +399,19 @@ pub fn SettingsPage() -> impl IntoView {
         if busy.get_untracked().is_some() {
             return;
         }
-        let (Some(mut settings), Some(node_choices)) =
-            (draft.get_untracked(), node_draft.get_untracked())
+        let (Some(draft), Some(node_choices)) = (draft.get_untracked(), node_draft.get_untracked())
         else {
             return;
         };
         let f = fields.get_untracked();
-        let (grafana_url, stop_grace_secs) = match (
-            parse_grafana_url(&f.grafana_url),
-            parse_stop_grace(&f.stop_grace_secs),
-        ) {
-            (Ok(url), Ok(secs)) => (url, secs),
-            _ => {
-                outcome.report(Err("Fix the highlighted fields first.".into()));
-                return;
-            }
-        };
-        settings.grafana_url = grafana_url;
+        let (settings, stop_grace_secs) =
+            match (edited(&draft, &f), parse_stop_grace(&f.stop_grace_secs)) {
+                (Ok(settings), Ok(secs)) => (settings, secs),
+                _ => {
+                    outcome.report(Err("Fix the highlighted fields first.".into()));
+                    return;
+                }
+            };
         let edited_node = NodeChoices {
             stop_grace_secs,
             ..node_choices
@@ -587,6 +631,71 @@ pub fn SettingsPage() -> impl IntoView {
                     </label>
                 </fieldset>
 
+                <fieldset>
+                    <legend>"Alerts"</legend>
+                    {text_field(
+                        ["Webhook URL", "https://hooks.slack.com/services/…", "Alerts are POSTed here (docs/ALERTS.md)."],
+                        (fields, outcome),
+                        |f| &f.webhook_url,
+                        |f, url| f.webhook_url = url,
+                        |f| parse_alert_url(&f.webhook_url).err(),
+                    )}
+                    <label class="field">
+                        <span>"Webhook format"</span>
+                        <select
+                            prop:value=move || draft.with(|d| match d.as_ref().map(|d| d.alerts.webhook_format) {
+                                Some(WebhookFormat::Json) => "json",
+                                _ => "text",
+                            })
+                            on:change=move |event| {
+                                let format = match event_target_value(&event).as_str() {
+                                    "json" => WebhookFormat::Json,
+                                    _ => WebhookFormat::Text,
+                                };
+                                draft.update(|d| if let Some(d) = d { d.alerts.webhook_format = format });
+                                outcome.clear();
+                            }
+                        >
+                            <option value="text">"Text (Slack, Google Chat)"</option>
+                            <option value="json">"JSON"</option>
+                        </select>
+                    </label>
+                    {text_field(
+                        ["Heartbeat URL", "https://…", "Asked every 5 minutes while the alerts work: a dead man's switch."],
+                        (fields, outcome),
+                        |f| &f.heartbeat_url,
+                        |f, url| f.heartbeat_url = url,
+                        |f| parse_alert_url(&f.heartbeat_url).err(),
+                    )}
+                    <label class="check">
+                        <input type="checkbox" prop:checked=read(|s| s.alerts.digest)
+                            on:change=move |event| update(|s, v| s.alerts.digest = v, event_target_checked(&event)) />
+                        "Send a daily digest of every node"
+                    </label>
+                    <label class="check">
+                        <input type="checkbox" prop:checked=read(|s| s.alerts.unreachable)
+                            on:change=move |event| update(|s, v| s.alerts.unreachable = v, event_target_checked(&event)) />
+                        "Send UNREACHABLE too: off by default, as a computer behind NAT gets no inbound peers"
+                    </label>
+                    <label class="check">
+                        <input type="checkbox" prop:checked=move || fields.with(|f| f.status_on)
+                            on:change=move |event| {
+                                fields.update(|f| f.status_on = event_target_checked(&event));
+                                outcome.clear();
+                            } />
+                        "Serve the status document over HTTP"
+                    </label>
+                    <Show when=move || fields.with(|f| f.status_on)>
+                        {text_field(
+                            ["Status server address", STATUS_ADDR, "Read as Zeal starts. It has no authentication: keep it on 127.0.0.1."],
+                            (fields, outcome),
+                            |f| &f.status_addr,
+                            |f, addr| f.status_addr = addr,
+                            |f| parse_status_addr(true, &f.status_addr).err(),
+                        )}
+                    </Show>
+                </fieldset>
+
                 <div class="buttons">
                     <button
                         type="button"
@@ -602,7 +711,7 @@ pub fn SettingsPage() -> impl IntoView {
                         type="submit"
                         class="primary"
                         disabled=move || {
-                            busy.get().is_some() || !dirty() || grafana_error.get().is_some()
+                            busy.get().is_some() || !dirty() || refused.get()
                                 || grace_error.get().is_some()
                         }
                     >
@@ -619,6 +728,34 @@ pub fn SettingsPage() -> impl IntoView {
                 <About />
             </section>
         </Show>
+    }
+}
+
+/// A text field of the form: `text` is its label, placeholder and hint; `get` and `set` reach
+/// its value, and `error` says why it would be refused.
+fn text_field(
+    [label, placeholder, hint]: [&'static str; 3],
+    (fields, outcome): (RwSignal<TextFields>, Transient<Result<String, String>>),
+    get: fn(&TextFields) -> &String,
+    set: fn(&mut TextFields, String),
+    error: fn(&TextFields) -> Option<String>,
+) -> impl IntoView {
+    view! {
+        <label class="field">
+            <span>{label}</span>
+            <input
+                type="text"
+                placeholder=placeholder
+                class:invalid=move || fields.with(|f| error(f).is_some())
+                prop:value=move || fields.with(|f| get(f).clone())
+                on:input=move |event| {
+                    fields.update(|f| set(f, event_target_value(&event)));
+                    outcome.clear();
+                }
+            />
+            <span class="muted">{hint}</span>
+            {move || fields.with(error).map(|e| view! { <span class="error">{e}</span> })}
+        </label>
     }
 }
 
@@ -1254,6 +1391,53 @@ mod tests {
             data_dir_saved_text(None),
             "Saved. The free space there could not be read."
         );
+    }
+
+    /// The alerts' and the status server's fields: what is stored reads back unchanged, an
+    /// emptied URL or a server turned off is none, and a URL Zeal does not send to or an
+    /// address that does not parse is refused, as `set_settings` refuses them.
+    #[test]
+    fn the_alert_fields_round_trip_and_refuse_what_zeal_cannot_send_to() {
+        let mut stored = Settings::default();
+        stored.alerts.webhook_url = Some("https://hooks.slack.com/services/T0/B0/x".into());
+        stored.alerts.heartbeat_url = Some("https://hc-ping.com/0f".into());
+        stored.alerts.webhook_format = WebhookFormat::Json;
+        stored.status_addr = Some("127.0.0.1:9901".parse().expect("an address"));
+        let fields = TextFields::from_stored(&stored, &node());
+        assert_eq!(edited(&stored, &fields), Ok(stored.clone()));
+        let off = TextFields {
+            status_on: false,
+            webhook_url: " ".into(),
+            heartbeat_url: String::new(),
+            ..fields.clone()
+        };
+        let saved = edited(&stored, &off).expect("nothing to refuse");
+        let alerts = (saved.alerts.webhook_url, saved.alerts.heartbeat_url);
+        assert_eq!((saved.status_addr, alerts), (None, (None, None)));
+        // Off by default, with headless's address ready for when it is turned on.
+        let fresh = TextFields::from_stored(&Settings::default(), &node());
+        assert_eq!(
+            (fresh.status_on, &*fresh.status_addr),
+            (false, "127.0.0.1:9900")
+        );
+        let long = format!("https://h/{}", "a".repeat(MAX_URL_LEN));
+        for bad in ["ftp://example.com/hook", "hooks.example.com/x", &long] {
+            assert!(parse_alert_url(bad).is_err(), "{bad}");
+            let webhook = TextFields {
+                webhook_url: bad.to_owned(),
+                ..fields.clone()
+            };
+            let heartbeat = TextFields {
+                heartbeat_url: bad.to_owned(),
+                ..fields.clone()
+            };
+            assert!(edited(&stored, &webhook).is_err() && edited(&stored, &heartbeat).is_err());
+        }
+        let bad_addr = TextFields {
+            status_addr: "localhost".into(),
+            ..fields
+        };
+        assert!(edited(&stored, &bad_addr).is_err());
     }
 
     #[test]

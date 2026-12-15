@@ -11,6 +11,7 @@ use launcher_types::{
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
     peers::{PeerHistory, PeersQuery, PeersReport},
+    status::StatusDoc,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
@@ -288,6 +289,20 @@ pub async fn get_herd() -> ApiResult<Vec<HerdView>> {
         return Ok(wire(mock::agreement::get_herd().await)?);
     }
     Ok(tauri::invoke0("get_herd").await?)
+}
+
+#[derive(Serialize)]
+struct StatusDocArgs {
+    alerts: bool,
+}
+
+/// The status document (docs/ALERTS.md), which the backend builds every 10 s: without its alert
+/// list unless `alerts`. No event brings it.
+pub async fn get_status_doc(alerts: bool) -> ApiResult<StatusDoc> {
+    if !is_tauri() {
+        return Ok(wire(mock::nodes::get_status_doc(alerts).await)?);
+    }
+    Ok(tauri::invoke("get_status_doc", &StatusDocArgs { alerts }).await?)
 }
 
 #[derive(Serialize)]

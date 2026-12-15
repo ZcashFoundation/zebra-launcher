@@ -1,19 +1,26 @@
 //! The overview of a launcher that runs several nodes (docs/MULTI-NODE.md): a card per node with
-//! its state and actions, their ports and their data folders. The sidebar opens it; with a
-//! single node the shell shows that node's dashboard instead.
+//! its state and actions, the network's alerts (docs/ALERTS.md), their ports and their data
+//! folders. The sidebar opens it; with a single node the shell shows that node's dashboard
+//! instead.
 
-use launcher_types::{NodeInfo, PortRole};
+use std::time::{Duration, UNIX_EPOCH};
+
+use launcher_types::{Network, NodeInfo, PortRole, alerts::Alert, status::StatusDoc};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
-    api::ApiResult,
+    api::{self, ApiResult},
     app::{AppState, Tab},
     components::zebrad_channel::ProgramChip,
-    format::{controls, thousands},
+    format::{controls, local_datetime_short, thousands},
     herd_view,
     node_state::NodeState,
     node_summary::{Tone, summarize},
+    pages::dashboard::ask_while,
 };
+
+/// How often the alert list asks for the status document while the Overview is shown.
+const ALERTS_EVERY: Duration = Duration::from_secs(30);
 
 /// "5 nodes · 4 running · 1 stopped": how many there are and how they are doing.
 pub fn herd_line(phases: &[launcher_types::Phase]) -> String {
@@ -149,6 +156,7 @@ pub fn Overview(#[prop(into)] on_add: Callback<()>) -> impl IntoView {
                 }}
             </div>
             <div class="overview-tables">
+                <AlertList />
                 <PortsTable />
                 <FoldersTable />
             </div>
@@ -296,6 +304,62 @@ fn NodeCard(node: NodeState) -> impl IntoView {
                 </button>
             </div>
         </article>
+    }
+}
+
+/// The status document's alerts about `network` or about none (Zeal, a volume), newest first:
+/// each one's time, and its text, which starts with its kind and names its node.
+fn alert_rows(doc: &StatusDoc, network: Network) -> Vec<(String, String)> {
+    let about = |alert: &&Alert| alert.network.is_none_or(|of| of == network);
+    let row = |alert: &Alert| {
+        let at = UNIX_EPOCH.checked_add(Duration::from_secs(alert.at));
+        (
+            local_datetime_short(at.unwrap_or(UNIX_EPOCH)),
+            alert.text.clone(),
+        )
+    };
+    doc.alerts.iter().rev().filter(about).map(row).collect()
+}
+
+/// The newest alerts (docs/ALERTS.md) about the network shown, from the status document, asked
+/// for at once and every [`ALERTS_EVERY`] while the Overview is on screen.
+#[component]
+fn AlertList() -> impl IntoView {
+    let state = AppState::get();
+    let (doc, failing) = (RwSignal::new(None::<StatusDoc>), StoredValue::new(false));
+    let shown = move || state.tab.get() == Tab::Overview && state.shown.get();
+    let ask = move |_: &()| {
+        spawn_local(async move {
+            let result = api::get_status_doc(true).await;
+            let was = failing.try_update_value(|f| std::mem::replace(f, result.is_err()));
+            match result {
+                Ok(new) => drop(doc.try_set(Some(new))),
+                Err(error) if was == Some(false) => {
+                    state
+                        .backend_error
+                        .set(Some(format!("Reading the alerts: {error}")));
+                }
+                Err(_) => {}
+            }
+        });
+    };
+    ask_while(
+        Memo::new(move |_| shown().then_some(())),
+        ALERTS_EVERY,
+        ask,
+        ask,
+    );
+    let rows = move || doc.with(|doc| Some(alert_rows(doc.as_ref()?, state.network.get())));
+    let row = |(at, text)| view! { <li><span class="muted">{at}</span>" "{text}</li> };
+    view! {
+        <section class="card overview-table" aria-labelledby="overview-alerts">
+            <h3 id="overview-alerts">"Alerts"</h3>
+            {move || match rows() {
+                None => view! { <p class="muted">"Reading the alerts…"</p> }.into_any(),
+                Some(rows) if rows.is_empty() => view! { <p class="muted">"No alerts."</p> }.into_any(),
+                Some(rows) => view! { <ul>{rows.into_iter().map(row).collect_view()}</ul> }.into_any(),
+            }}
+        </section>
     }
 }
 
@@ -498,6 +562,60 @@ mod tests {
             banner.get_untracked().as_deref(),
             Some("zebrad-mainnet: boom")
         );
+    }
+
+    /// The alert list: the mock's alerts about the shown network, and those about no network
+    /// (Zeal, a volume) on either, newest first, each with its time.
+    #[test]
+    fn the_alert_list_shows_the_mocks_alerts_of_the_network_newest_first() {
+        let info = |id: &str, network| NodeInfo {
+            id: NodeId::new(id).expect("a valid slug"),
+            network,
+            ..crate::node_state::placeholder()
+        };
+        let nodes = [
+            info("zebrad-mainnet", Network::Mainnet),
+            info("zakura-mainnet", Network::Mainnet),
+            info("zebrad-testnet", Network::Testnet),
+            info("zakura-testnet", Network::Testnet),
+        ];
+        let now = UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        let mut doc = crate::mock::nodes::status_doc(&nodes, now);
+        let disk = Alert {
+            network: None,
+            node: None,
+            text: "DISK LOW /: 4 GB free of 500 GB".into(),
+            ..doc.alerts[0].clone()
+        };
+        doc.alerts.push(disk);
+        let texts = |network| {
+            let rows = alert_rows(&doc, network);
+            rows.into_iter().map(|(_, text)| text).collect::<Vec<_>>()
+        };
+        let unreachable = |id| {
+            format!("UNREACHABLE {id}: Zeal's Running nodes on Testnet had no inbound peer in 6h")
+        };
+        assert_eq!(
+            texts(Network::Testnet),
+            [
+                "DISK LOW /: 4 GB free of 500 GB".to_owned(),
+                unreachable("zakura-testnet"),
+                unreachable("zebrad-testnet"),
+            ]
+        );
+        let mainnet = texts(Network::Mainnet);
+        assert_eq!(mainnet.len(), 3, "{mainnet:?}");
+        assert!(
+            mainnet[1].starts_with("RECOVERED zebrad-mainnet"),
+            "{mainnet:?}"
+        );
+        assert!(
+            mainnet[2].starts_with("STALLED zebrad-mainnet"),
+            "{mainnet:?}"
+        );
+        let stalled = now - Duration::from_secs(7_200);
+        let rows = alert_rows(&doc, Network::Mainnet);
+        assert_eq!(rows[2].0, crate::format::local_datetime_short(stalled));
     }
 
     #[test]

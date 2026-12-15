@@ -8,8 +8,8 @@ This page says when each is raised and what it says. The rules are
 The Alerts task ([below](#the-alerts-task)) runs the rules every 30 s, keeps their state and
 every alert on disk, and publishes the status document (`crates/launcher-core/src/alerts/status.rs`).
 The Notifier sends them to a webhook, with a heartbeat and a daily digest ([below](#webhook)),
-and the [status server](#status-server) serves the document over HTTP; showing them on the
-desktop comes later in M5.
+and the [status server](#status-server) serves the document over HTTP. On the desktop the
+Overview lists the alerts and Settings holds the webhook's settings ([below](#on-the-desktop)).
 
 ## An alert
 
@@ -213,11 +213,27 @@ A node's line leaves out what is not known. The CPU average and the bytes writte
 its newest row less the one a day before; the restarts are its automatic restarts since the
 digest before. The digest goes only to the webhook.
 
+## On the desktop
+
+- **Alert list.** The Overview lists the status document's alerts about the network it shows,
+  and those about no network (Zeal, a volume), newest first, each with its time; the text
+  starts with the kind and names the node. It asks for the document at once and every 30 s
+  while it is on screen in a visible window, with the `get_status_doc {alerts}` command, which
+  answers from the Alerts task's newest document and asks no node.
+- **Settings → Alerts.** The webhook URL and format, the heartbeat URL, the digest, whether
+  UNREACHABLE is sent (off on the desktop by default), and the status server, off by default,
+  with its address (`127.0.0.1:9900` offered), read as Zeal starts. A URL that is not `http://`
+  or `https://`, longer than 2 KiB or with whitespace, or an address that does not parse, is
+  marked and Save stays off; `set_settings` refuses the same URLs. The desktop's Settings shows
+  the URLs; diagnostics carry only their hashes.
+- **Peers.** The Churn card's caption reads each node's `reachable` and its network's
+  `unreachable` ([PEERS.md](PEERS.md#alerts)).
+
 ## Status document
 
 One JSON document (`launcher_types::status::StatusDoc`) says how Zeal and its nodes are doing:
-the [status server](#status-server) serves it, and the desktop's overview and the daily digest
-read it.
+the [status server](#status-server) serves it, the desktop's Overview and Peers pages ask for it
+(`get_status_doc`, the Peers page without the alerts), and the daily digest reads it.
 It is built from the same view as the rules, with no I/O, so the website can serve it too.
 Times are Unix seconds; a value not known is `null`.
 
