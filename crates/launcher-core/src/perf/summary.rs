@@ -37,7 +37,19 @@ pub struct Store {
     recs: VecDeque<Rec>,
     /// The records kept since the store was made.
     seq: u64,
+    /// What the figures were last summed with ([`Self::changed`]).
+    summed: Option<Summed>,
 }
+
+/// The records kept, the nodes with their builds, the baseline set, the probe set, and whether
+/// the network is measured.
+type Summed = (
+    u64,
+    Vec<(NodeId, Option<BuildTag>)>,
+    Option<NodeId>,
+    BTreeSet<NodeId>,
+    bool,
+);
 
 #[derive(Debug)]
 struct Rec {
@@ -98,6 +110,17 @@ impl Store {
         };
         self.recs.push_back(rec);
         self.seq = self.seq.saturating_add(1);
+    }
+
+    /// Whether `v` sums other figures than the last time this was asked, which it notes: a
+    /// record came, or a node, its build (known only once its binary is hashed), the baseline
+    /// set, the probe set or whether the network is measured changed.
+    pub fn changed(&mut self, v: &View) -> bool {
+        let (nodes, baseline) = (v.nodes.to_vec(), v.baseline.cloned());
+        let now = Some((self.seq, nodes, baseline, v.measured.clone(), v.measuring));
+        let changed = self.summed != now;
+        self.summed = now;
+        changed
     }
 
     /// Drops the records older than [`KEEP_MS`] before `now_ms`.
@@ -427,6 +450,42 @@ mod tests {
         let n = |node: &str| perf.nodes[&id(node)].getblock_ms.n;
         assert_eq!(perf.common_n, 40);
         assert_eq!((n("node-a"), n("node-b"), n("node-c")), (40, 40, 15));
+    }
+
+    /// The figures change only with a record or with what they are summed with, such as a
+    /// node's build, which is not known at a start until its binary is hashed.
+    #[test]
+    fn figures_are_summed_again_when_a_record_or_the_view_changes() {
+        let mut store = Store::default();
+        store.push(&block(AT, vec![("node-a", seen(0, 1.0, 1))]));
+        let base = id("node-a");
+        let pending = [(base.clone(), None)];
+        let known = [(base.clone(), Some(BuildTag(1)))];
+        assert!(store.changed(&view(&pending, &base)), "the first sum");
+        let perf = store.summary(&view(&pending, &base)).expect("a record");
+        assert!(perf.nodes.is_empty(), "{perf:?}");
+        assert!(!store.changed(&view(&pending, &base)));
+        assert!(store.changed(&view(&known, &base)), "the build is known");
+        let perf = store.summary(&view(&known, &base)).expect("a record");
+        assert!(perf.nodes.contains_key(&base), "{perf:?}");
+        assert!(!store.changed(&view(&known, &base)));
+        store.push(&block(AT + MIN, vec![("node-a", seen(0, 1.0, 1))]));
+        assert!(store.changed(&view(&known, &base)), "a record came");
+        let off = View {
+            measuring: false,
+            ..view(&known, &base)
+        };
+        assert!(store.changed(&off), "no longer measured");
+        let left = View {
+            measured: BTreeSet::new(),
+            ..view(&known, &base)
+        };
+        assert!(store.changed(&left), "the probe set changed");
+        let unset = View {
+            baseline: None,
+            ..view(&known, &base)
+        };
+        assert!(store.changed(&unset), "the baseline set changed");
     }
 
     /// The window is the 24 h up to the newest record, and the store keeps 7 days.

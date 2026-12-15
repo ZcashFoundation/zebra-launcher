@@ -183,8 +183,10 @@ same file. The tests match it to 1e-9, and the texts exactly.
 The Alerts task keeps each network's records of the last 7 days in memory (`summary::Store`),
 compact: per record its time, tick, busy cores and flag, and per node its outcome, lag,
 `getblock`, peer count and build, the node named by its place in a table of ids. It loads them
-from the Recorder when it starts, and adds each record it finalizes. Only then, or when the
-network's baseline or whether it is measured changes, does it sum them again, and it publishes
+from the Recorder when it starts, and adds each record it finalizes. Only then, or when what
+the figures are summed with changes (a node, its build, which a start knows only once the
+binary is hashed, the baseline set, the probe set, or whether it is measured), does it sum them
+again, and it publishes
 the figures of both networks in a `watch<Arc<PerfState>>` (`Zeal::perf`), which the status
 document reads.
 

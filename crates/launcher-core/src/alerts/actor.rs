@@ -246,7 +246,6 @@ async fn supervise(
             probe: Default::default(),
             miners: BTreeMap::new(),
             store: Default::default(),
-            dirty: [false; 2],
             health: Health::default(),
             figures: Arc::default(),
         };
@@ -292,9 +291,8 @@ struct Actor<'a> {
     tracker: Option<PerfTracker>,
     /// Whether a Testnet node's run mines, by its config, with the run.
     miners: BTreeMap<NodeId, (u64, bool)>,
-    /// Each network's perf records of the last 7 days, and whether its figures are behind them.
+    /// Each network's perf records of the last 7 days.
     store: [Store; 2],
-    dirty: [bool; 2],
     health: Health,
     figures: Arc<PerfState>,
 }
@@ -311,7 +309,6 @@ impl Actor<'_> {
                     .iter()
                     .for_each(|b| store.push(b));
             }
-            self.dirty = [true; 2];
         }
         let mut ticks = tokio::time::interval(self.config.every);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -470,7 +467,6 @@ impl Actor<'_> {
         };
         for (network, block) in tracker.tick(&now, arrived) {
             self.store[index(network)].push(&block);
-            self.dirty[index(network)] = true;
             recorder.perf(network, block);
         }
         let every = HEALTH_EVERY.as_millis() / self.config.every.as_millis().max(1);
@@ -518,9 +514,10 @@ impl Actor<'_> {
         self.miners.extend(read.await.unwrap_or_default());
     }
 
-    /// Each network's figures afresh, where a record finalized since, or its baseline or whether
-    /// it is measured changed; `None` when none did. The baseline is the settings', else the
-    /// network's first zebrad node, and each node's figures restart at the build it runs now.
+    /// Each network's figures afresh, where a record finalized since or what they are summed
+    /// with changed ([`Store::changed`]); `None` when neither did. The baseline is the
+    /// settings', else the network's first zebrad node, and each node's figures restart at the
+    /// build it runs now.
     fn summarize(
         &mut self,
         obs: &Observation,
@@ -549,13 +546,6 @@ impl Actor<'_> {
                 .filter(|id| builds.iter().any(|(n, _)| n == *id))
                 .or(zebrad.map(|(n, _)| &n.id))
                 .cloned();
-            let now = self.figures.nets[i].as_ref();
-            let moved =
-                now.is_some_and(|f| (&f.baseline, f.measuring) != (&baseline, measuring[i]));
-            if !self.dirty[i] && !moved {
-                continue;
-            }
-            self.store[i].prune(wall_ms());
             let probes = (builds.iter())
                 .filter_map(|(id, _)| Some((id, nodes.iter().find(|n| n.id == *id)?)))
                 .map(|(id, n)| (id.clone(), self.health.day(id, n.probe.borrow().counts)))
@@ -570,9 +560,12 @@ impl Actor<'_> {
                 dropped,
                 min_n: self.rules.thresholds.perf_min_n,
             };
+            if !self.store[i].changed(&view) {
+                continue;
+            }
+            self.store[i].prune(wall_ms());
             let state = figures.get_or_insert_with(|| PerfState::clone(&self.figures));
             state.nets[i] = self.store[i].summary(&view);
-            self.dirty[i] = false;
         }
         figures.map(Arc::new)
     }
