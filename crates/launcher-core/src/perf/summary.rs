@@ -147,28 +147,7 @@ impl Store {
         let from = newest.saturating_sub(DAY_MS);
         let day: Vec<&Rec> = self.recs.iter().filter(|r| r.at_ms >= from).collect();
         let kept: Vec<&Rec> = day.iter().copied().filter(|r| r.flag.is_none()).collect();
-        let cols: BTreeMap<&NodeId, Vec<Option<&Ob>>> = (v.nodes.iter())
-            .filter_map(|(id, build)| {
-                let at = self.ids.iter().position(|known| known == id)?;
-                let newest = || {
-                    let build = |r: &Rec| {
-                        let mine = r.obs.iter().find(|o| usize::from(o.node) == at);
-                        mine.map(|o| o.build)
-                    };
-                    let rec = self.recs.iter().filter(|r| build(r).is_some());
-                    build(rec.max_by_key(|r| r.at_ms)?)?
-                };
-                let build = build.or_else(newest);
-                let mine = |o: &&Ob| usize::from(o.node) == at && o.build == build;
-                let col: Vec<_> = kept.iter().map(|r| r.obs.iter().find(mine)).collect();
-                col.iter().any(Option::is_some).then_some((id, col))
-            })
-            .collect();
-        let ms = |o: &Option<&Ob>| match o.and_then(|o| o.getblock) {
-            Some(Rtt::Ms(ms)) => Some(ms),
-            _ => None,
-        };
-        let lag = |o: &Option<&Ob>| o.and_then(|o| o.lag_ms).map(f64::from);
+        let cols = self.columns(v.nodes, &kept);
         // The blocks every node measured now has a time for; another keeps its own blocks.
         let measured: Vec<_> = (cols.iter())
             .filter_map(|(id, col)| v.measured.contains(*id).then_some(col))
@@ -226,18 +205,8 @@ impl Store {
         let baseline = v.baseline.or(shown);
         let base = baseline.and_then(|id| cols.get(id));
         let others = cols.iter().filter(|(id, _)| Some(**id) != baseline);
-        let comparisons = others.filter_map(|(&id, col)| {
-            let both = base?.iter().zip(col);
-            let diffs: Vec<f64> = (both.clone())
-                .filter_map(|(b, c)| Some(lag(c)? - lag(b)?))
-                .collect();
-            let times: Vec<(f64, f64)> = both.filter_map(|(b, c)| Some((ms(b)?, ms(c)?))).collect();
-            let comparison = PerfComparison {
-                lag_diff_ms: mean_diff(&diffs),
-                getblock: paired(&times),
-            };
-            Some((id.clone(), comparison))
-        });
+        let comparisons =
+            others.filter_map(|(&id, col)| Some((id.clone(), compare(base?.iter().zip(col)))));
         let busy: Vec<f64> = day.iter().filter_map(|r| r.busy.map(f64::from)).collect();
         let flagged = |flag| day.iter().filter(|r| r.flag == Some(flag)).count();
         Some(PerfStatus {
@@ -256,6 +225,60 @@ impl Store {
             nodes: nodes.collect(),
             comparisons: comparisons.collect(),
         })
+    }
+
+    /// Each of `nodes` with its part of each of `recs`, of the build it runs, or when that is
+    /// not known, of the build of its newest record; one with no part is left out.
+    fn columns<'r>(
+        &'r self,
+        nodes: &'r [(NodeId, Option<BuildTag>)],
+        recs: &[&'r Rec],
+    ) -> BTreeMap<&'r NodeId, Vec<Option<&'r Ob>>> {
+        (nodes.iter())
+            .filter_map(|(id, build)| {
+                let at = self.ids.iter().position(|known| known == id)?;
+                let newest = || {
+                    let build = |r: &Rec| {
+                        let mine = r.obs.iter().find(|o| usize::from(o.node) == at);
+                        mine.map(|o| o.build)
+                    };
+                    let rec = self.recs.iter().filter(|r| build(r).is_some());
+                    build(rec.max_by_key(|r| r.at_ms)?)?
+                };
+                let build = build.or_else(newest);
+                let mine = |o: &&Ob| usize::from(o.node) == at && o.build == build;
+                let col: Vec<_> = recs.iter().map(|r| r.obs.iter().find(mine)).collect();
+                col.iter().any(Option::is_some).then_some((id, col))
+            })
+            .collect()
+    }
+}
+
+/// A node's `getblock` time in a record, when it answered.
+fn ms(o: &Option<&Ob>) -> Option<f64> {
+    match o.and_then(|o| o.getblock) {
+        Some(Rtt::Ms(ms)) => Some(ms),
+        _ => None,
+    }
+}
+
+/// A node's lag in a record.
+fn lag(o: &Option<&Ob>) -> Option<f64> {
+    o.and_then(|o| o.lag_ms).map(f64::from)
+}
+
+/// A comparator against the baseline over the records of `both`: each one's part of the
+/// baseline, then of the comparator.
+fn compare<'r>(
+    both: impl Iterator<Item = (&'r Option<&'r Ob>, &'r Option<&'r Ob>)> + Clone,
+) -> PerfComparison {
+    let diffs: Vec<f64> = (both.clone())
+        .filter_map(|(b, c)| Some(lag(c)? - lag(b)?))
+        .collect();
+    let times: Vec<(f64, f64)> = both.filter_map(|(b, c)| Some((ms(b)?, ms(c)?))).collect();
+    PerfComparison {
+        lag_diff_ms: mean_diff(&diffs),
+        getblock: paired(&times),
     }
 }
 
