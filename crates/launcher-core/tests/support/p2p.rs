@@ -34,6 +34,8 @@ pub enum Fault {
     #[default]
     None,
     NoVerack,
+    /// Sends its `version` and its `verack` each 200 ms late.
+    Late,
     /// A 2,000 B user agent.
     HugeAgent,
     BadChecksum,
@@ -108,6 +110,10 @@ async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
     if script.fault == Fault::BadChecksum {
         version[20] ^= 1;
     }
+    let late = script.fault == Fault::Late;
+    if late {
+        sleep(Duration::from_millis(200)).await;
+    }
     let _ = tx.send(version);
     if script.fault == Fault::Hangup {
         drop(tx);
@@ -115,6 +121,9 @@ async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
         return log;
     }
     if script.fault != Fault::NoVerack {
+        if late {
+            sleep(Duration::from_millis(200)).await;
+        }
         let _ = tx.send(frame(magic, "verack", &[]));
     }
     let (mut cues, mut addrs) = (Some(script.cues), script.addrs.into_iter());

@@ -252,8 +252,10 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
         ..short
     };
     let cases = [
-        // A remote too slow to complete the handshake, not one that refused it.
+        // A remote too slow to complete the handshake, not one that refused it; also when each
+        // message is in time but both are not (a probe lasts 16 s at most).
         (fault(Fault::NoVerack), LISTEN, short, Close::Slow),
+        (fault(Fault::Late), PROBE, short, Close::Slow),
         // A remote that closes after its `version`, as a Zebra refusing Zeal's does.
         (fault(Fault::Hangup), PROBE, short, Close::Handshake),
         (

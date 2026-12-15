@@ -169,11 +169,12 @@ Each connection, a probe or one of the listener's, is one task
 (which Zebra never dials or gossips), the highest protocol version of the own nodes on the network
 and their highest tip as its start height.
 
-- **Handshake.** Zeal connects within 3 s and sends its `version` at once. The remote's `version`
-  must arrive within 3 s, then Zeal sends `verack`, and the remote's `verack` must arrive within
-  3 s; a late one is a slow remote, tried again. Anything else in their place ends the connection.
-- **Probe.** When a `getaddr` is due, Zeal sends one and waits at most 10 s for a real dump: more
-  than one entry, or one that is not the node itself, answering meanwhile as the listener does.
+- **Handshake.** Zeal connects within 3 s and sends its `version` at once. The remote's `version`,
+  Zeal's `verack` and the remote's `verack` must all come within 3 s; a late handshake is a slow
+  remote, tried again. Anything else in their place ends the connection.
+- **Probe.** When a `getaddr` is due, Zeal sends one and waits for a real dump, 10 s at most from
+  the send, so a probe lasts 16 s at most: more than one entry, or one that is not the node
+  itself, answering meanwhile as the listener does.
   Then, or right after the handshake when no `getaddr` is due, it closes. A node that closes or
   resets the connection during that wait still completed its handshake, so the probe keeps it with
   no dump. The connect time is kept as the node's round trip.

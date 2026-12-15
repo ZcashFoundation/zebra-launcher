@@ -12,15 +12,15 @@ use launcher_types::Network;
 use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::P2pCounters;
 use super::codec::{self, CodecError, Message, Out};
 use crate::net::PeerAddr;
 use crate::peers::{printable, report::implementation};
 
-/// A connection's limits, which tests shorten: `shake` to connect and for each of the remote's
-/// `version` and `verack`; `addr` for a probe's dump; `idle` for a listener connection's next
+/// A connection's limits, which tests shorten: `shake` to connect and for the whole handshake;
+/// `addr` for a probe's `getaddr` and dump (16 s a probe in all); `idle` for a listener's next
 /// message, which must then complete within `message`; `write`; `bytes` in and out an hour.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -125,16 +125,17 @@ pub async fn run(
         used: 0,
     };
     let hello = Out::Version(params.version, addr, params.start_height);
+    let by = Instant::now() + limits.shake;
     let Message::Version {
         version,
         addr_recv,
         agent,
         start_height,
-    } = conn.shake(hello).await?
+    } = conn.shake(hello, by).await?
     else {
         return Err(Close::Handshake);
     };
-    let Message::Verack = conn.shake(Out::Verack).await? else {
+    let Message::Verack = conn.shake(Out::Verack, by).await? else {
         return Err(Close::Handshake);
     };
     let mut probe = Probe {
@@ -161,9 +162,12 @@ pub async fn run(
     match mode {
         Mode::Probe { getaddr: false } => Ok(probe),
         Mode::Probe { getaddr: true } => {
-            conn.send(Out::GetAddr).await?;
+            let asked = async {
+                conn.send(Out::GetAddr).await?;
+                conn.serve(dump).await
+            };
             // No dump in time, or the remote closing or resetting the connection, keeps the probe.
-            match timeout(limits.addr, conn.serve(dump)).await {
+            match timeout(limits.addr, asked).await {
                 Ok(Ok(addrs)) => probe.addrs = addrs,
                 Ok(Err(close)) if !close.dropped() => return Err(close),
                 _ => {}
@@ -232,14 +236,17 @@ impl Conn<'_> {
         wrote.ok().and_then(Result::ok).ok_or(Close::Write)
     }
 
-    /// Sends `out`, then reads the remote's next message, whole within the handshake limit, else
-    /// it is `Slow`, as a busy Zebra accepting one connection a second can be. A remote that
+    /// Sends `out`, then reads the remote's next message, whole by `by`, the handshake's end,
+    /// else it is `Slow`, as a busy Zebra accepting one connection a second can be. A remote that
     /// closes or resets the connection here refuses the handshake, as Zebra does.
-    async fn shake(&mut self, out: Out<'_>) -> Result<Message, Close> {
-        self.send(out).await?;
-        let (limit, network) = (self.params.limits.shake, self.params.network);
-        let read = timeout(limit, codec::read(self, network, false)).await;
-        let read = read.map_err(|_| Close::Slow)?.map_err(Close::Codec);
+    async fn shake(&mut self, out: Out<'_>, by: Instant) -> Result<Message, Close> {
+        let network = self.params.network;
+        let read = async move {
+            self.send(out).await?;
+            Ok::<_, Close>(codec::read(self, network, false).await)
+        };
+        let read = timeout_at(by, read).await.map_err(|_| Close::Slow)??;
+        let read = read.map_err(Close::Codec);
         read.map_err(|c| if c.dropped() { Close::Handshake } else { c })
     }
 
