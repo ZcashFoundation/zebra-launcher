@@ -210,7 +210,8 @@ async fn a_run_publishes_the_build_it_executed() {
     let fx = fixture("ok");
     let handle = fx.spawn();
     within(handle.start()).await.expect("start");
-    let status = wait_status(&handle, LIMIT, "the build", |s| s.build.is_some()).await;
+    // The sha256 of the 170 MB debug fake takes 5 s alone, and more on a busy machine.
+    let status = wait_status(&handle, LIMIT * 3, "the build", |s| s.build.is_some()).await;
     let binary = std::fs::read(support::fake_zebrad()).expect("the fake reads");
     let sha256: String = Sha256::digest(&binary)
         .iter()
@@ -686,10 +687,11 @@ async fn jump(by: Duration) {
 }
 
 /// The status once the node gave up after the exit `last` shows: failed, with a later exit and
-/// a revive scheduled.
+/// a revive scheduled. A give-up takes three spawns of fake-zebrad and their exits, which a
+/// machine busy with other builds can each hold up for seconds: 3 times [`LIMIT`].
 async fn gave_up_after(handle: &SupervisorHandle, last: &Status) -> Status {
     let at = last.last_exit.as_ref().map(|exit| exit.at);
-    wait_status(handle, LIMIT, "the next give-up", |s| {
+    wait_status(handle, LIMIT * 3, "the next give-up", |s| {
         matches!(s.phase, Phase::Failed { .. })
             && s.revive_at.is_some()
             && s.last_exit.as_ref().map(|exit| exit.at) > at
