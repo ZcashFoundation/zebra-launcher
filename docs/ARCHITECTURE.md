@@ -889,16 +889,17 @@ second launch / macOS dock with no app state (startup running or failed) -> wind
   running Zeal, which shows its window. On Linux the plugin needs a session D-Bus and
   lets the second launch run without one, so startup also takes an exclusive lock on
   `<config>/zeal.lock` (`launcher_core::instance`) before it reads anything, and refuses
-  to start while another Zeal holds it. A restart waits up to 5 s for the old Zeal to let go.
-  A quitting Zeal's shutdown writes `quitting <secs>` into the lock file, the sum of its
-  caps (`InstanceLock::mark_quitting`), so a launch the plugin lets run meanwhile waits
-  that much longer and starts once the old Zeal exits: without a session D-Bus, a second
-  launch while quitting restarts Zeal too. Windows keeps a locked file from being read,
-  but there the plugin hands the launch over anyway. The next Zeal to take the lock
-  empties the file, and a launch waiting on the mark stops as soon as it is gone, so of
-  two launches while quitting the one that loses the race is refused once the other
-  starts. A second shutdown (`RunEvent::Exit`) writes its mark over the first, so the
-  file is never empty meanwhile.
+  to start while another Zeal holds it. A restart, or a launch while Zeal quits, waits up
+  to 5 s for the old Zeal to let go, and then as long as the quitting Zeal's mark says (at
+  most 2 h): every shutdown, a restart's included, first writes `quitting <secs>` into the
+  lock file, the sum of its caps (`InstanceLock::mark_quitting`). So without a session
+  D-Bus, a second launch while quitting starts once the old Zeal exits, as the plugin's
+  restart does where it hands the launch over. Windows keeps a locked file from being read,
+  so there a restart waits the 5 s only, and the plugin hands every other launch over
+  anyway. The next Zeal to take the lock empties the file, and a launch waiting on the
+  mark stops as soon as it is gone, so of two launches while quitting the one that loses
+  the race is refused once the other starts. A second shutdown (`RunEvent::Exit`) writes
+  its mark over the first, so the file is never empty meanwhile.
 - If startup fails (paths, another Zeal running, settings, supervisor), the window is
   hidden and a native error dialog names the error (for a directory that cannot be
   created, that directory) and the log directory, except for a paths error, which comes
