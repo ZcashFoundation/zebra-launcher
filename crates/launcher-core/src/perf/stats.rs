@@ -412,7 +412,11 @@ mod tests {
             ("saving_text", saving_text),
         ];
         for (key, text) in texts {
-            for row in golden[key].as_array().expect("each text sweep is an array") {
+            let rows = golden[key].as_array().expect("each text sweep is an array");
+            // perf-golden.py's sweeps: 48 edges, 71 powers of ten and 100 ties, and the 217 of
+            // them that are not zero negated.
+            assert_eq!(rows.len(), 436, "{key}");
+            for row in rows {
                 let v: f64 = row[0]
                     .as_str()
                     .and_then(|v| v.parse().ok())
