@@ -5,7 +5,7 @@
 //! Zeal reaps every node it runs, and the kernel then adds the node's whole CPU time to Zeal's
 //! `cutime` and `cstime` and its I/O to Zeal's `/proc/self/io`. Zeal's row must count neither:
 //! the hub drops the node's tree from Zeal's reading, zeroes Zeal's rollup, and the reader
-//! takes the reaped children's blocks back out of Zeal's I/O.
+//! reads Zeal's I/O from `getrusage(RUSAGE_SELF)`, which leaves out the reaped children.
 
 #![cfg(target_os = "linux")]
 

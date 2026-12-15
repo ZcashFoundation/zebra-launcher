@@ -140,7 +140,9 @@ memory. None of them is written to disk, and turning crawling off, or quitting Z
 - **Core dumps (Linux).** While crawling is on, Zeal marks its process as not dumpable
   (`prctl(PR_SET_DUMPABLE, 0)`), so the kernel writes no core file of it and systemd-coredump
   stores none. The flag is restored when crawling stops. The nodes Zeal starts meanwhile can
-  still dump theirs, since `execve` resets it.
+  still dump theirs, since `execve` resets it. The flag also gives Zeal's `/proc/self/io` to
+  root, so Zeal's own row on the Resources page reads its disk I/O from `getrusage` instead
+  ([RESOURCES.md](RESOURCES.md#zeals-own-row)).
 
 What it does not cover: the system may write Zeal's memory to swap or to a hibernation image,
 and on macOS and Windows a crash report or a dump may hold it. Zeal neither locks its memory nor

@@ -365,7 +365,7 @@ Windows needs none of this: the job keeps the totals.
 | `runtime.rs` | `spawn` gives a new `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe on the hub with the node's spec watch and that channel's requests. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree, by its pid, without the spawn check, and its I/O without its reaped children's. |
+| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree, by its pid, without the spawn check, and its I/O from `getrusage(RUSAGE_SELF)`, without its reaped children's. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
@@ -582,18 +582,19 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   WebKitGTK helper, counts while it lives. When it exits, its departure finds no growth in
   that rollup and settles as lost, as last seen, so only its last interval is missed.
 - **I/O on Linux.** The kernel also adds a reaped child's I/O to its parent's
-  `/proc/<pid>/io`, and the child's blocks to the parent's `getrusage(RUSAGE_CHILDREN)`.
-  For Zeal's own process the reader reads `/proc/self/io` first, then that `getrusage`, and
-  takes, saturating:
-  - read = `read_bytes` − `ru_inblock` × 512;
-  - written = `write_bytes` − `ru_oublock` × 512.
+  `/proc/<pid>/io`. For Zeal's own process the reader takes `getrusage(RUSAGE_SELF)`
+  instead, which counts the process's threads, the exited ones too, and no child:
+  - read = `ru_inblock` × 512;
+  - written = `ru_oublock` × 512.
 
-  Both are gross, as the blocks are: unlike a node's, Zeal's written is not net of cancelled
-  writes, which are about 0 for its append-only logs. With that order, a child reaped
-  between the two reads only lowers that reading, which the fold's clamp hides, and never
-  raises the row. When either read fails, the reading carries no I/O for Zeal's process,
-  and the fold keeps its last figures. macOS does not add a reaped child's I/O to its
-  parent, so there is nothing to take out.
+  The kernel takes these blocks from the same counters as `read_bytes` and `write_bytes`.
+  Both are gross: unlike a node's, Zeal's written is not net of cancelled writes, which are
+  about 0 for its append-only logs. `getrusage` needs no `/proc` file, so the row keeps its
+  I/O while [Network crawling](MAP.md#memory-only) has made Zeal's process not dumpable,
+  which gives its `/proc/self/io` to root. When the call fails, or the kernel has no I/O
+  accounting (no `io` file), the reading carries no I/O for Zeal's process, and the fold
+  keeps its last figures. macOS does not add a reaped child's I/O to its parent, so there
+  is nothing to take out.
 - **First sample.** It has no `cpu_cores`: Zeal's CPU before the hub started is not one
   interval. `cpu_secs` counts from Zeal's start, and `run_secs` from the hub's.
 - **Coverage.**

@@ -1,16 +1,19 @@
 //! While Network crawling is on, the process is not dumpable, so the kernel writes no core file
 //! that would hold the crawl; it is again once crawling stops, and a child started meanwhile is,
-//! as `execve` resets the flag. Off also ends every `zeal-p2p*` thread. Its own test binary, since
-//! the flag is the process's. Linux only.
+//! as `execve` resets the flag. Zeal's own Resources row still reads its I/O, though the flag
+//! gives `/proc/self/io` to root. Off also ends every `zeal-p2p*` thread. Its own test binary,
+//! since the flag is the process's. Linux only.
 
 #![cfg(target_os = "linux")]
 
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use launcher_core::geo::GeoView;
 use launcher_core::p2p::{self, P2pConfig, P2pInputs};
+use launcher_core::process::TreeProbe;
+use launcher_core::resources::{Denied, platform_reader};
 use launcher_types::map::GeoState;
 use nix::sys::prctl::get_dumpable;
 use tokio::sync::watch;
@@ -38,6 +41,24 @@ fn p2p_threads() -> usize {
     let name = |task: std::fs::DirEntry| std::fs::read_to_string(task.path().join("comm")).ok();
     let names = tasks.filter_map(|task| name(task.ok()?));
     names.filter(|name| name.starts_with("zeal-p2p")).count()
+}
+
+/// The bytes Zeal's own row has written, as the reader reads this process: its open files are
+/// counted and nothing is refused.
+fn own_row_written() -> u64 {
+    let pid = std::process::id();
+    let probe = TreeProbe {
+        run: 0,
+        pid,
+        spawned_at: SystemTime::now(),
+        spawned: Instant::now(),
+    };
+    let reading = platform_reader().tree(&probe, &[]).expect("a reading");
+    assert_eq!(reading.denied, Denied::default(), "the OS refused nothing");
+    let me = reading.members.iter().find(|member| member.id.pid == pid);
+    let me = me.expect("this process roots its own tree");
+    assert!(me.descriptors.is_some_and(|open| open > 0), "{me:?}");
+    me.written.expect("Zeal's own I/O is read")
 }
 
 #[tokio::test]
@@ -79,6 +100,12 @@ async fn the_process_is_not_dumpable_while_crawling() {
         .expect("the child runs");
     let printed = String::from_utf8_lossy(&child.stdout);
     assert!(printed.contains("dumpable=true"), "{printed}");
+    // 1 MiB dirtied on a disk that counts it (a tmpfs `/tmp` would not) shows in Zeal's row.
+    let before = own_row_written();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    std::fs::write(dir.path().join("written"), vec![1u8; 1 << 20]).expect("a write");
+    let written = own_row_written().saturating_sub(before);
+    assert!(written >= 1 << 20, "Zeal's row wrote {written} B of 1 MiB");
 
     on.send_replace(false);
     let stopped = timeout(LIMIT, handle.view.wait_for(|view| view.is_none())).await;
