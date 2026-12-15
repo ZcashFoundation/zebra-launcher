@@ -133,18 +133,19 @@ mod headless {
             config.reconcile(settings, nodes)?;
             config.check_baseline(nodes)
         };
-        let (code, err) = match zeal::check_headless(&paths(&config.data_dir), edit) {
+        let err = match zeal::check_headless(&paths(&config.data_dir), edit) {
             Ok(()) => return Ok("launcher.json takes the config".into()),
             Err(StartupError::Settings(SettingsError::Io(err))) => {
                 return Ok(format!(
                     "launcher.json not read ({err}): a start may refuse it"
                 ));
             }
-            Err(StartupError::Settings(err)) => (INVALID, err.to_string()),
-            Err(err) => (INVALID, err.to_string()),
+            // The settings' own words, without a start's "could not load the launcher settings".
+            Err(StartupError::Settings(err)) => err.to_string(),
+            Err(err) => err.to_string(),
         };
         eprintln!("zeal-headless: {err}");
-        Err(code)
+        Err(INVALID)
     }
 
     /// Logs to stderr, filtered by `$ZEAL_LOG` (`info` by default), and each event about a node
