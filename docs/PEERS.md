@@ -67,7 +67,9 @@ not read one.
   another network fetches nothing for the one closed before it. A failed fetch (a timeout, an
   answer over 4 MiB, a bad body) also waits 5 minutes, and the last good book is shown with
   the failure until it is 10 minutes old; a book dropped 10 minutes after the last book view
-  takes its failure with it.
+  takes its failure with it. A book's age and the wait for its next fetch run on one clock, the
+  monotonic one, which stops while Linux and macOS sleep: a wake does not hide a book before
+  its next fetch is due, and the book shows the time it was fetched.
 - **What.** `getnodeaddresses [0, null, true]`, every entry with `verbose`. Zeal learns what
   the node does from its answers, once per run:
   - every entry has a `connection_state`: the full book;
