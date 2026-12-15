@@ -1614,6 +1614,100 @@ async fn the_actor_answers_commands_while_a_stale_zebrad_is_terminated() {
     within(handle.shutdown()).await.expect("shutdown");
 }
 
+/// On Windows a port a terminated stale zebrad listened on can still be refused for a moment
+/// after it has ended, so a start that terminated one probes a port in use again for a while;
+/// on Unix its sockets are closed by the time it is gone, so a port still in use is another
+/// program's and fails the start at once. Here the test holds the RPC port for the stale zebrad
+/// and releases it a while after the zebrad is gone, as Windows can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_terminated_a_stale_zebrad_waits_for_its_port_on_windows_only() {
+    /// How long after the stale zebrad is gone the test releases the RPC port: about halfway
+    /// through the supervisor's 2 s wait on Windows, and long after its one probe on Unix.
+    const LATE_RELEASE: Duration = Duration::from_secs(1);
+
+    let fx = fixture("ok");
+    let holder = std::net::TcpListener::bind(fx.rpc.addr).expect("the RPC port was free");
+    // The stale zebrad's config has no [rpc]: the test holds the port in its place.
+    let orphan_config = fx.config.command.config.with_file_name("orphan.toml");
+    std::fs::write(&orphan_config, "[network]\nnetwork = \"Regtest\"\n").expect("write config");
+    let mut orphan = Command::new(fake_zebrad())
+        .args(["-c", &orphan_config.display().to_string(), "start"])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn orphan");
+    // By its first line it runs the binary the pid file names. The rest of its output is read
+    // too: a write to a closed pipe would end it before the start finds it.
+    let mut stdout = BufReader::new(orphan.stdout.take().expect("piped stdout"));
+    let mut stdout = tokio::task::spawn_blocking(move || {
+        let mut first_line = String::new();
+        stdout.read_line(&mut first_line).map(|_| stdout)
+    })
+    .await
+    .expect("task")
+    .expect("the orphan started");
+    std::thread::spawn(move || std::io::copy(&mut stdout, &mut std::io::sink()));
+    let orphan_pid = orphan.id();
+    pidfile::write(
+        fx.config.pidfile.as_ref().unwrap(),
+        orphan_pid,
+        &fake_zebrad(),
+    )
+    .expect("write pidfile");
+
+    // Releases the port LATE_RELEASE after the orphan is gone by the supervisor's own check.
+    let release = tokio::task::spawn_blocking(move || {
+        // A zombie counts as alive: it is reaped once it exits.
+        #[cfg(unix)]
+        orphan.wait().expect("reap orphan");
+        let deadline = std::time::Instant::now() + LIMIT;
+        while pidfile::is_alive(orphan_pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the orphan was not terminated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // On Windows it is gone only once its process object is signaled, which a wait on it
+        // shows, and not as soon as its exit code is set.
+        #[cfg(windows)]
+        assert!(
+            orphan.try_wait().expect("the orphan's state").is_some(),
+            "the orphan was taken as gone before it ended"
+        );
+        std::thread::sleep(LATE_RELEASE);
+        drop(holder);
+    });
+
+    let handle = fx.spawn();
+    let result = within(handle.start_with(StartOptions {
+        kill_stale: true,
+        ..StartOptions::default()
+    }))
+    .await;
+    if cfg!(windows) {
+        result.expect("the start waited for the RPC port the stale zebrad held");
+        assert_eq!(handle.status().phase, Phase::Running);
+        within(handle.stop()).await.expect("stop");
+    } else {
+        let addr = fx.rpc.addr.to_string();
+        assert!(
+            matches!(&result, Err(SupervisorError::PortInUse(m)) if m.contains(&addr)),
+            "{result:?}"
+        );
+        assert_eq!(handle.status().pid, None, "zebrad never ran");
+    }
+    let history = within(handle.history_since(0)).await.expect("history");
+    let terminated =
+        format!("terminated a zebrad left behind by an earlier run (pid {orphan_pid})");
+    assert!(contains(&history, &terminated), "{:#?}", messages(&history));
+    within(release)
+        .await
+        .expect("the port is released once the orphan is gone");
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
 /// A stop sent once `send_start` has returned is handled after the start, so it stops what the
 /// start launched rather than finding nothing to stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
