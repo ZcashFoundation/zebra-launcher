@@ -1,13 +1,14 @@
 //! Follow mode (docs/HEADLESS.md, "Follow mode"; `zeal-headless` only, off by default): the
 //! newest stable releases of each kind it follows run as nodes, as consmon runs them. Every
 //! [`EVERY`] the pure [`plan`] reads each kind's window ([`crate::releases::window`]), the nodes
-//! and the free space, and [`apply`] carries it out through the registry, each change a VERSIONS
+//! and the [`Disk`], and [`apply`] carries it out through the registry, each change a VERSIONS
 //! alert. It changes only the nodes it made ([`NodeSpec::followed`]), and removes them with their
 //! data.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -21,7 +22,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     alerts::Forget,
-    firstrun, fsutil, impls,
+    firstrun::{self, Measure},
+    fsutil, impls,
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
     registry::{NodeHandle, RegistryHandle},
@@ -62,6 +64,31 @@ pub struct FollowState {
     pub low: BTreeSet<String>,
 }
 
+/// What a pass reads of `<data>/nodes`, where follow mode makes its nodes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Disk {
+    /// The bytes free on its volume.
+    pub free: u64,
+    /// The bytes each followed node's folder takes; one left out takes none.
+    pub sizes: BTreeMap<NodeId, u64>,
+}
+
+impl Disk {
+    /// Reads `nodes_dir`'s volume and the folders of the followed `nodes`, a folder that cannot
+    /// be read taking none. Blocking: it walks each folder.
+    pub fn read(nodes_dir: &Path, nodes: &[NodeSpec]) -> io::Result<Self> {
+        let size = |node: &NodeSpec| {
+            let dir = nodes_dir.join(node.id.as_str());
+            let size = firstrun::dir_size(&dir, firstrun::SIZE_WALK_LIMIT, Measure::Allocated);
+            (node.id.clone(), size.map_or(0, |(bytes, _)| bytes))
+        };
+        Ok(Self {
+            free: firstrun::free_space(nodes_dir)?,
+            sizes: nodes.iter().filter(|n| n.followed).map(size).collect(),
+        })
+    }
+}
+
 /// What a pass changes.
 #[derive(Debug, Default, PartialEq)]
 pub struct Plan {
@@ -73,18 +100,18 @@ pub struct Plan {
     pub alerts: Vec<Alert>,
 }
 
-/// The pass of `config` over `releases` (each kind's window and states), `nodes` and the `free`
-/// bytes where a new node goes, at `now` (Unix seconds), which updates `state`. A kind whose window
-/// is empty, as before its list was ever fetched, changes nothing.
+/// The pass of `config` over `releases` (each kind's window and states), `nodes` and the `disk`
+/// where a new node goes, at `now` (Unix seconds), which updates `state`. A kind whose window is
+/// empty, as before its list was ever fetched, changes nothing.
 pub fn plan(
     config: &FollowConfig,
     state: &mut FollowState,
     releases: &[ReleaseInfo],
     nodes: &[NodeSpec],
-    mut free: u64,
+    disk: &Disk,
     now: u64,
 ) -> Plan {
-    let (mut plan, network) = (Plan::default(), config.network);
+    let (mut plan, network, mut free) = (Plan::default(), config.network, disk.free);
     let net = network.as_str().to_ascii_lowercase();
     for &kind in &config.kinds {
         let mut window: Vec<&ReleaseInfo> = (releases.iter())
@@ -133,17 +160,25 @@ pub fn plan(
                 _ => wanted.push(tag),
             }
         }
+        let need = (config.min_free_gb.get(&kind).copied().unwrap_or(0)).saturating_mul(GB);
+        // A followed node that stays holds back the space it has yet to take: one made a minute
+        // ago nearly all of it.
         let followed = |n: &&NodeSpec| n.followed && n.kind == kind && n.network == network;
-        let gone = (nodes.iter().filter(followed))
-            .filter(|n| !tag_of(n).is_some_and(|tag| wanted.contains(&tag)));
-        plan.remove.extend(gone.cloned());
+        for node in nodes.iter().filter(followed) {
+            match tag_of(node).filter(|tag| wanted.contains(tag)) {
+                Some(_) => {
+                    let size = disk.sizes.get(&node.id).copied().unwrap_or(0);
+                    free = free.saturating_sub(need.saturating_sub(size));
+                }
+                None => plan.remove.push(node.clone()),
+            }
+        }
         for tag in wanted {
             let id = format!("{slug}-{}-{net}", tag.replace('.', "-"));
             // Made already, or another node's id, which it never takes.
             let Some(id) = NodeId::new(id).filter(|id| nodes.iter().all(|n| n.id != *id)) else {
                 continue;
             };
-            let need = (config.min_free_gb.get(&kind).copied().unwrap_or(0)).saturating_mul(GB);
             match free.checked_sub(need) {
                 Some(left) => {
                     free = left;
@@ -264,15 +299,15 @@ pub fn spawn(
         while releases.has_changed().is_ok() {
             every.tick().await;
             let nodes: Vec<NodeSpec> = registry.nodes().iter().map(NodeHandle::spec).collect();
-            let dir = dir.clone();
-            let free = tokio::task::spawn_blocking(move || firstrun::free_space(&dir)).await;
-            let free = (free.map_err(io::Error::other).flatten())
+            let (dir, seen) = (dir.clone(), nodes.clone());
+            let disk = tokio::task::spawn_blocking(move || Disk::read(&dir, &seen)).await;
+            let disk = (disk.map_err(io::Error::other).flatten())
                 .inspect_err(|err| tracing::warn!(%err, "follow mode cannot read the free space"))
-                .unwrap_or(0);
+                .unwrap_or_default();
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |since| since.as_secs());
             let failing = state.failing.clone();
-            let plan = plan(&config, &mut state, &releases.borrow(), &nodes, free, now);
+            let plan = plan(&config, &mut state, &releases.borrow(), &nodes, &disk, now);
             if state.failing != failing {
                 let json = serde_json::to_vec(&state).expect("plain data serializes");
                 let saved = (file.parent().map_or(Ok(()), fs::create_dir_all))

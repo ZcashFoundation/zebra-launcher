@@ -18,7 +18,7 @@ use std::{
 
 use launcher_core::{
     clock,
-    follow::{self, FollowConfig, FollowState, Plan, UNAVAILABLE_AFTER},
+    follow::{self, Disk, FollowConfig, FollowState, Plan, UNAVAILABLE_AFTER},
     nodes::{NodeLayout, NodeSpec},
     paths::Paths,
     registry::{self, RegistryConfig, RegistryHandle},
@@ -171,7 +171,7 @@ fn followed_nodes_are_the_newest_stable_releases_of_the_window() {
             &mut state,
             &infos,
             &[],
-            u64::MAX,
+            &free(u64::MAX),
             NOW,
         );
         assert!(plan.remove.is_empty() && plan.alerts.is_empty(), "{plan:?}");
@@ -229,21 +229,22 @@ fn a_node_follow_mode_did_not_make_is_never_touched() {
         &mut state,
         &releases,
         &nodes,
-        u64::MAX,
+        &free(u64::MAX),
         NOW,
     );
     assert!(plan.remove.is_empty(), "{plan:?}");
     assert_eq!(ids(&plan.add), ["zebrad-v7-3-0-mainnet"]);
 }
 
-/// Low disk: a new node needs its kind's free space, the ones made in the same pass counted,
-/// else none is made and VERSIONS says so once; it is made once there is room.
+/// Low disk: a new node needs its kind's free space, beyond what the followed nodes, the ones made
+/// in the same pass too, have yet to take of theirs; else none is made and VERSIONS says so once,
+/// and it is made once there is room.
 #[test]
 fn low_disk_starts_nothing_and_raises_versions_once() {
     let config = config(&[NodeKind::Zebrad]);
     let releases = [listed("v7.4.0"), listed("v7.3.0")];
     let mut state = FollowState::default();
-    let low = follow::plan(&config, &mut state, &releases, &[], 349 * GB, NOW);
+    let low = follow::plan(&config, &mut state, &releases, &[], &free(349 * GB), NOW);
     assert!(low.add.is_empty() && low.remove.is_empty(), "{low:?}");
     assert_eq!(
         texts(&low.alerts),
@@ -257,12 +258,65 @@ fn low_disk_starts_nothing_and_raises_versions_once() {
             .iter()
             .all(|a| a.kind == AlertKind::Versions && a.node.is_none())
     );
-    let again = follow::plan(&config, &mut state, &releases, &[], 349 * GB, NOW + 60);
+    let again = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        &[],
+        &free(349 * GB),
+        NOW + 60,
+    );
     assert_eq!(again, Plan::default(), "told once");
     // Room for one: the newest is made, and the other still waits, untold again.
-    let one = follow::plan(&config, &mut state, &releases, &[], 500 * GB, NOW + 120);
+    let one = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        &[],
+        &free(500 * GB),
+        NOW + 120,
+    );
     assert_eq!(ids(&one.add), ["zebrad-v7-4-0-mainnet"]);
     assert!(one.alerts.is_empty(), "{one:?}");
+    // A minute later the new node's folder is still empty, and the free space the same: the
+    // space it has yet to take is held back, so the other still waits.
+    let next = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        &one.add,
+        &free(500 * GB),
+        NOW + 180,
+    );
+    assert_eq!(next, Plan::default());
+    // Once its folder holds 300 GB, it holds back only the 50 GB it may still grow by.
+    let grown = Disk {
+        sizes: BTreeMap::from([(one.add[0].id.clone(), 300 * GB)]),
+        ..free(500 * GB)
+    };
+    let two = follow::plan(&config, &mut state, &releases, &one.add, &grown, NOW + 240);
+    assert_eq!(ids(&two.add), ["zebrad-v7-3-0-mainnet"]);
+}
+
+/// [`Disk::read`] measures the folders of the followed nodes, and only theirs.
+#[test]
+fn the_disk_measures_each_followed_nodes_folder() {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let paths = Paths::under(dir.path());
+    let (zebrad, mainnet) = (NodeKind::Zebrad, Network::Mainnet);
+    let nodes = [
+        node("zebrad-v7-4-0-mainnet", zebrad, mainnet, "v7.4.0", true),
+        node("mine", zebrad, mainnet, "v7.4.0", false),
+    ];
+    for node in &nodes {
+        let chain = paths.node_folder(&node.id).data_dir().join("state/chain");
+        fs::create_dir_all(chain.parent().expect("a parent")).expect("a state folder");
+        fs::write(&chain, vec![1; 1 << 20]).expect("a chain");
+    }
+    let disk = Disk::read(&paths.nodes_dir(), &nodes).expect("the disk reads");
+    assert!(disk.free > 0, "{disk:?}");
+    assert_eq!(disk.sizes.keys().collect::<Vec<_>>(), [&nodes[0].id]);
+    assert!(disk.sizes[&nodes[0].id] >= 1 << 20, "{disk:?}");
 }
 
 /// A release of the window whose download or verification has failed for 2 days is unavailable:
@@ -283,7 +337,7 @@ fn a_release_failing_for_two_days_is_unavailable() {
         listed("v7.3.0"),
     ];
     let mut state = FollowState::default();
-    let first = follow::plan(&config, &mut state, &releases, &[], u64::MAX, NOW);
+    let first = follow::plan(&config, &mut state, &releases, &[], &free(u64::MAX), NOW);
     assert_eq!(
         ids(&first.add),
         ["zebrad-v7-4-0-mainnet", "zebrad-v7-3-0-mainnet"],
@@ -296,13 +350,27 @@ fn a_release_failing_for_two_days_is_unavailable() {
         listed("v7.3.0"),
     ];
     let before = NOW + UNAVAILABLE_AFTER - 1;
-    let waits = follow::plan(&config, &mut state, &releases, &nodes, u64::MAX, before);
+    let waits = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        &nodes,
+        &free(u64::MAX),
+        before,
+    );
     assert_eq!(waits, Plan::default());
 
     let json = serde_json::to_vec(&state).expect("it serializes");
     let mut state: FollowState = serde_json::from_slice(&json).expect("it reads back");
     let after = NOW + UNAVAILABLE_AFTER;
-    let gone = follow::plan(&config, &mut state, &releases, &nodes, u64::MAX, after);
+    let gone = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        &nodes,
+        &free(u64::MAX),
+        after,
+    );
     assert_eq!(ids(&gone.remove), ["zebrad-v7-4-0-mainnet"]);
     assert!(gone.add.is_empty(), "{gone:?}");
     assert_eq!(
@@ -312,7 +380,14 @@ fn a_release_failing_for_two_days_is_unavailable() {
         ]
     );
     let left = &nodes[1..];
-    let quiet = follow::plan(&config, &mut state, &releases, left, u64::MAX, after + 60);
+    let quiet = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        left,
+        &free(u64::MAX),
+        after + 60,
+    );
     assert_eq!(quiet, Plan::default(), "told once, and never made again");
 
     let verified = ReleaseState::Verified {
@@ -323,7 +398,14 @@ fn a_release_failing_for_two_days_is_unavailable() {
         release(NodeKind::Zebrad, "v7.4.0", true, verified),
         listed("v7.3.0"),
     ];
-    let back = follow::plan(&config, &mut state, &releases, left, u64::MAX, after + 120);
+    let back = follow::plan(
+        &config,
+        &mut state,
+        &releases,
+        left,
+        &free(u64::MAX),
+        after + 120,
+    );
     assert_eq!(ids(&back.add), ["zebrad-v7-4-0-mainnet"]);
 }
 
@@ -347,12 +429,19 @@ fn follow_off_changes_nothing() {
     let releases = [listed("v7.4.0"), release(zebrad, "v7.3.0", true, failed)];
     let mut state = FollowState::default();
     for now in [NOW, NOW + 3 * UNAVAILABLE_AFTER] {
-        let plan = follow::plan(&config(&[]), &mut state, &releases, &nodes, 0, now);
+        let plan = follow::plan(&config(&[]), &mut state, &releases, &nodes, &free(0), now);
         assert_eq!(plan, Plan::default());
     }
     assert_eq!(state, FollowState::default());
     let unknown = [release(zebrad, "v7.4.0", false, ReleaseState::Listed)];
-    let plan = follow::plan(&config(&[zebrad]), &mut state, &unknown, &nodes, 0, NOW);
+    let plan = follow::plan(
+        &config(&[zebrad]),
+        &mut state,
+        &unknown,
+        &nodes,
+        &free(0),
+        NOW,
+    );
     assert_eq!(plan, Plan::default());
 }
 
@@ -395,7 +484,7 @@ async fn a_superseded_followed_node_is_removed_with_its_data() {
     let specs: Vec<NodeSpec> = registry.nodes().iter().map(|n| n.spec()).collect();
     let mut state = FollowState::default();
     let follow = config_free(&[zebrad]);
-    let plan = follow::plan(&follow, &mut state, &releases, &specs, u64::MAX, NOW);
+    let plan = follow::plan(&follow, &mut state, &releases, &specs, &free(u64::MAX), NOW);
     assert_eq!(ids(&plan.remove), ["zebrad-v7-2-0-mainnet"]);
     let alerts = within(follow::apply(&registry, &settings.current(), plan, NOW)).await;
     assert_eq!(
@@ -423,6 +512,14 @@ async fn a_superseded_followed_node_is_removed_with_its_data() {
     })
     .await;
     within(registry.shutdown()).await;
+}
+
+/// A disk with `bytes` free, and no followed node's folder measured.
+fn free(bytes: u64) -> Disk {
+    Disk {
+        free: bytes,
+        ..Disk::default()
+    }
 }
 
 /// [`config`] with no free space needed.
@@ -472,7 +569,14 @@ async fn a_followed_node_the_file_names_is_never_removed() {
     let (follow, releases) = (config_free(&[zebrad]), [listed("v7.3.0"), left]);
     let specs = || -> Vec<NodeSpec> { registry.nodes().iter().map(|n| n.spec()).collect() };
     let mut state = FollowState::default();
-    let before = follow::plan(&follow, &mut state, &releases, &specs(), u64::MAX, NOW);
+    let before = follow::plan(
+        &follow,
+        &mut state,
+        &releases,
+        &specs(),
+        &free(u64::MAX),
+        NOW,
+    );
     assert_eq!(ids(&before.remove), [old.id.as_str(), picked.id.as_str()]);
 
     for spec in [&old, &picked] {
@@ -485,7 +589,14 @@ async fn a_followed_node_the_file_names_is_never_removed() {
         saved.iter().all(|n| n.from_file && !n.followed),
         "{saved:?}"
     );
-    let after = follow::plan(&follow, &mut state, &releases, &specs(), u64::MAX, NOW + 60);
+    let after = follow::plan(
+        &follow,
+        &mut state,
+        &releases,
+        &specs(),
+        &free(u64::MAX),
+        NOW + 60,
+    );
     assert!(after.remove.is_empty(), "{after:?}");
     let before = Plan {
         add: Vec::new(),
