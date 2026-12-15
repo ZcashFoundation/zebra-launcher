@@ -276,16 +276,18 @@ download goes on. A failure is sent to the supervisor as the program's reason, s
 fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). A restart, and
 an update that changes the program, resolve it before anything else and do not send a failure
 (`set_program(keep)`): the restart fails with the reason before it stops the node, which runs
-on with its program, crash restarts included. Before every spawn of a release's program, crash
-restarts and the config editor's restarts included, the supervisor checks its size and sha256
-against `verified.json` on the blocking thread of its spawn step (`check_release`): a program
-changed or gone since fails the spawn the same way ("<tag> does not match its verification").
-The registry tells the task which releases are in use (each node's program, and the program of
-a run that has not ended) whenever its summaries change, so a removal deletes an unused
-release outside the window at once; it fetches every release in use in the background when it
-starts, and retires a release whose run halted with `EosHalt` (`ReleasesHandle::retire`, kept
-in `releases.json`). All three channels are bundled for offline use despite the installer-size
-cost.
+on with its program, crash restarts included. A config apply does so too, while the node runs
+(`NodeHandle::program_for_restart`). A start, a restart and an apply all name a release in the
+node's status while it downloads (`Status::downloading`). Before every spawn of a release's
+program, crash restarts and the config editor's restarts included, the supervisor checks its
+size and sha256 against `verified.json` on the blocking thread of its spawn step
+(`check_release`): a program changed or gone since fails the spawn the same way ("<tag> does
+not match its verification"). The registry tells the task which releases are in use (each
+node's program, and the program of a run that has not ended) whenever its summaries change, so
+a removal deletes an unused release outside the window at once; it fetches every release in use
+in the background when it starts, and retires a release whose run halted with `EosHalt`
+(`ReleasesHandle::retire`, kept in `releases.json`). All three channels are bundled for offline
+use despite the installer-size cost.
 
 The Docs tab's Book, Config and Changes sections call
 `get_node_docs(node) -> Result<NodeDocs, String>`. `NodeDocs` carries the

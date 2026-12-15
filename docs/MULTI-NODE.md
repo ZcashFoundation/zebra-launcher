@@ -210,6 +210,9 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   zakurad starts", with nothing to press; the overview's card reads "Downloading v1.9.1",
   the sidebar "downloading", and the status dots of the sidebar, the card and the node's
   header turn busy; the tray counts the node as starting, so its Stop ends the start.
+  A restart of a running node, the strip's or a configuration save's, downloads the release
+  before it stops the node, and its status names the release the same way: the strip reads
+  "Running · downloading v1.9.2…", and the node shows as running everywhere else.
   Every spawn of it, a crash restart or the config editor's
   restart too, checks the program's size and sha256 against `verified.json` first (about
   100 ms for 50 MB). A release that is not downloaded fails the start as `SpawnFailed`,

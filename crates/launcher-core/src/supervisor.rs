@@ -587,8 +587,8 @@ impl SupervisorHandle {
         self.send(Cmd::SetCommand { program, lease }).await
     }
 
-    /// Shows in the status the release a start waits for while it downloads, or none once it
-    /// ends ([`Status::downloading`]).
+    /// Shows in the status the release a start, a restart or a config apply waits for while it
+    /// downloads, or none once it ends ([`Status::downloading`]).
     pub async fn set_downloading(&self, tag: Option<String>) -> Result<(), SupervisorError> {
         self.send(Cmd::Downloading(tag)).await
     }

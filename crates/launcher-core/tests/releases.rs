@@ -8,7 +8,8 @@
 //! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
 //! a stop, not spawned again when the program changed since but downloaded again by a start,
 //! kept running when a restart's release cannot be had, given the release saved while it ran
-//! before a config apply's restart, removed with its release, and retiring
+//! before a config apply's restart, its status naming that release while it downloads,
+//! removed with its release, and retiring
 //! it at their end of support. Linux only, as releases are. The server plays Zakura's v1.9.1
 //! from `tests/fixtures/releases/fake-zakura-v1.9.1`, signed with the test minisign key, whose
 //! program runs fake-zebrad, or from a folder beside it whose program does not.
@@ -1057,6 +1058,58 @@ async fn a_config_apply_restarts_into_the_release_saved_while_the_node_ran() {
     assert!(
         contains(&log, "fake zakurad v1.9.1 runs"),
         "the release ran"
+    );
+    within(registry.shutdown()).await;
+}
+
+/// Sweep 4 V16: a config apply on a running node downloaded the release saved since it started
+/// with nothing in its status, so the strip said just "Running" while Configure read "Saving…"
+/// for the whole download. Its status now names the release while it downloads, as a start's
+/// and a restart's do, and no longer once the download ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_apply_names_the_release_it_downloads_while_the_node_runs() {
+    let (addr, _) = serve(site(Archive::Stalls)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = ReleasesConfig {
+        download_stall: Duration::from_secs(2),
+        ..config(root.path(), addr)
+    };
+    let releases = releases::spawn(config);
+    let (registry, node) = registry_with_release(root.path(), &releases, "ok").await;
+    let picked = root.path().join("zakurad");
+    std::os::unix::fs::symlink(fake_zebrad(), &picked).expect("linked");
+    let to = |program| NodeUpdate {
+        program: Some(program),
+        ..NodeUpdate::default()
+    };
+    let file = NodeProgram::File {
+        path: picked.display().to_string(),
+    };
+    within(registry.update(&node.id, to(file)))
+        .await
+        .expect("a Zakura program");
+    within(node.start(&first_run_done(), StartOptions::default()))
+        .await
+        .expect("it runs");
+    let pid = node.supervisor.status().pid;
+    within(registry.update(&node.id, to(on_release())))
+        .await
+        .expect("taken at the next start");
+
+    let apply = tokio::spawn({
+        let node = node.clone();
+        async move { node.program_for_restart().await }
+    });
+    let shows = |s: &Status| s.phase == Phase::Running && s.downloading.as_deref() == Some(TAG);
+    wait_status(&node.supervisor, LIMIT, "downloading while it runs", shows).await;
+
+    let prepared = within(apply).await.expect("the apply's task");
+    let why = prepared.expect_err("the download stalls").to_string();
+    assert!(why.contains("release not downloaded"), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!(
+        (status.phase, status.pid, status.downloading),
+        (Phase::Running, pid, None)
     );
     within(registry.shutdown()).await;
 }

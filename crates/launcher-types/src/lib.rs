@@ -497,7 +497,8 @@ pub struct Status {
     #[serde(default)]
     pub commit: Option<String>,
     /// The release a start waits for while it downloads, the phase still stopped or failed: a
-    /// stop ends that start. A status from a backend without the field reads as none.
+    /// stop ends that start. A restart's or a config apply's, the node still running, too. A
+    /// status from a backend without the field reads as none.
     #[serde(default)]
     pub downloading: Option<String>,
     /// The node's kind, whose program the texts about its runs name: fixed for the

@@ -578,12 +578,20 @@ impl NodeHandle {
     /// [`Self::start`]: while it runs, gives the supervisor the node's program, so the restart
     /// runs the one saved since it started, a release downloaded first. One that cannot be had
     /// is the error, and the supervisor keeps the program it runs. The caller holds the node's
-    /// start permit.
+    /// start permit. The status names a release it downloads, as a start's ([`Self::prepare`]).
     pub async fn program_for_restart(&self) -> Result<(), StartError> {
         if !self.supervisor.status().phase.is_active() {
             return Ok(());
         }
-        self.set_program(true).await
+        let downloading = self.downloading();
+        if downloading.is_some() {
+            self.supervisor.set_downloading(downloading.clone()).await?;
+        }
+        let set = self.set_program(true).await;
+        if downloading.is_some() {
+            self.supervisor.set_downloading(None).await?;
+        }
+        set
     }
 
     /// zebrad runs or will without the user: its phase is active
