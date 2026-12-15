@@ -185,30 +185,36 @@ async fn until(on: &mut watch::Receiver<bool>, want: bool) -> bool {
 }
 
 /// While crawling is on, runs the crawl on the `zeal-p2p` thread, with the process not dumpable
-/// from then on. When it turns off or the thread ends (a panic), stops and joins the thread and
-/// clears the view, keeping the counters; after a panic, waits for off. Ends once the setting's
-/// sender is gone.
+/// from then on. When the setting changes (off, or off and on again) or the thread ends (a
+/// panic), stops and joins the thread and clears the view, keeping the counters; after a panic,
+/// waits for off. Ends once the setting's sender is gone.
 async fn supervise(mut inputs: P2pInputs, out: Out) {
     while until(&mut inputs.on, true).await {
         undumpable();
         let ((stop, stopped), (alive, ended)) = (oneshot::channel::<()>(), oneshot::channel());
         let (io, to) = (inputs.clone(), out.clone());
         let run = move || run(io, to, stopped, alive);
-        match thread::Builder::new().name("zeal-p2p".into()).spawn(run) {
+        let ended = match thread::Builder::new().name("zeal-p2p".into()).spawn(run) {
             Ok(thread) => {
-                tokio::select! {
-                    _ = until(&mut inputs.on, false) => {}
-                    _ = ended => {}
-                }
+                let ended = tokio::select! {
+                    _ = inputs.on.changed() => false,
+                    _ = ended => true,
+                };
                 drop(stop);
                 if !matches!(task::spawn_blocking(|| thread.join()).await, Ok(Ok(()))) {
                     tracing::warn!("the P2P thread panicked");
                 }
+                ended
             }
-            Err(error) => tracing::warn!(kind = ?error.kind(), "the P2P thread did not start"),
-        }
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "the P2P thread did not start");
+                true
+            }
+        };
         out.1.send_replace(Arc::new(None));
-        until(&mut inputs.on, false).await;
+        if ended {
+            until(&mut inputs.on, false).await;
+        }
     }
 }
 

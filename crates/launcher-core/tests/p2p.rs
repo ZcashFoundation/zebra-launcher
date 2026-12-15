@@ -725,6 +725,23 @@ mod crawler {
         crawler.off().await;
     }
 
+    /// Crawling turned off and on again starts a fresh crawl, which probes the seed again: when
+    /// it turns on while the thread is being joined, and when the supervisor sees only the on.
+    #[tokio::test]
+    async fn crawling_off_and_on_again_starts_a_fresh_crawl() {
+        let a = fake::node(at(73, 0), zebra).await;
+        let crawler = start(&[a.at], a.at.port(), mainnet(fake::HEIGHT, &[]));
+        until("the seed is probed", || a.accepted() == 1).await;
+        crawler.on.send_replace(false);
+        tokio::task::yield_now().await;
+        crawler.on.send_replace(true);
+        until("a fresh crawl probes it again", || a.accepted() == 2).await;
+        crawler.on.send_replace(false);
+        crawler.on.send_replace(true);
+        until("and again", || a.accepted() == 3).await;
+        crawler.off().await;
+    }
+
     /// The setting's sender gone while crawling is on, as when the settings actor ends at
     /// shutdown: the supervisor stops the thread and ends, rather than starting a fresh crawl in
     /// a loop, and no node is dialed again.

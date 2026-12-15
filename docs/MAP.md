@@ -83,7 +83,8 @@ nodes, starts at most one connection, and closes the listener connections that a
 publishes the crawl's view, in 1° cells and counts with no IP, every 10 s and when the GeoIP
 table changes. While it may not run, it dials nothing and the listener closes.
 Turning crawling off stops and joins the thread, and drops everything it found; only the counts
-of Zeal's own P2P bytes, dials and requests stay.
+of Zeal's own P2P bytes, dials and requests stay. Off and on again, however quickly, starts a
+fresh crawl.
 
 **Where nodes come from.** The DNS seeders that Zebra's default config lists
 (`dnsseed.str4d.xyz`, `dnsseed.z.cash`, `mainnet.seeder.shieldedinfra.net`,
