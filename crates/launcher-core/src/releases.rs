@@ -277,7 +277,10 @@ impl From<FetchError> for ReleaseError {
         match err {
             FetchError::Http(err) => failed(err),
             FetchError::Io(err) => err.into(),
-            other => ReleaseError::Failed(format!("the archive is {other}")),
+            stalled @ FetchError::Stalled(_) => ReleaseError::Failed(stalled.to_string()),
+            over @ FetchError::TooLarge(_) => {
+                ReleaseError::Failed(format!("the archive is {over}"))
+            }
         }
     }
 }
@@ -1224,10 +1227,11 @@ async fn body(
 async fn unstalled<T>(
     stall: Duration,
     step: impl Future<Output = Result<T, reqwest_tls::Error>>,
-) -> Result<T, ReleaseError> {
-    let stalled = |_| ReleaseError::Failed(format!("nothing arrived for {} s", stall.as_secs()));
-    let answer = tokio::time::timeout(stall, step).await.map_err(stalled)?;
-    answer.map_err(failed)
+) -> Result<T, FetchError> {
+    let answer = tokio::time::timeout(stall, step)
+        .await
+        .map_err(|_| FetchError::Stalled(stall))?;
+    answer.map_err(FetchError::Http)
 }
 
 /// A release file, whose answer must start within `stall`. One that is not there is

@@ -13,7 +13,7 @@ use tokio::{io::AsyncWriteExt, time::Instant};
 pub(crate) enum FetchError {
     #[error("over {} MiB", .0 >> 20)]
     TooLarge(u64),
-    #[error("stalled for {} s", .0.as_secs())]
+    #[error("nothing arrived for {} s", .0.as_secs())]
     Stalled(Duration),
     #[error(transparent)]
     Http(#[from] reqwest_tls::Error),
