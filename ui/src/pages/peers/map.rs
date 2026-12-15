@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, fmt::Write};
 
 use launcher_types::{
-    OpenTarget,
+    Network, OpenTarget,
     map::{Country, CrawlLayer, GeoCmd, GeoFail, GeoState, MapLayer, Seen, xy},
     peers::PeerSetKind,
 };
@@ -16,6 +16,7 @@ use wasm_bindgen::JsCast;
 use super::{PeersPage, chosen};
 use crate::{
     api,
+    app::AppState,
     format::{bytes, thousands},
 };
 
@@ -33,6 +34,7 @@ const LAYERS: [(&str, &str); 4] = [
 ];
 const ABSENT: &str = "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer and are never sent anywhere.";
 const NO_CRAWL: &str = "Turn on Network crawling in Settings";
+const ONLY_MAINNET: &str = "Network crawling covers Mainnet only";
 const NOTHING: &str = "No peers to place yet";
 /// The crawl's first pass lasts until its first reprobes, 6 h after crawling started.
 const FIRST_PASS: u64 = 6 * 3_600;
@@ -155,6 +157,16 @@ fn geo_line(state: &GeoState) -> (String, Option<(&'static str, GeoCmd)>) {
     }
 }
 
+/// Why the crawl's toggles are off while a report has no crawl: the setting is off, or it is on
+/// and the network is not Mainnet; on Mainnet the crawl's first view is on its way.
+fn crawl_off(on: bool, network: Network) -> Option<&'static str> {
+    match (on, network) {
+        (false, _) => Some(NO_CRAWL),
+        (true, Network::Mainnet) => None,
+        (true, _) => Some(ONLY_MAINNET),
+    }
+}
+
 /// The crawl's lines: paused by the daily budget, or in its first pass, then the listener.
 fn crawl_lines(crawl: &CrawlLayer) -> Vec<String> {
     let found = thousands(crawl.current.saturating_add(crawl.behind).into());
@@ -188,7 +200,11 @@ fn cost_line(crawl: &CrawlLayer) -> String {
 
 /// The map card of the page's report, under its chips and set.
 #[component]
-pub(super) fn MapCard(page: PeersPage, banner: RwSignal<Option<String>>) -> impl IntoView {
+pub(super) fn MapCard(
+    page: PeersPage,
+    network: Signal<Network>,
+    banner: RwSignal<Option<String>>,
+) -> impl IntoView {
     let layer = Memo::new(move |_| {
         let report = page.report.read();
         let (set, report) = report.as_ref()?;
@@ -205,6 +221,7 @@ pub(super) fn MapCard(page: PeersPage, banner: RwSignal<Option<String>>) -> impl
     let crawling = move || layer.with(|held| held.as_ref().is_some_and(|l| l.1.crawl.is_some()));
     let shown = Memo::new(move |_| shown(hidden.get(), reachable.get(), crawling()));
     let hover = RwSignal::new(None::<u16>);
+    let settings = AppState::get().settings;
     let send = move |cmd| {
         spawn_local(async move {
             match api::geoip(cmd).await {
@@ -337,7 +354,11 @@ pub(super) fn MapCard(page: PeersPage, banner: RwSignal<Option<String>>) -> impl
                 <h2>"Map"</h2>
                 <div class="map-toggles">
                     {toggle("Reachable nodes", reachable)} {toggle("Block origins", origins)}
-                    {move || (!crawling()).then(|| view! { <span class="muted">{NO_CRAWL}</span> })}
+                    {move || {
+                        let on = settings.with(|s| s.as_ref().is_some_and(|s| s.crawl_network));
+                        let off = (!crawling()).then(|| crawl_off(on, network.get())).flatten();
+                        off.map(|why| view! { <span class="muted">{why}</span> })
+                    }}
                 </div>
             </div>
             {geo}
@@ -602,7 +623,15 @@ mod tests {
             assert_eq!(failed.1, Some(("Retry", GeoCmd::Fetch)));
         }
         assert_eq!(NOTHING, "No peers to place yet");
+        assert_eq!(crawl_off(false, Network::Mainnet), Some(NO_CRAWL));
         assert_eq!(NO_CRAWL, "Turn on Network crawling in Settings");
+        assert_eq!(crawl_off(true, Network::Testnet), Some(ONLY_MAINNET));
+        assert_eq!(ONLY_MAINNET, "Network crawling covers Mainnet only");
+        assert_eq!(
+            crawl_off(true, Network::Mainnet),
+            None,
+            "its first view comes"
+        );
 
         let first = crawl_lines(&crawl(10_000, 9_000, false));
         assert_eq!(

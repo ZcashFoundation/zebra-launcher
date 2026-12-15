@@ -105,7 +105,8 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
 - **Legend.** Each layer's entries, and those not placed: before a table, at an address that is
   not public, or with no row in the table. Clicking an age bucket hides it until clicked again.
 - **Toggles.** Reachable nodes and Block origins. While Network crawling is off both are
-  disabled, and the card says "Turn on Network crawling in Settings".
+  disabled, and the card says "Turn on Network crawling in Settings"; on Testnet, which is
+  never crawled, it says "Network crawling covers Mainnet only".
 - **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names its countries
   and its entries in each layer shown.
 - **GeoIP.** Before any table the card shows the land and **Show peers on the map**:

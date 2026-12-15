@@ -605,7 +605,7 @@ pub fn Peers() -> impl IntoView {
                 </div>
                 {move || first().then(|| view! { <p class="muted">{FIRST_SAMPLE}</p> })}
                 <ul class="peers-sources">{notes}</ul>
-                <map::MapCard page banner=state.backend_error />
+                <map::MapCard page network banner=state.backend_error />
                 <makeup::Makeup page compared />
                 <churn::Churn page compared />
                 <overlap::Overlap page network />
