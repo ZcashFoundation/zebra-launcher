@@ -4,17 +4,22 @@
 //! visible window it asks for the report and the history every [`PEERS_EVERY`], which the
 //! backend answers without asking a node; a chip change only projects the report
 //! ([`launcher_types::peers::project`]).
-//! The cards are in `peers/`: Makeup, Churn, Overlap and Diversity.
+//! The cards are in `peers/`: the map with its block list, Makeup, Churn, Overlap and Diversity.
 
+mod blocks;
 mod churn;
 mod diversity;
 mod makeup;
+mod map;
 mod overlap;
+
+pub(crate) use map::cost_line;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use launcher_types::{
     Network, NodeId, NodeKind, Phase,
+    map::GeoState,
     peers::{
         BookState, COLUMNS, MAX_COMPARED, NodePeers, PEERS_EVERY, PeerColumn, PeerGauges,
         PeerHistory, PeerSetKind, PeersQuery, PeersReport, SetSource,
@@ -39,7 +44,8 @@ use crate::{
 };
 
 /// While a node's book is `Waiting`, its fetch takes seconds: the page asks again this soon,
-/// [`RETRIES`] times at most for one query.
+/// [`RETRIES`] times at most for one query. It also asks this often while the map's GeoIP table
+/// downloads or builds ([`PeersPage::busy`]).
 const RETRY_EVERY: Duration = Duration::from_secs(5);
 const RETRIES: u8 = 6;
 /// The state row, in zebrad's words.
@@ -80,6 +86,9 @@ struct PeersPage {
     /// the report, the range only the history.
     wanted: Memo<Option<(PeersQuery, Vec<Run>)>>,
     wanted_history: Memo<Option<(Network, Range, Vec<Run>)>>,
+    /// The wanted report while the held one's GeoIP table downloads or builds, so the map changes
+    /// within seconds: it is asked for every [`RETRY_EVERY`] too.
+    busy: Memo<Option<(PeersQuery, Vec<Run>)>>,
     /// The last report and the set it answered, which the cards label it by.
     report: RwSignal<Option<(PeerSetKind, PeersReport)>>,
     history: RwSignal<Option<PeerHistory>>,
@@ -92,9 +101,9 @@ struct PeersPage {
     /// The wanted query's number, which each new query counts up, and the quick asks made for
     /// it: those of an earlier query stop.
     quick: StoredValue<(u32, u8)>,
-    /// The last ask for the report, the history, and the status document failed: only the
-    /// first failure of a streak goes to the banner.
-    failing: StoredValue<[bool; 3]>,
+    /// The last ask for the report, for the history, for the map's block origins, and for the
+    /// status document failed: only the first failure of a streak goes to the banner.
+    failing: StoredValue<[bool; 4]>,
 }
 
 impl PeersPage {
@@ -120,9 +129,17 @@ impl PeersPage {
         let query = move || PeersQuery {
             network: network.get(),
             set: set.get(),
+            map: true,
         };
         let wanted = Memo::new(move |_| Some((query(), runs()?)));
         let wanted_history = Memo::new(move |_| Some((network.get(), range.get(), runs()?)));
+        let report = RwSignal::new(None::<(PeerSetKind, PeersReport)>);
+        let busy = Memo::new(move |_| {
+            let geo = |(_, report): &(_, PeersReport)| Some(report.map.as_ref()?.geo.clone());
+            let geo = report.with(|report| report.as_ref().and_then(geo));
+            let busy = matches!(geo, Some(GeoState::Fetching { .. } | GeoState::Building));
+            wanted.get().filter(|_| busy)
+        });
         PeersPage {
             running,
             off: RwSignal::new(Vec::new()),
@@ -130,13 +147,14 @@ impl PeersPage {
             range,
             wanted,
             wanted_history,
-            report: RwSignal::new(None),
+            busy,
+            report,
             history: RwSignal::new(None),
             history_of: StoredValue::new(None),
             status: RwSignal::new(None),
             no_book: RwSignal::new(Vec::new()),
             quick: StoredValue::new((0, 0)),
-            failing: StoredValue::new([false; 3]),
+            failing: StoredValue::new([false; 4]),
         }
     }
 
@@ -209,10 +227,11 @@ impl PeersPage {
         }
     }
 
-    /// Notes whether the last ask for the report (`which` 0), the history (1) or the status
-    /// document (2) failed: the error's text for the first failure of a streak only.
+    /// Notes whether the last ask for the report (`which` 0), the history (1), the block origins
+    /// (2) or the status document (3) failed: the error's text for the first failure of a streak
+    /// only.
     fn failed<T>(self, which: usize, result: ApiResult<T>) -> Result<T, Option<String>> {
-        let was = |failing: &mut [bool; 3]| std::mem::replace(&mut failing[which], result.is_err());
+        let was = |failing: &mut [bool; 4]| std::mem::replace(&mut failing[which], result.is_err());
         let was = self.failing.try_update_value(was);
         result.map_err(|error| (was == Some(false)).then(|| error.to_string()))
     }
@@ -227,6 +246,7 @@ impl PeersPage {
         };
         let again = move |_: &_| self.ask_report(banner, self.quick.get_value().0);
         ask_while(self.wanted, PEERS_EVERY, first, again);
+        ask_while(self.busy, RETRY_EVERY, |_| {}, again);
         let history = move |_: &_| {
             spawn_local(async move {
                 if let Some(text) = self.ask_history(api::get_peer_history).await {
@@ -237,7 +257,7 @@ impl PeersPage {
         ask_while(self.wanted_history, PEERS_EVERY, history, history);
         let status = move |_: &_| {
             spawn_local(async move {
-                match self.failed(2, api::get_status_doc(false).await) {
+                match self.failed(3, api::get_status_doc(false).await) {
                     Ok(doc) => drop(self.status.try_set(Some(doc))),
                     Err(Some(text)) => banner.set(Some(format!("Reading the status: {text}"))),
                     Err(None) => {}
@@ -604,6 +624,7 @@ pub fn Peers() -> impl IntoView {
                 </div>
                 {move || first().then(|| view! { <p class="muted">{FIRST_SAMPLE}</p> })}
                 <ul class="peers-sources">{notes}</ul>
+                <map::MapCard page network banner=state.backend_error />
                 <makeup::Makeup page compared />
                 <churn::Churn page compared />
                 <overlap::Overlap page network />
@@ -720,6 +741,10 @@ mod tests {
             let asked = asks();
             let (set, range) = (asked.0.as_ref().map(|wanted| wanted.0.set), &asked.1);
             assert_eq!(set, Some(PeerSetKind::Connected));
+            assert!(
+                asked.0.as_ref().is_some_and(|wanted| wanted.0.map),
+                "with the map card's"
+            );
             assert_eq!(range.as_ref().map(|wanted| wanted.1), Some(Range::Hour4));
             tab.set(Tab::Dashboard);
             assert_eq!(asks(), (None, None), "another tab");
@@ -798,6 +823,72 @@ mod tests {
             let held = page.report.get_untracked().map(|(set, _)| set);
             let all = Some(PeerSetKind::Book { state: None });
             assert_eq!(held, all, "the last report stays, with the set it answered");
+        });
+    }
+
+    /// Each kind of ask has a failure streak of its own, the map's block origins (`which` 2), asked
+    /// every 10 s, among them: only the first failure after a success goes to the banner.
+    #[test]
+    fn only_the_first_failure_of_a_streak_goes_to_the_banner() {
+        Owner::new().with(|| {
+            let (page, ..) = page(vec![running_node("zebra-a", 1)]);
+            let fail = |which| page.failed::<()>(which, Err(ApiError("refused".into())));
+            let first = Err(Some("refused".to_owned()));
+            assert_eq!(fail(2), first);
+            assert_eq!(fail(2), Err(None), "the same streak");
+            assert_eq!(fail(0), first, "the report's streak is its own");
+            assert_eq!(page.failed(2, Ok(())), Ok(()));
+            assert_eq!(fail(2), first, "a new streak");
+        });
+    }
+
+    /// While the held report's GeoIP table downloads or builds, the page also asks for the wanted
+    /// report every 5 s: not before a report or a download, once the table is ready or failed, nor
+    /// while the tab or the window is hidden.
+    #[test]
+    fn a_map_whose_table_downloads_or_builds_is_asked_for_every_5_s() {
+        Owner::new().with(|| {
+            let (page, tab, shown) = page(vec![running_node("zebra-a", 1)]);
+            let hold = |geo| {
+                let map = launcher_types::map::MapLayer {
+                    geo,
+                    month: None,
+                    peers: Vec::new(),
+                    unplaced: 0,
+                    trimmed: 0,
+                    crawl: None,
+                };
+                let report = PeersReport {
+                    map: Some(map),
+                    ..PeersReport::default()
+                };
+                page.report.set(Some((PeerSetKind::Connected, report)));
+                page.busy.get_untracked()
+            };
+            let wanted = page.wanted.get_untracked();
+            assert!(wanted.is_some());
+            assert_eq!(page.busy.get_untracked(), None, "no report yet");
+            let fetching = GeoState::Fetching {
+                done: 1,
+                total: None,
+            };
+            assert_eq!(hold(fetching), wanted);
+            assert_eq!(hold(GeoState::Building), wanted);
+            assert_eq!(hold(GeoState::Absent), None);
+            assert_eq!(hold(GeoState::Ready { newer: true }), None);
+            let failed = GeoState::Failed {
+                kind: launcher_types::map::GeoFail::Network,
+            };
+            assert_eq!(hold(failed), None);
+            assert_eq!(hold(GeoState::Building), wanted);
+            tab.set(Tab::Dashboard);
+            assert_eq!(page.busy.get_untracked(), None, "another tab");
+            tab.set(Tab::Peers);
+            shown.set(false);
+            assert_eq!(page.busy.get_untracked(), None, "a hidden window");
+            shown.set(true);
+            assert_eq!(page.busy.get_untracked(), wanted);
+            assert_eq!(RETRY_EVERY, Duration::from_secs(5));
         });
     }
 

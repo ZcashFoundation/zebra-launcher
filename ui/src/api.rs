@@ -10,6 +10,7 @@ use launcher_types::{
     UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
+    map::{GeoCmd, Origins},
     peers::{PeerHistory, PeersQuery, PeersReport},
     status::StatusDoc,
 };
@@ -505,6 +506,35 @@ pub async fn get_peers(query: PeersQuery) -> ApiResult<PeersReport> {
         return Ok(wire(mock::peers::get_peers(query).await)?);
     }
     Ok(tauri::invoke("get_peers", &PeersArgs { query }).await?)
+}
+
+#[derive(Serialize)]
+struct GeoipArgs {
+    action: GeoCmd,
+}
+
+/// Starts the GeoIP download, or cancels it: the map's `geo` in [`get_peers`] shows how it goes.
+pub async fn geoip(action: GeoCmd) -> ApiResult<()> {
+    if !is_tauri() {
+        mock::peers::geoip(action);
+        return Ok(());
+    }
+    Ok(tauri::invoke("geoip", &GeoipArgs { action }).await?)
+}
+
+#[derive(Serialize)]
+struct OriginsArgs {
+    network: Network,
+    since: u64,
+}
+
+/// `network`'s block origins added after `since`, an earlier answer's `at` (0 for all), from the
+/// backend's Origins: no node is asked. Empty while Network crawling is off.
+pub async fn get_origins(network: Network, since: u64) -> ApiResult<Origins> {
+    if !is_tauri() {
+        return Ok(wire(mock::peers::get_origins(network, since).await)?);
+    }
+    Ok(tauri::invoke("get_origins", &OriginsArgs { network, since }).await?)
 }
 
 #[derive(Serialize)]

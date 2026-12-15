@@ -98,6 +98,111 @@ once, from its entry with the newest `last_response` that has an agent, so a pee
 of inbound book entries counts once. A report carries numbers, plus for the desktop the largest
 groups' prefixes and each node's 5 most common agents; never an IP.
 
+## The map card
+
+The first card under the controls draws the report's sets on a world map
+([MAP.md](MAP.md)) in the Equal Earth projection, which keeps areas true so dots compare fairly
+across latitudes: a dot per 1° cell, of radius min(2 + 1.2·√n, 10) for n entries, one SVG path
+per layer in the theme's colours, over Natural Earth's land. It fetches no map tiles.
+
+- **Layers.** Connected peers are solid dots. Book entries seen within 24 hours are solid dots,
+  and older ones, or with no time, fainter outlined dots. While Network crawling is on, the
+  reachable nodes are rings, and the blocks of the page's range are hatched bubbles at the place
+  of the node that announced each first, sized by the blocks there, each while its toggle is on.
+  The chips narrow each count's nodes as they narrow Overlap's rows.
+- **The newest block.** The newest placed block gets a circle that grows and fades once in
+  1.2 s, then a ring that stays until the next one. When the system asks for reduced motion,
+  or the block was first announced more than a minute before the map draws it (the tab opened,
+  or the layer turned on, later), only the ring is drawn.
+- **Legend.** Each layer's entries of the nodes the chips choose; "not placed" and "more not
+  drawn" count every compared node's, whatever the chips. An entry is not placed before a
+  table, at an address that is not public, or with no row in the table.
+  Clicking an age bucket hides it until clicked again. The reachable nodes count every one the
+  crawl found, and the block origins every block of the range, each with those not placed in
+  brackets: "reachable nodes 114 (114 not placed)" before a table.
+- **Toggles.** Reachable nodes and Block origins, both on whenever the tab opens. While Network
+  crawling is off both are disabled, and the card says "Turn on Network crawling in Settings";
+  on Testnet, which is never crawled, it says "Network crawling covers Mainnet only".
+- **Hover.** The pointer picks the nearest dot within 10 px; the tooltip names the countries of
+  its layers shown, and its entries in each, a bubble's blocks among them ("connected peers:
+  1").
+- **GeoIP.** Before any table the card shows the land and **Show peers on the map**:
+  "Downloads DB-IP City Lite once (84 MB, CC BY 4.0). Addresses are looked up on this computer
+  and are never sent anywhere." That click is the only way the download starts. While it runs,
+  the card shows its progress with Cancel and asks for the report every 5 s until the table is
+  built ("Preparing the map (a few seconds)"). A failure names its kind, with Retry, and a table
+  installed before stays in use under it. Once a newer month is out, **Update** offers it.
+- **The crawl.** "Crawling: first pass, n found" until the first reprobes, 6 hours after
+  crawling started; "Paused: daily budget, resumes at 00:00 UTC"; and "Listening to k of E
+  eligible". A table with nothing to place says "No peers to place yet".
+- **Footer.** The attribution, whose DB-IP and CC BY 4.0 open in the browser; the month of the
+  table in use; and while crawling, its cost: today's bytes in and out against the 100 MB daily
+  budget ("2.5 MB in, 600.0 kB out today (budget 100 MB)"), the probe and listener connections
+  open, and since crawling started the P2P thread's CPU share, dials an hour, and the requests
+  nodes sent it.
+
+While the tab is shown, every report it asks for carries the map; the nodes are asked nothing
+more. While Block origins is on, the card also asks `get_origins` every 10 s for the blocks
+added since its last answer, which Origins answers from memory ([MAP.md](MAP.md#block-origins));
+it holds at most 1,000, and asks for all of them again when it is turned on or the page is shown
+again. Of a run of failed asks, only the first shows in the error banner, as for the report's.
+
+### The block list
+
+Under the map, while Block origins is on, the page's range (15 min, 1 h, 4 h, or All: every
+block held) sets which blocks show, the last 10 of them by first announcement, newest first:
+
+| Column | What |
+|---|---|
+| Height | The block's height; blank for a block too large to read |
+| Age | Since its first announcement |
+| Tag | The pool tag from its coinbase, shown as text, never as markup: "untagged" when there is none, "too large to read", or blank when no coinbase text could be read |
+| Template | Zebra or Zakura, from the mark in its coinbase |
+| First announced in | The country of the node that announced it first; blank when it has no place |
+| Lead | How long before the next connection announced it; blank when only one did |
+| Heard from | k of n: how many of the listener's open connections announced it |
+
+A row's title is its caption: "First announced by a node in {country}. Lead {ms}; heard from {k}
+of {n} sampled nodes. One vantage point." With no block in the range the list says "Waiting for
+the next block". Its footer gives the first sightings by the announcer's implementation since
+crawling started ("First heard from: Zakura 69 %, Zebra 31 %"), so the lean towards nearby nodes
+can be read, then the captions of [MAP.md](MAP.md#block-origins).
+
+### The Network crawling setting
+
+Settings › Behaviour has **Network crawling**, off by default and saved with the form, as the
+tray setting is. Its text says what turning it on does, with the networks it would crawl now
+filled in: "On Mainnet" while an own node runs there, else "On Mainnet, once one of your nodes
+runs there" (Testnet is never crawled). It names the connections, the typical and the most
+bytes a day, Zeal's user agent `/Zeal:x.y.z/` with this version, and that every reachable node
+sees this computer's public IP and that an operator who blocks Zeal blocks the own nodes on this
+IP too. While crawling is on and the page is shown, it also shows the crawler's cost, the line
+of the map's footer (today's bytes against the daily budget, the rest since crawling started),
+from Mainnet's connected report once a minute: PeerWatch answers that report from memory, so no
+node is asked.
+
+## The map
+
+With `map` in its query, a report also places its sets on the world map
+([MAP.md](MAP.md)), from the same sets as Overlap: the chosen network's first 8 Running nodes,
+their connected peers or their book entries in the state row's state.
+
+- **Where.** Once a GeoIP table is installed ([MAP.md](MAP.md#geoip)), PeerWatch looks up each
+  new list and book on a blocking thread, one job at a time, and keeps a 2-byte place beside
+  each entry; when the table changes, one job places them all again. Lookups read the table on
+  this computer, and an address that is not public is never looked up. Before any table, and
+  until a new list or book is placed (a few milliseconds), its IPs count as not placed.
+- **When last seen.** A connected peer is seen now. A book entry is seen within 24 hours when
+  its `last_response` is at most a day before the report, and older otherwise, also with no time
+  or one more than 10 minutes after the fetch.
+- **What it counts.** Each IP once, at its 1° cell and country, under the mask of the nodes
+  whose sets hold it and the newest age of its entries: counts per place, mask and age, the
+  2,048 largest first, with the IPs of the counts left out and those with no place. It carries
+  the GeoIP job's state and the month of the table in use. No IP, prefix or agent.
+- **Cost.** A map book view fetches books as any book view does, so the fetch cadence is the
+  same. Places take 2 bytes per entry: at most 96 KB for 8 nodes' lists (1,000 peers each) and
+  full books (5,000 entries each).
+
 ## What the data can and cannot say
 
 - **zebrad's `getpeerinfo`** lists the peers that answered within 119 s: a departure shows up
@@ -176,16 +281,23 @@ have cookie authentication, a managed key that config edits cannot turn off.
 
 These rules cover the IPs and user agents Zeal reads with `getpeerinfo` and `getnodeaddresses`.
 
-- **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends,
-  and on the desktop its latest book, which also goes 10 minutes after a book view last asked
-  (`BOOK_KEEP`). A book never enters PeerWatch's published samples.
+- **Memory only.** They stay in PeerWatch's memory: each node's latest list until its run ends
+  or three polls in a row fail, and on the desktop its latest book, which also goes 10 minutes
+  after a book view last asked (`BOOK_KEEP`), each with its places. A book never enters PeerWatch's published samples. For
+  Network crawling, PeerWatch also hands the crawler, in memory, Mainnet's own nodes: their
+  highest protocol version and tip, the IPs their lists hold, and their outbound peers
+  ([MAP.md](MAP.md#network-crawling)); their `Debug` prints counts only.
 - **No disk.** Zeal writes none of them to disk. History rows store counts only: each node's
   joins and departures as lifetime counters, and its gauges by state, on the minute rows (kept
   31 days) and the 10-minute rows (2 years) ([History on disk](RESOURCES.md#history-on-disk)).
 - **No logs.** Errors are logged by kind only, a panic in the code that reads an answer logs no
   message, and the types that hold an IP or an agent print neither in their `Debug` output.
-- **Counts only for the website.** PeerWatch publishes numbers to the rest of Zeal, and the
-  planned website will serve those alone: no IP, group prefix, agent or book.
+- **Counts for the rest of Zeal.** PeerWatch's published samples are counts only: no IP,
+  group prefix, agent or book. The one thing it publishes with IPs is Mainnet's own
+  nodes (`OwnNet`), which it hands in memory to the crawler alone (Memory only, above), with no
+  protocol version while a Running Mainnet node has no list, so the crawler waits. The
+  planned website shows the same interface as the desktop, peer IPs included, to signed-in
+  users only. The map's layer holds 1° cells, country codes and counts only.
 
 A node's own output is another matter. zebrad logs peer addresses at its default level, for
 example when an outbound connection fails, and Zeal keeps that output in the node's `zebrad.log`

@@ -1,5 +1,5 @@
-//! fake-zebrad's chain: a tip, and a hash for each height up to it. Included by fake-zebrad
-//! with `#[path]`, and by tests that compare its answers.
+//! fake-zebrad's chain: a tip, a hash for each height up to it, and the blocks `getblock <hash> 2`
+//! knows. Included by fake-zebrad with `#[path]`, and by tests that compare its answers.
 //!
 //! Without `FAKE_ZEBRAD_CHAIN` and `FAKE_ZEBRAD_CONTROL` the tip stays at [`TIP`] and every
 //! fake has the same blocks. With either, the chain is scripted ([`Chain`]): its tip moves at a
@@ -7,10 +7,12 @@
 //! follow a seed of its own, so two fakes on different seeds split there. The control file is
 //! read again at each call, so a test can split, heal or stall a chain while it runs.
 
-// Tests include this file for its hashes only.
-#![cfg_attr(test, allow(dead_code))]
+// Each includer uses a part of it: the tests their hashes or blocks, fake-zebrad the rest.
+#![allow(dead_code)]
 
 use std::{io::Read, path::Path, time::Duration};
+
+use serde_json::{Value, json};
 
 /// fake-zebrad's height (`getblockchaininfo`'s `blocks`) unless its chain is scripted.
 pub const TIP: u64 = 2_500_000;
@@ -268,6 +270,37 @@ fn read_control(path: &Path) -> Result<String, String> {
         return Err(format!("over {MAX_CONTROL} bytes"));
     }
     Ok(text)
+}
+
+/// The blocks `getblock <hash> 2` knows, by the first byte of their hash in display order (the
+/// last in P2P order), each with its coinbase's text: a Zebra template's, benign; a hostile one,
+/// with Zakura's mark among bidi and control characters; and one whose answer passes 1 MiB.
+pub const BLOCKS: [(u8, &str); 3] = [
+    (0xb1, "🦓: Foundry USA"),
+    (0xb2, "\u{202e}🌸: Evil\u{200f}\x07Pool\x1b[31m\n\t\0"),
+    (0xb3, "🦓: large"),
+];
+
+/// `getblock <hash> 2`'s result for one of [`BLOCKS`]: at height [`TIP`] with 3 confirmations, a
+/// v5 coinbase whose script is the height's push and then the text in one push; the last block
+/// also has a 1.2 MB transaction. `None` for any other hash.
+pub fn block(hash: &str) -> Option<Value> {
+    let first = u8::from_str_radix(hash.get(..2)?, 16).ok()?;
+    let (at, text) = BLOCKS
+        .iter()
+        .enumerate()
+        .find(|(_, (byte, _))| *byte == first)?;
+    let push = u8::try_from(text.1.len()).expect("a text of fewer than 76 bytes");
+    let height = TIP.to_le_bytes();
+    let script = [&[3][..], &height[..3], &[push], text.1.as_bytes()].concat();
+    let script: String = script.iter().map(|byte| format!("{byte:02x}")).collect();
+    let coinbase =
+        json!({ "version": 5, "vin": [{ "coinbase": script, "sequence": u32::MAX }], "vout": [] });
+    let mut tx = vec![coinbase];
+    if at == 2 {
+        tx.push(json!({ "version": 5, "hex": "00".repeat(600_000) }));
+    }
+    Some(json!({ "hash": hash, "confirmations": 3, "height": TIP, "version": 4, "tx": tx }))
 }
 
 #[cfg(test)]

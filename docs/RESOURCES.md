@@ -365,7 +365,7 @@ Windows needs none of this: the job keeps the totals.
 | `runtime.rs` | `spawn` gives a new `FinalReadings` to the supervisor it starts, then tracks the supervisor's probe on the hub with the node's spec watch and that channel's requests. |
 | `resources/fold.rs` | Pure code: member selection, identities, the continuity fold, peaks, and an exited root's I/O (`Fold::exit_io`). Tested on literal process tables. |
 | `resources/procfs.rs` | Pure parsers of `/proc` files, read as bytes (`stat`, `status`, `io`, `/proc/stat`, `meminfo`). Compiled and tested on every OS. |
-| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree, by its pid, without the spawn check, and its I/O without its reaped children's. |
+| `resources/linux.rs` | The Linux reader: `std::fs`, nix's `sysconf` and `getrusage`, no `unsafe`. One `/proc` scan per `tree` or `trees` call (`tree` is a `trees` of one); btime read once, when the reader is made; `fd` folders listed only for the requests that ask; Zeal's own tree, by its pid, without the spawn check, and its I/O from `getrusage(RUSAGE_SELF)`, without its reaped children's. |
 | `resources/macos.rs` | The macOS reader: libproc, `sysctlbyname`, host statistics. |
 | `resources/windows.rs` | The Windows reader: calls per process and for the machine. Job queries go through `process::windows::Job`. |
 | `process.rs` | `TreeProbe` and `ChildHandle::probe`. On Windows, `ChildHandle.job` becomes `Arc<Job>`. |
@@ -582,20 +582,27 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   WebKitGTK helper, counts while it lives. When it exits, its departure finds no growth in
   that rollup and settles as lost, as last seen, so only its last interval is missed.
 - **I/O on Linux.** The kernel also adds a reaped child's I/O to its parent's
-  `/proc/<pid>/io`, and the child's blocks to the parent's `getrusage(RUSAGE_CHILDREN)`.
-  For Zeal's own process the reader reads `/proc/self/io` first, then that `getrusage`, and
-  takes, saturating:
-  - read = `read_bytes` − `ru_inblock` × 512;
-  - written = `write_bytes` − `ru_oublock` × 512.
+  `/proc/<pid>/io`. For Zeal's own process the reader takes `getrusage(RUSAGE_SELF)`
+  instead, which counts the process's threads, the exited ones too, and no child:
+  - read = `ru_inblock` × 512;
+  - written = `ru_oublock` × 512.
 
-  Both are gross, as the blocks are: unlike a node's, Zeal's written is not net of cancelled
-  writes, which are about 0 for its append-only logs. With that order, a child reaped
-  between the two reads only lowers that reading, which the fold's clamp hides, and never
-  raises the row. When either read fails, the reading carries no I/O for Zeal's process,
-  and the fold keeps its last figures. macOS does not add a reaped child's I/O to its
-  parent, so there is nothing to take out.
+  The kernel takes these blocks from the same counters as `read_bytes` and `write_bytes`.
+  Both are gross: unlike a node's, Zeal's written is not net of cancelled writes, which are
+  about 0 for its append-only logs. `getrusage` needs no `/proc` file, so the row keeps its
+  I/O once [Network crawling](MAP.md#memory-only) has made Zeal's process not dumpable,
+  which gives its `/proc/self/io` to root. When the call fails, or the kernel has no I/O
+  accounting (no `io` file), the reading carries no I/O for Zeal's process, and the fold
+  keeps its last figures. macOS does not add a reaped child's I/O to its parent, so there
+  is nothing to take out.
 - **First sample.** It has no `cpu_cores`: Zeal's CPU before the hub started is not one
   interval. `cpu_secs` counts from Zeal's start, and `run_secs` from the hub's.
+- **P2P bytes.** The Recorder files Zeal's own P2P bytes in and out, which only
+  [Network crawling](MAP.md#network-crawling) sends, as the stored row's `ni` and `no`: lifetime
+  counters, like a node's, of this session's `P2pCounters` (atomics counted from Zeal's start,
+  made at startup outside the crawler, so turning crawling off and on keeps them) on top of the
+  earlier sessions'. Counts only. A history in which Zeal never crawled holds neither key, and
+  Zeal's row holds nothing else new.
 - **Coverage.**
 
   | OS | Zeal's row counts |
@@ -612,10 +619,12 @@ and the [Recorder](#the-recorder-thread) stores it as the `zeal` series.
   - `zeals_row_drops_node_subtrees_and_their_rollup` runs the filter on a crafted reading.
   - `zeals_row_is_read_with_the_nodes_and_its_first_sample_has_no_rate` checks the hub.
   - `a_reaped_child_does_not_count_in_zeals_row` runs on Linux, in `tests/zeal_row.rs`. It is
-    alone in its test binary, so other tests' fakes are not this process's children. A
+    the only test in its binary that starts a process, so other tests' fakes are not this
+    process's children. A
     fake-zebrad that spins 1.5 s of CPU time and writes 64 MiB is tracked as a node and reaped by the
     test. Over its life, Zeal's row must gain less than 1 CPU-second and less than 16 MiB
-    written.
+    written. Beside it, `zeals_row_records_its_p2p_bytes_and_nothing_else_new` starts no process:
+    Zeal's row gets `ni` and `no` from the P2P counters, and no other key.
   - The footprint test (`tests/footprint.rs`, [DEVELOPMENT.md](DEVELOPMENT.md#footprint))
     reads `getrusage(RUSAGE_SELF)` right after each publication of the row it waits for,
     and checks the row's CPU-seconds and bytes written over its window, minutes long with
@@ -747,6 +756,26 @@ Zakura's `candidate_set_*` families and Zakura's `zakura_p2p_conn_active` into a
 themselves reach neither the tick nor the UI's history. That is about 30 B as JSON on each
 metrics change, twice a minute, so about 60 B a minute per node (estimate, not measured).
 
+### What Network crawling costs
+
+These are estimates from the map's design, with their arithmetic, not measurements: M4.6's
+evidence run (3 h on Mainnet) replaces them. Network crawling is off by default, and only Mainnet
+is crawled, while an own node runs there ([MAP.md](MAP.md#network-crawling)). Blocks come every
+25 s.
+
+| Cost | Crawling off | Crawling on | Arithmetic or bound |
+| --- | --- | --- | --- |
+| Node requests | none new | about 2.4 a minute in all, spread over the network's synced nodes | one `getblock <hash> 2` for each new block's origin, and a second one 20 s later for a block the node does not have yet; at most 6 at once, then one every 10 s: ≤ 11 in any minute, 6 a minute sustained ([MAP.md](MAP.md#block-origins)) |
+| Connections | none | at most 4 probes at a time, and at most 8 listener connections | [MAP.md](MAP.md#network-crawling) |
+| Crawler bandwidth | none | at most 3.3 MB a day with 100 reachable nodes, 4.5 MB with 400 | an hour holds N/6 reprobes of about 1 KB, 2 `getaddr` answers of about 30 KB, and at most 300 dials of about 0.2 KB to untried entries; the DNS lookups add a few KB a day |
+| Listener bandwidth | none | about 0.9 to 1.3 MB a day per connection, 7 to 10 MB a day for 8 | pings, 0.39 MB a day; block `inv`s, 0.19 to 0.57 MB; transaction `inv`s, about 0.3 MB |
+| Bandwidth bound | none | 100 MB a day in all | the daily budget, which pauses crawling until 00:00 UTC; 4 MiB per probe and 4 MiB an hour per listener connection |
+| GeoIP download | none after the first | the same | 84.5 MB for each monthly update the user accepts |
+| CPU of the `zeal-p2p` thread | none | at most 0.01 % of a core, read from the thread's own CPU clock | about 375 dials an hour at about 150 µs, 32 listener messages a minute at about 5 µs, and 400 GeoIP lookups an hour at about 10 µs: under 0.1 s an hour |
+| Memory | about 0.1 MB once GeoIP is installed | about 1.5 MB more, 3 MB at most | the crawl table, 10,000 entries of about 64 B; socket buffers; 256 first sightings; 1,000 block origins |
+| Disk | the GeoIP table, 41 MB | the same: nothing of the crawl is written | [MAP.md](MAP.md#memory-only) |
+| Zeal's own row | — | the thread's CPU and memory, which are Zeal's process's, and its P2P bytes as `ni` and `no` | counts only |
+
 ### History on disk
 
 `recorder/store.rs` keeps the history of each node, of Zeal and of the computer on disk, as
@@ -768,7 +797,8 @@ rows.
 | 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` and `rd` likewise | 2 years |
 
 - **Rows.** One JSON line each. A field with no value (Zeal's and the computer's rows have
-  no height, peers, network or data size) is left out rather than written as `null`, and
+  no height, peers or data size, the computer's no network, and Zeal's none before its first
+  P2P byte) is left out rather than written as `null`, and
   reads back as none; `c` is written to the hundredth of a CPU-second.
 - **Peer counts.** A node's row also carries `pc`, the peers PeerWatch saw join and leave
   it, `[joined in, joined out, left in, left out]`, a lifetime counter like `rq`, and `ab`,
@@ -843,15 +873,15 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   makes the std `mpsc` channel first, and `RegistryConfig::recorder` takes its sender, so the
   registry's hub can hold it. After the registry, the machine sampler and PeerWatch,
   `recorder::spawn` starts the thread on the receiver with
-  `Sources::of(&registry, machine, peers.samples)`: the node list (a `NodeFeed` per node,
-  made from its handle every tick), the hub's row of Zeal, the computer's samples and
-  PeerWatch's. `AppState::recorder` keeps the `RecorderHandle`.
+  `Sources::of(&registry, machine, peers.samples, counters)`: the node list (a `NodeFeed` per
+  node, made from its handle every tick), the hub's row of Zeal, the computer's samples,
+  PeerWatch's, and the crawler's `P2pCounters`. `AppState::recorder` keeps the `RecorderHandle`.
 - **The loop.** The thread waits on `recv_timeout` until its next tick, every 10 s
   (`recorder::EVERY`), the first at once, and keeps the messages that come meanwhile.
 - **Each tick:**
   1. It borrows every node's probe, status, statistics, details, samples (`resources` and
-     `ended`), metrics and request counter, PeerWatch's samples, Zeal's row and the
-     computer's.
+     `ended`), metrics and request counter, PeerWatch's samples, Zeal's row and P2P bytes,
+     and the computer's.
   2. It takes the kept messages and those still in the channel: after the borrow, since a
      borrowed sample of a node's next run then always finds the hub's close of the run
      before it.
@@ -865,7 +895,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      `ab` is the metrics page's address book. `up` is whether the probe
      names a run. `m`, `f` and `th` come from the live run's sample, and `mx` is the most
      memory of every sample the hub sent since the last row. Zeal's row counts from its
-     base plus this session's, and the computer's busy CPU-seconds add up the busy cores over
+     base plus this session's, its `ni` and `no` from the P2P counters' bytes, and the computer's busy CPU-seconds add up the busy cores over
      the time between its samples (not across a gap of more than 3 ticks). A node's `d` is
      the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,

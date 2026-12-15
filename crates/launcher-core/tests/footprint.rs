@@ -21,6 +21,10 @@
 //!
 //! Linux only, and ignored by default: it runs for minutes. docs/DEVELOPMENT.md (Footprint)
 //! says how to run it, which variables it reads and what it reports.
+//!
+//! It runs with Network crawling off, as by default. What crawling asks of the nodes is
+//! [`crawling_asks_one_getblock_per_block_within_the_bucket`]'s, a short test that runs with the
+//! others.
 
 #![cfg(target_os = "linux")]
 
@@ -28,6 +32,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     io::Write as _,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -38,10 +43,17 @@ use std::{
 
 use launcher_core::{
     alerts::{self, AlertsConfig},
+    geo::GeoView,
     herd::{self, HerdConfig, HerdHandle},
+    net::PeerAddr,
     nodes::NodeSpec,
+    origins::{self, OriginsHandle},
+    p2p::{
+        self, OwnNet, P2pConfig, P2pCounters, P2pInputs,
+        conn::{LIMITS, Limits},
+    },
     paths::Paths,
-    peers::{self, PeerWatchHandle},
+    peers::PeerWatchHandle,
     recorder::{self, MACHINE, RecorderConfig, RecorderHandle, Sources},
     registry::{self, LogTurn, NodeHandle, NodeSummary, RegistryConfig, RegistryHandle},
     resources::MachineSampler,
@@ -55,6 +67,7 @@ use launcher_types::{
     LogLine, MachineResources, Network, NodeDraft, NodeEvent, NodeId, NodeInfo, NodeKind, NodePort,
     NodeProgram, NodeResources, Phase, PortRole, Status, events,
     history::{SeriesKind, Span},
+    map::{GeoState, Origins},
     peers::{BOOK_EVERY, NodePeers, PEERS_EVERY, PeerSetKind, PeersQuery, SetSource},
     status::Mode,
 };
@@ -72,6 +85,10 @@ use tracing::{
 };
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
+#[path = "../src/bin/fake/chain.rs"]
+mod chain;
+#[path = "support/p2p.rs"]
+mod fake;
 #[path = "support/helpers.rs"]
 mod support;
 use support::{fake_zebrad, free_ports, within_limit};
@@ -105,8 +122,9 @@ const COMM_LEN: usize = 15;
 /// The log-file writer's buffer (`BUFFER` in `crates/launcher-core/src/logfile.rs`): one that
 /// fills goes to disk by itself, on top of the one write a second.
 const LOG_BUFFER: u64 = 64 * 1024;
-/// The keys of `fakegetcallcounts`, in the report's order.
-const REQUEST_KEYS: [&str; 11] = [
+/// The keys of `fakegetcallcounts`, in the report's order. `getblock` stays at 0 with Network
+/// crawling off: only Origins asks it.
+const REQUEST_KEYS: [&str; 12] = [
     "getblockchaininfo",
     "getinfo",
     "getmempoolinfo",
@@ -114,6 +132,7 @@ const REQUEST_KEYS: [&str; 11] = [
     "getdeprecationinfo",
     "getblockhash",
     "getnodeaddresses",
+    "getblock",
     "metrics",
     "ready",
     "unauthorized",
@@ -271,13 +290,20 @@ async fn measure(reads: TreeReads) {
     let (forget_tx, forget_rx) = alerts::channel();
     config.alerts = Some(forget_tx);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
-    // As `start` in src/zeal.rs.
+    // As `start` in src/zeal.rs, with Network crawling off, as by default.
     let machine = MachineSampler::spawn(registry.watch_data_dirs());
-    let peers = peers::spawn(&registry, PEERS_EVERY, Arc::default());
+    let counters = Arc::new(P2pCounters::default());
+    let (_geo, peers, _map) = p2p::start(
+        &paths,
+        settings.watch(),
+        &registry,
+        Arc::clone(&counters),
+        Arc::default(),
+    );
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone(), peers.samples.clone()),
+        Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
     )
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());
@@ -414,6 +440,280 @@ async fn measure(reads: TreeReads) {
         .map(|target| target.what.as_str())
         .collect();
     assert!(missed.is_empty(), "missed: {missed:?}");
+}
+
+/// What Network crawling asks of the own nodes ([RESOURCES.md](../../../docs/RESOURCES.md#what-network-crawling-costs)),
+/// with two synced fake-zebrads on Mainnet, fake peers at 127.x.0.1 (Linux routes all of
+/// 127/8) and the crawl's clock moved ahead. Off, nothing is dialed and no node gets a
+/// `getblock`, so the node budget that [`footprint_of_four_fake_nodes`] checks with crawling off
+/// stays as it is. On, Origins is the only part that asks a node anything: one `getblock` per
+/// block, however many listener connections announce it and whatever else they announce, spread
+/// over the synced nodes by the hash's first byte, while their other requests keep to the node
+/// budget. At Mainnet's 2.4 blocks a minute that is about 2.4 more requests a minute for the
+/// network's nodes in all, under 5. Made-up hashes, their second calls 20 s later included, get
+/// no more than Origins' bucket gives: 6 at once, then one every 10 s, so at most 11 in any
+/// minute. Until each has ended, more blocks keep the bucket empty, so a second call that went
+/// around it would show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crawling_asks_one_getblock_per_block_within_the_bucket() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let registry = synced_fakes(dir.path(), 2).await;
+    let nodes = registry.nodes();
+    let zakura = || fake::Script {
+        agent: "/Zakura:1.9.1/",
+        ..fake::Script::default()
+    };
+    let a = fake::node(([127, 30, 0, 1], 0).into(), zakura).await;
+    let port = a.at.port();
+    let b = fake::node(([127, 31, 0, 1], port).into(), zakura).await;
+    // With 7 own nodes' peers, 9 nodes are reachable: the listener's target is 2, A and B.
+    let peers: Vec<SocketAddr> = (40..47).map(|x| ([127, x, 0, 1], port).into()).collect();
+    let peer = |at: &SocketAddr| PeerAddr::new(at.ip(), at.port()).expect("an address");
+    let own = OwnNet {
+        version: Some(170_200),
+        tip: fake::HEIGHT,
+        connected: peers.iter().map(SocketAddr::ip).collect(),
+        outbound: peers.iter().map(|at| (peer(at), 1)).collect(),
+    };
+    let (crawling, on) = watch::channel(false);
+    let (_own, own) = watch::channel(Arc::new(own));
+    let no_table = GeoView {
+        state: GeoState::Absent,
+        table: None,
+    };
+    let (_geo, geo) = watch::channel(no_table);
+    let (counters, ahead) = (
+        Arc::new(P2pCounters::default()),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let inputs = P2pInputs {
+        on: on.clone(),
+        own,
+        geo,
+        counters: Arc::clone(&counters),
+    };
+    let config = P2pConfig {
+        seeders: vec![a.at.to_string(), b.at.to_string()],
+        port,
+        allow_loopback: true,
+        limits: Limits {
+            shake: Duration::from_millis(500),
+            addr: Duration::from_millis(500),
+            ..LIMITS
+        },
+        tick: Duration::from_millis(50),
+        ahead: Arc::clone(&ahead),
+    };
+    let crawler = p2p::spawn(inputs, config);
+    let origins = origins::spawn(&registry, on, crawler.heard);
+    let getblocks = |requests: &[Requests]| -> Vec<u64> {
+        requests.iter().map(|r| r.received("getblock")).collect()
+    };
+    let requests = || async {
+        let mut requests = Vec::new();
+        for node in nodes.iter() {
+            requests.push(requests_of(node).await);
+        }
+        requests
+    };
+
+    // Off: the seeds are never dialed, and no node is asked for a block.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = requests().await;
+    assert_eq!((a.accepted(), b.accepted()), (0, 0));
+    assert_eq!(counters.dials.load(Ordering::Relaxed), 0);
+    assert_eq!(getblocks(&before), [0, 0]);
+
+    // On: A and B are probed, then listened to.
+    crawling.send_replace(true);
+    let on_at = Instant::now();
+    let listening = || [&a, &b].iter().all(|n| n.accepted() == 2 && n.open() == 1);
+    while !listening() {
+        assert!(
+            on_at.elapsed() < CALL_LIMIT,
+            "a listener connection to A and to B"
+        );
+        ahead.fetch_add(10_000, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Each `inv` is A's, then B's 300 ms later: a pair of blocks, or a transaction.
+    let announce = async |entries: &[(u32, [u8; 32])]| {
+        let inv = fake::msg("inv", &fake::inventory(entries));
+        for node in [&a, &b] {
+            node.announce.send_replace(inv.clone());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    };
+
+    // Four of fake-zebrad's blocks, two hashes for each of its benign and hostile ones, which
+    // the first byte sends to one node or the other, between a transaction and a repeat.
+    let [benign, hostile] = [chain::BLOCKS[0].0, chain::BLOCKS[1].0];
+    let blocks = [(0, benign), (1, benign), (2, hostile), (3, hostile)].map(|(n, b)| hash(n, b));
+    announce(&[(1, [9; 32])]).await;
+    // No block was announced before, so the bucket's calls count from here: 6, and one each 10 s.
+    let asking = Instant::now();
+    let bucket = || 6 + asking.elapsed().as_secs() / 10;
+    announce(&[(2, blocks[0]), (2, blocks[1])]).await;
+    announce(&[(2, blocks[2]), (2, blocks[3])]).await;
+    announce(&[(2, blocks[0])]).await;
+    let kept = settled(&origins, &ahead, |now| now.blocks.len() == 4).await;
+    assert_eq!((kept.skipped, kept.first_by), (0, [0, 4, 0, 0]));
+    assert_eq!(
+        getblocks(&requests().await),
+        [2, 2],
+        "one per block, on each node"
+    );
+
+    // Ten made-up hashes, which fake-zebrad does not have, each announced by A and B, two at a
+    // time, a minute of the crawl's clock apart so each connection times them all. The bucket
+    // has 2 calls left: the hashes it lets through get "not found" and are asked again 20 s
+    // later, through the bucket, and the rest are skipped at once.
+    let made_up = |n: u8| hash(n, 0xc0);
+    for n in (10..20).step_by(2) {
+        ahead.fetch_add(60_000, Ordering::Relaxed);
+        announce(&[(2, made_up(n)), (2, made_up(n + 1))]).await;
+    }
+    // Until each has ended as skipped, at once or after its retry, a new block of fake-zebrad's
+    // every 20 looks (about 2.6 s) takes each call the bucket gets back, so the retries find it
+    // empty: a retry that went around the bucket would pass its bound, which every look checks.
+    let kept_of = |o: &Origins| u32::try_from(o.blocks.len()).expect("Origins keeps 1,000 at most");
+    let ended = |o: &Origins| kept_of(o) + o.skipped + o.stale;
+    let (mut flood, mut fillers) = (kept, 0);
+    for look in 0.. {
+        if ended(&flood) == 4 + 10 + fillers {
+            break;
+        }
+        assert!(on_at.elapsed() < START_LIMIT, "{flood:?}");
+        if look % 20 == 0 {
+            let n = 40 + u8::try_from(fillers).expect("START_LIMIT leaves time for 50 at most");
+            announce(&[(2, hash(n, benign))]).await;
+            ahead.fetch_add(20_000, Ordering::Relaxed);
+            fillers += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        flood = origins.view.borrow().origins(Network::Mainnet, 0);
+        let asked: u64 = getblocks(&requests().await).iter().sum();
+        assert!(asked <= bucket(), "{asked} calls in {:?}", asking.elapsed());
+    }
+    let after = requests().await;
+    let secs = on_at.elapsed().as_secs_f64();
+    // Each kept block took one call, the made-up hashes the rest: at least one, so a retry came,
+    // and fewer than the two each would take with no bucket.
+    let asked: u64 = getblocks(&after).iter().sum();
+    let calls = asked.saturating_sub(u64::from(kept_of(&flood)));
+    assert!(
+        (1..2 * 10).contains(&calls),
+        "{calls} calls for 10 made-up hashes"
+    );
+    for (b, a) in before.iter().zip(&after) {
+        let others = |r: &Requests| r.total().saturating_sub(r.received("getblock"));
+        let count = others(a).saturating_sub(others(b));
+        let met = within_rate(count, secs, NODE_REQUESTS, REQUEST_KINDS);
+        assert!(met, "{} got {count} other requests in {secs:.1} s", a.id);
+    }
+
+    crawling.send_replace(false);
+    within_limit(STOP_LIMIT, "stopping the fakes", registry.shutdown()).await;
+}
+
+/// A block hash in P2P order whose first byte is `first`, which picks the node, and whose last
+/// is `last`: in RPC's order it comes first, and names one of [`chain::BLOCKS`] or none.
+fn hash(first: u8, last: u8) -> [u8; 32] {
+    let mut hash = [0x11; 32];
+    (hash[0], hash[31]) = (first, last);
+    hash
+}
+
+/// Mainnet's block origins once `holds` them, moving the crawl's clock 10 s every 100 ms so the
+/// sightings settle.
+async fn settled(
+    origins: &OriginsHandle,
+    ahead: &AtomicU64,
+    holds: impl Fn(&Origins) -> bool,
+) -> Origins {
+    for _ in 0..200 {
+        ahead.fetch_add(10_000, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now = origins.view.borrow().origins(Network::Mainnet, 0);
+        if holds(&now) {
+            return now;
+        }
+    }
+    panic!("{:?}", origins.view.borrow().origins(Network::Mainnet, 0));
+}
+
+/// `n` fake-zebrads on Mainnet, synced and quiet, each Running with its first statistics; they
+/// stop when the registry shuts down.
+async fn synced_fakes(dir: &Path, n: usize) -> RegistryHandle {
+    let paths = Paths::under(dir);
+    paths.ensure_dirs().expect("the launcher's folders");
+    let settings = SettingsStore::open(&paths).expect("settings");
+    let mut free = free_ports(4 * n).into_iter();
+    let mut ports = || {
+        let roles = [
+            PortRole::P2p,
+            PortRole::Rpc,
+            PortRole::Metrics,
+            PortRole::Health,
+        ];
+        let port = |role| NodePort {
+            role,
+            port: free.next().expect("four ports for each node"),
+        };
+        roles.map(port).to_vec()
+    };
+    let first = NodeSpec {
+        ports: ports(),
+        ..NodeSpec::first(Network::Mainnet)
+    };
+    let save = settings.save_nodes(vec![first]);
+    within_limit(CALL_LIMIT, "saving the first node", save)
+        .await
+        .expect("the first node");
+    let done = settings.update(|s| s.first_run_done = true);
+    within_limit(CALL_LIMIT, "finishing the first run", done)
+        .await
+        .expect("first run done");
+    let mut config = RegistryConfig::new(paths, fake_zebrad());
+    config.customize = Some(Arc::new(|_, supervisor| {
+        supervisor.command.env = vec![
+            ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "60000".into()),
+            ("FAKE_ZEBRAD_SYNCED".into(), "1".into()),
+        ];
+        supervisor.stop_grace = Duration::from_secs(3);
+    }));
+    let registry = registry::spawn(config, settings.clone()).expect("the registry");
+    for i in 2..=n {
+        add(
+            &registry,
+            Network::Mainnet,
+            &format!("Fake {i}"),
+            None,
+            ports(),
+        )
+        .await;
+    }
+    let now = settings.current();
+    for node in registry.nodes().iter() {
+        let start = node.start(&now, StartOptions::default());
+        within_limit(START_LIMIT, "starting a fake", start)
+            .await
+            .unwrap_or_else(|err| panic!("{} did not start: {err}", node.id));
+        let running = node.supervisor.wait_until(|s| s.phase == Phase::Running);
+        within_limit(START_LIMIT, "a fake reaching Running", running)
+            .await
+            .expect("the supervisor runs");
+        let mut stats = node.stats.clone();
+        within_limit(
+            START_LIMIT,
+            "a fake's first statistics",
+            stats.wait_for(Option::is_some),
+        )
+        .await
+        .expect("the monitor runs");
+    }
+    registry
 }
 
 /// Why the window from `t0` to `t1`, shown until `tm`, is not a fair measurement, empty when it
@@ -891,6 +1191,7 @@ async fn ask_for_books(ipc: &Ipc, peers: &PeerWatchHandle) -> bool {
     let query = PeersQuery {
         network: Network::Mainnet,
         set,
+        map: false,
     };
     match peers.report(query).await {
         Ok(report) => {
@@ -1274,6 +1575,28 @@ impl Requests {
     }
 }
 
+/// What the fake `node` received so far.
+async fn requests_of(node: &NodeHandle) -> Requests {
+    let addr = node
+        .supervisor
+        .status()
+        .rpc_addr
+        .expect("a running fake has its RPC address");
+    // A client of its own: its calls count on no node's counter.
+    let client = RpcClient::new(addr, node.paths.rpc_cookie_file());
+    let counts = within_limit(
+        CALL_LIMIT,
+        "fakegetcallcounts",
+        client.call("fakegetcallcounts", json!([])),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{} answered fakegetcallcounts: {err}", node.id));
+    Requests {
+        id: node.id.clone(),
+        counts,
+    }
+}
+
 /// Everything counted, at one moment.
 struct Snapshot {
     at: Instant,
@@ -1341,24 +1664,7 @@ impl Meters {
         let history = history(&self.series);
         let mut requests = Vec::new();
         for node in &self.fakes {
-            let addr = node
-                .supervisor
-                .status()
-                .rpc_addr
-                .expect("a running fake has its RPC address");
-            // A client of its own: its calls count on no node's counter.
-            let client = RpcClient::new(addr, node.paths.rpc_cookie_file());
-            let counts = within_limit(
-                CALL_LIMIT,
-                "fakegetcallcounts",
-                client.call("fakegetcallcounts", json!([])),
-            )
-            .await
-            .unwrap_or_else(|err| panic!("{} answered fakegetcallcounts: {err}", node.id));
-            requests.push(Requests {
-                id: node.id.clone(),
-                counts,
-            });
+            requests.push(requests_of(node).await);
         }
         Snapshot {
             at,

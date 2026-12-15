@@ -17,6 +17,9 @@
 //! A book report fetches each of its network's address books that is [`BOOK_EVERY`] old, one
 //! at a time, and answers at once ([`book`]). Books stay in this task's memory, never in a
 //! sample, and go [`BOOK_KEEP`] after a view last asked for them.
+//! With a GeoIP table, a blocking job places each new list and book, and all again when the table
+//! changes: 2 bytes per entry, which a report's [`map`] counts. Mainnet's [`OwnNet`] goes to the
+//! crawler.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,6 +37,7 @@ use std::{
 
 use launcher_types::{
     Network, NodeId, PeerInfo, RpcProblemKind,
+    map::Place,
     peers::{
         BOOK_EVERY, BOOK_KEEP, MAX_COMPARED, PeerCounts, PeerSetKind, PeersQuery, PeersReport,
     },
@@ -45,14 +49,18 @@ use tokio::{
 };
 
 use crate::{
+    geo::{GeoTable, GeoView},
     herd::{MemberInput, members_of},
+    net::PeerAddr,
+    p2p::OwnNet,
     panics,
     registry::{NodeSummary, RegistryHandle},
     rpc::{Bounded, NodeAddress, Peer, RpcClient},
 };
 
 mod book;
-mod report;
+mod map;
+pub(crate) mod report;
 
 use book::Book;
 
@@ -136,6 +144,8 @@ pub enum PeersError {
 pub struct PeerWatchHandle {
     /// Every Running node's sample, following its changes.
     pub samples: watch::Receiver<Samples>,
+    /// The Running Mainnet nodes, as the crawler follows them.
+    pub own: watch::Receiver<Arc<OwnNet>>,
     cmds: mpsc::Sender<PeersCmd>,
 }
 
@@ -169,27 +179,31 @@ impl PeerWatchHandle {
     }
 }
 
-/// Starts PeerWatch over the registry's nodes, asking each Running node every `every`
-/// (`PEERS_EVERY` in the app); each restart after a panic is added to `restarts`, Zeal's
-/// count. Must be called inside a Tokio runtime.
+/// Starts PeerWatch, inside a Tokio runtime, over the registry's nodes: it asks each Running node
+/// every `every` (`PEERS_EVERY` in the app) and places their peers with `geo`'s table. Each
+/// restart after a panic is added to `restarts`, Zeal's count.
 pub fn spawn(
     registry: &RegistryHandle,
     every: Duration,
+    geo: watch::Receiver<GeoView>,
     restarts: Arc<AtomicU64>,
 ) -> PeerWatchHandle {
     let (out, samples) = watch::channel(Samples::default());
+    let (own_out, own) = watch::channel(Arc::default());
     let (cmds, rx) = mpsc::channel(16);
     let (members, phases) = (members_of(registry), registry.watch_summaries());
-    tokio::spawn(supervise(members, phases, every, out, rx, restarts));
-    PeerWatchHandle { samples, cmds }
+    let outs = (out, own_out);
+    tokio::spawn(supervise(members, phases, geo, every, outs, rx, restarts));
+    PeerWatchHandle { samples, own, cmds }
 }
 
 /// Runs the actor, and a new one `every` after a panic, so a panic at each poll does not spin.
 async fn supervise(
     members: watch::Receiver<Vec<MemberInput>>,
     phases: watch::Receiver<Vec<NodeSummary>>,
+    geo: watch::Receiver<GeoView>,
     every: Duration,
-    out: watch::Sender<Samples>,
+    (out, own): (watch::Sender<Samples>, watch::Sender<Arc<OwnNet>>),
     mut cmds: mpsc::Receiver<PeersCmd>,
     restarts: Arc<AtomicU64>,
 ) {
@@ -197,13 +211,16 @@ async fn supervise(
         let actor = Actor {
             members: members.clone(),
             phases: phases.clone(),
+            geo: geo.clone(),
             every,
             out: &out,
+            own: &own,
             cmds: &mut cmds,
             nodes: BTreeMap::new(),
             busy: BTreeSet::new(),
             calls: JoinSet::new(),
             books: JoinSet::new(),
+            placing: JoinSet::new(),
             book_for: Vec::new(),
         };
         if expected(actor.run()).await.is_some() {
@@ -229,13 +246,18 @@ struct Polled<T = Result<Bounded<Peer, 1_000>, RpcProblemKind>> {
 /// A `getnodeaddresses` answer, or its failure's kind.
 type BookAnswer = Result<Bounded<NodeAddress, 5_001>, RpcProblemKind>;
 
+/// A placing job's table, and each node's list (0) or book (1) with its IPs and their pairs.
+type Placing = (Arc<GeoTable>, Vec<(NodeId, usize, Vec<IpAddr>, Vec<u16>)>);
+
 struct Actor<'a> {
     members: watch::Receiver<Vec<MemberInput>>,
     /// Changes when the list or a node's phase does.
     phases: watch::Receiver<Vec<NodeSummary>>,
+    geo: watch::Receiver<GeoView>,
     /// How often each Running node is asked for its peers.
     every: Duration,
     out: &'a watch::Sender<Samples>,
+    own: &'a watch::Sender<Arc<OwnNet>>,
     cmds: &'a mut mpsc::Receiver<PeersCmd>,
     /// Each Running node's client, when its next poll is due, and its run's peers.
     nodes: BTreeMap<NodeId, (RpcClient, Instant, RunPeers)>,
@@ -244,6 +266,8 @@ struct Actor<'a> {
     calls: JoinSet<Polled>,
     /// The book fetch in flight, one at most.
     books: JoinSet<Polled<BookAnswer>>,
+    /// The placing job in flight, one at most.
+    placing: JoinSet<Placing>,
     /// The nodes the latest book report compared: the only ones a fetch starts for.
     book_for: Vec<NodeId>,
 }
@@ -253,6 +277,7 @@ impl Actor<'_> {
         loop {
             self.reconcile();
             self.publish();
+            self.place();
             let due = self.due();
             tokio::select! {
                 changed = self.members.changed() => if changed.is_err() { return },
@@ -269,6 +294,10 @@ impl Actor<'_> {
                 () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                     self.poll_due();
                 }
+                Ok(()) = self.geo.changed() => {}
+                Some(placed) = self.placing.join_next() => self.placed(
+                    placed.expect("a job catches its panics, and the set aborts none while it lives"),
+                ),
                 Some(cmd) = self.cmds.recv() => self.answer(cmd),
                 () = self.out.closed() => return,
             }
@@ -437,8 +466,8 @@ impl Actor<'_> {
                         (id, peers)
                     })
                     .collect();
-                let at = unix(SystemTime::now());
-                let built = AssertUnwindSafe(|| report::report(at, query, &compared));
+                let (at, geo) = (unix(SystemTime::now()), self.geo.borrow().clone());
+                let built = AssertUnwindSafe(|| report::report(at, query, &compared, &geo));
                 match panics::catch_expected(built) {
                     Ok(report) => {
                         let _ = reply.send(report);
@@ -449,26 +478,93 @@ impl Actor<'_> {
         }
     }
 
-    /// Publishes every watched node's sample; receivers hear of it when one changed.
+    /// Publishes the watched nodes' samples and Mainnet's own nodes, when either changed.
     fn publish(&self) {
         let samples: BTreeMap<NodeId, PeerSample> = self
             .nodes
             .iter()
             .filter_map(|(id, (_, _, peers))| Some((id.clone(), peers.sample()?)))
             .collect();
-        self.out.send_if_modified(|current| {
-            let changed = **current != samples;
-            if changed {
-                *current = Arc::new(samples);
+        send_new(self.out, samples);
+        send_new(self.own, self.own_net());
+    }
+
+    /// The Running Mainnet nodes, the one network crawled, as the crawler follows them: their
+    /// highest protocol version, `None` until each of them has a list (the crawler waits, as it
+    /// knows no peer of the others), and tip, the IPs their lists hold, and their outbound peers
+    /// with each one's implementation.
+    fn own_net(&self) -> OwnNet {
+        let (members, mainnet) = (self.members.borrow(), Network::Mainnet);
+        let (mut net, mut listed) = (OwnNet::default(), true);
+        for member in (members.iter()).filter(|m| m.runs() && m.network() == mainnet) {
+            let (details, stats) = (member.details.borrow(), member.stats.borrow());
+            let version = details.as_ref().and_then(|d| d.protocol_version);
+            let tip = u32::try_from(stats.as_ref().map_or(0, |s| s.height));
+            net.version = net.version.max(version);
+            net.tip = net.tip.max(tip.unwrap_or(u32::MAX));
+            listed &= (self.nodes.get(&member.id)).is_some_and(|(.., run)| run.list.is_some());
+        }
+        net.version = net.version.filter(|_| listed);
+        for (.., run) in (self.nodes.values()).filter(|(.., run)| run.network == mainnet) {
+            for (addr, peer) in run.list.iter().flatten() {
+                net.connected.push(addr.ip());
+                let kind = report::implementation(peer.user_agent.as_deref().unwrap_or(""));
+                let out = PeerAddr::new(addr.ip(), addr.port()).filter(|_| !peer.inbound);
+                net.outbound.extend(out.map(|out| (out, kind)));
             }
-            changed
+        }
+        net
+    }
+
+    /// Starts a job on a blocking thread, one at a time, that places each list and book whose
+    /// places are not of the GeoIP table in use: a new one, or every one once the table changed.
+    fn place(&mut self) {
+        let table = self.geo.borrow_and_update().table.clone();
+        let Some(table) = table.filter(|_| self.placing.is_empty()) else {
+            return;
+        };
+        let placed = |of: &Placed| (of.table.as_ref()).is_some_and(|of| Arc::ptr_eq(of, &table));
+        let mut sets: Vec<_> = (self.nodes.iter())
+            .flat_map(|(node, (_, _, peers))| [0, 1].map(|set| (node, set, peers)))
+            .filter(|(_, set, peers)| !placed(&peers.places[*set]))
+            .map(|(node, set, peers)| (node.clone(), set, peers.ips(set), Vec::new()))
+            .collect();
+        if sets.is_empty() {
+            return;
+        }
+        self.placing.spawn_blocking(move || {
+            // A lookup that panics leaves its set unplaced, and placed: no job tries it again.
+            for (.., ips, pairs) in &mut sets {
+                let found = AssertUnwindSafe(|| ips.iter().map(|&ip| table.pair(ip)).collect());
+                *pairs = panics::catch_expected(found).unwrap_or_default();
+            }
+            (table, sets)
         });
     }
+
+    /// Keeps a job's places of each set that still holds the IPs they were found for.
+    fn placed(&mut self, (table, sets): Placing) {
+        for (node, set, ips, pairs) in sets {
+            let peers = self.nodes.get_mut(&node).map(|(_, _, peers)| peers);
+            if let Some(peers) = peers.filter(|peers| peers.ips(set) == ips) {
+                let table = Some(Arc::clone(&table));
+                peers.places[set] = Placed { table, pairs };
+            }
+        }
+    }
+}
+
+/// Sends `value` to `out`'s receivers when it differs from the one they hold.
+fn send_new<T: PartialEq>(out: &watch::Sender<Arc<T>>, value: T) {
+    out.send_if_modified(|current| {
+        let changed = **current != value;
+        changed.then(|| *current = Arc::new(value)).is_some()
+    });
 }
 
 /// Runs `call` under [`panics::catch_expected`] at each poll: `None` if it panicked, a message
 /// that could quote a peer and that the panic hook therefore does not log.
-async fn expected<T>(call: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn expected<T>(call: impl Future<Output = T>) -> Option<T> {
     let mut call = pin!(call);
     std::future::poll_fn(move |cx| {
         match panics::catch_expected(AssertUnwindSafe(|| call.as_mut().poll(cx))) {
@@ -497,6 +593,21 @@ fn first_poll(node: &NodeId, every: Duration) -> Duration {
 
 /// Peers sorted by address, each once.
 type List = Vec<(SocketAddr, PeerInfo)>;
+
+/// Where a list's or a book's entries are, in its order: each one's pair in `table`, once a job
+/// placed it. Empty `pairs` with a table leave every entry unplaced.
+#[derive(Default)]
+struct Placed {
+    table: Option<Arc<GeoTable>>,
+    pairs: Vec<u16>,
+}
+
+impl Placed {
+    /// The place of the entry `i`.
+    fn at(&self, i: usize) -> Option<Place> {
+        self.table.as_ref()?.place(*self.pairs.get(i)?)
+    }
+}
 
 /// Whether a run's node lists its whole address book (`Verbose`), the set it gossips only
 /// (it refused or ignored `verbose`), or has no `getnodeaddresses`, as its answers showed.
@@ -552,6 +663,8 @@ struct RunPeers {
     book_asked: Option<Instant>,
     book_tried: Option<Instant>,
     book_problem: Option<RpcProblemKind>,
+    /// Where the list's and the book's entries are.
+    places: [Placed; 2],
 }
 
 impl RunPeers {
@@ -588,18 +701,18 @@ impl RunPeers {
         self.last = Some((at, size(inbound), size(outbound)));
         self.counts = report::tally(&list, self.network).0;
         self.out_top_group = report::out_top_group(&list, self.network);
-        self.list = Some(list);
+        (self.list, self.places[0]) = (Some(list), Placed::default());
         self.failures = 0;
         self.problem = None;
     }
 
     /// Takes a poll that failed with `kind`: after [`STALE_AFTER`] in a row the counts are stale,
-    /// and the list is dropped without counting departures.
+    /// and the list is dropped, with its places, without counting departures.
     fn failed(&mut self, kind: RpcProblemKind) {
         self.failures = self.failures.saturating_add(1);
         self.problem = Some(kind);
         if self.failures >= STALE_AFTER {
-            self.list = None;
+            (self.list, self.places[0].pairs) = (None, Vec::new());
         }
     }
 
@@ -647,17 +760,29 @@ impl RunPeers {
                     (false, Support::Gossiped { .. }) => self.support,
                     (false, _) => Support::Gossiped { refused: false },
                 };
-                (self.book, self.book_problem) = (Some(Book::read(answer, at, full)), None);
+                let book = Some(Book::read(answer, at, full));
+                (self.book, self.book_problem, self.places[1]) = (book, None, Placed::default());
             }
         }
     }
 
-    /// Drops the book, and a failure that came before, once no view asked for it during
-    /// [`BOOK_KEEP`].
+    /// Drops the book, its places, and a failure that came before, once no view asked for it
+    /// during [`BOOK_KEEP`].
     fn keep_book(&mut self, now: Instant) {
         let kept = |asked| now.saturating_duration_since(asked) < BOOK_KEEP;
         if !self.book_asked.is_some_and(kept) {
             (self.book, self.book_asked, self.book_problem) = (None, None, None);
+            self.places[1].pairs = Vec::new();
+        }
+    }
+
+    /// The IPs of its list (`set` 0) or its book (1), in their order.
+    fn ips(&self, set: usize) -> Vec<IpAddr> {
+        let list = self.list.iter().flatten().map(|(addr, _)| addr.ip());
+        let book = self.book.iter().flat_map(|book| &book.entries);
+        match set {
+            0 => list.collect(),
+            _ => book.map(|entry| entry.addr.ip()).collect(),
         }
     }
 
@@ -749,7 +874,7 @@ fn validate(peers: Vec<Peer>) -> (List, u32) {
 
 /// `ip` and `port` as Zeal keeps a peer's address, an IPv4-mapped IPv6 address as the IPv4 one;
 /// `None` when the address is unspecified or the port 0.
-fn usable(ip: IpAddr, port: u16) -> Option<SocketAddr> {
+pub(crate) fn usable(ip: IpAddr, port: u16) -> Option<SocketAddr> {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
         ip => ip,
@@ -760,7 +885,7 @@ fn usable(ip: IpAddr, port: u16) -> Option<SocketAddr> {
 /// A peer-written user agent as printable ASCII, anything else as `?`, then cut to
 /// [`MAX_AGENT`] bytes: bidi and zero-width characters cannot disguise it, and the cut cannot
 /// split a character.
-fn printable(agent: &str) -> String {
+pub(crate) fn printable(agent: &str) -> String {
     let ascii = |c: char| if (' '..='~').contains(&c) { c } else { '?' };
     agent.chars().map(ascii).take(MAX_AGENT).collect()
 }
@@ -784,7 +909,8 @@ mod tests {
     use tracing_subscriber::{Layer, layer::Context, layer::SubscriberExt};
 
     use launcher_types::{
-        Phase, Status,
+        NodeDetails, Phase, Status,
+        map::GeoState,
         peers::{PEERS_EVERY, PeerSetKind, SetSource},
     };
 
@@ -848,9 +974,154 @@ mod tests {
         assert_eq!(pings(&[answer]), (Some([250, 250]), 1));
     }
 
+    /// The samples and the own nodes an actor publishes.
+    type Outs = (watch::Sender<Samples>, watch::Sender<Arc<OwnNet>>);
+
+    fn outs() -> Outs {
+        (
+            watch::channel(Samples::default()).0,
+            watch::channel(Arc::default()).0,
+        )
+    }
+
+    /// The view of no GeoIP table.
+    pub(super) fn absent() -> GeoView {
+        GeoView {
+            state: GeoState::Absent,
+            table: None,
+        }
+    }
+
+    /// A GeoIP table of `month` that places 192.0.2.0/25 in `country`, 198.51.100.0/24 in the US
+    /// and 2001:db8::/64 in Brazil, and no other IP; and the folder of its file.
+    pub(super) fn table(month: &str, country: &str) -> (tempfile::TempDir, Arc<GeoTable>) {
+        let csv = format!(
+            "192.0.2.0,192.0.2.127,EU,{country},a,b,48.85,2.35\n\
+             198.51.100.0,198.51.100.255,NA,US,a,b,40.7,-74.0\n\
+             2001:db8::,2001:db8::ffff:ffff:ffff:ffff,SA,BR,a,b,-23.5,-46.6\n"
+        );
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let path = dir.path().join("table.zgeo");
+        let mut file = std::fs::File::create(&path).expect("a file");
+        let limits = crate::geo::Limits {
+            rows: 10,
+            bytes: 1 << 12,
+            countries: 1,
+        };
+        let csv = csv.as_bytes();
+        crate::geo::table::build(csv, &mut file, month, &limits, |_| true).expect("a CSV");
+        let table = GeoTable::open(&path, |_| true).expect("the table just built");
+        (dir, Arc::new(table))
+    }
+
+    /// Runs the actor's placing job to its end, if it starts one.
+    async fn job(actor: &mut Actor<'_>) {
+        actor.place();
+        if let Some(done) = actor.placing.join_next().await {
+            actor.placed(done.expect("a job catches its panics"));
+        }
+    }
+
+    /// Places follow the GeoIP table: none without one, a list's and a book's once it comes, and
+    /// all again when it changes. A job's places of a list that changed meanwhile are not kept.
+    #[tokio::test]
+    async fn places_follow_the_table_and_without_one_every_entry_is_unplaced() {
+        let outs = outs();
+        let (_cmds, mut cmds) = mpsc::channel(1);
+        let node = NodeId::new("a").expect("a valid id");
+        let mut actor = actor(&outs, &mut cmds, &node);
+        let (geo, view) = watch::channel(absent());
+        actor.geo = view;
+        let polled = |hosts: &[&str]| {
+            let items = hosts.iter().map(|host| peer(host, false, "")).collect();
+            let answer = Some(Ok(Bounded {
+                items,
+                truncated: false,
+            }));
+            let (node, run) = (node.clone(), (1, 1));
+            Polled { node, run, answer }
+        };
+        // The countries a report's map places, with their counts; the IPs it does not place; and
+        // the month of the table in use.
+        let map = |actor: &Actor, set| {
+            let query = PeersQuery {
+                network: Network::Mainnet,
+                set,
+                map: true,
+            };
+            let (at, geo) = (unix(SystemTime::now()), actor.geo.borrow().clone());
+            let nodes = [(node.clone(), Some(&actor.nodes[&node].2))];
+            let map = report::report(at, query, &nodes, &geo)
+                .map
+                .expect("asked for");
+            let mut placed: Vec<(String, u32)> = (map.peers.iter())
+                .map(|count| (count.place.country.into(), count.count))
+                .collect();
+            placed.sort();
+            (placed, map.unplaced, map.month)
+        };
+        let connected = PeerSetKind::Connected;
+        let placed = |found: &[(&str, u32)], unplaced, month: &str| {
+            let found = found.iter().map(|&(country, n)| (country.to_owned(), n));
+            (found.collect::<Vec<_>>(), unplaced, Some(month.to_owned()))
+        };
+        actor.take(polled(&[
+            "192.0.2.1:8233",
+            "198.51.100.7:8233",
+            "203.0.113.9:8233",
+        ]));
+        job(&mut actor).await;
+        assert!(actor.placing.is_empty(), "no table, no job");
+        assert_eq!(map(&actor, connected), (vec![], 3, None));
+
+        let ready = GeoState::Ready { newer: false };
+        let (_first, table_1) = table("2026-11", "FR");
+        geo.send_replace(GeoView {
+            state: ready.clone(),
+            table: Some(table_1),
+        });
+        job(&mut actor).await;
+        let want = placed(&[("FR", 1), ("US", 1)], 1, "2026-11");
+        assert_eq!(map(&actor, connected), want);
+        actor.place();
+        assert!(actor.placing.is_empty(), "every set is placed");
+
+        // A book, then a table of another month, which places both again.
+        let entries = [("192.0.2.3", "failed"), ("2001:db8::5", "never_connected")].map(
+            |(address, state)| json!({"address": address, "port": 8233, "connection_state": state}),
+        );
+        let (node, run) = (node.clone(), (1, 1));
+        let answer = Some(book_answer(&entries));
+        actor.take_book(Polled { node, run, answer });
+        let (_second, table_2) = table("2026-12", "DE");
+        geo.send_replace(GeoView {
+            state: ready,
+            table: Some(table_2),
+        });
+        job(&mut actor).await;
+        let want = placed(&[("DE", 1), ("US", 1)], 1, "2026-12");
+        assert_eq!(map(&actor, connected), want);
+        let book = PeerSetKind::Book { state: None };
+        assert_eq!(
+            map(&actor, book),
+            placed(&[("BR", 1), ("DE", 1)], 0, "2026-12")
+        );
+
+        // The list changes while a job places the one before: the job's places are not kept,
+        // and the next job places the new list.
+        actor.take(polled(&["192.0.2.2:8233"]));
+        actor.place();
+        actor.take(polled(&["198.51.100.8:8233", "198.51.100.9:8233"]));
+        let done = actor.placing.join_next().await.expect("a job");
+        actor.placed(done.expect("a job catches its panics"));
+        assert_eq!(map(&actor, connected), placed(&[], 2, "2026-12"));
+        job(&mut actor).await;
+        assert_eq!(map(&actor, connected), placed(&[("US", 2)], 0, "2026-12"));
+    }
+
     /// An actor watching `node`'s run 1 of serial 1, publishing on `out`.
     fn actor<'a>(
-        out: &'a watch::Sender<Samples>,
+        (out, own): &'a Outs,
         cmds: &'a mut mpsc::Receiver<PeersCmd>,
         node: &NodeId,
     ) -> Actor<'a> {
@@ -859,13 +1130,16 @@ mod tests {
         Actor {
             members: watch::channel(Vec::new()).1,
             phases: watch::channel(Vec::new()).1,
+            geo: watch::channel(absent()).1,
             every: PEERS_EVERY,
             out,
+            own,
             cmds,
             nodes: [(node.clone(), peers)].into(),
             busy: BTreeSet::new(),
             calls: JoinSet::new(),
             books: JoinSet::new(),
+            placing: JoinSet::new(),
             book_for: vec![node.clone()],
         }
     }
@@ -938,10 +1212,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(Lines(tx)));
-        let (out, _samples) = watch::channel(Samples::default());
+        let outs = outs();
         let (_cmds, mut cmds) = mpsc::channel(1);
         let node = NodeId::new("a").expect("a valid id");
-        let mut actor = actor(&out, &mut cmds, &node);
+        let mut actor = actor(&outs, &mut cmds, &node);
         let polled = |answer| Polled {
             node: node.clone(),
             run: (1, 1),
@@ -1029,9 +1303,15 @@ mod tests {
         assert_eq!(lines.iter().find(quoted), None, "{lines:?}");
     }
 
+    /// A report compares the Running nodes of its network, and a map book view asks for their
+    /// books as a book view does. PeerWatch publishes each network's own nodes, which print no
+    /// address.
     #[tokio::test]
     async fn a_report_compares_the_running_nodes_of_its_network_from_memory() {
         let client = RpcClient::new(SocketAddr::from(([127, 0, 0, 1], 1)), Default::default());
+        let details = json!({"protocol_version": 170_140,
+                             "updated_at": {"secs_since_epoch": 0, "nanos_since_epoch": 0}});
+        let details: NodeDetails = serde_json::from_value(details).expect("details");
         let member = |id: &str, network: Network, phase: Phase| {
             let id = NodeId::new(id).expect("a valid id");
             let spec = NodeSpec {
@@ -1043,12 +1323,14 @@ mod tests {
                 run: 1,
                 ..Status::default()
             };
+            let details = (id.as_str() == "c").then(|| details.clone());
             MemberInput {
                 id,
                 serial: 1,
                 spec: watch::channel(spec).1,
                 status: watch::channel(status).1,
                 stats: watch::channel(None).1,
+                details: watch::channel(details).1,
                 rpc: watch::channel(Some(client.clone())).1,
             }
         };
@@ -1058,18 +1340,21 @@ mod tests {
             member("s", Network::Mainnet, Phase::Stopped),
             member("a", Network::Mainnet, Phase::Running),
         ];
-        let (out, _samples) = watch::channel(Samples::default());
+        let (out, own) = outs();
         let (_cmds, mut cmds) = mpsc::channel(1);
         let mut actor = Actor {
             members: watch::channel(members).1,
             phases: watch::channel(Vec::new()).1,
+            geo: watch::channel(absent()).1,
             every: PEERS_EVERY,
             out: &out,
+            own: &own,
             cmds: &mut cmds,
             nodes: BTreeMap::new(),
             busy: BTreeSet::new(),
             calls: JoinSet::new(),
             books: JoinSet::new(),
+            placing: JoinSet::new(),
             book_for: Vec::new(),
         };
         actor.reconcile();
@@ -1091,11 +1376,39 @@ mod tests {
         let found = (counts.total, counts.canonical_port, counts.implementations);
         assert_eq!(found, (2, 1, [1, 0, 0, 0]), "the sample counts its list");
 
-        // Mainnet's Running nodes in the list's order, `a` before its first list.
+        // Mainnet has no version while `a` has no list yet, so the crawler, which knows none of
+        // `a`'s peers, dials none of them. Once `a` has one (empty), the version is `c`'s, its
+        // IPs both of `c`'s peers, and its outbound one the Zebra; Testnet's node `t` is left out.
+        actor.publish();
+        assert_eq!(own.borrow().version, None, "{:?}", own.borrow());
+        let empty = Bounded {
+            items: Vec::new(),
+            truncated: false,
+        };
+        let a = NodeId::new("a").expect("a valid id");
+        actor.take(Polled {
+            node: a,
+            run: (1, 1),
+            answer: Some(Ok(empty)),
+        });
+        actor.publish();
+        let main = own.borrow().clone();
+        let ip = |ip: &str| ip.parse::<IpAddr>().expect("an IP");
+        assert_eq!(main.connected, [ip("192.0.2.1"), ip("192.0.2.2")]);
+        let zebra = PeerAddr::new(ip("192.0.2.1"), 8233).expect("usable");
+        assert_eq!(
+            (main.version, &main.outbound[..]),
+            (Some(170_140), &[(zebra, 0)][..])
+        );
+        let printed = format!("{main:?} {main:#?}");
+        assert!(!printed.contains("192.0.") && printed.contains("connected: 2, outbound: 1"));
+
+        // Mainnet's Running nodes in the list's order.
         let (reply, mut answer) = oneshot::channel();
         let query = PeersQuery {
             network: Network::Mainnet,
             set: PeerSetKind::Connected,
+            map: false,
         };
         actor.answer(PeersCmd::Report(query, reply));
         let report = answer.try_recv().expect("answered from memory");
@@ -1105,13 +1418,19 @@ mod tests {
                 (node.node.as_str(), connected)
             })
             .collect();
-        assert_eq!(nodes, [("c", true), ("a", false)]);
+        assert_eq!(nodes, [("c", true), ("a", true)]);
         assert_eq!(report.masks, [(1, 2)]);
 
-        // A book report answers at once, waiting, and starts one fetch for both nodes.
+        // A book report, the map's too, answers at once, waiting, and starts one fetch for both
+        // nodes.
         let (reply, mut answer) = oneshot::channel();
         let book = PeerSetKind::Book { state: None };
-        actor.answer(PeersCmd::Report(PeersQuery { set: book, ..query }, reply));
+        let map = PeersQuery {
+            set: book,
+            map: true,
+            ..query
+        };
+        actor.answer(PeersCmd::Report(map, reply));
         let report = answer.try_recv().expect("answered at once");
         assert!(
             report
@@ -1136,6 +1455,7 @@ mod tests {
         let testnet = PeersQuery {
             network: Network::Testnet,
             set: book,
+            map: false,
         };
         actor.answer(PeersCmd::Report(testnet, reply));
         assert_eq!(run(&actor, "t"), (true, true));
@@ -1171,13 +1491,16 @@ mod tests {
         let sample = run.sample().expect("a good list came");
         assert_eq!((sample.inbound, sample.outbound), (1, 2));
 
-        // Two failures keep the list; the third drops it and answers the failure instead, and
-        // the next list counts nothing and clears it.
+        // Two failures keep the list; the third drops it, with its places, and answers the
+        // failure instead, and the next list counts nothing and clears it.
+        run.places[0].pairs = vec![1, 2, 3];
         run.failed(RpcProblemKind::Timeout);
         run.failed(RpcProblemKind::Rpc(-32601));
         assert!(matches!(run.list(), Ok(Some(_))));
+        assert_eq!(run.places[0].pairs.len(), 3);
         run.failed(RpcProblemKind::TooLarge);
         assert_eq!(run.list(), Err(RpcProblemKind::TooLarge));
+        assert!(run.places[0].pairs.is_empty());
         assert_eq!(counts(&run), ([1, 1, 1, 0], true));
         run.good(list(&[(5, true)]), at);
         assert_eq!((counts(&run), run.problem), (([1, 1, 1, 0], false), None));
@@ -1282,13 +1605,16 @@ mod tests {
 
         let entry = json!({"address": "192.0.2.1", "port": 8233, "connection_state": "failed"});
         run.took_book(book_answer(&[entry]), 0);
+        run.places[1].pairs = vec![1];
         run.took_book(Err(RpcProblemKind::Timeout), 0);
         let asked = start + BOOK_EVERY / 2;
         run.keep_book(asked + BOOK_KEEP - Duration::from_secs(1));
         assert!(run.book.is_some(), "asked within BOOK_KEEP");
-        // The failure goes with the book, so a view that comes back waits for a new fetch
-        // without an old warning.
+        assert_eq!(run.places[1].pairs, [1]);
+        // The failure and the places go with the book, so a view that comes back waits for a
+        // new fetch without an old warning, and no place of the old book stays in memory.
         run.keep_book(asked + BOOK_KEEP);
         assert!(run.book.is_none() && run.book_asked.is_none() && run.book_problem.is_none());
+        assert!(run.places[1].pairs.is_empty());
     }
 }

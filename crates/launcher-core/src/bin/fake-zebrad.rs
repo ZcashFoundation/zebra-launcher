@@ -86,7 +86,9 @@
 //! (`fake/chain.rs`, and its chain below) and zebrad's `-8` above it,
 //! `getbestblockheightandhash` with its tip, `getblock <hash> 1` with the `hash`, `height`,
 //! `size`, `nTx`, `previousblockhash` and `time` of a block up to 1,000 below its tip (`-8`
-//! for any other hash),
+//! for any other hash), `getblock <hash> 2` with the scripted blocks of `fake/chain.rs` (a
+//! benign coinbase, a hostile one and one over 1 MiB, by the hash's first byte) and zebrad's
+//! `-5` for any other,
 //! `fakegetcallcounts` with what the fake counted so far (below), and
 //! `-32601` to anything else, `getnodeaddresses` included, as zebrad 7.3.0 does.
 //! `FAKE_ZEBRAD_DEPRECATION_FAILURES=N` makes the first `N` `getdeprecationinfo`
@@ -97,6 +99,8 @@
 //! `getblockchaininfo`: that gives height 0, the genesis hash and an
 //! estimated height of 0, and `getdeprecationinfo` dates the end of support
 //! from the highest checkpoint (see [`end_of_service`]).
+//! `FAKE_ZEBRAD_SYNCED=1` makes it a synced node: `getblockchaininfo` estimates the tip at its
+//! own height, with a progress of 1.0, where by default it is still syncing (83.33 %).
 //! `FAKE_ZEBRAD_GETINFO_ERRORS='text'` makes `getinfo` report that warning in
 //! `errors`, logged 3 hours ago (`errorstimestamp`), where zebrad without a
 //! warning reports `no errors`.
@@ -198,7 +202,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use launcher_core::clock::rfc3339;
+use launcher_core::clock::{rfc3339, thread_cpu_time};
 use launcher_types::ZebradChannel;
 use serde_json::{Value, json};
 use tokio::{
@@ -776,54 +780,6 @@ fn spin_for(duration: Duration) {
     }
 }
 
-/// The CPU time the calling thread has used.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn thread_cpu_time() -> Option<Duration> {
-    nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
-        .ok()
-        .map(Duration::from)
-}
-
-/// The CPU time the calling thread has used: its kernel plus user time.
-#[cfg(windows)]
-fn thread_cpu_time() -> Option<Duration> {
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::Threading::{GetCurrentThread, GetThreadTimes},
-    };
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread and needs no closing,
-    // and the four FILETIMEs are writable for the duration of the call.
-    let ok = unsafe {
-        GetThreadTimes(
-            GetCurrentThread(),
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
-        )
-    };
-    // FILETIME durations are in 100 ns units.
-    let units =
-        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-    (ok != 0).then(|| {
-        Duration::from_nanos(
-            units(kernel)
-                .saturating_add(units(user))
-                .saturating_mul(100),
-        )
-    })
-}
-
-/// The CPU time the calling thread has used: not read here, so the spin keeps wall time.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn thread_cpu_time() -> Option<Duration> {
-    None
-}
-
 /// Writes `megabytes` MiB to `path`, syncs them to the disk and removes the file: the bytes
 /// stay counted as written, and nothing is left beside the config.
 fn write_scratch(path: &Path, megabytes: u64) -> std::io::Result<()> {
@@ -1327,8 +1283,22 @@ async fn handle_rpc(body: &[u8]) -> Value {
                     let best = json!({ "height": now.tip, "hash": now.chain.hash(now.tip) });
                     return json!({ "jsonrpc": "2.0", "id": id, "result": best });
                 }
-                (Some(now), "getblock") => return block_answer(id, request.get("params"), now),
+                // `getblock <hash> 2` is Origins', below.
+                (Some(now), "getblock") if !verbosity_2(request.get("params")) => {
+                    return block_answer(id, request.get("params"), now);
+                }
                 _ => {}
+            }
+            if method == "getblock" {
+                let hash = request.get("params").and_then(|params| params.get(0));
+                return match chain::block(hash.and_then(Value::as_str).unwrap_or_default()) {
+                    Some(block) => json!({ "jsonrpc": "2.0", "id": id, "result": block }),
+                    None => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -5, "message": "block height not in best chain" },
+                    }),
+                };
             }
             let from_file = match method {
                 "getpeerinfo" => peers::peer_info(),
@@ -1352,6 +1322,13 @@ async fn handle_rpc(body: &[u8]) -> Value {
             };
             let result = match result {
                 info if method == "getblockchaininfo" && !has_tip() => without_a_tip(info),
+                mut info
+                    if method == "getblockchaininfo" && env_u64("FAKE_ZEBRAD_SYNCED", 0) > 0 =>
+                {
+                    info["estimatedheight"] = json!(chain::TIP);
+                    info["verificationprogress"] = json!(1.0);
+                    info
+                }
                 result => result,
             };
             json!({ "jsonrpc": "2.0", "id": id, "result": result })
@@ -1455,6 +1432,14 @@ fn block_hash_answer(id: Value, params: Option<&Value>, now: &Now) -> Value {
             "error": { "code": -8, "message": "Provided index is greater than the current tip" },
         }),
     }
+}
+
+/// Whether `getblock`'s `params` ask for verbosity 2.
+fn verbosity_2(params: Option<&Value>) -> bool {
+    params
+        .and_then(|params| params.get(1))
+        .and_then(Value::as_u64)
+        == Some(2)
 }
 
 /// `getblock <hash> 1`: the block of that hash up to 1,000 below the tip, in zebrad's fields

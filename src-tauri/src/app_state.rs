@@ -14,8 +14,11 @@ use launcher_core::releases::ReleasesHandle;
 use launcher_core::{
     exit::ExitGuard,
     firstrun::{LegacyLocations, SizeCache},
+    geo::GeoHandle,
     herd::HerdHandle,
     instance::InstanceLock,
+    origins::OriginsHandle,
+    p2p::CrawlView,
     paths::Paths,
     peers::PeerWatchHandle,
     recorder::RecorderHandle,
@@ -47,6 +50,13 @@ pub struct AppState {
     pub herd: HerdHandle,
     /// Each Running node's peers, polled once a minute: `get_node_peers` answers from it.
     pub peers: PeerWatchHandle,
+    /// GeoIP: the table PeerWatch places peers with, and its download, which runs only when asked.
+    pub geo: GeoHandle,
+    /// The crawl's cells and counts, `None` while Network crawling is off: `get_peers` puts it
+    /// on Mainnet's map.
+    pub crawl: watch::Receiver<Arc<CrawlView>>,
+    /// The blocks first heard while Network crawling is on: `get_origins` reads its view.
+    pub origins: OriginsHandle,
     /// The history recorder: a row of every node, of Zeal and of the computer every 10 s.
     /// The exit flow flushes it once the nodes stopped.
     pub recorder: RecorderHandle,
@@ -81,6 +91,9 @@ impl AppState {
             zeal,
             herd: started.herd,
             peers: started.peers,
+            geo: started.geo,
+            crawl: started.crawl,
+            origins: started.origins,
             recorder: started.recorder,
             status: started.status,
             exit: Arc::new(ExitGuard::default()),

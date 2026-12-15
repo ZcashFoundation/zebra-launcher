@@ -6,7 +6,8 @@
 //! first node, load the settings and the node list, start the node registry
 //! (each node's supervisor, RPC monitor and metrics poller, with its managed
 //! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
-//! every node's process tree), the computer's sampler and the history
+//! every node's process tree), the computer's sampler, GeoIP, PeerWatch, the
+//! crawler and Origins ([`launcher_core::p2p::start`]) and the history
 //! recorder, forward their state to the UI (each change of the node list and
 //! of a node's status at once, the other values in a tick every 5 s; see
 //! [`bridge`]), and start the nodes that start at launch. Quitting stops
@@ -104,6 +105,8 @@ pub fn run() {
             commands::set_settings,
             commands::get_node_peers,
             commands::get_peers,
+            commands::get_origins,
+            commands::geoip,
             commands::get_node_docs,
             commands::get_series,
             commands::get_peer_history,
@@ -274,6 +277,9 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
 /// the registry, its nodes' actors and the settings actor need.
 async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let paths = paths::resolve(app)?;
+    // Panics go to the log; with no log, the hook still keeps quiet the expected ones and those
+    // of the P2P threads, whose messages may hold a peer's IP.
+    launcher_core::panics::install_hook();
     let notes = match logging::init(&paths.launcher_log()) {
         Ok(notes) => Some(notes),
         Err(err) => {

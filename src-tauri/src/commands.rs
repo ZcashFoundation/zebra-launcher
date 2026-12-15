@@ -29,13 +29,14 @@ use launcher_types::{
     OpenTarget, PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
     history::{SeriesKind, SeriesReply, Span},
+    map::{GeoCmd, Origins},
     peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
     status::StatusDoc,
 };
 use tauri::{AppHandle, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use tracing::Instrument;
 
 use crate::{
@@ -367,13 +368,38 @@ pub async fn get_node_peers(
 /// the first 8 in the list's order, compared by IP, from what PeerWatch holds:
 /// a connected report asks no node, and a book report starts the
 /// `getnodeaddresses` fetches that are due without waiting for them. An unknown
-/// network is refused.
+/// network is refused. Mainnet's map, when asked for, also carries the crawl,
+/// the only network crawled.
 #[tauri::command]
 pub async fn get_peers(
     state: State<'_, AppState>,
     query: PeersQuery,
 ) -> Result<PeersReport, String> {
-    state.peers.report(query).await.map_err(message)
+    let mainnet = query.network == Network::Mainnet;
+    let mut report = state.peers.report(query).await.map_err(message)?;
+    if let Some(map) = report.map.as_mut().filter(|_| mainnet) {
+        map.crawl = Option::clone(&state.crawl.borrow());
+    }
+    Ok(report)
+}
+
+/// `network`'s block origins added after `since`, an earlier answer's `at` (0
+/// for all), with their counts, from Origins' view: nothing is asked. Empty
+/// while Network crawling is off.
+#[tauri::command]
+pub fn get_origins(state: State<'_, AppState>, network: Network, since: u64) -> Origins {
+    state.origins.view.borrow().origins(network, since)
+}
+
+/// Starts the GeoIP download, or cancels it; `get_peers`' map shows how it
+/// goes. Desktop only: the download is 84 MB.
+#[tauri::command]
+pub fn geoip(state: State<'_, AppState>, action: GeoCmd) -> Result<(), String> {
+    match state.geo.cmds.try_send(action) {
+        Err(TrySendError::Closed(_)) => Err("the GeoIP task has stopped".into()),
+        // Full only while the table builds, which drops the commands sent meanwhile.
+        Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+    }
 }
 
 /// The offline book, configuration and changes pages for the node's bundled
@@ -475,6 +501,9 @@ fn path_arg(path: &Path) -> String {
 /// The launcher's source repository, where the observability stack the
 /// Grafana tab's setup card describes lives (`docs/observability/`).
 const REPO_URL: &str = "https://github.com/ZcashFoundation/zebra-launcher";
+/// What the map's attribution links to: DB-IP, and its data's licence.
+const DB_IP_URL: &str = "https://db-ip.com";
+const CC_BY_URL: &str = "https://creativecommons.org/licenses/by/4.0/";
 
 /// Opens one of a fixed set of locations ([`OpenTarget`]) with the system's
 /// default handler. A `target` outside the set is refused by Tauri before
@@ -508,6 +537,8 @@ pub fn open_path<R: Runtime>(
         }
         OpenTarget::ReleasesPage => opener.open_url(RELEASES_URL, None::<&str>),
         OpenTarget::Repo => opener.open_url(REPO_URL, None::<&str>),
+        OpenTarget::DbIp => opener.open_url(DB_IP_URL, None::<&str>),
+        OpenTarget::CcBy => opener.open_url(CC_BY_URL, None::<&str>),
         // Validated as a loopback http URL when it was saved (`is_loopback_http_url`).
         OpenTarget::Grafana => match state.settings.current().grafana_url {
             Some(url) => opener.open_url(url, None::<&str>),

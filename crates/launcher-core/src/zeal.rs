@@ -9,7 +9,6 @@ use std::{
 
 use launcher_types::{
     MachineResources, NodeId, Settings,
-    peers::PEERS_EVERY,
     status::{Mode, StatusDoc},
 };
 use tokio::sync::{mpsc, watch};
@@ -23,12 +22,15 @@ use crate::{
     },
     firstrun::SizeCache,
     follow::FollowConfig,
+    geo::GeoHandle,
     herd::{HerdConfig, HerdHandle},
     http,
     logging::{self, RoutedNote},
     nodes::NodeSpec,
+    origins::OriginsHandle,
+    p2p::{self, CrawlView, P2pCounters},
     paths::Paths,
-    peers::{self, PeerWatchHandle},
+    peers::PeerWatchHandle,
     policy::RevivePolicy,
     recorder::{self, RecorderConfig, RecorderHandle, Sources},
     registry::{self, Customize, ProgramResolver, RegistryConfig, RegistryHandle},
@@ -61,6 +63,12 @@ pub struct Zeal {
     pub settings: SettingsHandle,
     pub machine: watch::Receiver<Option<MachineResources>>,
     pub peers: PeerWatchHandle,
+    /// GeoIP: the table PeerWatch places peers with, and its download, which runs only when asked.
+    pub geo: GeoHandle,
+    /// The crawl's cells and counts, `None` while Network crawling is off.
+    pub crawl: watch::Receiver<Arc<CrawlView>>,
+    /// The blocks first heard while Network crawling is on.
+    pub origins: OriginsHandle,
     pub recorder: RecorderHandle,
     pub herd: HerdHandle,
     /// The status document, which the Alerts task builds every 10 s.
@@ -209,14 +217,20 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     // PeerWatch, the herds, the Alerts task and the Notifier count their restarts after a panic
     // here.
     let restarts = Arc::<AtomicU64>::default();
-    // Each Running node's peers, asked once a minute through its own RPC.
-    let peers = peers::spawn(&registry, PEERS_EVERY, restarts.clone());
+    // Zeal's P2P bytes from its start: made here, so turning crawling off and on keeps them.
+    let counters = Arc::new(P2pCounters::default());
+    // GeoIP, idle until the map asks for its download; each Running node's peers, asked once a
+    // minute through its own RPC and placed with GeoIP's table; and while Network crawling is
+    // on, the crawler, and Origins, which confirms its first sightings.
+    let watch = settings.watch();
+    let p2p = p2p::start(&paths, watch, &registry, counters.clone(), restarts.clone());
+    let (geo, peers, (crawl, origins)) = p2p;
     // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
-    // peer counts from PeerWatch.
+    // peer counts from PeerWatch and Zeal's P2P bytes.
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone(), peers.samples.clone()),
+        Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
     )
     .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
@@ -261,6 +275,9 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         settings,
         machine,
         peers,
+        geo,
+        crawl,
+        origins,
         recorder,
         herd,
         status,

@@ -31,12 +31,12 @@ use reqwest_tls::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::AsyncWriteExt,
     sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 
 use crate::{
+    fetch::{self, FetchError},
     fsutil,
     impls::{self, NoVersion},
     paths::Paths,
@@ -263,6 +263,16 @@ impl From<verify::VerifyError> for ReleaseError {
 impl From<io::Error> for ReleaseError {
     fn from(err: io::Error) -> Self {
         ReleaseError::Failed(format!("on this computer: {err}"))
+    }
+}
+
+impl From<FetchError> for ReleaseError {
+    fn from(err: FetchError) -> Self {
+        match err {
+            FetchError::Http(err) => failed(err),
+            FetchError::Io(err) => err.into(),
+            other => ReleaseError::Failed(format!("the archive is {other}")),
+        }
     }
 }
 
@@ -535,16 +545,7 @@ impl ReleasesHandle {
 /// Starts the releases task: it removes the downloads an earlier run left unfinished, then
 /// fetches the lists.
 pub fn spawn(config: ReleasesConfig) -> ReleasesHandle {
-    // reqwest's rustls comes without a provider: ring, as Tauri's updater installs it. Only
-    // the first install in the process takes.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = Client::builder()
-        .user_agent("zeal")
-        // Production endpoints are HTTPS, so no redirect may leave it.
-        .https_only(config.api.starts_with("https:"))
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|err| format!("HTTPS is not available: {err}"));
+    let client = fetch::client(config.api.starts_with("https:"));
     let (cmd, cmds) = mpsc::channel(16);
     let (info, watch) = watch::channel(Arc::new(Vec::new()));
     let (in_use, in_use_rx) = watch::channel(None);
@@ -819,7 +820,19 @@ impl Task {
                 }
             };
             let expected = verify::sum_of(&sums, asset)?;
-            let archive_sha256 = self.save(key, get(asset).await?, &archive).await?;
+            let publish = |done, total| {
+                self.info.send_modify(|releases| {
+                    let releases = Arc::make_mut(releases).iter_mut();
+                    for release in releases.filter(|r| (r.kind, &r.tag) == (key.0, &key.1)) {
+                        release.state = ReleaseState::Downloading { done, total };
+                    }
+                });
+            };
+            let max = self.config.max_download;
+            // The whole download's limit bounds a stall too.
+            let limits = (self.config.download_timeout, PROGRESS_EVERY);
+            let archive_sha256 =
+                fetch::save(get(asset).await?, &archive, max, limits, publish).await?;
             if archive_sha256 != expected {
                 let why = format!("{asset} does not match its signed checksum");
                 return Err(ReleaseError::Rejected(why));
@@ -878,43 +891,6 @@ impl Task {
             let _ = fs::remove_dir_all(&temp);
         })?;
         Ok(verified)
-    }
-
-    /// Streams `response`, `key`'s archive, to `file`, at most `max_download` bytes, publishing
-    /// the progress, and returns its sha256.
-    async fn save(
-        &self,
-        key: &Key,
-        mut response: Response,
-        file: &Path,
-    ) -> Result<String, ReleaseError> {
-        let max = self.config.max_download;
-        let over = || ReleaseError::Failed(format!("the archive is over {} MiB", max >> 20));
-        let total = response.content_length();
-        if total.is_some_and(|total| total > max) {
-            return Err(over());
-        }
-        let mut out = tokio::fs::File::create(file).await?;
-        let (mut hasher, mut done, mut told) = (Sha256::new(), 0u64, Instant::now());
-        while let Some(chunk) = response.chunk().await.map_err(failed)? {
-            done = done.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-            if done > max {
-                return Err(over());
-            }
-            hasher.update(&chunk);
-            out.write_all(&chunk).await?;
-            if told.elapsed() >= PROGRESS_EVERY {
-                told = Instant::now();
-                self.info.send_modify(|releases| {
-                    let releases = Arc::make_mut(releases).iter_mut();
-                    for release in releases.filter(|r| (r.kind, &r.tag) == (key.0, &key.1)) {
-                        release.state = ReleaseState::Downloading { done, total };
-                    }
-                });
-            }
-        }
-        out.flush().await?;
-        Ok(format!("{:x}", hasher.finalize()))
     }
 
     fn client(&self) -> Result<&Client, ReleaseError> {

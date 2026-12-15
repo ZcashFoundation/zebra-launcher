@@ -2,8 +2,9 @@
 //! (8 peers, 3 inbound): one poll per interval, `get_node_peers` answered without asking the
 //! node, and a stopped node with no list. Five nodes whose peers files (`FAKE_ZEBRAD_PEERS`)
 //! script their peers: zebrad with `getnodeaddresses`, zebrad refusing `verbose`, zebrad
-//! ignoring it, zebrad without the method, and Zakura; their churn reaches the Recorder and
-//! their sets the reports. And address books at the 4 MiB cap.
+//! ignoring it, zebrad without the method, and Zakura; their churn reaches the Recorder, their
+//! sets the reports and, once a GeoIP table comes, the map, and their lists the own nodes that
+//! PeerWatch publishes. And address books at the 4 MiB cap.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,8 +16,11 @@ use std::{
 };
 
 use launcher_core::{
+    geo::{GeoTable, GeoView, Limits, table::build},
     monitor::Cadence,
+    net::PeerAddr,
     nodes::{NodeLayout, NodeSpec},
+    p2p::OwnNet,
     paths::Paths,
     peers::{self, PeerWatchHandle, Samples},
     recorder::{self, Latest, RecorderConfig, RecorderHandle, Sources, store::SeriesFiles},
@@ -27,6 +31,7 @@ use launcher_core::{
 };
 use launcher_types::{
     Network, NodeId, NodeKind, NodePort, NodeProgram, Phase, RpcProblemKind,
+    map::{GeoState, Seen},
     peers::{
         BookState, NodePeers, PeerGauges, PeerSetKind, PeersQuery, PeersReport, SetSource, project,
     },
@@ -51,6 +56,8 @@ struct Fixture {
     registry: RegistryHandle,
     nodes: Vec<NodeHandle>,
     peers: PeerWatchHandle,
+    /// PeerWatch's GeoIP view, with no table at first.
+    geo: watch::Sender<GeoView>,
 }
 
 impl Fixture {
@@ -79,7 +86,12 @@ impl Fixture {
             ..RecorderConfig::new(self.paths.clone())
         };
         let machine = watch::channel(None).1;
-        let sources = Sources::of(&self.registry, machine, self.peers.samples.clone());
+        let sources = Sources::of(
+            &self.registry,
+            machine,
+            self.peers.samples.clone(),
+            Arc::default(),
+        );
         recorder::spawn(config, recorder::channel(), sources).expect("the Recorder's thread")
     }
 
@@ -88,6 +100,7 @@ impl Fixture {
         let query = PeersQuery {
             network: Network::Mainnet,
             set,
+            map: false,
         };
         let settled =
             |node: &NodePeers| node.source != SetSource::Waiting || node.problem.is_some();
@@ -198,7 +211,11 @@ async fn running(nodes: &[(&str, NodeKind, Option<Value>)]) -> Fixture {
     config.monitor_cadence = Cadence::uniform(fast);
     (config.metrics_interval, config.resource_interval) = (fast, fast);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
-    let peers = peers::spawn(&registry, EVERY, Arc::default());
+    let (geo, view) = watch::channel(GeoView {
+        state: GeoState::Absent,
+        table: None,
+    });
+    let peers = peers::spawn(&registry, EVERY, view, Arc::default());
     let fx = Fixture {
         nodes: registry.nodes().to_vec(),
         dir,
@@ -206,6 +223,7 @@ async fn running(nodes: &[(&str, NodeKind, Option<Value>)]) -> Fixture {
         settings,
         registry,
         peers,
+        geo,
     };
     for i in 0..fx.nodes.len() {
         fx.start(i).await;
@@ -395,6 +413,28 @@ fn book_ips<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Vec<IpAddr> {
     entries.into_iter().map(ip).collect()
 }
 
+/// A GeoIP table that places 192.0.2.0/24 in Germany, and its file.
+fn geoip() -> (tempfile::NamedTempFile, Arc<GeoTable>) {
+    let csv = "192.0.2.0,192.0.2.255,EU,DE,Berlin,Berlin,52.52,13.4\n\
+               2001:db8::,2001:db8::ffff,EU,DE,Berlin,Berlin,52.52,13.4\n";
+    let mut file = tempfile::NamedTempFile::new().expect("a temporary file");
+    let limits = Limits {
+        rows: 10,
+        bytes: 1 << 10,
+        countries: 1,
+    };
+    build(
+        csv.as_bytes(),
+        file.as_file_mut(),
+        "2026-12",
+        &limits,
+        |_| true,
+    )
+    .expect("a CSV");
+    let table = GeoTable::open(file.path(), |_| true).expect("the table just built");
+    (file, Arc::new(table))
+}
+
 /// A report's masks over `sets`, node `i`'s IPs as bit `i`.
 fn masks(sets: &[Vec<IpAddr>]) -> Vec<(u8, u32)> {
     let mut of: BTreeMap<IpAddr, u8> = BTreeMap::new();
@@ -505,6 +545,73 @@ async fn five_nodes_churn_compare_and_list_their_books_as_their_rpc_allows() {
     sets.extend(OTHERS.map(connected_ips));
     let report = fx.report(PeerSetKind::Connected).await;
     assert_eq!(report.masks, masks(&sets));
+
+    // The own nodes: every IP of the lists, the Zebra peers they dialled, and the fake's
+    // protocol version. An IP several nodes list comes once from each.
+    let mut own = fx.peers.own.clone();
+    let versioned = |own: &Arc<OwnNet>| own.version.is_some();
+    let own = within(own.wait_for(versioned))
+        .await
+        .expect("PeerWatch runs")
+        .clone();
+    let mainnet = &own;
+    let ips: BTreeSet<IpAddr> = sets.iter().flatten().copied().collect();
+    let connected: BTreeSet<IpAddr> = mainnet.connected.iter().copied().collect();
+    assert_eq!(
+        (connected, mainnet.connected.len()),
+        (ips, sets.iter().flatten().count())
+    );
+    let dialled: BTreeSet<_> = [&RUN_1[2], &OTHERS[0], &OTHERS[1], &OTHERS[2], &OTHERS[3]]
+        .into_iter()
+        .flat_map(|list| list.iter().filter(|(_, inbound)| !inbound))
+        .map(|&(host, _)| {
+            (
+                PeerAddr::new([192, 0, 2, host].into(), 8233).expect("usable"),
+                0,
+            )
+        })
+        .collect();
+    let outbound: BTreeSet<_> = mainnet.outbound.iter().copied().collect();
+    assert_eq!(outbound, dialled);
+    assert_eq!(mainnet.version, Some(170_140));
+    assert!(!format!("{own:?}").contains("192.0."), "{own:?}");
+
+    // Once a GeoIP table comes, the map places every connected IP, seen now, under the
+    // report's masks.
+    let (_file, table) = geoip();
+    fx.geo.send_replace(GeoView {
+        state: GeoState::Ready { newer: false },
+        table: Some(table),
+    });
+    let query = PeersQuery {
+        network: Network::Mainnet,
+        set: PeerSetKind::Connected,
+        map: true,
+    };
+    let (masked, map) = within(async {
+        loop {
+            let report = fx.peers.report(query).await.expect("an answer within 5 s");
+            let map = report.map.expect("asked for");
+            if map.unplaced == 0 {
+                return (report.masks, map);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let mut by_mask: BTreeMap<u8, u32> = BTreeMap::new();
+    for count in &map.peers {
+        assert_eq!(
+            (count.seen, String::from(count.place.country)),
+            (Seen::Now, "DE".into())
+        );
+        *by_mask.entry(count.mask).or_default() += count.count;
+    }
+    let by_mask: Vec<(u8, u32)> = by_mask.into_iter().collect();
+    assert_eq!(
+        (project(&by_mask, u8::MAX), map.month.as_deref()),
+        (masked, Some("2026-12"))
+    );
 
     // The books: the full one, the gossiped sets of the refusing and the ignoring node, and
     // none of the node without the method and of Zakura.

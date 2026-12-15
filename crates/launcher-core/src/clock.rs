@@ -1,9 +1,9 @@
 //! The launcher's clock, formatted the way zebrad formats its log lines:
 //! RFC 3339 UTC with microseconds, `tracing-subscriber`'s default timer.
 //! The launcher's own lines in the log stream carry these timestamps, so
-//! they sort and read like zebrad's.
+//! they sort and read like zebrad's. And a thread's CPU clock.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `at` as `YYYY-MM-DDTHH:MM:SS.ffffffZ`. A time before the epoch formats
 /// as the epoch.
@@ -34,6 +34,36 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// The CPU time the calling thread has used.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn thread_cpu_time() -> Option<Duration> {
+    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID);
+    time.ok().map(Duration::from)
+}
+
+/// The CPU time the calling thread has used: its kernel plus user time.
+#[cfg(windows)]
+pub fn thread_cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    // Its creation, exit, kernel and user times, in 100 ns units.
+    let mut times = [FILETIME::default(); 4];
+    let [creation, exit, kernel, user] = times.each_mut().map(std::ptr::from_mut);
+    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread and needs no closing,
+    // and the four FILETIMEs are writable for the duration of the call.
+    let ok = unsafe { GetThreadTimes(GetCurrentThread(), creation, exit, kernel, user) };
+    let units = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    let [_, _, kernel, user] = times.map(units);
+    let ns = kernel.saturating_add(user).saturating_mul(100);
+    (ok != 0).then(|| Duration::from_nanos(ns))
+}
+
+/// The CPU time the calling thread has used: not read on other systems.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn thread_cpu_time() -> Option<Duration> {
+    None
 }
 
 #[cfg(test)]

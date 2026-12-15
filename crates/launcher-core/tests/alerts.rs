@@ -21,6 +21,7 @@ use std::{
 
 use launcher_core::{
     alerts::{self, AlertsConfig, Thresholds},
+    geo::GeoView,
     herd::{self, HerdConfig},
     monitor::Cadence,
     nodes::NodeSpec,
@@ -36,6 +37,7 @@ use launcher_types::{
     MachineResources, Network, NodeDraft, NodeId, NodeKind, NodePort, NodeProgram, Phase, PortRole,
     VolumeUsage,
     alerts::{Alert, AlertKind},
+    map::GeoState,
     peers::PEERS_EVERY,
     status::{Mode, StatusDoc},
 };
@@ -269,9 +271,15 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
         within(registry.add(draft)).await.expect("added");
     }
     let restarts = Arc::new(AtomicU64::new(0));
+    // No GeoIP table: PeerWatch places nothing.
+    let geo = GeoView {
+        state: GeoState::Absent,
+        table: None,
+    };
     let peers = peers::spawn(
         &registry,
         peers_every.unwrap_or(PEERS_EVERY),
+        watch::channel(geo).1,
         restarts.clone(),
     );
     let machine = machine.unwrap_or_else(|| watch::channel(None).1);
@@ -281,7 +289,12 @@ async fn start_opts(fakes: &[Fake], opts: Opts) -> Zeal {
             ..RecorderConfig::new(paths.clone())
         },
         (recorder_tx, recorder_rx),
-        recorder::Sources::of(&registry, machine.clone(), peers.samples.clone()),
+        recorder::Sources::of(
+            &registry,
+            machine.clone(),
+            peers.samples.clone(),
+            Arc::default(),
+        ),
     )
     .expect("the recorder");
     let herd = herd::spawn(

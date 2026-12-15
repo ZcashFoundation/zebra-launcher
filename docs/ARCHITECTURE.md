@@ -41,8 +41,8 @@ kept as the historical design record; where the two differ, this file describes 
 
 | Path | Role |
 | --- | --- |
-| `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors), and the stored history's rows and the chart series built from them (`history`: rates with gaps, by-height lines, at most 720 points). Builds natively and to wasm; no tokio, no Tauri. |
-| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, the alerts and the status document (`alerts`), the status server (`http`), paths, end-of-support and install kind; the startup sequence that starts them (`zeal`) and the layer that copies the launcher's events into the nodes' logs (`logging`). |
+| `crates/launcher-types` | serde types shared by backend and UI (`Status`, `LogLine`, `Settings`, `NodeStats`, `NodeProgram`, `ZebradChannel`, `NodeDocs`, errors), and the stored history's rows and the chart series built from them (`history`: rates with gaps, by-height lines, at most 720 points), and the world map's payloads, which hold 1° cells and countries but never an IP, with the cell of a point and its Equal Earth position (`map`). Builds natively and to wasm; no tokio, no Tauri. |
+| `crates/launcher-core` | Logic that does not need Tauri: the node registry and node specs, per-channel sidecar resolution, supervisor actor, process control (unix/windows), log parsing and classifiers, log file, pidfile, restart policy, config, settings, RPC monitor, the ResourceHub and the machine sampler, the history recorder, GeoIP, the crawler and Origins (`geo`, `p2p`, `origins`), the alerts and the status document (`alerts`), the status server (`http`), paths, end-of-support and install kind; the startup sequence that starts them (`zeal`) and the layer that copies the launcher's events into the nodes' logs (`logging`). |
 | `crates/launcher-core/src/bin/fake-zebrad.rs` | Scripted stand-in for zebrad, used by tests and PR bundle builds. |
 | `crates/zeal-headless` | `zeal-headless`, Zeal without a window for a Linux server: its config file (`headless.toml`, applied to `launcher.json` at each start), `zeal::start` in headless mode, systemd's notify protocol (`sd_notify`) and the stop on SIGTERM ([HEADLESS.md](HEADLESS.md)). Linux only. |
 | `crates/launcher-herd` | Pure rules for the nodes Zeal runs together: the herd's agreement engine (placement, the fork search, the nodes' and the herd's states, their words, and zebrad's network upgrade heights for the block spacing). Native and wasm, no I/O; the UI's mock runs it too. |
@@ -63,7 +63,7 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Actor | Runs as | Owns (single writer of) | Publishes | Read by |
 | --- | --- | --- | --- | --- |
 | Registry, one | a task | the node list and each node's runtime | `watch<Arc<Vec<NodeHandle>>>`, `watch<Vec<NodeSummary>>` | commands, the bridge, the herd, the Recorder, the machine sampler, the Alerts task |
-| Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, the Notifier, commands |
+| Settings, one | a task | `launcher.json`: the settings and the node list | `watch<Settings>`, `watch<Vec<NodeSpec>>` | the registry, the updater, the Notifier, commands; the crawler and Origins (`crawl_network`) |
 | Supervisor, one per node | a task | the zebrad child, its run and phase, the 2,000-line log ring, the run's log counts | `watch<Status>`, `watch<Option<TreeProbe>>`, `broadcast<LogLine>`, `watch<LogCounts>` | the monitor, the metrics poller, the hub, the herd, the Recorder, the Alerts task, the bridge |
 | Log-file writer, one per node | the thread `zebrad-log-writer` | `zebrad.log` and its rotations, through a 64 KiB buffer: at most one write a second | — | — |
 | Spawner, one | the thread `zebrad-spawner` | every node's spawn; on Linux `PDEATHSIG` follows that thread, which lives as long as the registry | — | the supervisors |
@@ -72,13 +72,32 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | ResourceHub, one | a task; each read on `spawn_blocking` | a fold per node run, and Zeal's own | each node's `resources` and `ended`, Zeal's row (`HubHandle::zeal`); `RecMsg::RunClosed` and `RecMsg::Memory` to the Recorder | the Recorder, the Alerts task, the bridge's tick |
 | Machine sampler, one | a task; each read on `spawn_blocking` | the computer's and the data volumes' readings | `watch<Option<MachineResources>>` | the Recorder, the Alerts task, the bridge's tick |
 | Herd, one per network | a task, started again by the task beside it after a panic, which counts the restart for ZEAL ERROR | its agreement engine | `watch<HerdView>` | the bridge, `get_herd`, the Alerts task |
-| PeerWatch, one | a task, which starts its actor again after a panic and counts the restart for ZEAL ERROR | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts; while a book view asks, each node's address book ([PEERS.md](PEERS.md)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; lists and reports over its command channel | the Recorder and the Alerts task (each tick); `get_node_peers` and `get_peers` ask it |
+| PeerWatch, one | a task, which starts its actor again after a panic and counts the restart for ZEAL ERROR; a placing job at a time on `spawn_blocking` | each Running node's latest `getpeerinfo` list, polled once a minute, and its run's join and departure counts; while a book view asks, each node's address book; with a GeoIP table, a 2-byte place per entry of each ([PEERS.md](PEERS.md#the-map)) | `watch<Arc<BTreeMap<NodeId, PeerSample>>>`, counts only; `watch<Arc<OwnNet>>`, Mainnet's own nodes for the crawler, which print counts only; lists and reports over its command channel | the Recorder and the Alerts task (each tick); `get_node_peers` and `get_peers` ask it |
+| Geo, one | a task; the table's build on `spawn_blocking` | the GeoIP table in `geoip/` and its download, only when asked ([MAP.md](MAP.md#geoip)) | `watch<GeoView>`: the job's state and the table, whose lookups take `&self` | PeerWatch, the crawler; `geoip` sends it Fetch or Cancel |
+| Crawler, one | a task that follows the Network crawling setting and, while it is on, runs the crawl on the thread `zeal-p2p` (a current-thread runtime, whose one blocking thread `zeal-p2p-dns` resolves the seeders); each change of the setting ends that crawl, so off and on again, however quickly, starts a fresh one, and after a panic it waits for the setting to turn off ([MAP.md](MAP.md#network-crawling)) | in that thread's memory only: the crawl table, the probes and listener connections, the first sightings, and the limits and budgets, all dropped when crawling turns off | `watch<Arc<CrawlView>>`: cells and counts, no IP; each block's first sighting over `mpsc<Heard>` (32), with no IP; `Arc<P2pCounters>`, atomics that outlive the crawl | Origins (the sightings); `get_peers` (the view, on Mainnet's map); the Recorder (the counters' bytes, as Zeal's `ni` and `no`) |
+| Origins, one | a task; not started again after a panic | while crawling is on, Mainnet's blocks (≤ 1,000) with their counts, the `getblock` bucket and the blocks due to be asked again, cleared at each change of the setting: off, or off and on again ([MAP.md](MAP.md#block-origins)) | `watch<Arc<OriginsView>>`: places, countries, tags and counts, no IP; `OriginsView::origins` answers from it with no round trip | `get_origins` |
 | Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl`; the perf records' files ([PERF.md](PERF.md#storage)) | `watch<Arc<Latest>>`; series, peer-history and perf-record answers | `get_series`, `get_peer_history`, the Alerts task |
 | Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); the perf probe sets and records ([PERF.md](PERF.md#records)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook; each network's `watch<PerfPlan>`; each perf record to the Recorder | the app's state (`AppState::status`), the Notifier, the status server |
 | Notifier, one | a task, which starts its actor again from `outbox.json` after a panic and counts the restart for ZEAL ERROR; each write on `spawn_blocking` | `outbox.json`, the webhook's POSTs, the heartbeat's GETs and the digest ([ALERTS.md](ALERTS.md#webhook)) | `watch<NotifierHealth>` | the Alerts task |
 | Status server, one when on | an accept task that gives each connection one of 16 slots and closes one past them, a task per connection, and a task that turns each status document into JSON once ([ALERTS.md](ALERTS.md#status-server)) | its listener | `GET /status` and `/healthz` | HTTP clients |
 | Updater, one | a task, with a child task per job | the update checks, downloads and installs | `watch<UpdateInfo>` | the bridge |
 | Bridge (`src-tauri/src/bridge.rs`) | a status forwarder per node, one tick task, a herd throttle per network, the shown node's log pump | nothing: it follows `Visibility` (`set_ui_visible`, Zeal's own hides and shows) and the registry's one log subscription | the events `nodes`, `status`, `tick` and `herd`; the log channel | the UI |
+
+The map's actors ([MAP.md](MAP.md)) start from `p2p::start`, the one function a headless
+startup can call alike, in this order: Geo; PeerWatch, which places peers with Geo's table; then
+the crawler, which reads both, and Origins, which hears the crawler's sightings. The counters are
+made once, before them, so turning crawling off and on keeps Zeal's P2P bytes.
+
+```text
+settings.watch() ─crawl_network─▶ watch<bool> ─┬─▶ crawler supervisor ─start/stop─▶ thread "zeal-p2p"
+                                               └─▶ Origins (cleared when it turns off)
+registry ─┬─▶ PeerWatch ─watch<Arc<OwnNet>> (counts-only Debug)─▶ crawler
+          └─▶ Origins: getblock on an own node at the tip ─watch<Arc<OriginsView>>─▶ get_origins
+Geo ─watch<GeoView> (state, table)─▶ PeerWatch, crawler;  geoip ─GeoCmd─▶ Geo
+crawler ─watch<Arc<CrawlView>> (cells and counts, no IP)─▶ get_peers (Mainnet's map.crawl)
+crawler ─mpsc<Heard>(32)─▶ Origins;  Arc<P2pCounters> ─▶ the Recorder (Zeal's ni/no), CrawlView
+get_peers{map: true} ─▶ PeerWatch's report with its map layer, plus the crawl
+```
 
 What this costs Zeal, measured: [Footprint](#footprint).
 
@@ -388,7 +407,10 @@ PeerWatch, which asks the node nothing), `choose_data_dir`, `delete_node_data`, 
 streams. `list_nodes`, `add_node` (a `NodeDraft`),
 `update_node` (a `NodeUpdate`) and `remove_node` manage the list. `get_peers {query}` compares
 the connected peers of a network's Running nodes, asking no node, or their address books
-([PEERS.md](PEERS.md#comparing-nodes)).
+([PEERS.md](PEERS.md#comparing-nodes)); with `map`, Mainnet's map also carries the crawl while
+Network crawling is on. `get_origins {network, since}` answers from Origins' view: the blocks
+added after `since`, an earlier answer's `at`, and their counts ([MAP.md](MAP.md#block-origins)).
+`geoip {action}` sends the GeoIP task `fetch` or `cancel` ([MAP.md](MAP.md#geoip)).
 `get_peer_history {network, range_secs, since}` returns their address books and churn from the
 stored history, in at most 60 columns of the answer's `width` (`PeerHistory`; see "Peer
 history" in [The Recorder thread](RESOURCES.md#the-recorder-thread)).
@@ -1187,7 +1209,17 @@ draws each pattern's bar as a share of the largest row's, and for connected peer
 Zakura node's v2 count (`PeerGauges::v2`). `diversity.rs` lists a node only
 when it has a set in the view (a gossiped one under All only, marked "gossiped set"), says
 what Zeal left out of its list (`dropped N`, "listed more than Zeal keeps"), labels groups by
-prefix, or by rank without one, and shows an agent's first 64 characters.
+prefix, or by rank without one, and shows an agent's first 64 characters. `map.rs`, the first
+card, asks for every report with `map` and draws its counts and the crawl's reachable nodes
+([MAP.md](MAP.md)): their cells gathered with the chips' mask as `project` narrows
+one, one `<path>` of arcs per layer over the land path, the dot nearest the pointer within
+10 px found in Rust, and the GeoIP job's state with its button, which sends `geoip`; while the
+job downloads or builds, the page asks for the report every 5 s. While Block origins is on it
+asks `get_origins` every 10 s with `since`, keeps at most 1,000 blocks, draws those of the
+page's range as a hatched layer, and keys the newest block's pulse and ring by its time (a
+`<For>`), so a new block gets new elements and the CSS animation runs once; under reduced motion,
+or for a block first announced over a minute before by the wall clock, it draws the ring alone. `blocks.rs` lists the last 10 with the captions; a tag is a text child,
+never inner HTML.
 
 **Log analysis.** `ui/src/insights.rs` folds every log batch, in `seq` order, into a
 summary of the run: the sync stage from zebrad's `sync::progress` lines (syncing, near

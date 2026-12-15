@@ -19,6 +19,7 @@ pub mod alerts;
 mod health;
 pub mod herd;
 pub mod history;
+pub mod map;
 pub mod metrics;
 mod nodes;
 pub mod peers;
@@ -104,6 +105,10 @@ pub enum OpenTarget {
     /// zebrad's Prometheus metrics page, `http://<metrics_addr>/metrics`, in
     /// the browser. Fails while zebrad is not running.
     MetricsEndpoint,
+    /// DB-IP's site, which the map credits for its GeoIP, in the browser.
+    DbIp,
+    /// The CC BY 4.0 licence of DB-IP's data, in the browser.
+    CcBy,
 }
 
 /// Where a log line came from.
@@ -695,6 +700,10 @@ pub struct Settings {
     pub status_addr: Option<SocketAddr>,
     /// Perf measuring (docs/PERF.md).
     pub perf: PerfSettings,
+    /// Network crawling: Zeal connects to other Zcash nodes to find the
+    /// reachable ones and hear which announces each block first, and keeps
+    /// what it finds in memory only (docs/MAP.md). Off unless turned on.
+    pub crawl_network: bool,
 }
 
 /// Whether perf measures, and each network's baseline.
@@ -763,6 +772,7 @@ impl Default for Settings {
             alerts: alerts::AlertSettings::default(),
             status_addr: None,
             perf: PerfSettings::default(),
+            crawl_network: false,
         }
     }
 }
@@ -1541,6 +1551,8 @@ mod tests {
             (OpenTarget::Repo, "repo"),
             (OpenTarget::Grafana, "grafana"),
             (OpenTarget::MetricsEndpoint, "metrics_endpoint"),
+            (OpenTarget::DbIp, "db_ip"),
+            (OpenTarget::CcBy, "cc_by"),
         ] {
             assert_eq!(serde_json::to_value(target).unwrap(), name);
             let parsed: OpenTarget = serde_json::from_value(serde_json::json!(name)).unwrap();
@@ -1883,6 +1895,17 @@ mod tests {
             }
         );
         assert_eq!(settings.theme, Theme::System);
+        assert!(!settings.crawl_network, "Network crawling is opt-in");
+        let crawling = Settings {
+            crawl_network: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&crawling).expect("settings serialize");
+        assert!(json.contains(r#""crawl_network":true"#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<Settings>(&json).expect("round trip"),
+            crawling
+        );
         // A file of a single-node launcher still reads; its node's fields are not settings.
         let old: Settings = serde_json::from_str(
             r#"{"schema_version":2,"network":"testnet","data_dir":"/big","stop_grace_secs":90}"#,

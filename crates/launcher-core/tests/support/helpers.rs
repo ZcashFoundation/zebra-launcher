@@ -278,6 +278,16 @@ pub fn fast_supervisor_config(command: ZebradCommand) -> SupervisorConfig {
     config
 }
 
+/// The IPv4 and IPv6 literals in `text`: 4 numbers joined by dots, or hex digits with 2 colons
+/// or more.
+pub fn ip_literals(text: &str) -> Vec<&str> {
+    let v4 = text.split(|c: char| !(c.is_ascii_digit() || c == '.'));
+    let v4 = v4.filter(|run| run.split('.').filter(|part| !part.is_empty()).count() >= 4);
+    let v6 = text.split(|c: char| !(c.is_ascii_hexdigit() || c == ':'));
+    v4.chain(v6.filter(|run| run.matches(':').count() >= 2))
+        .collect()
+}
+
 /// The messages of `lines`.
 pub fn messages(lines: &[Arc<LogLine>]) -> Vec<String> {
     lines.iter().map(|l| l.message.clone()).collect()

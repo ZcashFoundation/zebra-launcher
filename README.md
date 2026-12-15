@@ -46,8 +46,11 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   and the launcher's log, the connected peers, and the node and chain details.
 - **Peers:** the peers of a network's Running nodes, up to eight, side by side: their
   connected peers or, from a zebrad with `getnodeaddresses`, their address books by state,
-  how much the nodes' sets overlap, and the history of each book and of its peers joining
-  and leaving ([PEERS.md](docs/PEERS.md)).
+  how much the nodes' sets overlap, the history of each book and of its peers joining
+  and leaving ([PEERS.md](docs/PEERS.md)), and a world map of their peers and books by place,
+  from a GeoIP table downloaded on request and read on this computer, with the reachable nodes
+  and where each new block was first announced, with its pool tag, while the opt-in Network
+  crawling is on ([MAP.md](docs/MAP.md)).
 - **Logs:** zebrad's output with level, target and text filters, match highlighting,
   and an analysis panel (sync stage, deduplicated warnings and errors, lines per
   minute, the startup timeline of the current run).
@@ -60,10 +63,11 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
 - **Headless:** `zeal-headless` runs the nodes a config file names on a Linux server, under
   systemd, with the status document over HTTP and alerts to a webhook
   ([HEADLESS.md](docs/HEADLESS.md), [ALERTS.md](docs/ALERTS.md)).
-- **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, light or
-  dark appearance, the chain data folder with its free space, the alerts' webhook,
-  heartbeat and digest and the status server, diagnostics for bug reports, and deleting
-  the node data.
+- **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, opt-in
+  Network crawling (off by default: every reachable Zcash node then sees this computer's IP;
+  [MAP.md](docs/MAP.md#network-crawling)), light or dark appearance, the chain data folder
+  with its free space, the alerts' webhook, heartbeat and digest and the status server,
+  diagnostics for bug reports, and deleting the node data.
 
 ## Documentation
 
