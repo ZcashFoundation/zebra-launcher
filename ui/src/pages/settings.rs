@@ -1544,6 +1544,18 @@ mod tests {
                 ..connected.clone()
             })
         );
+        // Each alert field on its own: the webhook URL and the status server typed here are
+        // sent, and the heartbeat URL and the digest set in another window stay.
+        let hook = Some("https://hooks.slack.com/services/T0/B0/x".to_owned());
+        let addr = Some("127.0.0.1:9901".parse().expect("an address"));
+        let mut typed = base.clone();
+        (typed.alerts.webhook_url, typed.status_addr) = (hook.clone(), addr);
+        let mut elsewhere = base.clone();
+        elsewhere.alerts.heartbeat_url = Some("https://hc-ping.com/0f".into());
+        elsewhere.alerts.digest = !base.alerts.digest;
+        let mut sent = elsewhere.clone();
+        (sent.alerts.webhook_url, sent.status_addr) = (hook, addr);
+        assert_eq!(settings_to_send(&base, &typed, &elsewhere), Some(sent));
     }
 
     #[test]
