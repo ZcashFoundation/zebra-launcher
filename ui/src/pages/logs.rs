@@ -6,10 +6,11 @@ use leptos::{html, prelude::*, task::spawn_local};
 
 use crate::{
     app::{AppState, Tab},
+    charts::tz_offset_min_at,
     clipboard::copy_to_clipboard,
     components::{log_insights::LogInsightsPanel, outcome_note::OutcomeNote, transient::Transient},
     format::named,
-    log_view::{LogBuffer, LogEntry, LogFilter, entries_text, split_matches, time_of_day},
+    log_view::{LogBuffer, LogEntry, LogFilter, entries_text, log_time, split_matches},
 };
 
 /// The list's empty state, before the node's first line.
@@ -114,7 +115,7 @@ fn entry_view(entry: LogEntry, text: RwSignal<String>) -> AnyView {
             let time = line
                 .timestamp
                 .as_deref()
-                .map(|ts| time_of_day(ts).to_owned());
+                .map(|ts| log_time(ts, tz_offset_min_at));
             let level = line.level.map(|level| {
                 view! { <span class=level_class(level)>{level.as_str()}</span> }
             });

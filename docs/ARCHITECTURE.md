@@ -1279,6 +1279,8 @@ the lines from before the run's spawn, which a replay brings, tell nothing of it
 run's start line among them counts as an earlier run). The Logs page shows these cards in a
 collapsible analysis panel, with the stage card and the activity chart; the dashboard
 shows the recent problems and This run; picking a problem filters the Logs page to it. The
+list's lines show their time in the browser's zone, as these cards do (`log_view::log_time`);
+the hover title keeps the line's UTC timestamp. The
 Logs tab and the node's sidebar item carry a count of the problems that came since the node's
 Logs page was last looked at (`NodeState::unseen_problems`): the growth of `problems_total` in
 the backend's `LogCounts`, which the ticks bring, since the counts taken when the page was
