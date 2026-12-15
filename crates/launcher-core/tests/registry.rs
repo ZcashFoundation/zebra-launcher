@@ -2693,6 +2693,56 @@ async fn a_zebrad_left_by_an_earlier_launcher_run_keeps_its_node_from_being_remo
     within(fx.registry.shutdown()).await;
 }
 
+/// Sweep 4 V1: a start refused because a zebrad from an earlier launcher
+/// run still holds the node leaves it stopped, and the list the tray reads
+/// had only the phase: it counted the node as stopped and offered Start all,
+/// which was refused again without a word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_node_list_shows_a_zebrad_left_by_an_earlier_launcher_run() {
+    let fx = fixture().await;
+    let node = fx.registry.first().expect("the first node");
+    let mut orphan = std::process::Command::new(fake_zebrad())
+        .args([
+            "-c",
+            &node.paths.zebrad_config().display().to_string(),
+            "start",
+        ])
+        .env("FAKE_ZEBRAD_MODE", "ok")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the orphan");
+    pidfile::write(&node.paths.pidfile(), orphan.id(), &fake_zebrad()).expect("pid file");
+
+    let refused = within(node.start(&done(), StartOptions::default()))
+        .await
+        .expect_err("the orphan is still running");
+    assert!(
+        refused
+            .to_string()
+            .contains(&format!("(pid {})", orphan.id())),
+        "{refused}"
+    );
+    let mut summaries = fx.registry.watch_summaries();
+    let stale = |stale: bool| {
+        let id = node.id.clone();
+        move |all: &Vec<registry::NodeSummary>| {
+            (all.iter()).any(|s| s.info.id == id && s.phase == Phase::Stopped && s.stale == stale)
+        }
+    };
+    within(summaries.wait_for(stale(true)))
+        .await
+        .expect("the registry runs");
+
+    // Once it is gone, the node is stopped and nothing more.
+    orphan.kill().expect("kill the orphan");
+    orphan.wait().expect("reap the orphan");
+    within(summaries.wait_for(stale(false)))
+        .await
+        .expect("the registry runs");
+    within(fx.registry.shutdown()).await;
+}
+
 /// Pids are reused: the pid an earlier launcher run recorded for one node
 /// can belong to the zebrad this launcher now runs for another node, from
 /// the same binary (nodes on one channel share it). That zebrad is no

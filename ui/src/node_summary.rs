@@ -83,6 +83,13 @@ pub fn summarize(
             }
             summary(Tone::Problem, why, "failed")
         }
+        // A start refused while a zebrad from an earlier launcher run still holds the node,
+        // as the verdict's rule 5: Start is refused again until that zebrad exits.
+        Phase::Stopped if status.stale.is_some() => summary(
+            Tone::Problem,
+            named("An earlier zebrad is still running", status.kind),
+            "blocked",
+        ),
         Phase::Stopped => {
             let text = match &status.last_exit {
                 Some(exit) => format!("Stopped {}", relative(exit.at, now)),
@@ -147,7 +154,7 @@ fn running(stats: Option<&NodeStats>, now: SystemTime, woke_at: Option<SystemTim
 mod tests {
     use std::time::Duration;
 
-    use launcher_types::{ExitClass, ExitInfo};
+    use launcher_types::{ExitClass, ExitInfo, NodeKind, StaleProcessInfo};
 
     use super::*;
 
@@ -307,5 +314,37 @@ mod tests {
                 (Tone::Busy, "Downloading v1.9.1", "downloading")
             );
         }
+    }
+
+    /// Sweep 4 V1: a start refused because a zebrad from an earlier launcher run still holds
+    /// the node leaves it stopped, with the status naming that zebrad. The sidebar, the
+    /// overview's card and the node's header read it as an idle "Stopped", where its
+    /// Dashboard's verdict (rule 5) says an earlier zebrad is still running.
+    #[test]
+    fn a_node_an_earlier_run_still_holds_is_a_problem() {
+        let held = Status {
+            stale: Some(StaleProcessInfo {
+                pid: 4242,
+                binary: "/opt/zebrad".into(),
+            }),
+            ..status(Phase::Stopped)
+        };
+        let summary = summarize(&held, None, NOW, None);
+        assert_eq!(
+            (summary.tone, summary.text.as_str(), summary.short.as_str()),
+            (
+                Tone::Problem,
+                "An earlier zebrad is still running",
+                "blocked"
+            )
+        );
+        let zakura = Status {
+            kind: NodeKind::Zakura,
+            ..held
+        };
+        assert_eq!(
+            summarize(&zakura, None, NOW, None).text,
+            "An earlier zakurad is still running"
+        );
     }
 }

@@ -101,6 +101,9 @@ instead of starting a second one: "A zebrad from an earlier launcher run is stil
 (pid …), so the launcher cannot start its own." Its **Stop it and start** button
 terminates that zebrad and starts a fresh one; or wait for it to exit by itself, or end
 it yourself: the banner goes away within a second of it exiting.
+Until then the node reads "An earlier zebrad is still running" on its overview card and
+"blocked" in the sidebar, with a red status dot there and in its header, and the tray
+counts it as blocked by an earlier run, not stopped: the tray's Start all leaves it.
 Removing the node is refused while that zebrad runs: the launcher checks the pid file
 again once the node is stopped, so the removal never leaves it running unseen.
 

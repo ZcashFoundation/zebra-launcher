@@ -232,6 +232,9 @@ pub struct NodeSummary {
     pub phase: Phase,
     /// A start downloads the node's release first ([`launcher_types::Status::downloading`]).
     pub downloading: bool,
+    /// A zebrad from an earlier launcher run still holds the node, so its starts are refused
+    /// until that zebrad exits ([`launcher_types::Status::stale`]).
+    pub stale: bool,
 }
 
 /// The phases of the nodes that run a bundled zebrad as one, for the updater,
@@ -1568,21 +1571,25 @@ impl Actor {
             spec_rx.clone(),
             config_writer.clone(),
         )?;
-        // Phase changes, and a start's download beginning or ending, reach the summaries
-        // through the actor. A run of a release that halts at its end of support retires the
-        // release.
+        // Phase changes, a start's download beginning or ending, and a zebrad from an
+        // earlier run showing or going reach the summaries through the actor. A run of a
+        // release that halts at its end of support retires the release.
         let mut status = supervisor.watch_status();
         let events = self.events_tx.clone();
         #[cfg(target_os = "linux")]
         let (releases, kind) = (self.config.releases.clone(), spec.kind);
         tokio::spawn(async move {
             let shown = |status: &launcher_types::Status| {
-                (status.phase.clone(), status.downloading.is_some())
+                (
+                    status.phase.clone(),
+                    status.downloading.is_some(),
+                    status.stale.is_some(),
+                )
             };
             let mut last = shown(&status.borrow_and_update());
             while status.changed().await.is_ok() {
-                let (phase, downloading) = shown(&status.borrow_and_update());
-                if phase != last.0 || downloading != last.1 {
+                let (phase, downloading, stale) = shown(&status.borrow_and_update());
+                if phase != last.0 || downloading != last.1 || stale != last.2 {
                     #[cfg(target_os = "linux")]
                     if let (Some(releases), Phase::Failed { class: EosHalt }) = (&releases, &phase)
                         && phase != last.0
@@ -1592,7 +1599,7 @@ impl Actor {
                             releases.retire(kind, &tag).await;
                         }
                     }
-                    last = (phase, downloading);
+                    last = (phase, downloading, stale);
                     if events.send(Event::Phase).await.is_err() {
                         return;
                     }
@@ -1678,6 +1685,7 @@ impl Actor {
                     info: runtime.handle.info(),
                     phase: status.phase,
                     downloading: status.downloading.is_some(),
+                    stale: status.stale.is_some(),
                 }
             })
             .collect();

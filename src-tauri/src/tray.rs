@@ -2,6 +2,8 @@
 //! nodes are doing. With one node they read as they always have ("Start
 //! zebrad", "Zeal: zebrad running"); with several, Start all and Stop all act
 //! on every node and the tooltip counts them ("Zeal: 2 running, 1 stopped").
+//! A node that a zebrad from an earlier Zeal run still holds is blocked: the
+//! tooltip counts it on its own, and Start all leaves it.
 //! Submenus per node come later.
 //!
 //! Platform notes: on Linux the icon goes through libayatana-appindicator,
@@ -66,7 +68,7 @@ fn build(app: &AppHandle) -> tauri::Result<(TrayIcon, Items)> {
     let quit = MenuItem::with_id(app, QUIT, "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &start, &stop, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip(tooltip(&[Phase::Stopped]))
+        .tooltip(tooltip(&[Phase::Stopped], 0))
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(on_menu_event);
@@ -80,12 +82,16 @@ fn build(app: &AppHandle) -> tauri::Result<(TrayIcon, Items)> {
 fn on_menu_event(app: &AppHandle, event: MenuEvent) {
     match event.id.as_ref() {
         SHOW => crate::show_main_window(app),
-        // Every node that is stopped or failed starts; the others are left.
+        // Every node that is stopped or failed starts, unless it is blocked
+        // ([`is_blocked`]): its start would be refused again. The others are
+        // left.
         START => {
             if let Some(state) = crate::try_state(app) {
                 for node in state.registry.nodes().iter() {
                     let status = node.supervisor.status();
-                    if shown_phase(&status.phase, status.downloading.is_some()).is_settled() {
+                    if shown_phase(&status.phase, status.downloading.is_some()).is_settled()
+                        && status.stale.is_none()
+                    {
                         tauri::async_runtime::spawn(crate::start_in_background(
                             app.clone(),
                             state.clone(),
@@ -120,17 +126,21 @@ async fn follow_nodes(
     mut settings: watch::Receiver<launcher_types::Settings>,
 ) {
     loop {
-        let phases: Vec<Phase> = summaries
-            .borrow_and_update()
-            .iter()
-            .map(|summary| shown_phase(&summary.phase, summary.downloading))
-            .collect();
+        // The phases of the nodes Start and Stop act on, and how many others are blocked.
+        let (mut phases, mut blocked) = (Vec::new(), 0);
+        for summary in summaries.borrow_and_update().iter() {
+            if is_blocked(&summary.phase, summary.downloading, summary.stale) {
+                blocked += 1;
+            } else {
+                phases.push(shown_phase(&summary.phase, summary.downloading));
+            }
+        }
         let may_start = start_allowed(&settings.borrow_and_update()).is_ok();
-        if let Err(err) = tray.set_tooltip(Some(tooltip(&phases))) {
+        if let Err(err) = tray.set_tooltip(Some(tooltip(&phases, blocked))) {
             tracing::debug!(%err, "could not update the tray tooltip");
         }
         let (start, stop) = menu_state(&phases, may_start);
-        let (start_text, stop_text) = menu_text(phases.len());
+        let (start_text, stop_text) = menu_text(phases.len() + blocked);
         let _ = items.start.set_enabled(start);
         let _ = items.stop.set_enabled(stop);
         let _ = items.start.set_text(start_text);
@@ -156,14 +166,30 @@ pub fn shown_phase(phase: &Phase, downloading: bool) -> Phase {
     }
 }
 
-/// The tooltip for the nodes' `phases`: one node's phase in words, as it
-/// always read, or how many nodes run (or will, [`Phase::is_active`]) and
-/// how many do not.
-pub fn tooltip(phases: &[Phase]) -> String {
-    let [phase] = phases else {
-        let running = phases.iter().filter(|phase| phase.is_active()).count();
-        let stopped = phases.len() - running;
-        return format!("Zeal: {running} running, {stopped} stopped");
+/// Whether a node is blocked: settled ([`shown_phase`]) while a zebrad from
+/// an earlier launcher run still holds it ([`NodeSummary::stale`]), so its
+/// starts are refused until that zebrad exits. Start all leaves it.
+pub fn is_blocked(phase: &Phase, downloading: bool, stale: bool) -> bool {
+    stale && shown_phase(phase, downloading).is_settled()
+}
+
+/// The tooltip for the nodes' `phases` and `blocked` more nodes
+/// ([`is_blocked`]): one node's state in words, as it always read, or how
+/// many nodes run (or will, [`Phase::is_active`]), how many do not, and how
+/// many are blocked.
+pub fn tooltip(phases: &[Phase], blocked: usize) -> String {
+    let phase = match (phases, blocked) {
+        ([], 1) => return "Zeal: an earlier zebrad is still running".to_owned(),
+        ([phase], 0) => phase,
+        _ => {
+            let running = phases.iter().filter(|phase| phase.is_active()).count();
+            let stopped = phases.len() - running;
+            let mut text = format!("Zeal: {running} running, {stopped} stopped");
+            if blocked > 0 {
+                text.push_str(&format!(", {blocked} blocked by an earlier run"));
+            }
+            return text;
+        }
     };
     let what = match phase {
         Phase::Stopped => "zebrad stopped",
@@ -176,9 +202,10 @@ pub fn tooltip(phases: &[Phase]) -> String {
     format!("Zeal: {what}")
 }
 
-/// Whether Start and Stop are enabled for the nodes' `phases`: Start while a
-/// node is settled, and only when `may_start` ([`start_allowed`]); Stop
-/// while one is active. With one node, neither while it is stopping.
+/// Whether Start and Stop are enabled for the `phases` of the nodes they act
+/// on, which leave out the blocked ones ([`is_blocked`]): Start while a node
+/// is settled, and only when `may_start` ([`start_allowed`]); Stop while one
+/// is active. With one node, neither while it is stopping or blocked.
 pub fn menu_state(phases: &[Phase], may_start: bool) -> (bool, bool) {
     (
         may_start && phases.iter().any(Phase::is_settled),
@@ -215,7 +242,7 @@ mod tests {
         assert_eq!(menu_state(&[Phase::Running], true), (false, true));
         assert_eq!(menu_state(&[Phase::Starting], true), (false, true));
         assert_eq!(menu_state(&[Phase::Stopping], true), (false, false));
-        assert_eq!(tooltip(&[Phase::Running]), "Zeal: zebrad running");
+        assert_eq!(tooltip(&[Phase::Running], 0), "Zeal: zebrad running");
         assert_eq!(menu_text(1), ("Start zebrad", "Stop zebrad"));
     }
 
@@ -226,9 +253,9 @@ mod tests {
             crashes: 1,
         };
         let phases = [Phase::Running, backoff, Phase::Stopped];
-        assert_eq!(tooltip(&phases), "Zeal: 2 running, 1 stopped");
+        assert_eq!(tooltip(&phases, 0), "Zeal: 2 running, 1 stopped");
         assert_eq!(
-            tooltip(&[Phase::Stopped, Phase::Stopped]),
+            tooltip(&[Phase::Stopped, Phase::Stopped], 0),
             "Zeal: 0 running, 2 stopped"
         );
         // Start all while one is stopped, Stop all while one runs.
@@ -255,10 +282,41 @@ mod tests {
                 menu_state(std::slice::from_ref(&shown), true),
                 (false, true)
             );
-            assert_eq!(tooltip(&[shown]), "Zeal: zebrad starting");
+            assert_eq!(tooltip(&[shown], 0), "Zeal: zebrad starting");
             assert_eq!(shown_phase(&phase, false), phase);
         }
         // A restart downloads before it stops its node, which still runs.
         assert_eq!(shown_phase(&Phase::Running, true), Phase::Running);
+    }
+
+    /// Sweep 4 V1: a start refused because a zebrad from an earlier launcher
+    /// run still holds the node leaves it stopped. The tray counted it as
+    /// stopped and kept Start all on, whose start of it was refused again,
+    /// with nothing but a log line to say so.
+    #[test]
+    fn a_node_an_earlier_zebrad_holds_is_blocked_not_stopped() {
+        let failed = Phase::Failed {
+            class: ExitClass::DbLocked,
+        };
+        for phase in [Phase::Stopped, failed] {
+            assert!(is_blocked(&phase, false, true), "{phase:?}");
+            assert!(!is_blocked(&phase, false, false), "{phase:?}");
+            // A start that downloads its release is under way: Stop ends it.
+            assert!(!is_blocked(&phase, true, true), "{phase:?}");
+        }
+        assert!(!is_blocked(&Phase::Running, false, true));
+        // One node: the tooltip says why, and Start is off.
+        assert_eq!(tooltip(&[], 1), "Zeal: an earlier zebrad is still running");
+        assert_eq!(menu_state(&[], true), (false, false));
+        // Several: the blocked ones are counted on their own, and Start all
+        // is on only for another node it can start.
+        assert_eq!(
+            tooltip(&[Phase::Running, Phase::Stopped], 2),
+            "Zeal: 1 running, 1 stopped, 2 blocked by an earlier run"
+        );
+        assert_eq!(
+            tooltip(&[Phase::Running], 1),
+            "Zeal: 1 running, 0 stopped, 1 blocked by an earlier run"
+        );
     }
 }

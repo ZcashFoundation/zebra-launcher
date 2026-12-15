@@ -852,8 +852,12 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
 - The tray is built in `setup` (`src-tauri/src/tray.rs`) and follows the registry's
   summaries: Start (all) starts every node that is stopped or failed, Stop (all) stops
   every node that runs; a node whose start downloads its release counts as starting
-  (`tray::shown_phase`), so Stop ends that start and Start leaves it. With one node the
-  items and the tooltip read as they always did.
+  (`tray::shown_phase`), so Stop ends that start and Start leaves it. A node whose start was
+  refused because a zebrad from an earlier run still holds it (`NodeSummary::stale`) is
+  blocked (`tray::is_blocked`): Start leaves it, and the tooltip counts it on its own
+  ("Zeal: 1 running, 0 stopped, 2 blocked by an earlier run"), or reads "Zeal: an earlier
+  zebrad is still running" when it is the only node. Otherwise, with one node the items and
+  the tooltip read as they always did.
   Submenus per node come later. On Linux it is
   libayatana-appindicator: menu only, no click events, no tooltip. If the library is
   missing (it panics; `launcher_core::panics::catch_expected` catches it, and the panic

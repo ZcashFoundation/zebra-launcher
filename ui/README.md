@@ -57,9 +57,11 @@ hidden.
   the verdict reads "Waiting for zebrad's RPC · cannot read the RPC cookie", then "RPC not
   answering" after a minute;
 - open `http://localhost:1420/?stale` to simulate a zebrad left behind by an earlier launcher run:
-  the stale-process banner shows, the strip's Start fails with a "Last error", and "Stop it and
-  start" clears both: the strip shows a Start, Stop or Restart failure only until the node's
-  next run, however that run was started;
+  the stale-process banner shows, the overview's card reads "An earlier zebrad is still
+  running", the sidebar reads "blocked" (the full text is in its tooltip), and the card,
+  sidebar and node header show a red status dot; the strip's Start fails with a "Last error",
+  and "Stop it and start" clears them all: the strip shows a Start, Stop or Restart failure
+  only until the node's next run, however that run was started;
 - open `http://localhost:1420/?firstrun` for the first-run wizard: zebrad stays stopped until
   Finish, the default data folder has 212.4 GB free (so the low-space warning shows), "Choose
   another folder…" always picks `/mnt/storage/zebra` (1,834.5 GB free), and alpha.4 leftovers
