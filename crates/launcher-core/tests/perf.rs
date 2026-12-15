@@ -1,8 +1,8 @@
 //! The perf prober (docs/PERF.md) on tokio's paused clock against a scripted node: one grid for
-//! every prober, one probe in flight, `getblock` beside the probes, and the "timed" rule. Then
-//! the monitor's wiring against fake-zebrad: nothing changes while the plan measures nothing,
-//! and a probed node's tip is asked once per block. And the probe set's hysteresis, and a
-//! sighting that finds the Alerts task's queue full.
+//! every prober, one probe in flight, `getblock` beside the probes, the "timed" rule, and a wake
+//! at least every 10 s. Then the monitor's wiring against fake-zebrad: nothing changes while the
+//! plan measures nothing, and a probed node's tip is asked once per block. And the probe set's
+//! hysteresis, and a sighting that finds the Alerts task's queue full.
 
 use std::{
     cell::Cell,
@@ -406,6 +406,29 @@ async fn a_node_without_the_method_is_probed_no_more() {
     assert_eq!(seen.len(), 2);
     assert_eq!(sends(&mut sent).len(), 3);
     assert!(probe.borrow().unsupported);
+}
+
+/// While a node shows one block, its `ProbeTip` still wakes the monitor at least every 10 s:
+/// each wake refreshes the statistics, which would go stale between Mainnet's 75 s blocks.
+#[tokio::test(start_paused = true)]
+async fn one_block_for_25_s_still_wakes_the_monitor_every_10_s() {
+    let epoch = Instant::now();
+    let (script, _sent) = Script::new(epoch, |_| quick(7), Duration::from_millis(1));
+    let (tx, _rx) = mpsc::channel(SIGHTINGS);
+    let (_prober, mut probe) = prober(&script, "a", &tx);
+    let end = epoch + Duration::from_secs(25);
+    let mut wakes = Vec::new();
+    while let Ok(Ok(())) = tokio::time::timeout_at(end, probe.changed()).await {
+        wakes.push(Instant::now());
+    }
+    let gaps: Vec<_> = (wakes.windows(2).map(|pair| pair[1] - pair[0]))
+        .chain(wakes.last().map(|&last| end - last))
+        .collect();
+    assert!(
+        wakes.len() >= 4,
+        "the block, its getblock, then 2 more: {gaps:?}"
+    );
+    assert!(gaps.iter().all(|&gap| gap <= perf::WAKE_EVERY), "{gaps:?}");
 }
 
 /// What `fake` counted so far.

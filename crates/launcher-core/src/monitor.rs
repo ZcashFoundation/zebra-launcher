@@ -1246,6 +1246,9 @@ mod tests {
         assert!(!cadence.due(Tier::Tip, &run.polled, t0 + cadence.tip, false));
         assert!(cadence.due(Tier::Tip, &run.polled, t0 + TIP_WHILE_PROBED, false));
         let first = stats.borrow().clone().expect("published").updated_at;
+        // The tip tier last answered a minute ago: only the probes keep the statistics fresh.
+        let old = first - TIP_WHILE_PROBED;
+        run.tip.as_mut().expect("the tip answered").1 = old;
 
         let failure = crate::perf::ProbeFailure {
             kind: RpcProblemKind::Refused,
@@ -1257,6 +1260,8 @@ mod tests {
         };
         run.follow(&failing, p, &out);
         assert_eq!(p.as_ref().map(|p| p.kind), Some(RpcProblemKind::Refused));
+        let stale = stats.borrow().clone().expect("published").updated_at;
+        assert_eq!(stale, old, "a failing probe refreshes nothing");
         let done = ProbeTip {
             hash: [7; 32],
             block_done: true,
@@ -1265,7 +1270,10 @@ mod tests {
         run.follow(&done, p, &out);
         assert!(p.is_none(), "answering again");
         let refreshed = stats.borrow().clone().expect("published").updated_at;
-        assert!(refreshed >= first);
+        assert!(
+            refreshed >= first,
+            "the probe's answer refreshes updated_at"
+        );
         assert!(
             cadence.due(Tier::Tip, &run.polled, t0, false),
             "after the getblock"
