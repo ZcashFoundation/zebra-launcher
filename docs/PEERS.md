@@ -100,10 +100,11 @@ per layer in the theme's colours, over Natural Earth's land. It fetches no map t
 
 - **Layers.** Connected peers are solid dots. Book entries seen within 24 hours are solid dots,
   and older ones, or with no time, fainter outlined dots. While Network crawling is on and its
-  toggle is, reachable nodes are rings. The chips narrow each count's nodes as they narrow
-  Overlap's rows.
-- **Legend.** Each layer's entries, and those not placed: before a table, at an address that is
-  not public, or with no row in the table. Clicking an age bucket hides it until clicked again.
+  toggle is (on at first), reachable nodes are rings. The chips narrow each count's nodes as
+  they narrow Overlap's rows.
+- **Legend.** Each layer's entries, and those not placed, of every compared node whatever the
+  chips: before a table, at an address that is not public, or with no row in the table.
+  Clicking an age bucket hides it until clicked again.
 - **Toggles.** Reachable nodes and Block origins. While Network crawling is off both are
   disabled, and the card says "Turn on Network crawling in Settings"; on Testnet, which is
   never crawled, it says "Network crawling covers Mainnet only".

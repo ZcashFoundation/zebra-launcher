@@ -115,13 +115,15 @@ fn nearest(spots: &[Spot], shown: [bool; 4], (x, y): (f64, f64), reach: f64) -> 
         .map(|(_, cell)| cell)
 }
 
-/// A spot's tooltip: its countries, then its entries in each `shown` layer.
-fn tip(spot: &Spot, shown: [bool; 4]) -> (String, Vec<String>) {
+/// A spot's tooltip: its countries, then its entries in each `shown` layer; none when it has none
+/// there, as a dot the legend or a chip hid under the resting pointer.
+fn tip(spot: &Spot, shown: [bool; 4]) -> Option<(String, Vec<String>)> {
     let countries: Vec<String> = spot.countries.iter().map(|&code| code.into()).collect();
     let rows = (LAYERS.iter().zip(spot.counts).zip(shown))
         .filter(|((_, count), shown)| *count > 0 && *shown)
         .map(|(((label, _), count), _)| format!("{} {label}", thousands(count.into())));
-    (countries.join(", "), rows.collect())
+    let rows: Vec<String> = rows.collect();
+    (!rows.is_empty()).then(|| (countries.join(", "), rows))
 }
 
 /// What the GeoIP job says above the map, with its button's label and command.
@@ -215,7 +217,7 @@ pub(super) fn MapCard(
         held.as_ref()
             .map_or_else(Vec::new, |(_, layer, chosen)| spots(layer, *chosen))
     });
-    let (hidden, reachable) = (RwSignal::new([false; 3]), RwSignal::new(false));
+    let (hidden, reachable) = (RwSignal::new([false; 3]), RwSignal::new(true));
     let origins = RwSignal::new(false);
     let crawl = move || layer.with(|held| Some(held.as_ref()?.1.crawl.as_ref()?.clone()));
     let crawling = move || layer.with(|held| held.as_ref().is_some_and(|l| l.1.crawl.is_some()));
@@ -258,7 +260,7 @@ pub(super) fn MapCard(
     let tooltip = move || {
         let cell = hover.get()?;
         let spot = all.with(|all| all.iter().find(|spot| spot.cell == cell).cloned())?;
-        let ((countries, rows), (x, y)) = (tip(&spot, shown.get()), xy(cell));
+        let ((countries, rows), (x, y)) = (tip(&spot, shown.get())?, xy(cell));
         let side = if x > 500.0 { "left" } else { "right" };
         let row = |row| view! { <div class="chart-tooltip-row">{row}</div> };
         Some(view! {
@@ -305,7 +307,8 @@ pub(super) fn MapCard(
             view! { <span>{swatch(LAYERS[3].1)}{LAYERS[3].0}" "{thousands(totals[3])}</span> }
         });
         let unplaced = format!("not placed: {}", thousands(unplaced.into()));
-        let trimmed = (trimmed > 0).then(|| format!(", {trimmed} more not drawn"));
+        let trimmed =
+            (trimmed > 0).then(|| format!(", {} more not drawn", thousands(trimmed.into())));
         Some(
             view! { {ages.iter().map(age).collect_view()} {crawl} <span>{unplaced}{trimmed}</span> },
         )
@@ -545,9 +548,12 @@ mod tests {
         let paris = spots.iter().find(|spot| spot.cell == cell(48.9, 2.4));
         let paris = paris.expect("Paris's cell");
         let rows = ["1 seen within 24 h", "2 older or no time"].map(str::to_owned);
-        assert_eq!(tip(paris, all), ("FR, BE".to_owned(), rows.to_vec()));
+        assert_eq!(tip(paris, all), Some(("FR, BE".to_owned(), rows.to_vec())));
         let rows = vec!["1 seen within 24 h".to_owned()];
-        assert_eq!(tip(paris, older_hidden), ("FR, BE".to_owned(), rows));
+        assert_eq!(tip(paris, older_hidden), Some(("FR, BE".to_owned(), rows)));
+        let berlin = spots.iter().find(|spot| spot.cell == cell(52.5, 13.4));
+        let berlin = berlin.expect("Berlin's cell");
+        assert_eq!(tip(berlin, older_hidden), None, "a hidden dot has no tip");
     }
 
     /// The pointer finds the nearest cell within 10 px, and nothing farther.
