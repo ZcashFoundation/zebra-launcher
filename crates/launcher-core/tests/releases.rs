@@ -1065,7 +1065,9 @@ async fn a_release_changed_since_its_verification_never_runs() {
 
 /// S12 review: a restart into a release that could not be had stopped the running node, then
 /// failed to spawn, and left the release's reason as the supervisor's program, so not even the
-/// old one could run again. The restart now fails before it stops anything.
+/// old one could run again. The restart now fails before it stops anything. Sweep 3 U8: that
+/// failure, and a config apply's (`program_for_restart`), read "could not start zebrad", on this
+/// Zakura node too, so the node looked down while it ran on. They now say nothing was stopped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
     let (addr, _) = serve(site(Archive::Good)).await;
@@ -1087,9 +1089,16 @@ async fn a_restart_into_a_release_that_cannot_be_had_leaves_the_node_running() {
         .await
         .expect("updated");
 
+    let not_ready = "the node's program is not ready, so nothing was stopped: \
+        release not downloaded: ";
     let restarted = within(node.restart(&first_run_done())).await;
     let why = restarted.expect_err("v1.9.2 does not verify").to_string();
-    assert!(why.contains("release not downloaded"), "{why}");
+    assert!(why.starts_with(not_ready), "{why}");
+    let status = node.supervisor.status();
+    assert_eq!((status.phase, status.pid), (Phase::Running, pid));
+    let applied = within(node.program_for_restart()).await;
+    let why = applied.expect_err("v1.9.2 does not verify").to_string();
+    assert!(why.starts_with(not_ready), "{why}");
     let status = node.supervisor.status();
     assert_eq!((status.phase, status.pid), (Phase::Running, pid));
     // The supervisor kept the program it runs.

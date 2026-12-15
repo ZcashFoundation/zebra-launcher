@@ -20,6 +20,7 @@ use launcher_core::{
     diagnostics,
     firstrun::{self, LegacyLocations},
     impls,
+    registry::StartError,
     supervisor::StartOptions,
     tick::Visibility,
 };
@@ -280,7 +281,8 @@ fn apply_error(kind: ApplyErrorKind, message: impl Display) -> ApplyError {
 /// rest. Rejections leave the file unchanged. A running node's program saved since it started
 /// is given to its supervisor first ([`launcher_core::registry::NodeHandle::program_for_restart`]), so the restart runs
 /// it: one that cannot be had (a release that does not download) refuses the save (error
-/// `busy`). The node's status names a release it downloads meanwhile; a node that stops,
+/// `busy`, "the node's program is not ready, so nothing was saved: <why>") and leaves the node
+/// running. The node's status names a release it downloads meanwhile; a node that stops,
 /// exits or fails meanwhile ends that wait, and the save goes on as for such a node.
 #[tauri::command]
 pub async fn apply_config(
@@ -317,6 +319,11 @@ pub async fn apply_config(
     on_node(&node, handle.program_for_restart())
         .await
         .map_err(|err| {
+            // The reason alone: "nothing was saved" takes the place of "nothing was stopped".
+            let err = match err {
+                StartError::ProgramNotReady(why) => why,
+                err => err.to_string(),
+            };
             let why = format!("the node's program is not ready, so nothing was saved: {err}");
             apply_error(ApplyErrorKind::Busy, why)
         })?;

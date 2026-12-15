@@ -277,10 +277,12 @@ fails as `SpawnFailed` with `spawned: false` ("release not downloaded: <why>"). 
 an update that changes the program, resolve it before anything else and do not send a failure
 (`set_program(keep)`): the restart fails with the reason before it stops the node, which runs
 on with its program, crash restarts included. A config apply does so too, while the node runs
-(`NodeHandle::program_for_restart`). A start, a restart and an apply all name a release in the
-node's status while it downloads (`Status::downloading`). Before every spawn of a release's
-program, crash restarts and the config editor's restarts included, the supervisor checks its
-size and sha256 against `verified.json` on the blocking thread of its spawn step
+(`NodeHandle::program_for_restart`). Neither reads as a failed start: the error is
+`StartError::ProgramNotReady`, "the node's program is not ready, so nothing was stopped: <why>"
+(an apply's: "... so nothing was saved: <why>"). A start, a restart and an apply all name a
+release in the node's status while it downloads (`Status::downloading`). Before every spawn of
+a release's program, crash restarts and the config editor's restarts included, the supervisor
+checks its size and sha256 against `verified.json` on the blocking thread of its spawn step
 (`check_release`): a program changed or gone since fails the spawn the same way ("<tag> does
 not match its verification"). The registry tells the task which releases are in use (each
 node's program, and the program of a run that has not ended) whenever its summaries change, so

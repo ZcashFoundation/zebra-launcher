@@ -362,6 +362,11 @@ pub enum StartError {
     /// launcher run is [`SupervisorError::StaleProcess`].
     #[error(transparent)]
     Supervisor(#[from] SupervisorError),
+    /// A restart's or a config apply's program does not resolve (a release that does not
+    /// download or verify), so it ended before it stopped anything: the node runs on, if it
+    /// ran, with the program it has (`NodeHandle::set_program`'s `keep`). It holds the reason.
+    #[error("the node's program is not ready, so nothing was stopped: {0}")]
+    ProgramNotReady(String),
 }
 
 impl NodeHandle {
@@ -507,10 +512,10 @@ impl NodeHandle {
     /// spawn on, crash restarts included: a release is downloaded first unless it is kept
     /// ([`Self::release`]). A program that does not resolve is given as its reason, which fails
     /// the next spawn as `SpawnFailed`, unless `keep`: then the supervisor keeps the program it
-    /// has and the reason is the error, so a restart or an update does not cost a running node
-    /// its program. A start's call and an update's may run at once, so one that resolved an
-    /// older spec can send after the other: it then resolves and sends again, until the spec it
-    /// sent for is still the node's.
+    /// has and the reason is the error ([`StartError::ProgramNotReady`]), so a restart or an
+    /// update does not cost a running node its program. A start's call and an update's may run
+    /// at once, so one that resolved an older spec can send after the other: it then resolves
+    /// and sends again, until the spec it sent for is still the node's.
     async fn set_program(&self, keep: bool) -> Result<(), StartError> {
         loop {
             let spec = self.spec();
@@ -537,10 +542,7 @@ impl NodeHandle {
             if *self.spec.borrow() == spec {
                 return match unresolved {
                     None => Ok(()),
-                    Some(why) => {
-                        let why = io::Error::new(io::ErrorKind::NotFound, why);
-                        Err(SupervisorError::Spawn(why).into())
-                    }
+                    Some(why) => Err(StartError::ProgramNotReady(why)),
                 };
             }
         }
@@ -580,11 +582,11 @@ impl NodeHandle {
     /// Before a config apply restarts the node, which goes through its supervisor and not
     /// [`Self::start`]: while it runs, gives the supervisor the node's program, so the restart
     /// runs the one saved since it started, a release downloaded first. One that cannot be had
-    /// is the error, and the supervisor keeps the program it runs. The caller holds the node's
-    /// start permit. The status names a release it downloads, as a start's ([`Self::prepare`]),
-    /// until the node leaves its active phase: a stop, an exit of its own or a failure then ends
-    /// the wait with `Ok`, as the apply restarts no such node, and the download goes on
-    /// without it.
+    /// is the error ([`StartError::ProgramNotReady`]), and the supervisor keeps the program it
+    /// runs. The caller holds the node's start permit. The status names a release it downloads,
+    /// as a start's ([`Self::prepare`]), until the node leaves its active phase: a stop, an exit
+    /// of its own or a failure then ends the wait with `Ok`, as the apply restarts no such node,
+    /// and the download goes on without it.
     pub async fn program_for_restart(&self) -> Result<(), StartError> {
         if !self.supervisor.status().phase.is_active() {
             return Ok(());
