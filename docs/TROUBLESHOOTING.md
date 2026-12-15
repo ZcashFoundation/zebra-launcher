@@ -25,8 +25,9 @@ directory.
 On Linux the tray icon needs `libayatana-appindicator3` (a dependency of the deb, bundled
 in the AppImage) and a desktop that shows AppIndicators. Stock GNOME does not: install
 the "AppIndicator and KStatusNotifierItem Support" extension (Ubuntu ships it enabled).
-On Linux the icon only has a menu (Show, Start zebrad, Stop zebrad, Quit; with several
-nodes, Start all and Stop all); clicking it does nothing else, and it shows no tooltip.
+On Linux the icon only has a menu (Show, Start zebrad, Stop zebrad, Quit; Start zakurad and
+Stop zakurad for a Zakura node; with several nodes, Start all and Stop all); clicking it does
+nothing else, and it shows no tooltip.
 
 If the library is missing, the launcher logs that it could not create the tray icon,
 and closing the window quits (stopping every node) instead of hiding it. If the library is
@@ -105,9 +106,9 @@ retry. Close the other zebrad.
 If it is the launcher's own zebrad from an earlier run (the launcher crashed or was
 killed), the launcher finds it through its pid file at the next start and shows a banner
 instead of starting a second one: "A zebrad from an earlier launcher run is still running
-(pid …), so the launcher cannot start its own." Its **Stop it and start** button
-terminates that zebrad and starts a fresh one; or wait for it to exit by itself, or end
-it yourself: the banner goes away within a second of it exiting.
+(pid …), so the launcher cannot start its own." (a zakurad, for a Zakura node). Its **Stop
+it and start** button terminates that zebrad and starts a fresh one; or wait for it to exit
+by itself, or end it yourself: the banner goes away within a second of it exiting.
 Until then the node reads "An earlier zebrad is still running" on its overview card and
 "blocked" in the sidebar, with a red status dot there and in its header, and the tray
 counts it as blocked by an earlier run, not stopped: the tray's Start all leaves it.

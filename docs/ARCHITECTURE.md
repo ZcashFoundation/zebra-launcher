@@ -844,6 +844,7 @@ the node while it is stopped and removed.
 
 ```text
 tray menu: Show | Start zebrad | Stop zebrad | Quit      tooltip: "Zeal: zebrad running"
+  (one Zakura node: Start zakurad | Stop zakurad          tooltip: "Zeal: zakurad running")
   (several nodes: Show | Start all | Stop all | Quit     tooltip: "Zeal: 2 running, 1 stopped")
 window close --(close_to_tray && tray exists && a second launch reaches Zeal)--> hide; the
   nodes keep running, and the ticks and herd events wait until the window is shown again
@@ -865,7 +866,9 @@ second launch / macOS dock with no app state (startup running or failed) -> wind
   blocked (`tray::is_blocked`): Start leaves it, and the tooltip counts it on its own
   ("Zeal: 1 running, 0 stopped, 2 blocked by an earlier run"), or reads "Zeal: an earlier
   zebrad is still running" when it is the only node. Otherwise, with one node the items and
-  the tooltip read as they always did.
+  the tooltip read as they always did. Texts for one node name its program
+  (`NodeKind::program`), so a Zakura node's read "Start zakurad", "Zeal: zakurad running" and
+  "Zeal: an earlier zakurad is still running".
   Submenus per node come later. On Linux it is
   libayatana-appindicator: menu only, no click events, no tooltip. If the library is
   missing (it panics; `launcher_core::panics::catch_expected` catches it, and the panic
@@ -1325,8 +1328,10 @@ timeline, its run's header) are written for zebrad and name a Zakura node's prog
 through `format::named`, with the node's `kind`. So do these Dashboard texts: the Node card's
 hard-stop row, the Chain card's empty state, the Peers caption, the Disk tile's detail, the
 Blocks behind subtitle, This run's empty state and the Grafana line; and on the Logs page the
-Sync stage card, the startup timeline's empty state and the log list's empty state. The Node
-card's version row is labelled with `kind.program()`.
+Sync stage card, the startup timeline's empty state and the log list's empty state; and the
+verdict actions' failures ("Could not start zakurad: …", `status_card::action_verb`). The Node
+card's version row and the stale banner's text (`stale_banner::stale_text`, whose binary path
+`named` must not touch) name the program with `kind.program()`.
 The session gives what the UI observed itself, recorded with
 `Insights::record_session_event`: status transitions (a new phase, a new last exit, a stale
 zebrad found; `status_events`), the updater's steps (`update_events`) and the configuration

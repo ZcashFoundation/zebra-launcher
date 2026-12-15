@@ -1,7 +1,8 @@
 //! The tray icon: Show, Start and Stop, Quit, and a tooltip with what the
-//! nodes are doing. With one node they read as they always have ("Start
-//! zebrad", "Zeal: zebrad running"); with several, Start all and Stop all act
-//! on every node and the tooltip counts them ("Zeal: 2 running, 1 stopped").
+//! nodes are doing. With one node they name its program ("Start zebrad",
+//! "Zeal: zebrad running", or zakurad for a Zakura node); with several, Start
+//! all and Stop all act on every node and the tooltip counts them ("Zeal: 2
+//! running, 1 stopped").
 //! A node that a zebrad from an earlier Zeal run still holds is blocked: the
 //! tooltip counts it on its own, and Start all leaves it.
 //! Submenus per node come later.
@@ -20,7 +21,7 @@ use std::{panic::AssertUnwindSafe, sync::atomic::Ordering};
 use launcher_core::{
     firstrun::start_allowed, instance, panics::catch_expected, registry::NodeSummary,
 };
-use launcher_types::Phase;
+use launcher_types::{NodeKind, Phase};
 use tauri::{
     AppHandle, Wry,
     menu::{Menu, MenuEvent, MenuItem},
@@ -38,8 +39,10 @@ const QUIT: &str = "quit";
 /// Creates the tray icon and keeps its tooltip and menu in step with the
 /// supervisor. Failure is logged, not fatal.
 pub fn install(app: &AppHandle, state: &AppState) {
+    let summaries = state.registry.watch_summaries();
+    let kind = one_kind(&summaries.borrow());
     // libappindicator panics instead of failing when its library is missing.
-    match catch_expected(AssertUnwindSafe(|| build(app))) {
+    match catch_expected(AssertUnwindSafe(|| build(app, kind))) {
         Ok(Ok((tray, items))) => {
             // A Linux desktop may draw no icon, and then only a second launch
             // shows a hidden window, which needs a session D-Bus.
@@ -56,7 +59,7 @@ pub fn install(app: &AppHandle, state: &AppState) {
             tauri::async_runtime::spawn(follow_nodes(
                 tray,
                 items,
-                state.registry.watch_summaries(),
+                summaries,
                 state.settings.watch(),
             ));
         }
@@ -76,14 +79,16 @@ struct Items {
     stop: MenuItem<Wry>,
 }
 
-fn build(app: &AppHandle) -> tauri::Result<(TrayIcon, Items)> {
+/// Builds the icon as one stopped node of `kind` shows it, until [`follow_nodes`] updates it.
+fn build(app: &AppHandle, kind: NodeKind) -> tauri::Result<(TrayIcon, Items)> {
+    let (start_text, stop_text) = menu_text(1, kind);
     let show = MenuItem::with_id(app, SHOW, "Show Zeal", true, None::<&str>)?;
-    let start = MenuItem::with_id(app, START, "Start zebrad", true, None::<&str>)?;
-    let stop = MenuItem::with_id(app, STOP, "Stop zebrad", false, None::<&str>)?;
+    let start = MenuItem::with_id(app, START, start_text, true, None::<&str>)?;
+    let stop = MenuItem::with_id(app, STOP, stop_text, false, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT, "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &start, &stop, &quit])?;
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip(tooltip(&[Phase::Stopped], 0))
+        .tooltip(tooltip(&[Phase::Stopped], 0, kind))
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(on_menu_event);
@@ -141,21 +146,26 @@ async fn follow_nodes(
     mut settings: watch::Receiver<launcher_types::Settings>,
 ) {
     loop {
-        // The phases of the nodes Start and Stop act on, and how many others are blocked.
+        // The phases of the nodes Start and Stop act on, how many others are
+        // blocked, and the kind whose program the texts for one node name.
         let (mut phases, mut blocked) = (Vec::new(), 0);
-        for summary in summaries.borrow_and_update().iter() {
-            if is_blocked(&summary.phase, summary.downloading, summary.stale) {
-                blocked += 1;
-            } else {
-                phases.push(shown_phase(&summary.phase, summary.downloading));
+        let kind = {
+            let summaries = summaries.borrow_and_update();
+            for summary in summaries.iter() {
+                if is_blocked(&summary.phase, summary.downloading, summary.stale) {
+                    blocked += 1;
+                } else {
+                    phases.push(shown_phase(&summary.phase, summary.downloading));
+                }
             }
-        }
+            one_kind(&summaries)
+        };
         let may_start = start_allowed(&settings.borrow_and_update()).is_ok();
-        if let Err(err) = tray.set_tooltip(Some(tooltip(&phases, blocked))) {
+        if let Err(err) = tray.set_tooltip(Some(tooltip(&phases, blocked, kind))) {
             tracing::debug!(%err, "could not update the tray tooltip");
         }
         let (start, stop) = menu_state(&phases, may_start);
-        let (start_text, stop_text) = menu_text(phases.len() + blocked);
+        let (start_text, stop_text) = menu_text(phases.len() + blocked, kind);
         let _ = items.start.set_enabled(start);
         let _ = items.stop.set_enabled(stop);
         let _ = items.start.set_text(start_text);
@@ -168,6 +178,14 @@ async fn follow_nodes(
             return;
         }
     }
+}
+
+/// The kind whose program the tray's texts for one node name: that node's.
+/// Texts for several nodes name none.
+fn one_kind(summaries: &[NodeSummary]) -> NodeKind {
+    summaries
+        .first()
+        .map_or(NodeKind::Zebrad, |summary| summary.info.kind)
 }
 
 /// The phase a node shows in the tray: a settled one is starting while a
@@ -189,12 +207,13 @@ pub fn is_blocked(phase: &Phase, downloading: bool, stale: bool) -> bool {
 }
 
 /// The tooltip for the nodes' `phases` and `blocked` more nodes
-/// ([`is_blocked`]): one node's state in words, as it always read, or how
-/// many nodes run (or will, [`Phase::is_active`]), how many do not, and how
-/// many are blocked.
-pub fn tooltip(phases: &[Phase], blocked: usize) -> String {
+/// ([`is_blocked`]): one node's state in words, naming the program of its
+/// `kind`, or how many nodes run (or will, [`Phase::is_active`]), how many do
+/// not, and how many are blocked.
+pub fn tooltip(phases: &[Phase], blocked: usize, kind: NodeKind) -> String {
+    let program = kind.program();
     let phase = match (phases, blocked) {
-        ([], 1) => return "Zeal: an earlier zebrad is still running".to_owned(),
+        ([], 1) => return format!("Zeal: an earlier {program} is still running"),
         ([phase], 0) => phase,
         _ => {
             let running = phases.iter().filter(|phase| phase.is_active()).count();
@@ -207,14 +226,14 @@ pub fn tooltip(phases: &[Phase], blocked: usize) -> String {
         }
     };
     let what = match phase {
-        Phase::Stopped => "zebrad stopped",
-        Phase::Starting => "zebrad starting",
-        Phase::Running => "zebrad running",
-        Phase::Stopping => "zebrad stopping",
-        Phase::Backoff { .. } => "zebrad crashed, restarting soon",
-        Phase::Failed { .. } => "zebrad failed, needs attention",
+        Phase::Stopped => "stopped",
+        Phase::Starting => "starting",
+        Phase::Running => "running",
+        Phase::Stopping => "stopping",
+        Phase::Backoff { .. } => "crashed, restarting soon",
+        Phase::Failed { .. } => "failed, needs attention",
     };
-    format!("Zeal: {what}")
+    format!("Zeal: {program} {what}")
 }
 
 /// Whether Start and Stop are enabled for the `phases` of the nodes they act
@@ -228,12 +247,14 @@ pub fn menu_state(phases: &[Phase], may_start: bool) -> (bool, bool) {
     )
 }
 
-/// The Start and Stop items' words for `count` nodes.
-pub fn menu_text(count: usize) -> (&'static str, &'static str) {
+/// The Start and Stop items' words for `count` nodes: one names the program
+/// of its `kind`.
+pub fn menu_text(count: usize, kind: NodeKind) -> (String, String) {
     if count == 1 {
-        ("Start zebrad", "Stop zebrad")
+        let program = kind.program();
+        (format!("Start {program}"), format!("Stop {program}"))
     } else {
-        ("Start all", "Stop all")
+        ("Start all".to_owned(), "Stop all".to_owned())
     }
 }
 
@@ -257,8 +278,14 @@ mod tests {
         assert_eq!(menu_state(&[Phase::Running], true), (false, true));
         assert_eq!(menu_state(&[Phase::Starting], true), (false, true));
         assert_eq!(menu_state(&[Phase::Stopping], true), (false, false));
-        assert_eq!(tooltip(&[Phase::Running], 0), "Zeal: zebrad running");
-        assert_eq!(menu_text(1), ("Start zebrad", "Stop zebrad"));
+        assert_eq!(
+            tooltip(&[Phase::Running], 0, NodeKind::Zebrad),
+            "Zeal: zebrad running"
+        );
+        assert_eq!(
+            menu_text(1, NodeKind::Zebrad),
+            ("Start zebrad".to_owned(), "Stop zebrad".to_owned())
+        );
     }
 
     #[test]
@@ -268,9 +295,12 @@ mod tests {
             crashes: 1,
         };
         let phases = [Phase::Running, backoff, Phase::Stopped];
-        assert_eq!(tooltip(&phases, 0), "Zeal: 2 running, 1 stopped");
         assert_eq!(
-            tooltip(&[Phase::Stopped, Phase::Stopped], 0),
+            tooltip(&phases, 0, NodeKind::Zebrad),
+            "Zeal: 2 running, 1 stopped"
+        );
+        assert_eq!(
+            tooltip(&[Phase::Stopped, Phase::Stopped], 0, NodeKind::Zebrad),
             "Zeal: 0 running, 2 stopped"
         );
         // Start all while one is stopped, Stop all while one runs.
@@ -280,7 +310,10 @@ mod tests {
             menu_state(&[Phase::Running, Phase::Running], true),
             (false, true)
         );
-        assert_eq!(menu_text(3), ("Start all", "Stop all"));
+        assert_eq!(
+            menu_text(3, NodeKind::Zebrad),
+            ("Start all".to_owned(), "Stop all".to_owned())
+        );
     }
 
     /// Sweep 2 T14: a start that downloads its release left its node stopped
@@ -297,7 +330,10 @@ mod tests {
                 menu_state(std::slice::from_ref(&shown), true),
                 (false, true)
             );
-            assert_eq!(tooltip(&[shown], 0), "Zeal: zebrad starting");
+            assert_eq!(
+                tooltip(&[shown], 0, NodeKind::Zebrad),
+                "Zeal: zebrad starting"
+            );
             assert_eq!(shown_phase(&phase, false), phase);
         }
         // A restart downloads before it stops its node, which still runs.
@@ -321,17 +357,56 @@ mod tests {
         }
         assert!(!is_blocked(&Phase::Running, false, true));
         // One node: the tooltip says why, and Start is off.
-        assert_eq!(tooltip(&[], 1), "Zeal: an earlier zebrad is still running");
+        assert_eq!(
+            tooltip(&[], 1, NodeKind::Zebrad),
+            "Zeal: an earlier zebrad is still running"
+        );
         assert_eq!(menu_state(&[], true), (false, false));
         // Several: the blocked ones are counted on their own, and Start all
         // is on only for another node it can start.
         assert_eq!(
-            tooltip(&[Phase::Running, Phase::Stopped], 2),
+            tooltip(&[Phase::Running, Phase::Stopped], 2, NodeKind::Zebrad),
             "Zeal: 1 running, 1 stopped, 2 blocked by an earlier run"
         );
         assert_eq!(
-            tooltip(&[Phase::Running], 1),
+            tooltip(&[Phase::Running], 1, NodeKind::Zebrad),
             "Zeal: 1 running, 0 stopped, 1 blocked by an earlier run"
+        );
+    }
+
+    /// Sweep 4 V19: with one node left, a Zakura one, the tray offered
+    /// "Start zebrad" and "Stop zebrad", and its tooltip read "Zeal: zebrad
+    /// running", while the window named its program zakurad.
+    #[test]
+    fn one_zakura_node_is_named_zakurad() {
+        let zakura = NodeKind::Zakura;
+        assert_eq!(
+            menu_text(1, zakura),
+            ("Start zakurad".to_owned(), "Stop zakurad".to_owned())
+        );
+        assert_eq!(
+            tooltip(&[Phase::Running], 0, zakura),
+            "Zeal: zakurad running"
+        );
+        let failed = Phase::Failed {
+            class: ExitClass::Crash,
+        };
+        assert_eq!(
+            tooltip(&[failed], 0, zakura),
+            "Zeal: zakurad failed, needs attention"
+        );
+        assert_eq!(
+            tooltip(&[], 1, zakura),
+            "Zeal: an earlier zakurad is still running"
+        );
+        // Several nodes name no program.
+        assert_eq!(
+            menu_text(2, zakura),
+            ("Start all".to_owned(), "Stop all".to_owned())
+        );
+        assert_eq!(
+            tooltip(&[Phase::Running, Phase::Stopped], 0, zakura),
+            "Zeal: 1 running, 1 stopped"
         );
     }
 }

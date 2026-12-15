@@ -5,7 +5,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use launcher_types::{NodeId, OpenTarget};
+use launcher_types::{NodeId, NodeKind, OpenTarget};
 use leptos::{prelude::*, task::spawn_local};
 
 use crate::{
@@ -56,9 +56,9 @@ pub fn chip_rest(level: Level, headline: &str) -> Option<String> {
     level.word().map(|_| headline.to_owned())
 }
 
-/// The verb in "Could not …" when an action fails.
-pub fn action_verb(action: &Action) -> &'static str {
-    match action {
+/// The verb in "Could not …" when an action on a node of `kind` fails, naming its program.
+pub fn action_verb(action: &Action, kind: NodeKind) -> String {
+    let verb = match action {
         Action::Start | Action::StartNow => "start zebrad",
         Action::StartKillingStale => "stop the earlier zebrad and start",
         Action::Restart => "restart zebrad",
@@ -72,7 +72,8 @@ pub fn action_verb(action: &Action) -> &'static str {
         | Action::OpenNodeSettings
         | Action::ResetConfig
         | Action::CheckForUpdates => "do that",
-    }
+    };
+    named(verb, kind)
 }
 
 /// The hero's pace on the fixed [`HERO_RATE_WINDOW`]: blocks per minute and the time left to
@@ -189,6 +190,7 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
     }
     let node = state.node_untracked();
     let id = node.id();
+    let kind = node.status.with_untracked(|status| status.kind);
     commands.update(|commands| commands.begin(&id));
     spawn_local(async move {
         let result = match &action {
@@ -208,7 +210,7 @@ fn run_action(dash: Dash, action: Action, commands: RwSignal<NodeCommands<String
         };
         let failure = result
             .err()
-            .map(|error| format!("Could not {}: {error}", action_verb(&action)));
+            .map(|error| format!("Could not {}: {error}", action_verb(&action, kind)));
         if let Some(failure) = end_command(commands, &id, failure) {
             state.backend_error.set(Some(failure));
         }
@@ -471,14 +473,33 @@ mod tests {
 
     #[test]
     fn action_verbs() {
-        assert_eq!(action_verb(&Action::Start), "start zebrad");
-        assert_eq!(action_verb(&Action::StartNow), "start zebrad");
+        let zebrad = NodeKind::Zebrad;
+        assert_eq!(action_verb(&Action::Start, zebrad), "start zebrad");
+        assert_eq!(action_verb(&Action::StartNow, zebrad), "start zebrad");
         assert_eq!(
-            action_verb(&Action::StartKillingStale),
+            action_verb(&Action::StartKillingStale, zebrad),
             "stop the earlier zebrad and start"
         );
-        assert_eq!(action_verb(&Action::Install), "install the update");
-        assert_eq!(action_verb(&Action::OpenReleases), "open the releases page");
+        assert_eq!(action_verb(&Action::Install, zebrad), "install the update");
+        assert_eq!(
+            action_verb(&Action::OpenReleases, zebrad),
+            "open the releases page"
+        );
+    }
+
+    /// Sweep 4 V19: a failed Start or Restart of a Zakura node read "Could not start zebrad: …"
+    /// under a verdict that names zakurad.
+    #[test]
+    fn a_zakura_nodes_action_verbs_name_zakurad() {
+        let zakura = NodeKind::Zakura;
+        assert_eq!(action_verb(&Action::Start, zakura), "start zakurad");
+        assert_eq!(action_verb(&Action::StartNow, zakura), "start zakurad");
+        assert_eq!(action_verb(&Action::Restart, zakura), "restart zakurad");
+        assert_eq!(
+            action_verb(&Action::StartKillingStale, zakura),
+            "stop the earlier zakurad and start"
+        );
+        assert_eq!(action_verb(&Action::Install, zakura), "install the update");
     }
 
     #[test]
