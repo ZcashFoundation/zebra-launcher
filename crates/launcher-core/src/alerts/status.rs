@@ -234,7 +234,8 @@ fn state(phase: &Phase) -> String {
 fn now(r: &Recent) -> NowStatus {
     let bps = |f: fn(&Row) -> Option<u64>| r.rate(r.min1, |r| f(r).map(float)).map(whole);
     let disk = |f: fn(&Row) -> u64| r.io_rate(r.min1, f).map(whole);
-    let blocks = r.rate(r.min10, |r| r.height.map(f64::from));
+    // Heights of the node's chain now: not those of the rows before its network changed.
+    let blocks = r.rate(r.of_chain(r.min10), |r| r.height.map(f64::from));
     NowStatus {
         cpu_cores: r.cpu_cores(r.min1),
         rss: r.now.rss,
@@ -573,6 +574,7 @@ mod tests {
                     min1: Some(row(T - 64, 3_651_197, 51_202.0, [0; 4])),
                     min10: Some(row(T - 640, 3_651_182, 51_000.0, [0; 4])),
                     day: Some(row(T - 86_400, 3_650_000, 41_234.0, [10, 20, 5, 5])),
+                    chain_since: 0,
                 },
             );
             latest.series.insert(
@@ -595,6 +597,7 @@ mod tests {
                     }),
                     min10: None,
                     day: None,
+                    chain_since: 0,
                 },
             );
             // A day of ready time: 1,152 blocks, 0.041 cores.
@@ -1104,6 +1107,38 @@ mod tests {
             .now
             .expect("a row");
         assert_eq!((now.net_in_bps, now.blocks_per_min), (None, None));
+    }
+
+    /// A node stopped, moved from Mainnet to Testnet (whose state was synced) and started
+    /// again within 10 minutes: its 10-minute row still held Mainnet's height, and blocks a
+    /// minute counted from it to Testnet's, hundreds of thousands a minute (bugs-sweep-2 T4).
+    /// A row from before the change is another chain's for the heights, and the node's own
+    /// for its CPU.
+    #[test]
+    fn blocks_a_minute_do_not_count_from_another_chains_height() {
+        let mut world = World::new();
+        let blocks = |world: &World| {
+            let node = build(&world.inputs()).nodes.swap_remove(0);
+            let now = node.now.expect("a row");
+            (now.blocks_per_min, now.cpu_cores)
+        };
+        let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+        // Testnet's heights, 451,198 below Mainnet's.
+        let testnet = |row: &mut Row| row.height = row.height.map(|h| h - 451_198);
+        testnet(&mut recent.now);
+        if let Some(min1) = &mut recent.min1 {
+            testnet(min1);
+        }
+        // Testnet's first row with a height came 5 minutes ago.
+        recent.chain_since = T - 300;
+        assert_eq!(blocks(&world), (None, Some(0.5)));
+        // On Mainnet all along, the same rows count.
+        let recent = world.latest.series.get_mut("zebrad-a").expect("a series");
+        if let Some(min10) = &mut recent.min10 {
+            testnet(min10);
+        }
+        recent.chain_since = 0;
+        assert_eq!(blocks(&world), (Some(1.5), Some(0.5)));
     }
 
     #[test]

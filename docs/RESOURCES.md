@@ -936,10 +936,13 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      those taken since the clock last stepped back: after a step back the older rows'
      times no longer tell their age, so each is empty until the rows since reach that far.
      A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
-     it counts the jump.
+     it counts the jump. `Recent::chain_since` says when a node's chain starts (`node.json`'s
+     `network`): a reader of its heights, as the status document's blocks a minute, takes no
+     row from before its network last changed, whose heights are another chain's.
 - **Ready window.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the thread
   reads each node's 1-minute rows of the last day, those not written yet included (about
-  250 KB), and keeps `history::ready_window` over them: the sums, over each pair of rows at most
+  250 KB), but none from before its network last changed, and keeps `history::ready_window`
+  over them: the sums, over each pair of rows at most
   2 minutes apart that both have `rd`, of the CPU-seconds, seconds, bytes written, blocks (the
   heights it rose), peers times seconds and network bytes, with the highest `mx`. A counter
   that fell adds nothing. A pair with a row marked `cu` makes the CPU-seconds unknown

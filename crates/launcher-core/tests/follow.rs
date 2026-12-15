@@ -351,6 +351,7 @@ fn the_sizes_are_the_followed_nodes_last_sizes() {
         min1: None,
         min10: None,
         day: None,
+        chain_since: 0,
     };
     let latest = Latest {
         series: BTreeMap::from([

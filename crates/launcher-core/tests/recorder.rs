@@ -2281,6 +2281,80 @@ fn a_network_change_starts_the_chains_series_again() {
     }
 }
 
+/// Settings > Network moved a ready Mainnet node to Testnet, whose state was synced, and it ran
+/// again within 10 minutes. `Latest` still gave Mainnet's 10-minute row, from whose height the
+/// status document counted blocks a minute (hundreds of thousands of them), and the ready
+/// window summed both chains' blocks and costs at the tip. `Recent` now says when the node's
+/// chain starts, which a reader of its heights holds the rows before to, and the ready window
+/// holds only the rows since (bugs-sweep-2 T4). The CPU still reaches back.
+#[test]
+fn latest_says_when_the_nodes_chain_starts_after_a_network_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let network = watch::Sender::new(Network::Mainnet);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+    let ready = |height, t| NodeStats {
+        ready: Some(true),
+        updated_at: at(t),
+        ..stats(height, 8)
+    };
+
+    // 10 minutes of a ready Mainnet run at the tip, a block a minute.
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut t = T0;
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(1, T0, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(ready(3_150_000 + u64::from(i / 6), t)));
+        recorder.tick_at(at(t));
+    }
+    assert_eq!(node_row(&recorder).chain_since, 0, "no change seen");
+    // Stopped for a minute, moved to Testnet meanwhile, and started on its synced state.
+    node.stop();
+    node.stats.send_replace(None);
+    network.send_replace(Network::Testnet);
+    for _ in 0..6 {
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    // The ready window taken at tick 61, the first of the stop.
+    let window = |recorder: &Recorder| recorder.latest().borrow().ready[NODE];
+    let mainnet = window(&recorder);
+    assert!(mainnet.secs >= 480 && mainnet.blocks >= 8, "{mainnet:?}");
+    let spawned = t;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(2, spawned, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(ready(2_900_000 + u64::from(i / 6), t)));
+        recorder.tick_at(at(t));
+        let recent = node_row(&recorder);
+        assert_eq!(recent.chain_since, spawned + 10, "tick {i}");
+        // The row 10 minutes before is of Mainnet, or of the stop, all through the 10 minutes.
+        let min10 = recent.min10.expect("a row 10 minutes before");
+        assert!(min10.t < recent.chain_since, "tick {i}");
+        assert_eq!(recent.of_chain(recent.min10), None, "tick {i}");
+        assert_eq!(recent.of_chain(recent.min1).is_some(), i > 6, "tick {i}");
+        if i == 1 {
+            assert_eq!(min10.height, Some(3_150_001), "Mainnet's");
+            assert!(
+                recent.cpu_cores(recent.min10).is_some(),
+                "its CPU reaches back"
+            );
+        }
+    }
+    // The ready window taken at tick 121, 54 ticks into the Testnet run, has its ready time
+    // alone, at most those 540 s: Mainnet's minutes and blocks are not its.
+    let testnet = window(&recorder);
+    assert!(
+        (1..=540).contains(&testnet.secs) && testnet.blocks <= 9,
+        "{testnet:?} after {mainnet:?}"
+    );
+}
+
 /// The node's series of a chain's `kind` that `recorder` serves over `span` still has a point
 /// of the run that ended at `first_until` with heights below `next_height`, and a `since`
 /// from that run's end gets only the newer points.

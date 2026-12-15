@@ -265,6 +265,7 @@ mod tests {
             min1: None,
             min10: None,
             day: Some(row(T - 86_400, 14_576.0, 888_000_000_000)),
+            chain_since: 0,
         };
         latest.series.insert("zebrad-a".into(), recent);
         let before = BTreeMap::from([(id("zebrad-a"), 1)]);
@@ -306,6 +307,7 @@ mod tests {
                 min1: None,
                 min10: None,
                 day: Some(row(T - 86_400, cpu_unknown, io_unknown)),
+                chain_since: 0,
             };
             let latest = Latest {
                 series: [("zebrad-a".into(), recent)].into(),

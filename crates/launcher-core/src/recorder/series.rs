@@ -191,13 +191,15 @@ impl Series {
     }
 
     /// Keeps `row`: in the rings, and buffered for the files. Returns it with the rows from
-    /// 1 minute, 10 minutes and a day before, none from before a backward step of the clock.
+    /// 1 minute, 10 minutes and a day before, none from before a backward step of the clock,
+    /// and when the node's chain starts.
     pub fn push(&mut self, row: Row) -> Recent {
         let recent = Recent {
             now: row,
             min1: at_or_before(&self.ring, row.t, row.t.saturating_sub(60)),
             min10: at_or_before(&self.ring, row.t, row.t.saturating_sub(600)),
             day: at_or_before(&self.day, row.t, row.t.saturating_sub(DAY_SECS)),
+            chain_since: self.chain_since(),
         };
         push_ring(&mut self.ring, row);
         push_day(&mut self.day, row);
@@ -205,6 +207,14 @@ impl Series {
             store.append(&row);
         }
         recent
+    }
+
+    /// When the rows of the node's chain start: those taken since its network last changed
+    /// ([`store::OnNetwork::since`]), as the heights of the rows before are another chain's.
+    /// 0 for Zeal's and the computer's series, and for a node whose network has not changed.
+    pub fn chain_since(&self) -> u64 {
+        let network = self.store.as_ref().and_then(SeriesStore::network);
+        network.map_or(0, |network| network.since)
     }
 
     /// The rows a chart over `span` from `from` on reads, in the order they were stored:

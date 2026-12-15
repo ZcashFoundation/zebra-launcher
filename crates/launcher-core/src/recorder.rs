@@ -341,6 +341,10 @@ impl RecorderConfig {
 /// far back: a minute for `min1`, 10 minutes for `min10`, a day for `day`. A step forward is
 /// not seen, since it looks like a gap (Zeal closed, or the computer asleep): a rate across
 /// it counts the seconds the clock jumped.
+///
+/// A node's rows from before its network last changed are kept, as its CPU, memory and disk
+/// are its own whichever chain it ran, but their heights are another chain's: a reader of the
+/// heights takes a row from before through [`Recent::of_chain`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Recent {
     /// The row of the last tick.
@@ -352,9 +356,19 @@ pub struct Recent {
     /// The newest 10-minute row taken at least a day before it: the last row of its 10
     /// minutes, so within 10 minutes of that.
     pub day: Option<Row>,
+    /// When the rows of the node's chain start, in Unix seconds: the first row with a height
+    /// taken after its network last changed (`store::OnNetwork::since`). 0 for Zeal's and the
+    /// computer's series, and for a node whose network has not changed.
+    pub chain_since: u64,
 }
 
 impl Recent {
+    /// `row` when it is of the node's chain now: taken at or after [`Self::chain_since`], as
+    /// [`Recorder::series`] takes the rows of a chart of the heights.
+    pub fn of_chain(&self, row: Option<Row>) -> Option<Row> {
+        row.filter(|row| row.t >= self.chain_since)
+    }
+
     /// How fast `value` rose per second from `before` to the newest row; `None` without a row
     /// before, when either row measured nothing ([`history::live`]: a node's taken while it
     /// was not running, the computer's with no sample), or when it fell.
@@ -396,7 +410,7 @@ pub struct Latest {
     /// lasted; `None` while every write succeeds. Zeal's alerts raise an error past a while.
     pub failing_since: Option<u64>,
     /// Each node's ready window over the last 24 h of its 1-minute rows, by its id, taken every
-    /// 10 minutes ([`ready_window`]).
+    /// 10 minutes ([`ready_window`]): of the rows since its network last changed only.
     pub ready: BTreeMap<String, ReadyWindow>,
 }
 
@@ -743,7 +757,10 @@ impl Recorder {
         if self.ticks % SIZE_TICKS == 1 {
             self.size_states();
             for node in &mut self.nodes {
-                let rows = node.series.rows(Span::D1, t.saturating_sub(DAY_SECS), t);
+                let mut rows = node.series.rows(Span::D1, t.saturating_sub(DAY_SECS), t);
+                // Its time at the tip of the chain it is on: another chain's blocks are not.
+                let since = node.series.chain_since();
+                rows.retain(|row| row.t >= since);
                 node.window = Some(ready_window(&rows, DAY_SECS));
             }
         }
@@ -930,8 +947,7 @@ impl Recorder {
             (self.nodes.iter())
                 .filter(|_| reads_the_chain(kind))
                 .find(|node| node.feed.id.as_str() == name)
-                .and_then(|node| node.series.store.as_ref()?.network())
-                .map_or(0, |network| network.since)
+                .map_or(0, |node| node.series.chain_since())
         };
         let since = SeriesReply::follows(since, at)
             .filter(|since| names.iter().all(|name| start(name) <= *since));
