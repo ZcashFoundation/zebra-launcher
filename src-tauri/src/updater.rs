@@ -274,9 +274,9 @@ impl<R: Runtime> NodeControl for Herd<R> {
             .map_err(|err| err.to_string())
     }
 
-    /// The history's rows and closed runs, written and synced (at most
-    /// [`launcher_core::recorder::FLUSH_WAIT`]): on Windows the installer
-    /// exits Zeal without the exit flow's flush.
+    /// The runs the update stopped closed, and the history's rows and closed
+    /// runs written and synced (at most [`launcher_core::recorder::FLUSH_WAIT`]):
+    /// on Windows the installer exits Zeal without the exit flow's flush.
     async fn before_install(&self) {
         let _ = self.state.recorder.checkpoint().await;
     }
