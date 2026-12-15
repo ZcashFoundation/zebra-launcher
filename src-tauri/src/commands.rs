@@ -29,7 +29,7 @@ use launcher_types::{
     Network, NodeDataDirChoice, NodeDocs, NodeDraft, NodeId, NodeInfo, NodeKind, NodeUpdate,
     OpenTarget, PeerInfo, Phase, ReleaseInfo, Settings, Status, ZebradChannel,
     herd::HerdView,
-    history::{SeriesKind, SeriesReply, Span},
+    history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
     peers::{MAX_COMPARED, PeerHistory, PeersQuery, PeersReport},
     status::StatusDoc,
@@ -452,6 +452,19 @@ pub async fn get_series(
         .recorder
         .series(nodes, kind, span, since)
         .await
+        .ok_or_else(|| "the history recorder did not answer".to_owned())
+}
+
+/// `nodes` (ids; the first 10, each once, an unknown one left out) compared
+/// over the block range they all synced on their chain now
+/// (`history::CompareReply`); no figures over fewer than 10,000 blocks. Only
+/// on demand: it reads every stored row of each node's chain.
+#[tauri::command]
+pub async fn compare_nodes(
+    state: State<'_, AppState>,
+    nodes: Vec<String>,
+) -> Result<CompareReply, String> {
+    (state.recorder.compare(nodes).await)
         .ok_or_else(|| "the history recorder did not answer".to_owned())
 }
 

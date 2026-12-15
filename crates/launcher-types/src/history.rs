@@ -323,6 +323,74 @@ impl SeriesReply {
     }
 }
 
+/// The fewest blocks a comparison of nodes gives figures over ([`CompareReply`]).
+pub const MIN_COMPARED_BLOCKS: u32 = 10_000;
+
+/// Nodes compared over the block range they all synced on their chain now (`compare_nodes`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompareReply {
+    /// `(lo, hi)`: the highest of the nodes' first heights and the lowest of their heights
+    /// now; `hi` is below `lo` when they have no block in common. `None` when no node asked
+    /// for is known, or one has no height.
+    pub range: Option<(u32, u32)>,
+    /// Each node's figures, in the order asked; none over fewer than
+    /// [`MIN_COMPARED_BLOCKS`] blocks.
+    pub nodes: Vec<NodeRange>,
+}
+
+/// What a node used over a compared range: between its first rows at or above each end, each
+/// row from the finest tier that holds it, with nothing interpolated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeRange {
+    /// The node's id.
+    pub node: String,
+    /// The heights of its two rows.
+    pub heights: (u32, u32),
+    /// `None` when either row did not measure it ([`cpu`]), or it fell; so are `written`
+    /// ([`io`]) and `net_in`.
+    pub cpu_secs: Option<f64>,
+    pub written: Option<u64>,
+    pub net_in: Option<u64>,
+    /// Seconds between the rows on the wall clock.
+    pub wall_secs: u64,
+    /// Seconds a run of the node was live between them.
+    pub up_secs: u64,
+    /// The computer's busy CPU-seconds over its recorded seconds, between its first rows at
+    /// or after the node's two: the load the node ran beside. `None` as for `cpu_secs`.
+    pub machine_cores: Option<f64>,
+}
+
+impl NodeRange {
+    /// `node`'s figures from its row `from` to its row `to`, and the computer's rows at
+    /// their times; `None` when either has no height.
+    pub fn between(
+        node: String,
+        from: &Row,
+        to: &Row,
+        machine: Option<(&Row, &Row)>,
+    ) -> Option<Self> {
+        let cpu_rose = |a: &Row, b: &Row| {
+            let rose = cpu(b)?.cpu_secs - cpu(a)?.cpu_secs;
+            (rose.is_finite() && rose >= 0.0).then_some(rose)
+        };
+        let rose = |count: fn(&Row) -> Option<u64>| count(to)?.checked_sub(count(from)?);
+        let machine_cores = machine.and_then(|(a, b)| {
+            let secs = b.up_secs.checked_sub(a.up_secs).filter(|secs| *secs > 0)?;
+            Some(cpu_rose(a, b)? / float(secs))
+        });
+        Some(Self {
+            node,
+            heights: (from.height?, to.height?),
+            cpu_secs: cpu_rose(from, to),
+            written: rose(|row| Some(io(row)?.written)),
+            net_in: rose(|row| live(row)?.net_in),
+            wall_secs: to.t.saturating_sub(from.t),
+            up_secs: to.up_secs.saturating_sub(from.up_secs),
+            machine_cores,
+        })
+    }
+}
+
 /// The points of one series from stored `rows` (in the order they were taken) of a tier whose
 /// rows are `step_secs` apart. Only rows newer than `since` give points; a row at or before it
 /// can still start the first point's interval.

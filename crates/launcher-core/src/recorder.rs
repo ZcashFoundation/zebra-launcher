@@ -31,11 +31,11 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources, NodeStats,
-    Status,
+    MAX_NODES, MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources,
+    NodeStats, Status,
     history::{
-        self, GAP_STEPS, ReadyWindow, Row, SeriesKind, SeriesReply, Span, ready_window,
-        series_from_rows,
+        self, CompareReply, GAP_STEPS, MIN_COMPARED_BLOCKS, NodeRange, ReadyWindow, Row,
+        SeriesKind, SeriesReply, Span, ready_window, series_from_rows,
     },
     peers::{COLUMNS, PeerHistory, peer_columns},
     perf::PerfBlock,
@@ -159,6 +159,27 @@ pub enum RecMsg {
     /// A network's perf records from a Unix ms on ([`RecorderHandle::perf_blocks`]), answered
     /// as soon as it comes.
     PerfBlocks(Network, u64, oneshot::Sender<Vec<PerfBlock>>),
+    /// Nodes compared over the range they all synced ([`RecorderHandle::compare`]), answered
+    /// as soon as it comes.
+    Compare(Vec<String>, oneshot::Sender<CompareReply>),
+}
+
+/// The most names a request for series or a comparison reads: every node, Zeal's and the
+/// computer's.
+pub const MAX_NAMES: usize = MAX_NODES + 2;
+
+/// The first [`MAX_NAMES`] of `names`, each once.
+fn bounded(names: Vec<String>) -> Vec<String> {
+    let mut kept = Vec::with_capacity(MAX_NAMES);
+    for name in names {
+        if kept.len() == MAX_NAMES {
+            break;
+        }
+        if !kept.contains(&name) {
+            kept.push(name);
+        }
+    }
+    kept
 }
 
 /// A request for chart series: [`Recorder::series`]'s arguments and where to answer.
@@ -468,8 +489,9 @@ impl RecorderHandle {
     }
 
     /// The chart series of `nodes` from the stored history, as [`Recorder::series`] builds
-    /// them, answered by the Recorder's thread over a oneshot as soon as the message comes.
-    /// `None` when it does not answer within [`SERIES_WAIT`]: it ended, or its disk stalls.
+    /// them, answered by the Recorder's thread over a oneshot as soon as the message comes:
+    /// of the first [`MAX_NAMES`] names, each once. `None` when it does not answer within
+    /// [`SERIES_WAIT`]: it ended, or its disk stalls.
     pub async fn series(
         &self,
         nodes: Vec<String>,
@@ -479,7 +501,7 @@ impl RecorderHandle {
     ) -> Option<SeriesReply> {
         let (reply, answer) = oneshot::channel();
         let query = SeriesQuery {
-            names: nodes,
+            names: bounded(nodes),
             kind,
             span,
             since,
@@ -500,6 +522,15 @@ impl RecorderHandle {
         let (reply, answer) = oneshot::channel();
         let query = (nodes, range, since, reply);
         self.tx.send(RecMsg::PeerHistory(query)).ok()?;
+        tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
+    }
+
+    /// The first [`MAX_NAMES`] of `nodes`, each once, compared as [`Recorder::compare`] does,
+    /// answered as [`series`](Self::series) are. Only on demand: it reads every stored row of
+    /// each node's chain.
+    pub async fn compare(&self, nodes: Vec<String>) -> Option<CompareReply> {
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(RecMsg::Compare(bounded(nodes), reply)).ok()?;
         tokio::time::timeout(SERIES_WAIT, answer).await.ok()?.ok()
     }
 
@@ -718,6 +749,7 @@ impl Recorder {
                 RecMsg::PerfBlocks(network, since, reply) => {
                     self.answer_perf(network, since, reply)
                 }
+                RecMsg::Compare(names, reply) => self.answer_compare(&names, reply),
             }
         }
 
@@ -913,6 +945,7 @@ impl Recorder {
             RecMsg::Series(query) => self.answer(query),
             RecMsg::PeerHistory(query) => self.answer_peers(query),
             RecMsg::PerfBlocks(network, since, reply) => self.answer_perf(network, since, reply),
+            RecMsg::Compare(names, reply) => self.answer_compare(&names, reply),
             message => self.pending.push(message),
         }
     }
@@ -981,6 +1014,63 @@ impl Recorder {
             })
             .collect();
         SeriesReply { at, since, series }
+    }
+
+    /// `names`' nodes compared over the block range they all synced on their chain now: from
+    /// the highest of their first heights to the lowest of their heights now. Each node's
+    /// figures run between its first rows at or above the two ends, and the computer's
+    /// between its first rows at or after their times, each read from the finest tier that
+    /// holds it (`Series::finest_rows`); none over fewer than [`MIN_COMPARED_BLOCKS`]
+    /// blocks. A name of no node is left out. It reads every stored
+    /// row of each node's chain.
+    pub fn compare(&self, names: &[String]) -> CompareReply {
+        let at = self.latest.borrow().at;
+        let now = if at == 0 { unix(SystemTime::now()) } else { at };
+        let nodes: Vec<(&NodeSeries, Vec<Row>)> = (names.iter())
+            .filter_map(|name| self.nodes.iter().find(|node| node.feed.id.as_str() == name))
+            .map(|node| {
+                let mut rows = node.series.finest_rows(node.series.chain_since(), now);
+                rows.retain(|row| row.height.is_some());
+                (node, rows)
+            })
+            .collect();
+        let ends: Option<Vec<(u32, u32)>> = (nodes.iter())
+            .map(|(_, rows)| Some((rows.first()?.height?, rows.last()?.height?)))
+            .collect();
+        let range = ends.and_then(|ends| {
+            let lo = ends.iter().map(|(first, _)| *first).max()?;
+            Some((lo, ends.iter().map(|(_, last)| *last).min()?))
+        });
+        let mut reply = CompareReply {
+            range,
+            nodes: Vec::new(),
+        };
+        let enough = |(lo, hi): &(u32, u32)| hi.checked_sub(*lo) >= Some(MIN_COMPARED_BLOCKS);
+        let Some((lo, hi)) = range.filter(enough) else {
+            return reply;
+        };
+        let reached =
+            |rows: &[Row], height| rows.iter().copied().find(|row| row.height >= Some(height));
+        let windows: Vec<(&NodeSeries, Row, Row)> = (nodes.iter())
+            .filter_map(|(node, rows)| Some((*node, reached(rows, lo)?, reached(rows, hi)?)))
+            .collect();
+        let from = windows.iter().map(|(_, first, _)| first.t).min();
+        let machine = self.machine.series.finest_rows(from.unwrap_or(now), now);
+        let at = |t: u64| machine.iter().find(|row| row.t >= t);
+        let nodes = windows.iter().filter_map(|(node, first, last)| {
+            let id = node.feed.id.to_string();
+            NodeRange::between(id, first, last, at(first.t).zip(at(last.t)))
+        });
+        reply.nodes = nodes.collect();
+        reply
+    }
+
+    /// Answers a comparison, unless its asker stopped waiting.
+    fn answer_compare(&self, names: &[String], reply: oneshot::Sender<CompareReply>) {
+        if !reply.is_closed() {
+            // The asker may stop waiting meanwhile.
+            let _ = reply.send(self.compare(names));
+        }
     }
 
     /// Answers a request for series, unless its asker stopped waiting.

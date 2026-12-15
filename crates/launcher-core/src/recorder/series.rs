@@ -246,6 +246,21 @@ impl Series {
         rows
     }
 
+    /// Every row from `from` on, each from the finest tier that holds its time: the 10-minute
+    /// rows before the first minute row, the minute rows before the ring's first, then the
+    /// ring's, as [`Self::rows`] reads them.
+    pub fn finest_rows(&self, from: u64, until: u64) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        for span in [Span::All, Span::D7, Span::H6] {
+            let finer = self.rows(span, from, until);
+            if let Some(first) = finer.first() {
+                rows.retain(|row| row.t < first.t);
+            }
+            rows.extend(finer);
+        }
+        rows
+    }
+
     /// When the oldest row of `tier` was taken: the first of its oldest file
     /// ([`store::oldest_row`]), or of its rows not written yet when no file has one.
     pub fn oldest(&self, tier: Tier) -> Option<u64> {

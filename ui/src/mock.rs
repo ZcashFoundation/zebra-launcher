@@ -80,7 +80,9 @@ use launcher_types::{
     LogCounts, LogLevel, LogLine, LogStream, MachineResources, MetricsSnapshot, Network,
     NodeDataDirChoice, NodeDetails, NodeId, NodeInfo, NodeResources, NodeStats, OpenTarget, Phase,
     RpcProblem, RpcProblemKind, Settings, StaleProcessInfo, Status, UpdateHealthFailure,
-    UpdateInfo, UpdateMode, UpdateState, metrics::METRICS_INTERVAL,
+    UpdateInfo, UpdateMode, UpdateState,
+    history::{CompareReply, NodeRange},
+    metrics::METRICS_INTERVAL,
 };
 use leptos::prelude::*;
 
@@ -1108,6 +1110,31 @@ fn log_lines(mock: Mock) {
         },
         Duration::from_millis(400),
     );
+}
+
+/// `names`' mock nodes compared over a made-up 120,000 blocks they all synced, each a little
+/// dearer than the one before; a name of no node is left out, as the backend leaves it.
+pub async fn compare_nodes(names: &[String]) -> CompareReply {
+    sleep(50).await;
+    let ids: Vec<NodeId> = nodes::list().into_iter().map(|info| info.id).collect();
+    let known = names
+        .iter()
+        .filter(|name| ids.iter().any(|id| id.as_str() == *name));
+    let (lo, hi) = (2_950_000, 3_070_000);
+    let nodes = known.zip(1_u32..).map(|(name, n)| NodeRange {
+        node: name.clone(),
+        heights: (lo + n, hi + 2 * n),
+        cpu_secs: Some(8_400.0 * f64::from(n + 2)),
+        written: Some(14_000_000_000 * u64::from(n + 2)),
+        net_in: Some(11_500_000_000 + 600_000_000 * u64::from(n)),
+        wall_secs: 9_000 + 1_800 * u64::from(n),
+        up_secs: 8_800 + 1_800 * u64::from(n),
+        machine_cores: Some(3.0 + 0.5 * f64::from(n)),
+    });
+    CompareReply {
+        range: Some((lo, hi)),
+        nodes: nodes.collect(),
+    }
 }
 
 pub async fn get_settings() -> Settings {

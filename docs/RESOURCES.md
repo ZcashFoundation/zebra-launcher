@@ -377,7 +377,7 @@ Windows needs none of this: the job keeps the totals.
 | `supervisor.rs`, `supervisor/actor.rs` | `SupervisorHandle::watch_probe`. `install_run` sets the probe and `finalize` clears it. On Linux, with `SupervisorConfig::final_readings`, the exit waiter holds an exited zebrad unreaped for the run's final reading (`waitid` with `WNOWAIT` through `libc::syscall`, since neither libc's wrapper nor nix returns the rusage), for at most `FINAL_READING_WAIT` (2 s). It tells the actor of the exit first (`ChildEvent::ExitSeen`), so a stop whose grace period ends during the hold is not escalated to a kill. |
 | `firstrun.rs` | `volume(path) -> io::Result<Volume>`. `free_space` becomes `volume(path)?.available`. |
 | `diagnostics.rs` | `resources_section(node, machine) -> String`, for Copy diagnostics. |
-| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `FORGET_WAIT`), and the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`). `series.rs`: each series' rows, rings and runs, and the rows a span reads (`Series::rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `note_network`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `rows_back_to`. |
+| `recorder.rs`, `recorder/series.rs`, `recorder/store.rs` | The [history on disk](#history-on-disk). `recorder.rs`: the Recorder thread (`channel`, `spawn`, `RecMsg`, `NodeFeed`, `Sources`, `Recorder::tick_at`, `Latest`, `RecorderHandle::flush`) the chain state sizes (`SIZE_TICKS`, `Recorder::wait_for_sizes`), the messages between ticks (`Recorder::receive_between_ticks`), forgetting a node's history (`forget`, `FORGET_WAIT`), the chart series (`Recorder::series`, `RecorderHandle::series`, `SERIES_WAIT`, `MAX_NAMES`), and the common range (`Recorder::compare`, `RecorderHandle::compare`). `series.rs`: each series' rows, rings and runs, the rows a span reads (`Series::rows`) and those of the finest tier at each time (`Series::finest_rows`). `store.rs`: `SeriesStore` (open with crash recovery, `append`, `flush`, `close`, `start_run`, `end_run`, `note_network`, `unwritten`), `prune`, `forget`, and the readers `read_rows`, `tier_files`, `newest_row` and `rows_back_to`. |
 | `paths.rs` | `NodePaths::history_dir`, `node_json` and `runs_jsonl`; `Paths::zeal_history_dir` and `machine_history_dir`. |
 
 Nothing moves: `ChildHandle`, `Job` and `firstrun` change in place. If the Windows reader
@@ -1022,7 +1022,9 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   `get_series` command (`src-tauri/src/commands.rs`), sends `RecMsg::Series` and waits at
   most 10 s (`SERIES_WAIT`) for the answer on a oneshot; the thread answers as the message
   comes, between ticks or within one, and skips a request whose asker stopped waiting. A name is a node's id, `zeal` or
-  `machine`; a name with no series gets none. Each series is
+  `machine`; a name with no series gets none. The handle asks for each name once and for the
+  first 10 at most (`MAX_NAMES`: every node, Zeal's and the computer's), so a caller cannot
+  have the thread build one series many times. Each series is
   `launcher_types::history::series_from_rows` over the rows its span reads
   (`Series::rows`): the 6 h ring for 1 and 6 hours; the 1-minute tier for 1 and 7 days and
   the 10-minute tier for 30 days and all, from the tier's files (`store::rows_back_to`)
@@ -1075,6 +1077,22 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   answer carries the columns' `width`: All's grows with the stored span and moves when
   pruning does, so a chart whose width or nodes differ from those it holds asks again without
   `since`.
+- **Common range.** `RecorderHandle::compare(nodes)`, for the app's `compare_nodes` command,
+  sends `RecMsg::Compare` with the first 10 names, each once, and is answered as series are
+  (`history::CompareReply`). It compares the nodes over the block range they all synced on
+  their chain now: from the highest of their first heights to the lowest of their heights
+  now, each read from the node's rows since its network last changed that have a height.
+  Each node's figures run between its first rows at or above the two ends
+  (`history::NodeRange`): CPU-seconds, bytes written and received (each `null` when a row
+  did not measure it or the counter fell), wall and running seconds, and the computer's busy
+  cores over the same time, its busy CPU-seconds over its recorded seconds between its first
+  rows at or after the node's two (the load the node ran beside). Each row comes from the
+  finest tier that holds its time (`Series::finest_rows`: the 10-minute rows before the first
+  minute row, the minute rows before the ring's first, then the ring), with nothing
+  interpolated, so the heights of a node's two rows come with its figures. Over fewer than
+  10,000 blocks (`MIN_COMPARED_BLOCKS`) the answer gives the range and no figures; a name of
+  no node is left out. It reads every stored row of each node's chain, and holds them while
+  it answers, so it is asked only on demand, never on a timer.
 - **After the clock stepped back** (NTP, or a dual-boot computer whose clock keeps local
   time), the rows are still read in the order they were taken, but `series_from_rows`
   gives a point only to a row taken at or before the time of every row after it. The rows

@@ -9,7 +9,7 @@ use launcher_types::{
     NodeUpdate, OpenTarget, PeerInfo, ReleaseInfo, Settings, StaleProcessInfo, Status, Tick,
     UpdateHealthFailure, UpdateInfo, UpdateState, events,
     herd::HerdView,
-    history::{SeriesKind, SeriesReply, Span},
+    history::{CompareReply, SeriesKind, SeriesReply, Span},
     map::{GeoCmd, Origins},
     peers::{PeerHistory, PeersQuery, PeersReport},
     status::StatusDoc,
@@ -598,6 +598,22 @@ pub async fn get_series(
         since,
     };
     Ok(tauri::invoke("get_series", &args).await?)
+}
+
+#[derive(Serialize)]
+struct CompareArgs<'a> {
+    nodes: &'a [String],
+}
+
+/// `nodes` (ids) compared over the block range they all synced, from the stored history
+/// ([`CompareReply`]); no figures over fewer than 10,000 blocks. Only on demand, never on a
+/// timer: it reads every stored row of each node's chain.
+#[expect(dead_code, reason = "the Overview's common range (M6 S10) asks for it")]
+pub async fn compare_nodes(nodes: &[String]) -> ApiResult<CompareReply> {
+    if !is_tauri() {
+        return Ok(wire(mock::compare_nodes(nodes).await)?);
+    }
+    Ok(tauri::invoke("compare_nodes", &CompareArgs { nodes }).await?)
 }
 
 /// What the first-run flow shows: the default data directory, its free space and any alpha.4

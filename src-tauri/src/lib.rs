@@ -109,6 +109,7 @@ pub fn run() {
             commands::geoip,
             commands::get_node_docs,
             commands::get_series,
+            commands::compare_nodes,
             commands::get_peer_history,
             commands::get_herd,
             commands::get_status_doc,

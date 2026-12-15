@@ -38,6 +38,7 @@ const COMMANDS: &[&str] = &[
     "geoip",
     "get_node_docs",
     "get_series",
+    "compare_nodes",
     "get_peer_history",
     "get_herd",
     "get_status_doc",

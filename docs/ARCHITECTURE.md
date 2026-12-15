@@ -76,7 +76,7 @@ where its work blocks on the disk. Nothing takes a lock ([No mutexes](DEVELOPMEN
 | Geo, one | a task; the table's build on `spawn_blocking` | the GeoIP table in `geoip/` and its download, only when asked ([MAP.md](MAP.md#geoip)) | `watch<GeoView>`: the job's state and the table, whose lookups take `&self` | PeerWatch, the crawler; `geoip` sends it Fetch or Cancel |
 | Crawler, one | a task that follows the Network crawling setting and, while it is on, runs the crawl on the thread `zeal-p2p` (a current-thread runtime, whose one blocking thread `zeal-p2p-dns` resolves the seeders); each change of the setting ends that crawl, so off and on again, however quickly, starts a fresh one, and after a panic it waits for the setting to turn off ([MAP.md](MAP.md#network-crawling)) | in that thread's memory only: the crawl table, the probes and listener connections, the first sightings, and the limits and budgets, all dropped when crawling turns off | `watch<Arc<CrawlView>>`: cells and counts, no IP; each block's first sighting over `mpsc<Heard>` (32), with no IP; `Arc<P2pCounters>`, atomics that outlive the crawl | Origins (the sightings); `get_peers` (the view, on Mainnet's map); the Recorder (the counters' bytes, as Zeal's `ni` and `no`) |
 | Origins, one | a task; not started again after a panic | while crawling is on, Mainnet's blocks (≤ 1,000) with their counts, the `getblock` bucket and the blocks due to be asked again, cleared at each change of the setting: off, or off and on again ([MAP.md](MAP.md#block-origins)) | `watch<Arc<OriginsView>>`: places, countries, tags and counts, no IP; `OriginsView::origins` answers from it with no round trip | `get_origins` |
-| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl`; the perf records' files ([PERF.md](PERF.md#storage)) | `watch<Arc<Latest>>`; series, peer-history and perf-record answers | `get_series`, `get_peer_history`, the Alerts task |
+| Recorder, one | the thread `zeal-recorder` | every series' history files, 6 h ring, `node.json` and `runs.jsonl`; the perf records' files ([PERF.md](PERF.md#storage)) | `watch<Arc<Latest>>`; series, peer-history, comparison and perf-record answers | `get_series`, `get_peer_history`, `compare_nodes`, the Alerts task |
 | Alerts, one | a task, which starts its actor again from `alerts.json` after a panic; each write on `spawn_blocking` | the alert rules' state (`alerts.json`), `events.jsonl`, the newest 50 alerts ([ALERTS.md](ALERTS.md#the-alerts-task)); the perf probe sets and records ([PERF.md](PERF.md#records)); it asks no node anything | `watch<Arc<StatusDoc>>` every 10 s; each alert on a bounded `mpsc` for the webhook; each network's `watch<PerfPlan>`; each perf record to the Recorder | the app's state (`Zeal::status`), the Notifier, the status server |
 | Notifier, one | a task, which starts its actor again from `outbox.json` after a panic and counts the restart for ZEAL ERROR; each write on `spawn_blocking` | `outbox.json`, the webhook's POSTs, the heartbeat's GETs and the digest ([ALERTS.md](ALERTS.md#webhook)) | `watch<NotifierHealth>` | the Alerts task |
 | Status server, one when on | an accept task that gives each connection one of 16 slots and closes one past them, a task per connection, and a task that turns each status document into JSON once ([ALERTS.md](ALERTS.md#status-server)) | its listener | `GET /status` and `/healthz` | HTTP clients |
@@ -443,6 +443,14 @@ with the answer's `since` empty. For a span read
 from a coarser tier the Dashboard asks from the start of the step that held `at`, whose
 row stood for the step while it was open, and replaces its points from there. The mock
 answers from rows it keeps of its own samples.
+`get_series` asks for each name once and for the first 10 at most (every node, `zeal` and
+`machine`). `compare_nodes {nodes}` compares the named nodes over the block range they all
+synced on their chain now (`history::CompareReply`): each node's CPU-seconds, bytes written
+and received, wall and running seconds, and the computer's busy cores, between its first
+stored rows at or above the range's two ends; no figures over fewer than 10,000 blocks. It
+reads every stored row of each node's chain, so it is asked only on demand (see "Common
+range" in [The Recorder thread](RESOURCES.md#the-recorder-thread)). The mock answers a
+made-up range.
 
 Events carry changes the UI did not ask for:
 
@@ -1112,7 +1120,9 @@ Zeal's (`zeal`) or the computer's (`machine`), from the 6 h ring for 1 and 6 hou
 1-minute tier for 1 and 7 days and the 10-minute tier for 30 days and all, built by
 `history::series_from_rows`, for the `get_series` command. Peer history comes the same way
 (`RecorderHandle::peer_history` sends `RecMsg::PeerHistory`): each node's `ab` and `pc` in at
-most 60 columns, for the `get_peer_history` command. `Zeal::recorder` keeps its
+most 60 columns, for the `get_peer_history` command. So do comparisons over the block range a
+list of nodes all synced (`RecorderHandle::compare` sends `RecMsg::Compare`), for the
+`compare_nodes` command. `Zeal::recorder` keeps its
 handle. The Dashboard's charts and sparklines read it (below).
 
 **Dashboard.** The Dashboard's charts and sparklines draw the stored history.
