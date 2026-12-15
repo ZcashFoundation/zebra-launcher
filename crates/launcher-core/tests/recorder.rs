@@ -2643,3 +2643,27 @@ fn the_recorder_stores_and_serves_perf_records() {
     assert_eq!(stored, [perf_block(1, t), perf_block(2, t + 1)]);
     assert_eq!(ask(&mut recorder, t + 1), [perf_block(2, t + 1)]);
 }
+
+/// A perf record that cannot be written is a failing Recorder write: ZEAL ERROR `recorder`
+/// reads `failing_since`, which a later write that works clears.
+#[test]
+fn a_perf_write_that_fails_is_a_failing_recorder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, tx, _zeal) = recorder(dir.path(), &node, 1);
+    let failing = |recorder: &Recorder| recorder.latest().borrow().failing_since;
+    // A file where the perf folder goes.
+    fs::create_dir_all(paths.perf_dir().parent().expect("a parent")).expect("a folder");
+    fs::write(paths.perf_dir(), "not a folder").expect("a file in its place");
+    let t = T0 * 1_000;
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(1, t)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0));
+    assert_eq!(failing(&recorder), Some(T0));
+    fs::remove_file(paths.perf_dir()).expect("the file goes");
+    tx.send(RecMsg::Perf(Network::Mainnet, perf_block(2, t + 10_000)))
+        .expect("the recorder listens");
+    recorder.tick_at(at(T0 + 10));
+    assert_eq!(failing(&recorder), None);
+}

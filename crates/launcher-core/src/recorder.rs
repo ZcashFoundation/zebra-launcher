@@ -505,6 +505,8 @@ pub struct Recorder {
     sizings: Vec<Sizing>,
     /// The perf records not written yet.
     perf: Vec<(Network, PerfBlock)>,
+    /// Since when their writes have failed, as a series' `failing_since`.
+    perf_failing_since: Option<u64>,
 }
 
 /// A walk of one node's chain state, running off the thread.
@@ -540,6 +542,7 @@ impl Recorder {
             prune_failing: false,
             sizings: Vec::new(),
             perf: Vec::new(),
+            perf_failing_since: None,
         }
     }
 
@@ -678,7 +681,7 @@ impl Recorder {
         let flush_every = u64::from(self.config.flush_ticks.max(1));
         if self.ticks.is_multiple_of(flush_every) {
             self.for_each_series(|series| series.flush(t));
-            self.flush_perf();
+            self.flush_perf(t);
         }
         if self.ticks % PRUNE_TICKS == 1 {
             self.prune(t);
@@ -706,7 +709,7 @@ impl Recorder {
         self.tick_at(now);
         let t = unix(now);
         self.for_each_series(|series| series.flush_and_sync(t));
-        self.flush_perf();
+        self.flush_perf(t);
         for done in self.checkpoints.drain(..) {
             let _ = done.send(());
         }
@@ -723,7 +726,7 @@ impl Recorder {
         }
         self.zeal.finish(t);
         self.for_each_series(|series| series.close(t));
-        self.flush_perf();
+        self.flush_perf(t);
         self.flushed.store(true, Ordering::Release);
         for done in self.checkpoints.drain(..) {
             let _ = done.send(());
@@ -984,13 +987,17 @@ impl Recorder {
 
     /// Appends the perf records taken since the last flush; on a failure they are dropped,
     /// so a retry never writes one twice.
-    fn flush_perf(&mut self) {
+    fn flush_perf(&mut self, now: u64) {
         if self.perf.is_empty() {
             return;
         }
         let perf = std::mem::take(&mut self.perf);
-        if let Err(err) = store::append_perf(&self.config.paths.perf_dir(), &perf) {
-            tracing::warn!(%err, records = perf.len(), "could not write the perf records");
+        match store::append_perf(&self.config.paths.perf_dir(), &perf) {
+            Ok(()) => self.perf_failing_since = None,
+            Err(err) => {
+                tracing::warn!(%err, records = perf.len(), "could not write the perf records");
+                self.perf_failing_since.get_or_insert(now);
+            }
         }
     }
 
@@ -1074,6 +1081,7 @@ impl Recorder {
             .map(|node| &node.series)
             .chain([&self.zeal.series, &self.machine.series])
             .filter_map(|series| series.failing_since)
+            .chain(self.perf_failing_since)
             .min()
     }
 
