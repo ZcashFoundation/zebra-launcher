@@ -3,7 +3,8 @@
 //! oldest; a 400 is dropped and a 429 waits for its Retry-After, which never shortens the
 //! backoff and which only a new URL cuts short; the heartbeat GET stops while an alert is stuck
 //! at the webhook or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a
-//! digest goes out. No log line, whatever its level, holds a URL.
+//! digest goes out; the Notifier ends with the settings. No log line, whatever its level, holds
+//! a URL.
 
 use std::{
     path::Path,
@@ -580,4 +581,21 @@ async fn a_settings_change_keeps_the_retry_after_unless_the_url_changes() {
     assert_eq!(posted.body["text"], "[bench] later");
     assert!(posted.at - changed < Duration::from_secs(1));
     run.end().await;
+}
+
+#[tokio::test]
+async fn the_notifier_ends_once_the_settings_are_gone() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let run = start(&dir.path().join("outbox.json"), webhook(dead()), timing());
+    // The Alerts task keeps its sender while the Notifier holds its status document: the
+    // settings, which end with Zeal, end the Notifier.
+    let Run {
+        alerts,
+        settings,
+        task,
+        ..
+    } = run;
+    drop(settings);
+    within(task).await.expect("the Notifier ends cleanly");
+    drop(alerts);
 }

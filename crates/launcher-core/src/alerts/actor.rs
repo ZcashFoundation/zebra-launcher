@@ -142,8 +142,9 @@ pub fn channel() -> (mpsc::Sender<Forget>, mpsc::Receiver<Forget>) {
 }
 
 /// Starts the task, which forgets what `forget` names and ends once every receiver of the
-/// status document is gone. Returns that document, following its changes, and the alerts
-/// raised, for the Notifier. Must be called inside a Tokio runtime.
+/// status document is gone: the Notifier drops its own once the settings actor ends. Returns
+/// that document, following its changes, and the alerts raised, for the Notifier. Must be
+/// called inside a Tokio runtime.
 pub fn spawn(
     config: AlertsConfig,
     sources: Sources,

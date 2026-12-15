@@ -100,6 +100,7 @@ pub struct Sources {
     pub status: watch::Receiver<Arc<StatusDoc>>,
     /// The Recorder's rows, for the digest's last 24 h.
     pub latest: watch::Receiver<Arc<Latest>>,
+    /// The settings, whose sender's end, with Zeal's, ends the Notifier.
     pub settings: watch::Receiver<Settings>,
 }
 
@@ -120,8 +121,10 @@ struct Item {
     alert: Alert,
 }
 
-/// Starts the Notifier from `outbox.json`; it sends what `alerts` brings and ends once that
-/// channel closes. Must be called inside a Tokio runtime.
+/// Starts the Notifier from `outbox.json`; it sends what `alerts` brings. It ends once that
+/// channel closes or the settings' sender is gone: the Alerts task, which holds `alerts`'
+/// sender, ends only once the Notifier has dropped its status document, while the settings
+/// actor ends with Zeal. Must be called inside a Tokio runtime.
 pub fn spawn(
     config: NotifierConfig,
     mut alerts: mpsc::Receiver<Alert>,
@@ -200,7 +203,10 @@ impl Notifier<'_> {
                     None => return,
                 },
                 Ok(()) = self.sources.status.changed() => self.ticked = Instant::now(),
-                Ok(()) = self.sources.settings.changed() => self.reconfigured(),
+                changed = self.sources.settings.changed() => match changed {
+                    Ok(()) => self.reconfigured(),
+                    Err(_) => return,
+                },
                 () = sleep_until(self.retry_at), if due => self.post().await,
                 _ = heartbeat.tick() => self.heartbeat().await,
                 () = sleep_until(digest_at) => {
