@@ -263,15 +263,15 @@ read as Zeal starts; one it cannot bind is logged as a warning, and Zeal runs wi
 | Another path | 404 |
 | Another method | 405, with `Allow: GET` |
 
-- **Connections.** At most 16 at once: the 17th waits in the system's queue until one closes.
-  HTTP/1.1 only, no h2c.
+- **Connections.** At most 16 at once: a 17th is closed as soon as it is accepted. HTTP/1.1
+  only, no h2c.
 - **Heads.** A request head of at most 8 KiB (431 past it) that arrives within 5 s; a kept-alive
   connection that sends no new request closes after 5 s too.
-- **Lifetime.** A connection is closed 30 s after it was accepted, so a client too slow to take
-  its answer frees its slot.
+- **Slow readers.** A connection whose client takes nothing of its answer for 30 s is dropped,
+  which frees its slot. A connection has no other age limit: one that keeps asking stays.
 - **No authentication.** The address is the only gate. It is loopback unless set otherwise, and
   an address beyond this computer is served with a warning in Zeal's log: whoever reaches it
   reads the document. No client address is logged ([SECURITY.md](SECURITY.md#threat-model-summary)).
 
-The listener's bounds are in `http::serve`, which takes any router: the website's listener
-(M8) is to serve its own routes through it.
+The listener's bounds are in `http::serve`, which takes the number of connections and any
+router: the website's listener (M8) is to serve its own routes through it.

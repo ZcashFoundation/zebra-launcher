@@ -52,7 +52,8 @@ What the launcher protects:
   loopback is never a default: one set explicitly is served, with a warning in Zeal's log. It
   answers only `GET` of the document, which holds counts, never a peer address, a URL or a
   token ([ALERTS.md](ALERTS.md#status-document)), and of `/healthz`. Each connection is bounded
-  (16 at once, an 8 KiB head within 5 s, 30 s in all), and no client address is logged.
+  (16 at once, an 8 KiB head within 5 s, dropped once its client takes nothing for 30 s), and
+  no client address is logged.
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs
   without secrets; bundling and signing run in the `release` environment (required
   reviewer, no restored caches); actions are pinned by SHA.

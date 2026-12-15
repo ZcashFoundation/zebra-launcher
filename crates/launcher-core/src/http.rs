@@ -1,15 +1,18 @@
 //! The status server (docs/ALERTS.md, "Status server"): the status document over HTTP/1.1, on
-//! hyper. [`serve`] bounds every connection: at most [`CONNECTIONS`] at once, a head of at most
-//! [`MAX_HEAD`] within [`HEAD_TIMEOUT`], and at most [`LIFETIME`] in all. It takes any router,
-//! so a later listener (the website's) serves its own routes with the same bounds;
-//! [`StatusRoutes`] is the status server's.
+//! hyper. [`serve`] bounds every connection: a cap on those served at once, past which a new one
+//! is closed; a head of at most [`MAX_HEAD`] within [`HEAD_TIMEOUT`]; and a [`WriteGuard`] that
+//! drops a client which takes nothing of its answer for [`WRITE_STALL`]. A connection has no age
+//! limit beyond those. It takes any router, so a later listener (the website's) serves its own
+//! routes with the same bounds; [`StatusRoutes`] is the status server's.
 
 use std::{
     convert::Infallible,
     future::{Future, ready},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,20 +27,23 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use launcher_types::status::StatusDoc;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     sync::{Semaphore, watch},
+    time::Sleep,
 };
 
 /// Where the status server listens unless another address is set: this computer only.
 pub const DEFAULT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9900);
-/// The connections served at once. The next waits in the system's queue until one closes.
+/// The status server's connections at once. A new one past them is closed until one ends.
 pub const CONNECTIONS: usize = 16;
 /// The largest request head, in bytes: hyper answers 431 past it.
 pub const MAX_HEAD: usize = 8 * 1024;
 /// The time a request head has to arrive in, which also closes an idle kept-alive connection.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(5);
-/// The longest a connection is served: a client too slow to take its answer is dropped.
-pub const LIFETIME: Duration = Duration::from_secs(30);
+/// The longest a write to a client may make no progress: a client too slow to take its answer
+/// is dropped.
+pub const WRITE_STALL: Duration = Duration::from_secs(30);
 /// The age, in seconds, at which `/healthz` says the Alerts task stopped ticking.
 pub const STALE_SECS: u64 = 90;
 
@@ -46,17 +52,15 @@ pub type Answer = Response<Full<Bytes>>;
 
 const TEXT: &str = "text/plain; charset=utf-8";
 
-/// Serves the connections `listener` accepts with `route`, for as long as Zeal runs. A
-/// connection is accepted only once one of [`CONNECTIONS`] slots is free.
-pub async fn serve<R, F>(listener: TcpListener, route: R)
+/// Serves the connections `listener` accepts with `route`, for as long as Zeal runs: at most
+/// `connections` at once, and one accepted past them is closed at once.
+pub async fn serve<R, F>(listener: TcpListener, connections: usize, route: R)
 where
     R: Fn(Request<Incoming>) -> F + Clone + Send + 'static,
     F: Future<Output = Answer> + Send + 'static,
 {
-    let slots = Arc::new(Semaphore::new(CONNECTIONS));
+    let slots = Arc::new(Semaphore::new(connections));
     loop {
-        let slot = Arc::clone(&slots).acquire_owned().await;
-        let slot = slot.expect("the semaphore is never closed");
         let socket = match listener.accept().await {
             Ok((socket, _)) => socket,
             Err(err) => {
@@ -65,6 +69,10 @@ where
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
+        };
+        // Closed rather than kept waiting: a connection served may last as long as it asks.
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            continue;
         };
         let route = route.clone();
         let service = service_fn(move |request| {
@@ -75,12 +83,97 @@ where
             .timer(TokioTimer::new())
             .header_read_timeout(HEAD_TIMEOUT)
             .max_buf_size(MAX_HEAD)
-            .serve_connection(TokioIo::new(socket), service);
+            .serve_connection(TokioIo::new(WriteGuard::new(socket, WRITE_STALL)), service);
         tokio::spawn(async move {
-            // A connection's error is its client's (a refused head, a reset): nothing to log.
-            let _ = tokio::time::timeout(LIFETIME, connection).await;
+            // A connection's error is its client's (a refused head, a reset, a stalled write):
+            // nothing to log.
+            let _ = connection.await;
             drop(slot);
         });
+    }
+}
+
+/// A connection's stream whose writes fail with `TimedOut` once one has made no progress for
+/// its `stall`, so that hyper drops a client too slow to take its answer. Reads pass through:
+/// the head timeout bounds them.
+pub struct WriteGuard<S> {
+    io: S,
+    stall: Duration,
+    /// When the write that waits now fails; `None` while writes make progress.
+    stalled: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> WriteGuard<S> {
+    /// Guards the writes to `io`.
+    pub fn new(io: S, stall: Duration) -> Self {
+        Self {
+            io,
+            stall,
+            stalled: None,
+        }
+    }
+
+    /// `poll`, a write's, flush's or shutdown's: as it is once ready, which ends the stall, and
+    /// `TimedOut` once it has waited `stall`.
+    fn guard<T>(&mut self, cx: &mut Context<'_>, poll: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
+        if poll.is_ready() {
+            self.stalled = None;
+            return poll;
+        }
+        let stall = self.stall;
+        let timer = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
+        std::task::ready!(timer.as_mut().poll(cx));
+        Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for WriteGuard<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for WriteGuard<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.io).poll_write(cx, buf);
+        this.guard(cx, poll)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        this.guard(cx, poll)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.io).poll_flush(cx);
+        this.guard(cx, poll)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.io).poll_shutdown(cx);
+        this.guard(cx, poll)
     }
 }
 
@@ -100,7 +193,7 @@ pub async fn spawn_status(
         );
     }
     let routes = StatusRoutes::new(doc);
-    tokio::spawn(serve(listener, move |request| {
+    tokio::spawn(serve(listener, CONNECTIONS, move |request| {
         ready(routes.route(&request))
     }));
     tracing::info!(%bound, "the status server listens");

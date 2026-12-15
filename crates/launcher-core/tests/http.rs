@@ -1,14 +1,18 @@
 //! The status server (`launcher_core::http`) over raw sockets: `/` and `/status` serve the
 //! current document and `/healthz` follows the Alerts tick; another method and another path are
-//! refused; a head over 8 KiB gets 431; a slow head is dropped at 5 s; the 17th connection waits
-//! for a free one; and an address beyond this computer is served with a warning.
+//! refused; a head over 8 KiB gets 431; a slow head is dropped at 5 s; the 17th connection is
+//! closed; a connection that keeps asking has no age limit, while a write that waits 30 s on a
+//! slow reader fails; and an address beyond this computer is served with a warning.
 
 use std::{
+    io::ErrorKind,
     net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use http_body_util::Full;
+use hyper::{Response, body::Bytes};
 use launcher_core::{
     alerts::{
         RuleState,
@@ -21,9 +25,9 @@ use launcher_types::status::{Mode, StatusDoc};
 use serde_json::Value;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
-    time::{Instant, timeout},
+    time::Instant,
 };
 use tracing::Level;
 use tracing_subscriber::layer::SubscriberExt;
@@ -183,30 +187,85 @@ async fn a_slow_head_is_dropped_at_5_s() {
 }
 
 #[tokio::test]
-async fn the_17th_connection_waits_for_a_free_one() {
+async fn the_17th_connection_is_closed_while_16_are_open() {
     let (addr, _docs) = server(doc(now(), "bench")).await;
     // Sixteen connections that send nothing take every slot, until their head times out at 5 s.
     let mut idle = Vec::new();
     for _ in 0..16 {
         idle.push(TcpStream::connect(addr).await.expect("connects"));
     }
-    let mut waiting = TcpStream::connect(addr)
-        .await
-        .expect("queued by the system");
+    // The system accepts the 17th, and the server closes it unanswered.
+    let mut closed = TcpStream::connect(addr).await.expect("connects");
     let ask = request("GET", "/healthz");
-    waiting.write_all(ask.as_bytes()).await.expect("sends");
+    closed.write_all(ask.as_bytes()).await.expect("sends");
     let mut answer = String::new();
-    let early = timeout(Duration::from_secs(1), waiting.read_to_string(&mut answer));
+    // A close with the request unread is a reset, which some systems report as an error.
+    let read = within(closed.read_to_string(&mut answer)).await;
     assert!(
-        early.await.is_err(),
-        "answered while 16 are open: {answer:?}"
+        answer.is_empty(),
+        "answered while 16 are open: {answer:?} ({read:?})"
     );
-    // One closes: the 17th is accepted and answered.
+    // One closes: once the server sees it, a new connection is answered.
     drop(idle.pop());
-    within(waiting.read_to_string(&mut answer))
-        .await
-        .expect("reads");
-    assert_eq!(parse(&answer), (200, "ok".into()));
+    within(async {
+        loop {
+            let mut stream = TcpStream::connect(addr).await.expect("connects");
+            stream.write_all(ask.as_bytes()).await.expect("sends");
+            let mut answer = String::new();
+            if stream.read_to_string(&mut answer).await.is_ok() && !answer.is_empty() {
+                assert_eq!(parse(&answer), (200, "ok".into()));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+/// A connection is not cut at an age: two requests sent at once, whose answers take 20 s each, are
+/// both answered, 40 s after the connection opened. The second is read with the first, so no head
+/// waits on the paused clock.
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_keeps_asking_is_served_past_30_s() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
+    let addr = listener.local_addr().expect("bound");
+    tokio::spawn(http::serve(listener, http::CONNECTIONS, |_request| async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        Response::new(Full::new(Bytes::from_static(b"ok")))
+    }));
+    let started = Instant::now();
+    let mut stream = TcpStream::connect(addr).await.expect("connects");
+    let first = "GET /a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    let both = format!("{first}{}", request("GET", "/b"));
+    stream.write_all(both.as_bytes()).await.expect("sends");
+    let mut answers = String::new();
+    stream.read_to_string(&mut answers).await.expect("reads");
+    assert_eq!(answers.matches("HTTP/1.1 200").count(), 2, "{answers:?}");
+    assert!(started.elapsed() >= Duration::from_secs(40));
+}
+
+/// A write that makes no progress for 30 s fails with `TimedOut`, and each step of progress
+/// starts the 30 s again.
+#[tokio::test(start_paused = true)]
+async fn a_write_that_waits_30_s_on_a_slow_reader_fails() {
+    let (mut client, server) = tokio::io::duplex(1024);
+    let mut guarded = http::WriteGuard::new(server, http::WRITE_STALL);
+    let started = Instant::now();
+    // The client takes 512 bytes at 20 s, then nothing more; it is kept open to the end.
+    let reader = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut taken = [0; 512];
+        client.read_exact(&mut taken).await.expect("reads");
+        client
+    });
+    let err = guarded.write_all(&[0; 4096]).await.expect_err("stalls");
+    assert_eq!(err.kind(), ErrorKind::TimedOut);
+    let waited = started.elapsed();
+    assert!(
+        (Duration::from_secs(50)..Duration::from_secs(51)).contains(&waited),
+        "failed {waited:?} in, not 30 s after the progress at 20 s"
+    );
+    drop(reader.await.expect("the reader ends"));
 }
 
 #[tokio::test]
