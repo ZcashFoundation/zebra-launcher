@@ -75,10 +75,10 @@ impl fmt::Debug for Probe {
     }
 }
 
-/// Why a connection ended: past a limit ([`BUDGET`] for the bytes), a frame the codec refused
-/// ([`Close::dropped`] when the remote closed or reset it after the handshake), or `Handshake`: a
-/// `version` or `verack` missing or out of place, or the remote closing or resetting it before
-/// both came. A listener connection always ends with one, `Age` when it lasted.
+/// Why a connection ended: past a limit (`Slow` for a late handshake, [`BUDGET`] for the bytes), a
+/// frame the codec refused ([`Close::dropped`] when the remote closed or reset it after the
+/// handshake), or `Handshake`: another message in place of their `version` or `verack`, or the
+/// remote closing or resetting it before both came. A listener connection always ends with one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Close {
     Connect,
@@ -232,13 +232,14 @@ impl Conn<'_> {
         wrote.ok().and_then(Result::ok).ok_or(Close::Write)
     }
 
-    /// Sends `out`, then reads the remote's next message, whole within the handshake limit. A
-    /// remote that closes or resets the connection here refuses the handshake, as Zebra does.
+    /// Sends `out`, then reads the remote's next message, whole within the handshake limit, else
+    /// it is `Slow`, as a busy Zebra accepting one connection a second can be. A remote that
+    /// closes or resets the connection here refuses the handshake, as Zebra does.
     async fn shake(&mut self, out: Out<'_>) -> Result<Message, Close> {
         self.send(out).await?;
         let (limit, network) = (self.params.limits.shake, self.params.network);
         let read = timeout(limit, codec::read(self, network, false)).await;
-        let read = read.map_err(|_| Close::Handshake)?.map_err(Close::Codec);
+        let read = read.map_err(|_| Close::Slow)?.map_err(Close::Codec);
         read.map_err(|c| if c.dropped() { Close::Handshake } else { c })
     }
 

@@ -107,7 +107,7 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 | Reprobes | A reachable node is probed again 6 h after its last handshake, and an open listener connection counts as one. A node stays reachable for 12 h |
 | Order | A due reprobe, then a `getaddr`, then a DNS seed, then the untried or failed entry with the newest claimed time |
 | Untried entries | At most 300 dials an hour to entries that never completed a handshake |
-| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A failed connect, a remote that is slow, silent for 3 minutes or stops reading, or one that closes or resets a connection after the handshake is such a failure. A malformed frame, a passed byte budget, or a handshake the remote refuses, closes or resets rests the IP 24 h at once: Zebra and Zakura refuse a handshake by closing the connection |
+| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A failed connect, a remote that is slow (to complete its handshake too), silent for 3 minutes or stops reading, or one that closes or resets a connection after the handshake is such a failure. A malformed frame, a passed byte budget, or a handshake the remote refuses, closes or resets rests the IP 24 h at once: Zebra and Zakura refuse a handshake by closing the connection |
 | `getaddr` | At most 2 an hour, each to the reachable node asked longest ago, and each node at most once a day |
 | Daily budget | 100 MB in and out from 00:00 UTC. Once it is spent, Zeal dials nothing and closes the listener until the next 00:00 UTC |
 
@@ -171,7 +171,7 @@ and their highest tip as its start height.
 
 - **Handshake.** Zeal connects within 3 s and sends its `version` at once. The remote's `version`
   must arrive within 3 s, then Zeal sends `verack`, and the remote's `verack` must arrive within
-  3 s. Anything else in their place ends the connection.
+  3 s; a late one is a slow remote, tried again. Anything else in their place ends the connection.
 - **Probe.** When a `getaddr` is due, Zeal sends one and waits at most 10 s for a real dump: more
   than one entry, or one that is not the node itself, answering meanwhile as the listener does.
   Then, or right after the handshake when no `getaddr` is due, it closes. A node that closes or

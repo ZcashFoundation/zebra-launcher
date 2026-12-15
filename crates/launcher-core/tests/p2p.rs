@@ -252,7 +252,8 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
         ..short
     };
     let cases = [
-        (fault(Fault::NoVerack), LISTEN, short, Close::Handshake),
+        // A remote too slow to complete the handshake, not one that refused it.
+        (fault(Fault::NoVerack), LISTEN, short, Close::Slow),
         // A remote that closes after its `version`, as a Zebra refusing Zeal's does.
         (fault(Fault::Hangup), PROBE, short, Close::Handshake),
         (
@@ -701,6 +702,24 @@ mod crawler {
             a.accepted() == 1
         })
         .await;
+        crawler.off().await;
+    }
+
+    /// A remote too slow to complete the handshake, as a busy Zebra that accepts one inbound
+    /// connection a second can be, is tried again an hour later, not rested a day as a refusal.
+    #[tokio::test]
+    async fn a_slow_handshake_is_tried_again_an_hour_later() {
+        let a = fake::node(at(72, 0), || Script {
+            fault: Fault::NoVerack,
+            ..zebra()
+        })
+        .await;
+        let crawler = start(&[a.at], a.at.port(), mainnet(fake::HEIGHT, &[]));
+        until("the seed is probed", || a.accepted() == 1).await;
+        until("its probe ends", || a.open() == 0).await;
+        sleep(ms(300)).await;
+        crawler.ahead.fetch_add(HOUR + 2 * 60_000, Relaxed);
+        until("it is probed again", || a.accepted() == 2).await;
         crawler.off().await;
     }
 
