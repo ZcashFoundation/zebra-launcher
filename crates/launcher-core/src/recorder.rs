@@ -39,6 +39,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     firstrun::{self, Measure},
+    p2p::P2pCounters,
     paths::Paths,
     peers::Samples,
     process::TreeProbe,
@@ -253,14 +254,18 @@ pub struct Sources {
     pub machine: watch::Receiver<Option<MachineResources>>,
     /// PeerWatch's samples ([`crate::peers::PeerWatchHandle::samples`]).
     pub peers: watch::Receiver<Samples>,
+    /// Zeal's P2P counters, whose bytes are Zeal's `ni` and `no` ([`crate::p2p`]).
+    pub p2p: Arc<P2pCounters>,
 }
 
 impl Sources {
-    /// The registry's nodes, its hub's row of Zeal, `machine` and PeerWatch's `peers`.
+    /// The registry's nodes, its hub's row of Zeal, `machine`, PeerWatch's `peers` and the
+    /// crawler's `p2p` counters.
     pub fn of(
         registry: &RegistryHandle,
         machine: watch::Receiver<Option<MachineResources>>,
         peers: watch::Receiver<Samples>,
+        p2p: Arc<P2pCounters>,
     ) -> Self {
         let nodes = registry.watch_nodes();
         Self {
@@ -268,6 +273,7 @@ impl Sources {
             zeal: registry.hub().zeal(),
             machine,
             peers,
+            p2p,
         }
     }
 }
@@ -568,6 +574,8 @@ impl Recorder {
             .map(|node| NodeView::of(&node.feed, samples.get(&node.feed.id)))
             .collect();
         let zeal = self.sources.zeal.borrow().clone();
+        let p2p = [&self.sources.p2p.bytes_in, &self.sources.p2p.bytes_out];
+        let p2p = p2p.map(|n| n.load(Ordering::Relaxed));
         let machine = self.sources.machine.borrow().clone();
 
         // 2. The messages, after the borrow, and the sizes of a sizing that ended.
@@ -627,7 +635,7 @@ impl Recorder {
                 latest.series.insert(node.series.name.clone(), recent);
             }
         }
-        if let Some(row) = self.zeal.tick(zeal, now) {
+        if let Some(row) = self.zeal.tick(zeal, p2p, now) {
             latest
                 .series
                 .insert(ZEAL.into(), self.zeal.series.push(row));

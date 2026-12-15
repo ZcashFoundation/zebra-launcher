@@ -327,6 +327,7 @@ fn sources(nodes: impl Fn() -> Vec<NodeFeed> + Send + 'static) -> Sources {
         zeal: watch::Sender::new(None).subscribe(),
         machine: watch::Sender::new(None).subscribe(),
         peers: watch::Sender::new(Samples::default()).subscribe(),
+        p2p: Arc::default(),
     }
 }
 

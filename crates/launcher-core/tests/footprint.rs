@@ -274,7 +274,12 @@ async fn measure(reads: TreeReads) {
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone(), peers.samples.clone()),
+        Sources::of(
+            &registry,
+            machine.clone(),
+            peers.samples.clone(),
+            Arc::default(),
+        ),
     )
     .expect("the recorder's thread");
     let herd = herd::spawn(&registry, HerdConfig::default());

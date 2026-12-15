@@ -6,7 +6,8 @@
 //! first node, load the settings and the node list, start the node registry
 //! (each node's supervisor, RPC monitor and metrics poller, with its managed
 //! `zebrad.toml` keys brought up to date, and one ResourceHub that samples
-//! every node's process tree), the computer's sampler and the history
+//! every node's process tree), the computer's sampler, GeoIP, PeerWatch, the
+//! crawler and Origins ([`p2p::start`]) and the history
 //! recorder, forward their state to the UI (each change of the node list and
 //! of a node's status at once, the other values in a tick every 5 s; see
 //! [`bridge`]), and start the nodes that start at launch. Quitting stops
@@ -32,6 +33,7 @@ use launcher_core::{
     geo::{self, GeoConfig},
     herd::HerdConfig,
     instance::{self, ClaimError},
+    p2p::{self, P2pCounters},
     peers,
     pidfile::StaleProcess,
     recorder::{self, RecorderConfig, Sources},
@@ -116,6 +118,8 @@ pub fn run() {
             commands::set_settings,
             commands::get_node_peers,
             commands::get_peers,
+            commands::get_origins,
+            commands::geoip,
             commands::get_node_docs,
             commands::get_series,
             commands::get_peer_history,
@@ -362,12 +366,17 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let geo = geo::spawn(GeoConfig::new(&paths));
     // Each Running node's peers, asked once a minute through its own RPC.
     let peers = peers::spawn(&registry, PEERS_EVERY, geo.view.clone());
+    // Zeal's P2P bytes from its start: made here, so turning crawling off and on keeps them.
+    let counters = Arc::new(P2pCounters::default());
+    // While Network crawling is on: the crawler, and Origins, which confirms its first sightings.
+    let inputs = (peers.own.clone(), geo.view.clone());
+    let map = p2p::start(settings.watch(), &registry, inputs, Arc::clone(&counters));
     // A row of every node, of Zeal and of the computer every 10 s, on disk, with each node's
-    // peer counts from PeerWatch.
+    // peer counts from PeerWatch and Zeal's P2P bytes.
     let recorder = recorder::spawn(
         RecorderConfig::new(paths.clone()),
         (recorder_tx, recorder_rx),
-        Sources::of(&registry, machine.clone(), peers.samples.clone()),
+        Sources::of(&registry, machine.clone(), peers.samples.clone(), counters),
     )
     .map_err(StartupError::Recorder)?;
     // Each network's herd compares its nodes' chains through their own RPC.
@@ -381,6 +390,7 @@ async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
         herd,
         peers,
         geo,
+        map,
         recorder,
         instance,
         #[cfg(target_os = "linux")]

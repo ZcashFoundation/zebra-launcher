@@ -21,8 +21,8 @@ pub const GAP_STEPS: u64 = 3;
 /// The counters (`c`, `r`, `w`, `ni`, `no`, `us`, `rq`, `pc`) are lifetime totals. The other
 /// fields are values as they stood when the row was taken. A field with no value is left out
 /// of the line, not written as `null`, and reads as `None`: Zeal's and the computer's rows
-/// have no height, peers or network, and every row of a stored series is written, so each
-/// byte counts (docs/RESOURCES.md, "History on disk").
+/// have no height or peers, the computer's no network, and every row of a stored series is
+/// written, so each byte counts (docs/RESOURCES.md, "History on disk").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Row {
     /// When the row was taken, in seconds since the Unix epoch on the backend's clock. Rows
@@ -59,6 +59,7 @@ pub struct Row {
     #[serde(rename = "w")]
     pub written: u64,
     /// Bytes the node received from peers (P2P over TCP, and Zakura's QUIC), from its metrics.
+    /// Zeal's row: its own P2P bytes while Network crawling was on, once there are any.
     #[serde(rename = "ni", default, skip_serializing_if = "Option::is_none")]
     pub net_in: Option<u64>,
     /// Bytes the node sent to peers, like `net_in`.

@@ -121,7 +121,8 @@ sighting goes to the [block origins](#block-origins) with no IP.
 count their bytes in and out, their dials, the connections open, and the `getheaders`,
 `getblocks` and `getdata` that remotes asked. The map shows these since crawling started, and
 whether the daily budget paused it. The thread is part of Zeal's process, so Zeal's own row
-holds its CPU and memory too. The estimates are in
+holds its CPU and memory too, and the history files its bytes in and out as that row's `ni` and
+`no` ([RESOURCES.md](RESOURCES.md#zeals-own-row)). The estimates are in
 [RESOURCES.md](RESOURCES.md#what-network-crawling-costs).
 
 ### Memory only

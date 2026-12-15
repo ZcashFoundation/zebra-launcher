@@ -4,7 +4,7 @@
 //! is on; the call and the answer's read run under [`panics::catch_expected`], and a failure is
 //! logged by its kind, a panic with a fixed text, never with a tag.
 
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration, time::SystemTime};
+use std::{fmt, panic::AssertUnwindSafe, sync::Arc, time::Duration, time::SystemTime};
 
 use launcher_types::{Network, NodeKind, at_tip, map::Origin, map::Origins};
 use tokio::{sync::mpsc, sync::watch, task::JoinSet, time::Instant};
@@ -42,6 +42,18 @@ struct Held {
     shown: Origins,
     added: Vec<(u64, [u8; 32])>,
     full_at: u64,
+}
+
+/// Counts only: a block's tag never reaches a log.
+impl fmt::Debug for OriginsView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [main, test] = self.nets.each_ref().map(|net| net.added.len());
+        write!(
+            f,
+            "OriginsView {{ at: {}, blocks: [{main}, {test}] }}",
+            self.at
+        )
+    }
 }
 
 impl OriginsView {
@@ -137,6 +149,7 @@ impl OriginsView {
 }
 
 /// Origins' view of the blocks, which [`OriginsView::origins`] reads.
+#[derive(Clone, Debug)]
 pub struct OriginsHandle {
     pub view: watch::Receiver<Arc<OriginsView>>,
 }

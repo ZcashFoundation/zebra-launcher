@@ -11,13 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 use std::{fmt, thread};
 
-use launcher_types::Network;
 use launcher_types::map::{CrawlLayer, P2pCost};
+use launcher_types::{Network, Settings};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{self, JoinSet};
 use tokio::time::Instant;
 
-use crate::{geo::GeoView, net::PeerAddr};
+use crate::origins::{self, OriginsHandle};
+use crate::{geo::GeoView, net::PeerAddr, registry::RegistryHandle};
 use codec::CodecError;
 use conn::{Close, Mode, Params};
 use crawl::{Crawl, Dial, Fault, Heard};
@@ -124,6 +125,40 @@ type Out = (
     watch::Sender<Arc<CrawlView>>,
     mpsc::Sender<Heard>,
 );
+
+/// The crawler and Origins, which follow the Network crawling setting in `settings`; Zeal's
+/// startup starts them after PeerWatch and Geo, whose `own` nodes and table the crawler follows,
+/// and a headless startup can alike. `counters` outlive the crawl. Gives the crawl's view and
+/// Origins'. Must run inside a runtime.
+pub fn start(
+    settings: watch::Receiver<Settings>,
+    registry: &RegistryHandle,
+    (own, geo): (watch::Receiver<Arc<OwnNets>>, watch::Receiver<GeoView>),
+    counters: Arc<P2pCounters>,
+) -> (watch::Receiver<Arc<CrawlView>>, OriginsHandle) {
+    let (on_tx, on) = watch::channel(false);
+    tokio::spawn(follow(settings, on_tx));
+    let inputs = P2pInputs {
+        on: on.clone(),
+        own,
+        geo,
+        counters,
+    };
+    let P2pHandle { view, heard } = spawn(inputs, P2pConfig::default());
+    (view, origins::spawn(registry, on, heard))
+}
+
+/// Gives `on` the setting, then each change of it, until the settings' sender is gone; `on`'s
+/// end then ends the crawler's supervisor.
+async fn follow(mut settings: watch::Receiver<Settings>, on: watch::Sender<bool>) {
+    loop {
+        let crawl = settings.borrow_and_update().crawl_network;
+        on.send_if_modified(|on| std::mem::replace(on, crawl) != crawl);
+        if settings.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 /// Starts the supervisor, which follows `inputs.on`. Must run inside a runtime.
 pub fn spawn(inputs: P2pInputs, config: P2pConfig) -> P2pHandle {
@@ -337,5 +372,36 @@ fn lasted(end: Result<conn::Probe, Close>) -> Result<(), Fault> {
     match end {
         Ok(_) | Err(Close::Age) => Ok(()),
         Err(close) => Err(fault(close)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use launcher_types::{Settings, Theme};
+    use tokio::sync::watch;
+
+    use super::follow;
+
+    #[tokio::test]
+    async fn crawling_follows_the_setting_until_the_settings_end() {
+        let (settings, from) = watch::channel(Settings::default());
+        let (on_tx, mut on) = watch::channel(true);
+        let task = tokio::spawn(follow(from, on_tx));
+        let steps = async {
+            on.wait_for(|on| !*on).await.expect("off, as set");
+            settings.send_modify(|s| s.crawl_network = true);
+            on.wait_for(|on| *on).await.expect("turned on");
+            settings.send_modify(|s| s.theme = Theme::Dark);
+            settings.send_modify(|s| s.crawl_network = false);
+            on.wait_for(|on| !*on).await.expect("turned off");
+            drop(settings);
+            task.await.expect("it ends with the settings");
+            assert!(on.changed().await.is_err(), "and the crawler sees its end");
+        };
+        tokio::time::timeout(Duration::from_secs(10), steps)
+            .await
+            .expect("in time");
     }
 }

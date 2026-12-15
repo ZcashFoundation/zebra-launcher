@@ -86,7 +86,12 @@ impl Fixture {
             ..RecorderConfig::new(self.paths.clone())
         };
         let machine = watch::channel(None).1;
-        let sources = Sources::of(&self.registry, machine, self.peers.samples.clone());
+        let sources = Sources::of(
+            &self.registry,
+            machine,
+            self.peers.samples.clone(),
+            Arc::default(),
+        );
         recorder::spawn(config, recorder::channel(), sources).expect("the Recorder's thread")
     }
 

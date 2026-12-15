@@ -1,25 +1,34 @@
-//! Zeal's own row against a real child of this process, on Linux. It is alone in its test
-//! binary: the fakes of other tests in the same binary would be children of this process too,
-//! and count in the row while they run.
+//! Zeal's own row against a real child of this process, on Linux. Its test is alone in its test
+//! binary but for one that starts no process: the fakes of other tests in the same binary would
+//! be children of this process too, and count in the row while they run.
 //!
 //! Zeal reaps every node it runs, and the kernel then adds the node's whole CPU time to Zeal's
 //! `cutime` and `cstime` and its I/O to Zeal's `/proc/self/io`. Zeal's row must count neither:
 //! the hub drops the node's tree from Zeal's reading, zeroes Zeal's rollup, and the reader
 //! reads Zeal's I/O from `getrusage(RUSAGE_SELF)`, which leaves out the reaped children.
+//!
+//! The Recorder also files Zeal's P2P bytes, from the crawler's counters, as the row's `ni` and
+//! `no`.
 
 #![cfg(target_os = "linux")]
 
 use std::{
+    collections::BTreeSet,
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime},
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use launcher_core::{
     nodes::NodeSpec,
+    p2p::P2pCounters,
+    paths::Paths,
+    peers::Samples,
     process::TreeProbe,
+    recorder::{self, Recorder, RecorderConfig, Sources, ZEAL},
     resources::{self, platform_reader},
 };
-use launcher_types::{Network, NodeResources};
+use launcher_types::{Network, NodeResources, history::Row};
 use tokio::sync::watch;
 
 #[path = "support/helpers.rs"]
@@ -124,4 +133,54 @@ async fn a_reaped_child_does_not_count_in_zeals_row() {
         "Zeal's row rose by {written} written bytes over the life of a child that wrote {:?}",
         lived.written_bytes
     );
+}
+
+/// The keys a row is stored under: what a line of the history holds.
+fn keys(row: &Row) -> BTreeSet<String> {
+    let json = serde_json::to_value(row).expect("a row serializes");
+    json.as_object()
+        .expect("a row is an object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn zeals_row_records_its_p2p_bytes_and_nothing_else_new() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
+    let p2p = Arc::new(P2pCounters::default());
+    let sources = Sources {
+        nodes: Box::new(Vec::new),
+        zeal: watch::Sender::new(None).subscribe(),
+        machine: watch::Sender::new(None).subscribe(),
+        peers: watch::Sender::new(Samples::default()).subscribe(),
+        p2p: Arc::clone(&p2p),
+    };
+    let config = RecorderConfig::new(Paths::under(dir.path()));
+    let mut recorder = Recorder::new(config, recorder::channel().1, sources);
+    let latest = recorder.latest();
+    let zeal_row = || latest.borrow().get(ZEAL).expect("Zeal has a row").now;
+    let t0 = 1_796_817_600;
+
+    // No P2P byte yet, as while crawling never ran: no network, as before.
+    recorder.tick_at(UNIX_EPOCH + Duration::from_secs(t0));
+    let before = zeal_row();
+    assert_eq!((before.net_in, before.net_out), (None, None));
+
+    // The crawler counted bytes: the next row files them from Zeal's start.
+    p2p.bytes_in.store(5_000, Relaxed);
+    p2p.bytes_out.store(700, Relaxed);
+    p2p.dials.store(3, Relaxed);
+    recorder.tick_at(UNIX_EPOCH + Duration::from_secs(t0 + 10));
+    let after = zeal_row();
+    assert_eq!((after.net_in, after.net_out), (Some(5_000), Some(700)));
+    let others = Row {
+        t: before.t,
+        net_in: None,
+        net_out: None,
+        ..after
+    };
+    assert_eq!(others, before, "only the time and the bytes changed");
+    let new: Vec<String> = keys(&after).difference(&keys(&before)).cloned().collect();
+    assert_eq!(new, ["ni", "no"]);
 }

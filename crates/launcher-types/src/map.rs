@@ -120,8 +120,10 @@ pub enum GeoFail {
     Disk,
 }
 
-/// Fetch the newest month that is newer than the table in use, or Cancel its download.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Fetch the newest month that is newer than the table in use, or Cancel its download: what
+/// `geoip` takes, "fetch" or "cancel" on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GeoCmd {
     Fetch,
     Cancel,
@@ -294,6 +296,17 @@ mod tests {
                 serde_json::from_str::<GeoState>(json).expect("round trip"),
                 state
             );
+        }
+    }
+
+    #[test]
+    fn geoip_commands_are_snake_case_on_the_wire() {
+        for (cmd, json) in [
+            (GeoCmd::Fetch, r#""fetch""#),
+            (GeoCmd::Cancel, r#""cancel""#),
+        ] {
+            assert_eq!(serde_json::to_string(&cmd).expect("serializes"), json);
+            assert_eq!(serde_json::from_str::<GeoCmd>(json).expect("parses"), cmd);
         }
     }
 

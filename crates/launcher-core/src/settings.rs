@@ -615,12 +615,14 @@ mod tests {
                 s.close_to_tray = false;
                 s.update_mode = UpdateMode::Notify;
                 s.grafana_url = Some("http://127.0.0.1:3000/d/zebra".into());
+                s.crawl_network = true;
             }),
         )
         .await
         .expect("in time")
         .expect("update");
         assert_eq!(saved.update_mode, UpdateMode::Notify);
+        assert!(saved.crawl_network);
         timeout(T, watch.changed())
             .await
             .expect("in time")
