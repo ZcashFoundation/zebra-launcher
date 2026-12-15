@@ -747,6 +747,26 @@ Zakura's `candidate_set_*` families and Zakura's `zakura_p2p_conn_active` into a
 themselves reach neither the tick nor the UI's history. That is about 30 B as JSON on each
 metrics change, twice a minute, so about 60 B a minute per node (estimate, not measured).
 
+### What Network crawling costs
+
+These are estimates from the map's design, with their arithmetic, not measurements: M4.6's
+evidence run (3 h on Mainnet) replaces them. Network crawling is off by default, and only Mainnet
+is crawled, while an own node runs there ([MAP.md](MAP.md#network-crawling)). Blocks come every
+25 s.
+
+| Cost | Crawling off | Crawling on | Arithmetic or bound |
+| --- | --- | --- | --- |
+| Node requests | none new | about 2.4 a minute in all, spread over the network's synced nodes | one `getblock <hash> 2` for each new block's origin |
+| Connections | none | at most 4 probes at a time, and at most 8 listener connections | [MAP.md](MAP.md#network-crawling) |
+| Crawler bandwidth | none | at most 3.3 MB a day with 100 reachable nodes, 4.5 MB with 400 | an hour holds N/6 reprobes of about 1 KB, 2 `getaddr` answers of about 30 KB, and at most 300 dials of about 0.2 KB to untried entries; the DNS lookups add a few KB a day |
+| Listener bandwidth | none | about 0.9 to 1.3 MB a day per connection, 7 to 10 MB a day for 8 | pings, 0.39 MB a day; block `inv`s, 0.19 to 0.57 MB; transaction `inv`s, about 0.3 MB |
+| Bandwidth bound | none | 100 MB a day in all | the daily budget, which pauses crawling until 00:00 UTC; 4 MiB per probe and 4 MiB an hour per listener connection |
+| GeoIP download | none after the first | the same | 84.5 MB for each monthly update the user accepts |
+| CPU of the `zeal-p2p` thread | none | at most 0.01 % of a core, read from the thread's own CPU clock | about 375 dials an hour at about 150 µs, 32 listener messages a minute at about 5 µs, and 400 GeoIP lookups an hour at about 10 µs: under 0.1 s an hour |
+| Memory | about 0.1 MB once GeoIP is installed | about 1.5 MB more, 3 MB at most | the crawl table, 10,000 entries of about 64 B; socket buffers; 256 first sightings; 1,000 block origins |
+| Disk | the GeoIP table, 41 MB | the same: nothing of the crawl is written | [MAP.md](MAP.md#memory-only) |
+| Zeal's own row | — | the thread's CPU and memory, which are Zeal's process's | counts only |
+
 ### History on disk
 
 `recorder/store.rs` keeps the history of each node, of Zeal and of the computer on disk, as

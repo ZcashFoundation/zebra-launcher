@@ -179,25 +179,29 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, net: Network, shaken: bool) -
     let sum = Sha256::digest(sha.finalize());
     ensure(sum[..4] == [s0, s1, s2, s3], CodecError::Checksum)?;
     let (kept, unkept) = (&kept[..], len.saturating_sub(kept.len()));
-    let mut b = Body { kept, unkept };
-    Ok(match name {
-        b"version" => b.version()?,
-        b"verack" => Message::Verack,
-        b"ping" => Message::Ping(u64::from_le_bytes(b.take()?)),
-        b"pong" => Message::Pong(u64::from_le_bytes(b.take()?)),
-        b"getaddr" => Message::GetAddr,
-        b"addr" => Message::Addr(b.addrs()?),
-        b"inv" => {
-            let (blocks, _) = b.inventory()?;
-            Message::Inv(if blocks.len() > 2 { Vec::new() } else { blocks })
-        }
-        b"getdata" => Message::GetData(b.inventory()?.1),
-        b"getheaders" => Message::GetHeaders,
-        b"getblocks" => Message::GetBlocks,
-        b"mempool" => Message::Mempool,
-        b"headers" => Message::Headers,
-        _ => Message::Other,
-    })
+    // A body that breaks the parser is malformed, and the panic's message reaches no log.
+    let parsed = crate::panics::catch_expected(|| {
+        let mut b = Body { kept, unkept };
+        Ok(match name {
+            b"version" => b.version()?,
+            b"verack" => Message::Verack,
+            b"ping" => Message::Ping(u64::from_le_bytes(b.take()?)),
+            b"pong" => Message::Pong(u64::from_le_bytes(b.take()?)),
+            b"getaddr" => Message::GetAddr,
+            b"addr" => Message::Addr(b.addrs()?),
+            b"inv" => {
+                let (blocks, _) = b.inventory()?;
+                Message::Inv(if blocks.len() > 2 { Vec::new() } else { blocks })
+            }
+            b"getdata" => Message::GetData(b.inventory()?.1),
+            b"getheaders" => Message::GetHeaders,
+            b"getblocks" => Message::GetBlocks,
+            b"mempool" => Message::Mempool,
+            b"headers" => Message::Headers,
+            _ => Message::Other,
+        })
+    });
+    parsed.unwrap_or(Err(CodecError::Malformed))
 }
 
 /// A body's kept prefix, read from the front, and the length of the declared body past it.

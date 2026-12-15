@@ -1,18 +1,21 @@
 //! A fake Zcash node for the P2P tests, included with `#[path = "support/p2p.rs"] mod fake;`.
 //! It has its own encoder, written from the wire layout and not from Zeal's codec, so a bug there
-//! cannot hide behind a shared one. Each fake serves one connection on a loopback port: it answers
-//! Zeal's `version` with its own and a `verack`, answers `getaddr` from its script, sends its cues
-//! once the handshake is done, misbehaves on demand, and logs every frame Zeal sent.
+//! cannot hide behind a shared one. Each fake serves one connection on a loopback port, or each
+//! connection Zeal opens for a [`node`]: it answers Zeal's `version` with its own and a `verack`,
+//! answers `getaddr` from its script, sends its cues once the handshake is done, misbehaves on
+//! demand, and logs every frame Zeal sent.
 
 #![allow(dead_code)]
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpSocket, TcpStream, tcp::OwnedReadHalf};
-use tokio::sync::mpsc;
+use tokio::net::{TcpListener, TcpSocket, TcpStream, tcp::OwnedReadHalf};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
@@ -47,6 +50,8 @@ pub struct Script {
     pub addrs: Vec<Vec<(u32, SocketAddr)>>,
     /// Bytes sent after the handshake, each after its delay.
     pub cues: Vec<(Duration, Vec<u8>)>,
+    /// Bytes sent after the handshake, each time the test sets them.
+    pub announce: Option<watch::Receiver<Vec<u8>>>,
 }
 
 /// A frame Zeal sent: its command and body.
@@ -103,10 +108,22 @@ async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
         let _ = tx.send(frame(magic, "verack", &[]));
     }
     let (mut cues, mut addrs) = (Some(script.cues), script.addrs.into_iter());
+    let mut announce = script.announce;
     while let Some((command, body)) = read(&mut rd).await {
         if command == "verack"
             && let Some(cues) = cues.take()
         {
+            if let Some(mut announce) = announce.take() {
+                // A weak sender, so the writer still ends with the connection.
+                let tx = tx.downgrade();
+                tokio::spawn(async move {
+                    while announce.changed().await.is_ok() {
+                        let bytes = announce.borrow_and_update().clone();
+                        let Some(tx) = tx.upgrade() else { break };
+                        let _ = tx.send(bytes);
+                    }
+                });
+            }
             let tx = tx.clone();
             tokio::spawn(async move {
                 for (delay, bytes) in cues {
@@ -131,6 +148,57 @@ async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
     drop(tx);
     let _ = writer.await;
     log
+}
+
+/// A fake that serves each connection Zeal opens to `at`: how many it accepted and how many are
+/// open, and the bytes each sends after its handshake whenever `announce` is set.
+pub struct Node {
+    pub at: SocketAddr,
+    pub accepted: Arc<AtomicUsize>,
+    pub open: Arc<AtomicUsize>,
+    pub announce: watch::Sender<Vec<u8>>,
+}
+
+impl Node {
+    pub fn accepted(&self) -> usize {
+        self.accepted.load(SeqCst)
+    }
+
+    pub fn open(&self) -> usize {
+        self.open.load(SeqCst)
+    }
+}
+
+/// Starts a [`Node`] at `at`, port 0 for any, serving each connection with `script()`.
+pub async fn node(at: SocketAddr, script: impl Fn() -> Script + Send + 'static) -> Node {
+    let listener = TcpListener::bind(at)
+        .await
+        .expect("a free loopback address");
+    let at = listener.local_addr().expect("a bound address");
+    let (announce, _) = watch::channel(Vec::new());
+    let (accepted, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let node = Node {
+        at,
+        accepted: Arc::clone(&accepted),
+        open: Arc::clone(&open),
+        announce: announce.clone(),
+    };
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            accepted.fetch_add(1, SeqCst);
+            open.fetch_add(1, SeqCst);
+            let script = Script {
+                announce: Some(announce.subscribe()),
+                ..script()
+            };
+            let open = Arc::clone(&open);
+            tokio::spawn(async move {
+                serve(stream, script).await;
+                open.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    node
 }
 
 /// The next frame Zeal sends, or `None` once it closes.

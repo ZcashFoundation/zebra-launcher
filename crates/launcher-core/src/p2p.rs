@@ -1,10 +1,44 @@
-//! Zeal's own Zcash P2P client, for Network crawling: its [`codec`], [`conn`] and [`crawl`] state.
+//! Network crawling ([MAP.md](../../../docs/MAP.md#network-crawling)): Zeal's own Zcash P2P
+//! client ([`codec`], [`conn`], [`crawl`]), which [`spawn`]'s supervisor runs on the `zeal-p2p`
+//! thread while crawling is on. Only Mainnet is crawled, while an own node runs there. Results
+//! stay in the thread's memory, and nothing it logs holds an IP or an agent.
 
-use std::sync::atomic::AtomicU64;
+use std::collections::HashMap;
+use std::hash::RandomState;
+use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, SystemTime};
+use std::{fmt, thread};
+
+use launcher_types::Network;
+use launcher_types::map::{CrawlLayer, P2pCost};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::{self, JoinSet};
+use tokio::time::Instant;
+
+use crate::{geo::GeoView, net::PeerAddr};
+use codec::CodecError;
+use conn::{Close, Mode, Params};
+use crawl::{Crawl, Dial, Fault, Heard};
 
 pub mod codec;
 pub mod conn;
 pub mod crawl;
+
+/// Mainnet's DNS seeders, as Zebra's default config lists them (zebra-network's `config.rs`,
+/// `DEFAULT_MAINNET_PEERS`), asked when crawling starts and every 6 h.
+pub const SEEDERS: [&str; 5] = [
+    "dnsseed.str4d.xyz:8233",
+    "dnsseed.z.cash:8233",
+    "mainnet.seeder.shieldedinfra.net:8233",
+    "mainnet.seeder.zfnd.org:8233",
+    "seeder.zec.rocks:8233",
+];
+const RESEED: u64 = 6 * 3_600_000;
+/// The view is published every 10 s (ms).
+const PUBLISH: u64 = 10_000;
 
 /// Zeal's P2P counts since it started, which outlive the crawler: bytes, dials, connections open
 /// now, and the `getheaders`, `getblocks` and `getdata` requests that remotes sent.
@@ -15,4 +49,295 @@ pub struct P2pCounters {
     pub dials: AtomicU64,
     pub open: AtomicU64,
     pub asked: AtomicU64,
+}
+
+/// The crawl as the map shows it: `None` while crawling is off.
+pub type CrawlView = Option<CrawlLayer>;
+
+/// The own nodes as the crawler needs them, per network; PeerWatch publishes it after each poll.
+#[derive(Debug, Default)]
+pub struct OwnNets(pub Vec<(Network, OwnNet)>);
+
+/// A network's Running own nodes: their highest protocol version (`None`: the network is not
+/// crawled) and tip, the IPs they are connected to, and their outbound peers with each one's
+/// implementation. Its `Debug` prints counts only.
+#[derive(Default)]
+pub struct OwnNet {
+    pub version: Option<u32>,
+    pub tip: u32,
+    pub connected: Vec<IpAddr>,
+    pub outbound: Vec<(PeerAddr, usize)>,
+}
+
+impl fmt::Debug for OwnNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (version, tip, out) = (self.version, self.tip, self.outbound.len());
+        let connected = self.connected.len();
+        write!(f, "OwnNet {{ version: {version:?}, tip: {tip}, ")?;
+        write!(f, "connected: {connected}, outbound: {out} }}")
+    }
+}
+
+/// What the crawl follows: the Network crawling setting, the own nodes and the GeoIP table; and
+/// the counters, which outlive it.
+#[derive(Clone)]
+pub struct P2pInputs {
+    pub on: watch::Receiver<bool>,
+    pub own: watch::Receiver<Arc<OwnNets>>,
+    pub geo: watch::Receiver<GeoView>,
+    pub counters: Arc<P2pCounters>,
+}
+
+/// The crawl's settings: the DNS seeders ("host:port"); a port canonical beside 8233 and 18233
+/// (0: none); whether loopback IPs are dialable; each connection's limits; the loop's period; and
+/// how many ms the crawl's clock runs ahead of the system's. Tests change all but the limits.
+pub struct P2pConfig {
+    pub seeders: Vec<String>,
+    pub port: u16,
+    pub allow_loopback: bool,
+    pub limits: conn::Limits,
+    pub tick: Duration,
+    pub ahead: Arc<AtomicU64>,
+}
+
+impl Default for P2pConfig {
+    fn default() -> Self {
+        P2pConfig {
+            seeders: SEEDERS.map(String::from).to_vec(),
+            port: 0,
+            allow_loopback: false,
+            limits: conn::LIMITS,
+            tick: Duration::from_secs(1),
+            ahead: Arc::default(),
+        }
+    }
+}
+
+/// The crawl's view, and each block's first sighting 10 s after it.
+pub struct P2pHandle {
+    pub view: watch::Receiver<Arc<CrawlView>>,
+    pub heard: mpsc::Receiver<Heard>,
+}
+
+/// The settings, and where the view and the sightings go.
+type Out = (
+    Arc<P2pConfig>,
+    watch::Sender<Arc<CrawlView>>,
+    mpsc::Sender<Heard>,
+);
+
+/// Starts the supervisor, which follows `inputs.on`. Must run inside a runtime.
+pub fn spawn(inputs: P2pInputs, config: P2pConfig) -> P2pHandle {
+    let ((view_tx, view), (heard_tx, heard)) = (watch::channel(Arc::new(None)), mpsc::channel(32));
+    tokio::spawn(supervise(inputs, (Arc::new(config), view_tx, heard_tx)));
+    P2pHandle { view, heard }
+}
+
+/// Waits until `on` is `want`; false once its sender is gone.
+async fn until(on: &mut watch::Receiver<bool>, want: bool) -> bool {
+    on.wait_for(|on| *on == want).await.is_ok()
+}
+
+/// While crawling is on, runs the crawl on the `zeal-p2p` thread, with the process not dumpable.
+/// When it turns off or the thread ends (a panic), stops and joins the thread, restores the flag
+/// and clears the view, keeping the counters; after a panic, waits for off.
+async fn supervise(mut inputs: P2pInputs, out: Out) {
+    while until(&mut inputs.on, true).await {
+        let ((stop, stopped), (alive, ended)) = (oneshot::channel::<()>(), oneshot::channel());
+        let (io, to, was) = (inputs.clone(), out.clone(), dumpable(false));
+        let run = move || run(io, to, stopped, alive);
+        match thread::Builder::new().name("zeal-p2p".into()).spawn(run) {
+            Ok(thread) => {
+                tokio::select! {
+                    _ = until(&mut inputs.on, false) => {}
+                    _ = ended => {}
+                }
+                drop(stop);
+                if !matches!(task::spawn_blocking(|| thread.join()).await, Ok(Ok(()))) {
+                    tracing::warn!("the P2P thread panicked");
+                }
+            }
+            Err(error) => tracing::warn!(kind = ?error.kind(), "the P2P thread did not start"),
+        }
+        dumpable(was);
+        out.1.send_replace(Arc::new(None));
+        until(&mut inputs.on, false).await;
+    }
+}
+
+/// Sets whether Linux may dump the process's core, and returns what it was: off while crawling,
+/// so no core file holds the crawl. `execve` resets it, so the nodes Zeal starts meanwhile can.
+#[cfg(target_os = "linux")]
+fn dumpable(on: bool) -> bool {
+    use nix::sys::prctl::{get_dumpable, set_dumpable};
+    let was = get_dumpable().unwrap_or(true);
+    let set = set_dumpable(on);
+    set.unwrap_or_else(|error| tracing::warn!(%error, "the dumpable flag did not change"));
+    was
+}
+
+#[cfg(not(target_os = "linux"))]
+fn dumpable(_: bool) -> bool {
+    true
+}
+
+/// The `zeal-p2p` thread: the crawl on a current-thread runtime, whose one blocking thread,
+/// `zeal-p2p-dns`, resolves the seeders. `_alive` drops when the thread ends, whatever ends it.
+fn run(io: P2pInputs, out: Out, stop: oneshot::Receiver<()>, _alive: oneshot::Sender<()>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .thread_name("zeal-p2p-dns")
+        .build();
+    match runtime {
+        Ok(runtime) => {
+            runtime.block_on(crawl(io, out, stop));
+            // A lookup still running holds no result: the thread does not wait for it.
+            runtime.shutdown_background();
+        }
+        Err(error) => tracing::warn!(kind = ?error.kind(), "the P2P thread has no runtime"),
+    }
+}
+
+/// The crawl until `stop`. Each tick it follows the own nodes, counts the daily budget, closes the
+/// listener connections due, asks the seeders, starts the next connection and sends the first
+/// sightings due; it feeds back each connection's end and each announcement as they come, and
+/// publishes the view, placing new entries, every 10 s and when the GeoIP table changes.
+async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot::Receiver<()>) {
+    let clock =
+        || crate::tick::unix_ms(SystemTime::now()).saturating_add(config.ahead.load(Relaxed));
+    let mut crawl = Crawl::<RandomState>::default();
+    (crawl.loopback, crawl.port) = (config.allow_loopback, config.port);
+    let (events_tx, mut events) = mpsc::channel::<(u64, [u8; 32], Instant)>(256);
+    let (seeds_tx, mut seeds) = mpsc::channel::<Vec<SocketAddr>>(1);
+    let (mut tasks, mut dials) = (
+        JoinSet::new(),
+        HashMap::<_, (Dial, task::AbortHandle)>::new(),
+    );
+    let mut tick = tokio::time::interval(config.tick);
+    let (since, base) = (clock() / 1_000, totals(&io.counters));
+    let (mut mainnet, mut seeded, mut published, mut located) = (None, None, 0u64, None);
+    io.own.mark_changed();
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            Some((id, hash, at)) = events.recv() => {
+                let ago = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                crawl.announced(id, hash, clock().saturating_sub(ago));
+            }
+            Some(found) = seeds.recv() => {
+                let (now, found) = (clock(), found.into_iter());
+                crawl.add(found.map(|at| (now, PeerAddr::new(at.ip(), at.port()))), true, now);
+            }
+            Some(joined) = tasks.join_next_with_id() => {
+                // A task that panicked met a frame that broke the parser.
+                let broke = Err(Close::Codec(CodecError::Malformed));
+                let (id, end) = joined.unwrap_or_else(|error| (error.id(), broke));
+                let now = clock();
+                match dials.remove(&id).map(|(dial, _)| dial) {
+                    Some(Dial::Probe { addr, .. }) => crawl.done(addr, end.map_err(fault), now),
+                    Some(Dial::Listen { id, .. }) => crawl.closed(id, lasted(end), now),
+                    None => {}
+                }
+            }
+            _ = tick.tick() => {
+                let now = clock();
+                if io.own.has_changed().unwrap_or(false) {
+                    let own = Arc::clone(&io.own.borrow_and_update());
+                    let mut nets = own.0.iter().filter(|(network, _)| *network == Network::Mainnet);
+                    let net = nets.find_map(|(_, net)| Some((net.version?, net)));
+                    mainnet = net.map(|(version, net)| (version, net.tip));
+                    if let Some((_, net)) = net {
+                        let (connected, outbound) = (net.connected.iter(), net.outbound.iter());
+                        crawl.own(net.tip, connected.copied(), outbound.copied(), now);
+                    }
+                }
+                let [bytes_in, bytes_out, ..] = totals(&io.counters);
+                let paused = crawl.budget(bytes_in.saturating_add(bytes_out), now);
+                // Mainnet with no Running own node is paused too: no dial, and the listener closes.
+                crawl.paused |= mainnet.is_none();
+                let gone = crawl.close(now);
+                dials.retain(|_, (dial, task)| match dial {
+                    Dial::Listen { id, .. } if gone.contains(id) => { task.abort(); false }
+                    _ => true,
+                });
+                if let Some((version, start_height)) = mainnet {
+                    if seeded.is_none_or(|at: u64| now >= at.saturating_add(RESEED)) {
+                        seeded = Some(now);
+                        tokio::spawn(resolve(config.seeders.clone(), seeds_tx.clone()));
+                    }
+                    if let Some(dial) = crawl.next(now) {
+                        let (network, limits) = (Network::Mainnet, config.limits);
+                        let params = Params { network, version, start_height, limits };
+                        let (addr, mode) = match dial {
+                            Dial::Probe { addr, getaddr } => (addr, Mode::Probe { getaddr }),
+                            Dial::Listen { id, addr, until } => {
+                                let age = Duration::from_millis(until.saturating_sub(now));
+                                (addr, Mode::Listen { id, age })
+                            }
+                        };
+                        let (counters, events) = (Arc::clone(&io.counters), events_tx.clone());
+                        let task = tasks.spawn(async move {
+                            conn::run(addr, mode, &params, &counters, &events).await
+                        });
+                        dials.insert(task.id(), (dial, task));
+                    }
+                }
+                // A full channel drops a sighting rather than stall the crawl.
+                crawl.settled(now).into_iter().for_each(|first| _ = heard.try_send(first));
+                let table = io.geo.borrow().table.clone();
+                let new = table.as_ref().map(Arc::as_ptr) != located.as_ref().map(Arc::as_ptr);
+                if new || now >= published.saturating_add(PUBLISH) {
+                    crawl.locate(new, |ip| table.as_ref()?.lookup(ip));
+                    (located, published) = (table, now);
+                    let mut spent = totals(&io.counters);
+                    spent.iter_mut().zip(base).for_each(|(n, at)| *n = n.saturating_sub(at));
+                    let [bytes_in, bytes_out, dials, asked] = spent;
+                    let cpu = crate::clock::thread_cpu_time().unwrap_or_default();
+                    let cpu_ms = u64::try_from(cpu.as_millis()).unwrap_or(u64::MAX);
+                    let open = u16::try_from(io.counters.open.load(Relaxed)).unwrap_or(u16::MAX);
+                    let cost =
+                        P2pCost { since, cpu_ms, bytes_in, bytes_out, dials, open, asked, paused };
+                    view.send_replace(Arc::new(Some(crawl.view(now, cost))));
+                }
+            }
+        }
+    }
+}
+
+/// The counters' bytes in and out, dials, and requests that remotes asked.
+fn totals(c: &P2pCounters) -> [u64; 4] {
+    [&c.bytes_in, &c.bytes_out, &c.dials, &c.asked].map(|n| n.load(Relaxed))
+}
+
+/// Resolves each seeder on the blocking thread, waiting 30 s at most for each and keeping 64
+/// addresses of each, then sends what it found.
+async fn resolve(seeders: Vec<String>, found: mpsc::Sender<Vec<SocketAddr>>) {
+    let mut addrs = Vec::new();
+    for seeder in seeders {
+        let answer = tokio::time::timeout(Duration::from_secs(30), tokio::net::lookup_host(seeder));
+        if let Ok(Ok(answer)) = answer.await {
+            addrs.extend(answer.take(64));
+        }
+    }
+    let _ = found.send(addrs).await;
+}
+
+/// How a close counts against its IP: a refused or dropped handshake (the remote closing it, too),
+/// a frame the codec refused or a byte budget passed rests it a day; a failed connect, a slow
+/// remote or another I/O error is retried.
+fn fault(close: Close) -> Fault {
+    match close {
+        Close::Connect | Close::Slow | Close::Idle | Close::Write | Close::Age => Fault::Failed,
+        Close::Codec(CodecError::Io(kind)) if kind != ErrorKind::QuotaExceeded => Fault::Failed,
+        Close::Handshake | Close::Codec(_) => Fault::Misbehaved,
+    }
+}
+
+/// A listener connection's end: it lasted its age, or the [`fault`] of its close.
+fn lasted(end: Result<conn::Probe, Close>) -> Result<(), Fault> {
+    match end {
+        Ok(_) | Err(Close::Age) => Ok(()),
+        Err(close) => Err(fault(close)),
+    }
 }

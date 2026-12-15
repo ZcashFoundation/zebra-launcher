@@ -134,7 +134,7 @@ pub enum Fault {
 
 /// A connection to open: a probe, which sends `getaddr` if `getaddr`, or a listener connection,
 /// which closes by `until` (Unix ms).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dial {
     Probe { addr: PeerAddr, getaddr: bool },
     Listen { id: u64, addr: PeerAddr, until: u64 },
@@ -181,10 +181,14 @@ pub struct Crawl<S = RandomState> {
     ids: u64,
     /// Each first sighting, the connections that announced it, and whether it settled.
     seen: VecDeque<(Heard, Vec<u64>, bool)>,
-    /// The UTC day, the byte count at its start, and whether the day's budget is spent.
+    /// The UTC day, the byte count at its start, and whether the day's budget is spent (or the
+    /// thread pauses Mainnet, which no own node runs).
     day: u64,
     base: u64,
-    paused: bool,
+    pub(super) paused: bool,
+    /// Tests only: loopback IPs are dialable, and `port` is canonical too.
+    pub loopback: bool,
+    pub port: u16,
     rand: S,
     draws: u64,
 }
@@ -200,6 +204,10 @@ impl<S: BuildHasher> Crawl<S> {
     fn random(&mut self) -> u64 {
         self.draws += 1;
         self.rand.hash_one(self.draws)
+    }
+
+    fn dialable(&self, ip: IpAddr) -> bool {
+        dialable(ip) || self.loopback && ip.is_loopback()
     }
 
     fn excluded(&self, ip: &Ipv4Addr) -> bool {
@@ -221,7 +229,7 @@ impl<S: BuildHasher> Crawl<S> {
         for (addr, kind) in outbound {
             let (at, port) = (addr.to_connect().ip(), addr.to_connect().port());
             self.own.extend(ipv4(at));
-            let ip = ipv4(at).filter(|_| dialable(at) && !OTHER_COINS.contains(&port));
+            let ip = ipv4(at).filter(|_| self.dialable(at) && !OTHER_COINS.contains(&port));
             if let Some(entry) = ip.and_then(|ip| self.insert(ip, Entry::new(port, false, now))) {
                 entry.reached(entry.reachable(now).unwrap_or(true), now);
                 entry.implementation = kind;
@@ -241,8 +249,10 @@ impl<S: BuildHasher> Crawl<S> {
             let (Some(ip), port) = (ipv4(addr.to_connect().ip()), addr.to_connect().port()) else {
                 continue;
             };
-            let fresh = claimed.saturating_add(3 * HOUR) >= now && CANONICAL.contains(&port);
-            let new = dialable(ip.into()) && !self.table.contains_key(&ip) && !self.excluded(&ip);
+            let canonical = CANONICAL.contains(&port) || port == self.port;
+            let fresh = claimed.saturating_add(3 * HOUR) >= now && canonical;
+            let new = self.dialable(ip.into()) && !self.table.contains_key(&ip);
+            let new = new && !self.excluded(&ip);
             let count = groups.entry(group(ip.into())).or_default();
             if fresh && new && *count < 32 {
                 *count += 1;

@@ -299,7 +299,7 @@ fn take<T: Clone>(rx: &mut watch::Receiver<T>, full: bool) -> Option<T> {
 }
 
 /// `at` in milliseconds since the Unix epoch; 0 before it.
-fn unix_ms(at: SystemTime) -> u64 {
+pub(crate) fn unix_ms(at: SystemTime) -> u64 {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     // u64 milliseconds reach 584 million years past the epoch.
     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)

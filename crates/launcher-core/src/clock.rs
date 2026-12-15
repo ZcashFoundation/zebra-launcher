@@ -1,7 +1,7 @@
 //! The launcher's clock, formatted the way zebrad formats its log lines:
 //! RFC 3339 UTC with microseconds, `tracing-subscriber`'s default timer.
 //! The launcher's own lines in the log stream carry these timestamps, so
-//! they sort and read like zebrad's.
+//! they sort and read like zebrad's. And a thread's CPU clock.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -78,7 +78,7 @@ pub fn thread_cpu_time() -> Option<Duration> {
     })
 }
 
-/// The CPU time the calling thread has used: not read here, so the spin keeps wall time.
+/// The CPU time the calling thread has used: not read on other systems.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn thread_cpu_time() -> Option<Duration> {
     None

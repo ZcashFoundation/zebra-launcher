@@ -63,9 +63,22 @@ first. The rules below live in [`p2p/crawl.rs`](../crates/launcher-core/src/p2p/
 Mainnet is crawled and only IPv4 addresses are dialed; the own nodes' Testnet and IPv6 peers
 still show on the map from the nodes' own lists.
 
-**Where nodes come from.** The DNS seeders, the `addr` answers to Zeal's `getaddr`, and the own
-nodes' outbound peers, which count as reachable without a probe since an own node completed a
-handshake with them. The table holds at most 10,000 entries, one per IPv4 address. When it is
+**When it runs.** While the setting is on and an own node runs on Mainnet with a known protocol
+version, which Zeal's `version` names. One thread, `zeal-p2p`, then runs every connection on its
+own runtime, with one more thread, `zeal-p2p-dns`, for the DNS lookups
+([`p2p.rs`](../crates/launcher-core/src/p2p.rs)). Its loop runs once a second: it follows the own
+nodes, starts at most one connection, and closes the listener connections that are due. It
+publishes the crawl's view, in 1° cells and counts with no IP, every 10 s and when the GeoIP
+table changes. While no own node runs on Mainnet it dials nothing and the listener closes.
+Turning crawling off stops and joins the thread, and drops everything it found; only the counts
+of Zeal's own P2P bytes, dials and requests stay.
+
+**Where nodes come from.** The DNS seeders that Zebra's default config lists
+(`dnsseed.str4d.xyz`, `dnsseed.z.cash`, `mainnet.seeder.shieldedinfra.net`,
+`mainnet.seeder.zfnd.org` and `seeder.zec.rocks`, port 8233), asked through the system's resolver
+when crawling starts and every 6 h, 30 s at most and 64 addresses at most from each; the `addr`
+answers to Zeal's `getaddr`; and the own nodes' outbound peers, which count as reachable without
+a probe since an own node completed a handshake with them. The table holds at most 10,000 entries, one per IPv4 address. When it is
 full, a new entry replaces the untried entry with the oldest claimed time that never failed, or is
 not added; a reachable, failed or resting entry is never replaced, so a full table keeps every
 failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted-input)):
@@ -85,7 +98,7 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 | Reprobes | A reachable node is probed again 6 h after its last handshake, and an open listener connection counts as one. A node stays reachable for 12 h |
 | Order | A due reprobe, then a `getaddr`, then a DNS seed, then the untried or failed entry with the newest claimed time |
 | Untried entries | At most 300 dials an hour to entries that never completed a handshake |
-| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A malformed frame, a passed byte budget or a refused handshake rests it 24 h at once |
+| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A failed connect, a slow remote or a reset connection is such a failure. A malformed frame, a passed byte budget, a refused or dropped handshake, or a remote that closes a connection rests the IP 24 h at once |
 | `getaddr` | At most 2 an hour, each to the reachable node asked longest ago, and each node at most once a day |
 | Daily budget | 100 MB in and out from 00:00 UTC. Once it is spent, Zeal dials nothing and closes the listener until the next 00:00 UTC |
 
@@ -103,8 +116,35 @@ hashes a minute, ignoring later ones while it stays open, and each hash once. At
 are kept, each for 10 minutes, the oldest dropped first. 10 s after the first announcement, the
 sighting goes to the block origins with no IP.
 
-**Memory only.** The table, the sample and the sightings live in the crawler's memory, and their
-`Debug` prints counts, never an address. Turning crawling off drops them.
+**What it costs.** The thread reads its own CPU clock every 10 s (`clock_gettime` with
+`CLOCK_THREAD_CPUTIME_ID` on Linux and macOS, `GetThreadTimes` on Windows), and the connections
+count their bytes in and out, their dials, the connections open, and the `getheaders`,
+`getblocks` and `getdata` that remotes asked. The map shows these since crawling started, and
+whether the daily budget paused it. The thread is part of Zeal's process, so Zeal's own row
+holds its CPU and memory too. The estimates are in
+[RESOURCES.md](RESOURCES.md#what-network-crawling-costs).
+
+### Memory only
+
+The table, the sample, the sightings and the crawl's limits live in the `zeal-p2p` thread's
+memory. None of them is written to disk, and turning crawling off, or quitting Zeal, drops them.
+
+- **Logs.** No log line holds a peer's IP or user agent, at any level. A peer's address prints
+  its family only, the types that hold addresses (the crawl, the own nodes' `OwnNets`, a
+  connection, a probe's result) print counts, and errors are logged by their kind.
+- **Panics.** A message is parsed under `panics::catch_expected`: a body that breaks the parser
+  counts as a malformed frame, and the panic's message, which could hold the peer's bytes, goes
+  nowhere. On any thread named `zeal-p2p*`, Zeal's panic hook logs only where a panic happened,
+  never its message, and prints nothing
+  ([`panics.rs`](../crates/launcher-core/src/panics.rs)).
+- **Core dumps (Linux).** While crawling is on, Zeal marks its process as not dumpable
+  (`prctl(PR_SET_DUMPABLE, 0)`), so the kernel writes no core file of it and systemd-coredump
+  stores none. The flag is restored when crawling stops. The nodes Zeal starts meanwhile can
+  still dump theirs, since `execve` resets it.
+
+What it does not cover: the system may write Zeal's memory to swap or to a hibernation image,
+and on macOS and Windows a crash report or a dump may hold it. Zeal neither locks its memory nor
+turns those off.
 
 ### What Zeal sends
 
