@@ -52,11 +52,16 @@ impl InstanceLock {
     /// Such a launch reaches [`claim`] only where the single-instance plugin
     /// lets it run, on Linux without a session D-Bus; elsewhere the plugin
     /// hands it to this Zeal, which restarts after its exit.
+    ///
+    /// The mark is written over the one before and then cut to its length,
+    /// so a launch waiting on it never reads an empty file while the exit
+    /// marks again: an empty file means another Zeal took the lock.
     pub fn mark_quitting(&self, within: Duration) -> io::Result<()> {
+        let mark = format!("{QUITTING}{}", within.as_secs());
         let mut file = &*self.file;
-        file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
-        file.write_all(format!("{QUITTING}{}", within.as_secs()).as_bytes())
+        file.write_all(mark.as_bytes())?;
+        file.set_len(mark.len() as u64)
     }
 }
 
@@ -84,9 +89,10 @@ pub enum ClaimError {
 const RETRY: Duration = Duration::from_millis(100);
 
 /// Takes the lock on [`Paths::instance_lock`], waiting up to `wait` for
-/// another Zeal to release it, and then, once, as long as that Zeal said
-/// its exit may still take if it is quitting
-/// ([`InstanceLock::mark_quitting`]).
+/// another Zeal to release it, and then, if that Zeal is quitting, as long as
+/// it said its exit may still take ([`InstanceLock::mark_quitting`]), for as
+/// long as its mark is there. The Zeal that takes the lock when it exits
+/// empties the file, so a second launch meanwhile is refused then.
 ///
 /// The lock is the operating system's whole-file lock on an open file
 /// (`flock` on Unix, `LockFileEx` on Windows), so it is per open file, not
@@ -119,8 +125,15 @@ pub async fn claim(paths: &Paths, wait: Duration) -> Result<InstanceLock, ClaimE
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 let now = tokio::time::Instant::now();
-                if deadline.is_some_and(|deadline| now >= deadline) {
-                    match quitting_within(&path).filter(|_| !waited_for_a_quit) {
+                let out_of_time = deadline.is_some_and(|deadline| now >= deadline);
+                if waited_for_a_quit {
+                    // With the mark gone, the Zeal that took the lock when the
+                    // quitting one exited runs.
+                    if out_of_time || quitting_within(&path).is_none() {
+                        return Err(ClaimError::AlreadyRunning { path });
+                    }
+                } else if out_of_time {
+                    match quitting_within(&path) {
                         Some(within) => {
                             tracing::info!(
                                 secs = within.as_secs(),
@@ -304,6 +317,69 @@ mod tests {
             waited >= HANDOFF + Duration::from_secs(20)
                 && waited <= HANDOFF + Duration::from_secs(21),
             "{waited:?}"
+        );
+        drop(old);
+    }
+
+    /// Two launches while Zeal quits (its blank window invites a second
+    /// click): one starts once the old Zeal exits, and the other is refused
+    /// then, not when the old Zeal's mark runs out.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_that_loses_the_race_for_a_quitting_zeal_is_refused_once_it_exits() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let paths = paths(&dir);
+        let old = claim(&paths, Duration::ZERO)
+            .await
+            .expect("nothing else holds the lock");
+        old.mark_quitting(Duration::from_secs(80))
+            .expect("the lock file is writable");
+        let exit = Duration::from_secs(8);
+        let exiting = tokio::spawn(async move {
+            tokio::time::sleep(exit).await;
+            drop(old);
+        });
+        let start = tokio::time::Instant::now();
+        let launch = || async {
+            let claimed = claim(&paths, HANDOFF).await;
+            (claimed, start.elapsed())
+        };
+        let ((first, first_waited), (second, second_waited)) = tokio::join!(launch(), launch());
+        exiting.await.expect("the task only sleeps and drops");
+        let (started, refused, refused_after) = match (first, second) {
+            (Ok(started), Err(refused)) => (started, refused, second_waited),
+            (Err(refused), Ok(started)) => (started, refused, first_waited),
+            (first, second) => panic!("exactly one launch starts: {first:?}, {second:?}"),
+        };
+        assert!(
+            matches!(refused, ClaimError::AlreadyRunning { .. }),
+            "{refused:?}"
+        );
+        assert!(
+            refused_after >= exit && refused_after <= exit + Duration::from_secs(1),
+            "the other launch is refused once the old Zeal exits, after {refused_after:?}"
+        );
+        drop(started);
+    }
+
+    /// The shutdown at the end of the event loop marks again, on macOS with
+    /// a shorter install cap. Windows keeps a locked file from being read by
+    /// other handles.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_mark_replaces_the_first() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let paths = paths(&dir);
+        let old = claim(&paths, Duration::ZERO)
+            .await
+            .expect("nothing else holds the lock");
+        old.mark_quitting(Duration::from_secs(1000))
+            .expect("the lock file is writable");
+        old.mark_quitting(Duration::from_secs(20))
+            .expect("the lock file is writable");
+        assert_eq!(
+            quitting_within(&paths.instance_lock()),
+            Some(Duration::from_secs(20))
         );
         drop(old);
     }

@@ -895,7 +895,10 @@ second launch / macOS dock with no app state (startup running or failed) -> wind
   that much longer and starts once the old Zeal exits: without a session D-Bus, a second
   launch while quitting restarts Zeal too. Windows keeps a locked file from being read,
   but there the plugin hands the launch over anyway. The next Zeal to take the lock
-  empties the file.
+  empties the file, and a launch waiting on the mark stops as soon as it is gone, so of
+  two launches while quitting the one that loses the race is refused once the other
+  starts. A second shutdown (`RunEvent::Exit`) writes its mark over the first, so the
+  file is never empty meanwhile.
 - If startup fails (paths, another Zeal running, settings, supervisor), the window is
   hidden and a native error dialog names the error (for a directory that cannot be
   created, that directory) and the log directory, except for a paths error, which comes

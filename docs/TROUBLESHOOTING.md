@@ -38,7 +38,8 @@ Without a session D-Bus (WSL without systemd, a session started without `dbus`),
 the window quits too, and the launcher log says so: a second launch cannot reach the
 running launcher there (it is refused as "another Zeal is already running"), so a hidden
 window could not come back if the desktop draws no icon. A launch while the launcher is
-quitting waits until it has stopped its nodes and exited, then starts.
+quitting waits until it has stopped its nodes and exited, then starts; a second launch
+meanwhile is refused as soon as the first one starts.
 
 ## Not enough disk space
 
