@@ -115,14 +115,13 @@ pub struct PerfLink {
     pub wall: fn() -> u64,
 }
 
-/// The Alerts task's end of [`PerfLink`]: it writes the plans, Mainnet's then Testnet's, takes
-/// the sightings, and publishes the figures.
+/// The Alerts task's end of [`PerfLink`]: it writes the plans, Mainnet's then Testnet's, and
+/// takes the sightings.
 #[derive(Debug)]
 pub struct PerfEnds {
     pub plans: [watch::Sender<PerfPlan>; 2],
     pub sightings: mpsc::Receiver<Sighting>,
     pub dropped: Arc<AtomicU64>,
-    pub state: watch::Sender<Arc<summary::PerfState>>,
 }
 
 /// The plans, both measuring nothing on one 1 s grid from now, and the sightings' queue
@@ -146,7 +145,6 @@ pub fn link() -> (PerfLink, PerfEnds) {
         plans: [mainnet, testnet],
         sightings: received,
         dropped,
-        state: watch::Sender::new(Arc::default()),
     };
     (link, ends)
 }

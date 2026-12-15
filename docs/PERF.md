@@ -186,9 +186,8 @@ compact: per record its time, tick, busy cores and flag, and per node its outcom
 from the Recorder when it starts, and adds each record it finalizes. Only then, or when what
 the figures are summed with changes (a node, its build, which a start knows only once the
 binary is hashed, the baseline set, the probe set, or whether it is measured), does it sum them
-again, and it publishes
-the figures of both networks in a `watch<Arc<PerfState>>` (`Zeal::perf`), which the status
-document reads.
+again, into the figures the status document reads (`PerfState`). M6's Performance page will
+read them too.
 
 | Rule | Detail |
 |---|---|

@@ -102,8 +102,6 @@ struct Zeal {
     nodes: Vec<NodeHandle>,
     status: watch::Receiver<Arc<StatusDoc>>,
     alerts: mpsc::Receiver<Alert>,
-    /// The perf figures the Alerts task publishes.
-    perf: Option<watch::Receiver<Arc<launcher_core::perf::summary::PerfState>>>,
     /// The control file of each node, by its position.
     controls: Vec<PathBuf>,
     /// Makes the task's next tick panic.
@@ -200,7 +198,6 @@ async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
     for plan in &ends.plans {
         plan.send_modify(|plan| plan.tick = perf.map_or(PERF.tick, |perf| perf.tick));
     }
-    let figures = perf.map(|_| ends.state.subscribe());
     config.perf = perf.is_some().then_some(link);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     for (i, id) in ids.iter().enumerate().skip(1) {
@@ -272,7 +269,6 @@ async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
         nodes,
         status,
         alerts,
-        perf: figures,
         controls,
         panic,
         restarts,
@@ -678,8 +674,6 @@ async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
         "{line}\nA vs B {lag:?}; C {:?}; C missed {}",
         perf.comparisons[&c], perf.nodes[&c].missing
     );
-    let published = zeal.perf.as_ref().expect("measured").borrow().nets[0].clone();
-    assert_eq!(published.map(|p| p.seq), Some(perf.seq));
     let counts = call_counts(&zeal.nodes[3]).await;
     assert_eq!(count(&counts, "getbestblockheightandhash"), 0, "{counts}");
     assert_eq!(count(&counts, "getblock"), 0, "{counts}");

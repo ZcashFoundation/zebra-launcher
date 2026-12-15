@@ -7,7 +7,8 @@
 //! With perf's ends (docs/PERF.md) each tick also steps each network's probe set, publishes
 //! its plan, and gives the sightings to the [`PerfTracker`], whose records go to the Recorder
 //! and to the last 7 days it keeps, loaded from the Recorder when it starts. When a record
-//! finalizes, it sums them into the network's figures and publishes them ([`PerfState`]).
+//! finalizes, it sums them into the network's figures ([`PerfState`]), which the status document
+//! reads.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -247,7 +248,7 @@ async fn supervise(
             miners: BTreeMap::new(),
             store: Default::default(),
             health: Health::default(),
-            figures: Arc::default(),
+            figures: PerfState::default(),
         };
         if caught(actor.run()).await.is_some() {
             return;
@@ -294,7 +295,7 @@ struct Actor<'a> {
     /// Each network's perf records of the last 7 days.
     store: [Store; 2],
     health: Health,
-    figures: Arc<PerfState>,
+    figures: PerfState,
 }
 
 impl Actor<'_> {
@@ -480,11 +481,8 @@ impl Actor<'_> {
             self.health.take(counts.collect());
         }
         let tick_ms = u32::try_from(ends.plans[0].borrow().tick.as_millis()).unwrap_or(u32::MAX);
-        let (dropped, state) = (ends.dropped.load(Ordering::Relaxed), ends.state.clone());
-        if let Some(figures) = self.summarize(obs, seen, nodes, (measuring, tick_ms, dropped)) {
-            state.send_replace(Arc::clone(&figures));
-            self.figures = figures;
-        }
+        let dropped = ends.dropped.load(Ordering::Relaxed);
+        self.summarize(obs, seen, nodes, (measuring, tick_ms, dropped));
         // The Testnet members whose run's config was not read yet.
         self.miners
             .retain(|id, _| obs.nodes.iter().any(|n| n.id == *id));
@@ -514,8 +512,8 @@ impl Actor<'_> {
         self.miners.extend(read.await.unwrap_or_default());
     }
 
-    /// Each network's figures afresh, where a record finalized since or what they are summed
-    /// with changed ([`Store::changed`]); `None` when neither did. The baseline is the
+    /// Sums each network's figures again where a record finalized since or what they are
+    /// summed with changed ([`Store::changed`]). The baseline is the
     /// settings', else the network's first zebrad node with figures, else its first node with
     /// figures, and each node's figures restart at the build it runs now.
     fn summarize(
@@ -524,9 +522,8 @@ impl Actor<'_> {
         seen: &[Seen],
         nodes: &[NodeHandle],
         (measuring, tick_ms, dropped): ([bool; 2], u32, u64),
-    ) -> Option<Arc<PerfState>> {
+    ) {
         let settings = self.sources.settings.borrow().perf.clone();
-        let mut figures = None;
         for network in NETWORKS {
             let i = index(network);
             let on = obs.nodes.iter().zip(seen);
@@ -558,10 +555,8 @@ impl Actor<'_> {
                 continue;
             }
             self.store[i].prune(wall_ms());
-            let state = figures.get_or_insert_with(|| PerfState::clone(&self.figures));
-            state.nets[i] = self.store[i].summary(&view);
+            self.figures.nets[i] = self.store[i].summary(&view);
         }
-        figures.map(Arc::new)
     }
 
     /// Runs the rules on `obs` and raises their alerts ([`Self::raise`]).

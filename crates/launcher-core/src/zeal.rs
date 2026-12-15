@@ -65,8 +65,6 @@ pub struct Zeal {
     pub herd: HerdHandle,
     /// The status document, which the Alerts task builds every 10 s.
     pub status: watch::Receiver<Arc<StatusDoc>>,
-    /// Each network's perf figures, which the Alerts task sums when a record finalizes.
-    pub perf: watch::Receiver<Arc<crate::perf::summary::PerfState>>,
     /// The restarts of Zeal's tasks after a panic (the herds', PeerWatch's, the Alerts task's
     /// and the Notifier's), which raise ZEAL ERROR.
     pub restarts: Arc<AtomicU64>,
@@ -227,7 +225,6 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     };
     let mut config = AlertsConfig::new(paths.clone(), mode, restarts.clone());
     config.name = name.clone();
-    let perf_state = perf_ends.state.subscribe();
     let perf = Some((perf_ends, recorder.clone()));
     let (status, raised) = alerts::spawn(config, sources, forget_rx, perf);
     // The status server, at the settings' address: by default 127.0.0.1:9900 in headless, and
@@ -256,7 +253,6 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
         recorder,
         herd,
         status,
-        perf: perf_state,
         restarts,
         notifier,
         sizes,
