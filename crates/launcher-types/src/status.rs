@@ -197,8 +197,8 @@ pub struct SyncStatus {
     pub written: Option<u64>,
 }
 
-/// Costs per block: over the sync, from the first start to the sync or to now, once it spans
-/// 1,000 blocks; and at the tip over the last 24 h, once they span 100.
+/// Costs per block: over the sync, from the first start to the sync or, while it syncs, to now,
+/// once it spans 1,000 blocks; and at the tip over the last 24 h, once they span 100.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Efficiency {
     pub sync: Option<PerBlock>,

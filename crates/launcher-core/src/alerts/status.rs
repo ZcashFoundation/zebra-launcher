@@ -254,10 +254,17 @@ fn sync(r: &SyncRecord) -> SyncStatus {
     }
 }
 
-/// The sync's costs per block, from its first start to its sync or to now; at the tip, over
-/// the last day of a node `ready` now that had synced before it.
+/// The sync's costs per block, from its first start to its sync or, while it syncs, to now;
+/// at the tip, over the last day of a node `ready` now that had synced before it.
 fn efficiency(r: &Recent, record: Option<&SyncRecord>, ready: bool) -> Efficiency {
-    let sync = record.and_then(|s| per_block(&s.at_start?, &s.at_synced.unwrap_or(r.now), 1_000));
+    let sync = record.and_then(|s| {
+        // Synced without counters taken then: no end, as in its sync block.
+        let end = match s.synced_at {
+            None => r.now,
+            Some(_) => s.at_synced?,
+        };
+        per_block(&s.at_start?, &end, 1_000)
+    });
     let synced_by = |t| record.is_none_or(|s| s.synced_at.is_some_and(|at| at <= t));
     let day = r.day.filter(|day| ready && synced_by(day.t));
     let data = r.now.data.zip(r.now.height);
@@ -854,6 +861,27 @@ mod tests {
         let alerts = json["alerts"].as_array().expect("alerts are a list");
         assert_eq!(alerts.len(), MAX_ALERTS);
         assert_eq!(alerts[0]["at"], T - 100 + 10);
+    }
+
+    #[test]
+    fn the_syncs_costs_end_at_its_sync_or_while_it_syncs_now() {
+        let mut world = World::new();
+        let node = |world: &World| build(&world.inputs()).nodes.swap_remove(0);
+        let efficiency = |world: &World| node(world).efficiency.expect("a series").sync;
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        // Synced, with no counters taken at SYNCED: its time at the tip is no sync cost.
+        record.at_synced = None;
+        let sync = node(&world).sync.expect("a record");
+        assert_eq!(
+            (sync.run_secs, sync.cpu_secs, sync.written),
+            (None, None, None)
+        );
+        assert_eq!(efficiency(&world), None);
+        // Still syncing: from its first start to now.
+        let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
+        record.synced_at = None;
+        let sync = efficiency(&world).expect("it spans 1,000 blocks");
+        assert_eq!(sync.cpu_secs_per_kblock, 1_000.0 * 51_234.0 / 3_651_198.0);
     }
 
     #[test]
