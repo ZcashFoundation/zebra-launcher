@@ -229,8 +229,10 @@ still work. One task, `releases` in `launcher-core`, owns `<app data>/programs` 
   fetched, and runs if it verifies.
 - **Download.** The signed checksums come first and are verified
   ([SECURITY.md](SECURITY.md#releases-zeal-downloads)). Then the archive for this computer's
-  architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB, with
-  10 minutes for all of the release's files; its sha256 must be the signed one. Only the
+  architecture streams into `programs/.tmp-<random>/`, hashed as it comes, up to 200 MB; its
+  sha256 must be the signed one. A download fails once nothing has arrived for 60 s
+  (`DOWNLOAD_STALL`), however long it has gone on: a slow link that keeps sending finishes,
+  and a failed one starts again from the first byte. Only the
   program is extracted, and it must answer `--version` with the tag's version, alone or
   followed by a `-` or `+` suffix, so 1.9.10 is not taken for v1.9.1 (one that does not run
   on this computer is Unsupported, one too slow to answer Failed). Zeal writes

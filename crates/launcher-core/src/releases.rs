@@ -51,8 +51,9 @@ pub const KEEP: usize = 2;
 pub const MAX_AGE_DAYS: u64 = 120;
 /// The largest archive Zeal downloads. A release archive is tens of MB.
 pub const MAX_DOWNLOAD: u64 = 200 * 1024 * 1024;
-/// How long the files of one release may take to download.
-pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// How long a release's download may go with nothing arriving. The whole has no limit, so a
+/// slow link that keeps sending finishes.
+pub const DOWNLOAD_STALL: Duration = Duration::from_secs(60);
 /// The record beside each verified program.
 pub const VERIFIED_FILE: &str = "verified.json";
 /// This Zeal, which keeps the releases it rejected ([`Rejection`]).
@@ -343,9 +344,9 @@ pub struct ReleasesConfig {
     pub downloads: String,
     /// The kinds whose releases Zeal downloads.
     pub sources: Vec<(NodeKind, ReleaseSource)>,
-    /// The largest archive, and how long a release's files may take.
+    /// The largest archive, and how long a download may go with nothing arriving.
     pub max_download: u64,
-    pub download_timeout: Duration,
+    pub download_stall: Duration,
     /// The wall clock, which counts the time the computer sleeps; tests move it.
     pub wall_clock: fn() -> SystemTime,
 }
@@ -362,7 +363,7 @@ impl ReleasesConfig {
                 .map(|&kind| (kind, impls::of(kind).release.clone()))
                 .collect(),
             max_download: MAX_DOWNLOAD,
-            download_timeout: DOWNLOAD_TIMEOUT,
+            download_stall: DOWNLOAD_STALL,
             wall_clock: SystemTime::now,
         }
     }
@@ -848,10 +849,11 @@ impl Task {
             "{}/{}/releases/download/{tag}/",
             self.config.downloads, source.repo
         );
-        let get = |name: &str| request(client, format!("{base}{name}"));
+        let stall = self.config.download_stall;
+        let get = |name: &str| request(client, format!("{base}{name}"), stall);
         let signed = async {
-            let sums = body(get(source.sums).await?, verify::MAX_SIGNED).await?;
-            let signature = body(get(source.signature).await?, verify::MAX_SIGNED).await?;
+            let sums = body(get(source.sums).await?, verify::MAX_SIGNED, stall).await?;
+            let signature = body(get(source.signature).await?, verify::MAX_SIGNED, stall).await?;
             let commit = match source.verifier {
                 Verifier::Sigstore => verify::zebra_sums(&sums, &signature, tag)?,
                 Verifier::Minisign { key } => {
@@ -867,13 +869,7 @@ impl Task {
             let bundle_digest = format!("{:x}", Sha256::digest(&signature));
             Ok((archive_sha256, commit, bundle_digest))
         };
-        let timeout = self.config.download_timeout;
-        let (archive_sha256, commit, bundle_digest) = (tokio::time::timeout(timeout, signed))
-            .await
-            .map_err(|_| {
-                let secs = timeout.as_secs();
-                ReleaseError::Failed(format!("the download did not finish within {secs} s"))
-            })??;
+        let (archive_sha256, commit, bundle_digest) = signed.await?;
         let (dir, member) = (temp.path().to_path_buf(), source.member);
         let (sha256, size) = tokio::task::spawn_blocking(move || -> Result<_, ReleaseError> {
             let program = verify::extract(fs::File::open(&archive)?, member, &dir)?;
@@ -936,7 +932,8 @@ impl Task {
         }
         let mut out = tokio::fs::File::create(file).await?;
         let (mut hasher, mut done, mut told) = (Sha256::new(), 0u64, Instant::now());
-        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        let stall = self.config.download_stall;
+        while let Some(chunk) = unstalled(stall, response.chunk()).await? {
             done = done.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             if done > max {
                 return Err(over());
@@ -1092,7 +1089,8 @@ impl Task {
             .and_then(|etag| etag.to_str().ok())
             .filter(|etag| etag.len() <= 256)
             .map(str::to_owned);
-        let mut releases: Vec<GhRelease> = serde_json::from_slice(&body(response, MAX_LIST).await?)
+        let list = body(response, MAX_LIST, LIST_TIMEOUT).await?;
+        let mut releases: Vec<GhRelease> = serde_json::from_slice(&list)
             .map_err(|err| ReleaseError::Failed(format!("the list does not parse: {err}")))?;
         releases.retain(|release| is_tag(&release.tag_name));
         releases.truncate(100);
@@ -1199,15 +1197,19 @@ impl Task {
     }
 }
 
-/// `response`'s body, refused past `max` bytes.
-async fn body(mut response: Response, max: usize) -> Result<Vec<u8>, ReleaseError> {
+/// `response`'s body, refused past `max` bytes or once nothing arrives for `stall`.
+async fn body(
+    mut response: Response,
+    max: usize,
+    stall: Duration,
+) -> Result<Vec<u8>, ReleaseError> {
     let over = || ReleaseError::Failed(format!("the answer is over {} KiB", max / 1024));
     if (response.content_length()).is_some_and(|len| u64::try_from(max).is_ok_and(|max| len > max))
     {
         return Err(over());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(failed)? {
+    while let Some(chunk) = unstalled(stall, response.chunk()).await? {
         if body.len().saturating_add(chunk.len()) > max {
             return Err(over());
         }
@@ -1216,10 +1218,21 @@ async fn body(mut response: Response, max: usize) -> Result<Vec<u8>, ReleaseErro
     Ok(body)
 }
 
-/// A release file. One that is not there is Unsupported, not tried again: the tag does not
-/// exist, or its release does not publish the file.
-async fn request(client: &Client, url: String) -> Result<Response, ReleaseError> {
-    let response = client.get(&url).send().await.map_err(failed)?;
+/// `step`, a request or a read of its answer, unless nothing arrives for `stall`.
+async fn unstalled<T>(
+    stall: Duration,
+    step: impl Future<Output = Result<T, reqwest_tls::Error>>,
+) -> Result<T, ReleaseError> {
+    let stalled = |_| ReleaseError::Failed(format!("nothing arrived for {} s", stall.as_secs()));
+    let answer = tokio::time::timeout(stall, step).await.map_err(stalled)?;
+    answer.map_err(failed)
+}
+
+/// A release file, whose answer must start within `stall`. One that is not there is
+/// Unsupported, not tried again: the tag does not exist, or its release does not publish the
+/// file.
+async fn request(client: &Client, url: String, stall: Duration) -> Result<Response, ReleaseError> {
+    let response = unstalled(stall, client.get(&url).send()).await?;
     if response.status() == StatusCode::NOT_FOUND {
         let file = url.rsplit('/').next().unwrap_or_default();
         let why = format!("there is no such release, or it has no {file}");

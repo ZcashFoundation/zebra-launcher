@@ -2,8 +2,9 @@
 //! list revalidated with its ETag, downloaded again once it went or changed, tampered checksums
 //! rejected for good, a program that does not run here unsupported, as a release not published
 //! or not signed is, failed downloads a node uses retried later, a list refresh or a retry that
-//! came due while the computer slept run soon after it wakes, the size and time bounds, and
-//! cleanup; `window` over random lists; and the registry's
+//! came due while the computer slept run soon after it wakes, the size bound, a stalled
+//! download failing and a slow one finishing, and cleanup; `window` over random lists; and the
+//! registry's
 //! nodes on a release: fetched when Zeal opens, started after its download, that start ended by
 //! a stop, not spawned again when the program changed since but downloaded again by a start,
 //! kept running when a restart's release cannot be had, given the release saved while it ran
@@ -83,6 +84,8 @@ enum Archive {
     Endless,
     /// A length, ten bytes, then nothing.
     Stalls,
+    /// The good one, a byte every 15 ms: over 3 s, while bytes keep arriving.
+    Slow,
 }
 
 struct Site {
@@ -163,6 +166,20 @@ async fn answer(mut stream: TcpStream, site: Arc<Site>, counts: Counts) {
                 let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n0123456789";
                 let _ = stream.write_all(head.as_bytes()).await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;
+                return;
+            }
+            Archive::Slow => {
+                let archive = fixture(site.dir, "zakurad-v1.9.1.tar.gz");
+                let len = archive.len();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                let _ = stream.set_nodelay(true);
+                let _ = stream.write_all(head.as_bytes()).await;
+                for byte in archive {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    if stream.write_all(&[byte]).await.is_err() {
+                        return;
+                    }
+                }
                 return;
             }
         }
@@ -600,13 +617,13 @@ async fn a_release_not_published_or_not_signed_is_unsupported() {
 }
 
 #[tokio::test]
-async fn an_oversize_or_slow_download_fails_and_leaves_nothing() {
+async fn an_oversize_or_stalled_download_fails_and_leaves_nothing() {
     for (archive, expected) in [(Archive::Endless, "over 1 MiB"), (Archive::Stalls, "2 s")] {
         let (addr, _) = serve(site(archive)).await;
         let root = tempfile::tempdir().expect("tempdir");
         let config = ReleasesConfig {
             max_download: 1024 * 1024,
-            download_timeout: Duration::from_secs(2),
+            download_stall: Duration::from_secs(2),
             ..config(root.path(), addr)
         };
         let handle = releases::spawn(config);
@@ -617,6 +634,27 @@ async fn an_oversize_or_slow_download_fails_and_leaves_nothing() {
         assert!(why.contains(expected), "{why}");
         assert!(kept(root.path()).is_empty(), "{:?}", kept(root.path()));
     }
+}
+
+/// Sweep 2 T13: a release's files had 10 minutes in all, so on a slow link every try ran out of
+/// time and dropped what it had, and the node never got its program. Only a download that stops
+/// fails now, however long one that goes on takes.
+#[tokio::test]
+async fn a_slow_download_that_keeps_arriving_is_verified() {
+    let (addr, _) = serve(site(Archive::Slow)).await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let config = ReleasesConfig {
+        download_stall: Duration::from_secs(2),
+        ..config(root.path(), addr)
+    };
+    let handle = releases::spawn(config);
+    let began = std::time::Instant::now();
+    let fetched = within(handle.fetch(NodeKind::Zakura, TAG)).await;
+    assert!(fetched.is_ok(), "{fetched:?}");
+    let took = began.elapsed();
+    assert!(took > Duration::from_secs(2), "{took:?}");
+    let verified = |r: &ReleaseInfo| matches!(r.state, ReleaseState::Verified { .. });
+    assert!(release(&handle, TAG).is_some_and(|r| verified(&r)));
 }
 
 #[tokio::test]
