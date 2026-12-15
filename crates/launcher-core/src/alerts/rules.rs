@@ -409,8 +409,6 @@ impl Rules {
         let eos = node.stats.as_ref().and_then(|s| s.eos.as_ref());
         if let Some(eos) = eos {
             heights.insert(id.clone(), eos.block_height);
-        }
-        if let Some(eos) = eos {
             let left = unix(eos.estimated_time).saturating_sub(wall);
             if left <= self.thresholds.eos_window && first(format!("eos/{id}"), eos.block_height) {
                 let (height, left) = (thousands(eos.block_height), dur(left));
@@ -521,9 +519,10 @@ impl Rules {
     }
 
     /// CHAIN STALLED and CHAIN RESUMED: `network`'s top has not risen above its highest for
-    /// 30 min on Mainnet or 60 min on Testnet, while a node with that top is at the tip. A top below
-    /// the highest is unknown: the node that had it restarted, failed or went stale, and a lower
-    /// node's climb is no block of the chain's. Such a step counts no time and acts on nothing.
+    /// 30 min on Mainnet or 60 min on Testnet, while a node with that top is at the tip. A top
+    /// below the highest is unknown: the node that had it restarted, failed or went stale, and a
+    /// lower node's climb is no block of the chain's. Such a step counts no time and acts on
+    /// nothing.
     fn chain_stall(&mut self, obs: &Observation, network: Network, now: Clock) -> Option<Alert> {
         let top = top(obs, network, now.wall)?;
         // A node at the tip now, not one that synced once: a syncing node that stalls is no
