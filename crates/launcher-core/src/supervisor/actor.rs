@@ -283,6 +283,7 @@ impl Run {
         let cause = classify_event(&event);
         let message = match event {
             LogEvent::FatalError { message }
+            | LogEvent::ConfigRefused { message }
             | LogEvent::Panic { message }
             | LogEvent::DbLocked { message }
             | LogEvent::DbOpenFailed { message }

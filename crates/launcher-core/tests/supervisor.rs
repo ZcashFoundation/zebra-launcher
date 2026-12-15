@@ -224,7 +224,9 @@ async fn a_run_publishes_the_build_it_executed() {
 /// panics, and its panics exit 101. A Zakura node reaches Running through its RPC, stops
 /// cleanly, and each failure is classified, a stray `ZAKURA_*` variable its loader refuses
 /// included. Its line for a locked database is the one for any database RocksDB cannot open,
-/// a folder it cannot write or a broken one, so it is not taken for a lock.
+/// a folder it cannot write or a broken one, so it is not taken for a lock. A configuration it
+/// loaded and then refused, on its fatal error line or its `shutting down` line, is a
+/// configuration error with Zakura's reason, not a crash restarted into the same file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zakura_node_runs_stops_and_is_classified() {
     let fx = zakura_fixture("ok");
@@ -258,6 +260,20 @@ async fn a_zakura_node_runs_stops_and_is_classified() {
             ExitClass::ConfigError,
             1,
             "`ZAKURA_X`",
+        ),
+        (
+            "config-refused",
+            None,
+            ExitClass::ConfigError,
+            1,
+            "mining.miner_mesh requires the Zakura P2P v2 stack",
+        ),
+        (
+            "storage-refused",
+            None,
+            ExitClass::ConfigError,
+            1,
+            "tx_retention (5000) must be at least 10000",
         ),
     ];
     for (mode, stray, class, code, detail) in cases {

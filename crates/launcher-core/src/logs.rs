@@ -277,9 +277,15 @@ impl Detector {
         }
         let fatal = format!("error: {} fatal error: ", self.dialect.fatal);
         if let Some(detail) = message.strip_prefix(&fatal) {
-            return Some(LogEvent::FatalError {
-                message: detail.to_string(),
-            });
+            let message = detail.to_string();
+            // Zakura prints this line only when it cannot start: it could not load its
+            // configuration, refused the loaded file (`mining.miner_mesh` without the v2 stack,
+            // say), or could not open its log file. zebrad prints it also when a component
+            // fails to shut down, after it ran.
+            if self.dialect == LogDialect::ZAKURA {
+                return Some(LogEvent::ConfigRefused { message });
+            }
+            return Some(LogEvent::FatalError { message });
         }
         None
     }
@@ -303,7 +309,8 @@ impl Detector {
         // A listener that cannot bind ends zebrad's start with an error, not a
         // panic: `shutting down Zebra due to an error error=Address already in use
         // (os error 98) report=`, at ERROR. Zakura logs it at WARN, says Zakura,
-        // and ends this way when it cannot open its database too.
+        // and ends this way when it cannot open its database, or refuses its storage
+        // mode or verification limits, too.
         let shutting_down = |product| {
             message
                 .strip_prefix("shutting down ")
@@ -336,6 +343,13 @@ impl Detector {
                 };
                 return Some(LogEvent::PortInUse { message });
             }
+            if ZAKURA_CONFIG_REFUSALS
+                .iter()
+                .any(|refusal| error.starts_with(refusal))
+            {
+                let message = error.to_string();
+                return Some(LogEvent::ConfigRefused { message });
+            }
         }
         detect_stdout(target, level, message)
     }
@@ -356,6 +370,14 @@ fn is_db_locked(message: &str) -> bool {
 /// folder it cannot write, but the error leaves out RocksDB's own, which says which: the
 /// message cannot tell a lock from a folder it cannot write or a broken database.
 const ZAKURA_DB_OPEN: &str = "cannot open state database at ";
+
+/// How Zakura's errors start for a loaded configuration it refuses once it runs, before it
+/// opens its database: its storage mode check (a pruned `tx_retention` under the floor) and its
+/// block verification limits. Its other checks of the loaded file print its fatal error line.
+const ZAKURA_CONFIG_REFUSALS: [&str; 2] = [
+    "invalid state storage configuration: ",
+    "block verification concurrency limits ",
+];
 
 /// Whether an error message is the OS's "address in use": `os error 98` on
 /// Linux, 48 on macOS and 10048 on Windows. An io::Error's `Debug` text names
@@ -407,7 +429,7 @@ fn classify_panic(message: &str) -> LogEvent {
 /// seen in a run for [`classify_exit`].
 pub fn classify_event(event: &LogEvent) -> Option<ExitClass> {
     Some(match event {
-        LogEvent::ConfigError => ExitClass::ConfigError,
+        LogEvent::ConfigError | LogEvent::ConfigRefused { .. } => ExitClass::ConfigError,
         LogEvent::EosHalt { .. } => ExitClass::EosHalt,
         LogEvent::DbLocked { .. } => ExitClass::DbLocked,
         LogEvent::DbOpenFailed { .. } => ExitClass::DbOpenFailed,
@@ -720,10 +742,66 @@ mod tests {
         );
     }
 
+    /// Zakura 1.9.1 refuses some configurations after loading them: its checks of the loaded
+    /// file print its fatal error line and exit 1, and its storage mode and verification
+    /// limit checks end its start with the `shutting down` line. Both read as crashes, so a
+    /// Configure save kept the refused file and the node was restarted into it.
+    #[test]
+    fn zakura_refusing_a_loaded_config_is_a_config_error() {
+        let cases = [
+            (
+                parse_line(
+                    1,
+                    LogStream::Stderr,
+                    "error: zakura fatal error: I/O operation failed: mining.miner_mesh requires the Zakura P2P v2 stack; set network.p2p_stack to \"zakura\" or \"dual\"",
+                ),
+                "mining.miner_mesh requires the Zakura P2P v2 stack",
+            ),
+            (
+                stdout(
+                    "2026-12-14T09:00:00.000000Z  WARN {zakurad=\"a42e3cc\" net=\"Main\"}: zakurad::components::tokio: shutting down Zakura due to an error error=invalid state storage configuration: invalid pruning configuration: tx_retention (5000) must be at least 10000 on Mainnet so pruning cannot delete data within the reorg/rollback window",
+                ),
+                "tx_retention (5000) must be at least 10000",
+            ),
+            (
+                stdout(
+                    "2026-12-14T09:00:00.000000Z  WARN {zakurad=\"a42e3cc\" net=\"Main\"}: zakurad::components::tokio: shutting down Zakura due to an error error=block verification concurrency limits total 120000, above the 100000 node allowance",
+                ),
+                "above the 100000 node allowance",
+            ),
+        ];
+        for (line, reason) in cases {
+            let event = Detector::new(LogDialect::ZAKURA)
+                .detect(&line)
+                .unwrap_or_else(|| panic!("no event for {line:?}"));
+            assert_eq!(
+                classify_event(&event),
+                Some(ExitClass::ConfigError),
+                "{event:?}"
+            );
+            assert!(format!("{event:?}").contains(reason), "{event:?}");
+        }
+        // zebrad also prints its fatal error line when a component fails to shut down, after it
+        // ran: no class.
+        let zebrad = parse_line(
+            1,
+            LogStream::Stderr,
+            "error: zebrad fatal error: I/O operation failed: boom",
+        );
+        let event = Detector::new(LogDialect::ZEBRAD).detect(&zebrad);
+        assert_eq!(event.as_ref().and_then(classify_event), None, "{event:?}");
+    }
+
     #[test]
     fn only_deterministic_causes_classify_an_event() {
         let deterministic = [
             (LogEvent::ConfigError, ExitClass::ConfigError),
+            (
+                LogEvent::ConfigRefused {
+                    message: "x".into(),
+                },
+                ExitClass::ConfigError,
+            ),
             (
                 LogEvent::EosHalt {
                     message: "x".into(),

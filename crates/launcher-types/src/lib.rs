@@ -299,6 +299,9 @@ pub enum LogEvent {
     EosHalt { message: String },
     /// The configuration file or environment could not be loaded.
     ConfigError,
+    /// The node loaded its configuration and refused it before it ran, with its reason:
+    /// Zakura's checks of the loaded file. A start with the same file is refused again.
+    ConfigRefused { message: String },
     /// `zebrad fatal error: ...`, with the detail that follows it.
     FatalError { message: String },
     /// Another process holds the state database lock.
@@ -320,7 +323,7 @@ pub enum ExitClass {
     /// Exit code 0, or a kill by the launcher after the stop grace period. A non-zero exit
     /// or a panic during a requested stop keeps its own class.
     Clean,
-    /// The configuration could not be loaded.
+    /// The configuration could not be loaded, or the node refused it before it ran.
     ConfigError,
     /// The release is past its end of support.
     EosHalt,

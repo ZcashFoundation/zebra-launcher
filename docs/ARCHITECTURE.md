@@ -565,7 +565,7 @@ panics until it outlives them). `ExitClass` has these variants:
 
 | Class | Set when | Then |
 | --- | --- | --- |
-| `ConfigError` | stderr `Zebra could not load the provided configuration` (Zakura: `Zakura could not …`) | `Failed`, not retried |
+| `ConfigError` | stderr `Zebra could not load the provided configuration` (Zakura: `Zakura could not …`). Zakura also refuses a file it loaded: any `error: zakura fatal error:` line on stderr (its checks of the loaded file, `mining.miner_mesh` without the v2 stack say; Zakura prints that line only when it cannot start, where zebrad prints it also when a component fails to shut down), or its `shutting down Zakura due to an error` line saying `invalid state storage configuration:` or `block verification concurrency limits`; the exit's detail is Zakura's reason | `Failed`, not retried |
 | `EosHalt` | panic `Zebra refuses to run` (Zakura: `Zakura refuses to run`) | `Failed`, not retried |
 | `DbLocked` | panic `Database likely already open` (zebrad 7.0) or `is locked by another process` (7.1 on) | `Failed`, not retried |
 | `DbOpenFailed` | Zakura's `shutting down Zakura due to an error` line saying `cannot open state database at`: Zakura gives that error for anything RocksDB refuses (a lock another process holds, a folder it cannot write, a broken database) and drops RocksDB's reason, so Zeal does not call it a lock | `Failed`, not retried |
@@ -722,7 +722,7 @@ Applying an edit:
    stderr plus "rolled back". A start refused before anything ran (a port taken, a stale
    zebrad, a spawn that failed) restores the `.bak` without a restart: the save fails with
    `not_started` and the refusal, and the editor keeps the draft. Any other failed start
-   keeps the new file, which zebrad got past loading (outcome `not_started`). A launcher
+   keeps the new file, which zebrad got past loading and checking (outcome `not_started`). A launcher
    exit during the restart restores the `.bak` too, since zebrad never loaded the new
    file. A crash mid-apply rolls back on the next launch via the marker. Both ways the interrupted file is kept as
    `zebrad.toml.abandoned`, and a line in the node's log names it (the first node's

@@ -29,6 +29,8 @@
 //!
 //! | `panic` | panics after start-up, before its RPC opens: an abort (134) as zebrad, exit 101 as Zakura |
 //! | `quic-in-use` | as Zakura, logs that its QUIC listener's address is in use and exits 1, before its RPC opens |
+//! | `config-refused` | as Zakura 1.9.1 refuses a configuration it loaded (`mining.miner_mesh` without the v2 stack): prints its fatal error line to stderr and exits 1, before any log line |
+//! | `storage-refused` | as Zakura 1.9.1 refuses a pruned `tx_retention` under its floor: logs the WARN `shutting down Zakura due to an error` line saying `invalid state storage configuration` and exits 1, after `initializing node state` |
 //! | `caught-panic` | like `ok`, but prints a panic's report to stderr after start-up and runs on, as Zakura does after a panic it catches; the panic's text says "already in use" |
 //!
 //! `FAKE_ZEBRAD_IMPL=zakura` plays Zakura: `zakurad 1.9.1 --version`, `zakurad::` and
@@ -327,6 +329,13 @@ fn start(config: Option<PathBuf>, args: &[String]) -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    if mode == "config-refused" {
+        let fatal = if zakura() { "zakura" } else { "zebrad" };
+        eprintln!(
+            "error: {fatal} fatal error: I/O operation failed: mining.miner_mesh requires the Zakura P2P v2 stack; set network.p2p_stack to \"zakura\" or \"dual\""
+        );
+        return ExitCode::from(1);
+    }
     // No handler is installed yet: a SIGTERM now takes its default action.
     std::thread::sleep(env_millis("FAKE_ZEBRAD_PRE_HANDLER_DELAY_MS", 0));
 
@@ -464,6 +473,11 @@ async fn run(
         "zebrad::commands::start",
         "initializing node state",
     );
+    if mode == "storage-refused" {
+        return shut_down_on_error(
+            "invalid state storage configuration: invalid pruning configuration: tx_retention (5000) must be at least 10000 on Mainnet so pruning cannot delete data within the reorg/rollback window",
+        );
+    }
     log(
         "INFO",
         None,
