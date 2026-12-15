@@ -6,6 +6,8 @@
 
 use std::collections::VecDeque;
 
+pub use launcher_types::perf::{Distribution, MeanDiff, Paired};
+
 /// The points a rolling statistic spans.
 pub const WINDOW: usize = 15;
 /// A gap between two points longer than this breaks a trend and clears its window: 10 min.
@@ -18,41 +20,6 @@ pub const ALL_SIZES: &str = "All sizes";
 pub const SIZE_BINS: [&str; 3] = ["<20 kB", "20–300 kB", ">300 kB"];
 /// The transactions bins ([`tx_bin`]), perf.zfnd.org's "Transactions" group.
 pub const TX_BINS: [&str; 4] = ["coinbase only", "2–10", "11–100", "over 100"];
-
-/// A node's values over a set of blocks.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Distribution {
-    pub n: usize,
-    pub mean: Option<f64>,
-    pub median: Option<f64>,
-    /// The half-sample mode ([`hsm`]).
-    pub mode: Option<f64>,
-    /// The 95th and 99th percentiles, given from [`PERCENTILE_MIN_N`] values on.
-    pub p95: Option<f64>,
-    pub p99: Option<f64>,
-}
-
-/// A comparator against the baseline, over the blocks that both have a value for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Paired {
-    /// The median of comparator / baseline over the `n` blocks whose baseline value is not 0:
-    /// not a ratio of medians.
-    pub ratio: Option<f64>,
-    pub n: usize,
-    /// The median of comparator − baseline over all `saving_n` blocks.
-    pub saving: Option<f64>,
-    pub saving_n: usize,
-}
-
-/// The mean of a pair's lag differences, with its 95 % interval.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeanDiff {
-    pub n: usize,
-    pub mean: f64,
-    /// mean ∓ 1.96 · s / √n, where s is the sample standard deviation.
-    pub lo: f64,
-    pub hi: f64,
-}
 
 /// Python's `statistics.median`: the middle value, or the mean of the two middle values.
 pub fn median(values: &[f64]) -> Option<f64> {
