@@ -452,6 +452,42 @@ fn the_environments_webhook_is_never_saved() {
     assert_eq!(wait(&mut child, Duration::from_secs(60)).code(), Some(0));
 }
 
+/// A node the file drops between two runs leaves launcher.json before the registry reads it, and
+/// the alerts' state forgets it too, as a reload's removal does: no key of it stays open.
+#[test]
+fn a_node_the_file_dropped_while_stopped_is_forgotten_by_the_alerts() {
+    let setup = Setup::new(2, "");
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(100)).code(), Some(0));
+    let saved = setup.dir.path().join("data/zeal/alerts.json");
+    let state =
+        r#"{"version":1,"rules":{"open":["stalled/fake-1"],"sync":{"fake-1":{}}},"recent":[]}"#;
+    fs::write(&saved, state).expect("alerts.json can be written");
+    let text = fs::read_to_string(&setup.config).expect("the config");
+    let kept: Vec<&str> = (text.split("[[node]]"))
+        .filter(|table| !table.contains("\"fake-1\""))
+        .collect();
+    fs::write(&setup.config, kept.join("[[node]]")).expect("the config is written");
+    fs::remove_file(setup.dir.path().join("notify.sock")).expect("the old socket");
+
+    let (mut child, notify) = setup.run("ok");
+    assert_eq!(next(&notify), "READY=1", "{}", setup.stderr());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let json = fs::read_to_string(&saved).expect("alerts.json");
+        let doc: serde_json::Value = serde_json::from_str(&json).expect("alerts.json is JSON");
+        if !doc["rules"].to_string().contains("fake-1") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "fake-1 is still in {json}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    sigterm(&child);
+    assert_eq!(wait(&mut child, Duration::from_secs(100)).code(), Some(0));
+}
+
 #[test]
 fn an_empty_node_list_starts_and_stops() {
     let setup = Setup::new(0, "");

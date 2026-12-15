@@ -8,7 +8,7 @@ use std::{
 };
 
 use launcher_types::{
-    MachineResources, Settings,
+    MachineResources, NodeId, Settings,
     peers::PEERS_EVERY,
     status::{Mode, StatusDoc},
 };
@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, watch};
 use crate::releases::{ReleasesConfig, ReleasesHandle};
 use crate::{
     alerts::{
-        self, AlertsConfig, NotifierHealth,
+        self, AlertsConfig, Forget, NotifierHealth,
         notifier::{self, NotifierConfig, UrlOverride},
     },
     firstrun::SizeCache,
@@ -145,11 +145,17 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     let nodes = settings.as_ref().map(SettingsHandle::nodes);
     recovered.log(nodes.as_deref().unwrap_or_default());
     let settings = settings?;
-    let (name, keep, urls, follow) = match headless {
+    let (name, keep, urls, follow, dropped) = match headless {
         Some(headless) => {
-            reconcile(&settings, headless.reconcile).await?;
+            let dropped = reconcile(&settings, headless.reconcile).await?;
             let follow = headless.follow;
-            (headless.name, Some(headless.keep), headless.urls, follow)
+            (
+                headless.name,
+                Some(headless.keep),
+                headless.urls,
+                follow,
+                dropped,
+            )
         }
         None => Default::default(),
     };
@@ -177,6 +183,11 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
     // Made first too: the registry tells the Alerts task of each node it forgets.
     let (forget_tx, forget_rx) = alerts::channel();
     config.alerts = Some(forget_tx.clone());
+    // The nodes the config dropped before the registry read the list, which it never removes:
+    // at most MAX_NODES, which the channel holds.
+    for id in dropped {
+        let _ = forget_tx.try_send(Forget::Node(id));
+    }
     // And perf's plans, which every node's monitor follows, and its queue of sightings.
     let (perf_link, perf_ends) = crate::perf::link();
     config.perf = Some(perf_link);
@@ -262,13 +273,18 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
 }
 
 /// Applies `zeal-headless`'s config to `launcher.json` before the registry reads it, refusing a
-/// bundled program, which only the desktop has.
-async fn reconcile(settings: &SettingsHandle, edit: Reconcile) -> Result<(), StartupError> {
+/// bundled program, which only the desktop has. The ids of the nodes it dropped.
+async fn reconcile(
+    settings: &SettingsHandle,
+    edit: Reconcile,
+) -> Result<Vec<NodeId>, StartupError> {
     let (mut current, mut nodes) = (settings.current(), settings.nodes());
+    let mut dropped: Vec<NodeId> = nodes.iter().map(|node| node.id.clone()).collect();
     edit_headless(edit, &mut current, &mut nodes)?;
+    dropped.retain(|id| !nodes.iter().any(|node| node.id == *id));
     settings.save_nodes(nodes).await?;
     settings.update(move |settings| *settings = current).await?;
-    Ok(())
+    Ok(dropped)
 }
 
 /// Whether a headless start takes `edit` (`zeal-headless check`): applies it to what

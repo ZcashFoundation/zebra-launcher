@@ -114,7 +114,8 @@ newest rows), and whether SYNC TIMEOUT was raised. A node whose first answer is 
 tip, as one that ran before Zeal's alerts did or that was added over a synced data folder,
 synced before Zeal saw it: its record says so and times no sync. Deleting a node's data forgets
 the record, so its next start is a first start; what the node raised stays, so a failure or an
-end of support it is still in raises nothing again. Removing the node forgets every state about it.
+end of support it is still in raises nothing again. Removing the node forgets every state about it,
+and so does a `zeal-headless` start whose config no longer names it.
 
 ## State across restarts
 
