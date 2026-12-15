@@ -820,6 +820,9 @@ pub fn plan_update_holding(
         check_ports(node.kind, next.network, ports, others, &in_use)?;
         next.ports = ports.clone();
     }
+    if update.from_file {
+        (next.from_file, next.followed) = (true, false);
+    }
     Ok(next)
 }
 

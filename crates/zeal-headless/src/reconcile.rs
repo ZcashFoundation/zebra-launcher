@@ -73,9 +73,14 @@ async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String
             });
             continue;
         };
-        // A node follow mode made is the file's once the file names it.
+        // A node follow mode made is the file's once the file names it, whatever its other
+        // changes come to.
+        let claim = NodeUpdate {
+            from_file: true,
+            ..NodeUpdate::default()
+        };
         if (was.from_file, was.followed) != (spec.from_file, spec.followed)
-            && let Err(err) = zeal.registry.set_from_file(&spec.id).await
+            && let Err(err) = zeal.registry.update(&spec.id, claim).await
         {
             tracing::warn!(node = %spec.id, %err, "the config names the node, but it stays as it was");
         }

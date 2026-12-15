@@ -704,10 +704,6 @@ enum Cmd {
         id: NodeId,
         reply: Reply<()>,
     },
-    FromFile {
-        id: NodeId,
-        reply: Reply<()>,
-    },
     Remove {
         id: NodeId,
         delete_data: bool,
@@ -1138,14 +1134,6 @@ impl RegistryHandle {
     /// Refused when the list would break [`nodes::check_list`] or hold more than [`MAX_NODES`].
     pub async fn add_spec(&self, spec: NodeSpec) -> Result<NodeInfo, NodeError> {
         self.ask(|reply| Cmd::AddSpec { spec, reply }).await
-    }
-
-    /// Makes a node the config file's ([`NodeSpec::from_file`]), as `zeal-headless`'s reload does
-    /// for each node its file names: follow mode no longer touches it, and it is never removed
-    /// with its data ([`Self::remove`]). Refused while the node is being removed.
-    pub async fn set_from_file(&self, id: &NodeId) -> Result<(), NodeError> {
-        let id = id.clone();
-        self.ask(|reply| Cmd::FromFile { id, reply }).await
     }
 
     /// Changes a node ([`nodes::plan_update`], probed with
@@ -1837,9 +1825,6 @@ impl Actor {
                 let result = self.own_peer_cache(&id).await;
                 let _ = reply.send(result);
             }
-            Cmd::FromFile { id, reply } => {
-                let _ = reply.send(self.set_from_file(&id).await);
-            }
             Cmd::Remove {
                 id,
                 delete_data,
@@ -2179,6 +2164,9 @@ impl Actor {
         }
         let info = self.nodes[index].handle.info();
         tracing::info!(node = %info.id, "changed a node");
+        if (next.from_file, next.followed) != (current.from_file, current.followed) {
+            tracing::info!(node = %info.id, "the config file names the node: follow mode no longer touches it");
+        }
         self.publish();
         Ok(info)
     }
@@ -2273,32 +2261,6 @@ impl Actor {
         self.nodes[index].spec.send_replace(next);
         tracing::info!(node = %id, "the node keeps its peers in its own folder");
         self.publish();
-        Ok(())
-    }
-
-    /// [`RegistryHandle::set_from_file`].
-    async fn set_from_file(&mut self, id: &NodeId) -> Result<(), NodeError> {
-        if self.closed {
-            return Err(NodeError::Closed);
-        }
-        let index = self.index_of(id)?;
-        if self.nodes[index].removing {
-            return Err(NodeError::Failed("the node is being removed".into()));
-        }
-        let current = self.nodes[index].spec.borrow().clone();
-        let next = NodeSpec {
-            from_file: true,
-            followed: false,
-            ..current.clone()
-        };
-        if next == current {
-            return Ok(());
-        }
-        let mut specs = self.specs();
-        specs[index] = next.clone();
-        self.save(specs).await?;
-        self.nodes[index].spec.send_replace(next);
-        tracing::info!(node = %id, "the config file names the node: follow mode no longer touches it");
         Ok(())
     }
 

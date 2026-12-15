@@ -26,7 +26,7 @@ use launcher_core::{
     settings::{SettingsHandle, SettingsStore},
 };
 use launcher_types::{
-    Network, NodeId, NodeKind, NodeProgram, Phase, ReleaseInfo, ReleaseState,
+    Network, NodeId, NodeKind, NodeProgram, NodeUpdate, Phase, ReleaseInfo, ReleaseState,
     alerts::{Alert, AlertKind},
     status::Mode,
 };
@@ -552,7 +552,7 @@ fn headless_registry(dir: &std::path::Path) -> (Paths, SettingsHandle, RegistryH
     (paths, settings, registry)
 }
 
-/// A followed node the config file names ([`RegistryHandle::set_from_file`], as a reload does) is
+/// A followed node the config file names ([`NodeUpdate::from_file`], as a reload does) is
 /// follow mode's no more, and saved so: a pass whose window left its release, or with a picked
 /// program, removes nothing, and the removals with their data planned before are refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -591,7 +591,11 @@ async fn a_followed_node_the_file_names_is_never_removed() {
     assert_eq!(ids(&before.remove), [old.id.as_str(), picked.id.as_str()]);
 
     for spec in [&old, &picked] {
-        within(registry.set_from_file(&spec.id))
+        let claim = NodeUpdate {
+            from_file: true,
+            ..NodeUpdate::default()
+        };
+        within(registry.update(&spec.id, claim))
             .await
             .expect("the file's");
     }

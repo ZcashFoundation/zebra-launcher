@@ -574,6 +574,11 @@ pub struct NodeUpdate {
     /// is not probed. They take effect on the node's next start.
     #[serde(default)]
     pub ports: Option<Vec<NodePort>>,
+    /// Makes the node the config file's, as `zeal-headless`'s reload does for each node its file
+    /// names: follow mode no longer touches it. Never on the wire, so neither the UI nor the
+    /// website can claim or release a node.
+    #[serde(skip)]
+    pub from_file: bool,
 }
 
 /// An event about one node: which node, and what changed. Every node-scoped event (`status`,
