@@ -34,7 +34,7 @@ pub fn mean(values: &[f64]) -> Option<f64> {
 
 /// `report.percentile`: linear interpolation between the closest ranks of sorted values
 /// (Hyndman-Fan type 7), at `fraction` in [0, 1].
-pub fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
+fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
     let last = sorted.len().checked_sub(1)?;
     // Cast: a slice is far shorter than 2^53, so `last` is exact as an f64.
     let index = last as f64 * fraction.clamp(0.0, 1.0);
