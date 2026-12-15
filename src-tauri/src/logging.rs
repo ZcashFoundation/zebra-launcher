@@ -107,8 +107,6 @@ pub type RoutedNote = (Option<NodeId>, Note);
 /// Installs the global subscriber writing to `log_file`, whose stem and
 /// extension become the prefix and suffix of the dated files, and returns
 /// the queue of launcher events for the log rings (see [`forward_notes`]).
-///
-/// Also routes panics to the log, so a crash leaves a trace for support.
 pub fn init(log_file: &Path) -> Result<mpsc::Receiver<RoutedNote>, LoggingError> {
     let dir = log_file.parent().unwrap_or_else(|| Path::new("."));
     let prefix = log_file
@@ -140,8 +138,6 @@ pub fn init(log_file: &Path) -> Result<mpsc::Receiver<RoutedNote>, LoggingError>
         .with(stderr_layer)
         .with(notes_layer)
         .try_init()?;
-
-    launcher_core::panics::install_hook();
     Ok(notes_rx)
 }
 

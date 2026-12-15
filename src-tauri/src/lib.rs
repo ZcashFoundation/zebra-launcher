@@ -287,6 +287,9 @@ fn show_startup_error(app: &AppHandle, err: &StartupError) {
 /// need.
 async fn start(app: &AppHandle) -> Result<AppState, StartupError> {
     let paths = paths::resolve(app)?;
+    // Panics go to the log; with no log, the hook still keeps quiet the expected ones and those
+    // of the P2P threads, whose messages may hold a peer's IP.
+    launcher_core::panics::install_hook();
     let notes = match logging::init(&paths.launcher_log()) {
         Ok(notes) => Some(notes),
         Err(err) => {
