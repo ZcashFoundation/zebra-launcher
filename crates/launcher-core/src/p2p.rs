@@ -62,8 +62,8 @@ pub type CrawlView = Option<CrawlLayer>;
 pub struct OwnNets(pub Vec<(Network, OwnNet)>);
 
 /// A network's Running own nodes: their highest protocol version (`None`: the network is not
-/// crawled) and tip, the IPs they are connected to, and their outbound peers with each one's
-/// implementation. Its `Debug` prints counts only.
+/// crawled, as while one has no peer list) and tip, the IPs they are connected to, and their
+/// outbound peers with each one's implementation. Its `Debug` prints counts only.
 #[derive(Default, PartialEq)]
 pub struct OwnNet {
     pub version: Option<u32>,
@@ -298,7 +298,7 @@ async fn crawl(mut io: P2pInputs, (config, view, heard): Out, mut stop: oneshot:
                 let total = totals(&io.counters);
                 let [bytes_in, bytes_out] = crawl.budget([total[0], total[1]], now);
                 let paused = crawl.paused;
-                // Mainnet with no Running own node is paused too: no dial, and the listener closes.
+                // Mainnet with no version (no Running own node, or one with no list) is paused too.
                 crawl.paused |= mainnet.is_none();
                 let gone = crawl.close(now);
                 dials.retain(|_, (dial, task)| match dial {

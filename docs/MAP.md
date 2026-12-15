@@ -73,12 +73,15 @@ Mainnet is crawled and only IPv4 addresses are dialed; the own nodes' Testnet an
 still show on the map from the nodes' own lists.
 
 **When it runs.** While the setting is on and an own node runs on Mainnet with a known protocol
-version, which Zeal's `version` names. One thread, `zeal-p2p`, then runs every connection on its
+version, which Zeal's `version` names, once every Running Mainnet node has a peer list: Zeal
+must know their peers to leave them alone, so it waits for each node's first `getpeerinfo`
+(within a minute of its start), and pauses while one has none, as after 3 failed polls in a row.
+One thread, `zeal-p2p`, then runs every connection on its
 own runtime, with one more thread, `zeal-p2p-dns`, for the DNS lookups
 ([`p2p.rs`](../crates/launcher-core/src/p2p.rs)). Its loop runs once a second: it follows the own
 nodes, starts at most one connection, and closes the listener connections that are due. It
 publishes the crawl's view, in 1° cells and counts with no IP, every 10 s and when the GeoIP
-table changes. While no own node runs on Mainnet it dials nothing and the listener closes.
+table changes. While it may not run, it dials nothing and the listener closes.
 Turning crawling off stops and joins the thread, and drops everything it found; only the counts
 of Zeal's own P2P bytes, dials and requests stay.
 

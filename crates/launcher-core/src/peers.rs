@@ -469,19 +469,22 @@ impl Actor<'_> {
         send_new(self.own, self.own_nets());
     }
 
-    /// Each network's Running nodes as the crawler follows them: their highest protocol version
+    /// Each network's Running nodes as the crawler follows them: their highest protocol version,
+    /// `None` until each of them has a list (the crawler waits, as it knows no peer of the others),
     /// and tip, the IPs their lists hold, and their outbound peers with each one's implementation.
     fn own_nets(&self) -> OwnNets {
         let members = self.members.borrow();
         let net = |network| {
-            let mut net = OwnNet::default();
+            let (mut net, mut listed) = (OwnNet::default(), true);
             for member in (members.iter()).filter(|m| m.runs() && m.network() == network) {
                 let (details, stats) = (member.details.borrow(), member.stats.borrow());
                 let version = details.as_ref().and_then(|d| d.protocol_version);
                 let tip = u32::try_from(stats.as_ref().map_or(0, |s| s.height));
                 net.version = net.version.max(version);
                 net.tip = net.tip.max(tip.unwrap_or(u32::MAX));
+                listed &= (self.nodes.get(&member.id)).is_some_and(|(.., run)| run.list.is_some());
             }
+            net.version = net.version.filter(|_| listed);
             for (.., run) in (self.nodes.values()).filter(|(.., run)| run.network == network) {
                 for (addr, peer) in run.list.iter().flatten() {
                     net.connected.push(addr.ip());
@@ -1290,8 +1293,22 @@ mod tests {
         let found = (counts.total, counts.canonical_port, counts.implementations);
         assert_eq!(found, (2, 1, [1, 0, 0, 0]), "the sample counts its list");
 
-        // Mainnet's version is `c`'s, its IPs both of `c`'s peers, and its outbound one the
-        // Zebra; Testnet's node has no version or list yet.
+        // Mainnet has no version while `a` has no list yet, so the crawler, which knows none of
+        // `a`'s peers, dials none of them. Once `a` has one (empty), the version is `c`'s, its
+        // IPs both of `c`'s peers, and its outbound one the Zebra; Testnet's node has no version
+        // or list yet.
+        actor.publish();
+        assert_eq!(own.borrow().0[0].1.version, None, "{:?}", own.borrow());
+        let empty = Bounded {
+            items: Vec::new(),
+            truncated: false,
+        };
+        let a = NodeId::new("a").expect("a valid id");
+        actor.take(Polled {
+            node: a,
+            run: (1, 1),
+            answer: Some(Ok(empty)),
+        });
         actor.publish();
         let own = own.borrow().clone();
         let [(Network::Mainnet, main), (Network::Testnet, test)] = &own.0[..] else {
@@ -1308,7 +1325,7 @@ mod tests {
         let printed = format!("{own:?} {own:#?}");
         assert!(!printed.contains("192.0.") && printed.contains("connected: 2, outbound: 1"));
 
-        // Mainnet's Running nodes in the list's order, `a` before its first list.
+        // Mainnet's Running nodes in the list's order.
         let (reply, mut answer) = oneshot::channel();
         let query = PeersQuery {
             network: Network::Mainnet,
@@ -1323,7 +1340,7 @@ mod tests {
                 (node.node.as_str(), connected)
             })
             .collect();
-        assert_eq!(nodes, [("c", true), ("a", false)]);
+        assert_eq!(nodes, [("c", true), ("a", true)]);
         assert_eq!(report.masks, [(1, 2)]);
 
         // A book report, the map's too, answers at once, waiting, and starts one fetch for both
