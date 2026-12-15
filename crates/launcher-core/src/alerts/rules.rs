@@ -146,6 +146,8 @@ pub struct Observation {
     /// The releases Zeal lists or keeps.
     pub releases: Vec<ReleaseInfo>,
     pub zeal: ZealObs,
+    /// The load on the computer at the Recorder's newest rows, for the sync records.
+    pub load: Option<LoadAt>,
 }
 
 /// Zeal's own health, as a step sees it.
@@ -168,9 +170,19 @@ pub struct Clock {
     pub wall: u64,
 }
 
+/// The load on the computer at one moment of a sync, from the Recorder's newest rows: its busy
+/// CPU-seconds and the seconds it was recorded, and each other series' lifetime CPU-seconds by
+/// name, so the load beside a sync is the difference of two.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadAt {
+    pub machine_cpu: f64,
+    pub machine_secs: u64,
+    pub cpu: Vec<(String, f64)>,
+}
+
 /// How a node's sync went (docs/ALERTS.md, "Sync record"), kept from the first time Zeal saw it
 /// start until [`RuleState::forget_sync`] or [`RuleState::forget`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncRecord {
     /// When Zeal first saw it start, in Unix seconds.
@@ -182,6 +194,10 @@ pub struct SyncRecord {
     pub synced_at: Option<u64>,
     pub synced_height: Option<u64>,
     pub at_synced: Option<Row>,
+    /// The load on the computer at its first step, and at its sync; `None` in a record from
+    /// before Zeal kept them.
+    pub load_at_start: Option<LoadAt>,
+    pub load_at_synced: Option<LoadAt>,
     /// SYNC TIMEOUT was raised.
     pub timed_out: bool,
     /// Its first answer was at the tip (`/ready`, or [`at_tip`] above height 0): it synced
@@ -313,7 +329,7 @@ impl Rules {
         let mut out = Vec::new();
         for node in &obs.nodes {
             let top = top(obs, node.network, now.wall);
-            out.extend(self.sync(node, now.wall));
+            out.extend(self.sync(node, obs.load.as_ref(), now.wall));
             self.lifecycle(node, top, now.wall, &mut out);
             out.extend(self.stall(node, top, now));
             self.peer_set(node, now, &mut out);
@@ -331,10 +347,11 @@ impl Rules {
 
     /// The sync record: SYNCED, at the first `/ready` 200 or, without a health port, the second
     /// poll in a row at the tip; SYNC TIMEOUT.
-    fn sync(&mut self, node: &NodeObs, wall: u64) -> Option<Alert> {
+    fn sync(&mut self, node: &NodeObs, load: Option<&LoadAt>, wall: u64) -> Option<Alert> {
         let RuleState { sync, streaks, .. } = &mut self.state;
         let first = SyncRecord {
             first_started_at: wall,
+            load_at_start: load.cloned(),
             ..SyncRecord::default()
         };
         let record = match sync.get_mut(&node.id) {
@@ -366,6 +383,7 @@ impl Rules {
             record.synced_at = Some(wall);
             record.synced_height = Some(s.height);
             record.at_synced = node.counters;
+            record.load_at_synced = load.cloned();
             let text = synced_text(id, record);
             return Some(alert(wall, AlertKind::Synced, node, text));
         }
@@ -1294,8 +1312,14 @@ mod tests {
             written,
             ..Row::default()
         };
-        let first = |_| {
-            look(vec![NodeObs {
+        let load = |machine_cpu, bravo| LoadAt {
+            machine_cpu,
+            machine_secs: 100,
+            cpu: vec![("bravo".into(), bravo)],
+        };
+        let first = |_| Observation {
+            load: Some(load(10.0, 1.0)),
+            ..look(vec![NodeObs {
                 counters: Some(row(1_000, 500.0, 2_000_000_000)),
                 ..node("alpha", Phase::Starting)
             }])
@@ -1306,8 +1330,9 @@ mod tests {
             []
         );
         // 4 h 31 min after its first start it is ready, having run 4 h 20 min of them.
-        let ready = |wall| {
-            look(vec![NodeObs {
+        let ready = |wall| Observation {
+            load: Some(load(90.0, 7.0)),
+            ..look(vec![NodeObs {
                 stats: Some(NodeStats {
                     ready: Some(true),
                     ..stats(3_000_000, 3_000_000, wall)
@@ -1322,8 +1347,11 @@ mod tests {
             alerts[0].text,
             "SYNCED alpha in 4h31m (running 4h20m, 9,800 CPU-s, 41 GB written, tip 3,000,000)"
         );
-        let record = fake.rules.state.sync[&id("alpha")];
+        let record = &fake.rules.state.sync[&id("alpha")];
         assert_eq!(record.synced_at, Some(T0 + 4 * HOUR + 31 * MIN));
+        // The load beside it, at its first step and at its sync.
+        assert_eq!(record.load_at_start, Some(load(10.0, 1.0)));
+        assert_eq!(record.load_at_synced, Some(load(90.0, 7.0)));
         assert_eq!(fake.run(10 * MIN, ready), []);
 
         // Without a health port, the second poll in a row at the tip; partial from its start.

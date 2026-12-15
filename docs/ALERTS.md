@@ -108,7 +108,9 @@ consmon counts it.
 
 Zeal keeps one record per node from the first time it sees the node start: when that was,
 the height at its first answer (above 0, the sync is partial), its lifetime counters then and
-at its sync, and whether SYNC TIMEOUT was raised. A node whose first answer is already at the
+at its sync, the load on the computer then and at its sync (the computer's busy CPU-seconds and
+recorded seconds, and every other series' lifetime CPU-seconds by name, from the Recorder's
+newest rows), and whether SYNC TIMEOUT was raised. A node whose first answer is already at the
 tip, as one that ran before Zeal's alerts did or that was added over a synced data folder,
 synced before Zeal saw it: its record says so and times no sync. Deleting a node's data forgets
 the record, so its next start is a first start; what the node raised stays, so a failure or an

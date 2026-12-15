@@ -36,7 +36,9 @@ use tokio::{
 };
 
 use super::{
-    rules::{self, Clock, NodeObs, Observation, RuleState, Rules, Thresholds, ZealObs, unix},
+    rules::{
+        self, Clock, LoadAt, NodeObs, Observation, RuleState, Rules, Thresholds, ZealObs, unix,
+    },
     status::{self, Inputs, NodeIn},
     store,
 };
@@ -359,6 +361,7 @@ impl Actor<'_> {
                 recorder_failing: latest.failing_since.is_some(),
                 webhook_failing: notifier.failing,
             },
+            load: load_at(&latest),
         };
         if self.ticks.is_multiple_of(RULES_EVERY) {
             self.step(&obs, wall).await;
@@ -615,6 +618,22 @@ impl Actor<'_> {
             self.saved = saved;
         }
     }
+}
+
+/// The load on the computer at the Recorder's newest rows, for the sync records.
+fn load_at(latest: &Latest) -> Option<LoadAt> {
+    let machine = latest.get(MACHINE)?.now;
+    let others = latest
+        .series
+        .iter()
+        .filter(|(name, _)| name.as_str() != MACHINE);
+    Some(LoadAt {
+        machine_cpu: machine.cpu_secs,
+        machine_secs: machine.up_secs,
+        cpu: others
+            .map(|(name, r)| (name.clone(), r.now.cpu_secs))
+            .collect(),
+    })
 }
 
 /// The computer's busy cores over the last minute, from the Recorder's rows of it.
