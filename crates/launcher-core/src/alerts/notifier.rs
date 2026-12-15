@@ -147,6 +147,7 @@ pub fn spawn(
         let path = config.outbox.clone();
         let outbox = tokio::task::spawn_blocking(move || load(&path)).await;
         let now = Instant::now();
+        let url = sources.settings.borrow().alerts.webhook_url.clone();
         let notifier = Notifier {
             config: &config,
             sources: &mut sources,
@@ -154,6 +155,7 @@ pub fn spawn(
             client,
             outbox: outbox.unwrap_or_default(),
             failing: false,
+            url,
             backoff: config.timing.retry_first,
             retry_at: now,
             ticked: now,
@@ -171,6 +173,8 @@ struct Notifier<'a> {
     outbox: Outbox,
     /// The last POST failed.
     failing: bool,
+    /// The webhook URL as last seen: a new one is tried at once.
+    url: Option<String>,
     /// The wait after the next failed POST.
     backoff: Duration,
     /// When the next POST may go.
@@ -229,9 +233,14 @@ impl Notifier<'_> {
         self.save().await;
     }
 
-    /// The settings changed: a new webhook is tried at once.
+    /// The settings changed: a new webhook URL is tried at once, with the first backoff. Any
+    /// other change keeps the wait, which may be the webhook's `Retry-After`.
     fn reconfigured(&mut self) {
-        (self.retry_at, self.backoff) = (Instant::now(), self.config.timing.retry_first);
+        let url = self.settings().webhook_url;
+        if url != self.url {
+            (self.retry_at, self.backoff) = (Instant::now(), self.config.timing.retry_first);
+            self.url = url;
+        }
         self.publish();
     }
 

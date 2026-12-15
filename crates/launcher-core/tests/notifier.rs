@@ -1,9 +1,9 @@
 //! The Notifier against a local HTTP sink: alerts reach it in order as text and as JSON; with the
 //! sink down the outbox survives a restart and drains in order; the 201st alert drops the
 //! oldest; a 400 is dropped and a 429 waits for its Retry-After, which never shortens the
-//! backoff; the heartbeat GET stops while an alert is stuck at the webhook or the Alerts tick is
-//! stale; UNREACHABLE is not sent unless asked for; a digest goes out. No log line, whatever its
-//! level, holds a URL.
+//! backoff and which only a new URL cuts short; the heartbeat GET stops while an alert is stuck
+//! at the webhook or the Alerts tick is stale; UNREACHABLE is not sent unless asked for; a
+//! digest goes out. No log line, whatever its level, holds a URL.
 
 use std::{
     path::Path,
@@ -548,5 +548,36 @@ async fn an_alert_kept_without_a_webhook_does_not_stop_the_heartbeat() {
     run.settings.send_modify(|s| s.alerts.webhook_url = None);
     let beats = next(&mut got, 2).await;
     assert!(beats.iter().all(|b| b.method == "GET"), "{beats:?}");
+    run.end().await;
+}
+
+/// An answer that asks to wait 5 s.
+const WAIT: &str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn a_settings_change_keeps_the_retry_after_unless_the_url_changes() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let (url, mut got) = sink(vec![WAIT]).await;
+    let run = start(
+        &dir.path().join("outbox.json"),
+        webhook(format!("{url}/hook/{SECRET}")),
+        timing(),
+    );
+    run.send(alert("later", AlertKind::Stalled)).await;
+    next(&mut got, 1).await;
+    run.settings.send_modify(|s| {
+        s.close_to_tray = !s.close_to_tray;
+        s.alerts.digest = false;
+    });
+    quiet(&mut got, Duration::ZERO).await;
+    // A new URL is tried at once.
+    let (other, mut moved) = sink(vec![]).await;
+    let changed = Instant::now();
+    run.settings.send_modify(|s| {
+        s.alerts.webhook_url = Some(format!("{other}/hook/{SECRET}"));
+    });
+    let posted = next(&mut moved, 1).await.remove(0);
+    assert_eq!(posted.body["text"], "[bench] later");
+    assert!(posted.at - changed < Duration::from_secs(1));
     run.end().await;
 }

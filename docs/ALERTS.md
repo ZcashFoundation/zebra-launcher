@@ -175,8 +175,9 @@ loads without it, with a warning that does not name it either.
   redirect followed. A 2xx takes the alert out. A 4xx other than 408 and 429 is permanent: the
   alert is dropped, counted and logged with the status only. Anything else, and a failure to
   connect, sends it again after a wait that starts at 30 s and doubles to 10 min, or after the
-  answer's `Retry-After` in seconds when that is longer, capped at 10 min. Changing the
-  settings tries again at once. The answer's body is never read.
+  answer's `Retry-After` in seconds when that is longer, capped at 10 min. A new
+  `webhook_url` is tried at once; any other change of the settings keeps the wait. The
+  answer's body is never read.
 - **Health.** The status document's `zeal.webhook` has the outbox's `pending` alerts, the
   `oldest_pending_at`, `last_ok_at`, `dropped` and the URL's `url_hash`. A webhook whose POSTs
   have failed for an hour, with none taken in between, raises ZEAL ERROR `webhook`.
