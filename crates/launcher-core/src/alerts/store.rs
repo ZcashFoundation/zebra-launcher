@@ -9,7 +9,7 @@ use std::{
 };
 
 use launcher_types::alerts::Alert;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::rules::RuleState;
 use crate::fsutil::write_atomic;
@@ -21,60 +21,73 @@ const MAX_SAVED: u64 = 4 << 20;
 /// The format of `alerts.json`; a file of another version starts empty.
 const VERSION: u32 = 1;
 
-/// `alerts.json`.
-#[derive(Debug, Default, Deserialize)]
-pub struct Saved {
+/// `alerts.json`: what the rules remember, and the newest alerts, oldest first, with `detail`.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Saved<R = RuleState, A = Vec<Alert>> {
     version: u32,
-    pub rules: RuleState,
-    /// The newest alerts, oldest first, with their `detail`.
-    pub recent: Vec<Alert>,
+    pub rules: R,
+    pub recent: A,
 }
 
-/// `alerts.json` as it is written.
-#[derive(Serialize)]
-struct Saving<'a> {
-    version: u32,
-    rules: &'a RuleState,
-    recent: &'a [Alert],
+impl Saved {
+    /// `alerts.json` at `path` ([`load`]); one of another version starts empty too, with a
+    /// warning.
+    pub fn load(path: &Path) -> Self {
+        let saved = load::<Self>(path, MAX_SAVED);
+        if let Some(saved) = saved.as_ref().filter(|s| s.version != VERSION) {
+            tracing::warn!(saved.version, "alerts.json of another version starts empty");
+        }
+        saved.filter(|s| s.version == VERSION).unwrap_or_default()
+    }
 }
 
 /// The bytes of `alerts.json` for `rules` and `recent`.
 pub fn encode(rules: &RuleState, recent: &[Alert]) -> Vec<u8> {
-    let saving = Saving {
+    let saved = Saved {
         version: VERSION,
         rules,
         recent,
     };
-    serde_json::to_vec(&saving).expect("the state's maps have string keys, so it serializes")
+    serde_json::to_vec(&saved).expect("the state's maps have string keys, so it serializes")
 }
 
-/// `alerts.json` at `path`, of at most [`MAX_SAVED`] bytes. A missing file is empty; one that
-/// cannot be read, is too large, is not JSON or is of another version is empty too, with a
-/// warning.
-pub fn load(path: &Path) -> Saved {
+/// The JSON file at `path`, of at most `max` bytes: `None` when it is missing, and when it
+/// cannot be read, is larger or does not parse, with a warning. Such a file is left for the
+/// next save to replace.
+pub fn load<T: DeserializeOwned>(path: &Path, max: u64) -> Option<T> {
     let mut bytes = Vec::new();
-    let read = fs::File::open(path).and_then(|f| f.take(MAX_SAVED + 1).read_to_end(&mut bytes));
+    let read = fs::File::open(path).and_then(|f| f.take(max + 1).read_to_end(&mut bytes));
     let why = match read {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Saved::default(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
         Err(err) => err.to_string(),
-        Ok(len) if u64::try_from(len).map_or(true, |len| len > MAX_SAVED) => {
-            format!("over {MAX_SAVED} bytes")
-        }
-        Ok(_) => match serde_json::from_slice::<Saved>(&bytes) {
-            Ok(saved) if saved.version == VERSION => return saved,
-            Ok(saved) => format!("version {}, not {VERSION}", saved.version),
+        Ok(len) if u64::try_from(len).map_or(true, |len| len > max) => format!("over {max} bytes"),
+        Ok(_) => match serde_json::from_slice(&bytes) {
+            Ok(value) => return Some(value),
             Err(err) => err.to_string(),
         },
     };
-    tracing::warn!(path = %path.display(), why, "the alerts' state cannot be read; it starts empty");
-    Saved::default()
+    tracing::warn!(path = %path.display(), why, "a state file cannot be read; it starts empty");
+    None
 }
 
-/// Replaces `path` with `bytes` through a temporary file, creating its folder: `alerts.json`
-/// ([`encode`]), the Notifier's `outbox.json` and follow mode's `follow.json`.
+/// Replaces `path` with `bytes` through a temporary file, creating its folder.
 pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     folder(path)?;
     write_atomic(path, bytes)
+}
+
+/// [`save`]s `bytes` on a blocking thread unless `last`, what the file was last loaded or saved
+/// with, holds them. A failed write is logged, without the bytes, and the next save tries again.
+pub async fn save_changed(path: &Path, bytes: Vec<u8>, last: &mut Vec<u8>) {
+    if bytes == *last {
+        return;
+    }
+    let to = path.to_owned();
+    let saved = tokio::task::spawn_blocking(move || save(&to, &bytes).map(|()| bytes)).await;
+    match saved.map_err(io::Error::other).flatten() {
+        Ok(bytes) => *last = bytes,
+        Err(err) => tracing::warn!(path = %path.display(), %err, "could not save"),
+    }
 }
 
 /// Appends `alerts` to `events.jsonl` at `path`, a JSON line each, after moving it over
@@ -136,7 +149,7 @@ mod tests {
         rules.sync.entry(alpha).or_default().first_started_at = 7;
         let recent = vec![alert("STALLED alpha")];
         save(&path, &encode(&rules, &recent)).expect("saved");
-        let saved = load(&path);
+        let saved = Saved::load(&path);
         assert_eq!((saved.rules, saved.recent), (rules, recent));
     }
 
@@ -146,12 +159,12 @@ mod tests {
     fn a_file_it_cannot_use_starts_empty() {
         let dir = tempfile::tempdir().expect("a folder");
         let path = dir.path().join("alerts.json");
-        assert_eq!(load(&path).rules, RuleState::default());
+        assert_eq!(Saved::load(&path).rules, RuleState::default());
         let big = vec![b' '; usize::try_from(MAX_SAVED + 1).expect("4 MiB fits a usize")];
         let unknown = br#"{"version":2,"rules":{"open":["stalled/alpha"]},"recent":[]}"#;
         for bytes in [&b"{\"version\":1,\"rules\":"[..], &big, unknown] {
             fs::write(&path, bytes).expect("written");
-            let saved = load(&path);
+            let saved = Saved::load(&path);
             assert_eq!((saved.rules, saved.recent), (RuleState::default(), vec![]));
             assert_eq!(fs::read(&path).expect("kept"), bytes);
         }

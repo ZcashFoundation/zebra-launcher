@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    alerts::{Forget, rules::network_alert},
+    alerts::{Forget, rules::network_alert, store},
     firstrun::{self, Measure},
     impls,
     nodes::{NodeLayout, NodeSpec},
@@ -40,6 +40,8 @@ pub const UNAVAILABLE_AFTER: u64 = 2 * 86_400;
 const SIZE_PASSES: u64 = 10;
 /// A gigabyte, as `follow_min_free_gb` counts it.
 const GB: u64 = 1_000_000_000;
+/// The most bytes of `follow.json` read: it names a few releases.
+const MAX_STATE: u64 = 1 << 20;
 
 /// `headless.toml`'s `[releases] follow*` keys.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -314,8 +316,9 @@ pub fn spawn(
     let (dir, registry, settings) = (paths.nodes_dir(), registry.clone(), settings.clone());
     tokio::spawn(async move {
         // Only Zeal writes it: one that does not read starts the two days again.
-        let saved = fs::read(&file).map(|json| serde_json::from_slice(&json));
-        let mut state: FollowState = saved.ok().and_then(Result::ok).unwrap_or_default();
+        let mut state: FollowState = store::load(&file, MAX_STATE).unwrap_or_default();
+        let json = |state: &FollowState| serde_json::to_vec(state).expect("plain data serializes");
+        let mut saved = json(&state);
         let mut every = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
         // A pass that waits for a node's stop delays the next one.
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -343,14 +346,8 @@ pub fn spawn(
             }
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
             let now = now.map_or(0, |since| since.as_secs());
-            let before = state.clone();
             let plan = plan(&config, &mut state, &releases.borrow(), &nodes, &disk, now);
-            if state != before {
-                let json = serde_json::to_vec(&state).expect("plain data serializes");
-                if let Err(err) = crate::alerts::store::save(&file, &json) {
-                    tracing::warn!(%err, "follow mode could not save follow.json");
-                }
-            }
+            store::save_changed(&file, json(&state), &mut saved).await;
             for alert in apply(&registry, &settings.current(), plan, now).await {
                 let _ = alerts.send(Forget::Raise(alert)).await;
             }

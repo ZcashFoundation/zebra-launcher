@@ -8,9 +8,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
-    io::{self, Read},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -224,7 +222,11 @@ async fn supervise(
         match client(config.timing.timeout) {
             Ok(client) => {
                 let path = config.outbox.clone();
-                let outbox = tokio::task::spawn_blocking(move || load(&path)).await;
+                let load = move || store::load::<Outbox>(&path, MAX_OUTBOX);
+                let outbox = tokio::task::spawn_blocking(load).await;
+                let mut outbox: Outbox = outbox.ok().flatten().unwrap_or_default();
+                let over = outbox.items.len().saturating_sub(MAX_QUEUE);
+                outbox.items.drain(..over);
                 let now = Instant::now();
                 let url = config.urls.over(sources.settings.borrow().alerts.clone());
                 let url = url.webhook_url;
@@ -233,7 +235,8 @@ async fn supervise(
                     sources: &mut sources,
                     health: &health,
                     client,
-                    outbox: outbox.unwrap_or_default(),
+                    outbox,
+                    saved: Vec::new(),
                     failing: false,
                     url,
                     backoff: config.timing.retry_first,
@@ -262,6 +265,8 @@ struct Notifier<'a> {
     health: &'a watch::Sender<NotifierHealth>,
     client: Client,
     outbox: Outbox,
+    /// `outbox.json` as it was last saved.
+    saved: Vec<u8>,
     /// The last POST failed.
     failing: bool,
     /// The webhook URL as last seen: a new one is tried at once.
@@ -449,11 +454,7 @@ impl Notifier<'_> {
     /// Replaces `outbox.json`, then publishes the health.
     async fn save(&mut self) {
         let bytes = serde_json::to_vec(&self.outbox).expect("alerts and counts serialize");
-        let path = self.config.outbox.clone();
-        let saved = tokio::task::spawn_blocking(move || store::save(&path, &bytes));
-        if let Ok(Err(err)) = saved.await {
-            tracing::warn!(%err, "could not save the webhook's outbox");
-        }
+        store::save_changed(&self.config.outbox, bytes, &mut self.saved).await;
         self.publish();
     }
 
@@ -500,28 +501,4 @@ fn payload(alert: &Alert, format: WebhookFormat, name: &str) -> Vec<u8> {
         WebhookFormat::Json => json!({"zeal": name, "alert": alert}),
     };
     serde_json::to_vec(&body).expect("strings and an alert serialize")
-}
-
-/// `outbox.json` at `path`, read up to [`MAX_OUTBOX`] bytes, with its newest [`MAX_QUEUE`]
-/// alerts. A missing file is empty; one that cannot be read or parsed (a larger one is cut, so
-/// it does not parse) is empty too, with a warning.
-fn load(path: &Path) -> Outbox {
-    let mut bytes = Vec::new();
-    let read = fs::File::open(path).and_then(|f| f.take(MAX_OUTBOX).read_to_end(&mut bytes));
-    let parsed = match read {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Outbox::default(),
-        Err(err) => Err(err.to_string()),
-        Ok(_) => serde_json::from_slice::<Outbox>(&bytes).map_err(|err| err.to_string()),
-    };
-    match parsed {
-        Ok(mut outbox) => {
-            let over = outbox.items.len().saturating_sub(MAX_QUEUE);
-            outbox.items.drain(..over);
-            outbox
-        }
-        Err(why) => {
-            tracing::warn!(why, "the webhook's outbox cannot be read; it starts empty");
-            Outbox::default()
-        }
-    }
 }

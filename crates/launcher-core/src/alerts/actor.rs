@@ -39,7 +39,7 @@ use super::{
         self, Clock, LoadAt, NodeObs, Observation, RuleState, Rules, Thresholds, ZealObs, unix,
     },
     status::{self, Inputs, NodeIn},
-    store,
+    store::{self, encode},
 };
 use crate::{
     herd::HerdHandle,
@@ -234,14 +234,14 @@ async fn supervise(
 ) {
     loop {
         let path = config.paths.alerts_file();
-        let saved = tokio::task::spawn_blocking(move || store::load(&path)).await;
-        let saved = saved.unwrap_or_default();
+        let load = move || store::Saved::load(&path);
+        let saved = tokio::task::spawn_blocking(load).await.unwrap_or_default();
         let actor = Actor {
             config: &config,
             sources: &sources,
             forget: &mut forget,
             out: &out,
-            saved: store::encode(&saved.rules, &saved.recent),
+            saved: encode(&saved.rules, &saved.recent),
             rules: Rules {
                 thresholds: config.thresholds,
                 state: saved.rules,
@@ -592,24 +592,10 @@ impl Actor<'_> {
         }
     }
 
-    /// Replaces `alerts.json` if what the rules remember or the newest alerts changed since it
-    /// was last loaded or saved.
+    /// Replaces `alerts.json` if what the rules remember or the newest alerts changed.
     async fn save(&mut self) {
-        let state = store::encode(&self.rules.state, &self.recent);
-        if state == self.saved {
-            return;
-        }
-        let path = self.config.paths.alerts_file();
-        let saved = tokio::task::spawn_blocking(move || match store::save(&path, &state) {
-            Ok(()) => Some(state),
-            Err(err) => {
-                tracing::warn!(%err, "could not save the alerts' state; the next step tries again");
-                None
-            }
-        });
-        if let Ok(Some(saved)) = saved.await {
-            self.saved = saved;
-        }
+        let state = encode(&self.rules.state, &self.recent);
+        store::save_changed(&self.config.paths.alerts_file(), state, &mut self.saved).await;
     }
 }
 
@@ -718,7 +704,7 @@ mod tests {
             .await
             .expect("the task listens");
         let gone = async {
-            while store::load(&paths.alerts_file())
+            while store::Saved::load(&paths.alerts_file())
                 .rules
                 .sync
                 .contains_key(&node)
@@ -805,6 +791,6 @@ mod tests {
         assert_eq!(sent.expect("at once"), Some(alert.clone()));
         let events = std::fs::read_to_string(paths.events_file()).expect("events.jsonl");
         assert!(events.contains("not started: low disk"), "{events}");
-        assert_eq!(store::load(&paths.alerts_file()).recent, [alert]);
+        assert_eq!(store::Saved::load(&paths.alerts_file()).recent, [alert]);
     }
 }
