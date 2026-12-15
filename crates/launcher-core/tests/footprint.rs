@@ -1266,6 +1266,28 @@ impl Requests {
     }
 }
 
+/// What the fake `node` received so far.
+async fn requests_of(node: &NodeHandle) -> Requests {
+    let addr = node
+        .supervisor
+        .status()
+        .rpc_addr
+        .expect("a running fake has its RPC address");
+    // A client of its own: its calls count on no node's counter.
+    let client = RpcClient::new(addr, node.paths.rpc_cookie_file());
+    let counts = within_limit(
+        CALL_LIMIT,
+        "fakegetcallcounts",
+        client.call("fakegetcallcounts", json!([])),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{} answered fakegetcallcounts: {err}", node.id));
+    Requests {
+        id: node.id.clone(),
+        counts,
+    }
+}
+
 /// Everything counted, at one moment.
 struct Snapshot {
     at: Instant,
@@ -1333,24 +1355,7 @@ impl Meters {
         let history = history(&self.series);
         let mut requests = Vec::new();
         for node in &self.fakes {
-            let addr = node
-                .supervisor
-                .status()
-                .rpc_addr
-                .expect("a running fake has its RPC address");
-            // A client of its own: its calls count on no node's counter.
-            let client = RpcClient::new(addr, node.paths.rpc_cookie_file());
-            let counts = within_limit(
-                CALL_LIMIT,
-                "fakegetcallcounts",
-                client.call("fakegetcallcounts", json!([])),
-            )
-            .await
-            .unwrap_or_else(|err| panic!("{} answered fakegetcallcounts: {err}", node.id));
-            requests.push(Requests {
-                id: node.id.clone(),
-                counts,
-            });
+            requests.push(requests_of(node).await);
         }
         Snapshot {
             at,
