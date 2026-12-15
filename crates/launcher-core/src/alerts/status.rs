@@ -299,9 +299,10 @@ fn sync(r: &SyncRecord, id: &str) -> SyncStatus {
 
 /// The cores Zeal and the nodes other than `id`, then the rest of the computer, used from the
 /// sync's first start to SYNCED, over the seconds the computer's row recorded then, never the
-/// node's running time, which a stop shortens. A series missing at the start counts from 0,
-/// and one missing at SYNCED (a node removed) counts as the rest. Each `None` without both
-/// loads, over no second, or when it is negative or not finite.
+/// node's running time, which a stop shortens. A series missing at the start counts from 0, as
+/// does one whose CPU-seconds fell (its history forgotten: a new series), and one missing at
+/// SYNCED (a node removed) counts as the rest. Each `None` without both loads, over no second,
+/// or when it is negative or not finite.
 fn load(r: &SyncRecord, id: &str) -> [Option<f64>; 2] {
     let (Some(a), Some(b)) = (&r.load_at_start, &r.load_at_synced) else {
         return [None; 2];
@@ -316,7 +317,10 @@ fn load(r: &SyncRecord, id: &str) -> [Option<f64>; 2] {
             .find(|(n, _)| n == name)
             .map_or(0.0, |(_, c)| *c)
     };
-    let rise = |(name, cpu): &(String, f64)| cpu - before(name);
+    let rise = |(name, cpu): &(String, f64)| {
+        let before = before(name);
+        if *cpu >= before { cpu - before } else { *cpu }
+    };
     let ours: f64 = b.cpu.iter().map(rise).sum();
     let own: f64 = b.cpu.iter().filter(|(name, _)| name == id).map(rise).sum();
     let cores = |cpu: f64| {
@@ -1181,7 +1185,9 @@ mod tests {
         assert_eq!(load(&start, &synced[..2], machine), (Some(0.25), Some(1.5)));
         // A negative figure, as when the computer counted less than the series, is null.
         assert_eq!(load(&start, &synced, 100_000.0), (Some(1.25), None));
-        // So is one from a counter that fell: a node removed, then added again under its id.
+        // A counter that fell (a node's data deleted, or the node removed and added again under
+        // its id) counts from 0: what it used before counts as elsewhere, as a removed node's
+        // does, never as a negative rise that lifts the elsewhere figure by its whole count.
         let earlier = [
             ("zeal", 1_000.0),
             ("zebrad-a", 0.0),
@@ -1192,7 +1198,13 @@ mod tests {
             ("zebrad-a", 48_000.0),
             ("zakura-b", 0.0),
         ];
-        assert_eq!(load(&earlier, &again, machine).0, None);
+        assert_eq!(load(&earlier, &again, machine), (Some(0.25), Some(1.5)));
+        let again = [
+            ("zeal", 26_000.0),
+            ("zebrad-a", 48_000.0),
+            ("zakura-b", 20_000.0),
+        ];
+        assert_eq!(load(&earlier, &again, machine), (Some(0.45), Some(1.3)));
         // No recorded second, or no load at either end: null.
         let record = world.rules.sync.get_mut(&id("zebrad-a")).expect("a record");
         record.load_at_synced = Some(at(5_000, 10_000.0 + machine, &synced));
