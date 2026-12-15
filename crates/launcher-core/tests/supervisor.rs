@@ -8,7 +8,10 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -838,6 +841,37 @@ async fn a_node_that_gave_up_is_revived_with_backoff() {
         "{:#?}",
         messages(&history)
     );
+    within(handle.shutdown()).await.expect("shutdown");
+}
+
+/// How far the sleep test's computer has slept: its wall clock is that far ahead of this one's.
+static SLEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The wall clock of the sleep test's computer.
+fn slept_wall() -> SystemTime {
+    SystemTime::now() + Duration::from_secs(SLEPT.load(Ordering::SeqCst))
+}
+
+/// A revive was timed on the monotonic clock alone, which stops while a Linux computer sleeps,
+/// while the status shows its time by the wall clock: a node due at 02:46 that slept from 02:00
+/// to 08:00 read "revive at 02:46" until 08:46. It now comes due by either clock, which the
+/// supervisor reads at least each minute: here the minute after a 2 h sleep revives a node due
+/// an hour after its give-up.
+#[tokio::test]
+async fn a_revive_due_while_the_computer_slept_comes_once_it_wakes() {
+    let mut fx = fixture("crash");
+    fx.config.revive = Some(RevivePolicy::default());
+    fx.config.wall_clock = slept_wall;
+    let handle = fx.spawn();
+    revive_when_due(&handle);
+    start_a_crashing_fake(&handle).await;
+    let status = gave_up_after(&handle, &Status::default()).await;
+    assert_eq!(revive_delay(&status), HOUR, "{status:?}");
+    SLEPT.fetch_add(2 * 3_600, Ordering::SeqCst);
+    jump(MINUTE).await;
+    let revived = gave_up_after(&handle, &status).await;
+    // The revive and the two crash restarts after it.
+    assert_eq!(revived.run, status.run + 3);
     within(handle.shutdown()).await.expect("shutdown");
 }
 

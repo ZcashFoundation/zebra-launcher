@@ -179,7 +179,8 @@ crashes in 10 min; it gives up at once on a port or a database another program h
 program that cannot be started. On the desktop the node then waits for the user. In headless
 (decision D2, `Headless::revive`, `SupervisorConfig::revive`) it is revived: a start is
 scheduled an hour after the give-up, then 2 h, 4 h and so on up to 24 h after each further one
-(`policy::RevivePolicy`, which reuses `RestartTracker`'s doubling).
+(`policy::RevivePolicy`, which reuses `RestartTracker`'s doubling). The wait counts the time
+the computer sleeps: a revive due during a sleep comes within a minute of the wake.
 
 - Every class but a configuration error, an end-of-support halt and a clean exit is revived
   (`policy::revivable`), Zakura's `DbOpenFailed` included, since Zakura reports a database

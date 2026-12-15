@@ -83,6 +83,9 @@ const STALE_PORT_WAIT: Duration = if cfg!(windows) {
 };
 /// How often [`first_taken`] probes a port in use again within its wait.
 const PORT_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// While a revive is scheduled, the actor reads the wall clock at least this often, so a revive
+/// that came due while the computer slept comes soon after it wakes ([`clock::Due`]).
+const WALL_CLOCK_LOOK: Duration = Duration::from_secs(60);
 /// How often to check whether the stale zebrad the status shows is still alive.
 const STALE_WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// The `target` of the actor's own notes.
@@ -392,8 +395,8 @@ pub(super) struct Actor {
 /// shows when it comes ([`Status::revive_at`]), so no caller reads the node as settled meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Revive {
-    /// Scheduled for this instant.
-    At(Instant),
+    /// Scheduled: due once either clock says so, as [`Status::revive_at`] shows it.
+    At(clock::Due),
     /// Due: the node prepares its start ([`super::SupervisorHandle::revive`]).
     Due,
 }
@@ -537,7 +540,14 @@ impl Actor {
 
     fn next_deadline(&self) -> Option<Instant> {
         let revive = match self.revive {
-            Some(Revive::At(at)) => Some(at),
+            Some(Revive::At(due)) => {
+                let (now, wall) = (Instant::now(), (self.config.wall_clock)());
+                // Nothing tells the actor the computer woke: it reads the wall clock again.
+                let look = now.checked_add(WALL_CLOCK_LOOK);
+                Some(look.map_or(due.instant(now, wall), |look| {
+                    due.instant(now, wall).min(look)
+                }))
+            }
             _ => None,
         };
         let mut deadline = self.backoff_until.or(revive);
@@ -1237,8 +1247,8 @@ impl Actor {
                 .send_modify(|s| s.restarts = s.restarts.saturating_add(1));
             self.spawn_run(StartOptions::default(), Vec::new()).await;
         }
-        if let Some(Revive::At(until)) = self.revive
-            && now >= until
+        if let Some(Revive::At(due)) = self.revive
+            && now >= due.instant(now, (self.config.wall_clock)())
         {
             // The node starts it as it does a start, which resolves the program again
             // (`Self::on_revive`); the status shows it until then.
@@ -1554,7 +1564,8 @@ impl Actor {
         let Decision::RestartAfter(wait) = revives.on_exit(ExitClass::Crash, now.into_std()) else {
             return None;
         };
-        self.revive = Some(Revive::At(now.checked_add(wait)?));
+        // Due when the status says, `wait` after `at` by the wall clock, which counts a sleep.
+        self.revive = Some(Revive::At(clock::Due::after(wait, at)));
         let program = self.program();
         self.note(format!("reviving {program} in {wait:?}"));
         at.checked_add(wait)

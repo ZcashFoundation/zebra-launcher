@@ -70,7 +70,7 @@ pub fn thread_cpu_time() -> Option<Duration> {
 
 /// When a refresh or a retry is due: once either the monotonic clock, which stops while the
 /// computer sleeps on Linux, or the wall clock, which goes on, says so.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Due {
     at: Instant,
     /// `None` past the wall clock's range.
