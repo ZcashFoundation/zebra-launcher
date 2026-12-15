@@ -757,7 +757,7 @@ is crawled, while an own node runs there ([MAP.md](MAP.md#network-crawling)). Bl
 
 | Cost | Crawling off | Crawling on | Arithmetic or bound |
 | --- | --- | --- | --- |
-| Node requests | none new | about 2.4 a minute in all, spread over the network's synced nodes | one `getblock <hash> 2` for each new block's origin, at most 6 a minute per network ([MAP.md](MAP.md#block-origins)) |
+| Node requests | none new | about 2.4 a minute in all, spread over the network's synced nodes | one `getblock <hash> 2` for each new block's origin, and a second one 20 s later for a block the node does not have yet; per network at most 6 at once, then one every 10 s: ≤ 11 in any minute, 6 a minute sustained ([MAP.md](MAP.md#block-origins)) |
 | Connections | none | at most 4 probes at a time, and at most 8 listener connections | [MAP.md](MAP.md#network-crawling) |
 | Crawler bandwidth | none | at most 3.3 MB a day with 100 reachable nodes, 4.5 MB with 400 | an hour holds N/6 reprobes of about 1 KB, 2 `getaddr` answers of about 30 KB, and at most 300 dials of about 0.2 KB to untried entries; the DNS lookups add a few KB a day |
 | Listener bandwidth | none | about 0.9 to 1.3 MB a day per connection, 7 to 10 MB a day for 8 | pings, 0.39 MB a day; block `inv`s, 0.19 to 0.57 MB; transaction `inv`s, about 0.3 MB |
