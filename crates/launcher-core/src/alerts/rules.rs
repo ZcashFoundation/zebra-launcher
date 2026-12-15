@@ -225,16 +225,14 @@ pub struct RuleState {
     /// end-of-support height, `retired/<node>` the height it retired at (the halt's exit time
     /// when that is not known), `gave_up/<node>` the failure's exit time,
     /// `zeal_error:<kind>` the wall time; `verify_failed:<kind>:<tag>` is there once raised.
+    /// Besides: `halt/<node>`, each node's end-of-support height as its statistics last gave it
+    /// (the Monitor drops a halted node's statistics, and RETIRED knows the halt by it); and
+    /// `since:<split key>`, when each split in `open` was raised, in Unix seconds.
     pub once: BTreeMap<String, u64>,
     pub sync: BTreeMap<NodeId, SyncRecord>,
     /// Whether a node is reachable: from its first inbound peer, and no longer once it had none
     /// in 6 h of Running. A node without an entry is not known yet.
     pub reachable: BTreeMap<NodeId, bool>,
-    /// When each split in `open` was raised, in Unix seconds, by its key.
-    pub split_raised: BTreeMap<String, u64>,
-    /// Each node's end-of-support height as its statistics last gave it: the Monitor drops a
-    /// halted node's statistics, and RETIRED knows the halt by this height.
-    pub eos: BTreeMap<NodeId, u64>,
     #[serde(skip)]
     timers: BTreeMap<String, Timer>,
     /// How long each condition has held, in monotonic seconds ([`Rules::held`]). As in `open`,
@@ -267,17 +265,20 @@ impl RuleState {
         self.held.retain(|key, _| !ours(key));
         self.sync.remove(node);
         self.reachable.remove(node);
-        self.eos.remove(node);
-        self.split_raised.retain(|key, _| !ours(key));
     }
 
     /// When CHAIN SPLIT was raised for `split` on `network`, while it is open.
     pub fn split_since(&self, network: Network, split: &Split) -> Option<u64> {
-        let fork = fork_key(network, split);
-        let mut raised = self.split_raised.iter();
+        let since = format!("since:{}", fork_key(network, split));
+        let mut raised = self.once.iter();
         raised
-            .find(|(key, _)| key.starts_with(&fork))
+            .find(|(key, _)| key.starts_with(&since))
             .map(|(_, &at)| at)
+    }
+
+    /// Sets `key` to `value` in `once`; whether it held another value or none.
+    fn first(&mut self, key: String, value: u64) -> bool {
+        self.once.insert(key, value) != Some(value)
     }
 }
 
@@ -401,16 +402,13 @@ impl Rules {
     /// END OF SUPPORT, once per (node, height); RETIRED, once per (node, height); GAVE UP, once
     /// per failure, which only a start ends, with the time of the revive that will start it.
     fn lifecycle(&mut self, node: &NodeObs, top: Option<u64>, wall: u64, out: &mut Vec<Alert>) {
-        let id = &node.id;
-        let RuleState {
-            once, eos: heights, ..
-        } = &mut self.state;
-        let mut first = |key: String, value: u64| once.insert(key, value) != Some(value);
+        let (id, state) = (&node.id, &mut self.state);
         let eos = node.stats.as_ref().and_then(|s| s.eos.as_ref());
         if let Some(eos) = eos {
-            heights.insert(id.clone(), eos.block_height);
+            state.once.insert(format!("halt/{id}"), eos.block_height);
             let left = unix(eos.estimated_time).saturating_sub(wall);
-            if left <= self.thresholds.eos_window && first(format!("eos/{id}"), eos.block_height) {
+            let window = left <= self.thresholds.eos_window;
+            if window && state.first(format!("eos/{id}"), eos.block_height) {
                 let (height, left) = (thousands(eos.block_height), dur(left));
                 let text = format!("{id}: its release halts at block {height} in about {left}");
                 out.push(alert(wall, AlertKind::EndOfSupport, node, text));
@@ -422,10 +420,10 @@ impl Rules {
         let exited = exit.map_or(0, |e| unix(e.at));
         // Run ids start again at 1 with Zeal, and `alerts.json` outlives them: a retirement is
         // known by its end-of-support height, or by its halt's time when that is not known.
-        let retired = heights.get(id).copied().or(halted.then_some(exited));
-        let run = node.run;
+        let retired = state.once.get(&format!("halt/{id}")).copied();
+        let (retired, run) = (retired.or(halted.then_some(exited)), node.run);
         if let Some(retired) = retired.filter(|_| halted || passed)
-            && first(format!("retired/{id}"), retired)
+            && state.first(format!("retired/{id}"), retired)
         {
             let text = format!("{id}: run {run} reached its release's end of support");
             out.push(alert(wall, AlertKind::Retired, node, text));
@@ -434,7 +432,7 @@ impl Rules {
         if let Phase::Failed { class } = node.phase
             && class != ExitClass::EosHalt
             && !requested
-            && first(format!("gave_up/{id}"), exited)
+            && state.first(format!("gave_up/{id}"), exited)
         {
             let (class, restarts) = (wire(&class), node.restarts);
             // Status.restarts counts since Zeal started, revives included, not this failure's.
@@ -459,7 +457,7 @@ impl Rules {
     /// statistics, or still Starting. Its restarts do not end the count.
     fn stall(&mut self, node: &NodeObs, top: Option<u64>, now: Clock) -> Option<Alert> {
         let (id, key) = (&node.id, format!("stalled/{}", node.id));
-        let RuleState { open, timers, .. } = &mut self.state;
+        let timers = &mut self.state.timers;
         if !node.phase.is_active() {
             timers.remove(&key);
             return None;
@@ -489,25 +487,18 @@ impl Rules {
             Some((height, _)) => format!("block {}", thousands(height)),
             None => "no block yet".to_owned(),
         };
-        if open.contains(&key) {
-            if !rose {
-                return None;
-            }
-            open.remove(&key);
+        let limit = if starting { t.stall_starting } else { t.stall };
+        let secs = timer.secs;
+        if !self.flip(&key, Some((secs >= limit, rose)), now.elapsed, (0, 0))? {
             let text = format!("{id} ({block})");
             return Some(alert(now.wall, AlertKind::Recovered, node, text));
         }
-        let limit = if starting { t.stall_starting } else { t.stall };
-        if timer.secs < limit {
-            return None;
-        }
-        open.insert(key);
         let phase = match node.phase {
             Phase::Starting => "starting",
             Phase::Backoff { .. } => "backoff",
             _ => "running",
         };
-        let (secs, restarts) = (dur(timer.secs), node.restarts);
+        let (secs, restarts) = (dur(secs), node.restarts);
         let rpc = node.rpc_problem.map(|k| format!(", rpc {}", wire(&k)));
         let rpc = rpc.unwrap_or_default();
         let text = format!(
@@ -541,28 +532,19 @@ impl Rules {
             Network::Testnet => t.chain_stall_testnet,
         };
         let key = format!("chain_stalled/{network}");
-        let RuleState { open, timers, .. } = &mut self.state;
-        let timer = timers.entry(key.clone()).or_default();
+        let timer = self.state.timers.entry(key.clone()).or_default();
         if timer.last.is_some_and(|(highest, _)| top < highest) {
             return None;
         }
         let rose = timer.advance(Some((top, 0)), now.elapsed);
-        let (height, secs) = (thousands(top), dur(timer.secs));
-        let (kind, text) = match open.contains(&key) {
-            true if rose => {
-                open.remove(&key);
-                (
-                    AlertKind::ChainResumed,
-                    format!("{network} at block {height}"),
-                )
-            }
-            false if synced && timer.secs >= limit => {
-                open.insert(key);
-                let text = format!("{network}: no block above {height} for {secs}");
-                (AlertKind::ChainStalled, text)
-            }
-            _ => return None,
+        let (secs, height) = (timer.secs, thousands(top));
+        let seen = Some((synced && secs >= limit, rose));
+        let opened = self.flip(&key, seen, now.elapsed, (0, 0))?;
+        let text = match opened {
+            true => format!("{network}: no block above {height} for {}", dur(secs)),
+            false => format!("{network} at block {height}"),
         };
+        let kind = [AlertKind::ChainStalled, AlertKind::ChainResumed][usize::from(!opened)];
         Some(network_alert(now.wall, kind, network, text))
     }
 
@@ -575,7 +557,7 @@ impl Rules {
         let RuleState {
             open,
             streaks,
-            split_raised,
+            once,
             ..
         } = &mut self.state;
         let known = open.iter().chain(streaks.keys());
@@ -605,12 +587,12 @@ impl Rules {
             if let Some(&(network, split)) = seen.get(&key) {
                 let text = split_text(network, split);
                 out.push(network_alert(wall, AlertKind::ChainSplit, network, text));
-                split_raised.insert(key.clone(), wall);
+                once.insert(format!("since:{key}"), wall);
                 open.insert(key);
                 continue;
             }
             open.remove(&key);
-            split_raised.remove(&key);
+            once.remove(&format!("since:{key}"));
             // After its fork, the key names the split's nodes by their ids, each side sorted.
             let networks = [Network::Mainnet, Network::Testnet].into_iter();
             let side = |n: Network| {
@@ -714,17 +696,15 @@ impl Rules {
         silent &= secs.is_some_and(|secs| secs >= limit);
         for node in nodes {
             let key = format!("unreachable/{}", node.id);
-            let (kind, text) = match self.state.open.contains(&key) {
-                true if heard => (AlertKind::Reachable, "have an inbound peer".to_owned()),
-                false if silent && node.phase == Phase::Running => (
-                    AlertKind::Unreachable,
-                    format!("had no inbound peer in {}", dur(limit)),
-                ),
-                _ => continue,
+            let raise = silent && node.phase == Phase::Running;
+            let Some(opened) = self.flip(&key, Some((raise, heard)), now.elapsed, (0, 0)) else {
+                continue;
             };
-            if !self.state.open.remove(&key) {
-                self.state.open.insert(key);
-            }
+            let text = match opened {
+                true => format!("had no inbound peer in {}", dur(limit)),
+                false => "have an inbound peer".to_owned(),
+            };
+            let kind = [AlertKind::Unreachable, AlertKind::Reachable][usize::from(!opened)];
             let text = format!("{}: Zeal's Running nodes on {network} {text}", node.id);
             out.push(alert(now.wall, kind, node, text));
         }
@@ -782,7 +762,7 @@ impl Rules {
             };
             let (kind, tag) = (wire(&release.kind), tag(&release.tag));
             let key = format!("verify_failed:{kind}:{tag}");
-            if self.state.once.insert(key, 1).is_none() {
+            if self.state.first(key, 1) {
                 let text = format!("{kind} {tag}: Zeal will not run it");
                 out.push(zeal_alert(wall, AlertKind::VerifyFailed, text, Some(why)));
             }
