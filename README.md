@@ -59,9 +59,10 @@ fixes this on every platform (shutdown when its stdin closes) is proposed upstre
   explanation of each one; a form edit rewrites only its line in the file, the file can
   also be edited as text, and saving validates, restarts zebrad and rolls back
   automatically when zebrad rejects the change.
-- **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, light or
-  dark appearance, the chain data folder with its free space, diagnostics for bug
-  reports, and deleting the node data.
+- **Settings:** opt-in launcher updates (off, notify, automatic), close to tray, opt-in
+  Network crawling (off by default: every reachable Zcash node then sees this computer's IP;
+  [MAP.md](docs/MAP.md#network-crawling)), light or dark appearance, the chain data folder
+  with its free space, diagnostics for bug reports, and deleting the node data.
 
 ## Documentation
 

@@ -156,6 +156,18 @@ the next block". Its footer gives the first sightings by the announcer's impleme
 crawling started ("First heard from: Zakura 69 %, Zebra 31 %"), so the lean towards nearby nodes
 can be read, then the captions of [MAP.md](MAP.md#block-origins).
 
+### The Network crawling setting
+
+Settings › Behaviour has **Network crawling**, off by default and saved with the form, as the
+tray setting is. Its text says what turning it on does, with the networks it would crawl now
+filled in: "On Mainnet" while an own node runs there, else "On Mainnet, once one of your nodes
+runs there" (Testnet is never crawled). It names the connections, the typical and the most
+bytes a day, Zeal's user agent `/Zeal:x.y.z/` with this version, and that every reachable node
+sees this computer's public IP and that an operator who blocks Zeal blocks the own nodes on this
+IP too. While crawling is on and the page is shown, it also shows the crawler's cost since
+crawling started, the line of the map's footer, from Mainnet's connected report once a minute:
+PeerWatch answers that report from memory, so no node is asked.
+
 ## The map
 
 With `map` in its query, a report also places its sets on the world map

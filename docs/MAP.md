@@ -65,9 +65,10 @@ opens. With Zeal stopped, deleting the folder is safe: the map then asks to down
 
 ## Network crawling
 
-While the Network crawling setting is on (it is off by default), Zeal finds the reachable Zcash
-nodes and keeps a few long connections to them, to hear which node announces each new block
-first. The rules below live in [`p2p/crawl.rs`](../crates/launcher-core/src/p2p/crawl.rs). Only
+While the Network crawling setting is on (Settings › Behaviour, off by default,
+[PEERS.md](PEERS.md#the-network-crawling-setting)), Zeal finds the reachable Zcash nodes and
+keeps a few long connections to them, to hear which node announces each new block first. The
+rules below live in [`p2p/crawl.rs`](../crates/launcher-core/src/p2p/crawl.rs). Only
 Mainnet is crawled and only IPv4 addresses are dialed; the own nodes' Testnet and IPv6 peers
 still show on the map from the nodes' own lists.
 

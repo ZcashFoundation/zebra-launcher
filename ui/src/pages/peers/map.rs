@@ -221,7 +221,7 @@ fn crawl_lines(crawl: &CrawlLayer) -> Vec<String> {
 }
 
 /// The crawler's cost since crawling started (docs/MAP.md, "What it costs").
-fn cost_line(crawl: &CrawlLayer) -> String {
+pub(crate) fn cost_line(crawl: &CrawlLayer) -> String {
     let cost = crawl.cost;
     let secs = crawl.at.saturating_sub(cost.since).max(1);
     // f64 rounds past 2^53 ms of CPU or seconds of a run, so a share stays exact.

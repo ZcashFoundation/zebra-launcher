@@ -13,6 +13,8 @@ mod makeup;
 mod map;
 mod overlap;
 
+pub(crate) use map::cost_line;
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use launcher_types::{
