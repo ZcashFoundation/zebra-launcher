@@ -884,8 +884,8 @@ impl NodeSeries {
         self.live = None;
     }
 
-    /// Ends the open run at a clean exit, if its probe moved on: the hub's close may not have
-    /// come yet. A run still live stays open in `node.json`, and the next start closes it.
+    /// Ends the open run at a clean exit or a checkpoint before an install, if its probe moved
+    /// on: the hub's close may not have come yet. A run still live stays open in `node.json`, and the next start closes it.
     pub fn finish_at_exit(&mut self, now: u64) {
         if let Some(live) = &mut self.live
             && !self.view.live(live.run)

@@ -138,8 +138,9 @@ pub enum RecMsg {
     /// Zeal is exiting: take a last row, close what ended, write every file and sync those of
     /// the last flush interval, answer, and stop.
     Flush(oneshot::Sender<()>),
-    /// A self-update installer is about to run: take a row, write and sync buffered files, and
-    /// answer while keeping the Recorder alive if the install does not exit.
+    /// A self-update installer is about to run: take a row, close the runs whose probe moved on
+    /// (as at an exit), write and sync buffered files, and answer while keeping the Recorder
+    /// alive if the install does not exit.
     Checkpoint(oneshot::Sender<()>),
     /// Chart series asked for ([`RecorderHandle::series`]), answered as soon as it comes.
     Series(SeriesQuery),
