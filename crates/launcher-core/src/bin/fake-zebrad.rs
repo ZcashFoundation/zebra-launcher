@@ -161,7 +161,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use launcher_core::clock::rfc3339;
+use launcher_core::clock::{rfc3339, thread_cpu_time};
 use launcher_types::ZebradChannel;
 use serde_json::{Value, json};
 use tokio::{
@@ -741,54 +741,6 @@ fn spin_for(duration: Duration) {
             x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
         }
     }
-}
-
-/// The CPU time the calling thread has used.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn thread_cpu_time() -> Option<Duration> {
-    nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
-        .ok()
-        .map(Duration::from)
-}
-
-/// The CPU time the calling thread has used: its kernel plus user time.
-#[cfg(windows)]
-fn thread_cpu_time() -> Option<Duration> {
-    use windows_sys::Win32::{
-        Foundation::FILETIME,
-        System::Threading::{GetCurrentThread, GetThreadTimes},
-    };
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread and needs no closing,
-    // and the four FILETIMEs are writable for the duration of the call.
-    let ok = unsafe {
-        GetThreadTimes(
-            GetCurrentThread(),
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
-        )
-    };
-    // FILETIME durations are in 100 ns units.
-    let units =
-        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-    (ok != 0).then(|| {
-        Duration::from_nanos(
-            units(kernel)
-                .saturating_add(units(user))
-                .saturating_mul(100),
-        )
-    })
-}
-
-/// The CPU time the calling thread has used: not read here, so the spin keeps wall time.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn thread_cpu_time() -> Option<Duration> {
-    None
 }
 
 /// Writes `megabytes` MiB to `path`, syncs them to the disk and removes the file: the bytes

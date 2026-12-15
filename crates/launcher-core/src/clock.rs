@@ -3,7 +3,7 @@
 //! The launcher's own lines in the log stream carry these timestamps, so
 //! they sort and read like zebrad's.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `at` as `YYYY-MM-DDTHH:MM:SS.ffffffZ`. A time before the epoch formats
 /// as the epoch.
@@ -34,6 +34,54 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// The CPU time the calling thread has used.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn thread_cpu_time() -> Option<Duration> {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_THREAD_CPUTIME_ID)
+        .ok()
+        .map(Duration::from)
+}
+
+/// The CPU time the calling thread has used: its kernel plus user time.
+#[cfg(windows)]
+pub fn thread_cpu_time() -> Option<Duration> {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentThread, GetThreadTimes},
+    };
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: GetCurrentThread's pseudo-handle names the calling thread and needs no closing,
+    // and the four FILETIMEs are writable for the duration of the call.
+    let ok = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &raw mut creation,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    // FILETIME durations are in 100 ns units.
+    let units =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    (ok != 0).then(|| {
+        Duration::from_nanos(
+            units(kernel)
+                .saturating_add(units(user))
+                .saturating_mul(100),
+        )
+    })
+}
+
+/// The CPU time the calling thread has used: not read here, so the spin keeps wall time.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn thread_cpu_time() -> Option<Duration> {
+    None
 }
 
 #[cfg(test)]
