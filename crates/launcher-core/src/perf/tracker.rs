@@ -74,8 +74,10 @@ pub struct Member {
 pub struct Now {
     /// The tick of the grid now.
     pub tick: u64,
-    /// Every network's probe set.
+    /// The probe sets of the networks measured.
     pub members: Vec<Member>,
+    /// The nodes Running outside their probe set, with their run.
+    pub outside: Vec<(NodeId, u64)>,
     /// The networks whose herd reports a chain split.
     pub splits: Vec<Network>,
     /// The computer's busy cores over the last minute.
@@ -145,19 +147,24 @@ impl PerfTracker {
     /// those at least [`Timing::settle`] old in (tick, node) order, and returns the records
     /// it finalized.
     pub fn tick(&mut self, now: &Now, arrived: Vec<Sighting>) -> Vec<(Network, PerfBlock)> {
-        self.members = (now.members.iter())
-            .map(|member| (member.node.clone(), member.clone()))
-            .collect();
-        // A node that left its set or restarted leaves the records it was not credited for, and
-        // one that left its set its tip.
-        let members = &self.members;
-        let stays = |id: &NodeId, slot: &mut Slot| {
-            slot.credit.is_some() || members.get(id).is_some_and(|m| m.run == slot.run)
+        let members = (now.members.iter()).map(|member| (member.node.clone(), member.clone()));
+        let before = std::mem::replace(&mut self.members, members.collect());
+        // A node keeps its run's tip and the records it was not credited for while it is probed,
+        // and while it runs outside its set, where finalize scores them from that tip: a node
+        // that stalls is missing. Restarted, stopped, or in a set not measured, it leaves them;
+        // back in its set, it starts again from its first sighting, as after any new prober.
+        let (members, outside) = (&self.members, &now.outside);
+        let keeps = |id: &NodeId, run: u64| {
+            members.get(id).is_some_and(|m| m.run == run)
+                || outside.iter().any(|(node, at)| node == id && *at == run)
         };
         for net in &mut self.nets {
-            net.tips.retain(|id, _| members.contains_key(id));
+            net.tips.retain(|id, (run, ..)| {
+                keeps(id, *run) && (before.contains_key(id) || !members.contains_key(id))
+            });
             for rec in &mut net.open {
-                rec.slots.retain(stays);
+                rec.slots
+                    .retain(|id, slot| slot.credit.is_some() || keeps(id, slot.run));
             }
         }
         for sighting in arrived {
@@ -517,6 +524,7 @@ mod tests {
     struct Sim {
         tracker: PerfTracker,
         members: Vec<Member>,
+        outside: Vec<(NodeId, u64)>,
         splits: Vec<Network>,
         tick: u64,
         out: Vec<PerfBlock>,
@@ -527,6 +535,7 @@ mod tests {
             Sim {
                 tracker: PerfTracker::new(TIMING),
                 members: members.to_vec(),
+                outside: Vec::new(),
                 splits: Vec::new(),
                 tick: 0,
                 out: Vec::new(),
@@ -539,6 +548,7 @@ mod tests {
             let now = Now {
                 tick,
                 members: self.members.clone(),
+                outside: self.outside.clone(),
                 splits: self.splits.clone(),
                 busy_cores: Some(1.5),
             };
@@ -749,6 +759,49 @@ mod tests {
         let record = sim.record(hash(H, 0));
         assert_eq!(record.flag, Some(Flag::Split));
         assert_eq!(obs(record, "b"), Some((Outcome::Seen, Some(1_000))));
+    }
+
+    /// `b` stalls at H − 1 and leaves its set in its run (not ready, or too far behind), and `c`
+    /// stops, before X finalizes: `b` is missing, and `c` leaves X. `a`, alone in its set, is not
+    /// probed. Back in their set, `a`'s and `b`'s first sightings credit their tips alone: no
+    /// record opens for H + 1, which `b`'s walk from H − 1 would reach.
+    #[test]
+    fn a_node_that_stalls_and_leaves_its_set_is_missing() {
+        let mut sim = Sim::new(&[member("a"), member("b"), member("c")]);
+        at_tips(&mut sim, &["a", "b", "c"], H - 1);
+        sim.at(1_100, vec![main("a", 1_100, H, true)]);
+        sim.run_to(1_430);
+        (sim.members, sim.outside) = (Vec::new(), vec![(id("b"), 1)]);
+        sim.run_to(1_700);
+        let record = sim.record(hash(H, 0));
+        assert_eq!(obs(record, "a"), Some((Outcome::Seen, Some(0))));
+        assert_eq!(obs(record, "b"), Some((Outcome::Missing, None)));
+        assert_eq!(obs(record, "c"), None, "a stopped node leaves the record");
+        let back = Member {
+            since: 1_710,
+            ..member("b")
+        };
+        (sim.members, sim.outside) = (vec![member("a"), back], Vec::new());
+        let first = |name| main(name, 1_710, H + 2, false);
+        sim.at(1_710, vec![first("a"), first("b")]);
+        sim.run_to(2_400);
+        assert!(sim.out.iter().all(|record| record.height != H + 1));
+        let next = sim.record(hash(H + 2, 0));
+        assert_eq!(obs(next, "a"), Some((Outcome::Untimed, None)));
+    }
+
+    /// `b` restarts before `a` shows X, and `a`, alone in its set, is no longer probed: it
+    /// leaves X, which finalizes with `b` alone.
+    #[test]
+    fn a_node_no_longer_probed_leaves_the_records_it_did_not_show() {
+        let mut sim = Sim::new(&[member("a"), member("b")]);
+        at_tips(&mut sim, &["a", "b"], H - 1);
+        sim.at(1_100, vec![main("b", 1_100, H, true)]);
+        sim.run_to(1_120);
+        (sim.members, sim.outside) = (Vec::new(), vec![(id("b"), 2)]);
+        sim.run_to(1_800);
+        let record = sim.record(hash(H, 0));
+        assert_eq!(record.nodes.keys().collect::<Vec<_>>(), ["b"]);
     }
 
     /// `b` restarts on another build while X is open: it leaves X, which finalizes without it,

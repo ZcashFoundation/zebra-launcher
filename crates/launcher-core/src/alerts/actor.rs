@@ -383,7 +383,8 @@ impl Actor<'_> {
     }
 
     /// Steps each network's probe set and publishes its plan, then gives the tracker the
-    /// sightings that came, and stores the records it finalizes. A Testnet member's config is
+    /// sightings that came, the members of the sets measured and the nodes Running outside
+    /// their set, and stores the records it finalizes. A Testnet member's config is
     /// read once a run, for its miner address, which counts from the next tick.
     async fn measure(
         &mut self,
@@ -398,13 +399,16 @@ impl Actor<'_> {
             return;
         };
         let tick = ends.plans[0].borrow().tick_at(Instant::now());
-        let mut members = Vec::new();
+        let (mut members, mut outside) = (Vec::new(), Vec::new());
         for network in [Network::Mainnet, Network::Testnet] {
             let probe = &mut self.probe[index(network)];
             let on: Vec<&NodeObs> = obs.nodes.iter().filter(|n| n.network == network).collect();
             probe.step(&on, wall, tick);
             let set: BTreeSet<NodeId> = probe.members().map(|(id, _)| id.clone()).collect();
             let measure = self.config.perf && set.len() >= 2;
+            let running = on.iter().filter(|n| n.phase == Phase::Running);
+            let out = running.filter(|n| !set.contains(&n.id));
+            outside.extend(out.map(|n| (n.id.clone(), n.run)));
             ends.plans[index(network)].send_if_modified(|plan| {
                 let changed = plan.measure != measure || *plan.probe != set;
                 if changed {
@@ -412,6 +416,10 @@ impl Actor<'_> {
                 }
                 changed
             });
+            // A set not measured is not probed: the tracker gets none of its nodes.
+            if !measure {
+                continue;
+            }
             for (id, since) in probe.members() {
                 let Some((node, (_, status, ..))) =
                     obs.nodes.iter().zip(seen).find(|(node, _)| node.id == *id)
@@ -442,6 +450,7 @@ impl Actor<'_> {
                 .collect(),
             busy_cores: busy_cores(latest),
             members,
+            outside,
         };
         let since = crate::perf::wall_ms().saturating_sub(PERF_STORE_MS);
         for (network, block) in tracker.tick(&now, arrived) {

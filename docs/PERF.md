@@ -108,18 +108,19 @@ node's `ProbeTip` and:
 
 ## Records
 
-On each tick the Alerts task gives the tracker the sightings that came, each network's members
-(the node, its run, the tick it entered, its build, whether it mines, its peers' median ping
-time from [PeerWatch](PEERS.md#alerts)), the networks whose herd reports a chain split, and
-the computer's busy cores over the last minute (the Recorder's rows of it). The tracker is
-pure, so each rule below is a test with fake ticks.
+On each tick the Alerts task gives the tracker the sightings that came, the members of each
+network measured (the node, its run, the tick it entered, its build, whether it mines, its
+peers' median ping time from [PeerWatch](PEERS.md#alerts)), the nodes `Running` outside their
+probe set with their run, the networks whose herd reports a chain split, and the computer's
+busy cores over the last minute (the Recorder's rows of it). The tracker is pure, so each rule
+below is a test with fake ticks.
 
 | Step | Rule |
 |---|---|
 | Settle | Sightings are handled once their tick is 15 s old, in (tick, node) order, since a `getblock` of up to 5 s can reorder them. A `getblock`'s parent is kept as it arrives: 200 blocks per network |
 | Key | A record is a network and a block hash. Nodes are compared only with nodes of their network |
-| Credit walk | A node's sighting of tip T credits it, from T back along the parents, with each open record it was not credited for, and opens a record for a block above its last tip that has none. It stops at a record it was credited for, at a block at or below its last tip with no open record, or where a parent is missing. A block above its last tip takes the sighting's tick and timing, so a jump from h to h+3 credits all three; one at or below it came through a reorg and is untimed, so the winner of a block race is credited and its node is not missing. A node's first sighting of a run credits its tip alone |
-| Eligible | A record's nodes are decided when it opens: the network's members in their set for the warm-up (10 min, from each start), whose tip, with the sightings of that tick, is at the record's height − 1 or above; a node further behind is catching up. A node whose run changes before it is credited leaves the record |
+| Credit walk | A node's sighting of tip T credits it, from T back along the parents, with each open record it was not credited for, and opens a record for a block above its last tip that has none. It stops at a record it was credited for, at a block at or below its last tip with no open record, or where a parent is missing. A block above its last tip takes the sighting's tick and timing, so a jump from h to h+3 credits all three; one at or below it came through a reorg and is untimed, so the winner of a block race is credited and its node is not missing. A node's first sighting of a run, or since it came back into its set, credits its tip alone |
+| Eligible | A record's nodes are decided when it opens: the network's members in their set for the warm-up (10 min, from each start), whose tip, with the sightings of that tick, is at the record's height − 1 or above; a node further behind is catching up. A node leaves the records it was not credited for when it restarts or stops, or while its set is not measured, since it is no longer probed. One that leaves its set in its run (not ready, statistics stale, or too far behind) stays in them, and they finalize from its last tip: a node that stalls is **missing** |
 | `t0` and lag | `t0` is the first timed sighting among the eligible nodes, and the record's `at` is its wall time. A node's lag is (its tick − `t0`'s) × the tick, set only when both are timed: an untimed sighting never sets `t0`. A Testnet node whose `zebrad.toml` sets `mining.miner_address` shows its own blocks at once: it never sets `t0` and gets no lag |
 | Finalize | Once every eligible node is credited, no sooner than 15 s after `t0` (or after the record's first sighting without one); otherwise 10 min after it, when a record that the highest eligible tip has another block for at its height is **stale**, and the nodes that did not show it are left out. Otherwise a node not credited showed it **untimed** when its chain reaches it or breaks off before it (a sighting lost to a full queue), and **missed** it when its chain has another block there or its tip is below |
 | Split | A record open while the herd reports a split on its network is flagged `split` |
