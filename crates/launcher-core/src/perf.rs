@@ -4,8 +4,10 @@
 //! probe at a time, and `getblock <hash> 1` once per new block, beside the probes. It publishes
 //! what it sees in the node's [`ProbeTip`], which wakes the Monitor, and sends one [`Sighting`]
 //! per new block to the Alerts task, whose [`ProbeSet`]s decide what is probed and whose
-//! [`tracker`] turns the sightings into one record per block.
+//! [`tracker`] turns the sightings into one record per block. [`stats`] holds perf.zfnd.org's
+//! statistics over the records.
 
+pub mod stats;
 pub mod tracker;
 
 use std::{

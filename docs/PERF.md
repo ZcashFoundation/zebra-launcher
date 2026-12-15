@@ -4,8 +4,8 @@ Zeal compares how soon each of its synced nodes shows a new block, and how fast 
 `getblock` for it, in the manner of [perf.zfnd.org](https://perf.zfnd.org/). This page
 describes the probing (`crates/launcher-core/src/perf.rs`), the probe sets and plans the
 Alerts task keeps, and the records it makes of what the probers see, one per block
-(`perf/tracker.rs`), which the Recorder stores for 31 days. Measuring is on by default
-(`AlertsConfig::perf`).
+(`perf/tracker.rs`), which the Recorder stores for 31 days, and the statistics over them
+(`perf/stats.rs`). Measuring is on by default (`AlertsConfig::perf`).
 
 ## What a node is asked
 
@@ -148,6 +148,33 @@ memory for the statistics. No address is stored: nodes are named by id.
 `f` is `stale` or `split` when set; `o` is `seen`, `untimed` or `missing`; `g` is `{"ms":…}`,
 `"error"`, `"timeout"` or `"skipped"`.
 
+## Statistics
+
+`perf/stats.rs` ports perf.zfnd.org's statistics from zebra-perf-stats' `dashboard.py` and
+`report.py` (at 37662c3e38, the code behind the live page), and adds two for the arrival lag.
+They are pure functions over plain values.
+
+| Function | Gives |
+|---|---|
+| `median`, `mean` | Python's `statistics.median` (the mean of the two middle values when n is even) and `fmean` |
+| `percentile` | linear interpolation between the closest ranks (Hyndman-Fan type 7) |
+| `hsm` | the half-sample mode: the densest half of the sorted values (the first on ties) is kept until 3 or fewer remain; of 3, the mean of the closer pair, or the middle value on a tie |
+| `distribution` | n, mean, median, mode (`hsm`), and the 95th and 99th percentiles from 100 values on |
+| `rolling_medians`, `rolling_means` | over one node's points ordered by time, the statistic of the last 15. A gap over 10 minutes (600,000 ms) adds a break row and clears the window |
+| `paired` | a comparator against the baseline, over the blocks both have a value for: the median of comparator / baseline over the blocks whose baseline is not 0 (`n`), and the median of comparator − baseline over all of them (`saving_n`). It is not a ratio of medians |
+| `comparison_text`, `ratio_text`, `saving_text` | perf.zfnd.org's words: "N× faster" from 1.1, "N× slower" to 1/1.1, "Within 10%" between, and "Slower (zero comparator latency)" at 0; a ratio with 2 decimals from 1 to under 10, and as Python's `.3g` otherwise (10 → "10", 1000 → "1e+03"), which Rust lacks and Zeal writes by hand; "Saves" or "Adds" so many ms per block, or "< 0.05 ms" below that |
+| `size_bin`, `tx_bin` | `<20 kB` (under 20,000 B), `20–300 kB` (to 300,000 B) and `>300 kB`; by `nTx`: coinbase only, 2–10, 11–100 and over 100 |
+| `mean_diff` (Zeal's) | the mean of a pair's lag differences with its 95 % interval, mean ∓ 1.96 · s / √n, where s is the sample standard deviation |
+| `lag_shares` (Zeal's) | the shares of a node's lags at 0, 1, 2, and 3 or more ticks |
+
+`crates/launcher-core/tests/fixtures/perf-golden.json` holds 3,000 seeded blocks for a baseline
+and a comparator, with sizes and transaction counts in every bin and on each bin's edges,
+lognormal round trips, a few zero baseline times and gaps around the break, and what
+zebra-perf-stats' own functions give for them: each node's distribution and the paired figures,
+over all blocks and per bin, the rolling medians, and the three texts over sweeps of values.
+`scripts/perf-golden.py <path to dashboard.py>` wrote it once, seeded, so a rerun writes the
+same file. The tests match it to 1e-9, and the texts exactly.
+
 ## Cost
 
 Per probed node, about 60 probes a minute, which read a `watch` in the node, one `getblock` per
@@ -160,8 +187,9 @@ twice a second (its timer and its answer). On disk, about 500 B per record with 
 `perf/tracker.rs`'s tests cover each rule of [Records](#records), and a seeded simulation of
 20,000 blocks with a busy node shows the timed rule's mean lag difference within 3 standard
 errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biased by over 3.
-`tests/alerts.rs` checks that a syncing fake gets no probe and no `getblock` while two synced
-ones are probed, and `tests/recorder.rs` the files.
+`perf/stats.rs`'s tests check perf.zfnd.org's own test vectors and the golden fixture
+([Statistics](#statistics)). `tests/alerts.rs` checks that a syncing fake gets no probe and no
+`getblock` while two synced ones are probed, and `tests/recorder.rs` the files.
 
 `tests/perf.rs` covers the probe set's ticks, and a sighting that finds the queue full. It runs
 probers on tokio's paused clock against a scripted node: three probers on one grid, a 2.5 s stall, one probe in flight, a 4 s `getblock` beside the ticks with a

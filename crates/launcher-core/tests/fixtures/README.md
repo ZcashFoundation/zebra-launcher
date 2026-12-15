@@ -51,3 +51,9 @@ in the exporter's format of the zebrad page above:
   `zakura_p2p_conn_active` gauge, with a few families Zeal keeps from zebrad's page. `fake-zebrad` serves it
   with `FAKE_ZEBRAD_IMPL=zakura`. Replace it with a captured page once a Zakura node runs
   in Zeal.
+
+Generated, not captured: `perf-golden.json`, written once by `scripts/perf-golden.py` with the
+statistics of zebra-perf-stats 37662c3e38 (`dashboard.py`, `report.py`, `workload.py`; Python
+3.12) over 3,000 seeded blocks for two nodes. `perf/stats.rs`'s tests match it to 1e-9, and its
+texts exactly ([PERF.md](../../../../docs/PERF.md#statistics)). The seed makes a rerun write the
+same file.
