@@ -890,6 +890,12 @@ second launch / macOS dock with no app state (startup running or failed) -> wind
   lets the second launch run without one, so startup also takes an exclusive lock on
   `<config>/zeal.lock` (`launcher_core::instance`) before it reads anything, and refuses
   to start while another Zeal holds it. A restart waits up to 5 s for the old Zeal to let go.
+  A quitting Zeal's shutdown writes `quitting <secs>` into the lock file, the sum of its
+  caps (`InstanceLock::mark_quitting`), so a launch the plugin lets run meanwhile waits
+  that much longer and starts once the old Zeal exits: without a session D-Bus, a second
+  launch while quitting restarts Zeal too. Windows keeps a locked file from being read,
+  but there the plugin hands the launch over anyway. The next Zeal to take the lock
+  empties the file.
 - If startup fails (paths, another Zeal running, settings, supervisor), the window is
   hidden and a native error dialog names the error (for a directory that cannot be
   created, that directory) and the log directory, except for a paths error, which comes

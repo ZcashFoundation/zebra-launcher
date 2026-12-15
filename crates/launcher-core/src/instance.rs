@@ -9,11 +9,13 @@
 //! a session started without dbus). So Zeal also takes an exclusive lock on
 //! [`Paths::instance_lock`] before it reads anything, and holds it for as
 //! long as it runs. The operating system releases the lock when the process
-//! ends, however it ends.
+//! ends, however it ends. A Zeal that is quitting says so in the lock file,
+//! and a launch meanwhile waits for it to exit and then starts: the restart
+//! that the plugin's handover gives where it works.
 
 use std::{
     fs::{File, OpenOptions},
-    io,
+    io::{self, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -23,13 +25,39 @@ use crate::paths::Paths;
 
 /// How long [`claim`] waits for another Zeal to let go when the app claims
 /// at startup: a restart (after an update, or a relaunch asked for while
-/// quitting) starts the new Zeal just before the old one exits.
+/// quitting) starts the new Zeal just before the old one exits. A Zeal that
+/// is quitting may ask for longer ([`InstanceLock::mark_quitting`]).
 pub const HANDOFF: Duration = Duration::from_secs(5);
 
 /// The lock this Zeal holds; dropping the last clone releases it.
 #[derive(Clone, Debug)]
 pub struct InstanceLock {
-    _file: Arc<File>,
+    file: Arc<File>,
+}
+
+/// What a quitting Zeal writes into the lock file, before the seconds its
+/// exit may still take ([`InstanceLock::mark_quitting`]).
+const QUITTING: &str = "quitting ";
+
+/// The longest a quitting Zeal's mark holds a launch: longer than any exit
+/// takes (120 s for an update install, an hour and 10 s for the longest stop
+/// grace, 10 s for the history's flush), so a garbled mark cannot hold one
+/// for good.
+const QUITTING_WAIT_MAX: Duration = Duration::from_secs(2 * 60 * 60);
+
+impl InstanceLock {
+    /// Notes in the lock file that this Zeal is quitting, and may take up
+    /// to `within` to exit: a launch meanwhile waits that long for the lock
+    /// ([`claim`]), not only [`HANDOFF`], so it starts once this Zeal exits.
+    /// Such a launch reaches [`claim`] only where the single-instance plugin
+    /// lets it run, on Linux without a session D-Bus; elsewhere the plugin
+    /// hands it to this Zeal, which restarts after its exit.
+    pub fn mark_quitting(&self, within: Duration) -> io::Result<()> {
+        let mut file = &*self.file;
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(format!("{QUITTING}{}", within.as_secs()).as_bytes())
+    }
 }
 
 /// The lock could not be taken.
@@ -56,7 +84,9 @@ pub enum ClaimError {
 const RETRY: Duration = Duration::from_millis(100);
 
 /// Takes the lock on [`Paths::instance_lock`], waiting up to `wait` for
-/// another Zeal to release it.
+/// another Zeal to release it, and then, once, as long as that Zeal said
+/// its exit may still take if it is quitting
+/// ([`InstanceLock::mark_quitting`]).
 ///
 /// The lock is the operating system's whole-file lock on an open file
 /// (`flock` on Unix, `LockFileEx` on Windows), so it is per open file, not
@@ -74,17 +104,33 @@ pub async fn claim(paths: &Paths, wait: Duration) -> Result<InstanceLock, ClaimE
         Err(source) => return Err(ClaimError::Io { path, source }),
     };
     // A wait too long to add to the clock has no end.
-    let deadline = tokio::time::Instant::now().checked_add(wait);
+    let mut deadline = tokio::time::Instant::now().checked_add(wait);
+    let mut waited_for_a_quit = false;
     loop {
         match file.try_lock() {
             Ok(()) => {
+                // A mark left there is an earlier Zeal's.
+                if let Err(err) = file.set_len(0) {
+                    tracing::warn!(%err, path = %path.display(), "could not clear the instance lock file");
+                }
                 return Ok(InstanceLock {
-                    _file: Arc::new(file),
+                    file: Arc::new(file),
                 });
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-                    return Err(ClaimError::AlreadyRunning { path });
+                let now = tokio::time::Instant::now();
+                if deadline.is_some_and(|deadline| now >= deadline) {
+                    match quitting_within(&path).filter(|_| !waited_for_a_quit) {
+                        Some(within) => {
+                            tracing::info!(
+                                secs = within.as_secs(),
+                                "another Zeal is quitting; this one starts once it exits"
+                            );
+                            waited_for_a_quit = true;
+                            deadline = now.checked_add(within);
+                        }
+                        None => return Err(ClaimError::AlreadyRunning { path }),
+                    }
                 }
                 tokio::time::sleep(RETRY).await;
             }
@@ -93,6 +139,17 @@ pub async fn claim(paths: &Paths, wait: Duration) -> Result<InstanceLock, ClaimE
             }
         }
     }
+}
+
+/// How long the Zeal holding the lock on `path` said its exit may still
+/// take, at most [`QUITTING_WAIT_MAX`], or `None` when it is not quitting.
+/// On Windows the lock keeps other handles from reading the file, so this is
+/// `None` there; the single-instance plugin hands a launch to the quitting
+/// Zeal anyway.
+fn quitting_within(path: &std::path::Path) -> Option<Duration> {
+    let mark = std::fs::read_to_string(path).ok()?;
+    let secs = mark.strip_prefix(QUITTING)?.parse().ok()?;
+    Some(Duration::from_secs(secs).min(QUITTING_WAIT_MAX))
 }
 
 /// How long [`relaunch_reaches_this_zeal`] waits for the session D-Bus.
@@ -191,6 +248,64 @@ mod tests {
             .await
             .expect("the old Zeal let go within the handoff");
         exiting.await.expect("the task only sleeps and drops");
+    }
+
+    /// Linux without a session D-Bus: the single-instance plugin lets a
+    /// launch run while Zeal quits, and it meets the lock. On Windows the
+    /// lock keeps another handle from reading the mark.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_launch_while_zeal_quits_starts_once_it_exits() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let paths = paths(&dir);
+        let old = claim(&paths, Duration::ZERO)
+            .await
+            .expect("nothing else holds the lock");
+        // Quit: the nodes take 8 s to stop, within the 80 s the old Zeal gives.
+        old.mark_quitting(Duration::from_secs(80))
+            .expect("the lock file is writable");
+        let exiting = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            drop(old);
+        });
+        let new = claim(&paths, HANDOFF)
+            .await
+            .expect("the launch waits for the quitting Zeal to exit");
+        exiting.await.expect("the task only sleeps and drops");
+        // The mark was the old Zeal's: a launch while the new one runs is
+        // refused after the handoff.
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            claim(&paths, HANDOFF).await,
+            Err(ClaimError::AlreadyRunning { .. })
+        ));
+        assert_eq!(start.elapsed(), HANDOFF);
+        drop(new);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_quitting_zeal_holds_a_launch_only_as_long_as_it_said() {
+        let dir = tempfile::tempdir().expect("the temporary directory can be created");
+        let paths = paths(&dir);
+        let old = claim(&paths, Duration::ZERO)
+            .await
+            .expect("nothing else holds the lock");
+        old.mark_quitting(Duration::from_secs(20))
+            .expect("the lock file is writable");
+        // Its exit hangs: the launch gives up after the handoff and the 20 s.
+        let start = tokio::time::Instant::now();
+        assert!(matches!(
+            claim(&paths, HANDOFF).await,
+            Err(ClaimError::AlreadyRunning { .. })
+        ));
+        let waited = start.elapsed();
+        assert!(
+            waited >= HANDOFF + Duration::from_secs(20)
+                && waited <= HANDOFF + Duration::from_secs(21),
+            "{waited:?}"
+        );
+        drop(old);
     }
 
     #[test]
