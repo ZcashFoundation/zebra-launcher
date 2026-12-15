@@ -2411,7 +2411,7 @@ fn perf_block(height: u32, at_ms: u64) -> PerfBlock {
         tick_ms: 1_000,
         busy_cores: Some(1.5),
         flag: Some(Flag::Stale),
-        nodes: [("zebrad-mainnet".into(), seen), ("zakura".into(), missed)].into(),
+        nodes: [("node-a".into(), seen), ("node-b".into(), missed)].into(),
     }
 }
 

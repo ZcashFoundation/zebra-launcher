@@ -141,8 +141,8 @@ written yet included. No address is stored: nodes are named by id.
 
 ```json
 {"h":3551204,"id":"0000…","at":1765195210123,"sz":1500,"tx":2,"t":1000,"bc":1.4,
- "n":{"zakura-v1-9-1":{"o":"seen","l":240,"g":{"ms":1.9},"pc":8,"rt":41,"b":"3f2a1b9c4d5e6f70"},
-      "zebrad-v7-3-0":{"o":"seen","l":0,"g":{"ms":1.6},"pc":7,"rt":38,"b":"9a0e…"}}}
+ "n":{"node-a":{"o":"seen","l":240,"g":{"ms":1.9},"pc":8,"rt":41,"b":"3f2a1b9c4d5e6f70"},
+      "node-b":{"o":"seen","l":0,"g":{"ms":1.6},"pc":7,"rt":38,"b":"9a0e…"}}}
 ```
 
 `f` is `stale` or `split` when set; `o` is `seen`, `untimed` or `missing`; `g` is `{"ms":…}`,
