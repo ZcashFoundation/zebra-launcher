@@ -1,5 +1,5 @@
-//! The address rules: which IPs are public, which ones Zeal may dial, and a peer's address that
-//! never prints itself ([SECURITY.md](../../../docs/SECURITY.md#untrusted-input)).
+//! The address rules: which IPs are public, and so the ones Zeal may dial, and a peer's address
+//! that never prints itself ([SECURITY.md](../../../docs/SECURITY.md#untrusted-input)).
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -31,10 +31,13 @@ impl fmt::Debug for PeerAddr {
     }
 }
 
-/// Whether `ip` is public: in no range of IANA's iana-ipv4-special-registry and
-/// iana-ipv6-special-registry, not multicast, and for IPv6 within 2000::/3, outside which the other
-/// IPv6 ranges lie. 224.. is multicast and 240/4; 192.0.0/24 and 2001::/23 cover the entries within
-/// them, Teredo among them. Map an IPv4-mapped IP first.
+/// Whether `ip` is public, and so one Zeal may dial: in no range of IANA's
+/// iana-ipv4-special-registry and iana-ipv6-special-registry, not multicast, and for IPv6 within
+/// 2000::/3, outside which the other IPv6 ranges lie. 224.. is multicast and 240/4; 192.0.0/24 and
+/// 2001::/23 cover the entries within them, Teredo among them. Map an IPv4-mapped IP first. It
+/// refuses each form that embeds IPv4, so no translator turns a gossiped address into a LAN one
+/// (RFC 6052 §3.1): NAT64 64:ff9b::/96 and /48 and IPv4-compatible ::/96 lie outside 2000::/3;
+/// 6to4 2002::/16 and Teredo 2001::/32 are special.
 pub fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => !matches!(
@@ -62,13 +65,6 @@ pub fn public(ip: IpAddr) -> bool {
                 | [0x3fff, ..=0xfff, ..]
         ),
     }
-}
-
-/// Whether Zeal may dial `ip`: a [`public`] one, which refuses each form that embeds IPv4, so no
-/// translator turns a gossiped address into a LAN one (RFC 6052 §3.1): NAT64 64:ff9b::/96 and /48
-/// and IPv4-compatible ::/96 lie outside 2000::/3; 6to4 2002::/16 and Teredo 2001::/32 are special.
-pub fn dialable(ip: IpAddr) -> bool {
-    public(ip)
 }
 
 #[cfg(test)]
@@ -130,7 +126,7 @@ mod tests {
         v6_multicast_ff00_8 "ff00::" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
     );
 
-    refused!(dialable:
+    refused!(public:
         embeds_v4_nat64_64_ff9b_96 "64:ff9b::a00:1" "64:ff9b::c0a8:101",
         embeds_v4_local_nat64_64_ff9b_1_48 "64:ff9b:1::a00:1" "64:ff9b:1:ffff::c0a8:101",
         embeds_v4_6to4_2002_16 "2002:a00:1::" "2002:c0a8:101:ffff::1",
@@ -139,7 +135,7 @@ mod tests {
     );
 
     #[test]
-    fn the_addresses_beside_each_range_are_public_and_dialable() {
+    fn the_addresses_beside_each_range_are_public() {
         let beside = [
             "1.0.0.0",
             "9.255.255.255",
@@ -184,7 +180,7 @@ mod tests {
         ];
         for ip in beside {
             let ip = ip.parse().expect("a test address");
-            assert!(public(ip) && dialable(ip), "{ip}");
+            assert!(public(ip), "{ip}");
         }
     }
 

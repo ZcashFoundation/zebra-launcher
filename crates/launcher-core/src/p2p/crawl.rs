@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use launcher_types::map::{CrawlLayer, P2pCost, Place};
 
 use super::conn::Probe;
-use crate::net::{PeerAddr, dialable};
+use crate::net::{PeerAddr, public};
 use crate::peers::report::group;
 
 const MINUTE: u64 = 60_000;
@@ -208,7 +208,7 @@ impl<S: BuildHasher> Crawl<S> {
     }
 
     fn dialable(&self, ip: IpAddr) -> bool {
-        dialable(ip) || self.loopback && ip.is_loopback()
+        public(ip) || self.loopback && ip.is_loopback()
     }
 
     fn excluded(&self, ip: &Ipv4Addr) -> bool {
