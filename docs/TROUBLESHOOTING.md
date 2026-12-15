@@ -5,10 +5,12 @@ versions, the OS, the settings, the last 200 lines of the launcher log and, for 
 its channel, resolved sidecar, status, managed `zebrad.toml` and the last 200 lines of its
 zebrad log to the clipboard, ready to paste into an issue. A log that was just rotated, or
 a launcher log that a new day just started, is continued from the file before it.
-It never includes the RPC cookie, and credentials in the Grafana URL are redacted. The zebrad
-log lines can hold peer IP addresses ([PEERS.md](PEERS.md#what-zeal-keeps)): read the text
-before you post it in public. If the clipboard cannot be written, the text is shown below the
-button to copy by hand.
+It never includes the RPC cookie, and credentials in the Grafana URL are redacted, as are the
+values of credential keys (names ending in `password`, `secret`, `token`, `cookie`,
+`private_key` or `secret_key`, such as Zakura's `zakura_node_secret_key`) in the config
+files and log lines. The zebrad log lines can hold peer IP addresses
+([PEERS.md](PEERS.md#what-zeal-keeps)): read the text before you post it in public. If the
+clipboard cannot be written, the text is shown below the button to copy by hand.
 
 The logs live in the app log directory: `~/.local/share/org.zfnd.zeal/logs`
 (Linux), `~/Library/Logs/org.zfnd.zeal` (macOS),
