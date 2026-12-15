@@ -5,6 +5,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use tokio::time::Instant;
+
 /// `at` as `YYYY-MM-DDTHH:MM:SS.ffffffZ`. A time before the epoch formats
 /// as the epoch.
 pub fn rfc3339(at: SystemTime) -> String {
@@ -64,6 +66,33 @@ pub fn thread_cpu_time() -> Option<Duration> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub fn thread_cpu_time() -> Option<Duration> {
     None
+}
+
+/// When a refresh or a retry is due: once either the monotonic clock, which stops while the
+/// computer sleeps on Linux, or the wall clock, which goes on, says so.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Due {
+    at: Instant,
+    /// `None` past the wall clock's range.
+    wall: Option<SystemTime>,
+}
+
+impl Due {
+    /// `wait` from now, while the wall clock reads `wall`.
+    pub(crate) fn after(wait: Duration, wall: SystemTime) -> Self {
+        Due {
+            at: Instant::now() + wait,
+            wall: wall.checked_add(wait),
+        }
+    }
+
+    /// When it is due by the monotonic clock, read as `now` while the wall clock reads `wall`:
+    /// at once if the wall clock is past it.
+    pub(crate) fn instant(&self, now: Instant, wall: SystemTime) -> Instant {
+        let by_wall = (self.wall)
+            .and_then(|due| now.checked_add(due.duration_since(wall).unwrap_or_default()));
+        by_wall.map_or(self.at, |by_wall| by_wall.min(self.at))
+    }
 }
 
 #[cfg(test)]

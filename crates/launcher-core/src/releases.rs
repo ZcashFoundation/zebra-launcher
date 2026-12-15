@@ -38,6 +38,7 @@ use tokio::{
 };
 
 use crate::{
+    clock::Due,
     fetch::{self, FetchError},
     fsutil,
     impls::{self, NoVersion},
@@ -402,33 +403,6 @@ enum Cmd {
         reply: oneshot::Sender<Result<(), ReleaseError>>,
     },
     Retire(Key),
-}
-
-/// When a refresh or a retry is due: once either the monotonic clock, which stops while the
-/// computer sleeps on Linux, or the wall clock, which goes on, says so.
-#[derive(Clone, Copy, Debug)]
-struct Due {
-    at: Instant,
-    /// `None` past the wall clock's range.
-    wall: Option<SystemTime>,
-}
-
-impl Due {
-    /// `wait` from now, while the wall clock reads `wall`.
-    fn after(wait: Duration, wall: SystemTime) -> Self {
-        Due {
-            at: Instant::now() + wait,
-            wall: wall.checked_add(wait),
-        }
-    }
-
-    /// When it is due by the monotonic clock, read as `now` while the wall clock reads `wall`:
-    /// at once if the wall clock is past it.
-    fn instant(&self, now: Instant, wall: SystemTime) -> Instant {
-        let by_wall = (self.wall)
-            .and_then(|due| now.checked_add(due.duration_since(wall).unwrap_or_default()));
-        by_wall.map_or(self.at, |by_wall| by_wall.min(self.at))
-    }
 }
 
 /// Keeps a release's folder from being removed by [`Task::clean_up`] while a start, a supervisor
