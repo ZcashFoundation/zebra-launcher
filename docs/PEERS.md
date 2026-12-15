@@ -21,7 +21,8 @@ nodes, for a report and for the history once a minute.
   other nodes on this network: other nodes cannot connect to this machine (NAT, a firewall, or
   a listen address on 127.0.0.1)…"; when another node of its network has had one, "Your other
   node on this IP may hold the inbound slots …, or port N is not forwarded", N being its P2P
-  port. Nothing before 6 h or once it has had an inbound peer.
+  port. Nothing before 6 h, once it has had an inbound peer, or while no node of its network
+  has had one and UNREACHABLE waits for the others' 6 h.
 - **Overlap** (two nodes or more). An UpSet table: a column per node with its set's size and
   source, and a row per membership pattern (● in the set, ○ not) with its count of IPs. The 15
   largest patterns get a row and "other patterns (n)" holds the rest, so the rows add up to the

@@ -3,7 +3,11 @@
 
 use std::time::SystemTime;
 
-use launcher_types::{NodeId, PortRole, peers::PeerColumn, status::StatusDoc};
+use launcher_types::{
+    NodeId, PortRole,
+    peers::PeerColumn,
+    status::{NodeStatus, StatusDoc},
+};
 use leptos::prelude::*;
 
 use super::{PeersPage, Style, chart, charts, history_charts, pick, share};
@@ -37,8 +41,9 @@ fn churn(nodes: &[&[PeerColumn]], name: fn(SystemTime) -> String) -> Vec<Option<
 }
 
 /// Why the node `id`, whose P2P port is `port`, had no inbound peer in its last 6 h of Running,
-/// from the status document: no node of its network had one (UNREACHABLE), or only it had none.
-/// Nothing while it is reachable, or not known yet in its first 6 h.
+/// from the status document: no node of its network had one (UNREACHABLE), or another node of
+/// its network has had one. Nothing while it is reachable or not known yet in its first 6 h, nor
+/// while no node of its network has had one and UNREACHABLE waits for the others' 6 h.
 fn not_reachable(doc: &StatusDoc, id: &NodeId, port: Option<u16>) -> Option<String> {
     let node = doc.nodes.iter().find(|node| node.id == *id)?;
     if node.peer_set?.reachable != Some(false) {
@@ -47,6 +52,15 @@ fn not_reachable(doc: &StatusDoc, id: &NodeId, port: Option<u16>) -> Option<Stri
     let mut networks = doc.networks.iter();
     if networks.any(|network| network.network == node.network && network.unreachable) {
         return Some(UNREACHABLE.to_owned());
+    }
+    let had_inbound = |other: &NodeStatus| {
+        let peers = other.peer_set;
+        peers.is_some_and(|peers| peers.reachable == Some(true) || peers.inbound > 0)
+    };
+    let mut siblings = doc.nodes.iter();
+    if !siblings.any(|other| other.network == node.network && other.id != *id && had_inbound(other))
+    {
+        return None;
     }
     let port = port.map_or_else(|| "its P2P port".to_owned(), |port| format!("port {port}"));
     Some(format!(
@@ -145,6 +159,20 @@ mod tests {
         // Reachable, or not known yet in its first 6 h (`reachable` is null): no caption.
         assert_eq!(caption("zakura-mainnet", Some(28233)), None);
         assert_eq!(caption("zebrad-mainnet-2", Some(38233)), None);
+
+        // Its sibling is in its first 6 h with no inbound peer yet, so UNREACHABLE is not open
+        // either: no caption, as no node holds the inbound slots. UNREACHABLE follows at its 6 h.
+        let mut doc = crate::mock::nodes::status_doc(&[nodes[0].clone(), nodes[2].clone()], now);
+        let id = NodeId::new("zebrad-mainnet").expect("a valid slug");
+        assert_eq!(not_reachable(&doc, &id, Some(8233)), None);
+        // Once that sibling has an inbound peer, it may hold the slots.
+        let sibling = doc.nodes.iter_mut().find(|node| node.id == nodes[2].id);
+        let peer_set = sibling.and_then(|node| node.peer_set.as_mut());
+        peer_set
+            .expect("the mock gives each node a peer set")
+            .inbound = 1;
+        let text = not_reachable(&doc, &id, Some(8233));
+        assert!(text.is_some_and(|text| text.contains("Your other node")));
     }
 
     /// §4.6: per direction, the peers that joined stand above zero and those that left below

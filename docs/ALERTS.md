@@ -227,7 +227,7 @@ digest before. The digest goes only to the webhook.
   or `https://`, longer than 2 KiB or with whitespace, or an address that does not parse, is
   marked and Save stays off; `set_settings` refuses the same URLs. The desktop's Settings shows
   the URLs; diagnostics carry only their hashes.
-- **Peers.** The Churn card's caption reads each node's `reachable` and its network's
+- **Peers.** The Churn card's caption reads each node's `reachable` and `in` and its network's
   `unreachable` ([PEERS.md](PEERS.md#alerts)).
 
 ## Status document
