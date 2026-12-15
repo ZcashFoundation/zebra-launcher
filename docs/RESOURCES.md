@@ -877,6 +877,11 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      nothing, not 0 B in use and 0 cores busy. Its first row of a session is not up either,
      as it counted no CPU-seconds yet: when Zeal starts again within 3 ticks of its exit (the
      updater's restart), the exit's row is in reach, and the rate to it would read 0 cores.
+     A row whose sample has no CPU figure (a node's under Rosetta, the computer's on Windows
+     with more than one processor group) is marked `cu`, and a node's row whose sample has no
+     I/O counters (the OS refused them) `iu`. The counter stood still there, so the CPU rate,
+     or the read and write rates, to and from that row are gaps, not 0. Both marks are left
+     out when false.
      A node's `d` is the newest size of its chain state (below).
   4. It keeps each row in the series' 6 h ring (2,160 rows) and a day of its 10-minute rows,
      both filled from the files when the series opens, and buffers it for the tiers. The

@@ -1134,10 +1134,12 @@ mod tests {
             headers: Some(1_000),
             peers: Some(8),
             cpu_secs: 100.0 + since as f64 / 2.0, // `since` is below 2^53: exact
+            cpu_unknown: false,
             rss: 500,
             rss_max: 500,
             read: 1_000 + since,
             written: 2_000 + 3 * since,
+            io_unknown: false,
             net_in: Some(10 * since),
             net_out: Some(20 * since),
             up_secs: since,

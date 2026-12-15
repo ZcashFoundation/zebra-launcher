@@ -920,10 +920,16 @@ impl NodeSeries {
             headers: view.headers,
             peers: view.peers,
             cpu_secs: total.cpu_secs,
+            // A sample without a CPU figure (Rosetta) or I/O counters (the OS refused them) left
+            // those counters where they stood: the rates to and from the row are unknown, not 0.
+            cpu_unknown: sample.is_some_and(|sample| sample.cpu_cores.is_none()),
             rss,
             rss_max: self.series.take_memory(rss),
             read: total.read,
             written: total.written,
+            io_unknown: sample.is_some_and(|sample| {
+                sample.read_bytes.is_none() || sample.written_bytes.is_none()
+            }),
             net_in: net_seen.then_some(total.net_in),
             net_out: net_seen.then_some(total.net_out),
             up_secs: total.up_secs,
@@ -1062,15 +1068,16 @@ impl MachineSeries {
             return None;
         }
         let first = !std::mem::replace(&mut self.took_row, true);
+        let busy = sample
+            .as_ref()
+            .and_then(|sample| sample.cpu_busy_cores)
+            .filter(|busy| busy.is_finite() && *busy >= 0.0);
         if let Some(sample) = &sample {
             if let Some(last) = self.last_at
                 && let Ok(between) = sample.at.duration_since(last)
                 && between <= self.gap
             {
                 let secs = between.as_secs_f64();
-                let busy = sample
-                    .cpu_busy_cores
-                    .filter(|busy| busy.is_finite() && *busy >= 0.0);
                 self.cpu_secs += busy.unwrap_or(0.0) * secs;
                 self.up_secs += secs;
             }
@@ -1094,6 +1101,9 @@ impl MachineSeries {
             // the previous session's last row is in reach, and the rate to it would be 0 cores.
             up: sample.is_some() && !first,
             cpu_secs: base.cpu_secs + self.cpu_secs,
+            // A sample without busy cores (Windows with more than one processor group) added
+            // none: the rates to and from the row are unknown, not 0 cores.
+            cpu_unknown: sample.is_some() && busy.is_none(),
             rss,
             rss_max: self.series.take_memory(rss),
             read: base.read,

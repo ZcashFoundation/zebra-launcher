@@ -1168,6 +1168,10 @@ impl MockHistory {
             height: stats.map(|stats| height(stats.height)),
             estimated_height: stats.map(|stats| height(stats.estimated_height)),
             peers: stats.map(|stats| u16::try_from(stats.peers).unwrap_or(u16::MAX)),
+            cpu_unknown: sample.is_some_and(|sample| sample.cpu_cores.is_none()),
+            io_unknown: sample.is_some_and(|sample| {
+                sample.read_bytes.is_none() || sample.written_bytes.is_none()
+            }),
             fds: sample.and_then(|sample| sample.descriptors),
             threads: sample.and_then(|sample| sample.threads),
             ..total.row(t, up, sample.map_or(0, |sample| sample.memory_bytes))
@@ -1549,6 +1553,49 @@ mod tests {
         assert_eq!(zebrad.cpu_secs, 0.0);
         assert_eq!((zebrad.read_bytes, zebrad.written_bytes), (None, None));
         assert_eq!(sample.memory_bytes, syncing.memory, "memory stays readable");
+    }
+
+    /// Sweep V15: under `?unreadable` the history's rows kept the counters where they stood,
+    /// and the CPU and I/O charts drew flat lines at 0. Those rates are gaps, as the
+    /// Recorder's are, and the memory is drawn.
+    #[test]
+    fn unreadable_counters_draw_no_line_at_0() {
+        let t0: u64 = 1_800_000_000;
+        let at = |t: u64| UNIX_EPOCH + Duration::from_secs(t);
+        let flags = Flags {
+            unreadable: true,
+            ..Flags::default()
+        };
+        let syncing = load(&state(600.0, false, Scenario::Normal));
+        let mut tree = MockTree::new(1, 4242, at(t0));
+        let mut history = MockHistory::default();
+        let mut t = t0;
+        for _ in 0..4 {
+            t += 10;
+            let run_secs = f64::from(u32::try_from(t - t0).expect("40 s"));
+            let sample = tree.sample(at(t), run_secs, &syncing, flags);
+            history.record_node("zebrad-mainnet", t, true, None, Some(&sample));
+        }
+
+        let names = ["zebrad-mainnet".to_owned()];
+        let values = |kind| -> Vec<f64> {
+            let reply = history.series(&names, kind, Span::H1, None, t, |name| {
+                Some(name.to_owned())
+            });
+            reply.series[0]
+                .points
+                .iter()
+                .filter_map(|&(_, y)| y)
+                .collect()
+        };
+        for kind in [
+            SeriesKind::CpuCores,
+            SeriesKind::ReadRate,
+            SeriesKind::WriteRate,
+        ] {
+            assert_eq!(values(kind), [0.0; 0], "{kind:?}");
+        }
+        assert_eq!(values(SeriesKind::Memory).len(), 4);
     }
 
     #[test]

@@ -2364,6 +2364,67 @@ fn the_computers_first_row_after_a_quick_relaunch_is_not_0_cores() {
     );
 }
 
+/// Sweep V15: a sample without a CPU or I/O figure (the computer's CPU on Windows with more
+/// than one processor group, a node's CPU under Rosetta, a node's I/O that the OS refuses) left
+/// its counter where it stood. Each pair of such rows read 0 cores or 0 B/s, so the charts drew
+/// flat lines at 0 where the figure is unknown. Those rates are gaps now; the memory beside them
+/// is still drawn.
+#[test]
+fn cpu_and_io_the_os_does_not_report_are_gaps_not_0() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (_tx, rx) = recorder::channel();
+    let machine = watch::Sender::new(None);
+    let feed = node.feed();
+    let sources = Sources {
+        machine: machine.subscribe(),
+        ..sources(move || vec![feed.clone()])
+    };
+    let mut recorder = Recorder::new(RecorderConfig::new(paths), rx, sources);
+
+    node.probe.send_replace(Some(probe(1, T0)));
+    for t in [T0 + 10, T0 + 20, T0 + 30, T0 + 40] {
+        // CPU and I/O not read: `cpu_secs` stays 0, as the fold leaves it.
+        node.sample(NodeResources {
+            cpu_cores: None,
+            read_bytes: None,
+            written_bytes: None,
+            ..sample(1, T0, t, 0.0, 0, GIB)
+        });
+        machine.send_replace(Some(MachineResources {
+            cpu_busy_cores: None,
+            ..machine_sample(t)
+        }));
+        recorder.tick_at(at(t));
+    }
+
+    let drawn = |points: &[(f64, Option<f64>)]| -> Vec<f64> {
+        points.iter().filter_map(|&(_, y)| y).collect()
+    };
+    for kind in [
+        SeriesKind::CpuCores,
+        SeriesKind::ReadRate,
+        SeriesKind::WriteRate,
+    ] {
+        let series = node_series(&recorder, kind, Span::H1, None);
+        assert_eq!(drawn(&series.points), [0.0; 0], "the node's {kind:?}");
+    }
+    assert_eq!(
+        drawn(&machine_points(&recorder, SeriesKind::CpuCores)),
+        [0.0; 0],
+        "the computer's CPU"
+    );
+    // GIB is below 2^53, so the f64 is exact.
+    let memory = node_series(&recorder, SeriesKind::Memory, Span::H1, None);
+    assert_eq!(drawn(&memory.points), [GIB as f64; 4], "the node's memory");
+    assert_eq!(
+        drawn(&machine_points(&recorder, SeriesKind::Memory)),
+        [IN_USE; 3],
+        "the computer's memory, after its first row of the session"
+    );
+}
+
 /// The bytes in use of [`machine_sample`]: 8 GiB is below 2^53, so the f64 is exact.
 const IN_USE: f64 = (8 * GIB) as f64;
 
