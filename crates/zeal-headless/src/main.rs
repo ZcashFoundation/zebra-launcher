@@ -129,7 +129,10 @@ mod headless {
     /// nothing. The plan's last line, or the exit code once the mistake is printed. A file this
     /// user cannot read is only noted: the service's user may.
     pub fn check(config: &Config) -> Result<String, u8> {
-        let edit = |settings: &mut Settings, nodes: &mut Vec<_>| config.reconcile(settings, nodes);
+        let edit = |settings: &mut Settings, nodes: &mut Vec<_>| {
+            config.reconcile(settings, nodes)?;
+            config.check_baseline(nodes)
+        };
         let (code, err) = match zeal::check_headless(&paths(&config.data_dir), edit) {
             Ok(()) => return Ok("launcher.json takes the config".into()),
             Err(StartupError::Settings(SettingsError::Io(err))) => {

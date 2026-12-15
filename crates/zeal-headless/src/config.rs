@@ -39,6 +39,9 @@ const MAX_FREE_GB: u64 = 1_000_000;
 /// The stop's time past the nodes' own: the history's flush and the outbox's drain, 10 s each,
 /// and a margin.
 const STOP_MARGIN: Duration = Duration::from_secs(30);
+/// The networks with their keys in the file.
+const NETWORKS: [(Network, &str); 2] =
+    [(Network::Mainnet, "mainnet"), (Network::Testnet, "testnet")];
 /// The URLs are secrets: the error does not name them.
 const BAD_URL: &str = "webhook and heartbeat URLs must be http:// or https:// URLs of at most \
                        2 KiB, without spaces";
@@ -399,7 +402,13 @@ impl Config {
             None => saved.clone(),
         };
         let perf = (self.perf.as_ref()).map_or(saved.clone(), |p| {
-            ["off", "on"][usize::from(p.enabled)].into()
+            let mut plan = ["off", "on"][usize::from(p.enabled)].to_string();
+            for (network, key) in NETWORKS {
+                if let Some(id) = p.baseline.of(network) {
+                    plan.push_str(&format!(", baseline {key} {id}"));
+                }
+            }
+            plan
         });
         let alerts = self.alerts.as_ref();
         let webhook = url(&self.urls.webhook_url, alerts.map(|a| &a.webhook_url));
@@ -436,6 +445,26 @@ impl Config {
         let stop = cap.saturating_add(STOP_MARGIN).as_secs();
         lines.push(format!("TimeoutStopSec={stop} or more"));
         lines.join("\n")
+    }
+
+    /// Refuses a `[perf]` baseline that names no node of its network in `nodes` (those of
+    /// `launcher.json`, reconciled), where follow mode makes none: a typo would compare the
+    /// network's nodes with its default baseline, and nothing would say so.
+    pub fn check_baseline(&self, nodes: &[NodeSpec]) -> Result<(), String> {
+        let Some(perf) = &self.perf else {
+            return Ok(());
+        };
+        for (network, key) in NETWORKS {
+            let follows = !self.follow.kinds.is_empty() && self.follow.network == network;
+            let on = |id: &&NodeId| nodes.iter().any(|n| n.id == **id && n.network == network);
+            if let Some(id) = perf.baseline.of(network).filter(|id| !follows && !on(id)) {
+                return Err(format!(
+                    "[perf] baseline {key} {:?} names no node on {key}",
+                    id.as_str()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// `zebrad (needs 350 GB free), zakura (needs 40 GB free) on mainnet, Zakura pruned`, or

@@ -229,10 +229,35 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
     let line = "follow        zebrad (needs 300 GB free), zakura (needs 40 GB free) on testnet, \
                 Zakura pruned";
     assert!(stdout.contains(line), "{stdout}");
-    let perf = "[perf]\nenabled = false\nbaseline = { mainnet = \"fake-0\" }";
+    // A baseline names a node of its network, or one follow mode may make there.
+    let follow = "[releases]\nfollow = [\"zakura\"]\nfollow_network = \"mainnet\"\n\
+                  [perf]\nbaseline = { mainnet = \"zakura-v1-9-1\" }";
+    let plan = Setup::new(0, follow).check();
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(plan.status.success(), "{plan:?}");
+    let line = "perf          on, baseline mainnet zakura-v1-9-1";
+    assert!(stdout.contains(line), "{stdout}");
+    for (baseline, said) in [
+        (
+            "mainnet = \"fake-0\"",
+            "baseline mainnet \"fake-0\" names no node on mainnet",
+        ),
+        (
+            "testnet = \"fake-9\"",
+            "baseline testnet \"fake-9\" names no node on testnet",
+        ),
+    ] {
+        let refused = Setup::new(2, &format!("[perf]\nbaseline = {{ {baseline} }}")).check();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "{baseline}: {stderr}");
+        assert!(stderr.contains(said), "{baseline}: {stderr}");
+    }
+    let perf = "[perf]\nenabled = false\nbaseline = { testnet = \"fake-0\" }";
     let plan = Setup::new(2, perf).check();
     let stdout = String::from_utf8_lossy(&plan.stdout);
-    assert!(stdout.contains("perf          off"), "{stdout}");
+    assert!(plan.status.success(), "{plan:?}");
+    let line = "perf          off, baseline testnet fake-0";
+    assert!(stdout.contains(line), "{stdout}");
     // The environment's webhook wins over the file's, and neither URL is shown.
     assert!(stdout.contains(&format!("webhook_url   sha256 {}", url_hash(ENV_URL))));
     assert!(!stdout.contains(&url_hash(FILE_URL)) && !stdout.contains("127.0.0.1:9/"));
