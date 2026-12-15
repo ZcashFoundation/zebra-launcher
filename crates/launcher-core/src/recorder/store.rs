@@ -271,8 +271,9 @@ impl Default for NodeJson {
 pub struct OnNetwork {
     /// The node's network.
     pub network: Network,
-    /// When the first row of it was taken after the node's network changed, in Unix seconds;
-    /// 0 when no change was seen. The heights of the rows before are another chain's.
+    /// When the first row of it with a height was taken after the node's network changed, in
+    /// Unix seconds; 0 when no change was seen. The heights of the rows before are another
+    /// chain's.
     pub since: u64,
 }
 
@@ -504,8 +505,9 @@ impl SeriesStore {
         self.state.network
     }
 
-    /// Notes that the rows from `now` on are of `network`. The first network noted stands for
-    /// the rows before too, which no change was seen in; another starts its rows at `now`.
+    /// Notes that the rows from `now` on are of `network`, at a row with a height: one without
+    /// is of no chain. The first network noted stands for the rows before too, which no
+    /// change was seen in; another starts its rows at `now`.
     /// Writes `node.json` when the note changed, and says how that went; `None` when it did
     /// not change. A failed write is tried again at the next, as [`Self::start_run`]'s.
     pub fn note_network(&mut self, network: Network, now: u64) -> Option<io::Result<()>> {

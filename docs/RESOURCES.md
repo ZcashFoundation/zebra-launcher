@@ -805,11 +805,13 @@ rows.
 - **`node.json`** is `{"v":1,"base":{…},"open_run":{"started_at":…,"h0":…}|null,
   "network":{"network":"testnet","since":…}}`: the lifetime counters before the open run
   (under the row's keys, `pc` included), the run while it is live, and a node's network
-  with the time of its first row after the network last changed (0 when no change was
-  seen). Each tick notes the network the node's spec has (`NodeFeed::network`,
-  `SeriesStore::note_network`): the first noted stands for the rows before too, and a
-  change of network (Settings > Network, which keeps the node's folder) starts its chain's
-  rows at that tick, since the heights before are another chain's (Chart series, below).
+  with the time of its first row with a height after the network last changed (0 when no
+  change was seen). Each tick whose row has a height notes the network the node's spec has
+  (`NodeFeed::network`, `SeriesStore::note_network`): the first noted stands for the rows
+  before too, and a change of network (Settings > Network, which keeps the node's folder)
+  starts its chain's rows at that tick, since the heights before are another chain's
+  (Chart series, below). A row with no height is of no chain, so a network saved and saved
+  back before the node runs again changes nothing.
   It is replaced through a temporary file and a rename when a run starts, when it ends and
   when the network changes.
 - **`runs.jsonl`** gets one line per run, before `node.json` drops it: started, ended, exit
@@ -1044,7 +1046,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   them; a series has at most 720 points, each still the run's rate; after a network change
   a node's height, blocks behind and CPU by height have only the new network's rows, also
   for a `since` from before the change and after a restart, while its CPU keeps the rows
-  before; `zeal` and `machine`
+  before, and a network saved and saved back before a run keeps them all; `zeal` and `machine`
   read their folders, through the thread's oneshot, as peer history comes; `pc` counts on from `node.json`'s base
   across a run's close and a restart, only from samples of the node's serial and run, and
   rides `Latest` and the coarse rows but no 10 s line; peer history reads each range's tier

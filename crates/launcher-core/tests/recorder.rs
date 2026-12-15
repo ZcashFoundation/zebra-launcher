@@ -2043,6 +2043,110 @@ fn a_network_change_starts_the_chains_series_again() {
     }
 }
 
+/// The node's series of a chain's `kind` that `recorder` serves over `span` still has a point
+/// of the run that ended at `first_until` with heights below `next_height`, and a `since`
+/// from that run's end gets only the newer points.
+fn assert_first_run_kept(
+    recorder: &Recorder,
+    kind: SeriesKind,
+    span: Span,
+    first_until: u64,
+    next_height: f64,
+) {
+    let series = node_series(recorder, kind, span, None);
+    assert!(
+        series.points.iter().any(|&(x, y)| {
+            let first = if kind.x_is_height() {
+                x < next_height
+            } else {
+                x <= x_of(first_until)
+            };
+            first && y.is_some()
+        }),
+        "{kind:?} {span:?}: no point of the first run: {:?}",
+        series.points
+    );
+    let names = [NODE.to_owned()];
+    let reply = recorder.series(&names, kind, span, Some(first_until));
+    assert_eq!(reply.since, Some(first_until), "{kind:?} {span:?}");
+}
+
+/// Settings > Network moved a stopped Mainnet node to Testnet and back to Mainnet before it
+/// ran again. No Testnet row was taken, so nothing of another chain is in its history: its
+/// height, blocks behind and the series against its height keep the Mainnet rows from
+/// before, a `since` from before the change gets only the newer points, and Zeal started
+/// again keeps both (bugs-sweep-2 T4).
+#[test]
+fn a_network_change_reverted_before_a_run_keeps_the_chains_series() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let network = watch::Sender::new(Network::Mainnet);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+
+    // 30 minutes of a Mainnet run at the tip, a tick every 10 s.
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut t = T0;
+    for i in 1..=180u32 {
+        t += 10;
+        node.sample(sample(1, T0, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(3_150_000 + u64::from(i / 60), 8)));
+        recorder.tick_at(at(t));
+    }
+    let first_until = t;
+    // Stopped for 5 minutes: Testnet saved, then Mainnet again.
+    node.stop();
+    node.stats.send_replace(None);
+    for i in 1..=30 {
+        if i == 10 {
+            network.send_replace(Network::Testnet);
+        } else if i == 20 {
+            network.send_replace(Network::Mainnet);
+        }
+        t += 10;
+        recorder.tick_at(at(t));
+    }
+    // 10 more minutes of Mainnet, from blocks the first run did not reach.
+    let spawned = t;
+    let next_height: u32 = 3_150_010;
+    node.probe.send_replace(Some(probe(2, spawned)));
+    for i in 1..=60u32 {
+        t += 10;
+        node.sample(sample(2, spawned, t, f64::from(i), 0, GIB));
+        node.stats
+            .send_replace(Some(stats(u64::from(next_height + i / 20), 8)));
+        recorder.tick_at(at(t));
+    }
+    let next_height = f64::from(next_height);
+
+    let kinds = [
+        SeriesKind::Height,
+        SeriesKind::Behind,
+        SeriesKind::CpuByHeight,
+    ];
+    for kind in kinds {
+        for span in [Span::H1, Span::D1] {
+            assert_first_run_kept(&recorder, kind, span, first_until, next_height);
+        }
+    }
+
+    // Zeal closes and opens again.
+    t += 10;
+    recorder.finish(at(t));
+    drop(recorder);
+    let (mut recorder, _tx) = recorder_on(dir.path(), &node, &network);
+    t += 10;
+    node.sample(sample(2, spawned, t, 62.0, 0, GIB));
+    node.stats.send_replace(Some(stats(3_150_013, 8)));
+    recorder.tick_at(at(t));
+    for kind in kinds {
+        for span in [Span::H1, Span::D1] {
+            assert_first_run_kept(&recorder, kind, span, first_until, next_height);
+        }
+    }
+}
+
 /// `zeal` and `machine` name Zeal's series and the computer's, read from their folders in the
 /// launcher's data, beside a node's from its own; a name with no series gets none. Asked
 /// through the handle, so the Recorder's thread answers between its ticks, as it answers peer
