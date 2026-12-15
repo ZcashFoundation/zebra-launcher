@@ -250,13 +250,23 @@ pub async fn start(config: ZealConfig) -> Result<Zeal, StartupError> {
 /// bundled program, which only the desktop has.
 async fn reconcile(settings: &SettingsHandle, edit: Reconcile) -> Result<(), StartupError> {
     let (mut current, mut nodes) = (settings.current(), settings.nodes());
-    edit(&mut current, &mut nodes).map_err(StartupError::Config)?;
+    edit_headless(edit, &mut current, &mut nodes)?;
+    settings.save_nodes(nodes).await?;
+    settings.update(move |settings| *settings = current).await?;
+    Ok(())
+}
+
+/// Applies `edit` to `settings` and `nodes`, refusing a bundled program.
+fn edit_headless(
+    edit: Reconcile,
+    settings: &mut Settings,
+    nodes: &mut Vec<NodeSpec>,
+) -> Result<(), StartupError> {
+    edit(settings, nodes).map_err(StartupError::Config)?;
     if let Some(node) = nodes.iter().find(|node| node.program.channel().is_some()) {
         let why = format!("{}: {BUNDLED_REFUSED}", node.id);
         return Err(StartupError::Config(why));
     }
-    settings.save_nodes(nodes).await?;
-    settings.update(move |settings| *settings = current).await?;
     Ok(())
 }
 
