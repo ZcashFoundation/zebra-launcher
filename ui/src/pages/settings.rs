@@ -1025,10 +1025,15 @@ fn DeleteNodeData(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
         }
         busy.set(Some(Mutation::DeleteNodeData));
         outcome.clear();
-        let node = state.node_untracked().id();
+        // The node the user asked about, whichever is shown once the deletion ends.
+        let node = state.node_untracked();
+        let id = node.id();
         spawn_local(async move {
-            outcome.report(match api::delete_node_data(&node).await {
-                Ok(freed) => Ok(deleted_text(freed)),
+            outcome.report(match api::delete_node_data(&id).await {
+                Ok(freed) => {
+                    node.forget_chain();
+                    Ok(deleted_text(freed))
+                }
                 Err(error) => Err(format!("Could not delete the node data: {error}")),
             });
             busy.set(None);

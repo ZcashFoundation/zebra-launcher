@@ -1210,7 +1210,9 @@ reachable only at the tip and when the lists of the run cover the last 15 minute
 an inbound peer. `details.rs` holds the Node and Chain cards, each with Copy, from the status, the
 statistics, the details, the settings, the metrics and the log facts. A stopped node's Chain
 card keeps its last details, muted: the node keeps them (`NodeState.last_details`), so they
-outlive the page, which is mounted only while it is shown. Every other slot
+outlive the page, which is mounted only while it is shown. Delete node data forgets them,
+with the statistics and metrics histories whose newest values the hero and tiles show
+(`NodeState::forget_chain`), so the page shows no figure of the deleted chain. Every other slot
 renders in every state: loading, running, stopped and refetching replace values in place.
 
 **Peers page.** `ui/src/pages/peers.rs` compares the Running nodes on the selected node's

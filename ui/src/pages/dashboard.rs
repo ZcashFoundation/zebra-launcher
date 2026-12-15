@@ -1501,6 +1501,56 @@ mod tests {
         });
     }
 
+    /// Sweep 4's V4: Delete node data left the node's statistics and metrics histories and its
+    /// last details in place, so the Dashboard went on showing the deleted chain until the
+    /// next run answered: the hero "100 %" / "At the chain tip · height 3,120,000", the Disk
+    /// tile's 312.4 GB and the Chain card's "Size on disk".
+    #[test]
+    fn deleted_node_data_leaves_the_dashboard_no_chain_to_show() {
+        let app = Owner::new();
+        app.with(|| {
+            let node = running_node("zebrad-mainnet", "Mainnet");
+            node.record_details(Some(chain_details(1)));
+            node.record_metrics(Some(MetricsSnapshot {
+                at: at(1),
+                families: vec![family(
+                    names::DISK_BYTES,
+                    MetricKind::Gauge,
+                    312_400_000_000.0,
+                )],
+                peers: None,
+            }));
+            // The node stops: the page keeps its last values, muted.
+            node.record_stats(None);
+            node.record_details(None);
+            node.record_metrics(None);
+            node.record_status_at(Status::default(), at(2));
+            let selected = RwSignal::new(node);
+            let details = shown_details(selected);
+            let latest = || {
+                node.history
+                    .with_untracked(|history| history.sample_for(None))
+            };
+            let disk = || {
+                node.metrics_history
+                    .with_untracked(MetricsFacts::from_history)
+                    .and_then(|facts| facts.disk_bytes)
+            };
+            assert_eq!(latest().map(|sample| sample.height), Some(3_120_000));
+            assert_eq!(disk(), Some(312_400_000_000));
+            assert!(details.get_untracked().is_some());
+            // Settings > Delete node data succeeds.
+            node.forget_chain();
+            assert_eq!(latest(), None, "the hero and tiles have no height");
+            assert_eq!(disk(), None, "the Disk tile has no state size");
+            assert_eq!(
+                details.get_untracked(),
+                None,
+                "the Chain card has no size on disk"
+            );
+        });
+    }
+
     /// What a call to `get_series` asked for: the kind, the names and the `since`.
     type Asked = (SeriesKind, Vec<String>, Option<u64>);
 
