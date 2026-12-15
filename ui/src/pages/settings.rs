@@ -646,6 +646,22 @@ fn take_free_space(
     }
 }
 
+/// Reads the free space at the folder in use with `read` when the row mounts and whenever the
+/// folder changes; the figure is unread until the read lands.
+fn read_free_space(
+    dir_in_use: Memo<Option<String>>,
+    free_in_use: RwSignal<Option<Option<u64>>>,
+    read: impl Fn(String) + 'static,
+) {
+    Effect::new(move |_| {
+        free_in_use.set(None);
+        let Some(dir) = dir_in_use.get() else {
+            return;
+        };
+        read(dir);
+    });
+}
+
 /// The node's data folder, with "Change…" (folder picker, then `choose_data_dir`). It is saved
 /// right away, not by the form's Save.
 #[component]
@@ -663,11 +679,7 @@ fn DataDirRow(busy: RwSignal<Option<Mutation>>) -> impl IntoView {
     });
     // `None` while unread; `Some(None)` when the backend could not tell.
     let free_in_use = RwSignal::new(None::<Option<u64>>);
-    Effect::new(move |_| {
-        free_in_use.set(None);
-        let Some(dir) = dir_in_use.get() else {
-            return;
-        };
+    read_free_space(dir_in_use, free_in_use, move |dir| {
         spawn_local(async move {
             let free = api::free_space(dir.clone()).await.ok().flatten();
             take_free_space(dir_in_use, free_in_use, &dir, free);
