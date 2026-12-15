@@ -907,7 +907,7 @@ impl Mock {
             }
             Scenario::Stalled => {
                 // The network goes on at a block every 75 s; this node does not.
-                if tick.is_multiple_of(75) {
+                if network_moves_on(tick) {
                     stats.estimated_height += 1;
                 }
                 stats.peers = 8 + jitter as u32 * 2;
@@ -984,6 +984,11 @@ impl Mock {
             dropped: None,
         }
     }
+}
+
+/// Whether the network's tip moves on a block at `tick` while a stalled node stays put.
+fn network_moves_on(tick: u64) -> bool {
+    tick.is_multiple_of(75)
 }
 
 /// The target seconds between blocks on `network` at `height`.
