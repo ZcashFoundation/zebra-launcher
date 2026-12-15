@@ -100,11 +100,8 @@ fn paths(spots: &[Spot], shown: [bool; 5]) -> [String; 5] {
         let layers = paths.iter_mut().zip(spot.counts).zip(shown);
         for ((path, count), _) in layers.filter(|((_, count), shown)| *count > 0 && *shown) {
             let (r, x) = (radius(count), f64::from(x));
-            let (arc, left, width) = (format!("a{r:.1} {r:.1} 0 1 0"), x - r, 2.0 * r);
-            _ = write!(
-                path,
-                "M{left:.1} {y:.1}{arc} {width:.1} 0{arc} -{width:.1} 0"
-            );
+            let (arc, l, w) = (format!("a{r:.1} {r:.1} 0 1 0"), x - r, 2.0 * r);
+            _ = write!(path, "M{l:.1} {y:.1}{arc} {w:.1} 0{arc} -{w:.1} 0");
         }
     }
     paths
@@ -200,11 +197,8 @@ fn geo_line(state: &GeoState) -> (String, Option<(&'static str, GeoCmd)>) {
 /// Why the crawl's toggles are off while a report has no crawl: the setting is off, or it is on
 /// and the network is not Mainnet; on Mainnet the crawl's first view is on its way.
 fn crawl_off(on: bool, network: Network) -> Option<&'static str> {
-    match (on, network) {
-        (false, _) => Some(NO_CRAWL),
-        (true, Network::Mainnet) => None,
-        (true, _) => Some(ONLY_MAINNET),
-    }
+    let other = (network != Network::Mainnet).then_some(ONLY_MAINNET);
+    (!on).then_some(NO_CRAWL).or(other)
 }
 
 /// The crawl's lines: paused by the daily budget, or in its first pass, then the listener.
@@ -324,10 +318,8 @@ pub(super) fn MapCard(
         })
     };
     let locate = move |ev: web_sys::PointerEvent| {
-        let svg = ev
-            .current_target()
-            .and_then(|svg| svg.dyn_into::<web_sys::Element>().ok());
-        let Some(rect) = svg.map(|svg| svg.get_bounding_client_rect()) else {
+        let svg = ev.current_target().and_then(|svg| svg.dyn_into().ok());
+        let Some(rect) = svg.map(|svg: web_sys::Element| svg.get_bounding_client_rect()) else {
             return;
         };
         // The svg keeps its view's aspect, so one scale serves both axes.
@@ -359,11 +351,8 @@ pub(super) fn MapCard(
         let path = |(d, (_, class)): (String, (&str, &'static str))| {
             (!d.is_empty()).then(move || view! { <path class=class d=d /> })
         };
-        paths
-            .into_iter()
-            .zip(LAYERS)
-            .filter_map(path)
-            .collect_view()
+        let layers = paths.into_iter().zip(LAYERS);
+        layers.filter_map(path).collect_view()
     };
     let marks = move || {
         let query = window().match_media("(prefers-reduced-motion: reduce)");
@@ -379,21 +368,16 @@ pub(super) fn MapCard(
     let legend = move || {
         let held = layer.with(|held| held.as_ref().map(|l| (l.0, l.1.unplaced, l.1.trimmed)));
         let (set, unplaced, trimmed) = held?;
-        let totals = all.with(|all| {
-            all.iter().fold([0u64; 5], |mut sums, spot| {
-                let add = |(sum, n): (&mut u64, u32)| *sum = sum.saturating_add(n.into());
-                sums.iter_mut().zip(spot.counts).for_each(add);
-                sums
-            })
-        });
         let connected = set == PeerSetKind::Connected;
         let ages: &[usize] = if connected { &[0] } else { &[1, 2] };
         let age = move |&at: &usize| {
             let (label, class) = LAYERS[at];
+            // A spot per cell, of a u32 count each: the sum fits.
+            let total: u64 = all.with(|all| all.iter().map(|s| u64::from(s.counts[at])).sum());
             let toggle = move |_| hidden.update(|hidden| hidden[at] = !hidden[at]);
             view! {
                 <button type="button" class="map-key" aria-pressed=move || (!hidden.get()[at]).to_string()
-                    on:click=toggle>{swatch(class)}{label}" "{thousands(totals[at])}</button>
+                    on:click=toggle>{swatch(class)}{label}" "{thousands(total)}</button>
             }
         };
         let shown = shown.get();
@@ -405,9 +389,8 @@ pub(super) fn MapCard(
         let unplaced = format!("not placed: {}", thousands(unplaced.into()));
         let trimmed =
             (trimmed > 0).then(|| format!(", {} more not drawn", thousands(trimmed.into())));
-        Some(
-            view! { {ages.iter().map(age).collect_view()} {crawl} <span>{unplaced}{trimmed}</span> },
-        )
+        let ages = ages.iter().map(age).collect_view();
+        Some(view! { {ages} {crawl} <span>{unplaced}{trimmed}</span> })
     };
     let geo = move || {
         let geo = layer.with(|held| Some(held.as_ref()?.1.geo.clone()))?;
@@ -433,11 +416,8 @@ pub(super) fn MapCard(
         let crawl_lines = crawl().map(|crawl| crawl_lines(&crawl)).unwrap_or_default();
         let nothing = (empty == Some(true)).then(|| NOTHING.to_owned());
         let line = |line| view! { <p class="muted">{line}</p> };
-        nothing
-            .into_iter()
-            .chain(crawl_lines)
-            .map(line)
-            .collect_view()
+        let lines = nothing.into_iter().chain(crawl_lines);
+        lines.map(line).collect_view()
     };
     let toggle = move |label: &'static str, on: RwSignal<bool>| {
         view! {
@@ -454,8 +434,7 @@ pub(super) fn MapCard(
                 <div class="map-toggles">
                     {toggle("Reachable nodes", reachable)} {toggle("Block origins", origins)}
                     {move || {
-                        let on = settings.with(|s| s.as_ref().is_some_and(|s| s.crawl_network));
-                        let off = (!crawling()).then(|| crawl_off(on, network.get())).flatten();
+                        let off = (!crawling()).then(|| crawl_off(on(), network.get())).flatten();
                         off.map(|why| view! { <span class="muted">{why}</span> })
                     }}
                 </div>
