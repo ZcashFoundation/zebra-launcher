@@ -243,29 +243,15 @@ impl StatsHistory {
         from: Option<SystemTime>,
         now: SystemTime,
     ) -> Option<f64> {
-        self.rise_per_minute(span, from, now, |sample| sample.height as f64)
-    }
-
-    /// How much `value` rose per minute between the first and last of the window's samples at
-    /// or after `from`. `None` until they span [`MIN_RATE_SPAN`].
-    fn rise_per_minute(
-        &self,
-        span: Option<Duration>,
-        from: Option<SystemTime>,
-        now: SystemTime,
-        value: fn(&Sample) -> f64,
-    ) -> Option<f64> {
         let window = self.window_from(span, from, now);
-        let (first, last) = (window.first()?, window.last()?);
-        let elapsed = last.at.duration_since(first.at).ok()?;
-        if elapsed < MIN_RATE_SPAN {
-            return None;
-        }
-        Some((value(last) - value(first)) / (elapsed.as_secs_f64() / 60.0))
+        rise_between(window.first()?, window.last()?, |sample| {
+            sample.height as f64
+        })
     }
 
     /// How long the newest sample's remaining blocks take at the rate they shrank over the
-    /// window's samples at or after `from`: the node's pace less the network's growth, since
+    /// window's samples at or after `from` that have an estimate of the tip (zebrad answers 0
+    /// until its state has a block): the node's pace less the network's growth, since
     /// zebrad's estimate of the tip rises with the clock (a block per 25 s target spacing on
     /// Mainnet since NU7). `Some(ZERO)` at the tip; `None` while that rate is unknown, or not
     /// positive because the node is not catching up.
@@ -279,7 +265,15 @@ impl StatsHistory {
         if newest.at_tip() {
             return Some(Duration::ZERO);
         }
-        let rate = -self.rise_per_minute(span, from, now, |sample| sample.remaining() as f64)?;
+        // The estimate jumps from 0 to the network's tip at genesis: a shrink measured from
+        // before it would be a rise of millions.
+        let mut estimated = self
+            .window_from(span, from, now)
+            .iter()
+            .filter(|sample| sample.estimated_height > 0);
+        let first = estimated.next()?;
+        let last = estimated.next_back().unwrap_or(first);
+        let rate = -rise_between(first, last, |sample| sample.remaining() as f64)?;
         if rate <= 0.0 {
             return None;
         }
@@ -379,6 +373,16 @@ impl StatsHistory {
         }
         false
     }
+}
+
+/// How much `value` rose per minute from `first` to `last`. `None` unless they span
+/// [`MIN_RATE_SPAN`].
+fn rise_between(first: &Sample, last: &Sample, value: fn(&Sample) -> f64) -> Option<f64> {
+    let elapsed = last.at.duration_since(first.at).ok()?;
+    if elapsed < MIN_RATE_SPAN {
+        return None;
+    }
+    Some((value(last) - value(first)) / (elapsed.as_secs_f64() / 60.0))
 }
 
 #[cfg(test)]
@@ -806,6 +810,38 @@ mod tests {
             .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now)
             .unwrap();
         let expected = 886.0 / 7.6 * 60.0;
+        assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
+    }
+
+    /// A fresh node's first sync: before zebrad's state has a block it answers a height and an
+    /// estimate of 0, and the estimate jumps to the network's tip at genesis. Measured from
+    /// such a sample, the blocks left rose by millions, and a node verifying 3,000 blocks a
+    /// minute read "not catching up" until that sample left the 15-minute window.
+    #[test]
+    fn the_eta_skips_the_samples_before_genesis() {
+        let mut history = StatsHistory::default();
+        for secs in (0..=300).step_by(5) {
+            let (height, estimated) = if secs <= 20 {
+                (0, 0)
+            } else {
+                ((secs - 25) * 50, 3_600_000 + secs / 25)
+            };
+            history.push(&NodeStats {
+                estimated_height: estimated,
+                verification_progress: if estimated == 0 {
+                    0.0
+                } else {
+                    height as f64 / estimated as f64
+                },
+                ..stats(secs, height)
+            });
+        }
+        // From genesis at 25 s: 13,750 blocks verified and 11 more estimated, 3,586,262 left,
+        // closing at 2,997.6 a minute.
+        let eta = history
+            .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, at(300))
+            .expect("a node closing 2,997.6 blocks a minute has an ETA");
+        let expected = 3_586_262.0 / 2_997.6 * 60.0;
         assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
     }
 
