@@ -20,7 +20,8 @@ use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::{ALLOW, CONTENT_TYPE, HeaderValue},
+    header::{ALLOW, CONTENT_TYPE, HOST, HeaderValue},
+    http::uri::Authority,
     server::conn::http1,
     service::service_fn,
 };
@@ -179,7 +180,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WriteGuard<S> {
 
 /// Binds `addr` and serves the status document there for as long as Zeal runs. Returns the
 /// address bound. An address beyond this computer is served too, with a warning: anyone who
-/// reaches it reads the document.
+/// reaches it reads the document. A loopback one answers only a `Host` of this computer.
 pub async fn spawn_status(
     addr: SocketAddr,
     doc: watch::Receiver<Arc<StatusDoc>>,
@@ -192,7 +193,7 @@ pub async fn spawn_status(
             "the status server listens beyond this computer: whoever reaches it reads the status document"
         );
     }
-    let routes = StatusRoutes::new(doc);
+    let routes = StatusRoutes::new(doc, addr.ip().is_loopback());
     tokio::spawn(serve(listener, CONNECTIONS, move |request| {
         ready(routes.route(&request))
     }));
@@ -220,14 +221,19 @@ impl Served {
 
 /// The status server's routes, GET only: `/` and `/status` answer the status document,
 /// `/healthz` 200 `ok` while the Alerts task ticks and 503 once its document is
-/// [`STALE_SECS`] old, and any other path 404.
+/// [`STALE_SECS`] old, and any other path 404. On a loopback address, a request whose `Host`
+/// names another computer gets 421 first.
 #[derive(Clone)]
-pub struct StatusRoutes(watch::Receiver<Served>);
+pub struct StatusRoutes {
+    served: watch::Receiver<Served>,
+    /// Whether the address is loopback, where only a `Host` of this computer is answered.
+    loopback: bool,
+}
 
 impl StatusRoutes {
     /// Follows `doc` on a task of its own, which turns each new document into JSON once. Must be
     /// called inside a Tokio runtime.
-    pub fn new(mut doc: watch::Receiver<Arc<StatusDoc>>) -> Self {
+    pub fn new(mut doc: watch::Receiver<Arc<StatusDoc>>, loopback: bool) -> Self {
         // Cloned first, so the document's watch is not held while it turns into JSON.
         let first = doc.borrow_and_update().clone();
         let (served, routes) = watch::channel(Served::of(&first));
@@ -239,11 +245,21 @@ impl StatusRoutes {
                 }
             }
         });
-        Self(routes)
+        Self {
+            served: routes,
+            loopback,
+        }
     }
 
     /// The answer to `request`.
     pub fn route<B>(&self, request: &Request<B>) -> Answer {
+        // A web page whose name its DNS turned to 127.0.0.1 (DNS rebinding) sends that name. A
+        // browser always sends a `Host`, so a request without one comes from no web page.
+        let host = request.headers().get(HOST);
+        if self.loopback && host.is_some_and(|host| !names_this_computer(host)) {
+            let refused = "Host must be localhost or a loopback IP";
+            return answer(StatusCode::MISDIRECTED_REQUEST, TEXT, refused);
+        }
         if request.method() != Method::GET {
             let mut refused = answer(StatusCode::METHOD_NOT_ALLOWED, TEXT, "GET only");
             refused
@@ -251,7 +267,7 @@ impl StatusRoutes {
                 .insert(ALLOW, HeaderValue::from_static("GET"));
             return refused;
         }
-        let served = self.0.borrow().clone();
+        let served = self.served.borrow().clone();
         match request.uri().path() {
             "/" | "/status" => answer(StatusCode::OK, "application/json", served.json),
             "/healthz" => {
@@ -266,6 +282,17 @@ impl StatusRoutes {
             _ => answer(StatusCode::NOT_FOUND, TEXT, "not found"),
         }
     }
+}
+
+/// Whether `host`, a `Host` header, names this computer: `localhost` or a loopback IP, with or
+/// without a port.
+fn names_this_computer(host: &HeaderValue) -> bool {
+    let Ok(authority) = Authority::try_from(host.as_bytes()) else {
+        return false;
+    };
+    let name = authority.host();
+    let ip = name.trim_start_matches('[').trim_end_matches(']');
+    name.eq_ignore_ascii_case("localhost") || ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// An answer of `status` with `body`, whose content type is `kind`.

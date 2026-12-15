@@ -49,9 +49,11 @@ What the launcher protects:
 - **The status server.** It serves the status document over plain HTTP with no
   authentication ([ALERTS.md](ALERTS.md#status-server)): on `127.0.0.1:9900` in
   `zeal-headless`, and on the desktop only at an address its settings give. An address beyond
-  loopback is never a default: one set explicitly is served, with a warning in Zeal's log. It
-  answers only `GET` of the document, which holds counts, never a peer address, a URL or a
-  token ([ALERTS.md](ALERTS.md#status-document)), and of `/healthz`. Each connection is bounded
+  loopback is never a default: one set explicitly is served, with a warning in Zeal's log. On
+  loopback it answers only a `Host` of `localhost` or a loopback IP (421 otherwise), so a web
+  page that turns its name to 127.0.0.1 (DNS rebinding) cannot read it. It answers only `GET`
+  of the document, which holds counts, node names and local paths, never a peer address, a URL
+  or a token ([ALERTS.md](ALERTS.md#status-document)), and of `/healthz`. Each connection is bounded
   (16 at once, an 8 KiB head within 5 s, dropped once its client takes nothing for 30 s), and
   no client address is logged.
 - **The release pipeline.** Untrusted dependency code compiles in unprivileged jobs

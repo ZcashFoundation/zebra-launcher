@@ -2,7 +2,8 @@
 //! current document and `/healthz` follows the Alerts tick; another method and another path are
 //! refused; a head over 8 KiB gets 431; a slow head is dropped at 5 s; the 17th connection is
 //! closed; a connection that keeps asking has no age limit, while a write that waits 30 s on a
-//! slow reader fails; and an address beyond this computer is served with a warning.
+//! slow reader fails; on loopback, a `Host` of another computer gets 421; and an address beyond
+//! this computer is served with a warning.
 
 use std::{
     io::ErrorKind,
@@ -69,8 +70,13 @@ async fn server(first: Arc<StatusDoc>) -> (SocketAddr, watch::Sender<Arc<StatusD
 
 /// A request for `path` that closes its connection after the answer.
 fn request(method: &str, path: &str) -> String {
+    to_host(method, path, "localhost:9900")
+}
+
+/// [`request`] with the `Host` header `host`.
+fn to_host(method: &str, path: &str, host: &str) -> String {
     format!(
-        "{method} {path} HTTP/1.1\r\nHost: zeal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
 }
 
@@ -148,7 +154,7 @@ async fn another_method_and_another_path_are_refused() {
 async fn a_head_over_8_kib_is_refused() {
     let (addr, _docs) = server(doc(now(), "bench")).await;
     let head = |size: usize| {
-        let start = "GET /healthz HTTP/1.1\r\nHost: zeal\r\nConnection: close\r\nX-Pad: ";
+        let start = "GET /healthz HTTP/1.1\r\nHost: localhost:9900\r\nConnection: close\r\nX-Pad: ";
         let pad = "a".repeat(size - start.len() - 4);
         format!("{start}{pad}\r\n\r\n")
     };
@@ -168,7 +174,7 @@ async fn a_slow_head_is_dropped_at_5_s() {
     let mut stream = TcpStream::connect(addr).await.expect("connects");
     let started = Instant::now();
     stream
-        .write_all(b"GET /status HTTP/1.1\r\nHost: zeal\r\n")
+        .write_all(b"GET /status HTTP/1.1\r\nHost: localhost:9900\r\n")
         .await
         .expect("sends half a head");
     let mut answer = Vec::new();
@@ -244,6 +250,36 @@ async fn a_connection_that_keeps_asking_is_served_past_30_s() {
     assert!(started.elapsed() >= Duration::from_secs(40));
 }
 
+/// On a loopback address, a request whose `Host` names another computer, as a DNS-rebinding web
+/// page's does, gets 421; `localhost` and loopback IPs, with or without a port, are answered.
+#[tokio::test]
+async fn a_host_beyond_this_computer_is_refused_on_loopback() {
+    let (addr, _docs) = server(doc(now(), "bench")).await;
+    for host in [
+        "evil.example:9900",
+        "evil.example",
+        "localhost.evil.example",
+        "10.0.0.1:9900",
+    ] {
+        let (code, body) = ask(addr, &to_host("GET", "/status", host)).await;
+        assert_eq!(code, 421, "{host}");
+        assert!(!body.contains("updated_at"), "{host}: {body}");
+    }
+    for host in [
+        "localhost",
+        "LOCALHOST:9900",
+        "127.0.0.1",
+        "127.0.0.2:9900",
+        "[::1]:9900",
+    ] {
+        assert_eq!(
+            ask(addr, &to_host("GET", "/status", host)).await.0,
+            200,
+            "{host}"
+        );
+    }
+}
+
 /// A write that makes no progress for 30 s fails with `TimedOut`, and each step of progress
 /// starts the 30 s again.
 #[tokio::test(start_paused = true)]
@@ -292,4 +328,7 @@ async fn an_address_beyond_this_computer_is_served_with_a_warning() {
     );
     let local = SocketAddr::from(([127, 0, 0, 1], bound.port()));
     assert_eq!(ask(local, &request("GET", "/healthz")).await.0, 200);
+    // An address set beyond this computer answers any `Host`: its clients name it as they reach it.
+    let named = to_host("GET", "/healthz", "bench.lan:9900");
+    assert_eq!(ask(local, &named).await.0, 200);
 }

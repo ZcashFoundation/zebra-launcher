@@ -262,6 +262,7 @@ read as Zeal starts; one it cannot bind is logged as a warning, and Zeal runs wi
 | `GET /healthz` | 200 `ok` while the document is under 90 s old, else 503 `stale`: the Alerts task stopped ticking |
 | Another path | 404 |
 | Another method | 405, with `Allow: GET` |
+| On a loopback address, a `Host` other than `localhost` or a loopback IP | 421, before any of the above |
 
 - **Connections.** At most 16 at once: a 17th is closed as soon as it is accepted. HTTP/1.1
   only, no h2c.
@@ -269,9 +270,14 @@ read as Zeal starts; one it cannot bind is logged as a warning, and Zeal runs wi
   connection that sends no new request closes after 5 s too.
 - **Slow readers.** A connection whose client takes nothing of its answer for 30 s is dropped,
   which frees its slot. A connection has no other age limit: one that keeps asking stays.
-- **No authentication.** The address is the only gate. It is loopback unless set otherwise, and
-  an address beyond this computer is served with a warning in Zeal's log: whoever reaches it
-  reads the document. No client address is logged ([SECURITY.md](SECURITY.md#threat-model-summary)).
+- **No authentication.** Whoever reaches the address reads the document. It is loopback unless
+  set otherwise, and an address beyond this computer is served with a warning in Zeal's log.
+  No client address is logged ([SECURITY.md](SECURITY.md#threat-model-summary)).
+- **Host.** On a loopback address, a request must name this computer in its `Host`
+  (`localhost` or a loopback IP, with any port), else it gets 421: a web page whose name its
+  DNS turns to 127.0.0.1 (DNS rebinding) sends its own name, so it cannot read the document
+  from the browser. A proxy in front of a loopback address must pass such a `Host`. An address
+  beyond this computer answers any `Host`.
 
 The listener's bounds are in `http::serve`, which takes the number of connections and any
 router: the website's listener (M8) is to serve its own routes through it.
