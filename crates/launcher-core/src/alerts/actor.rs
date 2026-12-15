@@ -255,13 +255,20 @@ impl Actor<'_> {
         loop {
             tokio::select! {
                 _ = ticks.tick() => self.tick().await,
-                Some(forget) = self.forget.recv() => match forget {
-                    Forget::Data(node) => self.rules.state.forget_sync(&node),
-                    Forget::Node(node) => self.rules.state.forget(&node),
-                },
+                Some(forget) = self.forget.recv() => self.forget(forget).await,
                 () = self.out.status.closed() => return,
             }
         }
+    }
+
+    /// Forgets what `forget` names and saves `alerts.json` at once: a quit or a panic before
+    /// the next step would load it again, for a node that may get the same id.
+    async fn forget(&mut self, forget: Forget) {
+        match forget {
+            Forget::Data(node) => self.rules.state.forget_sync(&node),
+            Forget::Node(node) => self.rules.state.forget(&node),
+        }
+        self.save().await;
     }
 
     /// Builds and publishes the status document, after a step of the rules every
@@ -333,31 +340,38 @@ impl Actor<'_> {
         self.recent.extend(raised.iter().cloned());
         self.recent
             .drain(..self.recent.len().saturating_sub(MAX_ALERTS));
-        let state = store::encode(&self.rules.state, &self.recent);
-        let changed = (state != self.saved).then_some(state);
-        let paths = &self.config.paths;
-        let (state_file, events_file, events) =
-            (paths.alerts_file(), paths.events_file(), raised.clone());
-        let written = tokio::task::spawn_blocking(move || {
-            let saved = changed.filter(|bytes| match store::save(&state_file, bytes) {
-                Ok(()) => true,
-                Err(err) => {
-                    tracing::warn!(%err, "could not save the alerts' state; the next step tries again");
-                    false
-                }
-            });
-            if let Err(err) = store::append(&events_file, &events, store::ROTATE_AT) {
-                tracing::warn!(%err, "could not append the alerts to events.jsonl");
-            }
-            saved
+        self.save().await;
+        let (events_file, events) = (self.config.paths.events_file(), raised.clone());
+        let appended = tokio::task::spawn_blocking(move || {
+            store::append(&events_file, &events, store::ROTATE_AT)
         });
-        if let Ok(Some(saved)) = written.await {
-            self.saved = saved;
+        if let Ok(Err(err)) = appended.await {
+            tracing::warn!(%err, "could not append the alerts to events.jsonl");
         }
         for alert in raised {
             if let Err(mpsc::error::TrySendError::Full(_)) = self.out.alerts.try_send(alert) {
                 tracing::warn!("the webhook's queue is full: an alert is not sent");
             }
+        }
+    }
+
+    /// Replaces `alerts.json` if what the rules remember or the newest alerts changed since it
+    /// was last loaded or saved.
+    async fn save(&mut self) {
+        let state = store::encode(&self.rules.state, &self.recent);
+        if state == self.saved {
+            return;
+        }
+        let path = self.config.paths.alerts_file();
+        let saved = tokio::task::spawn_blocking(move || match store::save(&path, &state) {
+            Ok(()) => Some(state),
+            Err(err) => {
+                tracing::warn!(%err, "could not save the alerts' state; the next step tries again");
+                None
+            }
+        });
+        if let Ok(Some(saved)) = saved.await {
+            self.saved = saved;
         }
     }
 }
@@ -397,4 +411,60 @@ fn observe(node: &NodeHandle, latest: &Latest, samples: &Samples) -> (NodeObs, S
         .map(|r| r.peak_memory_bytes);
     let logs = *node.log_counts.borrow();
     (obs, (node.info(), status, logs, spec.prune, peak_rss))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alerts::SyncRecord;
+
+    /// A node's data deleted between two steps: its sync record leaves `alerts.json` before the
+    /// next step, so a task started again after a quit or a panic does not load it.
+    #[tokio::test]
+    async fn a_forget_is_saved_before_the_next_step() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let paths = Paths::under(dir.path());
+        let node = NodeId::new("zebrad-testnet").expect("a valid id");
+        let mut rules = RuleState::default();
+        let synced = SyncRecord {
+            synced_at: Some(1),
+            ..SyncRecord::default()
+        };
+        rules.sync.insert(node.clone(), synced);
+        store::save(&paths.alerts_file(), &store::encode(&rules, &[])).expect("saved");
+        // A step at the first tick, the next three hours later.
+        let config = AlertsConfig {
+            every: Duration::from_secs(3_600),
+            ..AlertsConfig::new(paths.clone(), Mode::Headless, Arc::default())
+        };
+        let sources = Sources {
+            nodes: Arc::new(Arc::<Vec<NodeHandle>>::default),
+            herd: HerdHandle::default(),
+            latest: watch::channel(Arc::default()).1,
+            machine: watch::channel(None).1,
+            peers: watch::channel(Samples::default()).1,
+            releases: watch::channel(Arc::default()).1,
+            notifier: watch::channel(NotifierHealth::default()).1,
+        };
+        let (forget, forgets) = channel();
+        let (mut doc, _raised) = spawn(config, sources, forgets);
+        // The first tick publishes its document after its step.
+        doc.changed().await.expect("the task runs");
+        forget
+            .send(Forget::Data(node.clone()))
+            .await
+            .expect("the task listens");
+        let gone = async {
+            while store::load(&paths.alerts_file())
+                .rules
+                .sync
+                .contains_key(&node)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone)
+            .await
+            .expect("saved before the next step");
+    }
 }

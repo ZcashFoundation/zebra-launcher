@@ -126,13 +126,14 @@ PeerWatch's samples, the releases and the webhook's health.
 - **Every 10 s** it builds the status document and publishes it (`watch<Arc<StatusDoc>>`,
   which the app's state holds).
 - **Every third tick**, before that, it runs the rules. When what they remember changed it
-  replaces `alerts.json`, so at most once in 30 s; then it appends their alerts to
+  replaces `alerts.json`, so at most once in 30 s besides the forgets below; then it appends their alerts to
   `events.jsonl` and sends them on a channel of 256 to the [Notifier](#webhook); an alert
   that finds it full is not sent, with a warning. In that order: a crash in between loses an alert rather
   than sending it twice.
 - **Forgetting.** Deleting a node's data, or removing the node, has the registry tell the task,
   which forgets the node's sync record, or every state about the removed node
-  ([Sync record](#sync-record)).
+  ([Sync record](#sync-record)), and replaces `alerts.json` at once: a quit or a panic before
+  the next step does not bring it back, for a node that may get the same id.
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
   same outputs, and adds the restart to Zeal's count of its tasks' restarts, so the next
   evaluation raises ZEAL ERROR. The timers start again at 0, as after a Zeal restart.

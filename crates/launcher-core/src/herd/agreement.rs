@@ -145,8 +145,8 @@ impl MemberInput {
 }
 
 /// The herds' views. Cheap to clone; the actors stop when every handle and every receiver is
-/// gone.
-#[derive(Clone, Debug)]
+/// gone. The default has no network, for a reader of [`HerdHandle::views`] with no herd.
+#[derive(Clone, Debug, Default)]
 pub struct HerdHandle {
     views: Vec<(Network, watch::Receiver<HerdView>)>,
 }
