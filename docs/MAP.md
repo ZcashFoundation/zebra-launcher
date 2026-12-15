@@ -211,8 +211,11 @@ one block at a time:
 - **The call.** `getblock <hash> 2`, under the 1 MiB cap of every call but the address book's.
   Zeal keeps the height, the confirmations and the first transaction, and skips the others
   unread. An answer for another hash, or with a height that is not a u32, is refused.
-- **Best chain.** A block with −1 confirmations is off the own node's best chain: it counts as
-  stale and is not kept.
+- **Best chain.** Zebra and Zakura look a hash up on their best chain only, so a block the own
+  node holds only off that chain (an orphan) answers "not found", as one it does not have yet
+  does: it is asked for again, then counts as skipped (below), not as stale. A block with −1
+  confirmations, which only a reorganization between the node's reads gives, counts as stale
+  and is not kept, so `stale` is rare and is not a count of orphans.
 - **Too large.** A block whose answer passes 1 MiB keeps its place, with the tag "too large to
   read" and height 0. No other call is made for it.
 - **Not found.** After an RPC error, such as a block the node does not have yet, the block is
