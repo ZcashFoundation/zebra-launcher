@@ -906,8 +906,9 @@ impl Mock {
                 stats.mempool_transactions = 10 + jitter * 7;
             }
             Scenario::Stalled => {
-                // The network goes on at a block every 75 s; this node does not.
-                if network_moves_on(tick) {
+                // The network goes on at a block per target spacing (25 s from NU7, 75 s
+                // before); this node does not.
+                if network_moves_on(network, tick, stats.estimated_height) {
                     stats.estimated_height += 1;
                 }
                 stats.peers = 8 + jitter as u32 * 2;
@@ -986,9 +987,10 @@ impl Mock {
     }
 }
 
-/// Whether the network's tip moves on a block at `tick` while a stalled node stays put.
-fn network_moves_on(tick: u64) -> bool {
-    tick.is_multiple_of(75)
+/// Whether the network's tip moves on a block at `tick` while a stalled node stays put: a
+/// block per target spacing at the tip estimate, which tracks the network's tip.
+fn network_moves_on(network: Network, tick: u64, estimated_height: u64) -> bool {
+    tick.is_multiple_of(target_spacing(network, estimated_height + 1))
 }
 
 /// The target seconds between blocks on `network` at `height`.
@@ -1305,6 +1307,24 @@ mod tests {
         // So the metrics history's cap holds the 4 h range of the mock's snapshots too.
         let ticks = usize::try_from(METRICS_TICKS).expect("30 fits a usize");
         assert_eq!(MAX_SNAPSHOTS * ticks, 4 * 60 * 60);
+    }
+
+    /// `?stalled&attip` previews rule 10, so its network goes on at the target spacing that
+    /// rule names: 10 minutes stalled past NU7 on Mainnet leave the estimate 24 blocks ahead.
+    #[test]
+    fn a_stalled_nodes_network_moves_on_at_the_target_spacing() {
+        let ahead_after_10_min = |network, height| {
+            let mut estimate = height;
+            for tick in 0..600 {
+                if network_moves_on(network, tick, estimate) {
+                    estimate += 1;
+                }
+            }
+            estimate - height
+        };
+        assert_eq!(ahead_after_10_min(Network::Mainnet, AT_TIP_HEIGHT), 24);
+        assert_eq!(ahead_after_10_min(Network::Mainnet, 3_100_000), 8);
+        assert_eq!(ahead_after_10_min(Network::Testnet, AT_TIP_HEIGHT), 8);
     }
 
     #[test]
