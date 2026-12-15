@@ -814,7 +814,8 @@ Windows PowerShell 5.1 and Notepad's "UTF-8 with BOM" save, is skipped too, and 
 `launcher.json` that is a symbolic link stays one: saves write the file it leads to. As it holds the
 webhook and heartbeat URLs, on Unix it, its temporary file and its `.v<version>` and `.corrupt`
 copies are owner-only (`fsutil::write_private`, `make_private`): a save makes a file that gives its
-group or others any access 0600, logged once without the URL, and keeps a stricter mode. `set_settings` saves everything the UI sends except
+group or others any access 0600, logged once without the URL (or, on a file system that does not keep modes, where the
+mode read back still gives them access, a warning that says so once per process), and keeps a stricter mode. `set_settings` saves everything the UI sends except
 `first_run_done`, which it keeps as stored: only `complete_first_run` sets it. A
 `launcher.json` older than schema version 2 (or without a `schema_version`) predates the
 first-run flow: `SettingsStore::open` sets `first_run_done`, so upgrading users keep

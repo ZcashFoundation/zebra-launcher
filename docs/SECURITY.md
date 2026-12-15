@@ -50,9 +50,12 @@ What the launcher protects:
   its temporary file and the copies Zeal keeps of it (`launcher.json.v<version>`,
   `launcher.json.corrupt`). A save of a `launcher.json` that gives other users any access
   (0644, as Zeal created it before) makes it 0600 and logs that once, with the file's path,
-  never the URL; a stricter mode the user set (0400) is kept. On Windows the file takes the
-  access rules of the user's profile folder. `headless.toml` is the user's own file: Zeal
-  never changes its mode.
+  never the URL; a stricter mode the user set (0400) is kept. A file system that does not keep
+  file modes (FAT, exFAT, NTFS through ntfs-3g, SMB without Unix extensions), where
+  `headless.toml` may put `data_dir`, leaves the file as readable as it was: Zeal reads the
+  mode back after the change and then logs, once per start, that the file cannot be made
+  owner-only. On Windows the file takes the access rules of the user's profile folder.
+  `headless.toml` is the user's own file: Zeal never changes its mode.
 - **The status server.** It serves the status document over plain HTTP with no
   authentication ([ALERTS.md](ALERTS.md#status-server)): on `127.0.0.1:9900` in
   `zeal-headless`, and on the desktop only at an address its settings give. An address beyond
