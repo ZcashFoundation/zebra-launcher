@@ -62,6 +62,9 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 const STALE_AFTER: u32 = 3;
 /// The longest user agent kept, in bytes: zebrad's own limit.
 const MAX_AGENT: usize = 256;
+/// A peer whose last ping has waited longer than this, in seconds, counts as stalled. zebrad's
+/// heartbeat waits up to 59 s for the pong.
+pub const PING_STALLED_SECS: f64 = 10.0;
 /// The connection states Zeal knows: zebrad's four, and two of its states' own names.
 const STATES: [&str; 6] = [
     "connected",
@@ -97,6 +100,10 @@ pub struct PeerSample {
     pub stale: bool,
     /// The last good list in numbers, which the website may serve.
     pub counts: PeerCounts,
+    /// The p50 and p90 of the last good list's ping times, in ms; `None` when no peer has one.
+    pub rtt_ms: Option<[u16; 2]>,
+    /// The last good list's peers whose ping has waited over [`PING_STALLED_SECS`].
+    pub ping_stalled: u16,
 }
 
 /// Every Running node's sample.
@@ -334,6 +341,7 @@ impl Actor<'_> {
         }
         let read = match answer {
             Some(Ok(list)) => panics::catch_expected(AssertUnwindSafe(|| {
+                peers.pings = pings(&list.items);
                 let (items, dropped) = validate(list.items);
                 peers.good(items, SystemTime::now());
                 (peers.dropped, peers.truncated) = (dropped, list.truncated);
@@ -535,6 +543,8 @@ struct RunPeers {
     problem: Option<RpcProblemKind>,
     /// [`PeerSample::counts`].
     counts: PeerCounts,
+    /// [`PeerSample::rtt_ms`] and [`PeerSample::ping_stalled`].
+    pings: (Option<[u16; 2]>, u16),
     /// The latest book; when a book view last asked, and when the last fetch started; and its
     /// failure, `None` once one succeeds.
     book: Option<Book>,
@@ -664,8 +674,35 @@ impl RunPeers {
             churn: self.churn,
             stale: self.failures >= STALE_AFTER,
             counts: self.counts.clone(),
+            rtt_ms: self.pings.0,
+            ping_stalled: self.pings.1,
         })
     }
+}
+
+/// The p50 and p90 (nearest rank) of `peers`' ping times in ms, each saturating to `u16`, with a
+/// time that is missing, negative or not a number skipped; and how many peers' last ping has
+/// waited over [`PING_STALLED_SECS`].
+fn pings(peers: &[Peer]) -> (Option<[u16; 2]>, u16) {
+    let ms = |secs: f64| {
+        let ms = (secs * 1_000.0).round();
+        // Rounded and below u16::MAX, so the cast is exact.
+        if ms < f64::from(u16::MAX) {
+            ms as u16
+        } else {
+            u16::MAX
+        }
+    };
+    let mut rtts: Vec<u16> = (peers.iter())
+        .filter_map(|peer| peer.pingtime.filter(|secs| *secs >= 0.0).map(ms))
+        .collect();
+    rtts.sort_unstable();
+    let rank = |percent: usize| rtts[(rtts.len() * percent).div_ceil(100).saturating_sub(1)];
+    let rtt = (!rtts.is_empty()).then(|| [rank(50), rank(90)]);
+    let stalled = peers
+        .iter()
+        .filter(|peer| (peer.pingwait).is_some_and(|secs| secs > PING_STALLED_SECS));
+    (rtt, u16::try_from(stalled.count()).unwrap_or(u16::MAX))
 }
 
 /// The peers of `from` that `within` lacks, `[inbound, outbound]`.
@@ -777,6 +814,38 @@ mod tests {
     fn peer(addr: &str, inbound: bool, agent: &str) -> Peer {
         serde_json::from_value(json!({ "addr": addr, "inbound": inbound, "subver": agent }))
             .expect("a getpeerinfo entry")
+    }
+
+    /// The ping times' p50 and p90 skip a missing, negative or NaN time and saturate a huge one;
+    /// a ping that waited 10.0 s is not stalled, 10.1 s is.
+    #[test]
+    fn ping_times_and_stalled_pings() {
+        let ping = |time: Option<f64>, wait: Option<f64>| Peer {
+            pingtime: time,
+            pingwait: wait,
+            ..peer("192.0.2.1:8233", false, "")
+        };
+        assert_eq!(pings(&[]), (None, 0));
+        let none = [ping(None, None), ping(Some(f64::NAN), Some(f64::NAN))];
+        assert_eq!(pings(&none), (None, 0));
+        let times = [
+            0.001, 0.002, 0.003, 0.004, 0.005, 0.006, 0.007, 0.008, 0.009, 0.0104,
+        ];
+        let mut list: Vec<Peer> = times.iter().map(|t| ping(Some(*t), None)).collect();
+        assert_eq!(pings(&list), (Some([5, 9]), 0));
+        list.extend([ping(Some(-1.0), Some(10.0)), ping(None, Some(10.1))]);
+        assert_eq!(pings(&list), (Some([5, 9]), 1));
+        let huge = [
+            ping(Some(1e300), Some(1e300)),
+            ping(Some(f64::INFINITY), None),
+        ];
+        assert_eq!(pings(&huge), (Some([u16::MAX, u16::MAX]), 1));
+        // From JSON, as a node answers.
+        let answer: Peer = serde_json::from_value(
+            json!({ "addr": "192.0.2.1:8233", "pingtime": 0.25, "pingwait": 12.5 }),
+        )
+        .expect("a getpeerinfo entry");
+        assert_eq!(pings(&[answer]), (Some([250, 250]), 1));
     }
 
     /// An actor watching `node`'s run 1 of serial 1, publishing on `out`.

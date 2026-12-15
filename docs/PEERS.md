@@ -149,6 +149,11 @@ that count stays in memory. A sample from a run that ended, a stale one or one o
 old is not read as 0 peers, and a Zakura with P2P v2 connections is left out, since its list
 does not show them.
 
+Each sample also carries its list's ping times, for perf's records ([PERF.md](PERF.md#records)):
+`rtt_ms`, the median and 90th percentile of the peers' `pingtime` in ms (a peer without one, or
+with a negative one, is skipped; a time past 65,535 ms counts as that), and `ping_stalled`, the
+peers whose `pingwait` is over 10 s, since a ping nobody answers never enters the times.
+
 The status document ([ALERTS.md](ALERTS.md#status-document)) carries each node's counts too:
 `peer_set` (inbound, outbound, the largest group's outbound peers, peers that joined and left in
 the last 24 h, and whether it is reachable) and `book` (its address book's gauges by state).

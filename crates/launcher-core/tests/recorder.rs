@@ -226,6 +226,8 @@ impl FakeNode {
             churn,
             stale: false,
             counts: Default::default(),
+            rtt_ms: None,
+            ping_stalled: 0,
         };
         self.peer_samples
             .send_replace(Arc::new([(id, sample)].into()));

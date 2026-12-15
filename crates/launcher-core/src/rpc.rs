@@ -276,6 +276,11 @@ pub struct Peer {
     /// The round-trip ping time in seconds.
     #[serde(default)]
     pub pingtime: Option<f64>,
+    /// How long the node has waited for the peer's answer to its last ping, in seconds; read
+    /// only by [`crate::peers`]'s count of stalled pings, which skips a value that is not a
+    /// number.
+    #[serde(default)]
+    pub pingwait: Option<f64>,
 }
 
 impl fmt::Debug for Peer {
@@ -1375,6 +1380,7 @@ pub(crate) mod tests {
             lastrecv: 1_800_000_000,
             lastsend: 1_800_000_000,
             pingtime: Some(0.012),
+            pingwait: None,
         };
         let book = NodeAddress {
             address: "198.51.100.9".into(),

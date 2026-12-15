@@ -1080,6 +1080,8 @@ mod tests {
             churn: [0; 4],
             stale: false,
             counts: Default::default(),
+            rtt_ms: None,
+            ping_stalled: 0,
         }
     }
 
