@@ -131,8 +131,8 @@ mod headless {
     /// user cannot read is only noted: the service's user may.
     pub fn check(config: &Config) -> Result<String, u8> {
         let edit = |settings: &mut Settings, nodes: &mut Vec<_>| {
-            config.reconcile(settings, nodes)?;
-            config.check_baseline(nodes)
+            config.zeal.reconcile(settings, nodes)?;
+            config.zeal.check_baseline(nodes)
         };
         let err = match zeal::check_headless(&paths(&config.data_dir), edit) {
             Ok(()) => return Ok("launcher.json takes the config".into()),
@@ -196,7 +196,7 @@ mod headless {
                 Vec::new(),
             )
         });
-        if let Err(err) = config.reconcile(&mut settings, &mut nodes) {
+        if let Err(err) = config.zeal.reconcile(&mut settings, &mut nodes) {
             eprintln!("zeal-headless: {err}");
             return INVALID;
         }
@@ -204,8 +204,8 @@ mod headless {
             eprintln!("zeal-headless: could not start the async runtime");
             return FAILED;
         };
-        let alerts = config.urls.over(settings.alerts);
-        let answers = runtime.block_on(notifier::send_test(&alerts, &config.name));
+        let alerts = config.zeal.urls.over(settings.alerts);
+        let answers = runtime.block_on(notifier::send_test(&alerts, &config.zeal.name));
         let mut ok = answers.iter().any(Option::is_some);
         for (what, answer) in ["webhook", "heartbeat"].into_iter().zip(answers) {
             let said = match answer {
@@ -256,16 +256,16 @@ mod headless {
             data_dir = %data.display(),
             "zeal-headless starting"
         );
-        let revive = config.revive.then(RevivePolicy::default);
+        let revive = config.zeal.revive.then(RevivePolicy::default);
         let config = Arc::new(config);
         let headless = Headless {
-            name: config.name.clone(),
-            keep: config.keep,
-            urls: config.urls.clone(),
-            follow: config.follow.clone(),
+            name: config.zeal.name.clone(),
+            keep: config.zeal.keep,
+            urls: config.zeal.urls.clone(),
+            follow: config.zeal.follow.clone(),
             reconcile: Box::new({
                 let config = config.clone();
-                move |settings, nodes| config.reconcile(settings, nodes)
+                move |settings, nodes| config.zeal.reconcile(settings, nodes)
             }),
         };
         let started = zeal::start(ZealConfig {

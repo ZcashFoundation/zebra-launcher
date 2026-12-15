@@ -45,11 +45,11 @@ pub async fn on_sighup(zeal: Zeal, mut config: Arc<Config>, mut hup: Signal) {
 async fn apply(zeal: &Zeal, old: &Config, next: Config) -> Result<Config, String> {
     let before: Vec<NodeSpec> = zeal.registry.nodes().iter().map(NodeHandle::spec).collect();
     let (mut settings, mut nodes) = (zeal.settings.current(), before.clone());
-    next.reconcile(&mut settings, &mut nodes)?;
+    next.zeal.reconcile(&mut settings, &mut nodes)?;
     let addr = zeal.settings.current().status_addr;
-    if (&next.name, next.revive, next.keep, settings.status_addr)
-        != (&old.name, old.revive, old.keep, addr)
-        || (&next.follow, next.geoip) != (&old.follow, old.geoip)
+    let (n, o) = (&next.zeal, &old.zeal);
+    if (&n.name, n.revive, n.keep, settings.status_addr) != (&o.name, o.revive, o.keep, addr)
+        || (&n.follow, next.geoip) != (&o.follow, old.geoip)
     {
         tracing::warn!(
             "a new name, status_addr, revive, [releases] or [map] geoip waits for a restart"

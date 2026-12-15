@@ -139,26 +139,32 @@ enum Program {
 pub struct Config {
     pub path: PathBuf,
     pub data_dir: PathBuf,
+    /// Keep DB-IP's GeoIP table current: fetch it when absent and each month.
+    pub geoip: bool,
+    pub zeal: Core,
+}
+
+/// The part of the config Zeal itself takes.
+#[derive(Clone, Debug, Default)]
+pub struct Core {
     /// The name the status document and the webhook's texts give this Zeal.
     pub name: String,
     /// `None`: `launcher.json`'s; `Some(None)`: no status server.
-    status_addr: Option<Option<SocketAddr>>,
+    pub status_addr: Option<Option<SocketAddr>>,
     pub revive: bool,
     /// `None`: `launcher.json`'s.
-    alerts: Option<AlertSettings>,
+    pub alerts: Option<AlertSettings>,
     /// `None`: `launcher.json`'s.
-    perf: Option<PerfSettings>,
+    pub perf: Option<PerfSettings>,
     /// Network crawling; `None`: `launcher.json`'s.
-    crawl: Option<bool>,
-    /// Keep DB-IP's GeoIP table current: fetch it when absent and each month.
-    pub geoip: bool,
+    pub crawl: Option<bool>,
     /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s,
     /// and never saved.
     pub urls: UrlOverride,
     pub keep: usize,
     pub follow: FollowConfig,
     /// The file's nodes, each [`NodeSpec::from_file`].
-    nodes: Vec<NodeSpec>,
+    pub nodes: Vec<NodeSpec>,
 }
 
 /// Reads and checks the config at `path`; the error names the file.
@@ -293,23 +299,25 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
     Ok(Config {
         path: path.to_path_buf(),
         data_dir,
-        name,
-        status_addr: status_addr.transpose()?,
-        revive: file.revive.unwrap_or(true),
-        alerts,
-        perf: file.perf.map(|perf| PerfSettings {
-            enabled: perf.enabled.unwrap_or(true),
-            baseline: Baselines {
-                mainnet: perf.baseline.mainnet,
-                testnet: perf.baseline.testnet,
-            },
-        }),
-        crawl,
         geoip,
-        urls,
-        keep,
-        follow,
-        nodes,
+        zeal: Core {
+            name,
+            status_addr: status_addr.transpose()?,
+            revive: file.revive.unwrap_or(true),
+            alerts,
+            perf: file.perf.map(|perf| PerfSettings {
+                enabled: perf.enabled.unwrap_or(true),
+                baseline: Baselines {
+                    mainnet: perf.baseline.mainnet,
+                    testnet: perf.baseline.testnet,
+                },
+            }),
+            crawl,
+            urls,
+            keep,
+            follow,
+            nodes,
+        },
     })
 }
 
@@ -360,7 +368,7 @@ fn hostname() -> String {
     }
 }
 
-impl Config {
+impl Core {
     /// Puts the file's settings and nodes in `launcher.json`'s, without the environment's URLs
     /// ([`Self::urls`]). A node the file names takes its program and the ports it gives; one it
     /// named before and no longer names leaves the list, its data kept; one it never named stays
@@ -405,11 +413,13 @@ impl Config {
         }
         Ok(())
     }
+}
 
+impl Config {
     /// The plan `check` prints. URLs show as the first 8 hex digits of their sha256.
     pub fn plan(&self) -> String {
-        let saved = "as launcher.json has it".to_string();
-        let addr = self.status_addr.map_or(saved.clone(), |addr| {
+        let (saved, z) = ("as launcher.json has it".to_string(), &self.zeal);
+        let addr = z.status_addr.map_or(saved.clone(), |addr| {
             addr.map_or("off".into(), |addr| addr.to_string())
         });
         // The environment's, else the file's.
@@ -421,7 +431,7 @@ impl Config {
             None if file.is_some() => "none".into(),
             None => saved.clone(),
         };
-        let perf = (self.perf.as_ref()).map_or(saved.clone(), |p| {
+        let perf = (z.perf.as_ref()).map_or(saved.clone(), |p| {
             let mut plan = ["off", "on"][usize::from(p.enabled)].to_string();
             for (network, key) in NETWORKS {
                 if let Some(id) = p.baseline.of(network) {
@@ -431,24 +441,24 @@ impl Config {
             plan
         });
         let on = |on: bool| ["off", "on"][usize::from(on)].to_string();
-        let crawl = self.crawl.map_or(saved.clone(), on);
-        let alerts = self.alerts.as_ref();
-        let webhook = url(&self.urls.webhook_url, alerts.map(|a| &a.webhook_url));
-        let heartbeat = url(&self.urls.heartbeat_url, alerts.map(|a| &a.heartbeat_url));
+        let crawl = z.crawl.map_or(saved.clone(), on);
+        let alerts = z.alerts.as_ref();
+        let webhook = url(&z.urls.webhook_url, alerts.map(|a| &a.webhook_url));
+        let heartbeat = url(&z.urls.heartbeat_url, alerts.map(|a| &a.heartbeat_url));
         let mut lines = vec![
             format!("config        {}", self.path.display()),
             format!("data_dir      {}", self.data_dir.display()),
-            format!("name          {}", self.name),
+            format!("name          {}", z.name),
             format!("status_addr   {addr}"),
-            format!("revive        {}", if self.revive { "on" } else { "off" }),
+            format!("revive        {}", if z.revive { "on" } else { "off" }),
             format!("webhook_url   {webhook}"),
             format!("heartbeat_url {heartbeat}"),
-            format!("keep          {} releases of each kind", self.keep),
+            format!("keep          {} releases of each kind", z.keep),
             format!("follow        {}", self.follow_plan()),
             format!("perf          {perf}"),
             format!("map           crawl {crawl}, geoip {}", on(self.geoip)),
         ];
-        lines.extend(self.nodes.iter().map(|node| {
+        lines.extend(z.nodes.iter().map(|node| {
             let ports = node
                 .ports
                 .iter()
@@ -469,7 +479,9 @@ impl Config {
         lines.push(format!("TimeoutStopSec={stop} or more"));
         lines.join("\n")
     }
+}
 
+impl Core {
     /// Refuses a `[perf]` baseline that names no node of its network in `nodes` (those of
     /// `launcher.json`, reconciled), where follow mode makes none: a typo would compare the
     /// network's nodes with its default baseline, and nothing would say so.
@@ -489,11 +501,13 @@ impl Config {
         }
         Ok(())
     }
+}
 
+impl Config {
     /// `zebrad (needs 350 GB free), zakura (needs 40 GB free) on mainnet, Zakura pruned`, or
     /// `off`.
     fn follow_plan(&self) -> String {
-        let follow = &self.follow;
+        let follow = &self.zeal.follow;
         let gb = |kind| follow.min_free_gb.get(kind).copied().unwrap_or(0);
         let each = (follow.kinds.iter()).map(|k| format!("{} (needs {} GB free)", k.slug(), gb(k)));
         let (kinds, network) = (each.collect::<Vec<_>>(), follow.network.as_str());
@@ -522,6 +536,7 @@ mod tests {
             let mut settings = Settings::default();
             settings.perf.enabled = false;
             config
+                .zeal
                 .reconcile(&mut settings, &mut Vec::new())
                 .expect("it fits");
             settings.perf
@@ -554,6 +569,7 @@ mod tests {
                 ..Settings::default()
             };
             config
+                .zeal
                 .reconcile(&mut settings, &mut Vec::new())
                 .expect("it fits");
             (settings.crawl_network, config.geoip)
