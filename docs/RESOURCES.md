@@ -992,7 +992,8 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   and wait at most 10 s (`FORGET_WAIT`) for the answer. The thread handles it as it comes,
   between ticks or within one: the node's series starts again from nothing, with no write
   (its rings, base, failures and size go; the run open then, its late `RunClosed` and the
-  requests Zeal sent so far are not counted again), a tick that borrowed the node before
+  requests Zeal sent so far are not counted again), its rows leave `Latest` at once (the
+  Alerts task would take their counters as the start of the node's next run), a tick that borrowed the node before
   the forget takes no row of it, and `store::forget` deletes `node.json`, `runs.jsonl` and
   the history folder. A node still listed opens new files at the next tick and counts from
   0; between ticks, a node removed has left the list already, which the next tick follows.
@@ -1012,7 +1013,7 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
   that tick, so the run closes exactly; `mx` is the highest of the hub's samples; the
   chain state is sized every `SIZE_TICKS` ticks by the space it takes, and a partial size is
   not recorded, nor is an unreadable state folder's (a missing one is 0); a node forgotten within a tick gets no row and its files do not come back,
-  then it counts from 0, while one forgotten between ticks gets its row, from 0, at the next; `Latest`'s rows from a minute, 10 minutes and a day before after a
+  then it counts from 0, while one forgotten between ticks leaves `Latest` at once and gets its row, from 0, at the next; `Latest`'s rows from a minute, 10 minutes and a day before after a
   restart, and none from before a backward step of the clock; one warning per streak of failed writes; each span reads its
   ring or tier with the rows not written yet and reaches back its length from the last
   tick; `since` gives only the points of newer rows, the first a rate from the row before

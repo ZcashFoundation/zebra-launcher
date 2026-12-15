@@ -2165,8 +2165,9 @@ fn a_node_forgotten_within_a_tick_gets_no_row_then_counts_from_zero() {
 }
 
 /// A node's history forgotten between ticks (Delete node data while the thread waits for the
-/// next tick) is gone before the next tick borrows the node, so that tick takes its row,
-/// counted from 0, and opens its new files.
+/// next tick) is gone before the next tick borrows the node, and so is its last row from
+/// `Latest`, whose counters a start before that tick would take as its run's first. That tick
+/// takes its row, counted from 0, and opens its new files.
 #[test]
 fn a_node_forgotten_between_ticks_gets_a_row_at_the_next_tick() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2195,6 +2196,10 @@ fn a_node_forgotten_between_ticks_gets_a_row_at_the_next_tick() {
     assert!(
         fs::symlink_metadata(&node.files.dir).is_err(),
         "the history is gone"
+    );
+    assert!(
+        recorder.latest().borrow().get(NODE).is_none(),
+        "no row of the history forgotten"
     );
 
     recorder.tick_at(at(T0 + 10));

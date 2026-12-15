@@ -912,7 +912,8 @@ impl Recorder {
     }
 
     /// Forgets a node's history: its series, if the Recorder has it, starts again from
-    /// nothing with no write ([`NodeSeries::forget`]), and its files go. A tick that
+    /// nothing with no write ([`NodeSeries::forget`]), its rows leave [`Latest`] at once, so
+    /// no reader takes their counters for the node's next run, and its files go. A tick that
     /// `borrowed` the node before takes no row of it, since the node may be gone, and its
     /// folder with it. Between ticks none is needed: a node removed has left the list
     /// already, which the next tick follows, and a node still listed gets its row.
@@ -926,6 +927,9 @@ impl Recorder {
             forgotten_id = Some(node.feed.id.clone());
             node.forget();
             node.forgotten |= borrowed;
+            let name = node.series.name.as_str();
+            self.latest
+                .send_if_modified(|latest| Arc::make_mut(latest).series.remove(name).is_some());
         }
         if let Some(id) = &forgotten_id {
             self.pending.retain_mut(|msg| match msg {
