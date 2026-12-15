@@ -300,7 +300,7 @@ read as Zeal starts; one it cannot bind is logged as a warning, and Zeal runs wi
 | Request | Answer |
 |---|---|
 | `GET /`, `GET /status` | 200, the newest document as `application/json`. Each document is turned into JSON once, when the Alerts task publishes it, and requests are answered those bytes |
-| `GET /healthz` | 200 `ok` while the document is under 90 s old, else 503 `stale`: the Alerts task stopped ticking |
+| `GET /healthz` | 200 `ok` while the last document came under 90 s ago on the monotonic clock, which a step of the wall clock does not move, else 503 `stale`: the Alerts task stopped ticking |
 | Another path | 404 |
 | Another method | 405, with `Allow: GET` |
 | On a loopback address, a `Host` other than `localhost` or a loopback IP | 421, before any of the above |

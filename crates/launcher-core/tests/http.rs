@@ -121,20 +121,30 @@ async fn status_serves_the_current_document_and_healthz_follows_the_tick() {
         (200, "ok".into())
     );
 
-    // The Alerts task stops ticking: its last document is 91 s old.
-    let stale = doc(now() - 91, "stopped");
-    docs.send_replace(stale.clone());
-    let expected = serde_json::to_value(&*stale).expect("serializes");
-    within(async {
-        while ask(addr, &request("GET", "/healthz")).await.0 != 503 {
+    // The wall clock steps back an hour: a document that comes is a tick all the same.
+    let stepped = doc(now() - 3_600, "stepped");
+    docs.send_replace(stepped.clone());
+    let expected = serde_json::to_value(&*stepped).expect("serializes");
+    let served = |expected: Value| async move {
+        loop {
+            let (code, body) = ask(addr, &request("GET", "/status")).await;
+            if code == 200 && serde_json::from_str::<Value>(&body).ok() == Some(expected.clone()) {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    })
-    .await;
-    let (code, body) = ask(addr, &request("GET", "/status")).await;
-    assert_eq!(code, 200);
-    let served: Value = serde_json::from_str(&body).expect("JSON");
-    assert_eq!(served, expected, "the newest document");
+    };
+    within(served(expected)).await;
+    assert_eq!(ask(addr, &request("GET", "/healthz")).await.0, 200);
+    // Then the Alerts task stops ticking: 91 s pass on the monotonic clock with no document,
+    // which the wall clock, stepped back, does not show.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(91)).await;
+    tokio::time::resume();
+    assert_eq!(
+        ask(addr, &request("GET", "/healthz")).await,
+        (503, "stale".into())
+    );
 }
 
 #[tokio::test]

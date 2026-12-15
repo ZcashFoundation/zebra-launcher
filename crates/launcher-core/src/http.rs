@@ -13,7 +13,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use http_body_util::Full;
@@ -31,7 +31,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
     sync::{Semaphore, watch},
-    time::Sleep,
+    time::{Instant, Sleep},
 };
 
 /// Where the status server listens unless another address is set: this computer only.
@@ -201,27 +201,27 @@ pub async fn spawn_status(
     Ok(bound)
 }
 
-/// The status document as served: its JSON, and when the Alerts task built it.
+/// The status document as served: its JSON, and when it came from the Alerts task, on the
+/// monotonic clock, which a step of the wall clock does not move.
 #[derive(Clone)]
 struct Served {
     json: Bytes,
-    updated_at: u64,
+    came: Instant,
 }
 
 impl Served {
     fn of(doc: &StatusDoc) -> Self {
         let json = serde_json::to_vec(doc).expect("a status document has no map to refuse");
-        let updated_at = doc.updated_at;
         Self {
             json: json.into(),
-            updated_at,
+            came: Instant::now(),
         }
     }
 }
 
 /// The status server's routes, GET only: `/` and `/status` answer the status document,
-/// `/healthz` 200 `ok` while the Alerts task ticks and 503 once its document is
-/// [`STALE_SECS`] old, and any other path 404. On a loopback address, a request whose `Host`
+/// `/healthz` 200 `ok` while the Alerts task ticks and 503 once its last document came
+/// [`STALE_SECS`] ago, and any other path 404. On a loopback address, a request whose `Host`
 /// names another computer gets 421 first.
 #[derive(Clone)]
 pub struct StatusRoutes {
@@ -271,9 +271,7 @@ impl StatusRoutes {
         match request.uri().path() {
             "/" | "/status" => answer(StatusCode::OK, "application/json", served.json),
             "/healthz" => {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                let now = now.map_or(0, |now| now.as_secs());
-                if now.saturating_sub(served.updated_at) < STALE_SECS {
+                if served.came.elapsed() < Duration::from_secs(STALE_SECS) {
                     answer(StatusCode::OK, TEXT, "ok")
                 } else {
                     answer(StatusCode::SERVICE_UNAVAILABLE, TEXT, "stale")
