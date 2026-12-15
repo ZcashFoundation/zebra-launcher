@@ -68,6 +68,10 @@ follow_network = "mainnet"
 follow_prune = true                  # Zakura only
 follow_min_free_gb = { zebrad = 350, zakura = 40 }
 
+[perf]
+enabled = true                       # default true
+baseline = { mainnet = "zebrad-v7-3-0" }   # default: each network's first zebrad node
+
 [[node]]
 id = "zebrad-v7-3-0"
 kind = "zebrad"                      # "zebrad" or "zakura"
@@ -91,6 +95,7 @@ prune = true                         # Zakura only
 | `revive` | A node that gave up is started again an hour later, doubling to a day ([MULTI-NODE.md](MULTI-NODE.md#revive-after-a-give-up)) |
 | `[alerts]` | As in [ALERTS.md](ALERTS.md#webhook); a key left out takes headless's default, in which `unreachable` is on |
 | `[releases] keep` | How many of each kind's newest stable releases Zeal offers and keeps |
+| `[perf]` | [Perf measuring](PERF.md#figures): `enabled`, on by default, and `baseline`, the node each network's others are compared with (`mainnet`, `testnet`), by default its first zebrad node. A key left out takes its default |
 | `[releases] follow*` | [Follow mode](#follow-mode), off by default. `follow`: the kinds, `"zebrad"` and `"zakura"`. `follow_min_free_gb`: up to 1,000,000 per kind; a kind left out keeps its default. The file's nodes and `keep` times the kinds followed make at most 8 |
 | `[[node]]` | At most 8. `id`: 1 to 40 of `a-z`, `0-9` and `-`, starting with a letter and not ending with `-`. `program`: a release tag, or an absolute path to a binary, which is not verified. A bundled zebrad is refused: it is desktop-only. A port left out is given a free one at the first start and kept |
 
@@ -110,8 +115,8 @@ between runs, ports given at the first start included:
   stays in `<data>/nodes/<id>`, and naming it again takes it back.
 - A node the file never named stays as it is. A node follow mode made that the file names
   becomes the file's: follow mode no longer touches it.
-- `status_addr` and `[alerts]` apply when the file sets them; left out, `launcher.json` keeps
-  its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
+- `status_addr`, `[alerts]` and `[perf]` apply when the file sets them; left out,
+  `launcher.json` keeps its value. A fresh data folder serves the status document at `127.0.0.1:9900`. `revive` is on
   unless the file turns it off.
 
 ### Reloading
@@ -131,7 +136,7 @@ nodes in the same way:
   where it was left.
 - `[alerts]` applies at once: the next alert goes to the new URL, in the new format. The
   environment's URLs are read at the start only (as systemd reads `EnvironmentFile`), and still
-  win over the file's.
+  win over the file's. `[perf]` applies at the Alerts task's next tick.
 - A new `name`, `status_addr`, `revive` or `[releases]` key waits for a restart, which the log
   says.
 

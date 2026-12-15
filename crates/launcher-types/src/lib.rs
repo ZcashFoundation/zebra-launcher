@@ -693,6 +693,45 @@ pub struct Settings {
     /// Where the desktop serves the status document over HTTP (docs/ALERTS.md, "Status
     /// server"), read as Zeal starts. `None`, the default, serves nothing.
     pub status_addr: Option<SocketAddr>,
+    /// Perf measuring (docs/PERF.md).
+    pub perf: PerfSettings,
+}
+
+/// Whether perf measures, and each network's baseline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PerfSettings {
+    /// The networks with 2 synced nodes or more are measured: on by default.
+    pub enabled: bool,
+    pub baseline: Baselines,
+}
+
+impl Default for PerfSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            baseline: Baselines::default(),
+        }
+    }
+}
+
+/// The node each network's others are compared with; `None`, or a node not on the network,
+/// takes its first zebrad node.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Baselines {
+    pub mainnet: Option<NodeId>,
+    pub testnet: Option<NodeId>,
+}
+
+impl Baselines {
+    /// `network`'s.
+    pub fn of(&self, network: Network) -> Option<&NodeId> {
+        match network {
+            Network::Mainnet => self.mainnet.as_ref(),
+            Network::Testnet => self.testnet.as_ref(),
+        }
+    }
 }
 
 impl Settings {
@@ -723,6 +762,7 @@ impl Default for Settings {
             theme: Theme::System,
             alerts: alerts::AlertSettings::default(),
             status_addr: None,
+            perf: PerfSettings::default(),
         }
     }
 }

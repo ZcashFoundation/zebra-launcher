@@ -20,6 +20,7 @@ use launcher_core::{
         status::{self, Inputs},
     },
     http,
+    perf::summary::PerfState,
     recorder::Latest,
 };
 use launcher_types::status::{Mode, StatusDoc};
@@ -57,6 +58,7 @@ fn doc(at: u64, name: &str) -> Arc<StatusDoc> {
         rules: &RuleState::default(),
         latest: &Latest::default(),
         alerts: &[],
+        perf: &PerfState::default(),
     }))
 }
 

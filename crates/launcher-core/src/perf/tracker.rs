@@ -29,25 +29,25 @@ pub struct Timing {
     /// How old a sighting is before it is handled, since a `getblock` of up to 5 s can reorder
     /// them: 15 s.
     pub settle: u64,
-    /// How long a node is in its probe set before it counts: 10 min.
+    /// How long a node is in its probe set before it counts: 10 min by default.
     pub warmup: u64,
     /// The soonest a record that every node showed finalizes after `t0`: 15 s.
     pub early: u64,
-    /// When a record finalizes otherwise: 10 min after `t0`.
+    /// When a record finalizes otherwise: 10 min after `t0` by default.
     pub close: u64,
 }
 
 impl Timing {
-    /// Those waits on a grid of `tick`.
-    pub fn of(tick: Duration) -> Self {
+    /// Those waits on a grid of `tick`, with a warm-up and a close of so many seconds.
+    pub fn of(tick: Duration, warmup: u64, close: u64) -> Self {
         let tick_ms = u32::try_from(tick.as_millis()).unwrap_or(u32::MAX).max(1);
-        let ticks = |secs: u64| (secs * 1_000).div_ceil(u64::from(tick_ms));
+        let ticks = |secs: u64| secs.saturating_mul(1_000).div_ceil(u64::from(tick_ms));
         Timing {
             tick_ms,
             settle: ticks(15),
-            warmup: ticks(600),
+            warmup: ticks(warmup),
             early: ticks(15),
-            close: ticks(600),
+            close: ticks(close),
         }
     }
 }

@@ -92,6 +92,57 @@ pub struct Row {
     /// page. The 10 s tier does not store it.
     #[serde(rename = "ab", default, skip_serializing_if = "Option::is_none")]
     pub book: Option<[u16; 5]>,
+    /// The node was ready at every 10 s row since its tier's row before. Only the 1-minute and
+    /// 10-minute tiers store it, and rows stored without it read as not ready.
+    #[serde(rename = "rd", default, skip_serializing_if = "std::ops::Not::not")]
+    pub rd: bool,
+}
+
+/// What a node used in its ready time ([`ready_window`]), summed over pairs of rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadyWindow {
+    pub cpu_secs: f64,
+    pub secs: u64,
+    /// The most memory of the rows (`mx`).
+    pub rss_peak: u64,
+    pub written: u64,
+    /// The heights it rose, never falling.
+    pub blocks: u64,
+    /// Peers times seconds, the peers of each pair's later row.
+    pub peer_secs: u64,
+    /// Bytes received and sent to peers.
+    pub net_bytes: u64,
+}
+
+/// The ready time of a node's 1-minute `rows`, in the order stored, over the `span` seconds up to
+/// the newest: the sums over each pair of rows at most 2 minutes apart that both have `rd`. A
+/// counter that fell adds nothing.
+pub fn ready_window(rows: &[Row], span: u64) -> ReadyWindow {
+    let from = rows.last().map_or(0, |row| row.t.saturating_sub(span));
+    let net = |r: &Row| r.net_in.unwrap_or(0).saturating_add(r.net_out.unwrap_or(0));
+    let mut w = ReadyWindow::default();
+    for pair in rows.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let secs = b.t.checked_sub(a.t).filter(|secs| (1..=120).contains(secs));
+        let Some(secs) = secs.filter(|_| a.rd && b.rd && a.t >= from) else {
+            continue;
+        };
+        w.secs = w.secs.saturating_add(secs);
+        w.cpu_secs += (b.cpu_secs - a.cpu_secs).max(0.0);
+        w.rss_peak = w.rss_peak.max(a.rss_max).max(b.rss_max);
+        w.written = w
+            .written
+            .saturating_add(b.written.saturating_sub(a.written));
+        let rose = b
+            .height
+            .zip(a.height)
+            .map_or(0, |(b, a)| b.saturating_sub(a));
+        w.blocks = w.blocks.saturating_add(rose.into());
+        let peers = u64::from(b.peers.unwrap_or(0)).saturating_mul(secs);
+        w.peer_secs = w.peer_secs.saturating_add(peers);
+        w.net_bytes = w.net_bytes.saturating_add(net(b).saturating_sub(net(a)));
+    }
+    w
 }
 
 /// Writes CPU-seconds to the hundredth of a second, which is finer than any rate a chart draws

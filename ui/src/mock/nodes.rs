@@ -456,6 +456,7 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
             reachable: reachable(info),
         }),
         book: None,
+        day: None,
     };
     let networks = [Network::Mainnet, Network::Testnet];
     let has = |network: &Network| nodes.iter().any(|info| info.network == *network);
@@ -466,6 +467,7 @@ pub fn status_doc(nodes: &[NodeInfo], now: SystemTime) -> StatusDoc {
         chain_stalled: false,
         splits: Vec::new(),
         unreachable: unreachable(network),
+        perf: None,
     };
     StatusDoc {
         zeal: ZealStatus {

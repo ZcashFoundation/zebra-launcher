@@ -33,7 +33,10 @@ use std::{
 use launcher_types::{
     MachineResources, MetricsSnapshot, Network, NodeDetails, NodeId, NodeResources, NodeStats,
     Status,
-    history::{self, GAP_STEPS, Row, SeriesKind, SeriesReply, Span, series_from_rows},
+    history::{
+        self, GAP_STEPS, ReadyWindow, Row, SeriesKind, SeriesReply, Span, ready_window,
+        series_from_rows,
+    },
     peers::{COLUMNS, PeerHistory, peer_columns},
     perf::PerfBlock,
 };
@@ -84,6 +87,9 @@ pub const FORGET_WAIT: Duration = Duration::from_secs(10);
 
 /// How long [`RecorderHandle::series`] waits for the Recorder.
 pub const SERIES_WAIT: Duration = Duration::from_secs(10);
+
+/// A day, which a ready window spans.
+const DAY_SECS: u64 = 86_400;
 
 /// What a chart's legend calls Zeal's series.
 const ZEAL_LABEL: &str = "Zeal";
@@ -338,6 +344,9 @@ pub struct Latest {
     /// Since when, in Unix seconds, the oldest streak of failed writes among the series has
     /// lasted; `None` while every write succeeds. Zeal's alerts raise an error past a while.
     pub failing_since: Option<u64>,
+    /// Each node's ready window over the last 24 h of its 1-minute rows, by its id, taken every
+    /// 10 minutes ([`ready_window`]).
+    pub ready: BTreeMap<String, ReadyWindow>,
 }
 
 impl Latest {
@@ -676,6 +685,15 @@ impl Recorder {
         }
         if self.ticks % SIZE_TICKS == 1 {
             self.size_states();
+            for node in &mut self.nodes {
+                let rows = node.series.rows(Span::D1, t.saturating_sub(DAY_SECS), t);
+                node.window = Some(ready_window(&rows, DAY_SECS));
+            }
+        }
+        for node in &self.nodes {
+            if let Some(window) = node.window {
+                latest.ready.insert(node.series.name.clone(), window);
+            }
         }
 
         // 5. What the tick found.

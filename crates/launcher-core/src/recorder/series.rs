@@ -17,8 +17,8 @@ use std::{
 };
 
 use launcher_types::{
-    ExitClass, MachineResources, NodeProgram, NodeResources,
-    history::{Row, Span},
+    ExitClass, MachineResources, NodeProgram, NodeResources, at_tip,
+    history::{ReadyWindow, Row, Span},
     metrics::names,
 };
 
@@ -407,6 +407,8 @@ pub struct NodeView {
     churn: Option<(u64, [u32; 4])>,
     /// The address book's gauges on its metrics page.
     book: Option<[u16; 5]>,
+    /// Ready: `/ready` answers 200, or without a health port its tip is at its estimate.
+    ready: bool,
 }
 
 impl NodeView {
@@ -466,6 +468,11 @@ impl NodeView {
             requests: feed.requests.load(std::sync::atomic::Ordering::Relaxed),
             churn: sample.map(|sample| (sample.run, sample.churn)),
             book: book.map(|peers| peers.book),
+            ready: (feed.stats.borrow().as_ref()).is_some_and(|s| {
+                (s.ready).unwrap_or_else(|| {
+                    at_tip(s.height, s.estimated_height, s.verification_progress)
+                })
+            }),
         }
     }
 
@@ -531,6 +538,8 @@ pub struct NodeSeries {
     pub view: NodeView,
     /// What the open run ran, as far as the ticks saw it.
     run_build: RunBuild,
+    /// Its ready window over the last 24 h, taken every 10 minutes.
+    pub window: Option<ReadyWindow>,
 }
 
 impl NodeSeries {
@@ -551,6 +560,7 @@ impl NodeSeries {
             forgotten: false,
             view: NodeView::default(),
             run_build: RunBuild::default(),
+            window: None,
         }
     }
 
@@ -570,6 +580,7 @@ impl NodeSeries {
         self.last_height = None;
         self.data = None;
         self.no_size = None;
+        self.window = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -914,6 +925,7 @@ impl NodeSeries {
             estimated_height: view.estimated,
             churn: Some(total.churn),
             book: view.book,
+            rd: view.ready && view.probe.is_some(),
         }
     }
 }

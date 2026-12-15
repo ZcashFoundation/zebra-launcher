@@ -92,33 +92,34 @@ pub enum Rtt {
     Skipped,
 }
 
-/// A node's values over a set of blocks.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A node's values over a set of blocks (launcher-core's `perf::stats::distribution`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Distribution {
     pub n: usize,
     pub mean: Option<f64>,
     pub median: Option<f64>,
-    /// The half-sample mode ([`hsm`]).
+    /// The half-sample mode (`perf::stats::hsm`).
     pub mode: Option<f64>,
-    /// The 95th and 99th percentiles, given from [`PERCENTILE_MIN_N`] values on.
+    /// The 95th and 99th percentiles, given from 100 values on.
     pub p95: Option<f64>,
     pub p99: Option<f64>,
 }
 
 /// A comparator against the baseline, over the blocks that both have a value for.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Paired {
     /// The median of comparator / baseline over the `n` blocks whose baseline value is not 0:
     /// not a ratio of medians.
     pub ratio: Option<f64>,
     pub n: usize,
     /// The median of comparator − baseline over all `saving_n` blocks.
+    #[serde(rename = "saving_ms")]
     pub saving: Option<f64>,
     pub saving_n: usize,
 }
 
 /// The mean of a pair's lag differences, with its 95 % interval.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeanDiff {
     pub n: usize,
     pub mean: f64,

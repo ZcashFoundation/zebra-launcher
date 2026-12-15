@@ -329,6 +329,8 @@ pub struct NodeHandle {
     /// while it is not running. Its clones share its cookie, its connections
     /// and [`NodeHandle::requests`].
     pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// What the node's probers saw ([`crate::perf::ProbeTip`]).
+    pub probe: watch::Receiver<crate::perf::ProbeTip>,
     /// Every request Zeal sent to the node, over RPC and to its metrics page,
     /// since the node's runtime started: kept across its runs.
     pub requests: Arc<AtomicU64>,
@@ -1612,6 +1614,7 @@ impl Actor {
             details,
             rpc_error,
             rpc,
+            probe,
             requests,
             metrics,
             resources,
@@ -1669,6 +1672,7 @@ impl Actor {
                 details,
                 rpc_error,
                 rpc,
+                probe,
                 requests,
                 metrics,
                 resources,

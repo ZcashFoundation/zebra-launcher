@@ -1,17 +1,22 @@
 //! The daily digest (docs/ALERTS.md, "Digest"): one DIGEST alert built from the status document,
 //! with the Recorder's rows for the last 24 h. Its text is a headline; its detail, which only
-//! the webhook carries, has a line per network, split and node, and one for Zeal.
+//! the webhook carries, has a line per network, split and node, one per network measured for
+//! perf, and one for Zeal.
 
 use std::collections::BTreeMap;
 
 use launcher_types::{
     NodeId,
     alerts::{Alert, AlertKind},
-    status::{NodeStatus, StatusDoc},
+    perf::MeanDiff,
+    status::{NetworkStatus, NodeStatus, StatusDoc},
 };
 
 use super::rules::{dur, thousands, wire};
-use crate::recorder::{Latest, Recent};
+use crate::{
+    perf::stats::comparison_text,
+    recorder::{Latest, Recent},
+};
 
 /// The digest of `doc`, with each node's last 24 h from `latest` and its restarts since the
 /// digest before (`restarts_before`, by node).
@@ -38,6 +43,7 @@ pub fn build(doc: &StatusDoc, latest: &Latest, restarts_before: &BTreeMap<NodeId
             ));
         }
     }
+    lines.extend(doc.networks.iter().filter_map(perf));
     for n in &doc.nodes {
         let restarts = n
             .restarts
@@ -119,6 +125,44 @@ fn node(n: &NodeStatus, recent: Option<&Recent>, restarts: u32) -> String {
     format!("{}: {}", n.id, parts.join(" · "))
 }
 
+/// A network's perf line: each comparator against the baseline, by how much sooner the baseline
+/// shows a block and by its `getblock` ratio; `None` without a comparison.
+fn perf(net: &NetworkStatus) -> Option<String> {
+    let perf = net.perf.as_ref()?;
+    let base = perf.baseline.as_ref()?;
+    let each = perf.comparisons.iter().map(|(id, c)| {
+        let arrival = arrival_text(c.lag_diff_ms.as_ref(), perf.min_n);
+        let getblock = comparison_text(c.getblock.ratio);
+        format!("{base} vs {id}: {arrival}, getblock {getblock}")
+    });
+    let each: Vec<String> = each.collect();
+    (!each.is_empty()).then(|| format!("{} perf: {}", net.network, each.join("; ")))
+}
+
+/// perf's arrival headline (docs/PERF.md, "Figures"): how much sooner on average the baseline
+/// shows a block than a comparator (`diff` is the comparator's lag less the baseline's), with
+/// its 95 % interval, once `min_n` blocks have both lags.
+pub fn arrival_text(diff: Option<&MeanDiff>, min_n: usize) -> String {
+    let count = |n: usize| thousands(u64::try_from(n).unwrap_or(u64::MAX));
+    let n = diff.map_or(0, |d| d.n);
+    let Some(d) = diff.filter(|_| n >= min_n) else {
+        return format!("Needs {} blocks ({} so far)", count(min_n), count(n));
+    };
+    if d.lo <= 0.0 && d.hi >= 0.0 {
+        let (lo, hi, n) = (d.lo, d.hi, count(n));
+        return format!("No clear difference ({lo:.0} to {hi:.0} ms, {n} blocks)");
+    }
+    // Finite: `as` saturates, and the rounded magnitude is not negative.
+    let ms = |v: f64| thousands(v.abs().round() as u64);
+    let (word, near, far) = if d.mean > 0.0 {
+        ("sooner", d.lo, d.hi)
+    } else {
+        ("later", d.hi, d.lo)
+    };
+    let (mean, near, far, n) = (ms(d.mean), ms(near), ms(far), count(n));
+    format!("{mean} ms {word} on average (95 % interval {near}–{far} ms, {n} blocks)")
+}
+
 /// Node ids, joined with commas.
 fn ids(ids: &[NodeId]) -> String {
     ids.iter().map(NodeId::as_str).collect::<Vec<_>>().join(",")
@@ -182,10 +226,28 @@ mod tests {
                           "splits": [{"a": ["zebrad-a"], "b": ["zakura-b"], "past_rollback": false,
                                       "last_common": {"height": 3_651_100, "hash": "00cd"},
                                       "first_divergent": {"height": 3_651_101, "a": "aa", "b": "bb"},
-                                      "since": T - 7_200}]}],
+                                      "since": T - 7_200}],
+                          "perf": perf()}],
             "nodes": [zebrad, zakura], "alerts": []
         }))
         .expect("a status document")
+    }
+
+    /// A day of perf records on Mainnet: zebrad-a, the baseline, against zakura-b.
+    fn perf() -> serde_json::Value {
+        let distribution = json!({"n": 0, "mean": null, "median": null, "mode": null,
+                                  "p95": null, "p99": null});
+        let node = json!({"seen": 1150, "untimed": 0, "missing": 0, "peers_median": 8.0,
+            "lag": {"n": 1104, "mean_ms": 70.0, "shares": null}, "getblock_ms": distribution,
+            "getblock_fail": {"errors": 0, "timeouts": 0, "skipped": 0},
+            "probes": {"ok": 1, "errors": 0, "timeouts": 0, "mean_rtt_ms": null}});
+        json!({"measuring": true, "tick_ms": 1000, "baseline": "zebrad-a", "seq": 1,
+            "blocks": 1152, "common_n": 1098, "window": [T - 86_400, T],
+            "busy_cores_median": null, "stale": 0, "split": 0, "dropped": 0, "min_n": 100,
+            "nodes": {"zebrad-a": node.clone(), "zakura-b": node},
+            "comparisons": {"zakura-b": {
+                "lag_diff_ms": {"n": 1104, "mean": 240.4, "lo": 211.2, "hi": 269.6},
+                "getblock": {"ratio": 1.31, "n": 1150, "saving_ms": 0.5, "saving_n": 1150}}}})
     }
 
     #[test]
@@ -212,12 +274,37 @@ mod tests {
             digest.detail.expect("the lines"),
             "Mainnet: top 3,651,200, herd split\n\
              Mainnet: split zebrad-a vs zakura-b from 3,651,101 for 2h00m\n\
+             Mainnet perf: zebrad-a vs zakura-b: 240 ms sooner on average (95 % interval \
+             211–270 ms, 1,104 blocks), getblock 1.31× faster\n\
              zebrad-a: running · tip 3,651,198 · 12 in / 25 out · book 4,839 · no inbound for 6 h · \
              synced in 4h31m · CPU 0.41 cores over 24 h · RSS 3.1 GB, peak 3.4 GB · data 268.0 GB · \
              12.0 GB written in 24 h · 2 restarts in 24 h\n\
              zakura-b: starting · tip ? · syncing · 3 restarts in 24 h\n\
              Zeal: 58 requests/min · CPU 0.004 cores · RSS 41 MB · webhook 1 pending, 2 dropped, \
              last sent 5m ago"
+        );
+    }
+
+    /// The arrival headline waits for its blocks, says when the interval spans 0, and reads
+    /// "later" when the baseline shows blocks after the comparator.
+    #[test]
+    fn the_arrival_text_needs_its_blocks_and_a_clear_difference() {
+        let diff = |n, mean, lo, hi| MeanDiff { n, mean, lo, hi };
+        assert_eq!(arrival_text(None, 100), "Needs 100 blocks (0 so far)");
+        let few = diff(99, 240.0, 200.0, 280.0);
+        assert_eq!(
+            arrival_text(Some(&few), 100),
+            "Needs 100 blocks (99 so far)"
+        );
+        let unclear = diff(1_500, 4.0, -6.4, 14.4);
+        assert_eq!(
+            arrival_text(Some(&unclear), 100),
+            "No clear difference (-6 to 14 ms, 1,500 blocks)"
+        );
+        let later = diff(20, -1_500.0, -1_750.0, -1_250.0);
+        assert_eq!(
+            arrival_text(Some(&later), 20),
+            "1,500 ms later on average (95 % interval 1,250–1,750 ms, 20 blocks)"
         );
     }
 }

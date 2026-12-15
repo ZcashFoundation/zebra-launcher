@@ -18,8 +18,8 @@ use launcher_core::{
     zeal::BUNDLED_REFUSED,
 };
 use launcher_types::{
-    DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeId, NodeKind, NodePort, NodeProgram, PortRole,
-    Settings,
+    Baselines, DEFAULT_STOP_GRACE_SECS, MAX_NODES, Network, NodeId, NodeKind, NodePort,
+    NodeProgram, PerfSettings, PortRole, Settings,
     alerts::{AlertSettings, WebhookFormat, is_webhook_url},
     status::Mode,
 };
@@ -53,8 +53,26 @@ struct File {
     revive: Option<bool>,
     alerts: Option<Alerts>,
     releases: Option<Releases>,
+    perf: Option<Perf>,
     #[serde(default)]
     node: Vec<Node>,
+}
+
+/// `[perf]`: a key left out takes the default, measuring on.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Perf {
+    enabled: Option<bool>,
+    #[serde(default)]
+    baseline: Baseline,
+}
+
+/// `baseline = { mainnet = "zebrad-v7-3-0" }`, each optional.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Baseline {
+    mainnet: Option<NodeId>,
+    testnet: Option<NodeId>,
 }
 
 /// `[alerts]`: a key left out takes headless's default ([`AlertSettings::for_mode`]).
@@ -115,6 +133,8 @@ pub struct Config {
     pub revive: bool,
     /// `None`: `launcher.json`'s.
     alerts: Option<AlertSettings>,
+    /// `None`: `launcher.json`'s.
+    perf: Option<PerfSettings>,
     /// `$ZEAL_WEBHOOK_URL` and `$ZEAL_HEARTBEAT_URL`, over the file's and `launcher.json`'s,
     /// and never saved.
     pub urls: UrlOverride,
@@ -259,6 +279,13 @@ fn check(path: &Path, file: File) -> Result<Config, String> {
         status_addr: status_addr.transpose()?,
         revive: file.revive.unwrap_or(true),
         alerts,
+        perf: file.perf.map(|perf| PerfSettings {
+            enabled: perf.enabled.unwrap_or(true),
+            baseline: Baselines {
+                mainnet: perf.baseline.mainnet,
+                testnet: perf.baseline.testnet,
+            },
+        }),
         urls,
         keep,
         follow,
@@ -329,6 +356,9 @@ impl Config {
         if let Some(alerts) = &self.alerts {
             settings.alerts = alerts.clone();
         }
+        if let Some(perf) = &self.perf {
+            settings.perf = perf.clone();
+        }
         saved.retain(|old| !old.from_file || self.nodes.iter().any(|node| node.id == old.id));
         for node in &self.nodes {
             let Some(old) = saved.iter_mut().find(|old| old.id == node.id) else {
@@ -368,6 +398,9 @@ impl Config {
             None if file.is_some() => "none".into(),
             None => saved.clone(),
         };
+        let perf = (self.perf.as_ref()).map_or(saved.clone(), |p| {
+            ["off", "on"][usize::from(p.enabled)].into()
+        });
         let alerts = self.alerts.as_ref();
         let webhook = url(&self.urls.webhook_url, alerts.map(|a| &a.webhook_url));
         let heartbeat = url(&self.urls.heartbeat_url, alerts.map(|a| &a.heartbeat_url));
@@ -381,6 +414,7 @@ impl Config {
             format!("heartbeat_url {heartbeat}"),
             format!("keep          {} releases of each kind", self.keep),
             format!("follow        {}", self.follow_plan()),
+            format!("perf          {perf}"),
         ];
         lines.extend(self.nodes.iter().map(|node| {
             let ports = node
@@ -416,5 +450,37 @@ impl Config {
             kinds if kinds.is_empty() => "off".into(),
             kinds => format!("{kinds} on {}{pruned}", network.to_ascii_lowercase()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[perf]` goes to launcher.json's settings, its keys left out taking the default; without
+    /// it, launcher.json keeps its own.
+    #[test]
+    fn perf_goes_to_the_settings_when_the_file_has_it() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let path = dir.path().join("headless.toml");
+        let data = format!("data_dir = {:?}\n", dir.path().display().to_string());
+        let reconciled = |text: &str| {
+            std::fs::write(&path, format!("{data}{text}")).expect("the config");
+            let config = load(&path).expect("it loads");
+            let mut settings = Settings::default();
+            settings.perf.enabled = false;
+            config
+                .reconcile(&mut settings, &mut Vec::new())
+                .expect("it fits");
+            settings.perf
+        };
+        assert!(!reconciled("").enabled, "launcher.json's");
+        let perf = reconciled("[perf]\nbaseline = { testnet = \"zakura-b\" }");
+        assert!(perf.enabled);
+        assert_eq!(
+            perf.baseline.of(Network::Testnet).map(NodeId::as_str),
+            Some("zakura-b")
+        );
+        assert_eq!(perf.baseline.mainnet, None);
     }
 }

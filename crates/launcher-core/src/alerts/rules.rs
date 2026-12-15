@@ -67,6 +67,12 @@ pub struct Thresholds {
     /// How long a Running node and its Running siblings may have no inbound peer before
     /// UNREACHABLE.
     pub unreachable: u64,
+    /// How long a node is in its perf probe set before it counts, and how long after `t0` a
+    /// perf record not every node showed finalizes (docs/PERF.md, "Records").
+    pub perf_warmup: u64,
+    pub perf_close: u64,
+    /// The blocks a perf lag difference needs to be shown.
+    pub perf_min_n: usize,
 }
 
 impl Default for Thresholds {
@@ -92,6 +98,9 @@ impl Default for Thresholds {
             crowd_min: 8,
             concentrated: 30 * 60,
             unreachable: 6 * 3_600,
+            perf_warmup: 10 * 60,
+            perf_close: 10 * 60,
+            perf_min_n: 100,
         }
     }
 }

@@ -4,8 +4,10 @@ Zeal compares how soon each of its synced nodes shows a new block, and how fast 
 `getblock` for it, in the manner of [perf.zfnd.org](https://perf.zfnd.org/). This page
 describes the probing (`crates/launcher-core/src/perf.rs`), the probe sets and plans the
 Alerts task keeps, and the records it makes of what the probers see, one per block
-(`perf/tracker.rs`), which the Recorder stores for 31 days, and the statistics over them
-(`perf/stats.rs`). Measuring is on by default (`AlertsConfig::perf`).
+(`perf/tracker.rs`), which the Recorder stores for 31 days, the statistics over them
+(`perf/stats.rs`), and the figures the status document and the digest show (`perf/summary.rs`).
+Measuring is on by default: the settings' `perf.enabled` turns it off (`[perf]` in
+[zeal-headless](HEADLESS.md#config); the desktop's Settings page gets it in M6).
 
 ## What a node is asked
 
@@ -137,7 +139,8 @@ that fails drops those records with a warning, so a retry never writes one twice
 minutes it deletes the files over 31 days old, and the files kept count against the history's
 1 GiB cap ([RESOURCES.md](RESOURCES.md#history-on-disk)). A torn last line is skipped on read.
 `RecorderHandle::perf_blocks` reads a network's records from a time on, the records not
-written yet included. No address is stored: nodes are named by id.
+written yet included; the Alerts task reads the last 7 days of each network with it when it
+starts ([Figures](#figures)). No address is stored: nodes are named by id.
 
 ```json
 {"h":3551204,"id":"0000…","at":1765195210123,"sz":1500,"tx":2,"t":1000,"bc":1.4,
@@ -175,12 +178,49 @@ over all blocks and per bin, the rolling medians, and the three texts over sweep
 `scripts/perf-golden.py <path to dashboard.py>` wrote it once, seeded, so a rerun writes the
 same file. The tests match it to 1e-9, and the texts exactly.
 
+## Figures
+
+The Alerts task keeps each network's records of the last 7 days in memory (`summary::Store`),
+compact: per record its time, tick, busy cores and flag, and per node its outcome, lag,
+`getblock`, peer count and build, the node named by its place in a table of ids. It loads them
+from the Recorder when it starts, and adds each record it finalizes. Only then, or when the
+network's baseline or whether it is measured changes, does it sum them again, and it publishes
+the figures of both networks in a `watch<Arc<PerfState>>` (`Zeal::perf`), which the status
+document reads.
+
+| Rule | Detail |
+|---|---|
+| Window | The 24 h up to the newest record. The 7 days are for the Performance page's tables (M6) |
+| Baseline | The settings' `perf.baseline` for the network when it names one of its nodes, else its first zebrad node in the list. Every other node is compared with it |
+| Nodes shown | The network's nodes now, each with the records of the build it runs now: its figures restart at a new build, as perf.zfnd.org's history restarts at a release. A node with no such record is not shown |
+| Stale and split | Counted, and left out of every other figure |
+| Block sets | `getblock` distributions: the blocks every node shown has a time for (`common_n`). Lags: each node's own. A comparison: the blocks both nodes have a value for |
+| Probe health | Every 10 minutes the task takes each node's probe counts (`ProbeTip`) into a ring of 144: a node's probes are those of the last 24 h, or since Zeal started |
+
+Each network's `perf` block in the status document ([ALERTS.md](ALERTS.md#status-document)):
+
+| Field | Holds |
+|---|---|
+| `measuring`, `tick_ms`, `baseline` | whether the network is measured now, the grid's tick, and the baseline |
+| `seq` | the records kept since the task started: a new one changes it |
+| `blocks`, `common_n`, `window` | the records in the window, the common block set, and the window in Unix seconds |
+| `busy_cores_median`, `stale`, `split`, `dropped` | the computer's median busy cores; the stale and split records; the sightings lost to a full queue since Zeal started |
+| `min_n` | the blocks a lag difference needs to be shown (100) |
+| `nodes.<id>` | `seen`, `untimed`, `missing`; `peers_median`; `lag` (`n`, `mean_ms`, `shares` at 0, 1, 2 and 3 or more ticks); `getblock_ms` (`n`, `mean`, `median`, `mode`, `p95`, `p99`); `getblock_fail` (`errors`, `timeouts`, `skipped`); `probes` (`ok`, `errors`, `timeouts`, `mean_rtt_ms`) |
+| `comparisons.<id>` | `lag_diff_ms`: the comparator's lag less the baseline's (`n`, `mean`, `lo`, `hi`, the 95 % interval); `getblock`: `ratio`, `n`, `saving_ms`, `saving_n` (`paired`) |
+
+The subject is always the baseline. The digest's line for a network reads, for each
+comparator, "{d} ms sooner (or later) on average (95 % interval lo–hi ms, n blocks)", "No clear
+difference (lo to hi ms, n blocks)" when the interval spans 0, or "Needs 100 blocks (n so
+far)", then `comparison_text` of the `getblock` ratio ([ALERTS.md](ALERTS.md#digest)).
+
 ## Cost
 
 Per probed node, about 60 probes a minute, which read a `watch` in the node, one `getblock` per
 block, and `getblockchaininfo` once per block instead of 6 times a minute. A prober wakes about
 twice a second (its timer and its answer). On disk, about 500 B per record with 4 nodes: about
-0.6 MB a day per network at 75 s blocks.
+0.6 MB a day per network at 75 s blocks. In the Alerts task's memory, about 230 B per record
+with 4 nodes: about 1.9 MB per network for 7 days at 75 s blocks, 5.6 MB at 25 s.
 
 ## Testing
 
@@ -190,6 +230,16 @@ errors of the truth, and the old rule (gaps of 2 ticks, the answer's time) biase
 `perf/stats.rs`'s tests check perf.zfnd.org's own test vectors and the golden fixture
 ([Statistics](#statistics)). `tests/alerts.rs` checks that a syncing fake gets no probe and no
 `getblock` while two synced ones are probed, and `tests/recorder.rs` the files.
+
+`perf/summary.rs`'s tests check the comparisons with the baseline, a build change, the flagged
+records, the window and the probe health. In `tests/alerts.rs`, three synced fakes on one
+schedule, a block every 3 s, and a syncing one run on a 250 ms grid with no warm-up for 2
+minutes: the baseline reads about 1,500 ms sooner than the fake 1,500 ms late, "× faster" than
+the one whose `getblock` is 20 ms slow, which then stalls and misses blocks, the syncing one is
+never probed, and `/status` has `perf` and `day`. With perf off in the settings nothing is
+probed and a synced node gets M3's requests. An ignored test runs the real 1 s grid for 3
+minutes: 60 ± 2 probes a minute per node and one `getblock` per block (run with
+`--include-ignored`).
 
 `tests/perf.rs` covers the probe set's ticks, and a sighting that finds the queue full. It runs
 probers on tokio's paused clock against a scripted node: three probers on one grid, a 2.5 s stall, one probe in flight, a 4 s `getblock` beside the ticks with a

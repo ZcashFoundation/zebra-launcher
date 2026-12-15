@@ -215,6 +215,7 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
         "fake-0: zebrad on",
         "fake-1: zebrad on",
         "follow        off",
+        "perf          as launcher.json has it",
         "TimeoutStopSec=100",
     ] {
         assert!(stdout.contains(line), "{line}:\n{stdout}");
@@ -228,6 +229,10 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
     let line = "follow        zebrad (needs 300 GB free), zakura (needs 40 GB free) on testnet, \
                 Zakura pruned";
     assert!(stdout.contains(line), "{stdout}");
+    let perf = "[perf]\nenabled = false\nbaseline = { mainnet = \"fake-0\" }";
+    let plan = Setup::new(2, perf).check();
+    let stdout = String::from_utf8_lossy(&plan.stdout);
+    assert!(stdout.contains("perf          off"), "{stdout}");
     // The environment's webhook wins over the file's, and neither URL is shown.
     assert!(stdout.contains(&format!("webhook_url   sha256 {}", url_hash(ENV_URL))));
     assert!(!stdout.contains(&url_hash(FILE_URL)) && !stdout.contains("127.0.0.1:9/"));
@@ -243,6 +248,11 @@ fn check_prints_the_plan_and_refuses_a_mistake() {
             "[releases]\nfollow_min_free_gb = { zakura = 1000001 }",
             "follow_min_free_gb must be at most 1000000",
         ),
+        (
+            "[perf]\nbaseline = { regtest = \"fake-0\" }",
+            "unknown field `regtest`",
+        ),
+        ("[perf]\nenabled = 1", "expected a boolean"),
         (
             "[[node]]\nid = \"old\"\nkind = \"zebrad\"\nnetwork = \"mainnet\"\nprogram = { bundled = \"stable\" }",
             BUNDLED_REFUSED,

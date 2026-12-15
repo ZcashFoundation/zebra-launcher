@@ -52,16 +52,45 @@ const H: u64 = 3_551_204;
 /// the herd.
 const ALERT_WITHIN: Duration = Duration::from_secs(30);
 
-/// One fake node: its chain (`FAKE_ZEBRAD_CHAIN`) and its mode (`FAKE_ZEBRAD_MODE`).
+/// One fake node: its chain (`FAKE_ZEBRAD_CHAIN`), its mode (`FAKE_ZEBRAD_MODE`) and how slowly
+/// it answers `getblock` (`FAKE_ZEBRAD_GETBLOCK_DELAY_MS`).
 #[derive(Clone, Copy)]
 struct Fake {
     chain: &'static str,
     mode: &'static str,
+    getblock_ms: u64,
 }
 
 const fn fake(chain: &'static str) -> Fake {
-    Fake { chain, mode: "ok" }
+    Fake {
+        chain,
+        mode: "ok",
+        getblock_ms: 0,
+    }
 }
+
+/// How a test measures perf: the grid's tick, the thresholds' warm-up and close (seconds) and
+/// blocks, whether the settings turn it on, and whether the monitors poll at M3's cadence
+/// rather than every 200 ms.
+#[derive(Clone, Copy)]
+struct Perf {
+    tick: Duration,
+    warmup: u64,
+    close: u64,
+    min_n: usize,
+    enabled: bool,
+    m3_cadence: bool,
+}
+
+/// Perf as Zeal measures by default, with the monitors every 200 ms.
+const PERF: Perf = Perf {
+    tick: Duration::from_secs(1),
+    warmup: 600,
+    close: 600,
+    min_n: 100,
+    enabled: true,
+    m3_cadence: false,
+};
 
 /// Zeal over the fakes, and what its Alerts task publishes.
 struct Zeal {
@@ -73,6 +102,8 @@ struct Zeal {
     nodes: Vec<NodeHandle>,
     status: watch::Receiver<Arc<StatusDoc>>,
     alerts: mpsc::Receiver<Alert>,
+    /// The perf figures the Alerts task publishes.
+    perf: Option<watch::Receiver<Arc<launcher_core::perf::summary::PerfState>>>,
     /// The control file of each node, by its position.
     controls: Vec<PathBuf>,
     /// Makes the task's next tick panic.
@@ -97,11 +128,11 @@ fn ports(free: &mut impl Iterator<Item = u16>) -> Vec<NodePort> {
 /// Starts Zeal over `fakes`, the first as its first node, then starts each and waits for each
 /// that should run to answer.
 async fn start(fakes: &[Fake]) -> Zeal {
-    start_with(fakes, false).await
+    start_with(fakes, None).await
 }
 
-/// [`start`], measuring perf if `perf`.
-async fn start_with(fakes: &[Fake], perf: bool) -> Zeal {
+/// [`start`], measuring perf as `perf` says.
+async fn start_with(fakes: &[Fake], perf: Option<Perf>) -> Zeal {
     let dir = tempfile::tempdir().expect("a folder");
     let paths = Paths::under(dir.path());
     paths.ensure_dirs().expect("folders");
@@ -116,7 +147,8 @@ async fn start_with(fakes: &[Fake], perf: bool) -> Zeal {
     within(settings.save_nodes(vec![first]))
         .await
         .expect("saved");
-    within(settings.update(|s| s.first_run_done = true))
+    let enabled = perf.is_none_or(|perf| perf.enabled);
+    within(settings.update(move |s| (s.first_run_done, s.perf.enabled) = (true, enabled)))
         .await
         .expect("saved");
     let controls: Vec<PathBuf> = (0..fakes.len())
@@ -142,6 +174,10 @@ async fn start_with(fakes: &[Fake], perf: bool) -> Zeal {
             ("FAKE_ZEBRAD_HEARTBEAT_MS".into(), "200".into()),
             ("FAKE_ZEBRAD_CHAIN".into(), fake.chain.into()),
             ("FAKE_ZEBRAD_CONTROL".into(), OsString::from(control)),
+            (
+                "FAKE_ZEBRAD_GETBLOCK_DELAY_MS".into(),
+                fake.getblock_ms.to_string().into(),
+            ),
         ]);
         supervisor.stop_grace = Duration::from_secs(3);
         supervisor.exit_drain = Duration::from_millis(500);
@@ -152,14 +188,20 @@ async fn start_with(fakes: &[Fake], perf: bool) -> Zeal {
             max_crashes: 3,
         };
     }));
-    config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
-    config.metrics_interval = Duration::from_millis(200);
+    if !perf.is_some_and(|perf| perf.m3_cadence) {
+        config.monitor_cadence = Cadence::uniform(Duration::from_millis(200));
+        config.metrics_interval = Duration::from_millis(200);
+    }
     let (recorder_tx, recorder_rx) = recorder::channel();
     config.recorder = Some(recorder_tx.clone());
     let (forget_tx, forget_rx) = alerts::channel();
     config.alerts = Some(forget_tx);
     let (link, ends) = launcher_core::perf::link();
-    config.perf = perf.then_some(link);
+    for plan in &ends.plans {
+        plan.send_modify(|plan| plan.tick = perf.map_or(PERF.tick, |perf| perf.tick));
+    }
+    let figures = perf.map(|_| ends.state.subscribe());
+    config.perf = perf.is_some().then_some(link);
     let registry = registry::spawn(config, settings.clone()).expect("the registry");
     for (i, id) in ids.iter().enumerate().skip(1) {
         let draft = NodeDraft {
@@ -202,18 +244,23 @@ async fn start_with(fakes: &[Fake], perf: bool) -> Zeal {
             assert!(!panics.swap(false, Ordering::SeqCst), "an injected panic");
             list.borrow().clone()
         }),
+        settings: settings.watch(),
         ..alerts::Sources::of(&registry, &herd, &recorder, machine, &peers)
     };
+    let timing = perf.unwrap_or(PERF);
     let config = AlertsConfig {
         every: Duration::from_millis(200),
         thresholds: Thresholds {
             stall: 2,
             chain_stall_mainnet: 2,
+            perf_warmup: timing.warmup,
+            perf_close: timing.close,
+            perf_min_n: timing.min_n,
             ..Thresholds::default()
         },
         ..AlertsConfig::new(paths.clone(), Mode::Headless, restarts.clone())
     };
-    let perf = perf.then(|| (ends, recorder.clone()));
+    let perf = perf.map(|_| (ends, recorder.clone()));
     let (status, alerts) = alerts::spawn(config, sources, forget_rx, perf);
     let nodes = registry.nodes().to_vec();
     let zeal = Zeal {
@@ -225,6 +272,7 @@ async fn start_with(fakes: &[Fake], perf: bool) -> Zeal {
         nodes,
         status,
         alerts,
+        perf: figures,
         controls,
         panic,
         restarts,
@@ -446,12 +494,12 @@ async fn a_first_sync_is_raised_with_its_times_and_forgotten_with_the_node() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retired_and_gave_up_are_not_sent_again_after_a_panic() {
     let halts = Fake {
-        chain: "start=3551204",
         mode: "eos-halt",
+        ..fake("start=3551204")
     };
     let crashes = Fake {
-        chain: "start=3551204",
         mode: "crash",
+        ..fake("start=3551204")
     };
     let mut zeal = start(&[fake("start=3551204"), halts, crashes]).await;
     let raised = zeal.each(&[AlertKind::Retired, AlertKind::GaveUp]).await;
@@ -514,7 +562,7 @@ fn count(counts: &Value, method: &str) -> u64 {
 async fn perf_probes_the_synced_nodes_and_never_a_syncing_one() {
     let synced = fake("start=3551204,rate=1");
     let syncing = fake("start=3549204,rate=1,headers_ahead=2000,ready_at=3600000");
-    let zeal = start_with(&[synced, synced, syncing], true).await;
+    let zeal = start_with(&[synced, synced, syncing], Some(PERF)).await;
     let probed = |counts: &Value| {
         count(counts, "getbestblockheightandhash") > 0 && count(counts, "getblock") > 0
     };
@@ -531,4 +579,204 @@ async fn perf_probes_the_synced_nodes_and_never_a_syncing_one() {
     assert_eq!(count(&counts, "getbestblockheightandhash"), 0, "{counts}");
     assert_eq!(count(&counts, "getblock"), 0, "{counts}");
     assert!(count(&counts, "getblockchaininfo") > 10, "{counts}");
+}
+
+/// Unix ms now.
+fn now_ms() -> u64 {
+    launcher_core::perf::wall_ms()
+}
+
+/// `text`, kept for the test's life: a fake's chain is `&'static`.
+fn leak(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
+
+/// The answer to `GET /status` from a status server over `zeal`'s document.
+async fn served_status(zeal: &Zeal) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let any = "127.0.0.1:0".parse().expect("an address");
+    let addr = launcher_core::http::spawn_status(any, zeal.status.clone()).await;
+    let mut stream = tokio::net::TcpStream::connect(addr.expect("binds"))
+        .await
+        .expect("connects");
+    let ask = "GET /status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    stream.write_all(ask.as_bytes()).await.expect("sends");
+    let mut answer = String::new();
+    within(stream.read_to_string(&mut answer))
+        .await
+        .expect("reads");
+    let body = answer.split_once("\r\n\r\n").expect("a body").1;
+    serde_json::from_str(body).expect("JSON")
+}
+
+/// DESIGN-PERF §9's integration: three synced fakes on one schedule, a block every 3 s, and a
+/// syncing one, on a 250 ms grid with no warm-up, for 2 minutes. B shows each block 1,500 ms
+/// late, C answers `getblock` 20 ms slowly and stalls after a minute. The first node, the
+/// baseline, reads about 1,500 ms sooner than B and some times faster than C, C misses blocks,
+/// the syncing node is never probed, and `/status` has `perf` and `day`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perf_figures_compare_the_synced_nodes_with_the_baseline() {
+    let schedule = format!("start={H},rate=0.33333333,epoch_ms={}", now_ms());
+    let a = fake(leak(schedule.clone()));
+    let b = fake(leak(format!("{schedule},lag_ms=1500")));
+    let c = Fake {
+        getblock_ms: 20,
+        ..a
+    };
+    let d = fake("start=3549204,rate=1,headers_ahead=2000,ready_at=3600000");
+    let perf = Perf {
+        tick: Duration::from_millis(250),
+        warmup: 0,
+        close: 20,
+        min_n: 20,
+        m3_cadence: true,
+        ..PERF
+    };
+    let zeal = start_with(&[a, b, c, d], Some(perf)).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    // At the next block, so its tip never steps back to a stall below it.
+    let tip = zeal.nodes[2].stats.borrow().as_ref().map(|s| s.height + 1);
+    zeal.control(2, &format!("stall_at={}", tip.expect("C answers")));
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    let doc = zeal.status.borrow().clone();
+    let net = &doc.networks[0];
+    let perf = net.perf.as_ref().expect("Mainnet is measured");
+    let [a, b, c, d] = [0, 1, 2, 3].map(|i| zeal.nodes[i].id.clone());
+    assert!(perf.measuring, "{perf:?}");
+    assert_eq!(perf.baseline.as_ref(), Some(&a), "the first zebrad node");
+    let lag = perf.comparisons[&b].lag_diff_ms.expect("lags of both");
+    assert!(lag.n >= 20, "{lag:?}");
+    assert!((1_250.0..=1_750.0).contains(&lag.mean), "{lag:?}");
+    let ratio = perf.comparisons[&c].getblock.ratio;
+    assert!(
+        ratio.is_some_and(|r| r >= 1.1),
+        "{:?}",
+        perf.comparisons[&c]
+    );
+    assert!(perf.nodes[&c].missing > 0, "{:?}", perf.nodes[&c]);
+    assert!(!perf.nodes.contains_key(&d));
+    let digest =
+        launcher_core::alerts::digest::build(&doc, &Default::default(), &Default::default());
+    let line = (digest.detail.as_deref().unwrap_or_default().lines())
+        .find(|line| line.starts_with("Mainnet perf: "))
+        .map(str::to_owned)
+        .expect("a perf line");
+    assert!(
+        line.contains(&format!("{a} vs {b}: 1,")) && line.contains(" ms sooner on average"),
+        "{line}"
+    );
+    assert!(
+        line.contains(&format!("{a} vs {c}: ")) && line.contains("× faster"),
+        "{line}"
+    );
+    println!(
+        "{line}\nA vs B {lag:?}; C {:?}; C missed {}",
+        perf.comparisons[&c], perf.nodes[&c].missing
+    );
+    let published = zeal.perf.as_ref().expect("measured").borrow().nets[0].clone();
+    assert_eq!(published.map(|p| p.seq), Some(perf.seq));
+    let counts = call_counts(&zeal.nodes[3]).await;
+    assert_eq!(count(&counts, "getbestblockheightandhash"), 0, "{counts}");
+    assert_eq!(count(&counts, "getblock"), 0, "{counts}");
+
+    let served = served_status(&zeal).await;
+    assert!(served["networks"][0]["perf"].is_object(), "{served}");
+    let nodes = served["nodes"].as_array().expect("nodes");
+    assert!(nodes.iter().all(|n| n.get("day").is_some()), "{served}");
+    within_limit(ALERT_WITHIN, "A's ready window", async {
+        let mut status = zeal.status.clone();
+        let ready = |doc: &Arc<StatusDoc>| doc.nodes[0].day.is_some_and(|d| d.window.secs > 0);
+        status.wait_for(ready).await.expect("the task runs");
+    })
+    .await;
+}
+
+/// With perf off in the settings no node is probed or asked `getblock`, and a synced node gets
+/// M3's requests (`tests/footprint.rs`): 12 a minute, and one more of each of the 7 kinds on
+/// the window's edges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn perf_off_probes_nothing_and_keeps_m3s_requests() {
+    let synced = fake("start=3551204");
+    let perf = Perf {
+        enabled: false,
+        m3_cadence: true,
+        ..PERF
+    };
+    let zeal = start_with(&[synced, synced, synced], Some(perf)).await;
+    let total = |counts: &Value| -> u64 {
+        let calls = counts.as_object().expect("counts by method").iter();
+        calls
+            .filter(|(m, _)| *m != "fakegetcallcounts")
+            .filter_map(|(_, n)| n.as_u64())
+            .sum()
+    };
+    let before = total(&call_counts(&zeal.nodes[0]).await);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    for node in &zeal.nodes {
+        let counts = call_counts(node).await;
+        assert_eq!(count(&counts, "getbestblockheightandhash"), 0, "{counts}");
+        assert_eq!(count(&counts, "getblock"), 0, "{counts}");
+    }
+    let minute = total(&call_counts(&zeal.nodes[0]).await) - before;
+    assert!(minute <= 12 + 7, "{minute} requests in a minute");
+    assert!(zeal.status.borrow().networks[0].perf.is_none());
+}
+
+/// DESIGN-PERF §8's request counts on the real 1 s grid for 3 minutes: 60 ± 2 probes a minute
+/// to each synced node and exactly one `getblock` per block it showed, and none to a syncing
+/// one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs for minutes: see docs/PERF.md, Testing"]
+async fn the_real_grid_probes_60_times_a_minute_and_getblock_once_a_block() {
+    let synced = fake("start=3551204,rate=0.33333333");
+    let syncing = fake("start=3549204,rate=1,headers_ahead=2000,ready_at=3600000");
+    let perf = Perf {
+        warmup: 0,
+        m3_cadence: true,
+        ..PERF
+    };
+    let zeal = start_with(&[synced, synced, syncing], Some(perf)).await;
+    let probed = |counts: &Value| count(counts, "getblock") > 0;
+    within_limit(ALERT_WITHIN, "the synced nodes are probed", async {
+        while !(probed(&call_counts(&zeal.nodes[0]).await)
+            && probed(&call_counts(&zeal.nodes[1]).await))
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    let tip = |i: usize| {
+        zeal.nodes[i]
+            .stats
+            .borrow()
+            .as_ref()
+            .map_or(0, |s| s.height)
+    };
+    let before: Vec<(Value, u64)> = vec![
+        (call_counts(&zeal.nodes[0]).await, tip(0)),
+        (call_counts(&zeal.nodes[1]).await, tip(1)),
+    ];
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    for (i, (counts, height)) in before.iter().enumerate() {
+        let now = call_counts(&zeal.nodes[i]).await;
+        let probes =
+            count(&now, "getbestblockheightandhash") - count(counts, "getbestblockheightandhash");
+        assert!(
+            (174..=186).contains(&probes),
+            "node {i}: {probes} probes in 3 minutes"
+        );
+        let blocks = tip(i) - height;
+        let getblocks = count(&now, "getblock") - count(counts, "getblock");
+        assert!(
+            blocks.abs_diff(getblocks) <= 1,
+            "node {i}: {getblocks} getblock for {blocks} blocks"
+        );
+        println!(
+            "node {i}: {probes} probes, {getblocks} getblock for {blocks} blocks in 3 minutes"
+        );
+    }
+    let counts = call_counts(&zeal.nodes[2]).await;
+    assert_eq!(count(&counts, "getbestblockheightandhash"), 0, "{counts}");
+    assert_eq!(count(&counts, "getblock"), 0, "{counts}");
 }

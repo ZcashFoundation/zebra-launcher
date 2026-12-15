@@ -45,6 +45,8 @@ pub struct NodeActors {
     /// The RPC client the monitor made for the current run, `None` while
     /// zebrad is not running: the node's other callers use its clones.
     pub rpc: watch::Receiver<Option<RpcClient>>,
+    /// What the node's probers saw ([`crate::perf::ProbeTip`]).
+    pub probe: watch::Receiver<crate::perf::ProbeTip>,
     /// Every request Zeal sent to the node since this runtime started, over
     /// RPC and to its metrics page.
     pub requests: Arc<AtomicU64>,
@@ -234,7 +236,7 @@ pub fn spawn(
         details,
         rpc_error,
         rpc,
-        probe: _,
+        probe,
     } = monitor::spawn(
         supervisor.watch_status(),
         MonitorConfig {
@@ -259,6 +261,7 @@ pub fn spawn(
         details,
         rpc_error,
         rpc,
+        probe,
         requests,
         metrics,
         resources,

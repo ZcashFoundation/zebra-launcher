@@ -143,8 +143,9 @@ PeerWatch's samples, the releases and the webhook's health.
 - **Raised elsewhere.** Follow mode sends its VERSIONS on the same channel; the task keeps,
   saves, appends and sends each at once, as a step's alerts.
 - **Perf.** Every tick it also steps each network's perf probe set, publishes its plan, and
-  turns the probers' sightings into one record per block, which go to the Recorder
-  ([PERF.md](PERF.md#the-probe-set)).
+  turns the probers' sightings into one record per block, which go to the Recorder and to the
+  last 7 days it keeps; when a record finalizes, it sums them into the network's figures
+  ([PERF.md](PERF.md#figures)).
 - **After a panic** a task beside it starts it again 10 s later from `alerts.json`, with the
   same outputs, and adds the restart to Zeal's count of its tasks' restarts (`Zeal::restarts`,
   which the herds, PeerWatch and the Notifier add their restarts to as well), so the next
@@ -213,6 +214,13 @@ zebrad-a: running · tip 3,651,198 · 12 in / 25 out · book 4,839 · no inbound
 Zeal: 58 requests/min · CPU 0.004 cores · RSS 41 MB · webhook 1 pending, 2 dropped, last sent 5m ago
 ```
 
+A network measured for perf has a line comparing each node with its baseline
+([PERF.md](PERF.md#figures)):
+
+```text
+Mainnet perf: zebrad-a vs zakura-b: 240 ms sooner on average (95 % interval 211–270 ms, 1,104 blocks), getblock 1.31× faster
+```
+
 A node's line leaves out what is not known. The CPU average and the bytes written come from
 its newest row less the one a day before; the restarts are its automatic restarts since the
 digest before. The digest goes only to the webhook.
@@ -246,7 +254,7 @@ Times are Unix seconds; a value not known is `null`.
 | `zeal` | `version`, `mode` (`desktop` or `headless`), `name`, `started_at`; its own row's `cpu_cores` and `written_bps` over the last minute and `rss`; `requests_per_min`, its requests to all its nodes; `webhook`: `pending`, `oldest_pending_at`, `last_ok_at`, `dropped` and `url_hash` (`null` without a webhook) |
 | `updated_at` | When it was built |
 | `volumes` | Each volume with a node's data folder: `mount`, `free` and `total` bytes |
-| `networks` | Each network with a node: its `top` block (the herd's, or without a herd the highest fresh tip), `herd` (the herd's state: `agreed`, `split`, `off`, …), `chain_stalled` (CHAIN STALLED is open), `splits` (the herd's, each with its sides `a` and `b`, `last_common`, `first_divergent` with its `height` and both hashes, `past_rollback`, and `since`, when CHAIN SPLIT was raised for it, `null` before), and `unreachable` (UNREACHABLE is open for its nodes) |
+| `networks` | Each network with a node: its `top` block (the herd's, or without a herd the highest fresh tip), `herd` (the herd's state: `agreed`, `split`, `off`, …), `chain_stalled` (CHAIN STALLED is open), `splits` (the herd's, each with its sides `a` and `b`, `last_common`, `first_divergent` with its `height` and both hashes, `past_rollback`, and `since`, when CHAIN SPLIT was raised for it, `null` before), `unreachable` (UNREACHABLE is open for its nodes), and `perf`, its perf figures over the 24 h up to its newest record (`null` before its first; [PERF.md](PERF.md#figures)) |
 | `nodes` | Each node, below |
 | `alerts` | The newest 50 alerts, oldest first, without their `detail` |
 
@@ -265,7 +273,8 @@ the `version` its RPC reports, its `network`, and:
 | `now` | `cpu_cores`, `read_bps`, `write_bps`, `net_in_bps` and `net_out_bps` over the last minute, `rss`, and `blocks_per_min` over the last 10 |
 | `lifetime`, `data_bytes` | Its lifetime counters (`cpu_secs`, `read`, `written`, `net_in`, `net_out`, `up_secs`), its current run's `peak_rss`, and its state folder's size |
 | `sync` | Its sync record: `first_started_at`, `start_height`, `synced_at`, and the sync's `wall_secs`, `run_secs`, `cpu_secs` and bytes `written`. `null` for a node that synced before Zeal saw it |
-| `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: the same over its ready time in the last 24 h (`ready_window`, summed over consecutive minutes it was ready, so a restart and its catch-up stay out), once that spans 100; `null` until Zeal records ready time; `data_per_block` |
+| `efficiency` | `sync`: CPU-seconds per 1,000 blocks and bytes written and received per block from its first start to its sync, or to now while it syncs, once that spans 1,000 blocks; `tip_24h`: CPU-seconds per 1,000 blocks and bytes written per block over `day`, once it spans 100 blocks; `data_per_block` |
+| `day` | Its ready time in the last 24 h ([RESOURCES.md](RESOURCES.md#the-recorder-thread), "Ready window", summed over pairs of minute rows it was ready at, so a restart and its catch-up stay out): `cpu_pct` (% of a core), `hours`, `rss_peak` (the most memory of those minutes), and the sums `cpu_secs`, `secs`, `written`, `blocks`, `peer_secs` and `net_bytes`; `null` without ready time |
 | `eos` | Its release's end of support: `block_height`, `estimated_time` |
 | `zeal_requests_per_min` | Zeal's requests to it, over the last 10 minutes |
 | `peer_set` | From a PeerWatch sample the peer-set rules may read: `in`, `out`, `out_top_group`, `joined_24h` and `left_24h` (peers that joined and left in the last day; `null` while a row from a day before is missing, or after its counter fell), and `reachable` (`null` until known) |

@@ -5,9 +5,10 @@
 //! what it sees in the node's [`ProbeTip`], which wakes the Monitor, and sends one [`Sighting`]
 //! per new block to the Alerts task, whose [`ProbeSet`]s decide what is probed and whose
 //! [`tracker`] turns the sightings into one record per block. [`stats`] holds perf.zfnd.org's
-//! statistics over the records.
+//! statistics, which [`summary`] sums the records with.
 
 pub mod stats;
+pub mod summary;
 pub mod tracker;
 
 use std::{
@@ -114,13 +115,14 @@ pub struct PerfLink {
     pub wall: fn() -> u64,
 }
 
-/// The Alerts task's end of [`PerfLink`]: it writes the plans, Mainnet's then Testnet's, and
-/// takes the sightings.
+/// The Alerts task's end of [`PerfLink`]: it writes the plans, Mainnet's then Testnet's, takes
+/// the sightings, and publishes the figures.
 #[derive(Debug)]
 pub struct PerfEnds {
     pub plans: [watch::Sender<PerfPlan>; 2],
     pub sightings: mpsc::Receiver<Sighting>,
     pub dropped: Arc<AtomicU64>,
+    pub state: watch::Sender<Arc<summary::PerfState>>,
 }
 
 /// The plans, both measuring nothing on one 1 s grid from now, and the sightings' queue
@@ -144,6 +146,7 @@ pub fn link() -> (PerfLink, PerfEnds) {
         plans: [mainnet, testnet],
         sightings: received,
         dropped,
+        state: watch::Sender::new(Arc::default()),
     };
     (link, ends)
 }

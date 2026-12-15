@@ -513,12 +513,14 @@ impl SeriesStore {
     }
 
     /// Buffers `row` for each tier it belongs to, the 10 s tier without its peer counts, which
-    /// peer history reads from the coarse tiers. Nothing reaches the disk before
-    /// [`flush`](Self::flush) or [`close`](Self::close).
+    /// peer history reads from the coarse tiers, nor `rd`, which a coarse row has when every row
+    /// of its period has it. Nothing reaches the disk before [`flush`](Self::flush) or
+    /// [`close`](Self::close).
     pub fn append(&mut self, row: &Row) {
         let fine = Row {
             churn: None,
             book: None,
+            rd: false,
             ..*row
         };
         self.buffer(Tier::TenSeconds, &fine);
@@ -528,6 +530,7 @@ impl SeriesStore {
                 Some(open) if tier.bucket(open.t) == tier.bucket(row.t) => {
                     *open = Row {
                         rss_max: open.rss_max.max(row.rss_max),
+                        rd: open.rd && row.rd,
                         ..*row
                     };
                 }
@@ -1209,6 +1212,7 @@ mod tests {
             estimated_height: Some(1_000),
             churn: None,
             book: None,
+            rd: false,
         }
     }
 

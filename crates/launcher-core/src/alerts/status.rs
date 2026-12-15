@@ -7,17 +7,20 @@ use launcher_types::{
     LogCounts, Network, NodeInfo, NodeKind, NodeProgram, Phase, Status, VolumeUsage,
     alerts::Alert,
     herd::{HerdState, HerdView},
-    history::{Row, ZEAL},
+    history::{ReadyWindow, Row, ZEAL},
     status::{
-        BookStatus, Divergent, Efficiency, EosStatus, LifetimeStatus, LogStatus, MAX_ALERTS, Mode,
-        NetworkStatus, NodeStatus, NowStatus, PeerSetStatus, PerBlock, ProgramStatus, SplitStatus,
-        StatusDoc, SyncStatus, VolumeStatus, WebhookStatus, ZealStatus,
+        BookStatus, DayStatus, Divergent, Efficiency, EosStatus, LifetimeStatus, LogStatus,
+        MAX_ALERTS, Mode, NetworkStatus, NodeStatus, NowStatus, PeerSetStatus, PerBlock,
+        ProgramStatus, SplitStatus, StatusDoc, SyncStatus, VolumeStatus, WebhookStatus, ZealStatus,
     },
 };
 use sha2::{Digest, Sha256};
 
 use super::rules::{NodeObs, RuleState, SyncRecord, fresh, sample, unix};
-use crate::recorder::{Latest, Recent};
+use crate::{
+    perf::{summary::PerfState, tracker::index},
+    recorder::{Latest, Recent},
+};
 
 /// What [`build`] reads.
 pub struct Inputs<'a> {
@@ -36,6 +39,8 @@ pub struct Inputs<'a> {
     pub latest: &'a Latest,
     /// The alerts raised, oldest first.
     pub alerts: &'a [Alert],
+    /// Each network's perf figures.
+    pub perf: &'a PerfState,
 }
 
 /// One node: what the rules see of it, and the rest the document shows.
@@ -119,6 +124,7 @@ fn network(i: &Inputs, network: Network) -> NetworkStatus {
         chain_stalled: i.rules.open.contains(&format!("chain_stalled/{network}")),
         splits: splits.collect(),
         unreachable: ours.clone().any(open),
+        perf: i.perf.nets[index(network)].clone(),
     }
 }
 
@@ -132,6 +138,7 @@ fn node(i: &Inputs, n: &NodeIn) -> NodeStatus {
         NodeKind::Zebrad => "sigstore".to_owned(),
         NodeKind::Zakura => "minisign".to_owned(),
     });
+    let day = i.latest.ready.get(id.as_str()).filter(|w| w.secs > 0);
     let peers = sample(obs, i.now).map(|s| {
         // Joined and left, each direction's lifetime counter's rise over the last day.
         let day = recent.and_then(|r| r.now.churn.zip(r.day?.churn));
@@ -181,7 +188,7 @@ fn node(i: &Inputs, n: &NodeIn) -> NodeStatus {
         lifetime: recent.map(|r| lifetime(&r.now, n.peak_rss)),
         data_bytes: recent.and_then(|r| r.now.data),
         sync: record.map(sync),
-        efficiency: recent.map(|r| efficiency(r, record)),
+        efficiency: recent.map(|r| efficiency(r, record, day)),
         eos: stats.and_then(|s| s.eos.as_ref()).map(|e| EosStatus {
             block_height: e.block_height,
             estimated_time: unix(e.estimated_time),
@@ -199,6 +206,11 @@ fn node(i: &Inputs, n: &NodeIn) -> NodeStatus {
                 new,
                 failed,
             }),
+        day: day.map(|w| DayStatus {
+            cpu_pct: 100.0 * w.cpu_secs / float(w.secs),
+            hours: float(w.secs) / 3_600.0,
+            window: *w,
+        }),
     }
 }
 
@@ -253,10 +265,10 @@ fn sync(r: &SyncRecord) -> SyncStatus {
     }
 }
 
-/// The sync's costs per block, from its first start to its sync or, while it syncs, to now.
-/// At the tip they come only from the ready window (DESIGN-PERF §4), which the Recorder does
-/// not keep yet: the newest row less the day-old one can hold a restart and its catch-up.
-fn efficiency(r: &Recent, record: Option<&SyncRecord>) -> Efficiency {
+/// The sync's costs per block, from its first start to its sync or, while it syncs, to now, and
+/// at the tip over the ready window `day`, once it spans 100 blocks: never the newest row less
+/// the day-old one, which can hold a restart and its catch-up.
+fn efficiency(r: &Recent, record: Option<&SyncRecord>, day: Option<&ReadyWindow>) -> Efficiency {
     let sync = record.and_then(|s| {
         // Synced without counters taken then: no end, as in its sync block.
         let end = match s.synced_at {
@@ -266,9 +278,14 @@ fn efficiency(r: &Recent, record: Option<&SyncRecord>) -> Efficiency {
         per_block(&s.at_start?, &end, 1_000)
     });
     let data = r.now.data.zip(r.now.height);
+    let tip = day.filter(|w| w.blocks >= 100).map(|w| PerBlock {
+        cpu_secs_per_kblock: 1_000.0 * w.cpu_secs / float(w.blocks),
+        written_per_block: w.written / w.blocks,
+        net_in_per_block: None,
+    });
     Efficiency {
         sync,
-        tip_24h: None,
+        tip_24h: tip,
         data_per_block: data.and_then(|(data, height)| data.checked_div(u64::from(height))),
     }
 }
@@ -409,6 +426,7 @@ mod tests {
         rules: RuleState,
         latest: Latest,
         alerts: Vec<Alert>,
+        perf: PerfState,
     }
 
     impl World {
@@ -558,6 +576,38 @@ mod tests {
                     day: None,
                 },
             );
+            // A day of ready time: 1,152 blocks, 0.041 cores.
+            let window = ReadyWindow {
+                cpu_secs: 3_542.4,
+                secs: 86_400,
+                rss_peak: 3_400_000_000,
+                written: 12_000_000_000,
+                blocks: 1_152,
+                peer_secs: 38 * 86_400,
+                net_bytes: 9_000_000_000,
+            };
+            latest.ready.insert("zebrad-a".into(), window);
+            // DESIGN-PERF §7's example, with this world's nodes.
+            let perf = serde_json::json!({"measuring": true, "tick_ms": 1000,
+                "baseline": "zebrad-a", "seq": 48211, "blocks": 1152, "common_n": 1098,
+                "window": [1765108800_u64, 1765195210_u64], "busy_cores_median": 1.4, "stale": 1,
+                "split": 0, "dropped": 0, "min_n": 100,
+                "nodes": {"zebrad-a": {"seen": 1150, "untimed": 2, "missing": 0,
+                    "peers_median": 8.0, "lag": {"n": 1104, "mean_ms": 70.0,
+                    "shares": [0.93, 0.07, 0.0, 0.0]},
+                    "getblock_ms": {"n": 1150, "mean": 2.1, "median": 1.6, "mode": 1.4,
+                        "p95": 4.8, "p99": 8.0},
+                    "getblock_fail": {"errors": 0, "timeouts": 0, "skipped": 0},
+                    "probes": {"ok": 86390, "errors": 0, "timeouts": 0, "mean_rtt_ms": 0.31}}},
+                "comparisons": {"zakura-b": {"lag_diff_ms": {"n": 1104, "mean": 240.0,
+                    "lo": 211.0, "hi": 269.0}, "getblock": {"ratio": 1.31, "n": 1150,
+                    "saving_ms": 0.5, "saving_n": 1150}}}});
+            let perf = PerfState {
+                nets: [
+                    Some(serde_json::from_value(perf).expect("the design's example")),
+                    None,
+                ],
+            };
             let alert = |n: u64| Alert {
                 at: T - 100 + n,
                 kind: AlertKind::GaveUp,
@@ -584,6 +634,7 @@ mod tests {
                 rules: state,
                 latest,
                 alerts: (0..60).map(alert).collect(),
+                perf,
             }
         }
 
@@ -624,6 +675,7 @@ mod tests {
                 rules: &self.rules,
                 latest: &self.latest,
                 alerts: &self.alerts,
+                perf: &self.perf,
             }
         }
     }
@@ -648,8 +700,8 @@ mod tests {
     }
 
     /// The field names of work/DESIGN-M3-M6.md §4.5, with DESIGN-PEERS §4.5's `peer_set` and
-    /// `book` and runziggurat §3.2's `out_top_group` and `reachable`; `tip_24h` is `null`
-    /// until the ready window lands.
+    /// `book`, runziggurat §3.2's `out_top_group` and `reachable`, and DESIGN-PERF §7's `perf`
+    /// and `day`.
     const SHAPE: &[&str] = &[
         "alerts",
         "alerts[].at",
@@ -661,6 +713,57 @@ mod tests {
         "networks[].chain_stalled",
         "networks[].herd",
         "networks[].network",
+        "networks[].perf",
+        "networks[].perf.baseline",
+        "networks[].perf.blocks",
+        "networks[].perf.busy_cores_median",
+        "networks[].perf.common_n",
+        "networks[].perf.comparisons",
+        "networks[].perf.comparisons.zakura-b",
+        "networks[].perf.comparisons.zakura-b.getblock",
+        "networks[].perf.comparisons.zakura-b.getblock.n",
+        "networks[].perf.comparisons.zakura-b.getblock.ratio",
+        "networks[].perf.comparisons.zakura-b.getblock.saving_ms",
+        "networks[].perf.comparisons.zakura-b.getblock.saving_n",
+        "networks[].perf.comparisons.zakura-b.lag_diff_ms",
+        "networks[].perf.comparisons.zakura-b.lag_diff_ms.hi",
+        "networks[].perf.comparisons.zakura-b.lag_diff_ms.lo",
+        "networks[].perf.comparisons.zakura-b.lag_diff_ms.mean",
+        "networks[].perf.comparisons.zakura-b.lag_diff_ms.n",
+        "networks[].perf.dropped",
+        "networks[].perf.measuring",
+        "networks[].perf.min_n",
+        "networks[].perf.nodes",
+        "networks[].perf.nodes.zebrad-a",
+        "networks[].perf.nodes.zebrad-a.getblock_fail",
+        "networks[].perf.nodes.zebrad-a.getblock_fail.errors",
+        "networks[].perf.nodes.zebrad-a.getblock_fail.skipped",
+        "networks[].perf.nodes.zebrad-a.getblock_fail.timeouts",
+        "networks[].perf.nodes.zebrad-a.getblock_ms",
+        "networks[].perf.nodes.zebrad-a.getblock_ms.mean",
+        "networks[].perf.nodes.zebrad-a.getblock_ms.median",
+        "networks[].perf.nodes.zebrad-a.getblock_ms.mode",
+        "networks[].perf.nodes.zebrad-a.getblock_ms.n",
+        "networks[].perf.nodes.zebrad-a.getblock_ms.p95",
+        "networks[].perf.nodes.zebrad-a.getblock_ms.p99",
+        "networks[].perf.nodes.zebrad-a.lag",
+        "networks[].perf.nodes.zebrad-a.lag.mean_ms",
+        "networks[].perf.nodes.zebrad-a.lag.n",
+        "networks[].perf.nodes.zebrad-a.lag.shares",
+        "networks[].perf.nodes.zebrad-a.missing",
+        "networks[].perf.nodes.zebrad-a.peers_median",
+        "networks[].perf.nodes.zebrad-a.probes",
+        "networks[].perf.nodes.zebrad-a.probes.errors",
+        "networks[].perf.nodes.zebrad-a.probes.mean_rtt_ms",
+        "networks[].perf.nodes.zebrad-a.probes.ok",
+        "networks[].perf.nodes.zebrad-a.probes.timeouts",
+        "networks[].perf.nodes.zebrad-a.seen",
+        "networks[].perf.nodes.zebrad-a.untimed",
+        "networks[].perf.seq",
+        "networks[].perf.split",
+        "networks[].perf.stale",
+        "networks[].perf.tick_ms",
+        "networks[].perf.window",
         "networks[].splits",
         "networks[].splits[].a",
         "networks[].splits[].b",
@@ -686,6 +789,16 @@ mod tests {
         "nodes[].book.pending",
         "nodes[].book.stale",
         "nodes[].data_bytes",
+        "nodes[].day",
+        "nodes[].day.blocks",
+        "nodes[].day.cpu_pct",
+        "nodes[].day.cpu_secs",
+        "nodes[].day.hours",
+        "nodes[].day.net_bytes",
+        "nodes[].day.peer_secs",
+        "nodes[].day.rss_peak",
+        "nodes[].day.secs",
+        "nodes[].day.written",
         "nodes[].efficiency",
         "nodes[].efficiency.data_per_block",
         "nodes[].efficiency.sync",
@@ -693,6 +806,9 @@ mod tests {
         "nodes[].efficiency.sync.net_in_per_block",
         "nodes[].efficiency.sync.written_per_block",
         "nodes[].efficiency.tip_24h",
+        "nodes[].efficiency.tip_24h.cpu_secs_per_kblock",
+        "nodes[].efficiency.tip_24h.net_in_per_block",
+        "nodes[].efficiency.tip_24h.written_per_block",
         "nodes[].eos",
         "nodes[].eos.block_height",
         "nodes[].eos.estimated_time",
@@ -848,7 +964,18 @@ mod tests {
         assert_eq!(zebrad["efficiency"]["sync"]["written_per_block"], written);
         // At the tip, costs come from the ready window alone, never from the newest row less
         // the day-old one, which here would span a ready node synced long before it.
-        assert_eq!(zebrad["efficiency"]["tip_24h"], Value::Null);
+        let tip = &zebrad["efficiency"]["tip_24h"];
+        assert_eq!(tip["cpu_secs_per_kblock"], 3_075.0);
+        assert_eq!(tip["written_per_block"], 12_000_000_000_u64 / 1_152);
+        assert_eq!(zebrad["day"]["cpu_pct"], 4.1);
+        assert_eq!(zebrad["day"]["hours"], 24.0);
+        assert_eq!(zebrad["day"]["rss_peak"], 3_400_000_000_u64);
+        assert_eq!(zakura["day"], Value::Null);
+        // The figures as the Alerts task summed them; no Testnet node, so no Testnet block.
+        assert_eq!(
+            mainnet_perf(&json)["comparisons"]["zakura-b"]["getblock"]["saving_ms"],
+            0.5
+        );
         assert_eq!(
             zebrad["efficiency"]["data_per_block"],
             268_000_000_000 / 3_651_198_u64
@@ -858,6 +985,10 @@ mod tests {
         let alerts = json["alerts"].as_array().expect("alerts are a list");
         assert_eq!(alerts.len(), MAX_ALERTS);
         assert_eq!(alerts[0]["at"], T - 100 + 10);
+    }
+
+    fn mainnet_perf(json: &Value) -> &Value {
+        &json["networks"][0]["perf"]
     }
 
     #[test]

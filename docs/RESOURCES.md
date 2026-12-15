@@ -763,9 +763,9 @@ rows.
 
 | Tier | File (UTC dates) | Rows | Kept |
 | --- | --- | --- | --- |
-| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured), without `pc` and `ab` | 2 days |
-| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute, with `pc` and `ab`; `mx` is the most memory of the minute's rows | 31 days |
-| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` likewise | 2 years |
+| 10 s | `10s-YYYY-MM-DD.jsonl` | every row, about 135 to 160 B (measured), without `pc`, `ab` and `rd` | 2 days |
+| 1 min | `1m-YYYY-MM.jsonl` | the last row of each minute, with `pc` and `ab`; `mx` is the most memory of the minute's rows, and `rd` is set when every row of the minute had it | 31 days |
+| 10 min | `10m-YYYY.jsonl` | the last row of each 10 minutes, `mx` and `rd` likewise | 2 years |
 
 - **Rows.** One JSON line each. A field with no value (Zeal's and the computer's rows have
   no height, peers, network or data size) is left out rather than written as `null`, and
@@ -779,6 +779,11 @@ rows.
   about 50 to 60 B a row: about 79 KB a day of minute rows and 8 KB of 10-minute rows per
   node, some 5 to 6 % more than the 1.4 to 1.65 MB of its 10,224 rows a day (estimate, not
   measured).
+- **Ready.** A node's row in memory has `rd` when its run is live and the node is ready:
+  `/ready` answers 200, or without a health port its tip is at its estimate. A coarse row keeps
+  it only when every row of its minute or 10 minutes had it, so it means the node was ready at
+  every 10 s row since its tier's row before; it is written only when set (about 15 KB a day
+  per series), and rows stored without it read as not ready.
 - **Writes.** `SeriesStore::append` only buffers. `flush` appends each file's rows in one
   write, opening and closing the file, so no handle stays open on a node's folder.
   `close` also writes the coarse rows of the minute and the 10 minutes still open, and
@@ -870,12 +875,20 @@ publishes `watch<Arc<Latest>>`. A slow disk delays only that thread.
      the tier files past their retention or
      over the cap are pruned every 10 minutes.
   5. It publishes `Latest`: each series' row with its rows from 1 minute, 10 minutes and a
-     day before (`Recent`), and `failing_since`, the start of the oldest streak of failed
-     writes, for an alert. The rows from before are picked by their times, and only among
+     day before (`Recent`), each node's ready window (`ready`, below), and `failing_since`,
+     the start of the oldest streak of failed writes, for an alert. The rows from before are picked by their times, and only among
      those taken since the clock last stepped back: after a step back the older rows'
      times no longer tell their age, so each is empty until the rows since reach that far.
      A step forward looks like a gap (Zeal closed, the computer asleep), and a rate across
      it counts the jump.
+- **Ready window.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the thread
+  reads each node's 1-minute rows of the last day, those not written yet included (about
+  250 KB), and keeps `history::ready_window` over them: the sums, over each pair of rows at most
+  2 minutes apart that both have `rd`, of the CPU-seconds, seconds, bytes written, blocks (the
+  heights it rose), peers times seconds and network bytes, with the highest `mx`. A counter
+  that fell adds nothing. The status document's `day` and `efficiency.tip_24h` come from it
+  ([ALERTS.md](ALERTS.md#status-document)), so a restart and its catch-up stay out of the
+  figures at the tip.
 - **Chain state sizes.** Every 60 ticks (`SIZE_TICKS`, 10 minutes), the first included, the
   thread starts a walk of each node's state folder, each on a thread of its own
   (`zeal-sizer`), and goes on ticking. A folder that hangs, on

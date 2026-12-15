@@ -713,6 +713,129 @@ fn peer_counts_count_on_across_runs_and_ride_only_the_coarse_tiers() {
     assert_eq!(node_row(&recorder).now.churn, Some([8, 4, 1, 3]));
 }
 
+/// A node ready at every sample of a minute has `rd` on that minute's row, and the 10 s rows
+/// never store it. Every 10 minutes, the first tick included, `Latest` gets the node's ready
+/// window over the 1-minute rows, written or not: the pairs of rows that both have `rd`, with
+/// the peak of their `mx`.
+#[test]
+fn minute_rows_say_whether_the_node_was_ready_and_latest_has_its_ready_window() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::under(dir.path());
+    let node = FakeNode::new(&paths);
+    let (mut recorder, _tx, _zeal) = recorder(dir.path(), &node, 1);
+    node.probe.send_replace(Some(probe(1, T0)));
+    let mut rows = Vec::new();
+    for k in 1..=SIZE_TICKS + 1 {
+        let t = T0 + 10 * k;
+        // Not ready at one sample of the minute from T0 + 180, which also has the highest
+        // memory; the next highest is in a ready minute.
+        let memory = match k {
+            20 => 9 * GIB,
+            40 => 5 * GIB,
+            _ => GIB,
+        };
+        let cpu = 2.0 * f64::from(u32::try_from(k).expect("a few ticks"));
+        node.sample(sample(1, T0, t - 5, cpu, k, memory));
+        let height = 3_000_000 + k;
+        node.stats.send_replace(Some(NodeStats {
+            ready: Some(k != 20),
+            ..stats(height, 8)
+        }));
+        let row = tick(&mut recorder, &mut rows);
+        assert_eq!(row.rd, k != 20, "the 10 s row of tick {k}");
+        if k == 1 {
+            let window = recorder.latest().borrow().ready.get(NODE).copied();
+            assert_eq!(window.map(|w| w.secs), Some(0), "the first tick's window");
+        }
+    }
+    let window = *recorder
+        .latest()
+        .borrow()
+        .ready
+        .get(NODE)
+        .expect("taken at tick 61");
+    // Ready pairs of minute rows (last rows at +50, +110, …, +590, and the open one at
+    // +610): +50 to +170, then +290 to +590, then +590 to +610.
+    assert_eq!(window.secs, 2 * 60 + 5 * 60 + 20);
+    assert_eq!(window.rss_peak, 5 * GIB);
+    assert_eq!(window.blocks, 6 * (2 + 5) + 2);
+    assert_eq!(window.peer_secs, 8 * window.secs);
+    assert_eq!(window.cpu_secs, 2.0 * f64::from(6 * (2 + 5) + 2));
+    let stored = |tier| -> Vec<Row> {
+        let files = store::tier_files(&node.files.dir, tier).expect("the history lists");
+        let read = files
+            .iter()
+            .map(|f| store::read_rows(f).expect("the rows read"));
+        read.flatten().collect()
+    };
+    assert!(stored(Tier::TenSeconds).iter().all(|row| !row.rd));
+    let minutes: Vec<(u64, bool)> = stored(Tier::Minute)
+        .iter()
+        .map(|r| (r.t - T0, r.rd))
+        .collect();
+    let ready: Vec<(u64, bool)> = (0..10).map(|m| (60 * m + 50, m != 3)).collect();
+    assert_eq!(minutes, ready);
+}
+
+/// Rows stored before `rd` read as not ready, and give no ready time; a row with it reads back.
+#[test]
+fn rows_stored_without_rd_still_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join(Tier::Minute.file_name(T0));
+    let old = |t: u64| {
+        format!(
+            "{{\"t\":{t},\"up\":true,\"c\":1.5,\"m\":9,\"mx\":9,\"r\":0,\"w\":0,\"us\":60,\"rq\":0}}\n"
+        )
+    };
+    let new = serde_json::to_string(&Row {
+        rd: true,
+        ..live_row(T0 + 120, 3.0)
+    })
+    .expect("a row serializes");
+    fs::write(&file, format!("{}{}{new}\n", old(T0), old(T0 + 60))).expect("the old rows");
+    let rows = store::read_rows(&file).expect("the rows read");
+    assert_eq!(
+        rows.iter().map(|r| r.rd).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    assert_eq!(rows[0].cpu_secs, 1.5);
+    assert_eq!(
+        history::ready_window(&rows, 86_400),
+        history::ReadyWindow::default()
+    );
+}
+
+/// The ready window sums only the pairs whose rows both have `rd`, at most 2 minutes apart and
+/// inside its span, and takes their highest `mx`; a counter that fell adds nothing.
+#[test]
+fn the_ready_window_skips_pairs_without_rd_and_takes_the_peak_from_mx() {
+    let row = |t: u64, rd: bool, mx: u64, cpu: f64, height: u32| Row {
+        rd,
+        rss_max: mx,
+        height: Some(height),
+        written: t,
+        ..live_row(t, cpu)
+    };
+    let rows = [
+        row(T0 - 600, true, 99 * GIB, 0.0, 10),
+        row(T0, true, 2 * GIB, 10.0, 20),
+        row(T0 + 60, true, 3 * GIB, 16.0, 26),
+        row(T0 + 120, false, 50 * GIB, 22.0, 32),
+        row(T0 + 180, true, 4 * GIB, 28.0, 38),
+        row(T0 + 400, true, 70 * GIB, 30.0, 40),
+        row(T0 + 460, true, GIB, 29.0, 39),
+    ];
+    let window = history::ready_window(&rows, 1_000);
+    // T0 to T0 + 60, and T0 + 400 to T0 + 460, where the CPU and the height fell.
+    assert_eq!(
+        (window.secs, window.cpu_secs, window.blocks, window.written),
+        (120, 6.0, 6, 120)
+    );
+    assert_eq!(window.rss_peak, 70 * GIB);
+    // A span that starts after T0: only the last pair.
+    assert_eq!(history::ready_window(&rows, 100).secs, 60);
+}
+
 /// A version is the node's answer to `getinfo`, which nothing bounds: one too long to be a
 /// version stays out of `runs.jsonl`, which keeps a line per run for 2 years and is read
 /// whole at every start.

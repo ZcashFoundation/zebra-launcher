@@ -4,12 +4,16 @@
 //! is `null`. It holds counts only: never a peer's address or user agent, an address book, or the
 //! webhook's URL.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Network, NodeId, NodeKind, NodeProgram, RpcProblemKind,
     alerts::Alert,
     herd::{BlockRef, HerdState},
+    history::ReadyWindow,
+    perf::{Distribution, MeanDiff, Paired},
 };
 
 /// The most alerts the document carries: the newest.
@@ -79,6 +83,80 @@ pub struct NetworkStatus {
     pub splits: Vec<SplitStatus>,
     /// UNREACHABLE is open.
     pub unreachable: bool,
+    /// Its perf figures; `None` while it has no perf record.
+    pub perf: Option<PerfStatus>,
+}
+
+/// A network's perf figures (docs/PERF.md, "Figures") over the 24 h up to its newest record,
+/// each node's from the records of its current build only. Stale and split records are counted
+/// and left out of the rest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerfStatus {
+    /// It is measured now.
+    pub measuring: bool,
+    pub tick_ms: u32,
+    /// The node the others are compared with.
+    pub baseline: Option<NodeId>,
+    /// The records kept since Zeal started: a new one changes it.
+    pub seq: u64,
+    /// Records in the window, and those every node shown has a `getblock` time for.
+    pub blocks: usize,
+    pub common_n: usize,
+    pub window: [u64; 2],
+    pub busy_cores_median: Option<f64>,
+    pub stale: usize,
+    pub split: usize,
+    /// Sightings lost to a full queue since Zeal started, on every network.
+    pub dropped: u64,
+    /// The blocks a lag difference needs to be shown.
+    pub min_n: usize,
+    pub nodes: BTreeMap<NodeId, PerfNode>,
+    /// Each other node against the baseline.
+    pub comparisons: BTreeMap<NodeId, PerfComparison>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerfNode {
+    pub seen: usize,
+    pub untimed: usize,
+    pub missing: usize,
+    pub peers_median: Option<f64>,
+    pub lag: LagStatus,
+    /// Over the blocks every node shown has a time for.
+    pub getblock_ms: Distribution,
+    pub getblock_fail: Fails,
+    /// Its probes over the last 24 h, or since Zeal started.
+    pub probes: Probes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LagStatus {
+    pub n: usize,
+    pub mean_ms: Option<f64>,
+    /// The shares at 0, 1, 2, and 3 or more ticks.
+    pub shares: Option<[f64; 4]>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fails {
+    pub errors: usize,
+    pub timeouts: usize,
+    pub skipped: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Probes {
+    pub ok: u64,
+    pub errors: u64,
+    pub timeouts: u64,
+    pub mean_rtt_ms: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerfComparison {
+    /// The comparator's lag less the baseline's, over the blocks both have one for.
+    pub lag_diff_ms: Option<MeanDiff>,
+    pub getblock: Paired,
 }
 
 /// A chain split ([`crate::herd::Split`]).
@@ -140,6 +218,17 @@ pub struct NodeStatus {
     pub peer_set: Option<PeerSetStatus>,
     /// Its address book's gauges.
     pub book: Option<BookStatus>,
+    /// Its ready time in the last 24 h; `None` without one.
+    pub day: Option<DayStatus>,
+}
+
+/// A node's ready window over the last 24 h, with its CPU as % of a core and its hours.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DayStatus {
+    pub cpu_pct: f64,
+    pub hours: f64,
+    #[serde(flatten)]
+    pub window: ReadyWindow,
 }
 
 /// A node's program, as [`NodeProgram`] writes it.
@@ -199,7 +288,7 @@ pub struct SyncStatus {
 
 /// Costs per block: over the sync, from the first start to the sync or, while it syncs, to now,
 /// once it spans 1,000 blocks; and at the tip over the node's ready time in the last 24 h (the
-/// ready window), once it spans 100: `None` until the Recorder keeps that window.
+/// ready window, [`NodeStatus::day`]), once it spans 100.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Efficiency {
     pub sync: Option<PerBlock>,

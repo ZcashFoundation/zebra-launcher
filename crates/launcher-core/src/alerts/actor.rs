@@ -5,7 +5,9 @@
 //! actor from `alerts.json` and adds to Zeal's restart counter, which raises ZEAL ERROR.
 //!
 //! With perf's ends (docs/PERF.md) each tick also steps each network's probe set, publishes
-//! its plan, and gives the sightings to the [`PerfTracker`], whose records go to the Recorder.
+//! its plan, and gives the sightings to the [`PerfTracker`], whose records go to the Recorder
+//! and to the last 7 days it keeps, loaded from the Recorder when it starts. When a record
+//! finalizes, it sums them into the network's figures and publishes them ([`PerfState`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,8 +23,8 @@ use std::{
 };
 
 use launcher_types::{
-    BuildId, LogCounts, MAX_NODES, MachineResources, Network, NodeId, NodeInfo, Phase, ReleaseInfo,
-    Status,
+    BuildId, LogCounts, MAX_NODES, MachineResources, Network, NodeId, NodeInfo, NodeKind, Phase,
+    ReleaseInfo, Settings, Status,
     alerts::Alert,
     herd::HerdView,
     status::{MAX_ALERTS, Mode, StatusDoc, WebhookStatus},
@@ -43,7 +45,9 @@ use crate::{
     peers::{PeerWatchHandle, Samples},
     perf::{
         PerfEnds, ProbeSet,
+        summary::{Health, KEEP_MS, PerfState, Store, View},
         tracker::{Member, Now, PerfTracker, Timing, index},
+        wall_ms,
     },
     recorder::{Latest, MACHINE, RecorderHandle},
     registry::{NodeHandle, RegistryHandle},
@@ -57,6 +61,9 @@ pub const RULES_EVERY: u64 = 3;
 const QUEUE: usize = 256;
 /// Zeal's version, which the status document names.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// How often each node's probe counts are taken for its probe health.
+const HEALTH_EVERY: Duration = Duration::from_secs(600);
+const NETWORKS: [Network; 2] = [Network::Mainnet, Network::Testnet];
 
 /// What the task measures perf with: the ends of [`crate::perf::link`], and the Recorder, which
 /// stores the records.
@@ -84,8 +91,6 @@ pub struct AlertsConfig {
     pub thresholds: Thresholds,
     /// The restarts of Zeal's tasks after a panic, which the rules read and this task adds to.
     pub restarts: Arc<AtomicU64>,
-    /// Perf measures the networks with 2 synced nodes or more: on by default.
-    pub perf: bool,
 }
 
 impl AlertsConfig {
@@ -99,7 +104,6 @@ impl AlertsConfig {
             every,
             thresholds,
             restarts,
-            perf: true,
         }
     }
 }
@@ -118,11 +122,13 @@ pub struct Sources {
     /// The releases Zeal lists or keeps (Linux only).
     pub releases: watch::Receiver<Arc<Vec<ReleaseInfo>>>,
     pub notifier: watch::Receiver<NotifierHealth>,
+    /// Whether perf measures, and the baselines.
+    pub settings: watch::Receiver<Settings>,
 }
 
 impl Sources {
     /// The registry's nodes, `herd`'s views, `recorder`'s rows, `machine` and PeerWatch's
-    /// samples, with no release and no webhook.
+    /// samples, with no release, no webhook and the default settings.
     pub fn of(
         registry: &RegistryHandle,
         herd: &HerdHandle,
@@ -139,6 +145,7 @@ impl Sources {
             peers: peers.samples.clone(),
             releases: watch::channel(Arc::default()).1,
             notifier: watch::channel(NotifierHealth::default()).1,
+            settings: watch::channel(Settings::default()).1,
         }
     }
 }
@@ -185,6 +192,7 @@ pub fn spawn(
         rules: &RuleState::default(),
         latest: &Latest::default(),
         alerts: &[],
+        perf: &PerfState::default(),
     });
     let (status, doc) = watch::channel(Arc::new(empty));
     let (alerts, raised) = mpsc::channel(QUEUE);
@@ -230,12 +238,17 @@ async fn supervise(
             recent: saved.recent,
             ticks: 0,
             stepped: Instant::now(),
-            tracker: perf
-                .as_ref()
-                .map(|(ends, _)| PerfTracker::new(Timing::of(ends.plans[0].borrow().tick))),
+            tracker: perf.as_ref().map(|(ends, _)| {
+                let (tick, th) = (ends.plans[0].borrow().tick, &config.thresholds);
+                PerfTracker::new(Timing::of(tick, th.perf_warmup, th.perf_close))
+            }),
             perf: perf.as_mut(),
             probe: Default::default(),
             miners: BTreeMap::new(),
+            store: Default::default(),
+            dirty: [false; 2],
+            health: Health::default(),
+            figures: Arc::default(),
         };
         if caught(actor.run()).await.is_some() {
             return;
@@ -279,10 +292,27 @@ struct Actor<'a> {
     tracker: Option<PerfTracker>,
     /// Whether a Testnet node's run mines, by its config, with the run.
     miners: BTreeMap<NodeId, (u64, bool)>,
+    /// Each network's perf records of the last 7 days, and whether its figures are behind them.
+    store: [Store; 2],
+    dirty: [bool; 2],
+    health: Health,
+    figures: Arc<PerfState>,
 }
 
 impl Actor<'_> {
     async fn run(mut self) {
+        if let Some((_, recorder)) = self.perf.as_deref() {
+            let since = wall_ms().saturating_sub(KEEP_MS);
+            for network in NETWORKS {
+                let stored = recorder.perf_blocks(network, since).await;
+                let store = &mut self.store[index(network)];
+                stored
+                    .unwrap_or_default()
+                    .iter()
+                    .for_each(|b| store.push(b));
+            }
+            self.dirty = [true; 2];
+        }
         let mut ticks = tokio::time::interval(self.config.every);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -361,6 +391,7 @@ impl Actor<'_> {
             rules: &self.rules.state,
             latest: &latest,
             alerts: &self.recent,
+            perf: &self.figures,
         });
         self.out.status.send_replace(Arc::new(doc));
     }
@@ -382,13 +413,15 @@ impl Actor<'_> {
             return;
         };
         let tick = ends.plans[0].borrow().tick_at(Instant::now());
-        let (mut members, mut outside) = (Vec::new(), Vec::new());
-        for network in [Network::Mainnet, Network::Testnet] {
+        let enabled = self.sources.settings.borrow().perf.enabled;
+        let (mut members, mut outside, mut measuring) = (Vec::new(), Vec::new(), [false; 2]);
+        for network in NETWORKS {
             let probe = &mut self.probe[index(network)];
             let on: Vec<&NodeObs> = obs.nodes.iter().filter(|n| n.network == network).collect();
             probe.step(&on, wall, tick);
             let set: BTreeSet<NodeId> = probe.members().map(|(id, _)| id.clone()).collect();
-            let measure = self.config.perf && set.len() >= 2;
+            let measure = enabled && set.len() >= 2;
+            measuring[index(network)] = measure;
             let running = on.iter().filter(|n| n.phase == Phase::Running);
             let out = running.filter(|n| !set.contains(&n.id));
             outside.extend(out.map(|n| (n.id.clone(), n.run)));
@@ -436,7 +469,25 @@ impl Actor<'_> {
             outside,
         };
         for (network, block) in tracker.tick(&now, arrived) {
+            self.store[index(network)].push(&block);
+            self.dirty[index(network)] = true;
             recorder.perf(network, block);
+        }
+        let every = HEALTH_EVERY.as_millis() / self.config.every.as_millis().max(1);
+        if self
+            .ticks
+            .is_multiple_of(u64::try_from(every).unwrap_or(u64::MAX).max(1))
+        {
+            let counts = nodes
+                .iter()
+                .map(|n| (n.id.clone(), n.probe.borrow().counts));
+            self.health.take(counts.collect());
+        }
+        let tick_ms = u32::try_from(ends.plans[0].borrow().tick.as_millis()).unwrap_or(u32::MAX);
+        let (dropped, state) = (ends.dropped.load(Ordering::Relaxed), ends.state.clone());
+        if let Some(figures) = self.summarize(obs, seen, nodes, (measuring, tick_ms, dropped)) {
+            state.send_replace(Arc::clone(&figures));
+            self.figures = figures;
         }
         // The Testnet members whose run's config was not read yet.
         self.miners
@@ -465,6 +516,64 @@ impl Actor<'_> {
                 .collect::<Vec<_>>()
         });
         self.miners.extend(read.await.unwrap_or_default());
+    }
+
+    /// Each network's figures afresh, where a record finalized since, or its baseline or whether
+    /// it is measured changed; `None` when none did. The baseline is the settings', else the
+    /// network's first zebrad node, and each node's figures restart at the build it runs now.
+    fn summarize(
+        &mut self,
+        obs: &Observation,
+        seen: &[Seen],
+        nodes: &[NodeHandle],
+        (measuring, tick_ms, dropped): ([bool; 2], u32, u64),
+    ) -> Option<Arc<PerfState>> {
+        let settings = self.sources.settings.borrow().perf.clone();
+        let mut figures = None;
+        for network in NETWORKS {
+            let i = index(network);
+            let on = obs
+                .nodes
+                .iter()
+                .zip(seen)
+                .filter(|(n, _)| n.network == network);
+            let builds: Vec<_> = (on.clone())
+                .map(|(n, (_, status, ..))| {
+                    (n.id.clone(), status.build.as_ref().and_then(BuildId::tag))
+                })
+                .collect();
+            let zebrad = on
+                .clone()
+                .find(|(_, (info, ..))| info.kind == NodeKind::Zebrad);
+            let baseline = (settings.baseline.of(network))
+                .filter(|id| builds.iter().any(|(n, _)| n == *id))
+                .or(zebrad.map(|(n, _)| &n.id))
+                .cloned();
+            let now = self.figures.nets[i].as_ref();
+            let moved =
+                now.is_some_and(|f| (&f.baseline, f.measuring) != (&baseline, measuring[i]));
+            if !self.dirty[i] && !moved {
+                continue;
+            }
+            self.store[i].prune(wall_ms());
+            let probes = (builds.iter())
+                .filter_map(|(id, _)| Some((id, nodes.iter().find(|n| n.id == *id)?)))
+                .map(|(id, n)| (id.clone(), self.health.day(id, n.probe.borrow().counts)))
+                .collect();
+            let view = View {
+                nodes: &builds,
+                baseline: baseline.as_ref(),
+                probes: &probes,
+                measuring: measuring[i],
+                tick_ms,
+                dropped,
+                min_n: self.rules.thresholds.perf_min_n,
+            };
+            let state = figures.get_or_insert_with(|| PerfState::clone(&self.figures));
+            state.nets[i] = self.store[i].summary(&view);
+            self.dirty[i] = false;
+        }
+        figures.map(Arc::new)
     }
 
     /// Runs the rules on `obs` and raises their alerts ([`Self::raise`]).
@@ -610,6 +719,7 @@ mod tests {
             peers: watch::channel(Samples::default()).1,
             releases: watch::channel(Arc::default()).1,
             notifier: watch::channel(NotifierHealth::default()).1,
+            settings: watch::channel(Settings::default()).1,
         };
         let (forget, forgets) = channel();
         let (mut doc, _raised) = spawn(config, sources, forgets, None);
@@ -651,6 +761,7 @@ mod tests {
             peers: watch::channel(Samples::default()).1,
             releases: watch::channel(Arc::default()).1,
             notifier: watch::channel(NotifierHealth::default()).1,
+            settings: watch::channel(Settings::default()).1,
         };
         let (raise, raises) = channel();
         let (mut doc, mut raised) = spawn(config, sources, raises, None);
