@@ -53,6 +53,19 @@ pub fn strip_error(
         .or_else(|| rpc_error.map(|problem| ("RPC error", rpc_problem_text(problem))))
 }
 
+/// The line under the strip, its label and its text: why the strip's last Stop failed, else
+/// its last Start or Restart, else [`strip_error`].
+fn error_line(
+    stop: Option<&str>,
+    start: Option<&str>,
+    status: &Status,
+    rpc_error: Option<&RpcProblem>,
+) -> Option<(&'static str, String)> {
+    stop.or(start)
+        .map(|failure| ("Last error", failure.to_owned()))
+        .or_else(|| strip_error(status, rpc_error))
+}
+
 /// Which of Start, Stop and Restart the strip offers: what the status allows (`can`), less what
 /// a command under way rules out. A start or a restart under way (`starting`) may download a
 /// release, then waits for zebrad's RPC, up to 30 s, so it offers Stop whatever the phase; a
@@ -258,13 +271,12 @@ pub fn StatusStrip() -> impl IntoView {
         {move || {
             let node = state.node();
             let id = node.id();
-            stops
-                .with(|stops| stops.outcome(&id).cloned())
-                .or_else(|| starts.with(|starts| starts.outcome(&id).cloned()))
-                .map(|outcome| ("Last error", outcome))
-                .or_else(|| {
-                    node.status.with(|status| {
-                        node.rpc_error.with(|problem| strip_error(status, problem.as_ref()))
+            let stop = stops.with(|stops| stops.outcome(&id).cloned());
+            let start = starts.with(|starts| starts.outcome(&id).cloned());
+            node.status
+                .with(|status| {
+                    node.rpc_error.with(|problem| {
+                        error_line(stop.as_deref(), start.as_deref(), status, problem.as_ref())
                     })
                 })
                 .map(|(label, error)| {
