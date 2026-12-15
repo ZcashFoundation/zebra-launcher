@@ -283,7 +283,17 @@ impl Outputs {
     /// and give it their error.
     fn failed(&self, tier: Tier, err: &RpcError, problem: &mut Option<RpcProblem>) {
         tracing::debug!(%err, ?tier, "polling zebrad failed");
-        let (message, kind) = (err.to_string(), err.kind());
+        self.note_failure(err.to_string(), err.kind(), problem);
+    }
+
+    /// Notes a failure with `message` and `kind`: the first starts the problem, the others
+    /// count on it and give it theirs.
+    fn note_failure(
+        &self,
+        message: String,
+        kind: RpcProblemKind,
+        problem: &mut Option<RpcProblem>,
+    ) {
         match problem {
             Some(problem) => {
                 problem.failures = problem.failures.saturating_add(1);
@@ -535,6 +545,12 @@ impl Run {
             Answer::Info(Err(err)) => out.failed(Tier::Info, &err, problem),
             Answer::Mempool(Err(err)) => out.failed(Tier::Mempool, &err, problem),
         }
+        self.publish(out);
+    }
+
+    /// Publishes the statistics and details, once `getinfo` and `getmempoolinfo` have come
+    /// back.
+    fn publish(&self, out: &Outputs) {
         if !(self.heard[Tier::Info.index()] && self.heard[Tier::Mempool.index()]) {
             return;
         }
