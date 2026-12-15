@@ -243,19 +243,32 @@ impl StatsHistory {
         from: Option<SystemTime>,
         now: SystemTime,
     ) -> Option<f64> {
+        self.rise_per_minute(span, from, now, |sample| sample.height as f64)
+    }
+
+    /// How much `value` rose per minute between the first and last of the window's samples at
+    /// or after `from`. `None` until they span [`MIN_RATE_SPAN`].
+    fn rise_per_minute(
+        &self,
+        span: Option<Duration>,
+        from: Option<SystemTime>,
+        now: SystemTime,
+        value: fn(&Sample) -> f64,
+    ) -> Option<f64> {
         let window = self.window_from(span, from, now);
         let (first, last) = (window.first()?, window.last()?);
         let elapsed = last.at.duration_since(first.at).ok()?;
         if elapsed < MIN_RATE_SPAN {
             return None;
         }
-        let blocks = last.height as f64 - first.height as f64;
-        Some(blocks / (elapsed.as_secs_f64() / 60.0))
+        Some((value(last) - value(first)) / (elapsed.as_secs_f64() / 60.0))
     }
 
-    /// How long the newest sample's remaining blocks take at the rate of
-    /// [`StatsHistory::block_rate_from`]. `Some(ZERO)` at the tip; `None` while the rate is
-    /// unknown or not positive.
+    /// How long the newest sample's remaining blocks take at the rate they shrank over the
+    /// window's samples at or after `from`: the node's pace less the network's growth, since
+    /// zebrad's estimate of the tip rises with the clock (a block per 25 s target spacing on
+    /// Mainnet since NU7). `Some(ZERO)` at the tip; `None` while that rate is unknown, or not
+    /// positive because the node is not catching up.
     pub fn eta_to_tip_from(
         &self,
         span: Option<Duration>,
@@ -266,7 +279,7 @@ impl StatsHistory {
         if newest.at_tip() {
             return Some(Duration::ZERO);
         }
-        let rate = self.block_rate_from(span, from, now)?;
+        let rate = -self.rise_per_minute(span, from, now, |sample| sample.remaining() as f64)?;
         if rate <= 0.0 {
             return None;
         }
@@ -754,6 +767,46 @@ mod tests {
             synced.eta_to_tip_from(None, None, now),
             Some(Duration::ZERO)
         );
+    }
+
+    /// bugs-sweep-4 V2: zebrad estimates the tip from the clock, a block per 25 s target
+    /// spacing on Mainnet since NU7, so the blocks left close at the node's pace less the
+    /// network's 2.4 blocks a minute. The ETA divided them by the node's pace alone: a node
+    /// 1,000 blocks behind that verifies 2 blocks a minute falls further behind, yet read
+    /// "about 8 h left", and at 10 blocks a minute the ETA was 24 % short.
+    #[test]
+    fn the_eta_counts_the_networks_growth() {
+        let history = |blocks_a_minute: u64| {
+            let mut history = StatsHistory::default();
+            for secs in (0..=900).step_by(5) {
+                let (height, estimated) = (
+                    3_000_000 + secs * blocks_a_minute / 60,
+                    3_001_000 + secs / 25,
+                );
+                history.push(&NodeStats {
+                    estimated_height: estimated,
+                    verification_progress: height as f64 / estimated as f64,
+                    ..stats(secs, height)
+                });
+            }
+            history
+        };
+        let now = at(900);
+        let slow = history(2);
+        assert_eq!(
+            slow.eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now),
+            None,
+            "1,006 left and growing"
+        );
+        // The pace shown stays the node's own.
+        let rate = slow.block_rate(Some(HERO_RATE_WINDOW), now).unwrap();
+        assert!((rate - 2.0).abs() < 1e-9, "{rate}");
+        // 150 blocks verified and 36 more estimated: 886 left, closing at 7.6 a minute.
+        let eta = history(10)
+            .eta_to_tip_from(Some(HERO_RATE_WINDOW), None, now)
+            .unwrap();
+        let expected = 886.0 / 7.6 * 60.0;
+        assert!((eta.as_secs_f64() - expected).abs() < 1.0, "{eta:?}");
     }
 
     #[test]

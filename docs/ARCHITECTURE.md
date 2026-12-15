@@ -1064,7 +1064,9 @@ monitor's 10 s tips; a sample of another chain, from a node moved to another net
 starts them again) and the peer lists' inbound and outbound counts by the time each list
 was asked for (up to 4 h of the Dashboard's asks every 60 s; a time reads the counts of the
 newest list at most 120 s before it). It answers, over a window, the block rate, the ETA to
-the tip, the last height change and how long the peer count has been low, and whether the
+the tip (at the rate the blocks left shrink: zebrad's estimate of the tip rises with the clock,
+so a node slower than the network's own blocks is "not catching up", with no ETA), the last
+height change and how long the peer count has been low, and whether the
 lists of the current run cover the last 15 minutes without an inbound peer: lists at most
 120 s apart from one at or before that time up to now, none with an inbound peer (two lists
 far apart, from two visits to the Dashboard, cover nothing between them). `ui/src/metrics_history.rs` holds every
