@@ -39,6 +39,8 @@ pub enum Fault {
     BadChecksum,
     WrongMagic,
     NotReading,
+    /// Closes after its `version`, as a Zebra refusing Zeal's does.
+    Hangup,
 }
 
 /// What the fake says and does.
@@ -104,6 +106,11 @@ async fn serve(stream: TcpStream, script: Script) -> Vec<Sent> {
         version[20] ^= 1;
     }
     let _ = tx.send(version);
+    if script.fault == Fault::Hangup {
+        drop(tx);
+        let _ = writer.await;
+        return log;
+    }
     if script.fault != Fault::NoVerack {
         let _ = tx.send(frame(magic, "verack", &[]));
     }

@@ -98,7 +98,7 @@ failure count and rest. An answer adds only ([SECURITY.md](SECURITY.md#untrusted
 | Reprobes | A reachable node is probed again 6 h after its last handshake, and an open listener connection counts as one. A node stays reachable for 12 h |
 | Order | A due reprobe, then a `getaddr`, then a DNS seed, then the untried or failed entry with the newest claimed time |
 | Untried entries | At most 300 dials an hour to entries that never completed a handshake |
-| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A failed connect, a slow remote or a reset connection is such a failure. A malformed frame, a passed byte budget, a refused or dropped handshake, or a remote that closes a connection rests the IP 24 h at once |
+| Failures | After 3 failed dials in a row (at once, 1 h later, then 6 h later) the IP is dropped and rests 24 h, so no answer adds it again. A failed connect, a slow remote, or a remote that closes or resets a connection after the handshake is such a failure. A malformed frame, a passed byte budget, or a handshake the remote refuses, closes or resets rests the IP 24 h at once: Zebra and Zakura refuse a handshake by closing the connection |
 | `getaddr` | At most 2 an hour, each to the reachable node asked longest ago, and each node at most once a day |
 | Daily budget | 100 MB in and out from 00:00 UTC. Once it is spent, Zeal dials nothing and closes the listener until the next 00:00 UTC |
 

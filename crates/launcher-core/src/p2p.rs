@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::hash::RandomState;
-use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -323,13 +322,14 @@ async fn resolve(seeders: Vec<String>, found: mpsc::Sender<Vec<SocketAddr>>) {
     let _ = found.send(addrs).await;
 }
 
-/// How a close counts against its IP: a refused or dropped handshake (the remote closing it, too),
-/// a frame the codec refused or a byte budget passed rests it a day; a failed connect, a slow
-/// remote or another I/O error is retried.
+/// How a close counts against its IP: a refused or dropped handshake (the remote closing or
+/// resetting it, too), a frame the codec refused or a byte budget passed rests it a day; a failed
+/// connect, a slow remote or one that closes or resets the connection after the handshake is
+/// retried.
 fn fault(close: Close) -> Fault {
     match close {
         Close::Connect | Close::Slow | Close::Idle | Close::Write | Close::Age => Fault::Failed,
-        Close::Codec(CodecError::Io(kind)) if kind != ErrorKind::QuotaExceeded => Fault::Failed,
+        close if close.dropped() => Fault::Failed,
         Close::Handshake | Close::Codec(_) => Fault::Misbehaved,
     }
 }

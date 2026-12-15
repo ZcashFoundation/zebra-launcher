@@ -229,6 +229,8 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
     };
     let cases = [
         (fault(Fault::NoVerack), LISTEN, short, Close::Handshake),
+        // A remote that closes after its `version`, as a Zebra refusing Zeal's does.
+        (fault(Fault::Hangup), PROBE, short, Close::Handshake),
         (
             fault(Fault::HugeAgent),
             LISTEN,
@@ -259,6 +261,11 @@ async fn each_misbehaviour_closes_with_its_own_kind() {
         let (end, ..) = connect(script, mode, limits).await;
         assert_eq!(end.err(), Some(want), "{mode:?}");
     }
+    // After the handshake, a remote that closed or reset the connection dropped it.
+    let reset = CodecError::Io(std::io::ErrorKind::ConnectionReset);
+    assert!(Close::Codec(CodecError::Incomplete).dropped() && Close::Codec(reset).dropped());
+    let kept = [BUDGET, Close::Codec(CodecError::Checksum), Close::Handshake];
+    assert!(kept.iter().all(|close| !close.dropped()));
 
     // A port nobody listens on.
     let gone = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");

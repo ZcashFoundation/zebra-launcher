@@ -76,8 +76,9 @@ impl fmt::Debug for Probe {
 }
 
 /// Why a connection ended: past a limit ([`BUDGET`] for the bytes), a frame the codec refused
-/// (`Incomplete` when the remote closed), or a `version` or `verack` missing or out of place. A
-/// listener connection always ends with one, `Age` when it lasted.
+/// ([`Close::dropped`] when the remote closed or reset it after the handshake), or `Handshake`: a
+/// `version` or `verack` missing or out of place, or the remote closing or resetting it before
+/// both came. A listener connection always ends with one, `Age` when it lasted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Close {
     Connect,
@@ -90,6 +91,15 @@ pub enum Close {
 }
 
 pub const BUDGET: Close = Close::Codec(CodecError::Io(ErrorKind::QuotaExceeded));
+
+impl Close {
+    /// Whether the remote closed or reset the connection, rather than misbehaved or spent the
+    /// budget.
+    pub fn dropped(self) -> bool {
+        use CodecError::{Incomplete, Io};
+        matches!(self, Self::Codec(Incomplete | Io(_))) && self != BUDGET
+    }
+}
 
 /// Connects to `addr` (the only use of its raw address), sends `version` at once, completes the
 /// handshake, then probes or listens. A listener connection sends each block announcement to
@@ -218,12 +228,14 @@ impl Conn<'_> {
         wrote.ok().and_then(Result::ok).ok_or(Close::Write)
     }
 
-    /// Sends `out`, then reads the remote's next message, whole within the handshake limit.
+    /// Sends `out`, then reads the remote's next message, whole within the handshake limit. A
+    /// remote that closes or resets the connection here refuses the handshake, as Zebra does.
     async fn shake(&mut self, out: Out<'_>) -> Result<Message, Close> {
         self.send(out).await?;
         let (limit, network) = (self.params.limits.shake, self.params.network);
         let read = timeout(limit, codec::read(self, network, false)).await;
-        read.map_err(|_| Close::Handshake)?.map_err(Close::Codec)
+        let read = read.map_err(|_| Close::Handshake)?.map_err(Close::Codec);
+        read.map_err(|c| if c.dropped() { Close::Handshake } else { c })
     }
 
     /// The next message: its first byte within the idle limit, the rest within the message limit.
