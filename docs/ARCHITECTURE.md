@@ -854,6 +854,7 @@ Quit / ExitRequested -> prevent_exit -> wait for an update install that is repla
   max(grace + 10 s, 70 s) -> the history recorder's flush, capped at 10 s -> exit
 Show / second launch (single-instance) / macOS dock -> show + focus the window
 second launch / macOS dock while quitting -> exit::restart: Zeal starts again after the exit
+second launch / macOS dock with no app state (startup running or failed) -> window left as is
 ```
 
 - The tray is built in `setup` (`src-tauri/src/tray.rs`) and follows the registry's
@@ -894,7 +895,10 @@ second launch / macOS dock while quitting -> exit::restart: Zeal starts again af
   created, that directory) and the log directory, except for a paths error, which comes
   before the log is opened; dismissing it
   exits with code 1, and so does a dialog that could not be shown or got no answer within
-  60 s. A
+  60 s. A second launch or a dock click meanwhile leaves the window hidden
+  (`launcher_core::exit::Relaunch::of`): startup made no app state, so every command in it
+  would fail with "state not managed", and closing it would end Zeal before the dialog was
+  read. A
   `zebrad.toml` that cannot be updated is not fatal: zebrad reports it and the editor can
   fix it. Nor is a node's `zebrad.log` that cannot be opened: that node's output stays in
   memory only, and its log's first line says why.

@@ -26,7 +26,9 @@
 //! hide and show is also noted for the ticks and the herd events
 //! ([`crate::window_shown`]), which wait while the window is hidden. A
 //! second launch or a dock click while Zeal is quitting asks for a restart
-//! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped.
+//! instead ([`on_relaunch`]): Zeal starts again once the nodes stopped. One
+//! after a failed startup leaves the window hidden behind the error dialog:
+//! every command in it would fail without the app state.
 
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -42,7 +44,8 @@ use crate::app_state::AppState;
 /// A second launch (the single-instance plugin's callback) or a click on
 /// the macOS dock icon. While Zeal is quitting, showing the window would be
 /// lost when the process exits, so this asks for a restart, which the exit
-/// flow carries out once the nodes stopped.
+/// flow carries out once the nodes stopped. Once startup failed, the window
+/// stays hidden behind the error dialog ([`Relaunch::LeaveWindow`]).
 pub fn on_relaunch<R: Runtime>(app: &AppHandle<R>) {
     let state = app.try_state::<AppState>();
     match Relaunch::of(state.as_ref().map(|state| &*state.exit)) {
@@ -53,6 +56,9 @@ pub fn on_relaunch<R: Runtime>(app: &AppHandle<R>) {
             );
             restart(app);
         }
+        Relaunch::LeaveWindow => tracing::info!(
+            "Zeal was launched again before its startup finished, or after it failed; the window is left as it is"
+        ),
     }
 }
 

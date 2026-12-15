@@ -30,13 +30,19 @@ pub enum Relaunch {
     /// Zeal is quitting, so its window is about to go: restart once the
     /// nodes stopped.
     RestartAfterExit,
+    /// Zeal has no app state, so no exit guard: startup is still making it
+    /// (the window shows already), or failed. Then the window is hidden
+    /// behind the error dialog, which ends Zeal once answered, and stays so:
+    /// every command in it needs the app state and would fail, and closing
+    /// it would end Zeal before the dialog was read.
+    LeaveWindow,
 }
 
 impl Relaunch {
     /// What launching Zeal again does: `guard` is the app state's exit
-    /// guard, `None` while startup has made no app state.
+    /// guard, `None` while startup has made no app state, or failed.
     pub fn of(guard: Option<&ExitGuard>) -> Self {
-        guard.map_or(Self::ShowWindow, ExitGuard::relaunch)
+        guard.map_or(Self::LeaveWindow, ExitGuard::relaunch)
     }
 }
 
@@ -176,6 +182,18 @@ mod tests {
         assert_eq!(guard.relaunch(), Relaunch::RestartAfterExit);
         assert_eq!(guard.exit_requested(true), OnExitRequest::Allow);
         assert_eq!(guard.loop_ended(), OnLoopEnd::Done);
+    }
+
+    #[test]
+    fn launching_again_after_a_failed_startup_leaves_the_window_hidden() {
+        // Startup failed, so no app state holds a guard: its error dialog
+        // shows, and the window hidden behind it stays so.
+        assert_eq!(Relaunch::of(None), Relaunch::LeaveWindow);
+        // Once startup made the app state, its guard decides.
+        let guard = ExitGuard::default();
+        assert_eq!(Relaunch::of(Some(&guard)), Relaunch::ShowWindow);
+        assert_eq!(guard.exit_requested(false), OnExitRequest::PreventAndStart);
+        assert_eq!(Relaunch::of(Some(&guard)), Relaunch::RestartAfterExit);
     }
 
     #[test]
